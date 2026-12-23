@@ -7,8 +7,10 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
+from litellm.proxy import proxy_server
 from litellm.proxy._types import ConfigGeneralSettings
-from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, change_requests_enabled
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
 
 
 _VARIABLE: Final = "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS"
@@ -148,3 +150,47 @@ def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatc
     assert rollback_wrong_method.status_code == 404
     assert "allow" not in rollback_wrong_method.headers
     assert rollback_wrong_method.json() == {"detail": "Not Found"}
+
+
+@pytest.mark.parametrize("value", [None, "true"])
+@pytest.mark.parametrize("includes", [0, 1, 2])
+def test_no_api_docs_list_a_gated_route(monkeypatch: pytest.MonkeyPatch, value: str | None, includes: int) -> None:
+    _set_flag(monkeypatch, value)
+    router: Final = APIRouter(route_class=ChangeRequestGatedRoute)
+
+    @router.get("/v1/gated", include_in_schema=True)
+    async def _gated() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    app: Final = FastAPI()
+
+    @app.get("/v1/open")
+    async def _open() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    if includes == 0:
+        app.router.routes.extend(router.routes)
+    elif includes == 1:
+        app.include_router(router)
+    else:
+        outer: Final = APIRouter()
+        outer.include_router(router)
+        app.include_router(outer)
+
+    client: Final = TestClient(app)
+    assert client.get("/v1/gated").status_code == (200 if value else 404)
+    assert list(client.get("/openapi.json").json()["paths"]) == ["/v1/open"]
+
+
+@pytest.mark.asyncio
+async def test_the_route_list_leaves_out_a_gated_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_flag(monkeypatch, "true")
+
+    async def _gated() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    before: Final = await proxy_server.get_routes()
+    gated: Final = ChangeRequestGatedRoute("/v1/gated", _gated)
+    monkeypatch.setattr(proxy_server.app.router, "routes", [*proxy_server.app.router.routes, gated])
+
+    assert await proxy_server.get_routes() == before

@@ -11914,6 +11914,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/model/provider_plugins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Provider Plugins
+         * @description List enabled provider plugins and their Add Model fields.
+         */
+        get: operations["get_provider_plugins_model_provider_plugins_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/model/settings": {
         parameters: {
             query?: never;
@@ -12388,7 +12408,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Google Generate Content */
+        /**
+         * Google Generate Content
+         * @description Run one Gemini API generateContent request against any proxy model and return a GenerateContentResponse
+         */
         post: operations["google_generate_content_models__model_name__generateContent_post"];
         delete?: never;
         options?: never;
@@ -12405,7 +12428,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Google Stream Generate Content */
+        /**
+         * Google Stream Generate Content
+         * @description Stream a Gemini API generateContent request as server-sent events, one GenerateContentResponse per event
+         */
         post: operations["google_stream_generate_content_models__model_name__streamGenerateContent_post"];
         delete?: never;
         options?: never;
@@ -19043,8 +19069,10 @@ export interface paths {
          * Get Per User Analytics
          * @description Get per-user analytics including successful requests, tokens, and spend by individual users.
          *
-         *     This endpoint provides usage metrics broken down by individual users based on their
-         *     tag activity during the last 30 days ending on UTC today + 1 day.
+         *     This endpoint provides usage metrics broken down by individual users during the last 30 days
+         *     ending on UTC today + 1 day. Without a tag filter each request is counted once. With a tag
+         *     filter a request is counted once per selected tag it carries, since the daily tag rollup
+         *     keeps no per-request data.
          *
          *     Args:
          *         tag_filter: Optional filter to specific tag (legacy)
@@ -23121,6 +23149,90 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/interactions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Interaction
+         * @description Create a new interaction using Google's Interactions API.
+         *
+         *     Per OpenAPI spec: POST /{api_version}/interactions
+         *
+         *     Supports both model interactions and agent interactions:
+         *     - Model: Provide `model` parameter (e.g., "gemini-2.5-flash")
+         *     - Agent: Provide `agent` parameter (e.g., "deep-research-pro-preview-12-2025")
+         *
+         *     Example:
+         *     ```bash
+         *     curl -X POST "http://localhost:4000/v1beta/interactions"         -H "Authorization: Bearer $LITELLM_MASTER_KEY"         -H "Content-Type: application/json"         -d '{
+         *             "model": "gemini/gemini-2.5-flash",
+         *             "input": "Hello, how are you?"
+         *         }'
+         *     ```
+         */
+        post: operations["create_interaction_v1_interactions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/interactions/{interaction_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Interaction
+         * @description Get an interaction by ID.
+         *
+         *     Per OpenAPI spec: GET /{api_version}/interactions/{interaction_id}
+         */
+        get: operations["get_interaction_v1_interactions__interaction_id__get"];
+        put?: never;
+        post?: never;
+        /**
+         * Delete Interaction
+         * @description Delete an interaction by ID.
+         *
+         *     Per OpenAPI spec: DELETE /{api_version}/interactions/{interaction_id}
+         */
+        delete: operations["delete_interaction_v1_interactions__interaction_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/interactions/{interaction_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Cancel Interaction
+         * @description Cancel an interaction by ID.
+         *
+         *     Per OpenAPI spec: POST /{api_version}/interactions/{interaction_id}/cancel
+         */
+        post: operations["cancel_interaction_v1_interactions__interaction_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/litellm-chat/a2a-agents": {
         parameters: {
             query?: never;
@@ -24138,6 +24250,77 @@ export interface paths {
         get: operations["model_info_v1_models__model_id__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/models/{model_name}:countTokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Count Tokens
+         * @description ```json
+         *     return {
+         *         "totalTokens": 31,
+         *         "totalBillableCharacters": 96,
+         *         "promptTokensDetails": [
+         *             {
+         *             "modality": "TEXT",
+         *             "tokenCount": 31
+         *             }
+         *         ]
+         *     }
+         *     ```
+         */
+        post: operations["google_count_tokens_v1_models__model_name__countTokens_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/models/{model_name}:generateContent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Generate Content
+         * @description Run one Gemini API generateContent request against any proxy model and return a GenerateContentResponse
+         */
+        post: operations["google_generate_content_v1_models__model_name__generateContent_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/models/{model_name}:streamGenerateContent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Google Stream Generate Content
+         * @description Stream a Gemini API generateContent request as server-sent events, one GenerateContentResponse per event
+         */
+        post: operations["google_stream_generate_content_v1_models__model_name__streamGenerateContent_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -26239,7 +26422,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Google Generate Content */
+        /**
+         * Google Generate Content
+         * @description Run one Gemini API generateContent request against any proxy model and return a GenerateContentResponse
+         */
         post: operations["google_generate_content_v1beta_models__model_name__generateContent_post"];
         delete?: never;
         options?: never;
@@ -26256,7 +26442,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Google Stream Generate Content */
+        /**
+         * Google Stream Generate Content
+         * @description Stream a Gemini API generateContent request as server-sent events, one GenerateContentResponse per event
+         */
         post: operations["google_stream_generate_content_v1beta_models__model_name__streamGenerateContent_post"];
         delete?: never;
         options?: never;
@@ -31063,6 +31252,13 @@ export interface components {
              */
             start: string;
         };
+        /** BlobType */
+        BlobType: {
+            /** Data */
+            data: string;
+            /** Mime Type */
+            mime_type: string;
+        };
         /** BlockKeyRequest */
         BlockKeyRequest: {
             /** Key */
@@ -32609,7 +32805,7 @@ export interface components {
          * CallTypes
          * @enum {string}
          */
-        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
+        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "alist_batches" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
         /** CallbackDelete */
         CallbackDelete: {
             /** Callback Name */
@@ -32691,6 +32887,18 @@ export interface components {
             status: "cancelled";
         };
         /**
+         * CancelInteractionResult
+         * @description Result of cancelling an interaction.
+         */
+        CancelInteractionResult: {
+            /** Id */
+            id?: string | null;
+            /** Status */
+            status?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
          * CancelRunResponse
          * @description Response from cancelling a run
          */
@@ -32707,6 +32915,30 @@ export interface components {
              * @constant
              */
             status: "cancelled";
+        };
+        /** Candidates */
+        Candidates: {
+            /** Citationmetadata */
+            citationMetadata?: components["schemas"]["CitationMetadata"] | components["schemas"]["CitationMetadata"][];
+            content?: components["schemas"]["HttpxContentType"];
+            /** Continuationtoken */
+            continuationToken?: string;
+            /** Finishmessage */
+            finishMessage?: string;
+            /**
+             * Finishreason
+             * @enum {string}
+             */
+            finishReason?: "FINISH_REASON_UNSPECIFIED" | "STOP" | "MAX_TOKENS" | "CONTINUATION" | "SAFETY" | "RECITATION" | "LANGUAGE" | "OTHER" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "MALFORMED_FUNCTION_CALL" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "TOO_MANY_TOOL_CALLS" | "MALFORMED_RESPONSE" | "NO_IMAGE" | "IMAGE_RECITATION" | "IMAGE_OTHER" | "ESCALATION" | "UNEXPECTED_TOOL_CALL" | "MISSING_THOUGHT_SIGNATURE";
+            /** Groundingmetadata */
+            groundingMetadata?: components["schemas"]["GroundingMetadata"] | components["schemas"]["GroundingMetadata"][];
+            /** Index */
+            index?: number;
+            logprobsResult?: components["schemas"]["LogprobsResult"];
+            /** Safetyratings */
+            safetyRatings?: components["schemas"]["SafetyRatings"][];
+            /** Urlcontextmetadata */
+            urlContextMetadata?: components["schemas"]["UrlContextMetadata"] | components["schemas"]["UrlContextMetadata"][];
         };
         /** CapabilityCalibrationConfig */
         CapabilityCalibrationConfig: {
@@ -33414,6 +33646,27 @@ export interface components {
              * @enum {string}
              */
             rule_name: "Code Detection" | "Harassment" | "Hate Speech" | "PCI" | "PHI" | "PII" | "Prompt Injection" | "Profanity" | "Sexual Content & Exploitation" | "Social Division & Polarization" | "Violence & Public Safety Threats";
+        };
+        /** Citation */
+        Citation: {
+            /** Endindex */
+            endIndex: number;
+            /** License */
+            license: string;
+            publicationDate: components["schemas"]["Date"];
+            /** Startindex */
+            startIndex: number;
+            /** Title */
+            title: string;
+            /** Uri */
+            uri: string;
+        };
+        /** CitationMetadata */
+        CitationMetadata: {
+            /** Citationsources */
+            citationSources?: components["schemas"]["Citation"][];
+            /** Citations */
+            citations?: components["schemas"]["Citation"][];
         };
         /** CitationsObject */
         CitationsObject: {
@@ -34510,6 +34763,12 @@ export interface components {
              */
             mcp_prefer_client_id_metadata_document?: boolean | null;
             /**
+             * Mcp Remove Single Server Prefix
+             * @description When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.
+             * @default false
+             */
+            mcp_remove_single_server_prefix: boolean;
+            /**
              * Mcp Require Explicit Server Scope
              * @description Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.
              * @default false
@@ -34658,6 +34917,16 @@ export interface components {
              * @description When true, `/v1/models` lists wildcard routes like `openai/*` unless the request passes `return_wildcard_routes=false`.
              */
             return_wildcard_routes?: boolean | null;
+            /**
+             * Safeguards Classifier Model
+             * @description Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means no review.
+             */
+            safeguards_classifier_model?: string | null;
+            /**
+             * Safeguards Classifier Threshold
+             * @description Probability, above 0 and up to 1, from which a decision model set as safeguards_classifier_model flags a tool call. Lower catches more and raises more false alarms. Chat models ignore it. Unset means 0.7.
+             */
+            safeguards_classifier_threshold?: number | null;
             /** @description Spreads the proxy's scheduled background jobs (spend flushes, budget resets, config reloads, exports) across a window instead of firing them together on every replica. On by default; set to tune the window, pin a job, or turn it off. */
             scheduled_job_stagger?: components["schemas"]["ScheduledJobStaggerSettings"] | null;
             /**
@@ -36100,6 +36369,15 @@ export interface components {
              */
             total_tokens: number;
         };
+        /** Date */
+        Date: {
+            /** Date */
+            date: number;
+            /** Month */
+            month: number;
+            /** Year */
+            year: number;
+        };
         /**
          * DecisionModelCheck
          * @description One predicate the decision model scores the request or response against.
@@ -36308,6 +36586,21 @@ export interface components {
              * @default eval.deleted
              */
             object: string;
+        };
+        /**
+         * DeleteInteractionResult
+         * @description Result of deleting an interaction.
+         */
+        DeleteInteractionResult: {
+            /** Id */
+            id?: string | null;
+            /**
+             * Success
+             * @default true
+             */
+            success: boolean;
+        } & {
+            [key: string]: unknown;
         };
         /** DeleteJWTKeyMappingRequest */
         DeleteJWTKeyMappingRequest: {
@@ -37233,6 +37526,13 @@ export interface components {
             /** Stored In Db */
             stored_in_db: boolean | null;
         };
+        /** FileDataType */
+        FileDataType: {
+            /** File Uri */
+            file_uri: string;
+            /** Mime Type */
+            mime_type: string;
+        };
         /**
          * FileSearchTool
          * @description A tool that searches for relevant content from uploaded files.
@@ -37325,6 +37625,41 @@ export interface components {
              * @constant
              */
             type: "function_call_output";
+        };
+        /** FunctionResponse */
+        FunctionResponse: {
+            /** Id */
+            id?: string;
+            /** Name */
+            name: string;
+            /** Parts */
+            parts?: components["schemas"]["FunctionResponsePartType"][];
+            /** Response */
+            response?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** FunctionResponsePartType */
+        FunctionResponsePartType: {
+            /** Audio Metadata */
+            audio_metadata?: {
+                [key: string]: unknown;
+            };
+            /** Document Metadata */
+            document_metadata?: {
+                [key: string]: unknown;
+            };
+            file_data?: components["schemas"]["FileDataType"];
+            inline_data?: components["schemas"]["BlobType"];
+            /** Media Resolution */
+            media_resolution?: {
+                [key: string]: string;
+            };
+            /** Spreadsheet Metadata */
+            spreadsheet_metadata?: {
+                [key: string]: unknown;
+            };
+            video_metadata?: components["schemas"]["VideoMetadataType"];
         };
         /**
          * FunctionShellTool
@@ -37561,6 +37896,15 @@ export interface components {
              */
             supports_gateway_connect: boolean;
         };
+        /** GenerateContentResponseBody */
+        GenerateContentResponseBody: {
+            /** Candidates */
+            candidates?: components["schemas"]["Candidates"][];
+            promptFeedback?: components["schemas"]["PromptFeedback"];
+            /** Responseid */
+            responseId?: string;
+            usageMetadata: components["schemas"]["UsageMetadata"];
+        };
         /** GenerateKeyRequest */
         GenerateKeyRequest: {
             /** Access Group Ids */
@@ -37682,7 +38026,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["NewKeyPermission"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**
@@ -38010,6 +38354,37 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** GroundingMetadata */
+        GroundingMetadata: {
+            /** Groundingattributions */
+            groundingAttributions?: {
+                [key: string]: unknown;
+            }[];
+            /** Groundingsupports */
+            groundingSupports?: components["schemas"]["GroundingSupport"][];
+            searchEntryPoint?: components["schemas"]["SearchEntryPoint"];
+            /** Websearchqueries */
+            webSearchQueries?: string[];
+        };
+        /** GroundingSegment */
+        GroundingSegment: {
+            /** Endindex */
+            endIndex?: number;
+            /** Partindex */
+            partIndex?: number;
+            /** Startindex */
+            startIndex?: number;
+            /** Text */
+            text?: string;
+        };
+        /** GroundingSupport */
+        GroundingSupport: {
+            /** Confidencescores */
+            confidenceScores?: number[];
+            /** Groundingchunkindices */
+            groundingChunkIndices?: number[];
+            segment?: components["schemas"]["GroundingSegment"];
+        };
         /** Guardrail */
         Guardrail: {
             /** Created At */
@@ -38270,6 +38645,92 @@ export interface components {
              * @description Token for Vault token-based authentication
              */
             vault_token?: string | null;
+        };
+        /** HttpxBlobType */
+        HttpxBlobType: {
+            /** Data */
+            data?: string;
+            /** Mimetype */
+            mimeType?: string;
+        };
+        /** HttpxCodeExecutionResult */
+        HttpxCodeExecutionResult: {
+            /** Outcome */
+            outcome: string;
+            /** Output */
+            output: string;
+        };
+        /** HttpxContentType */
+        HttpxContentType: {
+            /** Parts */
+            parts?: components["schemas"]["HttpxPartType"][];
+            /**
+             * Role
+             * @enum {string}
+             */
+            role?: "user" | "model";
+        };
+        /** HttpxExecutableCode */
+        HttpxExecutableCode: {
+            /** Code */
+            code: string;
+            /** Language */
+            language: string;
+        };
+        /** HttpxFunctionCall */
+        HttpxFunctionCall: {
+            /** Args */
+            args?: {
+                [key: string]: unknown;
+            };
+            /** Id */
+            id?: string;
+            /** Name */
+            name: string;
+        };
+        /** HttpxPartType */
+        HttpxPartType: {
+            codeExecutionResult?: components["schemas"]["HttpxCodeExecutionResult"];
+            executableCode?: components["schemas"]["HttpxExecutableCode"];
+            fileData?: components["schemas"]["FileDataType"];
+            functionCall?: components["schemas"]["HttpxFunctionCall"];
+            functionResponse?: components["schemas"]["FunctionResponse"];
+            inlineData?: components["schemas"]["HttpxBlobType"];
+            /**
+             * Mediaresolution
+             * @enum {string}
+             */
+            mediaResolution?: "low" | "medium" | "high";
+            /** Text */
+            text?: string;
+            /** Thought */
+            thought?: boolean;
+            /** Thoughtsignature */
+            thoughtSignature?: string;
+            toolCall?: components["schemas"]["HttpxServerSideToolCall"];
+            toolResponse?: components["schemas"]["HttpxServerSideToolResponse"];
+        };
+        /** HttpxServerSideToolCall */
+        HttpxServerSideToolCall: {
+            /** Args */
+            args?: {
+                [key: string]: unknown;
+            };
+            /** Id */
+            id?: string;
+            /** Tooltype */
+            toolType?: string;
+        };
+        /** HttpxServerSideToolResponse */
+        HttpxServerSideToolResponse: {
+            /** Id */
+            id?: string;
+            /** Response */
+            response?: string | {
+                [key: string]: unknown;
+            };
+            /** Tooltype */
+            toolType?: string;
         };
         /** Hyperparameters */
         Hyperparameters: {
@@ -38545,6 +39006,52 @@ export interface components {
             text_tokens?: number | null;
             /** Video Tokens */
             video_tokens?: number | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
+         * InteractionsAPIResponse
+         * @description Response from the Interactions API.
+         *
+         *     Wraps the API response with LiteLLM-specific hidden params.
+         *
+         *     Schema notes:
+         *     - New schema (Api-Revision: 2026-05-20, default): response contains ``steps``.
+         *     - Legacy schema (Api-Revision: 2026-05-07, removed June 8 2026): response contains ``outputs``.
+         *     Both fields are kept here so callers work with either schema.
+         */
+        InteractionsAPIResponse: {
+            /** Agent */
+            agent?: string | null;
+            /** Continuation Token */
+            continuation_token?: string | null;
+            /** Created */
+            created?: string | null;
+            /** Id */
+            id?: string | null;
+            /** Model */
+            model?: string | null;
+            /**
+             * Object
+             * @default interaction
+             */
+            object: string | null;
+            /** Outputs */
+            outputs?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Status */
+            status?: string | null;
+            /** Steps */
+            steps?: {
+                [key: string]: unknown;
+            }[] | null;
+            /** Updated */
+            updated?: string | null;
+            /** Usage */
+            usage?: {
+                [key: string]: unknown;
+            } | null;
         } & {
             [key: string]: unknown;
         };
@@ -38920,16 +39427,16 @@ export interface components {
              */
             group_search_base: string;
             /**
-             * Interval Minutes
-             * @default 30
-             */
-            interval_minutes: number;
-            /**
              * Litellm Match Field
              * @default user_email
              * @enum {string}
              */
             litellm_match_field: "user_email" | "user_id" | "sso_user_id";
+            /**
+             * Max Run Seconds
+             * @default 600
+             */
+            max_run_seconds: number;
             /**
              * Member Attribute
              * @default member
@@ -38940,6 +39447,11 @@ export interface components {
              * @default uid
              */
             member_lookup_attribute: string;
+            /**
+             * Schedule
+             * @default *\/30 * * * *
+             */
+            schedule: string;
             /**
              * Server Url
              * @default
@@ -42759,6 +43271,27 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** LogprobsCandidate */
+        LogprobsCandidate: {
+            /** Logprobability */
+            logProbability: number;
+            /** Token */
+            token: string;
+            /** Tokenid */
+            tokenId: number;
+        };
+        /** LogprobsResult */
+        LogprobsResult: {
+            /** Chosencandidates */
+            chosenCandidates?: components["schemas"]["LogprobsCandidate"][];
+            /** Topcandidates */
+            topCandidates?: components["schemas"]["LogprobsTopCandidate"][];
+        };
+        /** LogprobsTopCandidate */
+        LogprobsTopCandidate: {
+            /** Candidates */
+            candidates: components["schemas"]["LogprobsCandidate"][];
+        };
         /**
          * MCPAllowedClient
          * @description One entry of `general_settings.mcp_allowed_clients`.
@@ -44499,6 +45032,48 @@ export interface components {
             tpm_limit?: number | null;
             /** User Id */
             user_id: string;
+        };
+        /** NewKeyPermission */
+        NewKeyPermission: {
+            /** Agent Access Groups */
+            agent_access_groups?: string[] | null;
+            /** Agents */
+            agents?: string[] | null;
+            /** Apps */
+            apps?: string[] | null;
+            /** Blocked Tools */
+            blocked_tools?: string[] | null;
+            /** Mcp Access Groups */
+            mcp_access_groups?: string[] | null;
+            /**
+             * Mcp Auth Profiles
+             * @description Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.
+             */
+            mcp_auth_profiles?: {
+                [key: string]: string;
+            } | null;
+            /** Mcp Servers */
+            mcp_servers?: string[] | null;
+            /** Mcp Tool Permissions */
+            mcp_tool_permissions?: {
+                [key: string]: string[];
+            } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
+            /** Mcp Tool Search Enabled */
+            mcp_tool_search_enabled?: boolean | null;
+            /** Mcp Tool Search Ranking */
+            mcp_tool_search_ranking?: ("keyword" | "embedding") | null;
+            /** Mcp Toolsets */
+            mcp_toolsets?: string[] | null;
+            /** Models */
+            models?: string[] | null;
+            /** Search Tools */
+            search_tools?: string[] | null;
+            /** Skills */
+            skills?: string[] | null;
+            /** Vector Stores */
+            vector_stores?: string[] | null;
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
@@ -47027,6 +47602,23 @@ export interface components {
             /** Version */
             version: string | null;
         };
+        /** PluginProviderInfo */
+        PluginProviderInfo: {
+            /** Credential Fields */
+            credential_fields: components["schemas"]["ProviderCredentialField"][];
+            /** Default Model Placeholder */
+            default_model_placeholder?: string | null;
+            /** Litellm Provider */
+            litellm_provider: string;
+            /** Logo */
+            logo: string | null;
+            /** Models */
+            models: string[];
+            /** Provider */
+            provider: string;
+            /** Provider Display Name */
+            provider_display_name: string;
+        };
         /**
          * PluginResponse
          * @description Plugin information in API responses.
@@ -47859,6 +48451,15 @@ export interface components {
             page_size: number;
             /** Requests */
             requests: components["schemas"]["PromptCachingRequest"][];
+        };
+        /** PromptFeedback */
+        PromptFeedback: {
+            /** Blockreason */
+            blockReason: string;
+            /** Blockreasonmessage */
+            blockReasonMessage: string;
+            /** Safetyratings */
+            safetyRatings: components["schemas"]["SafetyRatings"][];
         };
         /** PromptInfo */
         PromptInfo: {
@@ -51411,6 +52012,28 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        /** SafetyRatings */
+        SafetyRatings: {
+            /** Blocked */
+            blocked: boolean;
+            /**
+             * Category
+             * @enum {string}
+             */
+            category: "HARM_CATEGORY_UNSPECIFIED" | "HARM_CATEGORY_HATE_SPEECH" | "HARM_CATEGORY_DANGEROUS_CONTENT" | "HARM_CATEGORY_HARASSMENT" | "HARM_CATEGORY_SEXUALLY_EXPLICIT";
+            /**
+             * Probability
+             * @enum {string}
+             */
+            probability: "HARM_PROBABILITY_UNSPECIFIED" | "NEGLIGIBLE" | "LOW" | "MEDIUM" | "HIGH";
+            /** Probabilityscore */
+            probabilityScore: number;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "HARM_SEVERITY_UNSPECIFIED" | "HARM_SEVERITY_NEGLIGIBLE" | "HARM_SEVERITY_LOW" | "HARM_SEVERITY_MEDIUM" | "HARM_SEVERITY_HIGH";
+        };
         /** SaveMemory */
         SaveMemory: {
             /** Content */
@@ -51521,6 +52144,13 @@ export interface components {
             search_context_size_medium?: number;
         } & {
             [key: string]: unknown;
+        };
+        /** SearchEntryPoint */
+        SearchEntryPoint: {
+            /** Renderedcontent */
+            renderedContent?: string;
+            /** Sdkblob */
+            sdkBlob?: string;
         };
         /**
          * SearchTool
@@ -56957,6 +57587,18 @@ export interface components {
              */
             version: string | null;
         };
+        /** UrlContextMetadata */
+        UrlContextMetadata: {
+            /** Urlmetadata */
+            urlMetadata?: components["schemas"]["UrlMetadata"][];
+        };
+        /** UrlMetadata */
+        UrlMetadata: {
+            /** Retrievedurl */
+            retrievedUrl?: string;
+            /** Urlretrievalstatus */
+            urlRetrievalStatus?: string;
+        };
         /** UsageChartPoint */
         UsageChartPoint: {
             /** Blocked */
@@ -57074,6 +57716,33 @@ export interface components {
             page_size: number;
             /** Total */
             total: number;
+        };
+        /** UsageMetadata */
+        UsageMetadata: {
+            /** Cachetokensdetails */
+            cacheTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Cachedcontenttokencount */
+            cachedContentTokenCount?: number;
+            /** Candidatestokencount */
+            candidatesTokenCount?: number;
+            /** Candidatestokensdetails */
+            candidatesTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Prompttokencount */
+            promptTokenCount?: number;
+            /** Prompttokensdetails */
+            promptTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Responsetokencount */
+            responseTokenCount?: number;
+            /** Responsetokensdetails */
+            responseTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Thoughtstokencount */
+            thoughtsTokenCount?: number;
+            /** Tooluseprompttokencount */
+            toolUsePromptTokenCount?: number;
+            /** Tooluseprompttokensdetails */
+            toolUsePromptTokensDetails?: components["schemas"]["PromptTokensDetails"][];
+            /** Totaltokencount */
+            totalTokenCount?: number;
         };
         /** UsageOverviewResponse */
         UsageOverviewResponse: {
@@ -57956,6 +58625,17 @@ export interface components {
             } | null;
             /** Vector Store Name */
             vector_store_name?: string | null;
+        };
+        /** VideoMetadataType */
+        VideoMetadataType: {
+            /** Contentlayers */
+            contentLayers?: string[];
+            /** Endoffset */
+            endOffset?: string;
+            /** Fps */
+            fps?: number;
+            /** Startoffset */
+            startOffset?: string;
         };
         /**
          * Wait
@@ -67215,8 +67895,25 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.
+                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.
                      */
                     input: string | {
                         /** Content */
@@ -67260,6 +67957,24 @@ export interface operations {
                              * @constant
                              */
                             type: "input_image";
+                        } | {
+                            /**
+                             * File Data
+                             * @description A base64-encoded application/pdf data URL
+                             */
+                            file_data?: string | null;
+                            /**
+                             * File Url
+                             * @description An http(s) URL pointing to a PDF document
+                             */
+                            file_url?: string | null;
+                            /** Filename */
+                            filename?: string | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_file";
                         } | {
                             /** Data */
                             data: {
@@ -70523,7 +71238,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Number of keys to get. Will return Top 'n' keys. */
-                limit?: number;
+                limit?: number | null;
             };
             header?: never;
             path?: never;
@@ -71976,7 +72691,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
                 };
             };
         };
@@ -71998,7 +72713,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
                 };
             };
             /** @description Validation Error */
@@ -72029,7 +72744,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["DeleteInteractionResult"];
                 };
             };
             /** @description Validation Error */
@@ -72060,7 +72775,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CancelInteractionResult"];
                 };
             };
             /** @description Validation Error */
@@ -77527,6 +78242,26 @@ export interface operations {
             };
         };
     };
+    get_provider_plugins_model_provider_plugins_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PluginProviderInfo"][];
+                };
+            };
+        };
+    };
     model_settings_model_settings_get: {
         parameters: {
             query?: never;
@@ -77930,7 +78665,61 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /**
+                     * Contents
+                     * @default []
+                     */
+                    contents?: {
+                        [key: string]: unknown;
+                    }[];
+                    systemInstruction?: {
+                        /**
+                         * Parts
+                         * @default []
+                         */
+                        parts?: {
+                            /** Text */
+                            text: string | null;
+                        }[];
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        /**
+                         * Functiondeclarations
+                         * @default []
+                         */
+                        functionDeclarations?: {
+                            /** Description */
+                            description?: string | null;
+                            /** Name */
+                            name: string;
+                            parameters?: unknown | null;
+                            parametersJsonSchema?: unknown | null;
+                        }[];
+                    }[];
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -77961,7 +78750,58 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -77969,7 +78809,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["GenerateContentResponseBody"];
                 };
             };
             /** @description Validation Error */
@@ -77992,15 +78832,67 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Server-sent events, each data line one GenerateContentResponse */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": unknown;
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -85566,7 +86458,7 @@ export interface operations {
                 request_id?: string | null;
                 /** @description Time from which to start viewing key spend */
                 start_date?: string | null;
-                /** @description Time till which to view key spend */
+                /** @description Last UTC day, in YYYY-MM-DD, to view key spend for. The whole day is included */
                 end_date?: string | null;
                 /** @description When start_date and end_date are provided, summarize=true returns aggregated data by date (legacy behavior), summarize=false returns filtered individual logs */
                 summarize?: boolean;
@@ -85674,6 +86566,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */
@@ -85796,6 +86690,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */
@@ -86423,6 +87319,23 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Images
                      * @description Images as data URLs or content_type plus base64, for providers that look at images
                      */
@@ -86613,6 +87526,23 @@ export interface operations {
                             /**
                              * Content Type
                              * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Documents
+                         * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                         * @default []
+                         */
+                        documents?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded PDF bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A PDF media type (application/pdf)
                              */
                             content_type: string;
                         })[];
@@ -91959,8 +92889,25 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Input
-                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.
+                     * @description The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.
                      */
                     input: string | {
                         /** Content */
@@ -92004,6 +92951,24 @@ export interface operations {
                              * @constant
                              */
                             type: "input_image";
+                        } | {
+                            /**
+                             * File Data
+                             * @description A base64-encoded application/pdf data URL
+                             */
+                            file_data?: string | null;
+                            /**
+                             * File Url
+                             * @description An http(s) URL pointing to a PDF document
+                             */
+                            file_url?: string | null;
+                            /** Filename */
+                            filename?: string | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "input_file";
                         } | {
                             /** Data */
                             data: {
@@ -93243,6 +94208,119 @@ export interface operations {
             };
         };
     };
+    create_interaction_v1_interactions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
+                };
+            };
+        };
+    };
+    get_interaction_v1_interactions__interaction_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                interaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_interaction_v1_interactions__interaction_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                interaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteInteractionResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cancel_interaction_v1_interactions__interaction_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                interaction_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CancelInteractionResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_chat_agents_v1_litellm_chat_a2a_agents_get: {
         parameters: {
             query?: never;
@@ -93551,6 +94629,8 @@ export interface operations {
                 query?: string | null;
                 /** @description Filter by category */
                 category?: string | null;
+                /** @description Filter by deployment mode ('remote' or 'self_hosted') */
+                deployment_mode?: ("remote" | "self_hosted") | null;
             };
             header?: never;
             path?: never;
@@ -95048,6 +96128,256 @@ export interface operations {
             };
         };
     };
+    google_count_tokens_v1_models__model_name__countTokens_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /**
+                     * Contents
+                     * @default []
+                     */
+                    contents?: {
+                        [key: string]: unknown;
+                    }[];
+                    systemInstruction?: {
+                        /**
+                         * Parts
+                         * @default []
+                         */
+                        parts?: {
+                            /** Text */
+                            text: string | null;
+                        }[];
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        /**
+                         * Functiondeclarations
+                         * @default []
+                         */
+                        functionDeclarations?: {
+                            /** Description */
+                            description?: string | null;
+                            /** Name */
+                            name: string;
+                            parameters?: unknown | null;
+                            parametersJsonSchema?: unknown | null;
+                        }[];
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenCountDetailsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_generate_content_v1_models__model_name__generateContent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GenerateContentResponseBody"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    google_stream_generate_content_v1_models__model_name__streamGenerateContent_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                model_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
+        responses: {
+            /** @description Server-sent events, each data line one GenerateContentResponse */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                    "text/event-stream": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     moderations_v1_moderations_post: {
         parameters: {
             query?: never;
@@ -96041,6 +97371,23 @@ export interface operations {
                         content_type: string;
                     })[];
                     /**
+                     * Documents
+                     * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                     * @default []
+                     */
+                    documents?: (string | {
+                        /**
+                         * Base64
+                         * @description Base64-encoded PDF bytes
+                         */
+                        base64: string;
+                        /**
+                         * Content Type
+                         * @description A PDF media type (application/pdf)
+                         */
+                        content_type: string;
+                    })[];
+                    /**
                      * Images
                      * @description Images as data URLs or content_type plus base64, for providers that look at images
                      */
@@ -96231,6 +97578,23 @@ export interface operations {
                             /**
                              * Content Type
                              * @description An audio/* media type, such as audio/wav
+                             */
+                            content_type: string;
+                        })[];
+                        /**
+                         * Documents
+                         * @description PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}
+                         * @default []
+                         */
+                        documents?: (string | {
+                            /**
+                             * Base64
+                             * @description Base64-encoded PDF bytes
+                             */
+                            base64: string;
+                            /**
+                             * Content Type
+                             * @description A PDF media type (application/pdf)
                              */
                             content_type: string;
                         })[];
@@ -98149,7 +99513,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
                 };
             };
         };
@@ -98171,7 +99535,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["InteractionsAPIResponse"];
                 };
             };
             /** @description Validation Error */
@@ -98202,7 +99566,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["DeleteInteractionResult"];
                 };
             };
             /** @description Validation Error */
@@ -98233,7 +99597,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CancelInteractionResult"];
                 };
             };
             /** @description Validation Error */
@@ -98256,7 +99620,61 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /**
+                     * Contents
+                     * @default []
+                     */
+                    contents?: {
+                        [key: string]: unknown;
+                    }[];
+                    systemInstruction?: {
+                        /**
+                         * Parts
+                         * @default []
+                         */
+                        parts?: {
+                            /** Text */
+                            text: string | null;
+                        }[];
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        /**
+                         * Functiondeclarations
+                         * @default []
+                         */
+                        functionDeclarations?: {
+                            /** Description */
+                            description?: string | null;
+                            /** Name */
+                            name: string;
+                            parameters?: unknown | null;
+                            parametersJsonSchema?: unknown | null;
+                        }[];
+                    }[];
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -98287,7 +99705,58 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -98295,7 +99764,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["GenerateContentResponseBody"];
                 };
             };
             /** @description Validation Error */
@@ -98318,15 +99787,67 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "contents": [
+                 *         {
+                 *           "parts": [
+                 *             {
+                 *               "text": "Say hi in three words"
+                 *             }
+                 *           ],
+                 *           "role": "user"
+                 *         }
+                 *       ]
+                 *     }
+                 */
+                "application/json": {
+                    /** Cachedcontent */
+                    cachedContent?: string | null;
+                    /** Contents */
+                    contents: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Generationconfig */
+                    generationConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Safetysettings
+                     * @default []
+                     */
+                    safetySettings?: {
+                        [key: string]: unknown;
+                    }[];
+                    /** Systeminstruction */
+                    systemInstruction?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /** Toolconfig */
+                    toolConfig?: {
+                        [key: string]: unknown;
+                    } | null;
+                    /**
+                     * Tools
+                     * @default []
+                     */
+                    tools?: {
+                        [key: string]: unknown;
+                    }[];
+                };
+            };
+        };
         responses: {
-            /** @description Successful Response */
+            /** @description Server-sent events, each data line one GenerateContentResponse */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": unknown;
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */
