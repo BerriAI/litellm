@@ -379,6 +379,7 @@
       "notSet": "未设置",
       "proposedValue": "提案值",
       "destination": "目标地址",
+      "destinationSame": "未更改：{{value}}",
       "headers": "请求头名称",
       "protected": "受保护的值",
       "unchanged": "受保护的值没有变化。",
@@ -386,7 +387,130 @@
         "added": "已添加",
         "removed": "已移除",
         "modified": "已更改"
-      }
+      },
+      "loading": "加载中…",
+      "emptyQueue": "这里没有变更。",
+      "emptyHistory": "此智能体没有已保存的版本。",
+      "deletedAgent": "已删除的智能体",
+      "version": "版本 {{version}}",
+      "author": "{{author}}，{{time}}",
+      "more": "显示更多",
+      "reload": "重新加载",
+      "retry": "重试",
+      "checked": "我已确认，再次发送",
+      "aSetting": "某项设置",
+      "state": {
+        "proposed": "待审核",
+        "rejected": "已拒绝",
+        "withdrawn": "已撤回",
+        "deployed": "已应用",
+        "live": "已生效",
+        "wasLive": "曾经生效"
+      },
+      "done": {
+        "approved": "已批准，更改现已生效。",
+        "restored": "已恢复，该版本现已生效。"
+      },
+      "kind": {
+        "baseline": "初始版本",
+        "admin_create": "管理员创建",
+        "admin_edit": "管理员编辑",
+        "delete": "已删除",
+        "rollback": "已恢复",
+        "proposal_create": "新智能体",
+        "proposal_edit": "编辑"
+      },
+      "refusal": {
+        "invalid_field": "代理未接受 {{field}}。请修改后重新发送。",
+        "forbidden_field": "只有管理员可以修改 {{field}}。请移除后重新发送。",
+        "invalid_body": "代理无法读取此请求。请刷新页面后重试。",
+        "invalid_note": "请填写不超过 2,000 个字符的理由。",
+        "invalid_page": "列表已发生变化。请重新加载。",
+        "read_only_agent": "此智能体在代理的配置文件中设置。请让代理的运维人员在那里修改。",
+        "membership_required": "请选择一个您所属的启用中的团队。",
+        "agent_not_allowed": "您的团队或密钥无权使用此智能体。请选择其他智能体，或向管理员申请访问权限。",
+        "wrong_actor": "只有作者可以撤回变更，只有另一位管理员可以批准或拒绝。",
+        "forbidden": "您的账户无法执行此操作。请用本人账户登录，或联系管理员。",
+        "not_found": "此内容已不存在。请返回后另选一项。",
+        "already_decided": "此变更已被他人处理。请重新加载查看结果。",
+        "invalid_source": "该版本无法恢复。请选择其他版本。",
+        "name_conflict": "已有同名智能体。请换一个名称。",
+        "retry_transaction": "他人正在保存此智能体。请稍候再试。",
+        "review_required": "此变更无法按现状生效。请拒绝并向作者说明原因。",
+        "stale_version": "智能体在此期间已被修改。请重新加载后再次检查。",
+        "team_changed": "团队的访问权限已变化。请检查团队后重试。",
+        "unreadable_version": "无法读取某个已保存的版本。请让代理的运维人员检查加密密钥。",
+        "config_too_large": "内容过大。请缩减到 256 KiB 以内后重新发送。",
+        "history_key_unavailable": "代理没有用于保存版本的加密密钥。请让运维人员进行设置。",
+        "access_unavailable": "无法检查访问权限。请稍后重试。",
+        "membership_unavailable": "无法检查团队成员身份。请稍后重试。",
+        "store_unavailable": "数据库未响应，此操作可能已保存，也可能未保存。请先确认再重试。",
+        "unanswered": "未收到响应，此操作可能已保存，也可能未保存。请先确认再重试。",
+        "not_loaded": "无法加载。请重试。",
+        "restore_refused": "无法按原样恢复此版本。请选择其他版本，或直接编辑智能体。",
+        "signed_out": "会话已结束。请重新登录。",
+        "failed": "操作未成功。请重试。"
+      },
+      "sending": "发送中…",
+      "team": "团队 {{team}}",
+      "restored": "恢复自版本 {{version}}",
+      "decisionBy": "处理人 {{actor}}",
+      "you": "你",
+      "decidedByYou": "由你处理",
+      "decidedByAdmin": "由管理员处理",
+      "snapshot": "完整配置",
+      "yours": "您提议的内容",
+      "noDiff": "无法读取此变更，只能拒绝。",
+      "stale": "智能体在提交此变更后已被修改，因此无法再批准。",
+      "gone": "智能体在提交此变更后已被删除。",
+      "selfReview": "您自己的变更需要由另一位管理员审核。",
+      "note": "给作者的备注（拒绝时必填）",
+      "deploy": "批准",
+      "reject": "拒绝",
+      "withdraw": "撤回",
+      "queue": "变更请求",
+      "mine": "我的变更",
+      "queueHint": "审核成员提出的修改。",
+      "mineHint": "您提议的内容及其处理结果。",
+      "requests": "请求",
+      "versions": "版本",
+      "show": "显示",
+      "all": "全部",
+      "back": "返回列表",
+      "historyAgent": "智能体",
+      "pickAgent": "选择智能体",
+      "restore": "恢复此版本",
+      "confirmRestore": "恢复",
+      "cancel": "取消",
+      "restoreHint": "版本 {{source}} 的名片和模型设置将作为新版本生效。密钥和请求头保持当前值。版本 {{expected}} 仍保留在历史中。",
+      "moved": "在您编辑期间智能体已被修改。您输入的内容已保留，请检查后提交。",
+      "nowOnAgent": "智能体当前值：{{value}}",
+      "advanced": "更多设置",
+      "advancedHint": "以 JSON 填写。隐藏的值不会显示在这里；仅在需要替换时填写。",
+      "emptyChange": "修改内容后才能提交。",
+      "invalid": "请检查字段：{{field}}。",
+      "fields": {
+        "name": "名称",
+        "description": "描述",
+        "url": "智能体 URL",
+        "streaming": "支持流式输出",
+        "model": "模型",
+        "cost": "每次请求费用（美元）",
+        "skills": "技能",
+        "options": "其他模型设置",
+        "headers": "要发送的请求头",
+        "forward": "要转发的请求头"
+      },
+      "submit": "提交审核",
+      "propose": "提议修改",
+      "proposeHint": "管理员审核通过后才会生效。",
+      "revise": "修改后重新提交",
+      "teamLabel": "团队",
+      "selectTeam": "选择团队",
+      "agent": "智能体",
+      "create": "新建智能体",
+      "noTeams": "您需要先加入团队才能提议修改。请让管理员添加您。",
+      "cannotEdit": "该团队无法编辑此智能体。请选择其他团队。"
     },
     "discovery": {
       "title": "已发现",
@@ -410,7 +534,7 @@
       "retry": "提供商允许重试的时间为 {{time}}",
       "noFreshResults": "暂无最新扫描结果。",
       "unknown": "未知。请刷新清单以查看注册状态。",
-      "staleInventory": "所有来源的数据均已过期。正在显示上次获取的清单。",
+      "staleInventory": "没有任何来源有最新结果。正在显示上次获取的清单。",
       "previous": "正在显示{{source}}（{{state}}）的上次查询结果。",
       "missingCoverage_one": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
       "missingCoverage_other": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
@@ -426,7 +550,7 @@
       "reason": {
         "lookup_unavailable": "未知。无法查询注册信息",
         "unresolved_registration": "未知。无法排除以下注册：{{names}}",
-        "stale_source": "未知。来源数据已过期"
+        "stale_source": "未知。来源数据不是最新的"
       },
       "stale": {
         "stopped": "已停止",
@@ -443,7 +567,7 @@
         "throttled": "云提供商限制了请求频率",
         "timeout": "扫描超时",
         "invalid": "云提供商返回了无效响应",
-        "scope": "响应与配置的账号或项目不匹配",
+        "scope": "找不到配置的账号或项目，或两者不匹配",
         "limit": "扫描超出大小限制",
         "crash": "扫描意外中止",
         "internal": "代理无法完成扫描",
@@ -4870,26 +4994,32 @@
     },
     "cacheLeakage": {
       "sortBy": "按{{label}}排序",
-      "subjects": {
-        "models": "模型",
-        "keys": "密钥"
-      },
       "columns": {
         "model": "模型",
         "key": "密钥",
         "uncachedTokens": {
-          "label": "未缓存输入 Token",
-          "info": "此时间范围内发送的输入 Token 中，既未命中缓存也未写入缓存的部分"
+          "label": "未缓存 / 总输入",
+          "info": "未缓存输入 Token 占总输入 Token 的数量及比例（总输入减去缓存读取和缓存写入）。"
+        },
+        "cacheReads": {
+          "label": "缓存读取",
+          "info": "此时间范围内从提供商缓存读取的输入 Token。"
+        },
+        "cacheWrites": {
+          "label": "缓存写入",
+          "info": "此时间范围内写入提供商缓存的输入 Token。"
         },
         "cacheHitRate": {
           "label": "缓存命中率",
-          "info": "输入 Token 中由缓存提供的比例"
+          "info": "从提供商缓存读取的输入 Token 占总输入 Token 的比例（缓存读取 ÷ 总输入 Token）。缓存写入单独显示，不计入命中。"
         },
         "potentialSavings": {
-          "label": "潜在节省费用",
-          "info": "估算这些未缓存输入使用提示词缓存后可节省的费用。计算方式为未缓存输入 Token 数，乘以现有缓存流量每个 Token 的净节省额（扣除写入溢价后的实际节省额，除以缓存读取和写入 Token 总数）。当前缓存整体没有节省费用时留空。"
+          "label": "预计潜在节省",
+          "info": "估算这些未缓存输入使用提示词缓存后可节省的费用：未缓存输入 Token 数乘以现有缓存流量每个 Token 的净节省额（扣除写入溢价后的实际节省额 ÷ 缓存读取和写入 Token 总数）。当前缓存整体没有节省费用时显示为破折号。"
         }
       },
+      "uncachedOfTotal": "{{uncached}} / {{total}}",
+      "uncachedShare": "（{{percent}}）",
       "nouns": {
         "model": "模型",
         "key": "密钥",
@@ -4898,7 +5028,10 @@
       "keyLoadFailed": "无法加载此时间范围的密钥用量。",
       "empty": "此时间范围内没有{{noun}}用量。",
       "title": "按{{dimension}}统计的缓存流失",
-      "description": "发送大量未缓存输入且缓存命中率较低的{{subject}}很可能未使用提示词缓存。潜在节省额为估算值：未缓存输入按您现有缓存流量每个缓存 Token 的净节省额计价（已扣除缓存写入溢价）。",
+      "descriptions": {
+        "key": "从按非缓存读取输入排名前 20 的候选密钥中筛选出最多 10 个包含未缓存输入的密钥，按预计潜在节省（当整体缓存未产生净节省时按未缓存输入）排序。缓存命中率是指从提供商缓存读取的输入 Token 占比，与缓存写入分开统计；全部为缓存写入且无未缓存输入的密钥不会出现在此列表中。潜在节省为估算值。",
+        "model": "按预计潜在节省（当整体缓存未产生净节省时按未缓存输入）排名前 10 的包含未缓存输入的模型。缓存命中率是指从提供商缓存读取的输入 Token 占比，与缓存写入分开统计；全部为缓存写入且无未缓存输入的模型不会出现在此列表中。潜在节省为估算值。"
+      },
       "tabs": {
         "byKey": "按虚拟密钥",
         "byModel": "按模型"
@@ -7630,6 +7763,8 @@
       "enterpriseFeature": "✨ 企业版功能",
       "saveChanges": "保存更改",
       "testAlerts": "测试告警",
+      "loadFailed": "无法加载已保存的告警设置，加载成功前无法保存",
+      "retryLoad": "重试",
       "toasts": {
         "saved": "告警已更新",
         "testTriggered": "已触发告警测试并向 Slack 发送请求，请在 Slack 查看日志或告警以验证"
@@ -14319,6 +14454,7 @@
       "description": "任何能访问网关的人都可在没有 LiteLLM 密钥的情况下调用此服务器。调用方的 Authorization 请求头会原样转发至上游，密钥和团队级速率限制及费用追踪不再适用，认证完全由上游负责。如果仍需 LiteLLM 认证，请选择 OAuth 委托。"
     },
     "servers": {
+      "permissionsUnavailable": "无法加载您的权限。您的角色允许的某些操作可能未显示。请重新加载页面重试。",
       "sort": {
         "label": "排序",
         "options": {
@@ -15009,7 +15145,8 @@
       },
       "oauthClient": {
         "missing": "需要客户端 ID",
-        "configHint": "请在 config.yaml 中为此服务器设置 client_id"
+        "configHint": "请在 config.yaml 中为此服务器设置 client_id",
+        "add": "添加客户端 ID"
       }
     },
     "userEnvVarsModal": {
@@ -15336,16 +15473,58 @@
       "changed": "已更改 {{server}} 的使用权限",
       "changeUnconfirmed": "无法确认对 {{server}} 的更改。此列表显示当前的使用权限。"
     },
+    "vendorClient": {
+      "title": "添加 {{vendor}} 客户端 ID",
+      "appliesTo": "用于：{{servers}}",
+      "nothingMissing": "已没有缺少客户端 ID 的 {{vendor}} 服务器。",
+      "useNewApp": "如需改用此客户端，请将其复制到服务器的设置中。",
+      "callbackUrl": "回调 URL",
+      "copyCallback": "复制回调 URL",
+      "setupGuide": "打开设置指南",
+      "setupGuideFor": "打开 {{servers}} 的设置指南",
+      "scopes": "需要允许的权限范围：{{scopes}}",
+      "httpsNeeded": "{{vendor}} 只接受 HTTPS 回调 URL。请先将 PROXY_BASE_URL 设置为用户访问的 HTTPS URL。",
+      "clientId": "客户端 ID",
+      "clientSecret": "客户端密钥",
+      "cancel": "取消",
+      "save": "保存",
+      "saving": "正在保存...",
+      "saved": "{{vendor}} 服务器现已有客户端 ID",
+      "saveFailed": "以下服务器未保存：{{servers}}。再次保存即可重试。",
+      "onlyCopy": "GitHub 只提供一次此客户端密钥，而它尚未保存。",
+      "discard": "不保存直接关闭",
+      "keptExisting": "其他人已经为 {{servers}} 添加了客户端，已保留该客户端。",
+      "github": {
+        "description": "从这里创建 GitHub App。请输入拥有仓库的组织。只有该组织的成员可以登录，未填写组织时只有您自己可以登录。该应用可以读写代码、议题和拉取请求，其他权限请在 GitHub 上该应用的设置中添加。GitHub 会请您确认，然后带着填好的客户端 ID 返回。",
+        "organization": "组织（可选）",
+        "create": "创建 GitHub App",
+        "nameOnly": "请只填写组织名称，不要填写网址。",
+        "stateMismatch": "此 GitHub App 不是从当前标签页发起的。请从“添加客户端 ID”重新创建。",
+        "exchangeFailed": "GitHub 未返回客户端 ID。请重新创建应用，或粘贴其客户端 ID 和密钥。",
+        "installDescription": "最后一步：将应用安装到拥有它的账户，使其可以访问该账户的仓库。您也可以稍后在 GitHub 上该应用设置的 Install App 中安装。如果其他管理员先添加了 GitHub 客户端 ID，请改为安装他们的应用。",
+        "install": "在 GitHub 上安装"
+      },
+      "slack": {
+        "description": "打开已填好应用信息的 Slack 页面。创建应用后，将客户端 ID 和密钥粘贴到这里。",
+        "create": "创建 Slack 应用"
+      },
+      "microsoft": {
+        "description": "以租户管理员身份在 Azure Cloud Shell（Bash）中运行。脚本会创建一个应用，并输出租户 ID、客户端 ID 和密钥供您粘贴到这里。然后打开脚本输出的链接以批准权限。批准后打开的页面可能提示缺少 code，可以忽略。",
+        "tenantId": "租户 ID",
+        "tenantFormat": "仅填写 ID 或域名，例如 contoso.onmicrosoft.com",
+        "copy": "复制脚本"
+      }
+    },
     "catalog": {
       "ready": "一键安装",
-      "readyDescription": "无需设置。大多数服务器会在用户首次使用时要求其使用自己的账户登录。",
+      "readyDescription": "使用推荐设置：我们会填好服务器地址和用户的登录方式，通常是使用自己的账户登录。如需先修改设置，请点击服务器名称。",
       "needsSetup": "需要先设置",
-      "needsSetupDescription": "以下服务器需要您先提供一些信息，其他人才能使用。",
+      "needsSetupDescription": "以下服务器需要您先提供一些信息。它们最初仅限管理员使用，您可以在服务器设置中开放给更多人。",
       "add": "安装",
       "setUp": "设置",
       "added": "已安装",
       "needs": {
-        "client": "需要客户端 ID",
+        "client": "需要 {{vendor}} 客户端 ID",
         "url": "需要您的服务器 URL",
         "keys": "需要密钥或连接信息",
         "command": "在您的网关上运行命令",

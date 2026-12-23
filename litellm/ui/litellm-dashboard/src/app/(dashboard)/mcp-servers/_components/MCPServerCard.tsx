@@ -32,6 +32,7 @@ interface MCPServerCardProps {
   onByokConnect?: () => void;
   onOpenFillFields?: () => void;
   onDelete?: () => void;
+  onAddOAuthClient?: () => void;
   stdioEnabled?: boolean;
 }
 
@@ -56,6 +57,7 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
   onByokConnect,
   onOpenFillFields,
   onDelete,
+  onAddOAuthClient,
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
@@ -285,7 +287,7 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
 
         {(server.is_byok || hasUserFields || needsAttention || server.needs_oauth_client) && (
           <div className="mt-auto flex flex-col gap-2">
-            {server.needs_oauth_client && <OAuthClientRow isConfig={!!server.is_config} />}
+            {server.needs_oauth_client && <OAuthClientRow isConfig={!!server.is_config} onAdd={onAddOAuthClient} />}
             {server.is_byok && <ByokRow connected={!!server.has_user_credential} onConnect={onByokConnect} />}
             {hasUserFields && !needsAttention && <UserFieldsRow onUpdate={onOpenFillFields} />}
             {needsAttention && (
@@ -402,7 +404,7 @@ const HealthChip: FC<HealthChipProps> = ({
   );
 };
 
-const OAuthClientRow: FC<{ isConfig: boolean }> = ({ isConfig }) => {
+const OAuthClientRow: FC<{ isConfig: boolean; onAdd?: () => void }> = ({ isConfig, onAdd }) => {
   const { t } = useTranslation();
   return (
     <div className="flex items-center justify-between gap-2 text-xs">
@@ -410,6 +412,18 @@ const OAuthClientRow: FC<{ isConfig: boolean }> = ({ isConfig }) => {
         <CircleAlert className="size-3.5 shrink-0" />
         {isConfig ? t("mcpServers.serverCard.oauthClient.configHint") : t("mcpServers.serverCard.oauthClient.missing")}
       </span>
+      {onAdd && !isConfig && (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={(e) => {
+            stop(e);
+            onAdd();
+          }}
+        >
+          {t("mcpServers.serverCard.oauthClient.add")}
+        </Button>
+      )}
     </div>
   );
 };

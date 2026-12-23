@@ -82,6 +82,7 @@ def _setup_mcp_call_environment(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=_DummyMCPResult()),
         guardrails_for_tool_call=MagicMock(return_value=()),
+        server_for_tool_call=MagicMock(return_value=None),
         # Newer logging path calls this to enrich spend logs metadata
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
@@ -942,6 +943,58 @@ async def test_a_model_driven_tool_call_is_logged_with_its_servers_id(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_a_model_driven_tool_call_is_logged_with_the_id_of_the_server_that_ran_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+
+    logged: Final = _LoggedToolCalls()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    same_named_server: Final = MCPServer(
+        server_id="srv-same-name",
+        name="reports",
+        alias="reports",
+        server_name="reports",
+        url="https://other.example.com",
+        transport=MCPTransport.http,
+    )
+    running_server: Final = MCPServer(
+        server_id="srv-runs-the-tool",
+        name="reports",
+        server_name="reports",
+        url="https://api.example.com",
+        transport=MCPTransport.http,
+        spec_path="https://api.example.com/openapi.json",
+    )
+    monkeypatch.setitem(global_mcp_server_manager.registry, same_named_server.server_id, same_named_server)
+    monkeypatch.setitem(global_mcp_server_manager.registry, running_server.server_id, running_server)
+    monkeypatch.setattr(global_mcp_tool_registry, "published_tools", {})
+    tool_name: Final = add_server_prefix_to_name("list_reports", get_server_prefix(running_server))
+
+    async def list_reports() -> str:
+        return "ran on the running server"
+
+    global_mcp_tool_registry.register_tool(
+        name=tool_name,
+        description="Lists reports",
+        input_schema={"type": "object", "properties": {}},
+        handler=list_reports,
+        server_id=running_server.server_id,
+    )
+
+    results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        tool_server_map={tool_name: "reports"},
+        tool_calls=[{"id": "call-1", "function": {"name": tool_name, "arguments": "{}"}}],
+        user_api_key_auth=None,
+    )
+    await drain_logging_tasks()
+
+    assert results[0]["result"] == "ran on the running server"
+    assert logged.server_ids == (running_server.server_id,)
+
+
+@pytest.mark.asyncio
 async def test_execute_tool_calls_threads_logging_obj_into_call_tool(monkeypatch):
     """The Responses-API MCP path must hand the request's litellm_logging_obj to
     global_mcp_server_manager.call_tool, otherwise pre_call_tool_check /
@@ -992,6 +1045,7 @@ async def test_execute_tool_calls_applies_post_call_hook_content(monkeypatch: py
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=result),
         guardrails_for_tool_call=MagicMock(return_value=()),
+        server_for_tool_call=MagicMock(return_value=None),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
@@ -1600,6 +1654,7 @@ async def test_execute_tool_calls_returns_proxy_result_without_logging(monkeypat
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=result),
         guardrails_for_tool_call=MagicMock(return_value=()),
+        server_for_tool_call=MagicMock(return_value=None),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
@@ -1635,6 +1690,7 @@ async def test_execute_tool_calls_passes_logging_details_to_proxy_hook(monkeypat
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=result),
         guardrails_for_tool_call=MagicMock(return_value=()),
+        server_for_tool_call=MagicMock(return_value=None),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
@@ -1679,6 +1735,7 @@ async def test_execute_tool_calls_continues_when_post_call_logging_fails(
         get_registry=MagicMock(return_value={}),
         call_tool=AsyncMock(return_value=result),
         guardrails_for_tool_call=MagicMock(return_value=()),
+        server_for_tool_call=MagicMock(return_value=None),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
