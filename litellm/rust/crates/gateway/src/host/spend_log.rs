@@ -31,6 +31,7 @@ use litellm_repositories::{
     OrganizationRepository, Project, ProjectRepository, Side, SignIn, Team, TeamMembership,
     TeamMembershipRepository, TeamRepository, User, UserRepository,
 };
+use litellm_spend_log_row::is_jwt_session_key;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -121,9 +122,15 @@ impl Rows {
         }
     }
 
-    /// The spend `counter`'s row holds, `None` without a row or when the read failed.
+    /// The spend `counter`'s row holds, `None` without a row or when the read failed. A JWT user's
+    /// session key names no key row, so none is read for it, as `SpendCounterReseed.from_db` reads
+    /// none.
     async fn find_spend(&self, counter: &SpendCounter) -> Option<f64> {
         let read = match counter {
+            SpendCounter::Key {
+                token,
+                window: None,
+            } if is_jwt_session_key(token) => return None,
             SpendCounter::Key {
                 token,
                 window: None,
@@ -503,17 +510,21 @@ mod tests {
 
     /// Every lifetime counter starts from the spend its row holds, through the spend log's host
     /// call and a spend reader's row read alike. A budget window, a counter whose row is gone and
-    /// one with no row at all start from nothing.
+    /// one with no row at all start from nothing, and so does a JWT user's session key, whatever
+    /// the key table holds under its name.
     #[rstest]
     #[tokio::test]
     async fn a_lifetime_counter_starts_from_the_spend_its_row_holds() {
         let held = Held::holding(TOKEN, json!({"spend": 1.5})).await;
+        held.key(TOKEN, json!({"token": "jwt-session-user", "spend": 9.5}))
+            .await;
         held.execute(ROWS).await;
         let rows = Arc::new(Rows::new(held.database()));
         let host = RustSpendLogHost::new(Some(rows.clone()), None);
         let key = Token::new(TOKEN).hash().as_str().to_owned();
         let counters = [
             format!("spend:key:{key}"),
+            "spend:key:jwt-session-user".to_owned(),
             "spend:team:team".to_owned(),
             "spend:user:user".to_owned(),
             "spend:team_member:user:team".to_owned(),
@@ -537,7 +548,9 @@ mod tests {
                 rows.find_spend(&member).await,
             ),
             (
-                json!([1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, null, null, null, null]),
+                json!([
+                    1.5, null, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, null, null, null, null
+                ]),
                 Some(4.5),
             )
         );

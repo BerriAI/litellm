@@ -901,7 +901,9 @@
         "filteredTitle": "没有匹配的智能体",
         "title": "暂无智能体",
         "filteredDescription": "调整搜索条件以查看更多智能体。",
-        "description": "添加智能体后，组织成员即可使用。"
+        "description": "添加智能体后，组织成员即可使用。",
+        "memberTitle": "此处未列出智能体",
+        "memberDescription": "要查看您的团队可以修改的智能体，请选择“提议修改”。"
       },
       "loading": "正在加载智能体…",
       "searchPlaceholder": "按名称、ID 或说明搜索智能体…",
@@ -3353,7 +3355,8 @@
         "skills": "技能",
         "skillsNote": "此处仅显示此密钥直接获得的技能，不包括通过访问组获得的技能。",
         "serverTools_one": "{{name}}，{{count}} 个工具",
-        "serverTools_other": "{{name}}，{{count}} 个工具"
+        "serverTools_other": "{{name}}，{{count}} 个工具",
+        "serverNoTools": "{{name}}，未允许任何工具"
       },
       "guardrails": {
         "title": "护栏",
@@ -3961,6 +3964,7 @@
       "group": "组",
       "tools_one": "个工具",
       "tools_other": "个工具",
+      "noToolsAllowed": "0 个工具（全部拒绝）",
       "toolset": "工具集",
       "empty": "未配置 MCP 服务器、访问组或工具集"
     },

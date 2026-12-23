@@ -881,6 +881,27 @@ def test_config_list_exposes_config_reload_interval(client, auth_as, mock_prisma
     assert entry["field_default_value"] == 30
 
 
+def test_config_list_offers_change_requests(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table: Final = _install_litellm_config(mock_prisma)
+    table.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response: Final = client.get("/config/list", params={"config_type": "general_settings"})
+
+    assert response.status_code == 200
+    entry: Final = {entry["field_name"]: entry for entry in response.json()}["enable_change_requests"]
+    assert (entry["field_type"], entry["field_default_value"]) == ("Boolean", False)
+
+
 @pytest.mark.parametrize(
     ("sent", "enabled"),
     ((True, True), (False, False), ("true", True), ("yes", True), (1, True), ("off", False)),

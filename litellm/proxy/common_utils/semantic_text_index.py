@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from fastapi import HTTPException
 from openai import OpenAIError
-from pydantic import ConfigDict
+from pydantic import ConfigDict, TypeAdapter
 
 from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
@@ -92,8 +92,22 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
     }
 
 
-def _without_tag_routing(metadata: dict[str, object]) -> dict[str, object]:  # mutable-ok: router mutates it
-    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: ()} if "tags" in metadata else metadata
+_TAGS: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
+
+
+def _with_only_constraint_tag_routing(
+    metadata: Mapping[str, object], tag_routing_prefix: str
+) -> dict[str, object]:  # mutable-ok: router mutates it
+    """Spend tags only label the call. The caller's `&tag` and `!tag` policy still limits where the text is sent."""
+    tags: Final = metadata.get("tags")
+    if not isinstance(tags, list):
+        return dict(metadata)
+    constraints: Final = tuple(
+        tag
+        for tag in _TAGS.validate_python(tags)
+        if isinstance(tag, str) and tag.removeprefix(tag_routing_prefix).startswith(("&", "!"))
+    )
+    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: constraints, "inherited_tags": constraints}
 
 
 def router_embedder(
@@ -112,7 +126,9 @@ def router_embedder(
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
-            "metadata": _without_tag_routing(embedding_spend_metadata(user_api_key_dict)),
+            "metadata": _with_only_constraint_tag_routing(
+                embedding_spend_metadata(user_api_key_dict), router.settings().tag_routing_prefix or ""
+            ),
         }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(

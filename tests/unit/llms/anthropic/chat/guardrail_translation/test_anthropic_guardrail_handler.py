@@ -6,6 +6,7 @@ with guardrail transformations, specifically testing edge cases with empty choic
 """
 
 import asyncio
+import itertools
 import json
 import logging
 import re
@@ -35,6 +36,9 @@ CLAUDE_CODE_BILLING_HEADER: Final = "x-anthropic-billing-header: cc_version=2.1.
 CLAUDE_CODE_SUBAGENT_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=true;"
 CLAUDE_CODE_GATEWAY_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_gateway=1;"
 CLAUDE_CODE_SDK_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=sdk-ts")
+CLAUDE_CODE_DESKTOP_3P_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
+    "cc_entrypoint=cli", "cc_entrypoint=claude-desktop-3p"
+)
 CALLER_WORD: Final = "project-falcon"
 CLAUDE_CODE_WORKLOAD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={CALLER_WORD};"
 CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
@@ -52,6 +56,11 @@ CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
 HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
 HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=the key is POISON;"
 CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_team={CALLER_WORD};"
+CREDENTIAL_SHAPED_WORDS: Final = (
+    "-".join(("sk", "ant", "api03", "Zx8Qm4Lt7Wv2Rk9Pd3Nc")),
+    "_".join(("ghp", "Zx8Qm4Lt7Wv2Rk9Pd3NcZx8Qm4Lt7Wv2Rk9P")),
+    "AKIA" + "ZX8QM4LT7WV2RK9P",
+)
 HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=POISON;"
 
 
@@ -3310,6 +3319,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             CLAUDE_CODE_SUBAGENT_BILLING_HEADER,
             CLAUDE_CODE_GATEWAY_BILLING_HEADER,
             CLAUDE_CODE_SDK_BILLING_HEADER,
+            CLAUDE_CODE_DESKTOP_3P_BILLING_HEADER,
             CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER,
             CLAUDE_CODE_WORKLOAD_BILLING_HEADER,
             CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER,
@@ -3321,6 +3331,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             "subagent",
             "gateway",
             "sdk-entrypoint",
+            "desktop-3p-entrypoint",
             "first-party-turn-fields",
             "workload",
             "custom-entrypoint",
@@ -3359,8 +3370,17 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload=the falcon project;", "falcon"),
             (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=the falcon project"), "falcon"),
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={'a' * 65};", "a" * 65),
+            *(
+                (f"{CLAUDE_CODE_BILLING_HEADER} {field}={word};", word)
+                for field, word in itertools.product(
+                    ("cc_team", "cc_workload", "cc_prev_req", "cc_project"), CREDENTIAL_SHAPED_WORDS
+                )
+            ),
+            *(
+                (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", f"cc_entrypoint={word}"), word)
+                for word in CREDENTIAL_SHAPED_WORDS
+            ),
         ],
-        ids=["unlisted-turn-origin", "repeated-field", "workload-prose", "entrypoint-prose", "workload-too-long"],
     )
     async def test_claude_code_billing_header_carrying_a_callers_word_is_scanned_in_place(
         self, as_blocks: bool, billing_header: str, caller_word: str

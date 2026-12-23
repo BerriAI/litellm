@@ -1254,7 +1254,7 @@ mod tests {
 
     fn jwt_call(entries: &mut CallState, deployment: &Arc<Deployment>, written: Option<&str>) {
         unary_success(entries, deployment);
-        entries.charged = to_charged(&jwt(Holder::User(jwt_user()), written));
+        entries.charged = to_charged(&jwt(Holder::User(jwt_user("u1")), written));
     }
 
     fn mapped_jwt_call(entries: &mut CallState, deployment: &Arc<Deployment>) {

@@ -21,6 +21,7 @@ use litellm_gateway_inference::{
 use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_python_compat::datetime::{IsoDateTime, UtcDateTime};
+use litellm_spend_log_row::jwt_session_key;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -60,7 +61,8 @@ pub enum Unwritable {
 
 /// Who `identity` is charged as: a key by the hash its row is stored under, its alias and its
 /// owner, the master key by Python's alias for it and the proxy admin, and a JWT by the user it
-/// names, as Python's `UserAPIKeyAuth` for a JWT holds no key, and a caller served while the
+/// names and that user's session key, as Python's `get_logged_api_key` gives a JWT that holds no
+/// key, and a JWT that names no user by no key, and a caller served while the
 /// database is unavailable by the key and user the auth core names it, each with the team, organization,
 /// project and end user it names. Only a stored row gives an alias. The spend,
 /// budget and metadata are what the proxy's `get_sanitized_user_information_from_key` logs of the
@@ -102,14 +104,14 @@ pub(super) fn to_charged(identity: &Authenticated<RustRows>) -> Charged {
             key.budget_reset_at().map(isoformat),
             Some(key.metadata().clone()),
         ),
-        Credential::Jwt { .. } => (
-            None,
-            None,
-            holder.user().map(|user| user.id().to_owned()),
-            None,
-            None,
-            None,
-        ),
+        Credential::Jwt { .. } => {
+            let user_id = holder.user().map(|user| user.id().to_owned());
+            let session_key = user_id
+                .as_deref()
+                .filter(|user_id| !user_id.is_empty())
+                .map(jwt_session_key);
+            (session_key, None, user_id, None, None, None)
+        }
     };
     let original_user_id = match credential {
         Credential::Jwt { jwt, .. } => jwt.original_user_id.clone(),
@@ -997,22 +999,49 @@ mod tests {
         }
     )]
     #[case::a_jwt_that_names_a_user(
-        jwt(Holder::User(jwt_user()), None),
+        jwt(Holder::User(jwt_user("u1")), None),
         Charged {
+            key_hash: Some("jwt-session-u1".to_owned()),
             user_id: Some("u1".to_owned()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_that_names_a_user_whose_id_has_two_dots(
+        jwt(Holder::User(jwt_user("jane.doe@example.com")), None),
+        Charged {
+            key_hash: Some("jwt-session-jane.doe@example.com".to_owned()),
+            user_id: Some("jane.doe@example.com".to_owned()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_that_names_a_user_with_an_empty_id(
+        jwt(Holder::User(jwt_user("")), None),
+        Charged {
+            user_id: Some(String::new()),
+            ..Charged::default()
+        }
+    )]
+    #[case::a_jwt_that_names_only_a_team(
+        jwt(Holder::Team(jwt_team()), None),
+        Charged {
+            team: Some(Label {
+                id: "t1".to_owned(),
+                alias: Some("team one".to_owned()),
+            }),
             ..Charged::default()
         }
     )]
     #[case::a_jwt_whose_user_belongs_to_its_team(
         jwt(
             Holder::Member {
-                user: jwt_user(),
+                user: jwt_user("u1"),
                 team: jwt_team(),
                 membership: None,
             },
             None,
         ),
         Charged {
+            key_hash: Some("jwt-session-u1".to_owned()),
             user_id: Some("u1".to_owned()),
             team: Some(Label {
                 id: "t1".to_owned(),
@@ -1035,8 +1064,9 @@ mod tests {
         #[case] written: Option<&str>,
     ) {
         assert_eq!(
-            to_charged(&jwt(Holder::User(jwt_user()), written)),
+            to_charged(&jwt(Holder::User(jwt_user("u1")), written)),
             Charged {
+                key_hash: Some("jwt-session-u1".to_owned()),
                 user_id: Some("u1".to_owned()),
                 original_user_id: written.map(str::to_owned),
                 ..Charged::default()

@@ -63,9 +63,9 @@ pub(crate) fn jwt(
     })
 }
 
-pub(crate) fn jwt_user() -> Named<UserRow> {
+pub(crate) fn jwt_user(user_id: &str) -> Named<UserRow> {
     Named::Stored(UserRow::from(UserRecord {
-        user_id: "u1".to_owned(),
+        user_id: user_id.to_owned(),
         ..UserRecord::default()
     }))
 }
