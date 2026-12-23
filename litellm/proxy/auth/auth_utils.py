@@ -847,7 +847,9 @@ def _opt_in_model_groups(
 _MAX_OPT_IN_FALLBACK_MODELS: Final = 100
 
 
-def _batch_members(models: tuple[str, ...]) -> tuple[str, ...]:
+def _batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ...]:
+    if not runs_as_batch:
+        return models
     return tuple(
         chain.from_iterable(
             tuple(member.strip() for member in model.split(",")) if "," in model else (model,) for model in models
@@ -912,8 +914,9 @@ def _resolve_opt_in_groups(
     served_models: tuple[str, ...] | None = None,
     unresolved: UnresolvedModel = "reads",
     aws_fields_reach_provider: bool = True,
+    runs_as_batch: bool = True,
 ) -> _OptInGroups:
-    requested: Final = _batch_members((model, *also_requested_models))
+    requested: Final = _batch_members((model, *also_requested_models), runs_as_batch)
     if len(frozenset(requested[1:])) > _MAX_OPT_IN_FALLBACK_MODELS:
         raise ValueError(
             f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
@@ -924,7 +927,7 @@ def _resolve_opt_in_groups(
         every
         if served_models is None
         else _distinct_opt_in_groups(
-            _opt_in_model_groups(_batch_members(served_models or ("",)), llm_router, team_id),
+            _opt_in_model_groups(_batch_members(served_models or ("",), runs_as_batch), llm_router, team_id),
             llm_router,
             team_id,
         )
@@ -1290,6 +1293,7 @@ def is_request_body_safe(
             served_models=served,
             unresolved=unresolved,
             aws_fields_reach_provider=aws_fields_reach_provider,
+            runs_as_batch="api_key" not in request_body and "api_base" not in request_body,
         )
     )
     _check_banned_params(

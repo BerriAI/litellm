@@ -5927,6 +5927,39 @@ def test_a_comma_separated_batch_counts_toward_the_opt_in_model_cap() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("batch_skipping_field", "value"), [("api_base", "https://caller.example.com/v1"), ("api_key", "sk-caller")]
+)
+@pytest.mark.parametrize("judged_after_key_lookup", [False, True])
+def test_a_model_group_named_with_a_comma_keeps_its_opt_in_when_the_body_skips_the_batch(
+    batch_skipping_field: str, value: str, judged_after_key_lookup: bool
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "haiku,us",
+                "litellm_params": {
+                    "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                    "aws_access_key_id": "AKIA-config",
+                    "aws_secret_access_key": "config-secret",
+                    "aws_region_name": "us-east-1",
+                    "configurable_clientside_auth_params": ["api_base", "aws_region_name"],
+                },
+            }
+        ]
+    )
+    assert (
+        is_request_body_safe(
+            request_body={"model": "haiku,us", batch_skipping_field: value, "aws_region_name": "us-west-2"},
+            general_settings={},
+            llm_router=router,
+            model="haiku,us",
+            served_models=("haiku,us",) if judged_after_key_lookup else None,
+        )
+        is True
+    )
+
+
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
 @pytest.mark.parametrize("route", [None, "/v1/rag/ingest"])
 def test_opted_in_aws_credentials_and_region_cannot_reference_the_proxys_secrets(param: str, route: str | None) -> None:
