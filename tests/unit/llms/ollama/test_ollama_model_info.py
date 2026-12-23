@@ -1414,18 +1414,30 @@ def test_runtime_model_info_reads_support_from_api_show_capabilities(
     assert {key: info.get(key) for key in expected_support} == expected_support
 
 
-def test_deployment_registered_without_cost_map_data_still_reads_api_show(
+def test_proxy_listing_reads_api_show_for_a_registered_deployment_while_calls_do_not(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
+    from litellm.proxy.auth.model_checks import deployment_model_info
+
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
     monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
-    monkeypatch.setitem(litellm.model_cost, "ollama_chat/registered-probe", {})
-    respx_mock.post("http://ollama-call.test:11434/api/show").respond(
-        200, json={"capabilities": ["completion", "tools"], "model_info": {}}
+    api_base: Final = "http://ollama-listing.test:11434"
+    litellm.Router(
+        model_list=[
+            {"model_name": "probe", "litellm_params": {"model": "ollama_chat/listing-probe", "api_base": api_base}}
+        ]
+    )
+    show: Final = respx_mock.post(f"{api_base}/api/show").respond(
+        200, json={"capabilities": ["completion", "tools", "vision"], "model_info": {"llm.context_length": 4096}}
     )
 
-    info: Final = OllamaModelInfo().get_model_info(
-        "ollama_chat/registered-probe", api_base="http://ollama-call.test:11434"
-    )
+    for_call: Final = litellm.utils.get_model_info_for_call("ollama_chat/listing-probe", None, api_base, None)
+    calls_before_listing: Final = show.call_count
+    listed: Final = [deployment_model_info("ollama_chat/listing-probe", {"api_base": api_base}) for _ in range(2)][-1]
 
-    assert info is not None and info.get("supports_function_calling") is True
+    assert (calls_before_listing, for_call.get("supports_vision"), show.call_count) == (0, None, 1)
+    assert {key: listed.get(key) for key in ("supports_function_calling", "supports_vision", "supports_reasoning")} == {
+        "supports_function_calling": True,
+        "supports_vision": True,
+        "supports_reasoning": False,
+    }

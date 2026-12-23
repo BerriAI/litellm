@@ -217,7 +217,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
     @staticmethod
-    def _is_static_ollama_model(model: str) -> bool:
+    def _is_static_ollama_model(model: str, *, with_data: bool = False) -> bool:
         from litellm import model_cost
 
         stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
@@ -227,7 +227,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "ollama/" + stripped_model,
             "ollama_chat/" + stripped_model,
         }
-        model_cost_keys: Final = {key.lower() for key in (*model_cost,) if model_cost[key]}
+        model_cost_keys: Final = {key.lower() for key in (*model_cost,) if not with_data or model_cost[key]}
         return any(name.lower() in model_cost_keys for name in potential_model_names)
 
     @staticmethod
@@ -334,6 +334,18 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_key: str | None = None,
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]] | None:
         if self._is_static_ollama_model(model):
+            return None
+        return self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+
+    def look_up_listed_deployment_model_info(
+        self,
+        model: str,
+        api_base: str | None = None,
+        api_key: str | None = None,
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]] | None:
+        """``look_up_model_info`` for a proxy listing. A router registers every deployment's model in the cost map,
+        so a row with no data does not count as a listed model here."""
+        if self._is_static_ollama_model(model, with_data=True):
             return None
         return self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
 

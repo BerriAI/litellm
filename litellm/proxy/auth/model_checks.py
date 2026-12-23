@@ -21,9 +21,11 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base, deployment_server
+from litellm.litellm_core_utils.model_cost_table import FailedLookup, VersionCached
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
+from litellm.llms.ollama.common_utils import OllamaModelInfo
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases, alias_map, dispatched_model
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
@@ -44,6 +46,7 @@ from litellm.utils import (
 )
 
 LLM_PROVIDER_PREFIXES: Final = frozenset(llm_provider.value for llm_provider in LlmProviders)
+_OLLAMA_PROVIDERS: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
 _PROVIDERS_WITH_ROUTES_THE_CATALOG_LOOKUP_CANNOT_PARSE: Final = frozenset(
     provider.value
     for provider in (
@@ -1120,11 +1123,30 @@ def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
     return _catalog_entry(model) or _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
 
 
+@VersionCached
+def _ollama_server_model_info(
+    model: str, api_base: str | None, api_key: str | None
+) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+    looked_up: Final = OllamaModelInfo().look_up_listed_deployment_model_info(model, api_base, api_key)
+    return MappingProxyType({}) if looked_up is None else looked_up
+
+
 def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
     if not looks_up_model_info_at_runtime(model, None):
         return litellm.get_model_info(model)
-    return with_batch_rates(get_model_info_for_call(model, None, *deployment_server(litellm_params)))
+    server: Final = deployment_server(litellm_params)
+    info: Final = with_batch_rates(get_model_info_for_call(model, None, *server))
+    if model.partition("/")[0] not in _OLLAMA_PROVIDERS:
+        return info
+    return {
+        **info,
+        **{
+            field: value
+            for field, value in _ollama_server_model_info(model, *server).items()
+            if info.get(field) is None
+        },
+    }
 
 
 def _get_wildcard_models(
