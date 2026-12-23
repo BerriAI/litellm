@@ -403,6 +403,7 @@ def test_only_a_second_thinking_retry_clears_every_block_and_only_the_final_one_
         request_data=copy.deepcopy(body),
         final_retry=final_retry,
         earlier_errors=earlier_errors,
+        caller_messages=_thinking_then_tool_turn(True, True),
     )
 
     assert (transformed["messages"], transformed.get("thinking")) == (

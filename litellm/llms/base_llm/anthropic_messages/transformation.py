@@ -284,22 +284,23 @@ class BaseAnthropicMessagesConfig(ABC):
         *,
         final_retry: bool = False,
         earlier_errors: Sequence[httpx.HTTPStatusError] = (),
+        caller_messages: Sequence[object] = (),
     ) -> dict[str, object]:
         """
         Mutates request_data in place when retrying after a recoverable HTTP error. The first rejected thinking block
         goes with the blocks before it on any attempt, since that retry stays out of the budget, and a thinking error
-        after that removes every thinking block, as a single retry used to. When that lands on the final retry and
-        removes the thinking the final turn opens with, thinking goes off too, since no retry is left for a provider
-        that requires it.
+        after that removes every thinking block, as a single retry used to. The final retry of any kind also turns
+        thinking off once LiteLLM has removed the thinking that opened the final turn of ``caller_messages``, since no
+        retry is left for a provider that requires it.
         """
         from litellm.llms.anthropic.common_utils import (
             drop_clear_thinking_edits,
-            final_turn_opens_with_thinking,
             is_anthropic_missing_leading_thinking_error,
             is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_binding_mismatch_after_a_thinking_strip,
             is_claude_strict_tools_rejection,
+            lost_the_thinking_that_opened_the_final_turn,
             messages_with_renamed_tool_use_ids,
             messages_without_invalid_thinking_blocks,
             strip_thinking_blocks_from_anthropic_messages_request_dict,
@@ -316,13 +317,8 @@ class BaseAnthropicMessagesConfig(ABC):
             e.response.status_code == 400 and is_anthropic_thinking_strip_error(e.response.text)
         )
         clears_every_block: Final = stripped_thinking_after(earlier_texts)
-        turns_thinking_off: Final = (
-            e.response.status_code == 400 and is_anthropic_missing_leading_thinking_error(e.response.text)
-        ) or (
-            final_retry
-            and rejected_thinking
-            and clears_every_block
-            and final_turn_opens_with_thinking(request_data.get("messages"))
+        turns_thinking_off: Final = e.response.status_code == 400 and is_anthropic_missing_leading_thinking_error(
+            e.response.text
         )
         if turns_thinking_off:
             drop_clear_thinking_edits(request_data)
@@ -353,6 +349,18 @@ class BaseAnthropicMessagesConfig(ABC):
         if without_strict is not None:
             warn_claude_strict_tools_dropped(without_strict.dropped_count)
             request_data["tools"] = list(without_strict.tools)  # rebind-ok: the retry loop re-signs this same dict
+        loses_leading_thinking_on_the_last_retry: Final = (
+            final_retry
+            and "thinking" in request_data
+            and lost_the_thinking_that_opened_the_final_turn(
+                caller_messages,
+                request_data.get("messages"),
+                after_a_thinking_strip=clears_every_block or rejected_thinking,
+            )
+        )
+        if loses_leading_thinking_on_the_last_retry:
+            drop_clear_thinking_edits(request_data)
+            strip_thinking_blocks_from_anthropic_messages_request_dict(request_data)
         return request_data
 
     def native_output_fallback_litellm_params(

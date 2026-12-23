@@ -3149,6 +3149,7 @@ class BaseLLMHTTPHandler:
                             + 2
                             == max_attempts,
                             earlier_errors=recovered_errors[:recovered_index],
+                            caller_messages=caller_messages,
                         )
                 else:
                     provider_config.transform_anthropic_messages_request_on_http_error(
@@ -3156,6 +3157,7 @@ class BaseLLMHTTPHandler:
                         request_data=request_body,
                         final_retry=counted_retries + 2 == max_attempts,
                         earlier_errors=recovered_errors,
+                        caller_messages=caller_messages,
                     )
                     recovered_errors = (*recovered_errors, e)
                 headers, signed_json_body = await run_off_loop_if_aws(

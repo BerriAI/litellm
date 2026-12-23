@@ -2375,7 +2375,7 @@ async def test_anthropic_post_retry_reserializes_mutated_body():
     http_client = Mock()
     http_client.post = AsyncMock(side_effect=[err_resp, ok_resp])
 
-    def _mutate(e, request_data, *, final_retry, earlier_errors):
+    def _mutate(e, request_data, *, final_retry, earlier_errors, caller_messages):
         request_data["messages"][0]["content"] = "MUTATED"
 
     provider_config = Mock()

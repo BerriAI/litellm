@@ -1049,6 +1049,61 @@ async def test_a_tool_turn_that_loses_its_opening_thinking_to_a_second_rejection
     ]
 
 
+def _opus_4_1_gateway_rejecting_ids_then_signatures_then_strict_tools(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    blocks: Final = tuple(
+        chain.from_iterable(message["content"] for message in body["messages"] if message["role"] == "assistant")
+    )
+    tool_use_ids: Final = tuple(block["id"] for block in blocks if block["type"] == "tool_use")
+    if any(":" in tool_use_id for tool_use_id in tool_use_ids):
+        return _anthropic_rejection(_TOOL_USE_ID_REJECTION)
+    rejection: Final = _anthropic_rejecting_the_first_bad_signature(request)
+    if rejection.status_code != 200:
+        return rejection
+    if any(tool.get("strict") for tool in body.get("tools", [])):
+        return _anthropic_rejection(_STRICT_TOOLS_REJECTION)
+    if "thinking" in body and body["messages"][-2]["content"][0]["type"] != "thinking":
+        return _anthropic_rejection(_MUST_START_WITH_THINKING_REJECTION)
+    return rejection
+
+
+@pytest.mark.asyncio
+async def test_a_tool_turn_that_needs_every_recovery_still_falls_back_to_thinking_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    history: Final = [
+        *_answered_turn(0, "bad"),
+        *_answered_turn(1, "bad"),
+        *_replayed_thinking_tool_round("functions.Bash:0", thinking=True),
+    ]
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=_opus_4_1_gateway_rejecting_ids_then_signatures_then_strict_tools
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=4096,
+            messages=history,
+            model="anthropic/claude-opus-4-1",
+            api_base="http://gateway.test",
+            api_key="<API_KEY>",
+            thinking=_THINKING_ON,
+            tools=[_bash_tool(strict=True)],
+            drop_params=True,
+        )
+
+    final_request: Final = json.loads(route.calls[-1].request.content)
+    assert (final_request["messages"], final_request.get("thinking"), final_request["tools"]) == (
+        [
+            *_answered_turn(0, None),
+            *_answered_turn(1, None),
+            *_replayed_thinking_tool_round("functions_Bash_0", thinking=False),
+        ],
+        None,
+        [_bash_tool(strict=False)],
+    )
+
+
 def _anthropic_rejecting_bad_signatures_then_strict_tools(request: httpx.Request) -> httpx.Response:
     rejection: Final = _anthropic_rejecting_the_first_bad_signature(request)
     tools: Final = json.loads(request.content).get("tools", [])

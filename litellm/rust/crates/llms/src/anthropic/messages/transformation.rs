@@ -326,21 +326,17 @@ pub fn transform_anthropic_messages_request_on_http_error(
     status: u16,
     error_text: &str,
     request_body: Value,
-    final_retry: bool,
-    thinking_stripped_by_an_earlier_retry: bool,
+    context: &MessagesTransformContext,
 ) -> RetriedRequest {
     let mut reasons = Vec::new();
+    let thinking_stripped_by_an_earlier_retry = context.thinking_stripped_by_an_earlier_retry;
     let unbound_by_the_strip = status == 400
         && thinking_stripped_by_an_earlier_retry
         && is_anthropic_thinking_binding_mismatch_error(error_text);
     let rejected_thinking =
         unbound_by_the_strip || (status == 400 && is_anthropic_thinking_strip_error(error_text));
-    let turns_thinking_off = (status == 400
-        && is_anthropic_missing_leading_thinking_error(error_text))
-        || (final_retry
-            && rejected_thinking
-            && thinking_stripped_by_an_earlier_retry
-            && raw_final_turn_opens_with_claude_thinking(request_body.get("messages")));
+    let turns_thinking_off =
+        status == 400 && is_anthropic_missing_leading_thinking_error(error_text);
     let mut body = if turns_thinking_off {
         reasons.push(RetryReason::ThinkingSignature);
         strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(
@@ -374,6 +370,18 @@ pub fn transform_anthropic_messages_request_on_http_error(
         });
         fields.insert("tools".to_owned(), Value::Array(without_strict.tools));
     }
+    let litellm_removed_the_opener = context.caller_final_turn_opens_with_unsigned_thinking
+        || ((thinking_stripped_by_an_earlier_retry || rejected_thinking)
+            && context.caller_final_turn_opens_with_thinking);
+    let loses_leading_thinking_on_the_last_retry = context.final_http_error_retry
+        && body.get("thinking").is_some()
+        && litellm_removed_the_opener
+        && !raw_final_turn_opens_with_claude_thinking(body.get("messages"));
+    let body = if loses_leading_thinking_on_the_last_retry {
+        strip_thinking_blocks_from_anthropic_messages_request(without_clear_thinking_edits(body))
+    } else {
+        body
+    };
     RetriedRequest {
         reasons,
         body,
@@ -393,8 +401,7 @@ pub fn retry_anthropic_messages_after_http_error(
                 status,
                 error_text,
                 request_body.clone(),
-                context.final_http_error_retry,
-                context.thinking_stripped_by_an_earlier_retry,
+                context,
             )
         },
     )
@@ -2630,8 +2637,10 @@ mod tests {
                     status,
                     error_text,
                     body.clone(),
-                    final_retry,
-                    false,
+                    &MessagesTransformContext {
+                        final_http_error_retry: final_retry,
+                        ..MessagesTransformContext::default()
+                    },
                 );
                 let expected = if stripped {
                     let body = if error_text.contains("must start with a thinking block") {
@@ -2757,7 +2766,10 @@ mod tests {
                     status, error_text, &body, &context,
                 );
                 let transformed = transform_anthropic_messages_request_on_http_error(
-                    status, error_text, body, false, false,
+                    status,
+                    error_text,
+                    body,
+                    &MessagesTransformContext::default(),
                 );
                 retried != case["retried"].as_bool().unwrap()
                     || transformed
@@ -2817,8 +2829,12 @@ mod tests {
             400,
             "messages.1.content.0: Invalid `signature` in `thinking` block",
             body,
-            final_retry,
-            thinking_stripped_by_an_earlier_retry,
+            &MessagesTransformContext {
+                final_http_error_retry: final_retry,
+                thinking_stripped_by_an_earlier_retry,
+                caller_final_turn_opens_with_thinking: true,
+                ..MessagesTransformContext::default()
+            },
         );
 
         assert_eq!(
@@ -2827,6 +2843,43 @@ mod tests {
                 retried.body.get("thinking").cloned()
             ),
             (thinking_then_tool_turn(false, kept_second), thinking_after)
+        );
+    }
+
+    #[rstest]
+    #[case::the_last_retry_turns_thinking_off(true, None)]
+    #[case::an_earlier_retry_keeps_it(false, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
+    fn a_strict_tools_retry_turns_thinking_off_on_the_last_attempt_once_the_tool_turn_lost_its_opener(
+        #[case] final_retry: bool,
+        #[case] thinking_after: Option<Value>,
+    ) {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "tools": [{"name": "a", "input_schema": {"type": "object"}, "strict": true}],
+            "messages": thinking_then_tool_turn(false, false),
+        });
+
+        let retried = transform_anthropic_messages_request_on_http_error(
+            400,
+            "Too many strict tools (21). The maximum is 20.",
+            body,
+            &MessagesTransformContext {
+                final_http_error_retry: final_retry,
+                thinking_stripped_by_an_earlier_retry: true,
+                caller_final_turn_opens_with_thinking: true,
+                ..MessagesTransformContext::default()
+            },
+        );
+
+        assert_eq!(
+            (
+                retried.body["tools"].clone(),
+                retried.body.get("thinking").cloned()
+            ),
+            (
+                json!([{"name": "a", "input_schema": {"type": "object"}}]),
+                thinking_after
+            )
         );
     }
 }
