@@ -345,16 +345,19 @@ def _messages_call_stays_native(kwargs: Mapping[str, object]) -> bool:
 
 
 def _anthropic_message_from_entry(entry: Mapping[str, object]) -> Mapping[str, object] | None:
+    try:
+        return _translated_anthropic_message(entry)
+    except ValueError:
+        return None
+
+
+def _translated_anthropic_message(entry: Mapping[str, object]) -> Mapping[str, object] | None:
     if entry.get("object") == "response":
         from litellm.llms.anthropic.messages.responses_adapters.transformation import (
             LiteLLMAnthropicToResponsesAPIAdapter,
         )
 
-        try:
-            response: Final = ResponsesAPIResponse.model_validate(entry)
-        except ValidationError:
-            return None
-        return LiteLLMAnthropicToResponsesAPIAdapter().translate_response(response)
+        return LiteLLMAnthropicToResponsesAPIAdapter().translate_response(ResponsesAPIResponse.model_validate(entry))
     if not _is_chat_completion_cached_dict(entry):
         return None
     from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
@@ -382,6 +385,15 @@ def _message_from_another_endpoints_entry(
     )
     stored: Final = {key: value for key, value in cached.items() if key in _STORED_ENTRY_FIELDS}
     return None if message is None else {**message, **stored}
+
+
+def _cannot_become_an_anthropic_message(cached_result: object) -> bool:
+    entry: Final = as_str_mapping(_without_stored_entry_fields(cached_result))
+    return (
+        entry is not None
+        and (entry.get("object") == "response" or _is_chat_completion_cached_dict(entry))
+        and _anthropic_message_from_entry(entry) is None
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1398,6 +1410,12 @@ class LLMCachingHandler:
             cached_result = await self._read_entry_that_fits(call_type, request_kwargs)
         if is_response_without_output(cached_result):
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
+            self._forget_worker_copy()
+            return None
+        if self.serves_messages_call and _cannot_become_an_anthropic_message(cached_result):
+            verbose_logger.debug(
+                "LiteLLM Cache: cached entry cannot become an Anthropic message, treating it as a miss"
+            )
             self._forget_worker_copy()
             return None
         if not _cached_entry_does_not_fit(call_type, cached_result):

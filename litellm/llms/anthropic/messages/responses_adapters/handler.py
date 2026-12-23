@@ -16,6 +16,7 @@ from typing_extensions import assert_never
 import litellm
 from litellm._internal_context import resent_on
 from litellm._logging import verbose_logger
+from litellm.caching.caching import with_caller_message_count
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
     routed_model_info,
@@ -1059,7 +1060,7 @@ class LiteLLMMessagesToResponsesAPIHandler:
                 speed=speed,
                 mcp_servers=mcp_servers,
                 container=container,
-                extra_kwargs=kwargs,
+                extra_kwargs={**kwargs, **with_caller_message_count(kwargs, len(messages))},
             )
 
         safeguards_evaluator: Final = request_safeguards_evaluator(kwargs, messages)
@@ -1183,7 +1184,7 @@ class LiteLLMMessagesToResponsesAPIHandler:
                 speed=speed,
                 mcp_servers=mcp_servers,
                 container=container,
-                extra_kwargs=kwargs,
+                extra_kwargs={**kwargs, **with_caller_message_count(kwargs, len(messages))},
             )
 
         tool_search_name: Final = native_tool_search_name(

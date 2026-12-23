@@ -653,6 +653,65 @@ async def test_a_cached_repeat_on_a_bridged_model_reads_the_cache_once(
     assert len(backend.keys_read) - reads_before_repeat == 1
 
 
+_TWO_TOOL_CALL_HISTORY: Final = [
+    {"role": "user", "content": "what is the weather in paris and rome?"},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "tool_use", "id": "toolu_paris", "name": "get_weather", "input": {"city": "paris"}},
+            {"type": "tool_use", "id": "toolu_rome", "name": "get_weather", "input": {"city": "rome"}},
+        ],
+    },
+    {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_paris", "content": "sunny"},
+            {"type": "tool_result", "tool_use_id": "toolu_rome", "content": "rainy"},
+        ],
+    },
+]
+_WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Current weather for a city",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}
+
+
+async def _bridged_tool_history_call(model_params: Mapping[str, object], cache_key: str) -> Mapping[str, object]:
+    response: Final = await handler.anthropic_messages(
+        **model_params,
+        max_tokens=16,
+        messages=_TWO_TOOL_CALL_HISTORY,
+        tools=[_WEATHER_TOOL],
+        cache_key=cache_key,
+    )
+    await _await_cache_writes()
+    return response
+
+
+@pytest.mark.parametrize("model_params, upstream_url, upstream_body", _BRIDGED_MODELS)
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_keyed_repeat_of_a_tool_history_within_max_messages_on_a_bridged_model_is_served_from_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    fresh: Final = await _bridged_tool_history_call(model_params, caller_cache_key)
+    repeat: Final = await _bridged_tool_history_call(model_params, caller_cache_key)
+
+    assert upstream.call_count == 1
+    assert repeat["content"] == fresh["content"]
+
+
 async def _bridged_stream_hidden_params(model_params: Mapping[str, object], cache_key: str) -> Mapping[str, object]:
     stream: Final = await handler.anthropic_messages(
         **model_params,
@@ -1008,6 +1067,103 @@ async def _sync_chat_call(cache_key: str) -> object:
         messages=[{"role": "user", "content": "which greek letter?"}],
         cache_key=cache_key,
     )
+
+
+_UNPARSEABLE_TOOL_CALL_CHAT_BODY: Final = {
+    **_CHAT_BODY,
+    "choices": [
+        {
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": paris}'},
+                    }
+                ],
+            },
+            "finish_reason": "tool_calls",
+        }
+    ],
+}
+
+
+async def _keyed_unparseable_chat_entry_on_an_exact_cache(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, cache_key: str
+) -> respx.Route:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    provider: Final = respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_UNPARSEABLE_TOOL_CALL_CHAT_BODY),
+            httpx.Response(200, json=dict(_CHAT_BODY)),
+        ]
+    )
+    await _chat_call(cache_key)
+    await _await_cache_writes()
+    return provider
+
+
+async def _near_unparseable_chat_entry_on_a_semantic_cache(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, cache_key: str
+) -> respx.Route:
+    near_entry: Final = {
+        "score": 0.99,
+        "payload": {
+            "litellm_cache_key": cache_key,
+            "text": "which greek letter?",
+            "response": json.dumps(_UNPARSEABLE_TOOL_CALL_CHAT_BODY),
+        },
+    }
+    _qdrant_semantic_cache(monkeypatch, respx_mock, search_results=[near_entry])
+    return respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(return_value=httpx.Response(200, json=dict(_CHAT_BODY)))
+
+
+@pytest.mark.parametrize(
+    "cache_an_unparseable_chat_entry",
+    [
+        pytest.param(_keyed_unparseable_chat_entry_on_an_exact_cache, id="exact-cache"),
+        pytest.param(_near_unparseable_chat_entry_on_a_semantic_cache, id="semantic-cache"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_a_bridged_messages_call_treats_a_chat_entry_with_unparseable_tool_arguments_as_a_miss(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    cache_an_unparseable_chat_entry: Callable[[pytest.MonkeyPatch, respx.MockRouter, str], Awaitable[respx.Route]],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider: Final = await cache_an_unparseable_chat_entry(monkeypatch, respx_mock, caller_cache_key)
+    provider_calls_before: Final = provider.call_count
+
+    response: Final = await _bridged_messages_call(_SELF_HOSTED_MODEL, caller_cache_key)
+
+    assert response["type"] == "message"
+    assert response["content"][0]["text"] == "ALPHA"
+    assert provider.call_count == provider_calls_before + 1
+
+
+@pytest.mark.usefixtures("local_cache")
+@pytest.mark.asyncio
+async def test_a_chat_call_still_serves_its_own_entry_with_unparseable_tool_arguments(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caller_cache_key: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider: Final = respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_UNPARSEABLE_TOOL_CALL_CHAT_BODY)
+    )
+    await _chat_call(caller_cache_key)
+    await _await_cache_writes()
+
+    repeat: Final = await _chat_call(caller_cache_key)
+
+    assert provider.call_count == 1
+    assert isinstance(repeat, litellm.ModelResponse)
+    assert repeat.choices[0].message.tool_calls[0].function.arguments == '{"city": paris}'
 
 
 @pytest.mark.parametrize(
