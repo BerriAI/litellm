@@ -28,7 +28,7 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, metadata_variable_name_for_route
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
@@ -656,15 +656,22 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
+        body: Final = _without_proxy_owned_metadata(line.body)
         params: Final = MappingProxyType(
             {
-                **_without_proxy_owned_metadata(line.body),
+                **body,
                 "model": run.model,
-                "metadata": self._row_metadata(run),
+                **self._proxy_metadata(run, body),
                 "disable_fallbacks": True,
             }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
+
+    def _proxy_metadata(self, run: _BatchRun, body: Mapping[str, object]) -> Mapping[str, Mapping[str, object]]:
+        if metadata_variable_name_for_route(run.endpoint) == "metadata":
+            return {"metadata": self._row_metadata(run)}
+        caller_fields: Final = as_str_mapping(body.get("litellm_metadata")) or {}
+        return {"litellm_metadata": {**caller_fields, **self._row_metadata(run)}}
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:
         method: Final[object] = getattr(self.llm_router, _ROUTER_METHODS[endpoint], None)

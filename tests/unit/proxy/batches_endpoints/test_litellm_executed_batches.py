@@ -11,12 +11,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import respx
 from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
 from openai.types.batch_request_counts import BatchRequestCounts
 
 import litellm
 from litellm.caching.caching import Cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.batches_endpoints import litellm_executed_batches
@@ -1097,6 +1100,88 @@ async def test_each_endpoint_awaits_only_its_router_method(
     assert kwargs["model"] == BATCH_MODEL
     assert kwargs["disable_fallbacks"] is True
     assert all(kwargs[key] == value for key, value in body.items())
+
+
+UPSTREAM_BASE: Final = "http://batch-upstream.invalid/v1"
+RESPONSES_REPLY: Final = MappingProxyType(
+    {
+        "id": "resp_row",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "model": "upstream-model",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_row",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+)
+
+
+class SuccessLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: asyncio.Queue[Mapping[str, object]] = asyncio.Queue()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.put_nowait(kwargs)
+
+
+@pytest.mark.parametrize(
+    ("row_metadata", "upstream_metadata"),
+    [({"metadata": {"order": "row-1"}}, {"order": "row-1"}), ({}, None)],
+    ids=["row-sets-metadata", "row-without-metadata"],
+)
+async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
+    row_metadata: Mapping[str, object],
+    upstream_metadata: Mapping[str, object] | None,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    success_log: Final = SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success_log])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": BATCH_MODEL,
+                "litellm_params": {"model": "hosted_vllm/upstream-model", "api_base": UPSTREAM_BASE, "api_key": "sk-up"},
+            }
+        ]
+    )
+    row: Final = {
+        "custom_id": "row-1",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "row-model", "input": "hi", "litellm_metadata": {"session_id": "session-1"}, **row_metadata},
+    }
+    harness: Final = make_runner(content=jsonl(row))
+    harness.router.aresponses.side_effect = router.aresponses
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{UPSTREAM_BASE}/responses").mock(
+            return_value=httpx.Response(200, json=dict(RESPONSES_REPLY))
+        )
+        _, finished = await harness.create_and_finish("/v1/responses")
+        logged: Final = await asyncio.wait_for(success_log.logged.get(), timeout=10)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    assert json.loads(route.calls.last.request.content).get("metadata") == upstream_metadata
+    logged_params: Final = as_str_mapping(logged["litellm_params"]) or {}
+    logged_metadata: Final = as_str_mapping(logged_params.get("metadata")) or {}
+    assert logged_metadata["user_api_key"] == LiteLLMProxyRequestSetup.get_logged_api_key(harness.user)
+    assert logged_metadata["user_api_key_alias"] == "alias-1"
+    assert logged_metadata["session_id"] == "session-1"
 
 
 async def test_cancel_unknown_batch_is_404() -> None:
