@@ -1,4 +1,9 @@
-use std::{collections::HashSet, iter, time::Duration};
+use std::{
+    collections::HashSet,
+    iter,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{
@@ -24,6 +29,79 @@ const STALE_CACHE_KEY_PREFIX: &str = "litellm_stale_";
 const STALE_WRITTEN_AT_CACHE_KEY_PREFIX: &str = "litellm_stale_written_at_";
 const UNREACHABLE_CACHE_KEY_PREFIX: &str = "litellm_jwks_unreachable_";
 const OIDC_DISCOVERY_PATH: &str = ".well-known/openid-configuration";
+/// Aggregate pre-authentication bounds on uncached wildcard AWS STS discovery/JWKS fetches so
+/// anonymous callers rotating valid-syntax `iss` labels cannot crowd out the shared HTTP client.
+const MAX_CONCURRENT_WILDCARD_DISCOVERY: usize = 8;
+const MAX_WILDCARD_DISCOVERY_PER_WINDOW: usize = 60;
+const WILDCARD_DISCOVERY_WINDOW_SECS: i64 = 60;
+
+static WILDCARD_DISCOVERY_LIMITER: LazyLock<WildcardDiscoveryLimiter> = LazyLock::new(|| {
+    WildcardDiscoveryLimiter::new(
+        MAX_CONCURRENT_WILDCARD_DISCOVERY,
+        MAX_WILDCARD_DISCOVERY_PER_WINDOW,
+    )
+});
+
+struct WildcardDiscoveryState {
+    in_flight: usize,
+    window_start_secs: Option<i64>,
+    window_count: usize,
+}
+
+/// Process-wide concurrency and rate limiter for uncached wildcard OIDC discovery/JWKS fetches.
+struct WildcardDiscoveryLimiter {
+    max_concurrent: usize,
+    max_per_window: usize,
+    state: Mutex<WildcardDiscoveryState>,
+}
+
+struct WildcardDiscoveryPermit<'a>(&'a WildcardDiscoveryLimiter);
+
+impl Drop for WildcardDiscoveryPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.in_flight = state.in_flight.saturating_sub(1);
+    }
+}
+
+impl WildcardDiscoveryLimiter {
+    fn new(max_concurrent: usize, max_per_window: usize) -> Self {
+        Self {
+            max_concurrent,
+            max_per_window,
+            state: Mutex::new(WildcardDiscoveryState {
+                in_flight: 0,
+                window_start_secs: None,
+                window_count: 0,
+            }),
+        }
+    }
+
+    fn try_acquire(&self, now: Timestamp) -> Option<WildcardDiscoveryPermit<'_>> {
+        let now_secs = now.as_second();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let expired = state
+            .window_start_secs
+            .is_none_or(|start| now_secs.saturating_sub(start) >= WILDCARD_DISCOVERY_WINDOW_SECS);
+        if expired {
+            state.window_start_secs = Some(now_secs);
+            state.window_count = 0;
+        }
+        if state.in_flight >= self.max_concurrent || state.window_count >= self.max_per_window {
+            return None;
+        }
+        state.in_flight += 1;
+        state.window_count += 1;
+        Some(WildcardDiscoveryPermit(self))
+    }
+}
 /// JWT-SVID 2.1: RS, ES and PS. ES512 is absent only because `verifier` cannot check it.
 const JWT_SVID_ALGORITHMS: [Algorithm; 8] = [
     Algorithm::RS256,
@@ -457,6 +535,9 @@ async fn issuer_key(
         usable,
         settings,
         now,
+        issuer
+            .is_aws_sts_wildcard()
+            .then_some(&*WILDCARD_DISCOVERY_LIMITER),
     )
     .await
 }
@@ -493,7 +574,7 @@ async fn global_key(
         return Ok(Err(KeyFailure::MissingUrl));
     }
     for url in &urls {
-        match key_from_jwks_url(host, url, kid, any_key, settings, now).await? {
+        match key_from_jwks_url(host, url, kid, any_key, settings, now, None).await? {
             Err(KeyFailure::NoMatch { .. }) => continue,
             found => return Ok(found),
         }
@@ -512,11 +593,19 @@ async fn key_from_jwks_url(
     usable: fn(&Map<String, Value>) -> bool,
     settings: &JwtSettings,
     now: Timestamp,
+    discovery_limiter: Option<&WildcardDiscoveryLimiter>,
 ) -> Lookup<Map<String, Value>> {
     let jwks_url = if url.contains(OIDC_DISCOVERY_PATH) {
         let cache_key = format!("litellm_oidc_discovery_{url}");
-        match cached_with_stale_fallback(host, &cache_key, Source::Discovery(url), settings, now)
-            .await?
+        match cached_with_stale_fallback(
+            host,
+            &cache_key,
+            Source::Discovery(url),
+            settings,
+            now,
+            discovery_limiter,
+        )
+        .await?
         {
             Ok(jwks_uri) => value::display(&jwks_uri),
             Err(failure) => return Ok(Err(failure)),
@@ -525,13 +614,19 @@ async fn key_from_jwks_url(
         url.to_owned()
     };
     let cache_key = format!("litellm_jwt_auth_keys_{jwks_url}");
-    let keys =
-        match cached_with_stale_fallback(host, &cache_key, Source::Jwks(&jwks_url), settings, now)
-            .await?
-        {
-            Ok(keys) => keys,
-            Err(failure) => return Ok(Err(failure)),
-        };
+    let keys = match cached_with_stale_fallback(
+        host,
+        &cache_key,
+        Source::Jwks(&jwks_url),
+        settings,
+        now,
+        discovery_limiter,
+    )
+    .await?
+    {
+        Ok(keys) => keys,
+        Err(failure) => return Ok(Err(failure)),
+    };
     Ok(parse_keys(&keys, kid, usable)
         .cloned()
         .ok_or_else(|| KeyFailure::NoMatch {
@@ -580,6 +675,7 @@ async fn cached_with_stale_fallback(
     source: Source<'_>,
     settings: &JwtSettings,
     now: Timestamp,
+    discovery_limiter: Option<&WildcardDiscoveryLimiter>,
 ) -> Lookup<Value> {
     if let Some(cached) = host.cached_document(cache_key).await? {
         return Ok(Ok(cached));
@@ -588,7 +684,16 @@ async fn cached_with_stale_fallback(
         settings.config.public_key_ttl,
         settings.config.public_key_stale_ttl,
     );
-    let error = match refresh_or_record_outage(host, cache_key, source, ttl, stale_ttl, now).await?
+    let error = match refresh_or_record_outage(
+        host,
+        cache_key,
+        source,
+        ttl,
+        stale_ttl,
+        now,
+        discovery_limiter,
+    )
+    .await?
     {
         Err(KeyFailure::Unreachable { error }) => error,
         refreshed => return Ok(refreshed),
@@ -621,6 +726,7 @@ async fn refresh_or_record_outage(
     ttl: f64,
     stale_ttl: f64,
     now: Timestamp,
+    discovery_limiter: Option<&WildcardDiscoveryLimiter>,
 ) -> Lookup<Value> {
     let unreachable_key = format!("{UNREACHABLE_CACHE_KEY_PREFIX}{cache_key}");
     if let Some(recent_failure) = host.cached_document(&unreachable_key).await? {
@@ -628,6 +734,17 @@ async fn refresh_or_record_outage(
             error: value::display(&recent_failure),
         }));
     }
+    let _permit = match discovery_limiter {
+        Some(limiter) => match limiter.try_acquire(now) {
+            Some(permit) => Some(permit),
+            None => {
+                return Ok(Err(KeyFailure::Unreachable {
+                    error: "Wildcard AWS STS discovery rate limit exceeded".to_owned(),
+                }));
+            }
+        },
+        None => None,
+    };
     let refreshed = match refresh(host, source).await? {
         Ok(refreshed) => refreshed,
         Err(KeyFailure::Unreachable { error }) => {
@@ -3147,5 +3264,97 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
             managed_issuer_is_trusted(&Value::String(issuer.to_owned()), &settings),
             trusted
         );
+    }
+
+    #[rstest]
+    fn wildcard_discovery_limiter_bounds_concurrency_and_window_rate() {
+        let limiter = WildcardDiscoveryLimiter::new(1, 2);
+
+        let first = limiter.try_acquire(AT);
+        assert!(first.is_some());
+        // Concurrency cap blocks a second concurrent acquisition until the first permit drops.
+        assert!(limiter.try_acquire(AT).is_none());
+        drop(first);
+
+        let second = limiter.try_acquire(AT);
+        assert!(second.is_some());
+        drop(second);
+
+        // Window budget (2) is now exhausted until 60 seconds elapse.
+        assert!(limiter.try_acquire(AT).is_none());
+        let after_window = AT
+            .checked_add(SignedDuration::from_secs(WILDCARD_DISCOVERY_WINDOW_SECS))
+            .unwrap();
+        assert!(limiter.try_acquire(after_window).is_some());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn wildcard_discovery_limiter_blocks_uncached_fetches_without_blocking_cached_issuers() {
+        let settings = aws_sts_settings();
+        let cached_issuer = "https://acct-cached.tokens.sts.global.api.aws";
+        let cached_discovery = format!("{cached_issuer}/.well-known/openid-configuration");
+        let cached_jwks = format!("{cached_issuer}/.well-known/jwks.json");
+        let uncached_discovery =
+            "https://acct-flood.tokens.sts.global.api.aws/.well-known/openid-configuration";
+        let host = host(&[
+            (
+                cached_discovery.as_str(),
+                Some(json!({"jwks_uri": cached_jwks})),
+            ),
+            (cached_jwks.as_str(), jwks(&[ec_jwk("aws-k1")])),
+            (
+                uncached_discovery,
+                Some(json!({"jwks_uri": "https://acct-flood.tokens.sts.global.api.aws/jwks.json"})),
+            ),
+        ]);
+
+        // Warm the cache for `cached_issuer` (2 uncached fetches: discovery + JWKS).
+        let limiter = WildcardDiscoveryLimiter::new(2, 2);
+        let warm = key_from_jwks_url(
+            &host,
+            &cached_discovery,
+            Some("aws-k1"),
+            any_key,
+            &settings,
+            AT,
+            Some(&limiter),
+        )
+        .await
+        .unwrap();
+        assert!(warm.is_ok());
+
+        // Limiter budget is now exhausted: a new uncached wildcard issuer fails closed with zero fetches.
+        let fetches_before = fetches(&host).len();
+        let blocked = key_from_jwks_url(
+            &host,
+            uncached_discovery,
+            Some("aws-k1"),
+            any_key,
+            &settings,
+            AT,
+            Some(&limiter),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            blocked,
+            Err(KeyFailure::Unreachable { ref error }) if error.contains("rate limit")
+        ));
+        assert_eq!(fetches(&host).len(), fetches_before);
+
+        // Already-cached wildcard issuer continues to verify from cache despite the exhausted limiter.
+        let still_cached = key_from_jwks_url(
+            &host,
+            &cached_discovery,
+            Some("aws-k1"),
+            any_key,
+            &settings,
+            AT,
+            Some(&limiter),
+        )
+        .await
+        .unwrap();
+        assert!(still_cached.is_ok());
     }
 }
