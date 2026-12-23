@@ -3,20 +3,6 @@
     {
       "name": "github",
       "title": "GitHub",
-      "description": "Manage repos, issues, PRs, and workflows through natural language",
-      "icon_url": "https://cdn.simpleicons.org/github",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.github%2Fgithub-mcp-server",
-      "transport": "http",
-      "url": "https://api.githubcopilot.com/mcp/",
-      "env_vars": [
-        {"name": "GITHUB_PERSONAL_ACCESS_TOKEN", "description": "GitHub Personal Access Token", "secret": true}
-      ]
-    },
-    {
-      "name": "github",
-      "preview": true,
-      "title": "GitHub",
       "description": "Work with repositories, issues, and pull requests.",
       "icon_url": "/ui/assets/logos/github.svg",
       "category": "Developer Tools",
@@ -31,20 +17,6 @@
       "name": "gitlab",
       "title": "GitLab",
       "description": "Official GitLab MCP Server for project and repository management",
-      "icon_url": "https://cdn.simpleicons.org/gitlab",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.gitlab%2Fmcp",
-      "transport": "http",
-      "url": "https://gitlab.com/api/v4/mcp",
-      "env_vars": [
-        {"name": "GITLAB_PERSONAL_ACCESS_TOKEN", "description": "GitLab Personal Access Token", "secret": true}
-      ]
-    },
-    {
-      "name": "gitlab",
-      "preview": true,
-      "title": "GitLab",
-      "description": "Official GitLab MCP Server for project and repository management",
       "icon_url": "/ui/assets/logos/gitlab.svg",
       "category": "Developer Tools",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/com.gitlab%2Fmcp",
@@ -57,19 +29,6 @@
       "name": "atlassian",
       "title": "Atlassian (Jira & Confluence)",
       "description": "Jira issues, Confluence pages, and Atlassian product integration",
-      "icon_url": "https://cdn.simpleicons.org/atlassian",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.atlassian%2Fatlassian-mcp-server",
-      "transport": "http",
-      "url": "https://mcp.atlassian.com/v1/mcp",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "atlassian",
-      "preview": true,
-      "title": "Atlassian (Jira & Confluence)",
-      "description": "Jira issues, Confluence pages, and Atlassian product integration",
       "icon_url": "/ui/assets/logos/mcp/atlassian.svg",
       "category": "Developer Tools",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/com.atlassian%2Fatlassian-mcp-server",
@@ -80,19 +39,6 @@
     },
     {
       "name": "linear",
-      "title": "Linear",
-      "description": "Issue tracking, project management, and team workflow automation",
-      "icon_url": "https://cdn.simpleicons.org/linear",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/app.linear%2Flinear",
-      "transport": "http",
-      "url": "https://mcp.linear.app/mcp",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "linear",
-      "preview": true,
       "title": "Linear",
       "description": "Track issues and projects in Linear.",
       "icon_url": "/ui/assets/logos/linear.svg",
@@ -107,21 +53,6 @@
       "name": "sentry",
       "title": "Sentry",
       "description": "Error monitoring, issue tracking, and debugging for AI assistants",
-      "icon_url": "https://cdn.simpleicons.org/sentry",
-      "category": "Developer Tools",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.getsentry%2Fsentry-mcp",
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@sentry/mcp-server"],
-      "env_vars": [
-        {"name": "SENTRY_ACCESS_TOKEN", "description": "Sentry Access Token", "secret": true}
-      ]
-    },
-    {
-      "name": "sentry",
-      "preview": true,
-      "title": "Sentry",
-      "description": "Error monitoring, issue tracking, and debugging for AI assistants",
       "icon_url": "/ui/assets/logos/sentry.svg",
       "category": "Developer Tools",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.getsentry%2Fsentry-mcp",
@@ -131,22 +62,6 @@
     },
     {
       "name": "slack",
-      "title": "Slack",
-      "description": "Channel management, messaging, and Slack workspace integration",
-      "icon_url": "/ui/assets/logos/slack.svg",
-      "category": "Communication",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-slack"],
-      "env_vars": [
-        {"name": "SLACK_BOT_TOKEN", "description": "Slack Bot User OAuth Token", "secret": true},
-        {"name": "SLACK_TEAM_ID", "description": "Slack Team/Workspace ID", "secret": false}
-      ]
-    },
-    {
-      "name": "slack",
-      "preview": true,
       "title": "Slack",
       "description": "Connect an internal or Marketplace Slack app to your workspace",
       "icon_url": "/ui/assets/logos/slack.svg",
@@ -264,19 +179,6 @@
       "name": "notion",
       "title": "Notion",
       "description": "Official Notion MCP server for pages and databases",
-      "icon_url": "https://cdn.simpleicons.org/notion",
-      "category": "Productivity",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.notion%2Fmcp",
-      "transport": "http",
-      "url": "https://mcp.notion.com/mcp",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "notion",
-      "preview": true,
-      "title": "Notion",
-      "description": "Official Notion MCP server for pages and databases",
       "icon_url": "/ui/assets/logos/notion.svg",
       "category": "Productivity",
       "registry_url": "https://registry.modelcontextprotocol.io/servers/com.notion%2Fmcp",
@@ -287,18 +189,6 @@
     },
     {
       "name": "granola",
-      "title": "Granola",
-      "description": "Search meeting notes and transcripts in Granola",
-      "icon_url": "https://www.granola.ai/favicon/favicon.svg",
-      "category": "Productivity",
-      "transport": "http",
-      "url": "https://mcp.granola.ai/mcp",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "granola",
-      "preview": true,
       "title": "Granola",
       "description": "Search meeting notes and transcripts in Granola",
       "icon_url": "/ui/assets/logos/mcp/granola.svg",
@@ -312,18 +202,6 @@
       "name": "attio",
       "title": "Attio",
       "description": "Read and update CRM records, lists, notes, and tasks in Attio",
-      "icon_url": "https://attio.com/favicon.ico",
-      "category": "Productivity",
-      "transport": "http",
-      "url": "https://mcp.attio.com/mcp",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "attio",
-      "preview": true,
-      "title": "Attio",
-      "description": "Read and update CRM records, lists, notes, and tasks in Attio",
       "icon_url": "/ui/assets/logos/mcp/attio.svg",
       "category": "Productivity",
       "transport": "http",
@@ -335,18 +213,6 @@
       "name": "pylon",
       "title": "Pylon",
       "description": "Search and update customer support issues, accounts, and contacts in Pylon",
-      "icon_url": "https://cdn.prod.website-files.com/6a2c6d7ab6674379553c0824/6a2c722c1b6ec8316309587e_webclip.png",
-      "category": "Productivity",
-      "transport": "http",
-      "url": "https://mcp.usepylon.com/",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "pylon",
-      "preview": true,
-      "title": "Pylon",
-      "description": "Search and update customer support issues, accounts, and contacts in Pylon",
       "icon_url": "/ui/assets/logos/mcp/pylon.svg",
       "category": "Productivity",
       "transport": "http",
@@ -356,18 +222,6 @@
     },
     {
       "name": "google_drive",
-      "title": "Google Drive",
-      "description": "Search and access files in Google Drive",
-      "icon_url": "https://cdn.simpleicons.org/googledrive",
-      "category": "Productivity",
-      "registry_url": null,
-      "transport": "http",
-      "url": "https://drivemcp.googleapis.com/mcp/v1",
-      "env_vars": []
-    },
-    {
-      "name": "google_drive",
-      "preview": true,
       "title": "Google Drive",
       "description": "Search and access files in Google Drive",
       "icon_url": "/ui/assets/logos/google_drive.svg",
@@ -383,22 +237,6 @@
       "name": "google_calendar",
       "title": "Google Calendar",
       "description": "Manage events and calendars in Google Calendar",
-      "icon_url": "https://cdn.simpleicons.org/googlecalendar",
-      "category": "Productivity",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-google-calendar"],
-      "env_vars": [
-        {"name": "GOOGLE_CLIENT_ID", "description": "Google OAuth Client ID", "secret": false},
-        {"name": "GOOGLE_CLIENT_SECRET", "description": "Google OAuth Client Secret", "secret": true}
-      ]
-    },
-    {
-      "name": "google_calendar",
-      "preview": true,
-      "title": "Google Calendar",
-      "description": "Manage events and calendars in Google Calendar",
       "icon_url": "/ui/assets/logos/mcp/google_calendar.svg",
       "category": "Google Workspace",
       "registry_url": null,
@@ -410,18 +248,6 @@
     },
     {
       "name": "microsoft_365",
-      "title": "Microsoft 365 (Graph)",
-      "description": "Outlook mail and calendar, OneDrive and SharePoint files, and Teams through Microsoft Graph, with each user's own Entra ID sign-in. Self-hosted: run ms-365-mcp-server next to the proxy and point the URL at it",
-      "icon_url": "/ui/assets/logos/microsoft_365.svg",
-      "category": "Productivity",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.Softeria%2Fms-365-mcp-server",
-      "transport": "http",
-      "url": "http://localhost:3000/mcp",
-      "env_vars": []
-    },
-    {
-      "name": "microsoft_365",
-      "preview": true,
       "title": "Microsoft 365 (Graph)",
       "description": "Outlook mail and calendar, OneDrive and SharePoint files, and Teams through Microsoft Graph, with each user's own Entra ID sign-in. Self-hosted: run ms-365-mcp-server next to the proxy and point the URL at it",
       "icon_url": "/ui/assets/logos/microsoft_365.svg",
@@ -469,37 +295,11 @@
       "registry_url": "https://registry.modelcontextprotocol.io/servers/ai.exa%2Fexa",
       "transport": "http",
       "url": "https://mcp.exa.ai/mcp",
-      "env_vars": [
-        {"name": "EXA_API_KEY", "description": "Exa API Key", "secret": true}
-      ]
-    },
-    {
-      "name": "exa",
-      "preview": true,
-      "title": "Exa",
-      "description": "Fast, intelligent web search and web crawling",
-      "icon_url": "/ui/assets/logos/exa_ai.png",
-      "category": "Search",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/ai.exa%2Fexa",
-      "transport": "http",
-      "url": "https://mcp.exa.ai/mcp",
       "env_vars": [],
       "auth_type": "none"
     },
     {
       "name": "parallel_search",
-      "title": "Parallel Search",
-      "description": "AI-optimized web search and extraction for agents",
-      "icon_url": "https://assets.parallel.ai/dark-parallel-avatar-270.png",
-      "category": "Search",
-      "registry_url": null,
-      "transport": "http",
-      "url": "https://mcp.parallel.ai/mcp",
-      "env_vars": []
-    },
-    {
-      "name": "parallel_search",
-      "preview": true,
       "title": "Parallel Search",
       "description": "AI-optimized web search and extraction for agents",
       "icon_url": "/ui/assets/logos/mcp/parallel_search.svg",
@@ -512,21 +312,6 @@
     },
     {
       "name": "tavily",
-      "title": "Tavily",
-      "description": "AI-optimized search engine for research and retrieval",
-      "icon_url": "/ui/assets/logos/tavily.png",
-      "category": "Search",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-tavily"],
-      "env_vars": [
-        {"name": "TAVILY_API_KEY", "description": "Tavily API Key", "secret": true}
-      ]
-    },
-    {
-      "name": "tavily",
-      "preview": true,
       "title": "Tavily",
       "description": "AI-optimized search engine for research and retrieval",
       "icon_url": "/ui/assets/logos/tavily.png",
@@ -579,23 +364,6 @@
     {
       "name": "aws",
       "title": "AWS",
-      "description": "Interact with Amazon Web Services resources and APIs",
-      "icon_url": "/ui/assets/logos/aws.svg",
-      "category": "Cloud",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-aws"],
-      "env_vars": [
-        {"name": "AWS_ACCESS_KEY_ID", "description": "AWS Access Key ID", "secret": true},
-        {"name": "AWS_SECRET_ACCESS_KEY", "description": "AWS Secret Access Key", "secret": true},
-        {"name": "AWS_REGION", "description": "AWS Region (e.g., us-east-1)", "secret": false}
-      ]
-    },
-    {
-      "name": "aws",
-      "preview": true,
-      "title": "AWS",
       "description": "Work with AWS resources. AWS allows sign-in only from a gateway on localhost, so use AWS SigV4 anywhere else.",
       "icon_url": "/ui/assets/logos/aws.svg",
       "category": "Cloud",
@@ -608,18 +376,6 @@
     },
     {
       "name": "cloudflare",
-      "title": "Cloudflare",
-      "description": "Manage Cloudflare Workers, KV, R2, D1, and more",
-      "icon_url": "https://cdn.simpleicons.org/cloudflare",
-      "category": "Cloud",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.cloudflare.mcp%2Fmcp",
-      "transport": "sse",
-      "url": "https://bindings.mcp.cloudflare.com/sse",
-      "env_vars": []
-    },
-    {
-      "name": "cloudflare",
-      "preview": true,
       "title": "Cloudflare",
       "description": "Manage Cloudflare Workers, KV, R2, D1, and more",
       "icon_url": "/ui/assets/logos/cloudflare.svg",
@@ -656,19 +412,6 @@
     },
     {
       "name": "stripe",
-      "title": "Stripe",
-      "description": "Manage payments, customers, and subscriptions via Stripe",
-      "icon_url": "https://cdn.simpleicons.org/stripe",
-      "category": "Finance",
-      "registry_url": "https://registry.modelcontextprotocol.io/servers/com.stripe%2Fmcp",
-      "transport": "http",
-      "url": "https://mcp.stripe.com",
-      "auth_type": "oauth2",
-      "env_vars": []
-    },
-    {
-      "name": "stripe",
-      "preview": true,
       "title": "Stripe",
       "description": "Manage payments, customers, and subscriptions via Stripe",
       "icon_url": "/ui/assets/logos/stripe.svg",
@@ -713,22 +456,6 @@
       "name": "supabase",
       "title": "Supabase",
       "description": "Manage Supabase projects, databases, and storage",
-      "icon_url": "https://cdn.simpleicons.org/supabase",
-      "category": "Databases",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@anthropic/mcp-server-supabase"],
-      "env_vars": [
-        {"name": "SUPABASE_URL", "description": "Supabase Project URL", "secret": false},
-        {"name": "SUPABASE_SERVICE_ROLE_KEY", "description": "Supabase Service Role Key", "secret": true}
-      ]
-    },
-    {
-      "name": "supabase",
-      "preview": true,
-      "title": "Supabase",
-      "description": "Manage Supabase projects, databases, and storage",
       "icon_url": "/ui/assets/logos/mcp/supabase.svg",
       "category": "Databases",
       "registry_url": null,
@@ -739,7 +466,6 @@
     },
     {
       "name": "microsoft_learn",
-      "preview": true,
       "title": "Microsoft Learn",
       "description": "Search Microsoft documentation and read code samples.",
       "icon_url": "/ui/assets/logos/mcp/microsoft_learn.svg",
@@ -751,7 +477,6 @@
     },
     {
       "name": "aws_knowledge",
-      "preview": true,
       "title": "AWS Knowledge",
       "description": "Search AWS documentation and check regional availability.",
       "icon_url": "/ui/assets/logos/aws.svg",
@@ -763,7 +488,6 @@
     },
     {
       "name": "hugging_face",
-      "preview": true,
       "title": "Hugging Face Hub",
       "description": "Inspect public model and dataset repositories.",
       "icon_url": "/ui/assets/logos/huggingface.svg",
@@ -775,7 +499,6 @@
     },
     {
       "name": "deepwiki",
-      "preview": true,
       "title": "DeepWiki",
       "description": "Read documentation for public GitHub repositories.",
       "icon_url": "/ui/assets/logos/mcp/deepwiki.svg",
@@ -787,7 +510,6 @@
     },
     {
       "name": "context7",
-      "preview": true,
       "title": "Context7",
       "description": "Look up library documentation and examples.",
       "icon_url": "/ui/assets/logos/mcp/context7.svg",
@@ -799,7 +521,6 @@
     },
     {
       "name": "gmail",
-      "preview": true,
       "title": "Gmail",
       "description": "Search mail, read threads, and draft messages in Gmail",
       "icon_url": "/ui/assets/logos/gmail.svg",
@@ -812,7 +533,6 @@
     },
     {
       "name": "google_docs",
-      "preview": true,
       "title": "Google Docs",
       "description": "Read and edit documents in Google Docs",
       "icon_url": "/ui/assets/logos/mcp/googledocs.svg",
@@ -825,7 +545,6 @@
     },
     {
       "name": "google_sheets",
-      "preview": true,
       "title": "Google Sheets",
       "description": "Read and edit spreadsheets in Google Sheets",
       "icon_url": "/ui/assets/logos/mcp/googlesheets.svg",
@@ -838,7 +557,6 @@
     },
     {
       "name": "google_slides",
-      "preview": true,
       "title": "Google Slides",
       "description": "Read and edit presentations in Google Slides",
       "icon_url": "/ui/assets/logos/mcp/googleslides.svg",
@@ -851,7 +569,6 @@
     },
     {
       "name": "bigquery",
-      "preview": true,
       "title": "BigQuery",
       "description": "Explore datasets and run queries in BigQuery",
       "icon_url": "/ui/assets/logos/mcp/googlebigquery.svg",
@@ -864,7 +581,6 @@
     },
     {
       "name": "azure_devops",
-      "preview": true,
       "title": "Azure DevOps",
       "description": "Work with Azure DevOps work items, repositories, and pipelines",
       "icon_url": "/ui/assets/logos/microsoft_azure.svg",
@@ -877,7 +593,6 @@
     },
     {
       "name": "hubspot",
-      "preview": true,
       "title": "HubSpot",
       "description": "Work with HubSpot CRM contacts, companies, and deals",
       "icon_url": "/ui/assets/logos/hubspot.svg",
@@ -890,7 +605,6 @@
     },
     {
       "name": "asana",
-      "preview": true,
       "title": "Asana",
       "description": "Work with Asana tasks and projects",
       "icon_url": "/ui/assets/logos/mcp/asana.svg",
@@ -903,7 +617,6 @@
     },
     {
       "name": "box",
-      "preview": true,
       "title": "Box",
       "description": "Search and read files in Box",
       "icon_url": "/ui/assets/logos/mcp/box.svg",
@@ -916,7 +629,6 @@
     },
     {
       "name": "zoom",
-      "preview": true,
       "title": "Zoom",
       "description": "Work with Zoom meetings, recordings, and notes",
       "icon_url": "/ui/assets/logos/mcp/zoom.svg",
@@ -929,7 +641,6 @@
     },
     {
       "name": "docusign",
-      "preview": true,
       "title": "Docusign",
       "description": "Work with Docusign envelopes and agreements",
       "icon_url": "/ui/assets/logos/mcp/docusign.svg",
@@ -942,7 +653,6 @@
     },
     {
       "name": "datadog",
-      "preview": true,
       "title": "Datadog",
       "description": "Query Datadog logs, metrics, traces, and monitors. Other Datadog sites have their own URL. For EU1, use https://mcp.datadoghq.eu/v1/mcp.",
       "icon_url": "/ui/assets/logos/datadog.png",
@@ -954,7 +664,6 @@
     },
     {
       "name": "zapier",
-      "preview": true,
       "title": "Zapier",
       "description": "Run actions across the apps connected to Zapier",
       "icon_url": "/ui/assets/logos/zapier.svg",
@@ -966,7 +675,6 @@
     },
     {
       "name": "clickup",
-      "preview": true,
       "title": "ClickUp",
       "description": "Work with ClickUp tasks and docs",
       "icon_url": "/ui/assets/logos/mcp/clickup.svg",
@@ -978,7 +686,6 @@
     },
     {
       "name": "posthog",
-      "preview": true,
       "title": "PostHog",
       "description": "Query PostHog analytics, flags, and experiments",
       "icon_url": "/ui/assets/logos/mcp/posthog.svg",
@@ -990,7 +697,6 @@
     },
     {
       "name": "miro",
-      "preview": true,
       "title": "Miro",
       "description": "Read and create content on Miro boards",
       "icon_url": "/ui/assets/logos/mcp/miro.svg",
@@ -1002,7 +708,6 @@
     },
     {
       "name": "airtable",
-      "preview": true,
       "title": "Airtable",
       "description": "Read and update records in Airtable bases",
       "icon_url": "/ui/assets/logos/mcp/airtable.svg",
@@ -1014,7 +719,6 @@
     },
     {
       "name": "grafana",
-      "preview": true,
       "title": "Grafana Cloud",
       "description": "Query Grafana Cloud dashboards, metrics, and logs",
       "icon_url": "/ui/assets/logos/mcp/grafana.svg",
@@ -1026,7 +730,6 @@
     },
     {
       "name": "salesforce",
-      "preview": true,
       "title": "Salesforce",
       "description": "Query and update Salesforce records",
       "icon_url": "/ui/assets/logos/salesforce.svg",
@@ -1039,7 +742,6 @@
     },
     {
       "name": "dropbox",
-      "preview": true,
       "title": "Dropbox",
       "description": "Search and read files in Dropbox",
       "icon_url": "/ui/assets/logos/mcp/dropbox.svg",
@@ -1052,7 +754,6 @@
     },
     {
       "name": "postman",
-      "preview": true,
       "title": "Postman",
       "description": "Work with Postman collections, workspaces, and APIs. For EU data, use https://mcp.eu.postman.com/mcp with an API key.",
       "icon_url": "/ui/assets/logos/mcp/postman.svg",

@@ -1,5 +1,7 @@
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from itertools import product
 from typing import Final
 
 import pytest
@@ -25,11 +27,18 @@ class FakeDatabase:
     def writer_db(self) -> "FakeDatabase":
         return self
 
-    async def query_raw(self, query: str, user_id: str) -> Sequence[Mapping[str, object]]:
-        self.reads.append(user_id)
+    @asynccontextmanager
+    async def tx(self, **limits: object) -> AsyncIterator["FakeDatabase"]:
+        yield self
+
+    async def execute_raw(self, query: str) -> int:
+        return 0
+
+    async def query_raw(self, query: str, user_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        self.reads.extend(user_ids)
         if self.failure is not None:
             raise self.failure
-        return self.rows
+        return [{**row, "user_id": user_id} for user_id, row in product(user_ids, self.rows)]
 
 
 @pytest.fixture
