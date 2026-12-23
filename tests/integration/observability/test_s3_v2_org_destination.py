@@ -614,6 +614,11 @@ def test_a_team_or_key_that_already_has_s3_destination_fields_can_still_be_edite
         settings: Final[JsonValue] = {"success_callback": ["s3_v2"], "callback_vars": {"s3_bucket_name": bucket}}
         return {"logging": [_s3_entry(bucket)], "callback_settings": settings}
 
+    langfuse: Final[JsonValue] = {
+        "callback_name": "langfuse",
+        "callback_type": "success",
+        "callback_vars": {"langfuse_host": "http://127.0.0.1:1"},
+    }
     with rig.proxy.scenario() as scenario:
         team: Final = scenario.team()
         key: Final = scenario.key()
@@ -637,6 +642,10 @@ def test_a_team_or_key_that_already_has_s3_destination_fields_can_still_be_edite
             assert edited.status_code == 200, edited.text
             saved: Final = object_value(object_value(read())["metadata"])
             assert saved == {**shown, "cost_center": "cc-2"}, saved
+            joined: Final = rig.proxy.request(
+                "POST", path, {**target, "metadata": {**saved, "logging": [langfuse, _s3_entry("own-bucket")]}}
+            )
+            assert joined.status_code == 200, joined.text
             moved: Final = rig.proxy.request("POST", path, {**target, "metadata": {**saved, **fields("other-bucket")}})
             assert moved.status_code == 400, moved.text
 

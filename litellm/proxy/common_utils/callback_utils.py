@@ -3,7 +3,7 @@ import json
 import os
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, chain
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Optional, TypeAlias
 
 from pydantic import TypeAdapter
@@ -51,6 +51,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.types_utils.utils import get_instance_fn
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS
 from litellm.types.utils import (
     StandardLoggingGuardrailInformation,
     StandardLoggingPayload,
@@ -824,14 +825,27 @@ def decrypted_callback_metadata(metadata: object) -> object:
 def new_s3_destination_error(
     field: Literal["logging", "callback_settings"], metadata: object, stored: object
 ) -> str | None:
-    """Refuse S3 destination fields in a key's or team's ``metadata[field]``, unless the save leaves it as stored."""
-    sent: Final = string_keyed(decrypted_callback_metadata(metadata)).get(field)
-    if sent == string_keyed(decrypted_callback_metadata(stored)).get(field):
-        return None
-    entries: Final = (string_keyed(sent),) if field == "callback_settings" else normalize_logging_entries(sent)
+    """Refuse S3 destination fields in a key's or team's ``metadata[field]``, apart from the ones it already has."""
+    kept: Final = _s3_destination_vars(field, stored)
+    return next(
+        (
+            s3_destination_error({name: value})
+            for name, value in _s3_destination_vars(field, metadata)
+            if (name, value) not in kept
+        ),
+        None,
+    )
+
+
+def _s3_destination_vars(
+    field: Literal["logging", "callback_settings"], metadata: object
+) -> tuple[tuple[str, object], ...]:
+    saved: Final = string_keyed(metadata).get(field)
+    entries: Final = (string_keyed(saved),) if field == "callback_settings" else normalize_logging_entries(saved)
     if isinstance(entries, InvalidLoggingMetadata):
-        return None
-    return next((e for entry in entries if (e := s3_destination_error(entry.get("callback_vars"))) is not None), None)
+        return ()
+    callback_vars: Final = chain.from_iterable(string_keyed(entry.get("callback_vars")).items() for entry in entries)
+    return tuple((name, value) for name, value in callback_vars if name in S3_DESTINATION_CALLBACK_VARS)
 
 
 def decrypted_logging_entries(metadata: object) -> object:

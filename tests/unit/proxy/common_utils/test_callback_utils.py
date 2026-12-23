@@ -1093,6 +1093,28 @@ def test_s3_destination_fields_can_only_be_saved_on_a_key_or_team_that_has_them(
 
 
 @pytest.mark.parametrize("field", ["logging", "callback_settings"])
+def test_a_key_or_team_that_has_s3_destination_fields_can_change_everything_else(
+    field: Literal["logging", "callback_settings"],
+) -> None:
+    stored: Final = _metadata_with_callback_vars(field, langfuse_host="a", s3_bucket_name="stored", s3_path="logs")
+    for kept in ({"s3_bucket_name": "stored", "s3_path": "logs"}, {"s3_bucket_name": "stored"}):
+        sent = _metadata_with_callback_vars(field, langfuse_host="b", **kept)
+        assert new_s3_destination_error(field, sent, stored) is None
+    moved: Final = _metadata_with_callback_vars(field, langfuse_host="a", s3_bucket_name="stored", s3_path="other")
+    error: Final = new_s3_destination_error(field, moved, stored)
+    assert error is not None and "s3_path" in error
+
+
+def test_a_logging_list_that_has_s3_destination_fields_can_get_another_entry() -> None:
+    s3: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "stored"}}
+    langfuse: Final = {"callback_name": "langfuse", "callback_vars": {"langfuse_host": "a"}}
+    another: Final = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "another"}}
+    assert new_s3_destination_error("logging", {"logging": [langfuse, s3]}, {"logging": [s3]}) is None
+    error: Final = new_s3_destination_error("logging", {"logging": [s3, another]}, {"logging": [s3]})
+    assert error is not None and "s3_bucket_name" in error
+
+
+@pytest.mark.parametrize("field", ["logging", "callback_settings"])
 @pytest.mark.parametrize("before", [None, {"s3_bucket_name": "stored"}])
 def test_a_key_or_team_can_save_an_entry_without_s3_destination_fields(
     field: Literal["logging", "callback_settings"], before: dict[str, str] | None
