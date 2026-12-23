@@ -466,17 +466,18 @@ async def _build_virtual_call_logging_obj(
         raw_headers=raw_headers,
         client_ip=client_ip,
     )
-    pre_call_result: Final = await ProxyBaseLLMRequestProcessing(
-        data={"name": name, "arguments": arguments}
-    ).common_processing_pre_call_logic(
-        request=request,
-        user_api_key_dict=user_api_key_auth,
-        proxy_config=proxy_config,
-        route_type=CallTypes.call_mcp_tool.value,
-        proxy_logging_obj=proxy_logging_obj,
-        general_settings=general_settings,
-        logging_auth=logging_auth,
-    )
+    async with proxy_logging_obj.alert_if_tool_call_hangs(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
+        pre_call_result: Final = await ProxyBaseLLMRequestProcessing(
+            data={"name": name, "arguments": arguments}
+        ).common_processing_pre_call_logic(
+            request=request,
+            user_api_key_dict=user_api_key_auth,
+            proxy_config=proxy_config,
+            route_type=CallTypes.call_mcp_tool.value,
+            proxy_logging_obj=proxy_logging_obj,
+            general_settings=general_settings,
+            logging_auth=logging_auth,
+        )
     _, logging_candidate = TypeAdapter(tuple[dict[str, object], object]).validate_python(pre_call_result)
     if not isinstance(logging_candidate, LiteLLMLoggingObj):
         verbose_logger.warning("MCP request processing did not return a logging object")
@@ -2352,7 +2353,7 @@ async def execute_mcp_tool(
     )
     from litellm.proxy.proxy_server import proxy_logging_obj
 
-    async with proxy_logging_obj.alert_if_hanging(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
+    async with proxy_logging_obj.alert_if_tool_call_hangs(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
         with signing_listings_as_tool_call(name):
             return await GatewayOperations().execute(operation, context)
 
