@@ -156,6 +156,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     is_opaque_pass_through_request,
     parses_request_body_like_route,
     read_request_body,
+    request_body_names_non_finite_number,
     request_sent_body,
     request_sent_json_object,
     safe_get_request_headers,
@@ -335,9 +336,12 @@ def _build_json_request(
     headers: Mapping[str, str] | None,
     params: Mapping[str, object] | None,
     body: object,
+    stdlib_encoded: bool = False,
 ) -> httpx.Request:
     if body is None:
         return async_client.build_request(method, url, headers=headers, params=params)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
+    if stdlib_encoded:
+        return async_client.build_request(method, url, headers=headers, params=params, json=body)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
     try:
         content: Final = meteorjson.dumps(body, option=_STDLIB_JSON_TYPES_ONLY)
     except TypeError:
@@ -789,6 +793,7 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             headers=headers,
             params=requested_query_params,
             body=_parsed_body,
+            stdlib_encoded=request_body_names_non_finite_number(request),
         )
         return await _send_with_redirect_check(
             async_client, generic_request, stream=True, validate_redirects=validate_redirects
@@ -2415,6 +2420,7 @@ async def pass_through_request(
                         params=requested_query_params,
                         headers=outbound_headers,
                         body=forwarded_json_body,
+                        stdlib_encoded=request_body_names_non_finite_number(request),
                     )
                 )
 

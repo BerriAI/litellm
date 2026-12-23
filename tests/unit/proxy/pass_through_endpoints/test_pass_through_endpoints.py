@@ -15935,6 +15935,26 @@ def test_upstream_json_request_rejects_a_value_stdlib_json_cannot_encode(value: 
         _build_json_request(client, "POST", url, headers=None, params=None, body={"added_by_hook": value})
 
 
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_upstream_json_request_still_refuses_a_non_finite_number_the_client_sent(token: str) -> None:
+    from litellm.proxy.common_utils.http_parsing_utils import request_body_names_non_finite_number
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _build_json_request
+
+    raw: Final = f'{{"temperature": {token}}}'.encode()
+    request: Final = Request(scope={"type": "http", "litellm_request_raw_body": raw})
+
+    with pytest.raises(ValueError, match="Out of range float values"):
+        _build_json_request(
+            httpx.AsyncClient(),
+            "POST",
+            httpx.URL("https://upstream.test/v1/messages"),
+            headers=None,
+            params=None,
+            body=json.loads(raw),
+            stdlib_encoded=request_body_names_non_finite_number(request),
+        )
+
+
 def test_upstream_json_request_keeps_the_caller_content_type_and_sends_no_body_for_none() -> None:
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _build_json_request
 
