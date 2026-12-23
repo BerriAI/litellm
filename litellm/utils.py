@@ -4878,7 +4878,14 @@ def _get_builtin_model_info_for_registration(
     changing the map mid-walk, is retried, so a transient failure registers exactly
     where the untripped lookup would.
     """
-    lookups: Final = (lookup_catalog_model_info(model, custom_llm_provider) for _ in range(_REGISTRATION_ATTEMPTS))
+    lookups: Final = (
+        _lookup_mapped_model_info(
+            lambda: get_model_info_helper(
+                model=model, custom_llm_provider=custom_llm_provider, catalog_only=True, own_names_only=True
+            )
+        )
+        for _ in range(_REGISTRATION_ATTEMPTS)
+    )
     return next(
         (lookup for lookup in lookups if not (isinstance(lookup, ModelInfoLookupMiss) and lookup.tripped)),
         ModelInfoLookupMiss(tripped=True),
@@ -7887,7 +7894,7 @@ def _has_registered_price(candidates: Sequence[str], custom_llm_provider: str | 
     )
 
 
-def _model_cost_lookup_order(
+def _own_model_cost_names(
     model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
 ) -> tuple[str, ...]:
     return (
@@ -7899,6 +7906,33 @@ def _model_cost_lookup_order(
         potential_model_names["stripped_model_name"],
         potential_model_names["provider_prefixed_model_name"],
     )
+
+
+def _model_cost_lookup_order(
+    model: str, potential_model_names: PotentialModelNamesAndCustomLLMProvider
+) -> tuple[str, ...]:
+    return (
+        *_own_model_cost_names(model, potential_model_names),
+        *_provider_catalog_name_of_a_served_id(potential_model_names),
+    )
+
+
+def _provider_catalog_name_of_a_served_id(
+    potential_model_names: PotentialModelNamesAndCustomLLMProvider,
+) -> tuple[str, ...]:
+    provider: Final = potential_model_names["custom_llm_provider"]
+    provider_id_prefix: Final = f"{provider}/"
+    split_model: Final = potential_model_names["split_model"]
+    if not split_model.startswith(provider_id_prefix) or not provider_lists_served_model_ids(provider):
+        return ()
+    return (split_model.removeprefix(provider_id_prefix),)
+
+
+def provider_lists_served_model_ids(provider: str) -> bool:
+    if provider not in LlmProvidersSet:
+        return False
+    model_info: Final = ProviderConfigManager.get_provider_model_info(model=None, provider=LlmProviders(provider))
+    return model_info is not None and model_info.lists_served_model_ids()
 
 
 def potential_model_names_in_lookup_order(model: str, custom_llm_provider: str) -> tuple[str, ...]:
@@ -7914,10 +7948,11 @@ def _get_model_info_from_generalization(
 ) -> tuple[str, dict[str, object]] | None:
     """Resolve an unmapped model via the declarative capability generalization rules.
 
-    Tries the same name candidates as the exact lookups, in the same order, and
+    Tries the model's own name candidates, in the exact lookups' order, and
     returns ``(matched_name, model_info)`` for the first candidate matched by at
     least one capability rule, with ``litellm_provider`` backfilled from the
-    provider the caller requested. Rules lose to exact entries: if ANY candidate is
+    provider the caller requested. A served id's catalog name is left out, since it
+    names another model. Rules lose to exact entries: if ANY candidate is
     an exact ``litellm.model_cost`` key (necessarily provider-mismatched, or the
     exact lookups would have returned it), the model is known rather than unmapped,
     and resolving it from rules would hand an unpriced rule-derived entry to
@@ -7925,7 +7960,7 @@ def _get_model_info_from_generalization(
     still had a priced exact name to try. O(number of rules); only call after the
     exact lookups have missed.
     """
-    candidates: Final = _model_cost_lookup_order(model, potential_model_names)
+    candidates: Final = _own_model_cost_names(model, potential_model_names)
     if any(get_model_cost_key(candidate) is not None for candidate in candidates):
         return None
     for candidate in candidates:
@@ -8154,6 +8189,7 @@ def get_model_info_helper(
     catalog_only: bool = False,
     preserve_unset_costs: bool = False,
     exact_key: bool = False,
+    own_names_only: bool = False,
 ) -> ModelInfoBase:
     """
     Helper for 'get_model_info'. Separated out to avoid infinite loop caused by returning 'supported_openai_param's
@@ -8166,6 +8202,7 @@ def get_model_info_helper(
         catalog_only=catalog_only,
         preserve_unset_costs=preserve_unset_costs,
         exact_key=exact_key,
+        own_names_only=own_names_only,
     )
     return looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
 
@@ -8180,6 +8217,7 @@ def _look_up_model_info(
     preserve_unset_costs: bool = False,
     declared_keys: AbstractSet[str] = frozenset(),
     exact_key: bool = False,
+    own_names_only: bool = False,
 ) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
@@ -8275,14 +8313,21 @@ def _look_up_model_info(
                litellm provider name. Checks "perplexity/perplexity/glm-5.2" if model="perplexity/glm-5.2" and
                custom_llm_provider="perplexity", where 1-6 all read the leading "perplexity/" as the litellm prefix
                and strip it. Tried last so no model that already resolves through 1-6 can change.
+            8. 'split_model' without its repeated provider prefix, for an OpenAI-compatible server's own id that
+               repeats it, on a provider whose live model list returns the server's own ids. Checks "gpt-5.4-nano" if
+               model="openai/openai/gpt-5.4-nano". Tried after 7 for the same reason. Skipped with own_names_only,
+               which registering a deployment's row sets, so its model_info never lands on the row 8 names.
             """
 
+            lookup_names: Final = (
+                _own_model_cost_names(model, potential_model_names)
+                if own_names_only
+                else _model_cost_lookup_order(model, potential_model_names)
+            )
             lookup: Final = (
                 (model, _get_model_info_from_model_cost(key=model))
                 if exact_key
-                else _first_registered_match(
-                    _model_cost_lookup_order(model, potential_model_names), model_cost_custom_llm_provider
-                )
+                else _first_registered_match(lookup_names, model_cost_custom_llm_provider)
             )
             key: str | None = lookup[0]
             _model_info: dict[str, Any] | None = lookup[1]
@@ -10316,9 +10361,9 @@ def bundled_provider_models(provider: str) -> tuple[str, ...]:
 AZURE_MODEL_PLACEHOLDER: Final = "Azure-LLM"
 
 
-def _resolve_check_provider_endpoint(
+def resolve_check_provider_endpoint(
     check_provider_endpoint: bool | None,
-    litellm_params: LiteLLM_Params,
+    litellm_params: LiteLLM_Params | None,
 ) -> bool:
     if check_provider_endpoint is not None:
         return bool(check_provider_endpoint or litellm.check_provider_endpoint)
@@ -10361,7 +10406,7 @@ def get_valid_models(
             litellm_params.api_base = api_base
         #################################
 
-        resolved_check_provider_endpoint: Final = _resolve_check_provider_endpoint(
+        resolved_check_provider_endpoint: Final = resolve_check_provider_endpoint(
             check_provider_endpoint, litellm_params
         )
         # get keys set in .env
@@ -12039,7 +12084,7 @@ class ProviderConfigManager:
             from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
 
             return anthropic_google_cloud_token_counter()
-        model_info: Final = ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
+        model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(model=model, provider=provider)
         return None if model_info is None else model_info.get_token_counter()
 
     @staticmethod
@@ -12111,6 +12156,15 @@ class ProviderConfigManager:
 
             return OpenRouterModelInfo()
         return None
+
+    @staticmethod
+    def get_provider_token_counter_model_info(model: str, provider: LlmProviders) -> BaseLLMModelInfo | None:
+        if provider == LlmProviders.BEDROCK_MANTLE:
+            from litellm.llms.bedrock.common_utils import BedrockModelInfo
+            from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
+
+            return BedrockModelInfo() if is_mantle_claude_model(model) else None
+        return ProviderConfigManager.get_provider_model_info(model=model, provider=provider)
 
     @staticmethod
     def get_provider_passthrough_config(
@@ -12635,7 +12689,7 @@ class ProviderConfigManager:
         if LlmProviders.ELEVENLABS == provider:
             from litellm.llms.elevenlabs.realtime.transformation import elevenlabs_realtime_config
 
-            return elevenlabs_realtime_config(litellm_params, drop_params=drop_params)
+            return elevenlabs_realtime_config(litellm_params, model=model, drop_params=drop_params)
         return None
 
     @staticmethod

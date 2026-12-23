@@ -25586,25 +25586,31 @@
     "qwencloud/qwen-image-2.0": {
         "litellm_provider": "qwencloud",
         "mode": "image_generation",
+        "output_cost_per_image": 0.035,
         "source": "https://www.qwencloud.com/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwencloud/qwen-image-2.0-pro": {
         "litellm_provider": "qwencloud",
         "mode": "image_generation",
+        "output_cost_per_image": 0.075,
         "source": "https://www.qwencloud.com/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwencloud/qwen-image-3.0": {
         "litellm_provider": "qwencloud",
         "mode": "image_generation",
+        "output_cost_per_image": 0.03,
         "source": "https://www.qwencloud.com/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwencloud/qwen-image-3.0-pro": {
@@ -25612,7 +25618,8 @@
         "mode": "image_generation",
         "source": "https://www.qwencloud.com/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwencloud/wan3.0-video": {
@@ -27617,25 +27624,31 @@
     "qwen_ai_platform/qwen-image-2.0": {
         "litellm_provider": "qwen_ai_platform",
         "mode": "image_generation",
+        "output_cost_per_image": 0.028671,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwen_ai_platform/qwen-image-2.0-pro": {
         "litellm_provider": "qwen_ai_platform",
         "mode": "image_generation",
+        "output_cost_per_image": 0.071676,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwen_ai_platform/qwen-image-3.0": {
         "litellm_provider": "qwen_ai_platform",
         "mode": "image_generation",
+        "output_cost_per_image": 0.024754,
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwen_ai_platform/qwen-image-3.0-pro": {
@@ -27643,7 +27656,8 @@
         "mode": "image_generation",
         "source": "https://www.alibabacloud.com/help/en/model-studio/models",
         "supported_endpoints": [
-            "/v1/images/generations"
+            "/v1/images/generations",
+            "/v1/images/edits"
         ]
     },
     "qwen_ai_platform/wan3.0-video": {
@@ -32062,6 +32076,7 @@
         ]
     },
     "elevenlabs/eleven_v4_turbo": {
+        "elevenlabs_supports_realtime_dialogue": true,
         "input_cost_per_character": 4e-05,
         "litellm_provider": "elevenlabs",
         "metadata": {
@@ -78010,7 +78025,7 @@
         "prompt_cache_min_tokens": 4096,
         "input_cost_per_token_batches": 5.5e-07,
         "output_cost_per_token_batches": 2.75e-06,
-        "token_count_model": {"model":"anthropic.claude-haiku-4-5-20251001-v1:0","litellm_provider":"bedrock"}
+        "token_count_model": {"model":"anthropic.claude-haiku-4-5","litellm_provider":"bedrock_mantle"}
     },
     "bedrock_mantle/anthropic.claude-opus-5-5": {
         "bedrock_converse_supports_strict_tools": false,
@@ -106247,10 +106262,10 @@
         "output_cost_per_token": 5e-07,
         "output_cost_per_token_priority": 6.25e-07,
         "source": "https://docs.fireworks.ai/serverless/pricing.md",
-        "supports_function_calling": false,
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": false,
+        "supports_tool_choice": true,
         "supports_vision": true
     },
     "baseten/decision-models/baseten-joey-2b-latest": {
@@ -152977,17 +152992,14 @@
         "supports_vision": true
     },
     "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex": {
-        "cache_read_input_token_cost": 1.5e-09,
+        "cache_read_input_token_cost": 0.0,
         "input_cost_per_token": 7.5e-08,
         "litellm_provider": "fireworks_ai",
-        "metadata": {
-            "comment": "at the rate Fireworks bills, 50% of Standard ($0.075 input, $0.0015 cached input, and $0.30 output per 1M), from the rated usage cost of three calls on 2026-12-17; the serverless models API and the pricing page list $0.075, $0.00, and $0.60 (ruling fireworks-ai-deepseek-v4p1-flash-1214-flex-add-billed-rate)"
-        },
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 3e-07,
-        "source": "https://docs.fireworks.ai/serverless/pricing.md",
+        "output_cost_per_token": 6e-07,
+        "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
         "supports_prompt_caching": true,
@@ -153633,13 +153645,13 @@
         "supports_function_calling": true
     },
     "fireworks_ai/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex-spot": {
-        "cache_read_input_token_cost": 7.5e-10,
+        "cache_read_input_token_cost": 0.0,
         "input_cost_per_token": 3.75e-08,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 1048576,
         "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
         "supports_function_calling": true,
         "supports_mid_conversation_system": true,
@@ -154018,10 +154030,10 @@
         "output_cost_per_token": 5e-07,
         "output_cost_per_token_priority": 6.25e-07,
         "source": "https://docs.fireworks.ai/serverless/pricing.md",
-        "supports_function_calling": false,
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": false,
+        "supports_tool_choice": true,
         "supports_vision": true
     },
     "gpt-6.3-astra-law": {

@@ -19,7 +19,8 @@ Label: TypeAlias = Annotated[str, Field(pattern=_LABEL)]
 Project: TypeAlias = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")]
 
 
-Name: TypeAlias = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")]
+# Whatever LiteLLM accepts as a credential name, except a blank one or a NUL.
+CredentialName: TypeAlias = Annotated[str, Field(pattern=r"^[^\x00]*[^\s\x00][^\x00]*$")]
 
 
 Provider: TypeAlias = Literal["aws_agentcore", "azure_foundry", "vertex_ai"]
@@ -57,7 +58,7 @@ class DiscoverySource(BaseModel):
     project: Project | None = None
     account: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9]$")
     project_number: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,19}$")
-    identity_ref: Name
+    credential_name: CredentialName
     name: str = Field(min_length=1, max_length=128, pattern=r"^[^\x00]*[^\s\x00][^\x00]*$")
     interval_seconds: int = Field(default=300, ge=60, le=604800)
 
