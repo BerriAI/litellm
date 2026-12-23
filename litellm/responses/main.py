@@ -1,11 +1,12 @@
 import asyncio
 import contextvars
+import inspect
 import json
 import time
 from collections.abc import Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NoReturn, Optional, TypeAlias, cast, get_type_hints
 
@@ -945,13 +946,19 @@ class _AsyncPromptManagementOutcome:
     chat_bridge_prompt_kwargs: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
 
-def _extra_body_with_prompt_params(
+def _extra_body_from_prompt_params(
     extra_body: Mapping[str, object] | None, prompt_params: Mapping[str, object]
 ) -> Mapping[str, object] | None:
-    prompt_extra_body: Final = as_str_mapping(prompt_params.get("extra_body"))
-    if not prompt_extra_body:
-        return extra_body
-    return {**(extra_body or {}), **prompt_extra_body}
+    return as_str_mapping(prompt_params.get("extra_body", extra_body))
+
+
+@cache
+def _named_params(function: Callable[..., object]) -> frozenset[str]:
+    return frozenset(
+        name
+        for name, parameter in inspect.signature(function).parameters.items()
+        if parameter.kind is not inspect.Parameter.VAR_KEYWORD
+    )
 
 
 def _chat_bridge_prompt_kwargs(
@@ -1451,6 +1458,8 @@ async def aresponses(
                 ),
             ):
                 _stamp_injection_points_for_the_hook(kwargs, model, custom_llm_provider, input, tools)
+                if extra_body is not None:
+                    kwargs["extra_body"] = {**extra_body}  # rebind-ok: the prompt hook reads the live request kwargs
                 params_the_hook_saw: Final[Mapping[str, object]] = MappingProxyType({**kwargs})
                 (
                     model,
@@ -1499,7 +1508,8 @@ async def aresponses(
                     merged_optional_params,
                 ),
             )
-            kwargs.pop("extra_body", None)
+            for name in _named_params(aresponses) & kwargs.keys():
+                kwargs.pop(name)
 
         func: Final = partial(
             responses,
@@ -1621,8 +1631,8 @@ def _apply_prompt_management_to_responses_call(
     """Returns the prompt-managed input, model and provider, the deployment metadata that still
     describes the upstream (``None`` once the prompt manager moved the request to another provider),
     what a chat call bridged from here inherits: the marker that the prompt template already applied and the
-    template's settings the Responses request cannot carry, and the extra_body to send: the caller's, with the
-    keys of any extra_body the prompt manager set on top."""
+    template's settings the Responses request cannot carry, and the extra_body to send, which is the prompt
+    manager's whenever its params carry one, as on chat completions."""
     carried_outcome: Final[object] = kwargs.get("_async_prompt_merged_params")
     kwargs.pop("_async_prompt_merged_params", None)
     if carried_outcome is not None:
@@ -1637,7 +1647,7 @@ def _apply_prompt_management_to_responses_call(
             custom_llm_provider,
             async_outcome.deployment_model_info,
             async_outcome.chat_bridge_prompt_kwargs,
-            _extra_body_with_prompt_params(extra_body, async_outcome.merged_optional_params),
+            _extra_body_from_prompt_params(extra_body, async_outcome.merged_optional_params),
         )
 
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
@@ -1663,6 +1673,8 @@ def _apply_prompt_management_to_responses_call(
             ),
         ):
             _stamp_injection_points_for_the_hook(kwargs, model, custom_llm_provider, input, tools)
+            if extra_body is not None:
+                kwargs["extra_body"] = {**extra_body}  # rebind-ok: the prompt hook reads the live request kwargs
             params_the_hook_saw: Final[Mapping[str, object]] = MappingProxyType({**kwargs})
             (
                 model,
@@ -1702,7 +1714,8 @@ def _apply_prompt_management_to_responses_call(
         )
         local_vars["custom_llm_provider"] = resolved_provider
         prompt_params: Final[Mapping[str, object]] = MappingProxyType({**merged_optional_params})
-        kwargs.pop("extra_body", None)
+        for name in _named_params(responses) & kwargs.keys():
+            kwargs.pop(name)
         for key, value in prompt_params.items():
             local_vars[key] = value
         return (
@@ -1718,7 +1731,7 @@ def _apply_prompt_management_to_responses_call(
                 params_the_hook_saw,
                 prompt_params,
             ),
-            _extra_body_with_prompt_params(extra_body, prompt_params),
+            _extra_body_from_prompt_params(extra_body, prompt_params),
         )
 
     return input, model, custom_llm_provider, kwargs.get("model_info"), MappingProxyType({}), extra_body

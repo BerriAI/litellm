@@ -17,8 +17,9 @@ from importlib import import_module
 import asyncio
 import json
 import copy
+from collections.abc import Callable
 from datetime import datetime
-from typing import Final, List, cast
+from typing import Final, List, TypeAlias, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -869,10 +870,13 @@ def test_responses_ignores_a_shared_session_that_is_not_a_client_session() -> No
     assert handler.call_args.kwargs["shared_session"] is None
 
 
-class _ExtraBodyPromptManager(CustomPromptManagement):
-    def __init__(self, writes_in_place: bool) -> None:
+_ParamsRender: TypeAlias = Callable[[dict[str, object]], dict[str, object]]
+
+
+class _TemplatePromptManager(CustomPromptManagement):
+    def __init__(self, render: _ParamsRender) -> None:
         super().__init__()
-        self.writes_in_place: Final = writes_in_place
+        self.render: Final = render
 
     def should_run_prompt_management(
         self,
@@ -880,15 +884,7 @@ class _ExtraBodyPromptManager(CustomPromptManagement):
         prompt_spec: PromptSpec | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
     ) -> bool:
-        return prompt_id == "extra-body-template"
-
-    def _render(
-        self, model: str, messages: list[AllMessageValues], non_default_params: dict[str, object]
-    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
-        if not self.writes_in_place:
-            return model, messages, {**non_default_params, "extra_body": {"tier": "template"}}
-        non_default_params["extra_body"] = {"tier": "template"}
-        return model, messages, non_default_params
+        return prompt_id == "template"
 
     def get_chat_completion_prompt(
         self,
@@ -904,7 +900,7 @@ class _ExtraBodyPromptManager(CustomPromptManagement):
         ignore_prompt_manager_model: bool | None = False,
         ignore_prompt_manager_optional_params: bool | None = False,
     ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
-        return self._render(model, messages, non_default_params)
+        return model, messages, self.render(non_default_params)
 
     async def async_get_chat_completion_prompt(
         self,
@@ -922,7 +918,29 @@ class _ExtraBodyPromptManager(CustomPromptManagement):
         ignore_prompt_manager_model: bool | None = False,
         ignore_prompt_manager_optional_params: bool | None = False,
     ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
-        return self._render(model, messages, non_default_params)
+        return model, messages, self.render(non_default_params)
+
+
+def _adds_a_tier_to_the_callers_extra_body_in_place(params: dict[str, object]) -> dict[str, object]:
+    callers: Final = params.get("extra_body")
+    params["extra_body"] = {**(callers if isinstance(callers, dict) else {}), "tier": "template"}
+    return params
+
+
+def _returns_its_own_extra_body(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "extra_body": {"tier": "template"}}
+
+
+def _leaves_extra_body_alone(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "temperature": 0.2}
+
+
+def _writes_in_place(field: str, value: object) -> _ParamsRender:
+    def render(params: dict[str, object]) -> dict[str, object]:
+        params[field] = value
+        return params
+
+    return render
 
 
 _OPENAI_CHAT_COMPLETION: Final = {
@@ -943,25 +961,21 @@ def _mock_upstream(respx_mock: respx.MockRouter, bridged: bool) -> respx.Route:
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
-@pytest.mark.parametrize("writes_in_place", [True, False], ids=["in_place", "returned"])
-@pytest.mark.parametrize("bridged", [False, True], ids=["native", "chat_bridge"])
-async def test_prompt_manager_extra_body_is_sent_on_top_of_the_callers(
+async def _send_with_template(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
+    render: _ParamsRender,
     is_async: bool,
-    writes_in_place: bool,
     bridged: bool,
-) -> None:
+) -> dict[str, object]:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "callbacks", [_ExtraBodyPromptManager(writes_in_place)])
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(render)])
     upstream: Final = _mock_upstream(respx_mock, bridged)
     request: Final = {
         "input": "What is the weather in Bogota?",
         "model": "openai/chat_completions/gpt-4o" if bridged else "gpt-4o",
         "api_key": "sk-test",
-        "prompt_id": "extra-body-template",
+        "prompt_id": "template",
         "extra_body": {"tier": "caller", "kept": "caller"},
         "litellm_logging_obj": _real_logging_obj(),
     }
@@ -972,33 +986,50 @@ async def test_prompt_manager_extra_body_is_sent_on_top_of_the_callers(
         litellm.responses(**request)
 
     assert upstream.call_count == 1
-    sent_body: Final = json.loads(upstream.calls.last.request.content)
-    assert (sent_body["tier"], sent_body["kept"]) == ("template", "caller")
-
-
-class _ExtraBodyUntouchedPromptManager(_ExtraBodyPromptManager):
-    def _render(
-        self, model: str, messages: list[AllMessageValues], non_default_params: dict[str, object]
-    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
-        return model, messages, {**non_default_params, "temperature": 0.2}
+    return json.loads(upstream.calls.last.request.content)
 
 
 @pytest.mark.asyncio
-async def test_a_prompt_manager_that_sets_no_extra_body_keeps_the_callers(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("bridged", [False, True], ids=["native", "chat_bridge"])
+@pytest.mark.parametrize(
+    ("render", "sent_extra_body"),
+    [
+        (_adds_a_tier_to_the_callers_extra_body_in_place, {"tier": "template", "kept": "caller"}),
+        (_returns_its_own_extra_body, {"tier": "template", "kept": None}),
+        (_leaves_extra_body_alone, {"tier": "caller", "kept": "caller"}),
+    ],
+    ids=["in_place", "returned", "untouched"],
+)
+async def test_the_extra_body_a_prompt_manager_leaves_in_its_params_is_sent(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    render: _ParamsRender,
+    sent_extra_body: dict[str, object],
+    is_async: bool,
+    bridged: bool,
 ) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "callbacks", [_ExtraBodyUntouchedPromptManager(writes_in_place=False)])
-    upstream: Final = _mock_openai_responses(respx_mock)
+    sent_body: Final = await _send_with_template(respx_mock, monkeypatch, render, is_async, bridged)
 
-    await litellm.aresponses(
-        input="What is the weather in Bogota?",
-        model="gpt-4o",
-        api_key="sk-test",
-        prompt_id="extra-body-template",
-        extra_body={"tier": "caller"},
-        litellm_logging_obj=_real_logging_obj(),
+    assert {key: sent_body.get(key) for key in sent_extra_body} == sent_extra_body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("temperature", 0.3),
+        ("max_output_tokens", 64),
+        ("metadata", {"set_by": "template"}),
+        ("user", "template-user"),
+    ],
+)
+async def test_a_request_field_a_prompt_manager_writes_in_place_is_sent(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, field: str, value: object, is_async: bool
+) -> None:
+    sent_body: Final = await _send_with_template(
+        respx_mock, monkeypatch, _writes_in_place(field, value), is_async, bridged=False
     )
 
-    sent_body: Final = json.loads(upstream.calls.last.request.content)
-    assert (sent_body["tier"], sent_body["temperature"]) == ("caller", 0.2)
+    assert sent_body[field] == value

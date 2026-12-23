@@ -3742,7 +3742,8 @@ class _InPlaceExtraBodyPromptManager(CustomPromptManagement):
         ignore_prompt_manager_model: bool | None = False,
         ignore_prompt_manager_optional_params: bool | None = False,
     ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
-        non_default_params["extra_body"] = {"tier": "template"}
+        callers: Final = non_default_params.get("extra_body")
+        non_default_params["extra_body"] = {**(callers if isinstance(callers, dict) else {}), "tier": "template"}
         return model, messages, non_default_params
 
 
