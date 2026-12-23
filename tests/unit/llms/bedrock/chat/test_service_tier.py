@@ -6,6 +6,7 @@ import json
 from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 import litellm
@@ -350,6 +351,62 @@ def test_completion_refuses_unmapped_service_tier_before_calling_bedrock(model: 
     assert error.value.status_code == 400
     assert "service_tier='ultrafast'" in error.value.message
     client.post.assert_not_called()
+
+
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+_CONVERSE_RESPONSE_WITHOUT_TIER: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 1000, "outputTokens": 500, "totalTokens": 1500},
+}
+
+
+def _converse_cost(monkeypatch: pytest.MonkeyPatch, *, stream: bool, **request_params: object) -> float:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    sent_bodies: Final[list[dict[str, object]]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=_CONVERSE_RESPONSE_WITHOUT_TIER)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        response: Final = litellm.completion(
+            model="bedrock/global.openai.gpt-6.2-astra",
+            messages=[{"role": "user", "content": "Hello!"}],
+            tools=[_WEATHER_TOOL],
+            api_key="test-bearer",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(client=transport),
+            stream=stream,
+            fake_stream=stream,
+            **request_params,
+        )
+        result: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+
+    assert [body.get("serviceTier") for body in sent_bodies] == [None], "the request must reach Converse with no tier"
+    return (
+        response.logging_obj.response_cost_calculator(result)
+        if stream
+        else response._hidden_params["response_cost"]
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_completion_bills_a_dropped_service_tier_at_the_price_of_the_request_bedrock_served(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+):
+    cost_without_tier: Final = _converse_cost(monkeypatch, stream=stream)
+    cost_with_dropped_tier: Final = _converse_cost(
+        monkeypatch, stream=stream, service_tier="ultrafast", drop_params=True
+    )
+
+    assert cost_without_tier > 0
+    assert cost_with_dropped_tier == pytest.approx(cost_without_tier), (
+        "service_tier='ultrafast' never reached Bedrock, so it must not change the price"
+    )
 
 
 # Tests for service_tier in response
