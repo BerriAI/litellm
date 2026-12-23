@@ -2562,8 +2562,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             for event in events:
                 yield event
 
-        except Exception:
-            verbose_proxy_logger.error("Error in PII streaming processing")
+        except Exception as e:
+            verbose_proxy_logger.error("Error in PII streaming processing: %s", e)
+            for chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
+                yield chunk
             raise
 
     async def async_post_call_streaming_iterator_hook(

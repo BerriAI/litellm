@@ -5469,6 +5469,36 @@ async def test_output_parse_pii_streaming_restores_a_cut_off_placeholder_before_
     assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Bob Stone met Alice Brenner"
 
 
+@pytest.mark.asyncio
+async def test_output_parse_pii_streaming_hands_over_what_it_held_before_it_reports_a_disconnect() -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    unfinished_arguments: Final = '{"name": "<PER'
+    tool_call: Final = ChatCompletionDeltaToolCall(
+        id="call_1", type="function", index=0, function=Function(name="save_contact", arguments=unfinished_arguments)
+    )
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_text_chunk("<PERSON_1> met <PER")
+        yield _chat_text_chunk(None, tool_calls=[tool_call])
+        raise ConnectionError("upstream disconnected")
+
+    delivered: Final[list[ModelResponseStream]] = []
+
+    async def read_stream() -> None:
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=upstream(),
+            request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "Alice Brenner"}}},
+        ):
+            delivered.append(chunk)
+
+    with pytest.raises(ConnectionError, match="upstream disconnected"):
+        await read_stream()
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in delivered) == "Alice Brenner met <PER"
+    assert delivered[-1].choices[0].delta.tool_calls[0].function.arguments == unfinished_arguments
+
+
 async def _unmasked_stream_text(upstream_chunks: Sequence[ModelResponseStream]) -> list[str | None]:
     guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
 
