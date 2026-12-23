@@ -398,12 +398,12 @@ class TestOllamaGetModelInfo:
         assert [call.request.headers.get("authorization") for call in served.calls] == ["Bearer module-ollama-key"]
 
     @pytest.mark.respx(assert_all_called=False)
-    def test_default_server_lookups_go_to_the_server_an_ollama_chat_call_uses(
+    def test_default_server_ollama_chat_requests_go_to_the_server_an_ollama_chat_call_uses(
         self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
-        from litellm.utils import cached_get_model_info_helper
+        from litellm.utils import _model_cache, cached_get_model_info_helper
 
         monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
         monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-env.test:11434")
@@ -411,10 +411,13 @@ class TestOllamaGetModelInfo:
         monkeypatch.setattr(litellm, "api_base", "http://ollama-global.test:11434")
         monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
         env_server: Final = respx_mock.route(host="ollama-env.test").respond(
-            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}, "models": [{"name": "key-probe"}]}
         )
         show: Final = respx_mock.post("http://ollama-global.test:11434/api/show").respond(
             200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        tags: Final = respx_mock.get("http://ollama-global.test:11434/api/tags").respond(
+            200, json={"models": [{"name": "key-probe"}]}
         )
         chat: Final = respx_mock.post("http://ollama-global.test:11434/api/chat").respond(
             200,
@@ -428,20 +431,25 @@ class TestOllamaGetModelInfo:
         )
         litellm.get_model_info.cache_clear()
         cached_get_model_info_helper.cache_clear()
+        _model_cache.flush_cache()
         try:
             info: Final = litellm.get_model_info("ollama_chat/key-probe")
-            env_server_requests_from_the_lookup: Final = env_server.call_count
-            lookup_authorizations: Final = tuple(call.request.headers.get("authorization") for call in show.calls)
+            models: Final = litellm.get_valid_models(check_provider_endpoint=True, custom_llm_provider="ollama_chat")
+            env_server_requests_before_the_call: Final = env_server.call_count
+            authorizations: Final = tuple(call.request.headers.get("authorization") for call in (*show.calls, *tags.calls))
             with ThreadPoolExecutor(max_workers=1) as success_logging:
                 monkeypatch.setattr("litellm.utils.executor", success_logging)
                 litellm.completion(model="ollama_chat/key-probe", messages=[{"role": "user", "content": "hi"}])
         finally:
             litellm.get_model_info.cache_clear()
             cached_get_model_info_helper.cache_clear()
+            _model_cache.flush_cache()
+        chat_authorization: Final = chat.calls.last.request.headers.get("authorization")
 
         assert info["max_input_tokens"] == 8192
-        assert env_server_requests_from_the_lookup == 0
-        assert lookup_authorizations == (chat.calls.last.request.headers.get("authorization"),)
+        assert models == ["ollama/key-probe"]
+        assert env_server_requests_before_the_call == 0
+        assert authorizations == (chat_authorization, chat_authorization)
 
     def test_get_model_info_uses_explicit_api_key_for_provided_api_base(
         self, monkeypatch

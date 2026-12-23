@@ -189,7 +189,8 @@ class OllamaModelInfo(BaseLLMModelInfo):
         """
 
         passed_api_base: Final = api_base
-        base: Final = self.get_server_api_base(api_base)
+        follows_ollama_chat_calls: Final = self.custom_llm_provider == "ollama_chat"
+        base: Final = self.get_server_api_base(api_base or (litellm.api_base if follows_ollama_chat_calls else None))
         route_key: Final = self._route_api_key(self.custom_llm_provider)
         api_key = self.get_api_key(api_key or route_key) if passed_api_base is None or api_key else None
         headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
