@@ -7094,15 +7094,20 @@ async def _authorize_and_filter_teams(
         return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
 
     member_team_ids: Final = [
-        row["team_id"] for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
+        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
     ]
-    response: Final = await find_many_in(
-        _TeamsWithModelTable(_raw_team_db(TeamRepository(prisma_client))), "team_id", member_team_ids
-    )
+    teams_by_id: Final = {
+        team.team_id: team
+        for team in await find_many_in(
+            _TeamsWithModelTable(_raw_team_db(TeamRepository(prisma_client))), "team_id", member_team_ids
+        )
+    }
     return [
         team
-        for team in response
-        if team.members_with_roles and any(m.get("user_id") == user_id for m in team.members_with_roles)
+        for team in (teams_by_id.get(team_id) for team_id in member_team_ids)
+        if team is not None
+        and team.members_with_roles
+        and any(m.get("user_id") == user_id for m in team.members_with_roles)
     ]
 
 
