@@ -15,6 +15,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 from typing_extensions import Unpack
 
+import litellm
 from litellm._internal_context import nested_tool_call_failure
 from litellm._logging import verbose_logger
 from litellm.constants import MAXIMUM_TRACEBACK_LINES_TO_LOG, MCP_ALL_TOOLS_WILDCARD
@@ -1057,6 +1058,12 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_call_id: str | None = None
         rules_obj: Final = Rules()
         logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
+        redacts_by_default: Final = litellm.turn_off_message_logging is True
+        request_redacts: Final = (
+            should_redact_message_logging(request_logging_obj.model_call_details)
+            if isinstance(request_logging_obj, LiteLLMLoggingObj)
+            else redacts_by_default
+        )
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
         for tool_call in tool_calls:
             logging_request_data: dict[str, object] = {}
@@ -1126,10 +1133,9 @@ class LiteLLM_Proxy_MCP_Handler:
                         },
                     },
                 }
-                if isinstance(request_logging_obj, LiteLLMLoggingObj):
-                    logging_request_data["turn_off_message_logging"] = should_redact_message_logging(
-                        request_logging_obj.model_call_details
-                    )
+                # The default stays unset, an explicit value would outrank the redaction header on the tool's own log
+                if request_redacts is not redacts_by_default:
+                    logging_request_data["turn_off_message_logging"] = request_redacts
                 if litellm_trace_id:
                     logging_request_data["litellm_trace_id"] = litellm_trace_id
                 if request_trace_id:

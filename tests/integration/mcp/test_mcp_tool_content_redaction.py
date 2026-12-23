@@ -33,7 +33,9 @@ pytestmark: Final = pytest.mark.shares_worker_state
 
 COST: Final = 0.25
 PROBES: Final = ("plain_first", "turned_off", "opted_out", "plain_last")
-REDACTED_PROBES: Final = frozenset({"turned_off", "opted_out"})
+SYNC_FAILURE_PROBES: Final = ("sync_plain", "sync_turned_off", "sync_opted_out")
+REDACTED_PROBES: Final = frozenset({"turned_off", "opted_out", "sync_turned_off", "sync_opted_out"})
+REQUEST_GUARDRAIL: Final = "request-content-filter"
 ASK_FOR_REDACTION: Final = {"x-litellm-enable-message-redaction": "true"}
 SPEND_ROWS: Final = 'SELECT to_jsonb(log) AS log FROM "LiteLLM_SpendLogs" log WHERE api_key = %s AND call_type = %s'
 INDEXED_TOOLS: Final = 'SELECT tool_name FROM "LiteLLM_SpendLogToolIndex" WHERE request_id = %s'
@@ -44,6 +46,39 @@ def _answer(params: Mapping[str, object]) -> Mapping[str, object]:
     arguments: Final = params["arguments"]
     assert isinstance(arguments, dict), params
     return {"content": [{"type": "text", "text": f"reply to {arguments['note']}"}], "isError": arguments["fail"]}
+
+
+def _chat_model_that_calls(tool: str, arguments: Mapping[str, object]) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        if request.method == "GET":
+            return Reply(body=b'{"object": "list", "data": []}')
+        answered: Final = any(message["role"] == "tool" for message in json.loads(request.body)["messages"])
+        call: Final = {
+            "id": "call_lookup",
+            "type": "function",
+            "function": {"name": tool, "arguments": json.dumps(arguments)},
+        }
+        message: Final = {"content": "done"} if answered else {"content": None, "tool_calls": [call]}
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": f"chatcmpl-{uuid.uuid4().hex}",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop" if answered else "tool_calls",
+                            "message": {"role": "assistant", **message},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+            ).encode()
+        )
+
+    return respond
 
 
 def _model_that_calls(tool: str, arguments: Mapping[str, object]) -> Callable[[Request], Reply]:
@@ -94,7 +129,7 @@ def _config(root: Path, akto_url: str, *, redact: bool, ledger: bool) -> Path:
         "litellm_settings": {
             **config.get("litellm_settings", {}),
             "turn_off_message_logging": redact,
-            "callbacks": [f"integration._support.mcp_log_probe.{name}" for name in PROBES],
+            "callbacks": [f"integration._support.mcp_log_probe.{name}" for name in (*PROBES, *SYNC_FAILURE_PROBES)],
         },
         "general_settings": {
             **config.get("general_settings", {}),
@@ -111,7 +146,15 @@ def _config(root: Path, akto_url: str, *, redact: bool, ledger: bool) -> Path:
                     "akto_base_url": akto_url,
                     "akto_api_key": "synthetic-akto-key",
                 },
-            }
+            },
+            {
+                "guardrail_name": REQUEST_GUARDRAIL,
+                "litellm_params": {
+                    "guardrail": "litellm_content_filter",
+                    "mode": "pre_call",
+                    "blocked_words": [{"keyword": "never-sent", "action": "BLOCK"}],
+                },
+            },
         ],
     }
     path: Final = root / "mcp-tool-content-redaction.yaml"
@@ -175,17 +218,43 @@ class Rig:
                 ]
             },
         )
+        return self._run_for_a_model(
+            key, marker, "/v1/responses", "openai/responses/gpt-4o-mini", _model_that_calls, {"input": "look it up"}
+        )
+
+    def call_from_a_guarded_chat(self, marker: str) -> Logged:
+        """Has a model call the tool through /v1/chat/completions, on a request with a guardrail and the header."""
+        return self._run_for_a_model(
+            self.scenario.key(object_permission={"mcp_servers": [self.server_id]}),
+            marker,
+            "/v1/chat/completions",
+            "openai/gpt-4o-mini",
+            _chat_model_that_calls,
+            {"messages": [{"role": "user", "content": "look it up"}], "guardrails": [REQUEST_GUARDRAIL]},
+            headers=ASK_FOR_REDACTION,
+        )
+
+    def _run_for_a_model(
+        self,
+        key: str,
+        marker: str,
+        path: str,
+        provider_model: str,
+        script: Callable[[str, Mapping[str, object]], Callable[[Request], Reply]],
+        body: Mapping[str, object],
+        *,
+        headers: Mapping[str, str] = {},
+    ) -> Logged:
         arguments: Final = {"note": marker, "fail": False}
-        with wire_server(_model_that_calls(f"{self.alias}-lookup", arguments)) as provider:
-            model: Final = self.scenario.model(model="openai/responses/gpt-4o-mini", api_base=f"{provider.url}/v1")
+        with wire_server(script(f"{self.alias}-lookup", arguments)) as provider:
+            model: Final = self.scenario.model(model=provider_model, api_base=f"{provider.url}/v1")
             self.peer.drain()
             self.sink.drain()
             response: Final = self.proxy.client.post(
-                "/v1/responses",
-                headers={"Authorization": f"Bearer {key}"},
+                path,
+                headers={"Authorization": f"Bearer {key}", **headers},
                 json={
                     "model": model,
-                    "input": "look it up",
                     "tools": [
                         {
                             "type": "mcp",
@@ -194,6 +263,7 @@ class Rig:
                             "require_approval": "never",
                         }
                     ],
+                    **body,
                 },
                 timeout=90,
             )
@@ -207,10 +277,12 @@ class Rig:
             lambda rows: len(rows) == 1,
             seconds=70,
         )
-        eventually(self.sink.received.qsize, lambda count: count >= len(PROBES), seconds=30)
+        row: Final = _object(stored["log"])
+        loggers: Final = (*PROBES, *(SYNC_FAILURE_PROBES if row["status"] == "failure" else ()))
+        eventually(self.sink.received.qsize, lambda count: count >= len(loggers), seconds=30)
         events: Final = tuple(json.loads(request.body) for request in self.sink.drain())
-        assert sorted(event["logger"] for event in events) == sorted(PROBES), events
-        return Logged(_object(stored["log"]), {event["logger"]: event for event in events})
+        assert sorted(event["logger"] for event in events) == sorted(loggers), events
+        return Logged(row, {event["logger"]: event for event in events})
 
 
 @pytest.fixture(
@@ -247,6 +319,16 @@ def rig(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
 
 def _tool_call(metadata: JsonValue) -> dict[str, JsonValue]:
     return _object(_object(metadata)["mcp_tool_call_metadata"])
+
+
+def _logged_arguments(event: Mapping[str, JsonValue]) -> list[JsonValue]:
+    """The arguments in the event's standard payload, in its own tool call entry and in its request body."""
+    holders: Final = (
+        _tool_call(_object(event["payload"])["metadata"]),
+        _object(event["tool_call"]),
+        _object(_object(event["request"])["body"]),
+    )
+    return [holder.get("arguments") for holder in holders]
 
 
 @pytest.mark.parametrize("fail", [False, True], ids=["success", "tool_error"])
@@ -291,12 +373,35 @@ def test_a_redacting_callback_loses_the_arguments_and_the_callbacks_around_it_ke
 
     for name, event in logged.events.items():
         assert (marker in json.dumps(event)) is (name not in REDACTED_PROBES), (name, event)
-        holders = (_tool_call(event["payload"]["metadata"]), event["tool_call"], event["request"]["body"])
-        assert [holder.get("arguments") for holder in holders] == [
-            None if name in REDACTED_PROBES else {"note": marker, "fail": False}
-        ] * 3, (name, event)
+        expected = None if name in REDACTED_PROBES else {"note": marker, "fail": False}
+        assert _logged_arguments(event) == [expected] * 3, (name, event)
     assert _tool_call(logged.row["metadata"])["arguments"] == {"note": marker, "fail": False}
     assert _object(logged.row["proxy_server_request"])["arguments"] == {"note": marker, "fail": False}
+
+
+@pytest.mark.parametrize("rig", [(False, True)], ids=["per_callback-ledger_rows"], indirect=True)
+@pytest.mark.parametrize("entry", ("mcp", "rest"))
+def test_a_failed_calls_arguments_reach_only_the_callbacks_that_log_messages(rig: Rig, entry: EntryPoint) -> None:
+    marker: Final = "content-" + uuid.uuid4().hex
+
+    logged: Final = rig.call(entry, marker, fail=True, headers={})
+
+    assert set(logged.events) == {*PROBES, *SYNC_FAILURE_PROBES}
+    for name, event in logged.events.items():
+        expected = None if name in REDACTED_PROBES else {"note": marker, "fail": True}
+        assert _logged_arguments(event) == [expected] * 3, (name, event)
+
+
+@pytest.mark.parametrize("rig", [(False, True)], ids=["per_callback-ledger_rows"], indirect=True)
+def test_a_redaction_header_covers_a_tool_run_for_a_chat_request_with_a_guardrail(rig: Rig) -> None:
+    marker: Final = "content-" + uuid.uuid4().hex
+
+    logged: Final = rig.call_from_a_guarded_chat(marker)
+
+    assert marker not in json.dumps(logged.row), logged.row
+    for name, event in logged.events.items():
+        assert marker not in json.dumps(event), (name, event)
+    assert float(str(logged.row["spend"])) == COST, logged.row
 
 
 @pytest.mark.parametrize(

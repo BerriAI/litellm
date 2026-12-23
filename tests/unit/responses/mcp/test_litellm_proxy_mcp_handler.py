@@ -1139,15 +1139,31 @@ _OPTED_OUT_KEY: Final = MappingProxyType(
 )
 
 
+_ON: Final = {"turn_off_message_logging": False}
+_CLIENT_MAY_OPT_OUT: Final = MappingProxyType({"metadata": {"allow_client_message_redaction_opt_out": True}})
+_OPTED_OUT: Final = MappingProxyType(
+    {
+        "nothing, its key opts out": _OPTED_OUT_KEY,
+        "nothing, its team opts out": {"team_metadata": {"callback_settings": {"callback_vars": _ON}}},
+        "nothing, its body opts out": {**_CLIENT_MAY_OPT_OUT, "body": _ON},
+        "nothing, its header opts out": {
+            **_CLIENT_MAY_OPT_OUT,
+            "headers": {"litellm-disable-message-redaction": "true"},
+        },
+    }
+)
+
+
 async def _model_request_log(redacted_by: str) -> Logging:
     """The model request's own log, set up as the proxy sets it up for a body, key or team that turns logging off."""
     from litellm.proxy.proxy_server import ProxyConfig
 
-    settings: Final = dict({**_ON_THE_REQUEST, "nothing, its key opts out": _OPTED_OUT_KEY}.get(redacted_by, {}))
+    settings: Final = dict({**_ON_THE_REQUEST, **_OPTED_OUT}.get(redacted_by, {}))
     body: Final = settings.pop("body", {})
+    headers: Final = settings.pop("headers", None)
     data: Final = await add_litellm_data_to_request(
         data={"model": "gpt-4o-mini", "input": "hi", "litellm_call_id": "model-request", **body},
-        request=build_synthetic_mcp_request(path="/v1/responses", raw_headers=None, client_ip=None),
+        request=build_synthetic_mcp_request(path="/v1/responses", raw_headers=headers, client_ip=None),
         user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("tool-caller"), **settings),
         proxy_config=ProxyConfig(),
     )
@@ -1302,7 +1318,7 @@ async def test_redaction_keeps_a_failed_tools_text_from_every_failure_logger(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("redacted_by", ["nothing", "nothing, its key opts out", "the proxy", *_ON_THE_REQUEST])
+@pytest.mark.parametrize("redacted_by", ["nothing", *_OPTED_OUT, "the proxy", *_ON_THE_REQUEST])
 async def test_a_successful_tools_arguments_and_result_are_logged_only_while_the_request_logs_messages(
     monkeypatch: pytest.MonkeyPatch, redacted_by: str
 ) -> None:
@@ -1311,7 +1327,7 @@ async def test_a_successful_tools_arguments_and_result_are_logged_only_while_the
 
     logged: Final = _LoggedOutcomes()
     monkeypatch.setattr(litellm, "callbacks", [logged])
-    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted_by in ("the proxy", "nothing, its key opts out"))
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted_by in ("the proxy", *_OPTED_OUT))
 
     result: Final = await _call_the_tool(
         _serve_an_in_process_tool(monkeypatch, tool),
@@ -1324,6 +1340,27 @@ async def test_a_successful_tools_arguments_and_result_are_logged_only_while_the
     assert payload["metadata"]["mcp_tool_call_metadata"]["mcp_server_name"] == "report_api"
     assert ("private-note" in str(payload)) is redacted_by.startswith("nothing")
     assert ("private-note" in str(logged.logged_requests)) is redacted_by.startswith("nothing")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["x-litellm-enable-message-redaction", "litellm-enable-message-redaction"])
+async def test_a_redaction_header_on_the_tool_call_applies_when_a_model_request_ran_it(
+    monkeypatch: pytest.MonkeyPatch, header: str
+) -> None:
+    async def tool(note: str) -> str:
+        return f"found {note}"
+
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+
+    await _call_the_tool(
+        _serve_an_in_process_tool(monkeypatch, tool),
+        arguments={"note": "private-note"},
+        raw_headers={header: "true"},
+        request_logging_obj=await _model_request_log("nothing"),
+    )
+
+    assert "private-note" not in str((logged.success_payloads, logged.logged_requests))
 
 
 @pytest.mark.asyncio

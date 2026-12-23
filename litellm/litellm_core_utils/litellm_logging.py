@@ -6842,10 +6842,10 @@ class Logging(LiteLLMLoggingBaseClass):
                     start_time=start_time,
                     end_time=end_time,
                     response_obj=result,
-                    # A failure that carries a response is redacted for this logger, as the async run does it
-                    kwargs=self.model_call_details
-                    if self.failed_call_response is None
-                    else self._failure_details_for_custom_logger(callback),
+                    # An MCP tool's arguments and response are redacted for this logger, as in the async run
+                    kwargs=self._failure_details_for_custom_logger(callback)
+                    if self.call_type == CallTypes.call_mcp_tool.value
+                    else self.model_call_details,
                 )
             if callback == "langfuse":
                 global langFuseLogger

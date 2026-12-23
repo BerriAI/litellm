@@ -912,6 +912,17 @@ class _McpCallRecorder(CustomLogger):
         )
 
 
+class _SyncFailureRecorder(CustomLogger):
+    """A callback with only the sync failure event."""
+
+    def __init__(self, *, turn_off_message_logging: bool = False, message_logging: bool = True) -> None:
+        super().__init__(turn_off_message_logging=turn_off_message_logging, message_logging=message_logging)
+        self.failures: tuple[Mapping[str, object], ...] = ()
+
+    def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.failures = (*self.failures, {**kwargs})
+
+
 class _McpCallReader(CustomLoggerV2):
     def __init__(self) -> None:
         self.tool_calls: Final = SimpleQueue[Mapping[str, object]]()
@@ -1016,6 +1027,33 @@ async def test_one_callback_with_message_logging_off_loses_mcp_content_and_the_n
     assert "arguments" not in redacted.tool_call("logged") and "result" not in redacted.tool_call("logged")
     assert redacted.logged_content()[::2] == (False, False)
     assert plain.logged_content() == (True, True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opt_out", [{"message_logging": False}, {"turn_off_message_logging": True}], ids=str)
+@pytest.mark.parametrize("redacted_first", [True, False])
+async def test_a_sync_failure_event_carries_a_tools_arguments_only_to_the_callbacks_that_log_messages(
+    monkeypatch: pytest.MonkeyPatch, redacted_first: bool, opt_out: Mapping[str, bool]
+) -> None:
+    redacted: Final = _SyncFailureRecorder(**opt_out)
+    plain: Final = _SyncFailureRecorder()
+    order: Final = [redacted, plain] if redacted_first else [plain, redacted]
+    monkeypatch.setattr(litellm, "failure_callback", order)
+
+    await _log_mcp_call(monkeypatch, (), is_error=True)
+
+    (hidden,), (shown,) = redacted.failures, plain.failures
+    assert hidden["mcp_tool_call_metadata"]["namespaced_tool_name"] == "records/lookup"
+    parts: Final = [
+        (
+            event["mcp_tool_call_metadata"],
+            event["standard_logging_object"]["metadata"]["mcp_tool_call_metadata"],
+            event["litellm_params"]["proxy_server_request"]["body"],
+        )
+        for event in (hidden, shown)
+    ]
+    assert [part.get("arguments") for part in parts[0]] == [None] * 3
+    assert [part.get("arguments") for part in parts[1]] == [{"note": _TOOL_CONTENT}] * 3
 
 
 @pytest.mark.asyncio
