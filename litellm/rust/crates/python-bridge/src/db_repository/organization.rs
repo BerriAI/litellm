@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::OrganizationRepository;
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The organization repository. `find_with_optional_budget` answers an organization, with its budget on request, as JSON text, or
 /// `None`; `find_up_to_two_by_alias` answers up to two organizations sharing an alias, without budgets, as JSON text each.
@@ -13,7 +13,7 @@ pub(crate) struct RustOrganizationRepository(Arc<OrganizationRepository>);
 #[pymethods]
 impl RustOrganizationRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(OrganizationRepository::new(
             database.repository_database()?,
         ))))

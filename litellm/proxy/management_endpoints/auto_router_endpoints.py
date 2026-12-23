@@ -9,6 +9,7 @@ import asyncio
 import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Protocol
@@ -19,6 +20,7 @@ from pydantic import ConfigDict, TypeAdapter, field_validator
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import BudgetExceededError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.llm_judge import judge_target
 from litellm.proxy._types import (
     CommonProxyErrors,
@@ -53,6 +55,7 @@ from litellm.proxy.management_helpers.auto_router_permissions import (
     raise_auto_router_environment_reference_error,
     validate_member_auto_router_config,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.autorouter_session_repository import AutoRouterSessionRepository
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.daily_activity_sql import build_where_clause
@@ -521,6 +524,7 @@ async def _resolve_saved_routing_test(
 
 @router.post(
     "/auto_router/test_routing",
+    openapi_extra=route_category(RouteCategory.RUNS_CALLER_INPUT),
     tags=["model management"],
     dependencies=[Depends(user_api_key_auth)],
     response_model=AutoRouterRoutingTestResponse,
@@ -563,11 +567,13 @@ async def preview_auto_router_routing(
     }
     ```
     """
+    from litellm.proxy.common_utils.model_listing_utils import dispatch
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,
         prisma_client,
         proxy_logging_obj,
+        request_caller_aliases,
         user_api_key_cache,
         user_model,
     )
@@ -666,6 +672,7 @@ async def preview_auto_router_routing(
         proxy_logging_obj=proxy_logging_obj,
         team_id=data.team_id,
         user_api_key_cache=user_api_key_cache,
+        served_model=partial(dispatch, aliases=await request_caller_aliases(user_api_key_dict, data.team_id)),
     )
     return AutoRouterRoutingTestResponse(
         routed_model=hook_response.model,
@@ -730,6 +737,9 @@ def _cache_bucket(turns: int, hits: int) -> AutoRouterCacheBucket:
     return AutoRouterCacheBucket(turns=turns, hits=hits, hit_rate_pct=_pct(hits, turns))
 
 
+_SAVINGS_COMPARED_ROUTER_TYPES: Final = frozenset({"complexity", "switchyard"})
+
+
 def _savings_cohort(
     turns: int, estimated_turns: int, spend: float, saved_spend: float
 ) -> tuple[float | None, float | None]:
@@ -740,17 +750,31 @@ def _savings_cohort(
 
 def _compared_row(row: _SessionAggRow) -> _SessionAggRow:
     _, baseline_spend = _savings_cohort(row.turns, row.savings_estimated_turns, row.spend, row.saved_spend)
-    compared: Final = row.router_type == "complexity" and baseline_spend is not None
+    compared: Final = row.router_type in _SAVINGS_COMPARED_ROUTER_TYPES and baseline_spend is not None
+    if not compared:
+        return row.model_copy(
+            update={
+                "savings_estimated_turns": 0,
+                "savings_estimated_actual_spend": 0.0,
+                "savings_estimated_classifier_cost": 0.0,
+                "savings_estimated_saved_spend": 0.0,
+            }
+        )
+    classifier_cost: Final = row.classifier_cost if row.classifier_cost_recorded_turns == row.turns else None
+    if row.router_type == "switchyard":
+        return row.model_copy(
+            update={
+                "savings_estimated_classifier_cost": (
+                    classifier_cost if row.savings_estimated_turns == row.turns else None
+                )
+            }
+        )
     return row.model_copy(
         update={
-            "savings_estimated_turns": row.turns if compared else 0,
-            "savings_estimated_actual_spend": row.spend if compared else 0.0,
-            "savings_estimated_classifier_cost": (
-                row.classifier_cost if row.classifier_cost_recorded_turns == row.turns else None
-            )
-            if compared
-            else 0.0,
-            "savings_estimated_saved_spend": row.saved_spend if compared else 0.0,
+            "savings_estimated_turns": row.turns,
+            "savings_estimated_actual_spend": row.spend,
+            "savings_estimated_classifier_cost": classifier_cost,
+            "savings_estimated_saved_spend": row.saved_spend,
         }
     )
 
@@ -918,11 +942,12 @@ def _strategy_router_key(deployment: object) -> tuple[str, str] | None:
     they can never own a session row, and ``AutoRouterBenchmarkGroup.router_type`` has no
     value for them. A permanent zero would read as "no traffic" rather than "not instrumented".
     """
-    if not isinstance(deployment, Mapping):
+    deployment_fields: Final = as_str_mapping(deployment)
+    if deployment_fields is None:
         return None
-    litellm_params: Final = deployment.get("litellm_params")
-    router_name: Final = deployment.get("model_name")
-    if not (isinstance(litellm_params, Mapping) and isinstance(router_name, str) and router_name):
+    litellm_params: Final = as_str_mapping(deployment_fields.get("litellm_params"))
+    router_name: Final = deployment_fields.get("model_name")
+    if not (litellm_params is not None and isinstance(router_name, str) and router_name):
         return None
     model: Final = litellm_params.get("model")
     if not isinstance(model, str):
@@ -1040,6 +1065,7 @@ async def get_auto_router_benchmarks(
 
 @router.get(
     "/auto_router/session",
+    openapi_extra=route_category(RouteCategory.CALLER_KEY),
     tags=("auto router",),
     dependencies=(Depends(user_api_key_auth),),
     response_model=AutoRouterSessionResponse,
@@ -1062,18 +1088,20 @@ async def get_auto_router_session(
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
+    api_key: Final = user_api_key_dict.api_key
+    if api_key is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Session {session_id!r} has no per-key auto-router record, because the caller has no key",
+        )
     row: Final = await AutoRouterSessionRepository(prisma_client).find_latest_for_key(
-        user_api_key_dict.api_key, bounded_session_id(session_id)
+        api_key, bounded_session_id(session_id)
     )
     if row is None:
         raise HTTPException(
             status_code=404, detail=f"No auto-routed turns recorded for session {session_id!r} under this key"
         )
-    total: Final = (
-        await proxy_logging_obj.session_spend_totals.read(user_api_key_dict.api_key, session_id)
-        if user_api_key_dict.api_key
-        else None
-    )
+    total: Final = await proxy_logging_obj.session_spend_totals.read(api_key, session_id) if api_key else None
     saved_spend, baseline_spend = _savings_cohort(row.turns, row.savings_estimated_turns, row.spend, row.saved_spend)
     _, estimated_baseline_spend = _savings_cohort(
         row.turns, row.savings_estimated_turns, row.savings_estimated_actual_spend, row.savings_estimated_saved_spend

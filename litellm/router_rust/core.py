@@ -1,5 +1,5 @@
 """
-``RustCore``: the router core served by litellm/rust/crates/router-core through ``_native``.
+``RustCore``: the router core served by litellm/rust/crates/router-core through ``_rust``.
 
 The Rust core owns the registry, selection, retries, fallbacks and cooldowns. It reaches outside
 itself only through its host, and the host never calls back into a Python router:
@@ -36,7 +36,8 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
-from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS
+from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, DEFAULT_MAX_RECURSE_DEPTH, SEMANTIC_CACHE_POLICY_KEY
+from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
@@ -47,6 +48,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     complexity_router_decision_headers,
     ensure_response_additional_headers,
     prepare_response_for_header_attachment,
+    response_has_hidden_params,
 )
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
 from litellm.litellm_core_utils.attempt_settlement import (
@@ -57,12 +59,19 @@ from litellm.litellm_core_utils.attempt_settlement import (
 )
 from litellm.litellm_core_utils.batch_utils import VECTOR_STORE_AND_CONTAINER_CALLS, is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
+    apply_best_effort_alias,
+    as_object_list,
     as_str_mapping,
+    canonical_drop_params,
     get_parent_otel_span_from_kwargs,
     lax_bool,
     without,
 )
+from litellm.litellm_core_utils.error_normalization import proxy_denial_readable_text
+from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.routing_common_utils import (
+    FALLBACK_ALSO_FAILED,
+    ROUTER_OUTCOME_LEAD,
     format_content_policy_fallback_hint,
     format_fallback_outcome_message,
     format_no_fallback_group_message,
@@ -74,12 +83,17 @@ from litellm.litellm_core_utils.routing_groups import validate_routing_strategy
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.litellm_core_utils.total_deadline import (
     TotalTimeoutNotApplicable,
+    async_total_deadline,
     current_total_deadline,
     enforce_total_timeout_scope,
+    sync_total_timeout_keyword,
+    under_total_deadline,
+    within_total_timeout,
 )
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.deployment_health import DeploymentHealthStore
 from litellm.redis.stores.router_cooldowns import RouterCooldownStore
+from litellm.redis.stores.router_pod_sessions import PodAttemptLease
 from litellm.redis.stores.router_session_pins import RouterSessionPinStore
 from litellm.redis.stores.router_usage import RouterUsage
 from litellm.router_api import (
@@ -95,6 +109,12 @@ from litellm.router_api import (
 from litellm.router_attempt import for_requested_model, request_from_call
 from litellm.router_config import RouterConfig, RouterDynamicConfig, detached
 from litellm.router_python_host import PythonHost
+from litellm.router_rust.invoke.cache_controls import (
+    IGNORED_CACHE_CONTROLS_HEADER,
+    cache_lock,
+    strictest_cache_lock,
+    with_cache_lock,
+)
 from litellm.router_rust.invoke.endpoints import (
     AttemptCall,
     Plan,
@@ -112,18 +132,39 @@ from litellm.router_rust.invoke.endpoints import (
     pinned_request_deployment,
     pinned_video_deployment,
     plan_for,
+    realtime_session_refusal,
     reports_own_success,
+    response_not_found,
     scoped_fallback_fields,
     selection_endpoint,
     stamp_error,
     unrouted_fields,
+    with_generic_mirror_state,
 )
-from litellm.router_rust.invoke.shaping import Shaping, non_stream_timeout, serves_caller_credentials
+from litellm.router_rust.invoke.shaping import (
+    Shaping,
+    attempt_inherited_request,
+    client_header_forwarding_admits,
+    deployment_provider,
+    non_stream_timeout,
+    serves_caller_credentials,
+    sole_provider,
+)
 from litellm.router_rust.invoke.slots import enter_deployment_slot, max_parallel_requests_limit
 from litellm.router_rust.invoke.streaming import (
+    FirstOutputMissed,
     StreamAttempt,
+    answered_before,
+    answered_before_sync,
+    close_unclaimed_attempt_stream,
+    close_unclaimed_attempt_stream_sync,
     continuation_flag,
     continuation_routing,
+    first_output_deadline,
+    first_output_deadline_sync,
+    first_output_expiry,
+    first_output_expiry_sync,
+    is_cached_stream_response,
     open_attempt_stream,
     open_attempt_stream_sync,
     provider_error,
@@ -143,7 +184,7 @@ from litellm.router_rust.routing_stores import (
     service_target_of,
 )
 from litellm.router_rust.steps.access import caller_fields, pinned_deployment_wildcard_grant, selection_refusal
-from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks
+from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks, narrowed_for_custom_pick
 from litellm.router_rust.steps.plugins import SYNC_PATH_MESSAGE, candidate_models, run_plugins
 from litellm.router_rust.steps.precall import (
     DECISIONS_MEDIA_CALL_TYPES,
@@ -151,6 +192,7 @@ from litellm.router_rust.steps.precall import (
     cannot_serve_route,
     declares_no_vision,
     refuses_decisions_media,
+    request_carries_file_input,
     request_carries_image,
     request_carries_json_input,
     serves_route_capability,
@@ -183,6 +225,7 @@ from litellm.router_rust.surface.health import (
     failure_status,
     first_cooldown,
     logged_call,
+    raised_status,
 )
 from litellm.router_rust.surface.health_routing import (
     HealthRouting,
@@ -206,11 +249,16 @@ from litellm.router_rust.surface.registry import (
     default_deployment_call_error,
     default_deployment_copy,
     default_deployment_copy_error,
+    escaped_lone_surrogate_name,
     hosted_registry_view,
     index_document,
     served_default_deployment,
 )
-from litellm.router_rust.surface.replay import track_live_registry, untrack_live_registry
+from litellm.router_rust.surface.replay import (
+    mark_request_scoped_registry,
+    track_live_registry,
+    untrack_live_registry,
+)
 from litellm.router_rust.surface.retries import (
     GroupPolicies,
     RustRetries,
@@ -263,7 +311,11 @@ from litellm.router_utils.kubernetes_pod_discovery import (
     resolve_pods_after_bound,
 )
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
-from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import release_io_token_reservation
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+    cache_read_tokens,
+    io_token_refund_failure,
+    release_io_token_reservation,
+)
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     find_deployment_metadata,
     get_deployment_failures_for_current_minute,
@@ -281,6 +333,7 @@ from litellm.types.router import (
     RoutingGroup,
     RoutingStrategy,
 )
+from litellm.types.semantic_cache import semantic_cache_policy
 from litellm.types.utils import CooldownDeploymentInfo, LlmProviders
 
 if TYPE_CHECKING:
@@ -295,7 +348,7 @@ if TYPE_CHECKING:
     from litellm.router_api import UntypedDict
     from litellm.router_utils.cooldown_cache import CooldownCache
     from litellm.router_utils.health_state_cache import DeploymentHealthCache
-    from litellm.rust_bridge._native import (
+    from litellm.rust_bridge._rust import (
         AttemptShape,
         RouterCall,
         RouterCoreHandle,
@@ -328,7 +381,10 @@ _FAILURE_KINDS: Final = (
     "CallerCredentialAuthenticationError",
     "CallerCredentialRateLimitError",
 )
-_DECLINED: Final = frozenset({"MalformedRequestFieldError", "UnsupportedEndpointError"})
+_IMAGE_ANSWERS_WITHOUT_AN_IMAGE: Final = frozenset({"ImageRefusalError", "UnservedImageError"})
+_DECLINED: Final = frozenset(
+    {"MalformedRequestFieldError", "UnsupportedEndpointError", "DocumentFetchError", *_IMAGE_ANSWERS_WITHOUT_AN_IMAGE}
+)
 _BATCH_API_KINDS: Final = frozenset({"batch", "cancel_batch", "create_file"})
 _BATCH_API_HANDLERS: Final = frozenset(
     {
@@ -395,7 +451,7 @@ _SERVED_ARGUMENTS: Final = frozenset(
         "ignore_invalid_deployments",
         # Read host-side by the pre-routing strategies (litellm/router_rust/steps/prerouting.py).
         "auto_router_capability_limit",
-        # Decided in router-core (precall.rs); its facts come from litellm/router_rust/steps/precall.py.
+        # Decided in router-core (precall/mod.rs); its facts come from litellm/router_rust/steps/precall.py.
         "enable_pre_call_checks",
         # Run host-side (litellm/router_rust/steps/plugins.py); router-core filters on what they leave.
         "plugins",
@@ -505,6 +561,8 @@ _DELETABLE_ATTRIBUTES: Final = frozenset({"model_group_alias", "num_retries", "s
 # Calls whose pick least-busy does not hold (`picks_reserve(False)`): a batch cancel makes no
 # call that logs a start.
 _UNRESERVED_OPS: Final = frozenset({"acancel_batch"})
+_TOTAL_TIMEOUT_SYNC_ENDPOINTS: Final = frozenset({"completion", "responses"})
+_IN_PASS_THROUGH_CALL: Final[ContextVar[bool]] = ContextVar("router_in_pass_through_call", default=False)
 
 
 # Settings converted by `Resolved._selection_setting`.
@@ -522,6 +580,14 @@ _NUMBER_SETTINGS: Final = frozenset(
 )
 # The settings `_core_update_settings` casts with `int(value)`.
 _UPDATE_INT_SETTINGS: Final = frozenset({"timeout", "num_retries", "retry_after", "allowed_fails", "cooldown_time"})
+_LONGEST_CONTEXT_CHAIN: Final = 32
+
+
+def _context_chain(error: BaseException, links_left: int = _LONGEST_CONTEXT_CHAIN) -> tuple[BaseException, ...]:
+    following: Final = error.__context__
+    if following is None or links_left == 0:
+        return (error,)
+    return (error, *_context_chain(following, links_left - 1))
 
 
 def _raised_before_provider(error: BaseException) -> bool:
@@ -530,7 +596,9 @@ def _raised_before_provider(error: BaseException) -> bool:
     from litellm.exceptions import UnsupportedParamsError
 
     body: Final = getattr(error, "body", None)
-    return isinstance(error, UnsupportedParamsError) or (isinstance(body, Mapping) and body.get("param") == "priority")
+    return isinstance(error, UnsupportedParamsError) or (
+        not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority"
+    )
 
 
 def _shares_logging(request: Mapping[str, object]) -> bool:
@@ -546,6 +614,10 @@ class RustCoreUnsupported(AttributeError):
 
 
 # --- failures -----------------------------------------------------------------------------------
+
+
+def _answered_without_an_image(error: BaseException) -> bool:
+    return not _IMAGE_ANSWERS_WITHOUT_AN_IMAGE.isdisjoint(cls.__name__ for cls in type(error).__mro__)
 
 
 def failure_kind(error: BaseException) -> str:
@@ -582,7 +654,7 @@ def retry_after_seconds(error: BaseException) -> float | None:
 
 
 def attempt_failure(error: BaseException) -> Mapping[str, object]:
-    status: Final = getattr(error, "status_code", None)
+    status: Final = raised_status(error)
     num_retries: Final = getattr(error, "num_retries", None)
     # `_deployment_ids_to_skip_on_retry` reads the id off the exception.
     named_deployment: Final = getattr(error, "retry_skip_deployment_id", None) or getattr(
@@ -592,11 +664,11 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "ok": False,
         "kind": failure_kind(error),
         "status": status if isinstance(status, int) and 100 <= status <= 599 else None,
-        "status_absent": getattr(error, "status_code", "") == "",
+        "status_absent": status == "",
         "retry_after": retry_after_seconds(error),
         "num_retries": num_retries if isinstance(num_retries, int) and num_retries >= 0 else None,
         "failed_deployment_id": named_deployment if isinstance(named_deployment, str) else None,
-        "detail": str(error),
+        "detail": proxy_denial_readable_text(error),
         "classes": [cls.__name__ for cls in type(error).__mro__],
         "llm_provider": bool(getattr(error, "llm_provider", "")),
         "agentic_followup": is_agentic_followup_failure(error),
@@ -708,6 +780,7 @@ class Resolved:
     retry_after: float
     timeout: float | None
     fallbacks: list[object] | None  # mutable-ok: the setting as Python spells it
+    default_fallbacks: object
     context_window_fallbacks: list[object] | None  # mutable-ok: same
     content_policy_fallbacks: list[object] | None  # mutable-ok: same
     model_group_alias: Mapping[str, object]
@@ -746,21 +819,15 @@ class Resolved:
     @classmethod
     def of(cls, config: RouterConfig, dynamic: RouterDynamicConfig) -> "Resolved":
         get: Final = config.get
-        # The process list is the router's own, as in the Python router: default_fallbacks are
-        # appended to it in place.
-        configured: Final[list[object] | None] = (  # mutable-ok: the router's live list, as Python keeps it
-            list(_as_list(get("fallbacks"))) or (dynamic.fallbacks if dynamic.fallbacks else None)  # pyright: ignore[reportAssignmentType]  # the process list as given
-        )
+        configured: Final[Sequence[object] | None] = list(_as_list(get("fallbacks"))) or dynamic.fallbacks or None
         refuse_malformed_fallbacks(configured)
         default_fallbacks: Final = get("default_fallbacks") or dynamic.default_fallbacks
         if isinstance(default_fallbacks, str):
             raise TypeError(
                 f"default_fallbacks must be a list of model names, got '{default_fallbacks}'. Use ['{default_fallbacks}']"
             )
-        if default_fallbacks is not None and configured is not None:
-            configured.append({"*": default_fallbacks})
-        fallbacks: Final[list[object] | None] = (  # mutable-ok: see above
-            [{"*": default_fallbacks}] if default_fallbacks is not None and configured is None else configured
+        fallbacks: Final[list[object] | None] = (  # mutable-ok: the setting as Python spells it
+            configured if default_fallbacks is None else [*(configured or ()), {"*": default_fallbacks}]  # pyright: ignore[reportAssignmentType]  # the process list as given
         )
         content_policy: Final = list(_as_list(get("content_policy_fallbacks"))) or (
             list(dynamic.content_policy_fallbacks) if dynamic.content_policy_fallbacks else None
@@ -804,6 +871,8 @@ class Resolved:
                 else {}
             ),
         }
+        defaults: Final = dict(as_str_mapping(get("default_litellm_params")) or {})
+        apply_best_effort_alias(defaults)
         return cls(
             # An explicit `routing_strategy=None` is stored as None (no strategy picks).
             routing_strategy=None
@@ -825,11 +894,12 @@ class Resolved:
             timeout=_lenient_float(given_timeout, None) if given_timeout else None,
             given=MappingProxyType(kept),
             fallbacks=fallbacks,
+            default_fallbacks=default_fallbacks,
             context_window_fallbacks=list(_as_list(get("context_window_fallbacks")))
             or (list(dynamic.context_window_fallbacks) if dynamic.context_window_fallbacks else None),
             content_policy_fallbacks=content_policy,
             model_group_alias=MappingProxyType(dict(as_str_mapping(get("model_group_alias")) or {})),
-            default_litellm_params=MappingProxyType(dict(as_str_mapping(get("default_litellm_params")) or {})),
+            default_litellm_params=MappingProxyType(defaults),
             fallback_access_check=get("fallback_access_check"),
             fallback_budget_check=get("fallback_budget_check"),
             fallback_rate_limit_check=get("fallback_rate_limit_check"),
@@ -887,7 +957,9 @@ class Resolved:
                 updates[name] = _optional_bool(value)
             elif name == "enable_pre_call_checks":
                 updates[name] = bool(value)
-            elif name in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+            elif name == "fallbacks":
+                updates[name] = self._with_default_fallbacks(_as_list(value))
+            elif name in ("context_window_fallbacks", "content_policy_fallbacks"):
                 updates[name] = list(_as_list(value)) or None
             elif name == "default_deployment":
                 updates[name] = detached(value)
@@ -907,8 +979,19 @@ class Resolved:
             self,
             **updates,
             assigned=self.assigned | frozenset(values),
-            given=MappingProxyType({**self.given, **kept}),
+            given=MappingProxyType(
+                {**self.given, **kept, **({"fallbacks": updates["fallbacks"]} if "fallbacks" in updates else {})}
+            ),
         )  # pyright: ignore[reportArgumentType]  # each value converted to its field's type above
+
+    def _with_default_fallbacks(
+        self, fallbacks: Sequence[object]
+    ) -> list[object] | None:  # mutable-ok: the setting as Python spells it
+        """The fallbacks a settings change stores: the constructor's ``default_fallbacks`` stay
+        the ``"*"`` entry unless the new list brings its own."""
+        if self.default_fallbacks is None or any(isinstance(entry, Mapping) and "*" in entry for entry in fallbacks):
+            return list(fallbacks) or None
+        return [*fallbacks, {"*": self.default_fallbacks}]
 
     def _number_setting(self, name: str, value: object) -> object:
         """A numeric setting as the crate reads it; the value as given is kept in ``given``."""
@@ -1474,11 +1557,15 @@ class _EndpointPort:
     def resolve_alias(self, model: str) -> str | None:
         return self._core._hosted._core_get_model_from_alias(model)  # pyright: ignore[reportPrivateUsage]  # see the class docstring
 
-    def group_deployments(self, model_name: str) -> Sequence[Mapping[str, object]] | None:
-        return self._core._hosted._core_get_model_list(model_name=model_name)  # pyright: ignore[reportPrivateUsage]  # see the class docstring
+    def group_deployments(self, model_name: str, team_id: str | None = None) -> Sequence[Mapping[str, object]] | None:
+        return self._core._hosted._core_get_model_list(model_name=model_name, team_id=team_id)  # pyright: ignore[reportPrivateUsage]  # see the class docstring
 
     def group_members(self, model_name: str) -> Sequence[tuple[object, object]] | None:
         return self._core._hosted._group_members(model_name)  # pyright: ignore[reportPrivateUsage]  # see the class docstring
+
+    def served_deployments(self) -> tuple[Mapping[str, object], ...]:
+        records: Final = self._core._handle.deployments()  # pyright: ignore[reportPrivateUsage]  # see the class docstring
+        return tuple(_with_live_params(self._core, as_str_mapping(record) or {}) for record in records)
 
     def routed_name(self, model: object) -> str:
         return self._core.routed_name(model)
@@ -1621,7 +1708,15 @@ class RustCore(
         self._rebuild()
         self._join_callback_holders()
         self._checks: Final = OptionalChecks(
-            self, host, self._cache, self._usage, self._session_pins, self._hosted, ctx, config.arguments
+            self,
+            host,
+            self._cache,
+            self._usage,
+            self._session_pins,
+            self._hosted,
+            ctx,
+            config.arguments,
+            self._prefetch_strategy_and_selector,
         )
         self._hosted.checks = self._checks
         strategies.ensure_affinity = self._checks.ensure_deployment_affinity_callback
@@ -1656,7 +1751,7 @@ class RustCore(
 
     @classmethod
     def build(cls, config: RouterConfig, host: PythonHost) -> "RustCore":
-        from litellm.rust_bridge._native import RustBridgeDeclined
+        from litellm.rust_bridge._rust import RustBridgeDeclined
 
         extra: Final = unsupported_arguments(config)
         if extra:
@@ -1748,7 +1843,7 @@ class RustCore(
     # -- building --------------------------------------------------------------------------------
 
     def _new_handle(self, model_list: Sequence[object]) -> "RouterCoreHandle":
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         names: Final = [
             str(name)
@@ -2010,7 +2105,7 @@ class RustCore(
 
     def _live_handle(self) -> "RouterCoreHandle | None":
         """The handle the live model_list reads, once the constructor made one."""
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         handle: Final[object] = self.__dict__.get("_handle")
         return handle if isinstance(handle, RouterCoreHandle) else None
@@ -2023,7 +2118,7 @@ class RustCore(
     def _sync_registry(self) -> None:
         """After a host registry write: router-core already holds it (the build installed what it
         added, a removal came as a changeset), so only the settings it feeds move."""
-        from litellm.rust_bridge._native import RouterCoreHandle
+        from litellm.rust_bridge._rust import RouterCoreHandle
 
         self._tag_filtering_models = None
         handle: Final[object] = self.__dict__.get("_handle")
@@ -2130,6 +2225,7 @@ class RustCore(
         callbacks, so it binds none either: router-core reads what they would do for the request
         (``OptionalChecks.outcome_callbacks``)."""
         if request_scoped:
+            mark_request_scoped_registry(self._hosted)
             self._serve_through_request_logging()
         if logging_obj is not None:
             self._checks.bind_to_request_logging(logging_obj)
@@ -2207,6 +2303,7 @@ class RustCore(
         deleted: Final = [self._hosted._core_delete_deployment(id=i) for i in changes.delete]  # pyright: ignore[reportPrivateUsage]  # see __init__
         if changes.redis_cache is not None:
             # `_core_update_redis_cache`: the routing state's cache gains the Redis cache.
+            first_redis: Final = self._cache.redis_cache is None
             self._cache.attach_redis_cache(changes.redis_cache)
             redis: Final = connect(changes.redis_cache)
             self._usage.attach_redis(redis)
@@ -2215,6 +2312,9 @@ class RustCore(
             self._session_pins.attach_redis(redis)
             self._checks.prompt_caching_pin_cache.attach_redis_cache(changes.redis_cache)
             self._prerouter.attach_redis_cache(changes.redis_cache)
+            budget_limiter: Final = self._checks.budget_limiter()
+            if first_redis and budget_limiter is not None:
+                budget_limiter.reopen_provider_budgets_from_shared_cache()
         return ApplyResult(
             version=self._hosted._registry_version,  # pyright: ignore[reportPrivateUsage]  # see __init__
             upserted=upserted,
@@ -2617,11 +2717,23 @@ class RustCore(
             batch_api=batch_api,
             override_pre_call_check=override_pre_call_check,
         )
+        if kind == "pass_through":
+            with picks_reserve(_IN_PASS_THROUGH_CALL.get()):
+                return selection.run_sync()
         # A pick that makes no call holds no least-busy reservation (`select` on the Python core).
         with picks_reserve(False):
-            if kind == "pass_through":
-                return selection.run_sync()
             return await selection.run()
+
+    @contextlib.contextmanager
+    def reserving_picks(self, call_id: str) -> Generator[None, None, None]:
+        """A pass-through call's scope: only its ``select(kind="pass_through")`` picks hold a least-busy
+        reservation until the call starts, and a pick it never started is freed on exit."""
+        with owning_picks(self._selectors.reservations, call_id):
+            token: Final = _IN_PASS_THROUGH_CALL.set(True)
+            try:
+                yield
+            finally:
+                _IN_PASS_THROUGH_CALL.reset(token)
 
     async def async_get_available_deployment_for_pass_through(
         self,
@@ -2648,17 +2760,38 @@ class RustCore(
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: the legacy signature
     ) -> Mapping[str, object]:
         """The sync pick: no pre-routing, the sync strategies."""
+        return self.pick_sync_deployment(model, messages, input, specific_deployment, request_kwargs)
+
+    def pick_sync_deployment(
+        self,
+        model: str,
+        messages: object,
+        input: object,
+        specific_deployment: bool | None,
+        request_kwargs: Mapping[str, object] | None,
+        *,
+        resolve_pods: bool = True,
+    ) -> Mapping[str, object]:
         selection: Final = _Selection(
             self,
             model,
-            request_kwargs if request_kwargs is not None else {},
+            {} if request_kwargs is None else dict(request_kwargs),
             "sync_pick",
             specific_deployment,
             messages,
             input,
         )
-        picked: Final = selection.run_sync()
+        picked: Final = selection.run_sync(resolve_pods=resolve_pods)
         return picked if isinstance(picked, Mapping) else {}
+
+    def reserve_pod_sync(
+        self, deployment: object, request: Mapping[str, object], attempt_id: str
+    ) -> tuple[object, PodAttemptLease | None]:
+        discovery: Final = self._pick_discovery(sync=True)
+        if discovery is None:
+            return deployment, None
+        resolved, reservation = discovery.resolve_attempt(deployment, request, attempt_id, self._cache.redis_cache)
+        return resolved, None if reservation is None else PodAttemptLease(discovery.pod_sessions, reservation)
 
     def get_available_deployment_for_pass_through(
         self,
@@ -2741,7 +2874,7 @@ class RustCore(
         return self._call_sync(plan_for("completion"), request_from_call("completion", args, kwargs))
 
     def text_completion(self, *args: object, **kwargs: object) -> object:  # kwargs-ok: endpoint payload
-        return self._endpoints.text_completion(request_from_call("text_completion", args, kwargs))
+        return self._call_sync(plan_for("text_completion"), request_from_call("text_completion", args, kwargs))
 
     def embedding(
         self,
@@ -2774,10 +2907,12 @@ class RustCore(
         name: Final = (
             model if isinstance(model, str) else self._no_model_name() if model is None else self.routed_name(model)
         )
+        _refuse_a_name_holding_a_lone_surrogate(name)
         field: Final = plan.prepare_field or "metadata"
         if request.get(field) is not None and not isinstance(request.get(field), Mapping):
             raise TypeError(f"{field} must be a mapping")
         prepared: Final = dict(request) if prepared_already else self._endpoints.prepare(plan, request, model)  # pyright: ignore[reportArgumentType]  # the name as given, which the metadata keeps
+        apply_best_effort_alias(prepared)
         if not prepared_already:
             # `async_function_with_fallbacks`: a selection the caller sent is not one the router made,
             # so it never exempts a fallback target from the access gate.
@@ -2914,7 +3049,11 @@ class RustCore(
         # drops the others, and a Decisions call carrying media skips the deployments refusing it.
         handler: Final = plan.handler
         decisions_media: Final = handler in DECISIONS_MEDIA_CALL_TYPES and bool(
-            request.get("audio") or request.get("videos") or request_carries_json_input(request.get("input"))
+            request.get("audio")
+            or request.get("videos")
+            or request.get("documents")
+            or request_carries_json_input(request.get("input"))
+            or request_carries_file_input(request.get("input"))
         )
         return {
             **_request_narrowing(request),
@@ -3059,12 +3198,13 @@ class RustCore(
             owning_picks(self._selectors.reservations, call_id_of(CALL_IDENTITY.validate_python(request))),
         ):
             call, prepared = self._start(plan, request, routed, prepared_already=prepared_already)
-            arm_compaction_state(self._port, plan, prepared)  # pyright: ignore[reportArgumentType]  # the call's own dict
+            prepared_for_run: Final = with_generic_mirror_state(plan, prepared)
+            arm_compaction_state(self._port, plan, prepared_for_run)  # pyright: ignore[reportArgumentType]  # the call's own dict
             with (
                 picks_reserve(plan.endpoint not in _UNRESERVED_OPS),
-                self._usage_read_scope(str(prepared.get("model")), prepared),
+                self._usage_read_scope(str(prepared_for_run.get("model")), prepared_for_run),
             ):
-                driver, step = await self._run(plan, call, prepared, fresh=True, passthrough=passthrough)
+                driver, step = await self._run(plan, call, prepared_for_run, fresh=True, passthrough=passthrough)
             if step["kind"] == "failed":
                 raise driver.failed(step)
             return await driver.finish_async(step)
@@ -3079,6 +3219,7 @@ class RustCore(
         *,
         fresh: bool = False,
         passthrough: "Callable[[Mapping[str, object], str], Awaitable[object]] | None" = None,
+        caller_key_origin: str | None = None,
     ) -> "tuple[_Driver, Mapping[str, object]]":
         """Drive ``call`` to its ``done`` or ``failed`` step, answering every step on the host.
         ``cut_deployment`` is the attempt whose stream failed, for a recovery call, and
@@ -3086,13 +3227,22 @@ class RustCore(
         ``fresh`` is a call from the top, through the retry and fallback wrappers, and
         ``passthrough`` serves an attempt whose pick failed."""
         driver: Final = _Driver(
-            self, plan, prepared, cut_deployment, stream_failure, fresh=fresh, passthrough=passthrough
+            self,
+            plan,
+            prepared,
+            cut_deployment,
+            stream_failure,
+            fresh=fresh,
+            passthrough=passthrough,
+            caller_key_origin=caller_key_origin,
         )
         try:
-            return await self._run_steps(driver, call)
+            with under_total_deadline(async_total_deadline()):
+                return await self._run_steps(driver, call)
         except BaseException:
             driver.clear_errors()
             driver.close_route_phase()
+            await driver.discard_pending_pod_stream()
             raise
 
     async def _run_steps(
@@ -3128,6 +3278,8 @@ class RustCore(
                     outcome = await driver.pre_route(step)
                 case "done" | "failed":
                     driver.close_route_phase()
+                    if step["kind"] == "failed":
+                        await driver.discard_pending_pod_stream()
                     return driver, step
                 case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
                     raise RuntimeError(f"router-core returned an unknown step {other!r}")
@@ -3137,10 +3289,16 @@ class RustCore(
     ) -> object:
         # The sync routed calls pick with `picks_reserve(True)` inside `owning_picks`.
         with (
-            request_parent_otel_span(get_parent_otel_span_from_kwargs(request)),
-            owning_picks(self._selectors.reservations, call_id_of(CALL_IDENTITY.validate_python(request))),
+            under_total_deadline(None),
+            (
+                sync_total_timeout_keyword(request, self._resolved.default_litellm_params, self._host.monotonic)
+                if plan.endpoint in _TOTAL_TIMEOUT_SYNC_ENDPOINTS
+                else contextlib.nullcontext(request)
+            ) as routed,
+            request_parent_otel_span(get_parent_otel_span_from_kwargs(routed)),
+            owning_picks(self._selectors.reservations, call_id_of(CALL_IDENTITY.validate_python(routed))),
         ):
-            call, prepared = self._start(plan, request, overrides)
+            call, prepared = self._start(plan, routed, overrides)
             with picks_reserve(plan.endpoint not in _UNRESERVED_OPS):
                 driver, step = self._run_sync(plan, call, prepared, fresh=True)
             if step["kind"] == "failed":
@@ -3156,12 +3314,23 @@ class RustCore(
         stream_failure: tuple[int, BaseException] | None = None,
         *,
         fresh: bool = False,
+        caller_key_origin: str | None = None,
     ) -> "tuple[_Driver, Mapping[str, object]]":
-        driver: Final = _Driver(self, plan, prepared, cut_deployment, stream_failure, sync=True, fresh=fresh)
+        driver: Final = _Driver(
+            self,
+            plan,
+            prepared,
+            cut_deployment,
+            stream_failure,
+            sync=True,
+            fresh=fresh,
+            caller_key_origin=caller_key_origin,
+        )
         try:
             return self._run_sync_steps(driver, call)
         except BaseException:
             driver.clear_errors()
+            driver.discard_pending_pod_stream_sync()
             raise
 
     def _run_sync_steps(
@@ -3175,8 +3344,12 @@ class RustCore(
                 driver.log_outcomes_sync()
             match step["kind"]:
                 case "attempt":
-                    outcome = driver.attempt_sync(step)
+                    if isinstance(attempted := driver.attempt_sync(step), BaseException):
+                        raise attempted
+                    outcome = attempted
                 case "sleep":
+                    if _outlasts_total_timeout(_sleep_seconds(step)):
+                        raise _total_timeout_error(driver)
                     self._host.sleep_sync(_sleep_seconds(step))
                     outcome = None
                 case "allow_fallback":
@@ -3192,6 +3365,8 @@ class RustCore(
                 case "pre_route":
                     outcome = driver.pre_route_sync(step)
                 case "done" | "failed":
+                    if step["kind"] == "failed":
+                        driver.discard_pending_pod_stream_sync()
                     return driver, step
                 case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
                     raise RuntimeError(f"router-core returned an unknown step {other!r}")
@@ -3241,12 +3416,20 @@ class RustCore(
         request: Mapping[str, object],
         origin: Mapping[str, object],
         failure: BaseException,
+        *,
+        caller_key_origin: str | None = None,
     ) -> object:
         """The fallback walk for a stream that failed before content: the fallback's response with the
-        router's headers, or the error the walk ended on."""
+        router's headers, or the error the walk ended on. ``caller_key_origin`` is where the failed stream's
+        walk first sent the caller's key."""
         call: Final = self._recovery_call(recovery, op, request, origin, failure)
         driver, step = await self._run(
-            plan_for(op), call, request, origin.get("deployment_id"), (_origin_level(origin), failure)
+            plan_for(op),
+            call,
+            request,
+            origin.get("deployment_id"),
+            (_origin_level(origin), failure),
+            caller_key_origin=caller_key_origin,
         )
         if step["kind"] == "failed":
             raise driver.failed(step)
@@ -3259,34 +3442,54 @@ class RustCore(
         request: Mapping[str, object],
         origin: Mapping[str, object],
         failure: BaseException,
+        *,
+        caller_key_origin: str | None = None,
     ) -> object:
         call: Final = self._recovery_call(recovery, op, request, origin, failure)
         driver, step = self._run_sync(
-            plan_for(op), call, request, origin.get("deployment_id"), (_origin_level(origin), failure)
+            plan_for(op),
+            call,
+            request,
+            origin.get("deployment_id"),
+            (_origin_level(origin), failure),
+            caller_key_origin=caller_key_origin,
         )
         if step["kind"] == "failed":
             raise driver.failed(step)
         return driver.finish(step)
 
     async def retry_stream(
-        self, op: str, request: Mapping[str, object], origin: Mapping[str, object], failure: BaseException
+        self,
+        op: str,
+        request: Mapping[str, object],
+        origin: Mapping[str, object],
+        failure: BaseException,
+        *,
+        caller_key_origin: str | None = None,
     ) -> "tuple[object, int, int] | BaseException":
         """A same-group retry of a stream that failed before content: the retried response (without the
         router's headers) with the retry count and budget, or the newest failure (``failure`` itself
         when no retry ran)."""
         call: Final = self._recovery_call("retry", op, request, origin, failure)
-        driver, step = await self._run(plan_for(op), call, request, origin.get("deployment_id"))
+        driver, step = await self._run(
+            plan_for(op), call, request, origin.get("deployment_id"), caller_key_origin=caller_key_origin
+        )
         try:
             await await_all(driver.outcomes.take_pending())
             if step["kind"] == "failed":
-                return driver.last_error if driver.last_error is not None else failure
+                return (
+                    driver.last_error if driver.last_error is not None and not driver.raises_stream_origin else failure
+                )
             attempted: Final = step.get("attempted_retries")
             budget: Final = step.get("max_retries")
             return (
-                driver.response,
+                driver.take_response(),
                 attempted if isinstance(attempted, int) else 0,
                 budget if isinstance(budget, int) else 0,
             )
+        except BaseException:
+            await driver.discard_pending_pod_stream()
+            raise
         finally:
             driver.clear_errors()
 
@@ -3352,29 +3555,31 @@ class RustCore(
         if callable(assigned):
             # The async pick assigned through the deprecated attribute answers, as Python's
             # replaced `_core_async_get_available_deployment` does.
-            answer: Final[object] = assigned(
-                model=str(step.get("model")),
-                request_kwargs=request,
-                messages=request.get("messages") if messages is _NO_INPUT else messages,
-                input=request.get("input") if input is _NO_INPUT else input,
-                specific_deployment=request.get("specific_deployment")
-                if specific_deployment is _NO_INPUT
-                else specific_deployment,
-            )
-            chosen: Final[object] = await answer if inspect.isawaitable(answer) else answer
-            return _custom_pick(chosen)
+            with narrowed_for_custom_pick(request, step) as narrowed:
+                answer: Final[object] = assigned(
+                    model=str(step.get("model")),
+                    request_kwargs=narrowed,
+                    messages=request.get("messages") if messages is _NO_INPUT else messages,
+                    input=request.get("input") if input is _NO_INPUT else input,
+                    specific_deployment=request.get("specific_deployment")
+                    if specific_deployment is _NO_INPUT
+                    else specific_deployment,
+                )
+                chosen: Final[object] = await answer if inspect.isawaitable(answer) else answer
+            return _custom_pick(chosen, str(step.get("model")), self._handle.deployment)
         custom: Final = None if pass_through else self._custom_strategy
         if custom is not None:
-            picked: Final[object] = await custom.async_get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
-                model=str(step.get("model")),
-                messages=request.get("messages") if messages is _NO_INPUT else messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as given
-                input=request.get("input") if input is _NO_INPUT else input,  # pyright: ignore[reportArgumentType]  # the request's input, as given
-                specific_deployment=request.get("specific_deployment")
-                if specific_deployment is _NO_INPUT
-                else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
-                request_kwargs=request,  # pyright: ignore[reportArgumentType]  # the request kwargs, as given
-            )
-            return _custom_pick(picked)
+            with narrowed_for_custom_pick(request, step) as narrowed:
+                picked: Final[object] = await custom.async_get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
+                    model=str(step.get("model")),
+                    messages=request.get("messages") if messages is _NO_INPUT else messages,  # pyright: ignore[reportArgumentType]  # the request's messages, as given
+                    input=request.get("input") if input is _NO_INPUT else input,  # pyright: ignore[reportArgumentType]  # the request's input, as given
+                    specific_deployment=request.get("specific_deployment")
+                    if specific_deployment is _NO_INPUT
+                    else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
+                    request_kwargs=narrowed,  # pyright: ignore[reportArgumentType]  # the request kwargs, as given
+                )
+            return _custom_pick(picked, str(step.get("model")), self._handle.deployment)
         if not isinstance(request, dict):
             return None
         depth: Final = step.get("fallback_depth")
@@ -3436,16 +3641,17 @@ class RustCore(
         custom: Final = self._custom_strategy
         if custom is None:
             return None
-        picked: Final[object] = custom.get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
-            model=str(step.get("model")),
-            messages=request.get("messages") if messages is _NO_INPUT else messages,  # pyright: ignore[reportArgumentType]  # see _pre_route
-            input=request.get("input") if input is _NO_INPUT else input,  # pyright: ignore[reportArgumentType]  # same
-            specific_deployment=request.get("specific_deployment")
-            if specific_deployment is _NO_INPUT
-            else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
-            request_kwargs=request,  # pyright: ignore[reportArgumentType]  # same
-        )
-        return _custom_pick(picked)
+        with narrowed_for_custom_pick(request, step) as narrowed:
+            picked: Final[object] = custom.get_available_deployment(  # pyright: ignore[reportUnknownMemberType]  # the strategy's untyped pick
+                model=str(step.get("model")),
+                messages=request.get("messages") if messages is _NO_INPUT else messages,  # pyright: ignore[reportArgumentType]  # see _pre_route
+                input=request.get("input") if input is _NO_INPUT else input,  # pyright: ignore[reportArgumentType]  # same
+                specific_deployment=request.get("specific_deployment")
+                if specific_deployment is _NO_INPUT
+                else specific_deployment,  # pyright: ignore[reportArgumentType]  # same
+                request_kwargs=narrowed,  # pyright: ignore[reportArgumentType]  # same
+            )
+        return _custom_pick(picked, str(step.get("model")), self._handle.deployment)
 
     # -- select steps ----------------------------------------------------------------------------
 
@@ -3537,6 +3743,7 @@ class RustCore(
         sent: Final = {**defaults, **request}
         audio: Final = bool(request.get("audio"))
         videos: Final = bool(request.get("videos"))
+        documents: Final = bool(request.get("documents"))
         decision_input: Final = routed_decision_input(request.get("input"))
         return [
             str(id)
@@ -3547,6 +3754,7 @@ class RustCore(
                 sent,
                 audio=audio,
                 videos=videos,
+                documents=documents,
                 decision_input=decision_input,
             )
         ]
@@ -3863,7 +4071,7 @@ class RustCore(
             return frozenset()
         tag_request: Final = {**request, field: {**metadata}} if isinstance(metadata, Mapping) else dict(request)
         found = frozenset[str]()  # rebind-ok: gains each pass's tag routing picks
-        remaining = [  # rebind-ok: each pass drops what tag routing just picked
+        remaining: list[Mapping[str, object]] = [  # rebind-ok: each pass drops what tag routing just picked
             record for record in routable if picked_id(record) in among
         ]
         while remaining:
@@ -4073,10 +4281,36 @@ def _origin_level(origin: Mapping[str, object]) -> int:
 def _error_outlasting_total_timeout(driver: "_Driver", seconds: float) -> BaseException | None:
     """The error a retry would have answered when its backoff outlasts the request's total_timeout: the
     call ends with it now, rather than with a timeout after waiting out the rest of the budget."""
+    return driver.last_error if _outlasts_total_timeout(seconds) else None
+
+
+def _outlasts_total_timeout(seconds: float) -> bool:
     deadline: Final = current_total_deadline()
-    if deadline is None or deadline.allows_wait(seconds):
-        return None
-    return driver.last_error
+    return deadline is not None and not deadline.allows_wait(seconds)
+
+
+def _total_timeout_error(driver: "_Driver") -> BaseException:
+    if driver.last_error is not None:
+        return driver.last_error
+    if driver.stream_failure is not None:
+        return driver.stream_failure
+    model: Final = driver.requested_model
+    return Timeout(
+        "the request used up its total_timeout before its first attempt",
+        model if isinstance(model, str) else None,
+        None,
+    )
+
+
+def _total_timeout_spent() -> bool:
+    deadline: Final = current_total_deadline()
+    return deadline is not None and deadline.remaining() == 0
+
+
+def _cut_off_by_total_timeout(error: BaseException) -> bool:
+    """A sync attempt waits on its provider no longer than its total_timeout has left, so a timeout once that time is
+    gone is the caller's budget running out, never the deployment's failure, as the proxy cancels that attempt."""
+    return isinstance(error, Timeout) and _total_timeout_spent()
 
 
 def _sleep_seconds(step: Mapping[str, object]) -> float:
@@ -4185,6 +4419,86 @@ _IO_TOKEN_USAGE: Final = TypeAdapter(tuple[int | None, int | None])
 
 # The plans whose kwargs carry `original_generic_function`, which the fallback cooldown reads.
 _GENERIC_API_KINDS: Final = frozenset(("generic", "search"))
+_OCR_HANDLERS: Final = frozenset(("aocr", "ocr"))
+
+
+def _may_serve_ocr(deployment: Mapping[str, object]) -> bool:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    configured_mode: Final = _known_mode(model_info.get("mode"))
+    if configured_mode is not None:
+        return configured_mode == "ocr"
+    catalog_modes: Final = _catalog_modes(model_info, as_str_mapping(deployment.get("litellm_params")) or {})
+    return not catalog_modes or "ocr" in catalog_modes
+
+
+def _catalog_modes(model_info: Mapping[str, object], litellm_params: Mapping[str, object]) -> frozenset[str]:
+    provider: Final = litellm_params.get("custom_llm_provider")
+    models: Final = (model_info.get("base_model"), litellm_params.get("base_model"), litellm_params.get("model"))
+    return frozenset(
+        mode
+        for model in models
+        if isinstance(model, str)
+        and (mode := _known_mode(_catalog_mode(model, provider if isinstance(provider, str) else None)))
+    )
+
+
+def _known_mode(mode: object) -> str | None:
+    if not isinstance(mode, str):
+        return None
+    return mode.strip().lower() or None
+
+
+def _catalog_mode(model: str, custom_llm_provider: str | None) -> object:
+    from litellm.utils import ModelInfoLookupMiss, catalog_with_runtime_registrations, lookup_catalog_model_info
+
+    info: Final = lookup_catalog_model_info(model, custom_llm_provider)
+    key: Final = None if isinstance(info, ModelInfoLookupMiss) else info.get("key")
+    row: Final = catalog_with_runtime_registrations().get(key) if isinstance(key, str) else None
+    return None if row is None else row.get("mode")
+
+
+def _fallback_target_deployments(
+    registry: RouterRegistry, target: str, team_id: str | None
+) -> tuple[Mapping[str, object], ...]:
+    resolved: Final = registry.resolve(target, kind="alias") or target
+    routing_group: Final = registry.routing_group(resolved)
+    names: Final = (resolved,) if routing_group is None else tuple(routing_group.models)
+    return tuple(
+        itertools.chain.from_iterable(
+            registry.deployments(name, source="group", team_id=team_id) or () for name in names
+        )
+    )
+
+
+def _no_deployment_serves_ocr(deployments: Sequence[Mapping[str, object]] | None) -> bool:
+    if not deployments:
+        return False
+    return not any(_may_serve_ocr(deployment) for deployment in deployments)
+
+
+def _fallback_chain_names(fallbacks: object, lookup: tuple[str, ...]) -> tuple[str, ...]:
+    from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets, fallback_target_name
+
+    names: Final = map(fallback_target_name, continuation_fallback_targets(fallbacks, lookup))
+    return tuple(name for name in names if name is not None)
+
+
+def _groups_reached_through(
+    registry: RouterRegistry,
+    fallbacks: object,
+    primary_lookup: tuple[str, ...],
+    frontier: tuple[str, ...],
+    seen: frozenset[str],
+    depth: int = 0,
+) -> frozenset[str]:
+    chains: Final = (
+        _fallback_chain_names(fallbacks, (group, registry.resolve(group, kind="alias") or group, *primary_lookup))
+        for group in frontier
+    )
+    reached: Final = tuple(dict.fromkeys(name for name in itertools.chain.from_iterable(chains) if name not in seen))
+    if not reached or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return seen | frozenset(reached)
+    return _groups_reached_through(registry, fallbacks, primary_lookup, reached, seen | frozenset(reached), depth + 1)
 
 
 class _NotSynchronous(TypeError):
@@ -4192,6 +4506,19 @@ class _NotSynchronous(TypeError):
 
 
 _MEMBER_READ_PICKS: Final = frozenset({"healthy", "pass_through", "sync_pick"})
+
+
+def _refuse_a_name_holding_a_lone_surrogate(name: object) -> None:
+    shown: Final = escaped_lone_surrogate_name(name)
+    if shown is None:
+        return
+    import litellm.exceptions as litellm_exceptions
+
+    raise litellm_exceptions.BadRequestError(
+        message=f"You passed in model={shown}. {RouterErrors.no_healthy_deployments.value}",
+        model=shown,
+        llm_provider="",
+    )
 
 
 class _Selection:
@@ -4218,6 +4545,7 @@ class _Selection:
         self._model: Final = (
             model if isinstance(model, str) else core.routed_name(model, read_as_member=kind in _MEMBER_READ_PICKS)
         )
+        _refuse_a_name_holding_a_lone_surrogate(self._model)
         self._request: Final = request
         self._kind: Final = kind
         self._messages: Final = messages
@@ -4277,9 +4605,7 @@ class _Selection:
 
     def _served(self, record: object) -> Mapping[str, object]:
         """A deployment as served: its record, with the litellm_params values JSON carries as text."""
-        return _with_live_params(
-            self._core, for_requested_model(typed_deployment(as_str_mapping(record) or {}), self._model)
-        )
+        return _with_live_params(self._core, typed_deployment(as_str_mapping(record) or {}))
 
     def _failed(self, step: Mapping[str, object], *, sync: bool) -> BaseException:
         core: Final = self._core
@@ -4315,7 +4641,7 @@ class _Selection:
                     outcome = await core._answer_cache(step)  # pyright: ignore[reportPrivateUsage]  # see above
                 case "select" if step.get("stage") == "callback_filters":
                     outcome, self._filter_error = await core._answer_callback_filters(  # pyright: ignore[reportPrivateUsage]  # see above
-                        step, self._request, self._messages
+                        step, self._request, self._messages, self._input
                     )
                 case "select":
                     outcome = await core._answer_select(  # pyright: ignore[reportPrivateUsage]  # see above
@@ -4357,7 +4683,7 @@ class _Selection:
         discovery: Final = core._pick_discovery(sync=True)  # pyright: ignore[reportPrivateUsage]  # see _resolved_pod
         return done if discovery is None else discovery.resolve_deployment(done, self._request)
 
-    def run_sync(self) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
+    def run_sync(self, *, resolve_pods: bool = True) -> Mapping[str, object] | Sequence[Mapping[str, object]]:
         core: Final = self._core
         outcome: object = None  # rebind-ok: the answer to the last step
         while True:
@@ -4373,7 +4699,7 @@ class _Selection:
                     )
                 case "done":
                     done = self._done(step)
-                    if self._kind != "sync_pick" or not isinstance(done, Mapping):
+                    if not resolve_pods or self._kind != "sync_pick" or not isinstance(done, Mapping):
                         return done
                     # `get_available_deployment` resolves its pick to a pod.
                     return self._resolved_pod_sync(core, done)
@@ -4449,12 +4775,28 @@ def _validate_deployment_guardrails(deployment: Mapping[str, object]) -> None:
         reject_unregistered_deployment_guardrails(guardrails)
 
 
-def _custom_pick(picked: object) -> Mapping[str, object]:
-    """A custom strategy's answer as the deployment document the Rust core serves."""
+def _custom_pick(
+    picked: object, requested: str, registered: Callable[[str], Mapping[str, object] | None]
+) -> Mapping[str, object]:
+    """A custom strategy's answer as the deployment document the Rust core serves as is, a wildcard
+    deployment's model filled in from ``requested`` unless the router already served it filled."""
     document: Final = as_str_mapping(picked)
     if document is None:
         raise TypeError(f"the custom routing strategy returned {type(picked).__name__}, not a deployment")
-    return _document(document)
+    if _model_differs_from_its_record(document, registered):
+        return _document(document)
+    return _document(for_requested_model(document, requested))
+
+
+def _model_differs_from_its_record(
+    document: Mapping[str, object], registered: Callable[[str], Mapping[str, object] | None]
+) -> bool:
+    model_id: Final = (as_str_mapping(document.get("model_info")) or {}).get("id")
+    record: Final = registered(str(model_id)) if model_id is not None else None
+    if record is None:
+        return False
+    model: Final = (as_str_mapping(document.get("litellm_params")) or {}).get("model")
+    return model != (as_str_mapping(record.get("litellm_params")) or {}).get("model")
 
 
 def _with_target_order(kwargs: Mapping[str, object], order: object) -> Mapping[str, object]:
@@ -4529,6 +4871,7 @@ _ATTEMPT_LOG_NAMES: Final = MappingProxyType(
         "aspeech": "litellm.aspeech",
         "arerank": "litellm.arerank",
         "atext_completion": "litellm.atext_completion",
+        "text_completion": "litellm.text_completion",
         "aadapter_completion": "litellm.aadapter_completion",
     }
 )
@@ -4581,6 +4924,10 @@ def _params_base_model(core: RustCore, deployment_id: str) -> str | None:
     return base_model if isinstance(base_model, str) else None
 
 
+def _deployment_id(deployment: Mapping[str, object]) -> object:
+    return (as_str_mapping(deployment.get("model_info")) or {}).get("id")
+
+
 class _Driver:
     """Answers the attempt and fallback steps of one call, and shapes its result.
 
@@ -4601,6 +4948,7 @@ class _Driver:
         sync: bool = False,
         fresh: bool = False,
         passthrough: "Callable[[Mapping[str, object], str], Awaitable[object]] | None" = None,
+        caller_key_origin: str | None = None,
     ) -> None:
         self._core: Final = core
         self._sync: Final = sync
@@ -4610,6 +4958,8 @@ class _Driver:
         self._request: Final = request
         self._cut_deployment: Final = cut_deployment if isinstance(cut_deployment, str) else None
         self._last_response: object = None
+        self._pending_pod_stream: tuple[object, StreamAttempt] | None = None
+        self._caller_key_origin: str | None = caller_key_origin
         self._last_error: BaseException | None = None
         # The level the call raises from: a fallback walk re-entered from a failed stream starts at
         # the level that stream served, on the failure ``async_function_with_fallbacks_common_utils``
@@ -4620,7 +4970,12 @@ class _Driver:
         self._level_errors: Final[dict[int, BaseException]] = dict(  # mutable-ok: filled as the call runs
             (stream_failure,) if stream_failure else ()
         )
-        self._queue_rejection: QueueRejectedError | None = None
+        self._first_base_attempt_error: BaseException | None = stream_failure[1] if stream_failure else None
+        self._stream_failure: Final = stream_failure[1] if stream_failure else None
+        self._ending_error: BaseException | None = None
+        self._answer_without_an_image: BaseException | None = None
+        self._attempt_errors: Final[dict[tuple[int, str], BaseException]] = {}  # mutable-ok: filled as the call runs
+        self._raises_stream_origin: bool = False
         # The retry counts an exhausted retry loop stamps on the pick error its level then raises.
         self._pending_stamps: Final[dict[int, tuple[object, object]]] = {}  # mutable-ok: filled as the call runs
         # Each level's current hop's first failure, once it retries: the error its retry loop raises
@@ -4634,6 +4989,11 @@ class _Driver:
         self._served: tuple[str | None, Mapping[str, object]] = (None, MappingProxyType({}))
         # The latest attempt's deployment and call, which a blocked response is raised from.
         self._latest_call: tuple[Mapping[str, object], AttemptCall] | None = None
+        # The cache locks of the requested model, which its fallbacks follow: its latest attempted
+        # deployment's, or every configured one's when this driver attempted none (all cooled down,
+        # or a recovery call from a failed stream whose deployment is not among them).
+        self._cache_lock: Mapping[str, object] | None = None
+        self._cache_lock_known: bool = False
         # A sync attempt's stream is reading its first chunk, so a failure now is the stream's to log.
         self._reading_first_chunk: bool = False
         self._attempts: int = 0
@@ -4650,15 +5010,32 @@ class _Driver:
         # The fallback level the walk is at, from its fallback events.
         self._level: int = self._base_level
         # The primary level reached the end of `async_function_with_fallbacks_common_utils`, the
-        # only place the outcome message is appended: not its early raises, nor its order path.
+        # only place the outcome message is appended: not its early raises.
         self._explains_failure: bool = False
+        self._fallback_ran: bool = False
+        self._order_hops: Final[set[int]] = set()  # mutable-ok: tracks the open order hops
+        self._order_attempt_failed: bool = False
+        self._hop_labels: Final[dict[int, str]] = {}  # mutable-ok: tracks the open fallback hops
+        self._failed_hop_labels: Final[  # mutable-ok: child errors and labels move to their parent as hops unwind
+            dict[int, tuple[BaseException, str]]
+        ] = {}
+        self._order_failure: tuple[BaseException, BaseException, str] | None = None
 
     def clear_errors(self) -> None:
         self._last_error = None
-        self._queue_rejection = None
+        self._ending_error = None
+        self._answer_without_an_image = None
         self._level_errors.clear()
+        self._first_base_attempt_error = None
         self._hop_first.clear()
+        self._attempt_errors.clear()
+        self._raises_stream_origin = False
         self._level_picks.clear()
+        self._order_hops.clear()
+        self._order_attempt_failed = False
+        self._hop_labels.clear()
+        self._failed_hop_labels.clear()
+        self._order_failure = None
 
     def _blocked(self, response: object, endpoint_name: str) -> str | None:
         """How the provider blocked a served response, the first check of
@@ -4737,6 +5114,17 @@ class _Driver:
         self._last_error = raised
         self._level_errors[level if isinstance(level, int) else 0] = raised
 
+    def _context_window_raised(self, event: Mapping[str, object]) -> None:
+        if event.get("stream_origin") is True:
+            self._raises_stream_origin = True
+            return
+        level: Final = event.get("level")
+        at: Final = level if isinstance(level, int) else 0
+        refused: Final = self._attempt_errors.get((at, str(event.get("deployment_id"))))
+        if refused is not None:
+            self._last_error = refused
+            self._level_errors[at] = refused
+
     def _cause_error(self, event: Mapping[str, object]) -> BaseException | None:
         """The error the ``cause`` of a ``retry_logged`` or ``retry_policy_raised`` event names."""
         match event.get("cause"):
@@ -4753,9 +5141,10 @@ class _Driver:
     def _picked_error(self, event: Mapping[str, object]) -> BaseException:
         """The error a pick an event names raised, as a failed step with that error raises it."""
         model: Final = str(event.get("failed_model") or event.get("model"))
-        return self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        refusal: Final = self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             event, model, None, request=self._request, has_input=self._has_input(), tags=not self._sync
         )
+        return response_not_found(self._plan, self._request, refusal)
 
     def _pick_raised(self, error: Exception, *, logged: bool) -> Mapping[str, object]:
         """A pick raised on the host (a strategy, a tag filter, a pre-routing hook): the try fails with
@@ -4764,7 +5153,7 @@ class _Driver:
         if isinstance(error, RustCoreUnsupported):
             raise error
         if isinstance(error, QueueRejectedError):
-            self._queue_rejection = error
+            self._ending_error = error
         if logged:
             self._log_pick_failure(error)
         else:
@@ -4850,11 +5239,39 @@ class _Driver:
         hop's error, which the hop's level ended on, unless the level keeps its own."""
         level: Final = event.get("level")
         at: Final = level if isinstance(level, int) else 0
+        own: Final = self._level_errors.get(at)
         last_hop: Final = self._level_errors.get(at + 1)
         if event.get("last_hop") is True and last_hop is not None:
             self._level_errors[at] = last_hop
         if at == self._base_level:
+            distinct_order_failure: Final = self._order_attempt_failed and own is not last_hop
+            if distinct_order_failure and own is not None and last_hop is not None:
+                hop: Final = self._failed_hop_labels.get(at)
+                label: Final = hop[1] if hop is not None and hop[0] is last_hop else "A later attempt"
+                self._order_failure = own, last_hop, label
             self._explains_failure = False
+            self._fallback_ran = True
+
+    def _remember_hop_label(self, event: Mapping[str, object]) -> None:
+        target: Final = event.get("to")
+        order: Final = event.get("order")
+        if not isinstance(target, str) or "unroutable" in event:
+            return
+        model: Final = redact_string(target)
+        self._hop_labels[self._level] = (
+            f"Deployment at order {order} in model group {model!r}"
+            if isinstance(order, int)
+            else f"Fallback to model group {model!r}"
+        )
+
+    def _remember_failed_hop_label(self, parent: int, failed: bool) -> None:
+        level: Final = parent + 1
+        label: Final = self._hop_labels.pop(level, "A later attempt")
+        nested: Final = self._failed_hop_labels.pop(level, None)
+        error: Final = self._level_errors.get(level)
+        self._failed_hop_labels.pop(parent, None)
+        if failed and error is not None:
+            self._failed_hop_labels[parent] = error, nested[1] if nested is not None and nested[0] is error else label
 
     def _logged_off_the_loop(self) -> bool:
         """Whether litellm logged the attempt's failure on a thread with no running loop. An async
@@ -4881,7 +5298,7 @@ class _Driver:
         with contextlib.suppress(RuntimeError):
             fire(
                 deployment_id,
-                getattr(self._last_error, "status_code", ""),
+                raised_status(self._last_error),
                 self._python_cooldown_time(seconds) if isinstance(seconds, float) else None,
             )
 
@@ -4919,6 +5336,11 @@ class _Driver:
                 return
             self._explain_no_fallback_group(own, at)
         raised: Final = self._level_errors.get(at + 1, own) if event.get("last_hop") is True else own
+        if raised is not None and raised is not own and self._is_create_that_may_already_exist(raised):
+            self._level_errors[at] = raised
+            if at == self._base_level:
+                self._explains_failure = False
+                self._fallback_ran = True
         self.outcomes.failed_fallbacks(
             RoutingContext(self._core),  # pyright: ignore[reportArgumentType]  # the read uses registry() and health()
             truncate_fallback_error_detail(redact_string(str(raised))),
@@ -5016,6 +5438,9 @@ class _Driver:
             if event.get("kind") == "retry_count_raised":
                 self._count_raised(event)
                 continue
+            if event.get("kind") == "context_window_raised":
+                self._context_window_raised(event)
+                continue
             if event.get("kind") == "level_failed":
                 self._level_failed(event)
                 continue
@@ -5030,6 +5455,12 @@ class _Driver:
                 self._carry_superseded_usage()
                 hop_level = event.get("level")
                 self._level = hop_level if isinstance(hop_level, int) else self._level
+                self._remember_hop_label(event)
+                parent_level = self._level - 1
+                if isinstance(event.get("order"), int) and (
+                    parent_level == self._base_level or parent_level in self._order_hops
+                ):
+                    self._order_hops.add(self._level)
                 if "unroutable" in event:
                     self._level_errors[self._level] = self._unroutable_error(event["unroutable"])
                 continue
@@ -5051,6 +5482,8 @@ class _Driver:
                 level = event.get("level")
                 at = level if isinstance(level, int) else 0
                 self._level = at
+                self._order_hops.discard(at + 1)
+                self._remember_failed_hop_label(at, event.get("succeeded") is not True)
                 self.outcomes.done(
                     event,
                     self._level_errors.get(at, self._last_error),
@@ -5093,32 +5526,44 @@ class _Driver:
                 error.max_retries = event.get("max")  # pyright: ignore[reportAttributeAccessIssue]  # Python's router stamps the same attributes
                 error.num_retries = event.get("attempted")  # pyright: ignore[reportAttributeAccessIssue]  # same
 
-    def _call(self, step: Mapping[str, object]) -> "tuple[Mapping[str, object], AttemptCall]":
+    def _call(self, step: Mapping[str, object]) -> "tuple[Mapping[str, object], AttemptCall, Mapping[str, object]]":
         name: Final = step.get("model")
         requested: Final = str(name) if name is not None else str(self._request.get("model"))
         deployment: Mapping[str, object] = (  # rebind-ok: given its live params below
             # A default deployment whose id is not a string is called as Python copies it, id and all.
             as_str_mapping(default_deployment_copy(self._core._resolved.default_deployment, requested)) or {}  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             if step.get("deployment_id") == DEFAULT_DEPLOYMENT_COPIED_ID
-            else for_requested_model(typed_deployment(as_str_mapping(step.get("deployment")) or {}), requested)
+            else typed_deployment(as_str_mapping(step.get("deployment")) or {})
         )
         # The values its JSON record carries as text (an Exception `mock_response`) called as configured.
         deployment = _with_live_params(self._core, deployment)
         self._attempts += 1
         self._attempt_started = datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline's api_call_start_time
-        from litellm.rust_bridge._native import AttemptShape
+        from litellm.rust_bridge._rust import AttemptShape
 
         shape: Final = step.get("shape")
         if not isinstance(shape, AttemptShape):
             raise TypeError(f"the attempt step carries no AttemptShape: {shape!r}")
+        params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+        if shape.fallback_model_group is None:
+            self._cache_lock, self._cache_lock_known = cache_lock(params), True
+        else:
+            if not self._cache_lock_known:
+                self._cache_lock, self._cache_lock_known = self._configured_cache_lock(), True
+            deployment = {  # rebind-ok: the fallback's params under the requested model's cache lock
+                **deployment,
+                "litellm_params": with_cache_lock(params, self._cache_lock),
+            }
+        request: Final = self._attempt_request(step, self._inherited_request(step, deployment, shape, requested))
         call: Final = attempt_call(
             self._core._port,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             self._plan,
-            self._attempt_request(step),
+            request,
             deployment,
             group=requested,
             requested=requested,
             fallback_model_group=shape.fallback_model_group,
+            authenticated=self._request,
         )
         self._strip_undecryptable_reasoning(step, shape, deployment, call.kwargs)
         shaped: Final = shape_attempt_kwargs(call.kwargs, deployment)
@@ -5131,7 +5576,24 @@ class _Driver:
         self._latest_call = (deployment, call)
         if call.refused is None:
             self._core._endpoints.counters.started(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
-        return deployment, call
+        return deployment, call, request
+
+    def _configured_cache_lock(self) -> Mapping[str, object] | None:
+        """The lock of the deployment a failed stream ran on, for its recovery call, else of every
+        deployment the request could route to (its alias and team resolved), the strictest of each."""
+        members: Final = tuple(
+            as_str_mapping(member) or {}
+            for member in self._core.registry().deployments(
+                str(self._request.get("model")), source="routable", request=self._request
+            )
+        )
+        cut: Final = tuple(
+            member
+            for member in members
+            if (as_str_mapping(member.get("model_info")) or {}).get("id") == self._cut_deployment
+        )
+        locks: Final = (cache_lock(as_str_mapping(member.get("litellm_params")) or {}) for member in cut or members)
+        return strictest_cache_lock(tuple(lock for lock in locks if lock is not None))
 
     def _strip_undecryptable_reasoning(
         self,
@@ -5154,15 +5616,27 @@ class _Driver:
         )
 
     @property
-    def response(self) -> object:
-        return self._last_response
-
-    @property
     def last_error(self) -> BaseException | None:
         return self._last_error
 
+    @property
+    def stream_failure(self) -> BaseException | None:
+        return self._stream_failure
+
+    @property
+    def requested_model(self) -> object:
+        return self._request.get("model")
+
+    @property
+    def raises_stream_origin(self) -> bool:
+        return self._raises_stream_origin
+
     def _stream_attempt(
-        self, step: Mapping[str, object], kwargs: Mapping[str, object], slot: "contextlib.ExitStack | None" = None
+        self,
+        step: Mapping[str, object],
+        kwargs: Mapping[str, object],
+        slot: "contextlib.ExitStack | None" = None,
+        pod_lease: PodAttemptLease | None = None,
     ) -> StreamAttempt:
         def number(key: str) -> int:
             value: Final = step.get(key)
@@ -5183,9 +5657,29 @@ class _Driver:
             deployment_id=deployment_id if isinstance(deployment_id, str) else None,
             attempted_retries=number("retry"),
             routed=routed if isinstance(routed, str) else None,
+            refused_ids=_strings(step.get("refused_ids")),
+            provider_refused_window=step.get("provider_refused_window") is True,
+            attempted_targets=tuple(as_object_list(step.get("attempted_targets")) or ()),
+            params=as_str_mapping(step.get("params")),
             slot=slot,
+            pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),
+            caller_key_origin=self._caller_key_origin,
+            total_deadline=current_total_deadline(),
         )
+
+    def _is_create_that_may_already_exist(self, error: BaseException) -> bool:
+        from litellm.router_utils.fallback_event_handlers import is_create_that_may_already_exist
+
+        return is_create_that_may_already_exist(self._plan.handler, error)
+
+    def _create_may_exist(self, error: BaseException, model_group: str) -> bool:
+        from litellm.router_utils.fallback_event_handlers import log_create_not_resent
+
+        if not self._is_create_that_may_already_exist(error):
+            return False
+        log_create_not_resent(model_group)
+        return True
 
     def _failed(
         self,
@@ -5193,20 +5687,35 @@ class _Driver:
         deployment: Mapping[str, object],
         call: "AttemptCall | None",
         error: BaseException,
+        *,
+        counts_failure: bool = True,
     ) -> Mapping[str, object]:
         # What litellm's failure logging read, before the attempt helper's `except` wrote on it.
-        detail: Final = str(error)
+        detail: Final = proxy_denial_readable_text(error)
         if call is not None:
             _log_attempt(self._plan, call.model_name, error)
         served: Final = call.served if call is not None else {}  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
         stamp_error(self._plan, error, deployment, served)  # pyright: ignore[reportUnknownArgumentType]  # litellm's untyped helpers and request values
-        self._core._endpoints.attempt_failed(self._plan, error, deployment, call, str(step.get("model")))  # pyright: ignore[reportPrivateUsage]  # see above
+        if counts_failure:
+            self._core._endpoints.attempt_failed(self._plan, error, deployment, call, str(step.get("model")))  # pyright: ignore[reportPrivateUsage]  # see above
         self._last_error = error
-        level: Final = step.get("fallback_level")
+        if isinstance(error, (UnknownPreviousResponseError, MissingResponsesMessageRoleError)):
+            self._ending_error = error
+        if _answered_without_an_image(error) and self._answer_without_an_image is None:
+            self._answer_without_an_image = error
+        fallback_level: Final = step.get("fallback_level")
+        level: Final = fallback_level if isinstance(fallback_level, int) else 0
+        if level == self._base_level and self._first_base_attempt_error is None:
+            self._first_base_attempt_error = error
         retry: Final = step.get("retry")
         if isinstance(retry, int) and retry > 0:
-            self._chain_to_hop_first(error, level if isinstance(level, int) else 0)
-        self._level_errors[level if isinstance(level, int) else 0] = error
+            self._chain_to_hop_first(error, level)
+            if isinstance(error, Exception) and is_guardrail_intervention(error):
+                self._ending_error = error
+        self._level_errors[level] = error
+        attempted_on: Final = step.get("deployment_id")
+        if isinstance(attempted_on, str):
+            self._attempt_errors[(level, attempted_on)] = error
         logged: Final = logged_call(
             call.host_op if call is not None else self._plan.host_op,
             served or self._request,  # pyright: ignore[reportUnknownArgumentType]  # see above
@@ -5218,16 +5727,27 @@ class _Driver:
         # (`_handle_clientside_credential`): its failure is never the shared deployment's.
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
         request_scoped: Final = self._core.ran_as_request_deployment(ran_as, model_info.get("id"))
+        outside_deployment: Final = request_scoped or _raised_before_provider(error)
+        if isinstance(fallback_level, int) and fallback_level in self._order_hops:
+            self._order_attempt_failed = True
         return {
             **attempt_failure(error),
             "detail": detail,
+            "create_may_exist": self._create_may_exist(error, str(step.get("model"))),
             **exits,
-            **({"outside_deployment": True} if request_scoped or _raised_before_provider(error) else {}),
+            **({"outside_deployment": True} if outside_deployment else {}),
             # `async_deployment_callback_on_failure` does not run for a sync call, and skips a batch retrieve.
             "uncounted_request": self._plan.sync
             or is_batch_retrieve_call_type(logged.get("call_type"))
             or _raised_before_provider(error),
+            "billed_response_tokens": self._billed_response_tokens(call, error),
         }
+
+    def _billed_response_tokens(self, call: "AttemptCall | None", error: BaseException) -> int:
+        billed_answer: Final[object] = getattr(error, "billed_answer", None)
+        if call is None or billed_answer is None or not self._tracks_usage(call, billed_answer, False):
+            return 0
+        return total_tokens(billed_answer)
 
     def _records_blocked(
         self, failed: Mapping[str, object], call: "AttemptCall | None", error: BaseException, in_call: bool
@@ -5237,7 +5757,9 @@ class _Driver:
             _failure_callbacks_blocked_logging_object,  # pyright: ignore[reportPrivateUsage]  # the fallback path's own rule
         )
 
-        if not in_call or call is None or failed.get("outside_deployment") is True:
+        if not in_call or call is None:
+            return False
+        if failed.get("outside_deployment") is True and not _answered_without_an_image(error):
             return False
         if self._plan.sync:
             if not failure_already_logged(call.kwargs, "sync_failure"):
@@ -5253,10 +5775,14 @@ class _Driver:
 
     def _chain_to_hop_first(self, error: BaseException, level: int) -> None:
         """A retry's failure is raised while the hop's first failure is handled (the retry loop
-        runs in its ``except`` block), so it chains to it."""
+        runs in its ``except`` block), so the end of its own chain links to it."""
         first: Final = self._hop_first.get(level)
-        if first is not None and first is not error:
-            error.__context__ = first  # rebind-ok: chained as the retry loop's raise chains it
+        if first is None:
+            return
+        chain: Final = _context_chain(error)
+        if any(link is first for link in chain) or chain[-1].__context__ is not None:
+            return
+        chain[-1].__context__ = first
 
     def _succeeded(
         self, call: "AttemptCall", response: object, host_op: str, stream: "StreamAttempt | None" = None
@@ -5270,15 +5796,18 @@ class _Driver:
             for _ in range(self._fallback_depth):
                 verbose_router_logger.info("Successful fallback b/w models.")
         tokens: Final = total_tokens(response)
+        cached: Final = cache_read_tokens({}, response)
         # A wrapped stream reports its success or failure when it ends; the attempt counts the
         # request and the tokens read so far, which the end's report leaves out.
         # A realtime attempt counts its session's success itself (`attempt`), when it ended cleanly.
         deferred: Final = (stream is not None and stream.reports_outcome) or reports_own_success(call)
         if stream is not None and deferred:
             stream.counted_tokens = tokens  # rebind-ok: what the end's report leaves out
+            stream.counted_cached_tokens = cached  # rebind-ok: what the end's report leaves out
         return {
             "ok": True,
             "total_tokens": tokens,
+            "cached_tokens": cached,
             "blocked": self._blocked(response, host_op),
             "deferred": deferred,
             "tracks_usage": self._tracks_usage(call, response, deferred),
@@ -5299,6 +5828,23 @@ class _Driver:
             model if isinstance(model, str) else call.group,
         )
 
+    async def _routing_refusal(self, step: Mapping[str, object]) -> Exception | None:
+        # A search tool is no deployment: nothing to check; Python's `_arerank` and
+        # `amoderation` run no routing pre-call checks either.
+        if self._plan.kind in _NO_ROUTING_PRE_CALL_CHECKS:
+            return None
+        try:
+            await routing_pre_call_checks(
+                self._core._checks.routing_callbacks(),  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+                as_str_mapping(step.get("deployment")) or {},
+            )
+        except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
+            # Only `_acompletion` hands the check its logging object.
+            if self._plan.kind == "chat":
+                _log_refused_pick(self._request, refused)
+            return refused
+        return None
+
     async def _refused(
         self,
         step: Mapping[str, object],
@@ -5307,12 +5853,14 @@ class _Driver:
         error: BaseException,
     ) -> Mapping[str, object]:
         """A routing pre-call check refused the attempt (``async_routing_strategy_pre_call_checks``):
-        a rate limit cools the deployment down (``set_cooldown_deployments``); the attempt's failure
-        is recorded by nothing else."""
+        a rate limit cools the deployment down (``set_cooldown_deployments``) unless the deployment
+        still has ITPM room for a smaller turn; the attempt's failure is recorded by nothing else."""
         import litellm.exceptions as litellm_exceptions
 
         core: Final = self._core
-        if isinstance(error, litellm_exceptions.RateLimitError):
+        if isinstance(error, litellm_exceptions.RateLimitError) and not getattr(
+            error, "deployment_has_itpm_room", False
+        ):
             deployment_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
             if isinstance(deployment_id, str):
                 failure: Final = {**attempt_failure(error), "caller_scoped": core.per_user_deployment(deployment_id)}
@@ -5335,29 +5883,34 @@ class _Driver:
     def _with_deployment(self, step: Mapping[str, object], resolved: object) -> Mapping[str, object]:
         return step if resolved is step.get("deployment") else {**step, "deployment": resolved}
 
-    async def _resolve_pods(self, step: Mapping[str, object]) -> Mapping[str, object]:
+    async def _resolve_pods(
+        self, step: Mapping[str, object], attempt_id: str
+    ) -> tuple[Mapping[str, object], PodAttemptLease | None]:
         """``async_resolve_pods_after``: a picked deployment with Kubernetes pod discovery on is
         sent to one of its service's pods."""
         if self._plan.kind in _UNPICKED_KINDS or step.get("deployment") is None:
-            return step
+            return step, None
         discovery: Final = self._core._pick_discovery(sync=False)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         if discovery is None:
-            return step
-        resolved: Final[object] = await discovery.async_resolve_deployment(
-            step.get("deployment"), self._pick_kwargs(step)
+            return step, None
+        resolved, reservation = await discovery.async_resolve_attempt(
+            step.get("deployment"),
+            self._pick_kwargs(step),
+            attempt_id,
+            self._core._cache.redis_cache,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         )
-        return self._with_deployment(step, resolved)
+        return self._with_deployment(step, resolved), (
+            None if reservation is None else PodAttemptLease(discovery.pod_sessions, reservation)
+        )
 
-    def _resolve_pods_sync(self, step: Mapping[str, object]) -> Mapping[str, object]:
+    def _resolve_pods_sync(
+        self, step: Mapping[str, object], attempt_id: str
+    ) -> tuple[Mapping[str, object], PodAttemptLease | None]:
         """``resolve_pods_after``, on the sync pick."""
         if self._plan.kind in _UNPICKED_KINDS or step.get("deployment") is None:
-            return step
-        discovery: Final = self._core._pick_discovery(sync=True)  # pyright: ignore[reportPrivateUsage]  # see _resolve_pods
-        if discovery is None:
-            return step
-        return self._with_deployment(
-            step, discovery.resolve_deployment(step.get("deployment"), self._pick_kwargs(step))
-        )
+            return step, None
+        resolved, lease = self._core.reserve_pod_sync(step.get("deployment"), self._pick_kwargs(step), attempt_id)
+        return self._with_deployment(step, resolved), lease
 
     def _default_copy(self, step: Mapping[str, object]) -> Mapping[str, object]:
         """The default deployment as Python copied it for the call that fails on it: the error is
@@ -5395,7 +5948,12 @@ class _Driver:
         if self._passthrough is not None and not step.get("deployment_id"):
             return await self._passthrough_attempt(step)
         with routed_attempt() as attempt:
-            return await self._routed_attempt(step, attempt)
+            resolved, lease = await self._resolve_pods(step, attempt.attempt_id)
+            try:
+                return await self._routed_attempt(resolved, attempt, lease)
+            finally:
+                if lease is not None and not lease.transferred:
+                    await lease.aclose()
 
     def _release(
         self, call: AttemptCall, attempt: RoutedAttempt, *, refund_io_tokens: bool
@@ -5415,7 +5973,7 @@ class _Driver:
         return tuple(release for release in releases if release is not None)
 
     async def _admit(
-        self, step: Mapping[str, object], deployment: Mapping[str, object], call: "AttemptCall"
+        self, request: Mapping[str, object], deployment: Mapping[str, object], call: "AttemptCall"
     ) -> Admission | None:
         """Only an async non-streaming chat attempt waits, on the deployment its ordinary pick chose."""
         request_queue: Final = current_request_queue()
@@ -5424,7 +5982,7 @@ class _Driver:
             return None
         if self._plan.sync or self._plan.kind != "chat" or call.kwargs.get("stream"):
             return None
-        if not self._core.queues_on(self._attempt_request(step))(deployment):
+        if not self._core.queues_on(request)(deployment):
             return None
         own_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
         admitted: Final = await request_queue.admit(capacity, call.model_name, partial(self._cooldown_left_s, own_id))
@@ -5436,14 +5994,60 @@ class _Driver:
             )
         return None
 
-    def _attempt_request(self, step: Mapping[str, object]) -> Mapping[str, object]:
+    def _attempt_request(
+        self, step: Mapping[str, object], inherited: Mapping[str, object] | None = None
+    ) -> Mapping[str, object]:
         """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``)."""
-        params: Final = as_str_mapping(step.get("params"))
-        return self._request if params is None else {**self._request, **params}
+        request: Final = self._request if inherited is None else inherited
+        target: Final = as_str_mapping(step.get("params"))
+        if target is None:
+            return request
+        params: Final = canonical_drop_params(target)
+        policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
+        if policy is None:
+            return {**request, **params}
+        cache: Final = {**(as_str_mapping(params["cache"]) or {}), SEMANTIC_CACHE_POLICY_KEY: policy}
+        return {**request, **params, "cache": cache}
+
+    def _inherited_request(
+        self, step: Mapping[str, object], deployment: Mapping[str, object], shape: "AttemptShape", group: str
+    ) -> Mapping[str, object]:
+        """The caller's request for this attempt, before a dict fallback target's params: an attempt off the
+        requested group leaves behind the caller credentials and forwarded headers that belong to it."""
+        params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+        if not shape.is_fallback and self._caller_key_origin is None:
+            self._caller_key_origin = deployment_provider(params)
+        return attempt_inherited_request(
+            self._request,
+            target_params=as_str_mapping(step.get("params")) or {},
+            owner_provider=partial(self._caller_key_owner, deployment),
+            deployment_params=params,
+            router_defaults=self._core._port.shaping.default_litellm_params,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            rechecks_header_scope=shape.is_fallback or self._cut_deployment is not None,
+            header_forwarding_admits=partial(client_header_forwarding_admits, group, self._request, self._core),
+        )
+
+    def _caller_key_owner(self, deployment: Mapping[str, object]) -> str | None:
+        """Where the caller's key was meant to go: the requested group's provider when all its deployments share
+        one, which holds for every attempt and for a stream recovered in a new walk, since that walk is built from
+        the same request. In a mixed group, the provider the call reached first, for a deployment outside the group;
+        the group's own deployments (its order chain and retries) keep the key."""
+        requested_group: Final = self._requested_group_deployments()
+        requested_provider: Final = sole_provider(requested_group)
+        if requested_provider is not None:
+            return requested_provider
+        member_ids: Final = frozenset(_deployment_id(member) for member in requested_group)
+        return None if _deployment_id(deployment) in member_ids else self._caller_key_origin
+
+    def _requested_group_deployments(self) -> Sequence[Mapping[str, object]]:
+        model: Final = self._request.get("model")
+        if not isinstance(model, str):
+            return ()
+        return self._core.registry().deployments(model_name=model, source="group") or ()
 
     async def _slot_or_turn_back(
         self, port: "_EndpointPort", deployment: Mapping[str, object], call: "AttemptCall", admission: Admission | None
-    ) -> "contextlib.ExitStack":
+    ) -> contextlib.AbstractContextManager[contextlib.ExitStack | None]:
         """A full ``max_parallel_requests`` slot never reached the provider: its queue turn goes back uncounted."""
         try:
             return enter_deployment_slot(port, self._plan, deployment, call.kwargs)
@@ -5491,7 +6095,7 @@ class _Driver:
     ) -> Mapping[str, object]:
         terminal: Final = await self._queue_terminal(admission, error)
         if terminal is not None:
-            self._queue_rejection = terminal
+            self._ending_error = terminal
             return {**self._failed(step, deployment, call, terminal), "recorded": True}
         failed: Final = self._failed(step, deployment, call, error)
         if reading_stream is None or not logs_failure:
@@ -5500,8 +6104,9 @@ class _Driver:
         reading_stream.report_first_chunk_failure(error)
         return {**failed, "recorded": True}
 
-    async def _routed_attempt(self, step: Mapping[str, object], attempt: RoutedAttempt) -> Mapping[str, object]:
-        step = await self._resolve_pods(step)  # rebind-ok: the picked deployment, resolved to a pod
+    async def _routed_attempt(
+        self, step: Mapping[str, object], attempt: RoutedAttempt, lease: PodAttemptLease | None
+    ) -> Mapping[str, object]:
         deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: the picked one
         # A guardrail configuration error is terminal and never a provider attempt failure.
         _validate_deployment_guardrails(deployment)
@@ -5516,7 +6121,7 @@ class _Driver:
         if refused_call is not None:
             return {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
         try:
-            deployment, call = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
+            deployment, call, request = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
             enforce_total_timeout_scope(call.kwargs)
             if call.refused is not None:
                 await log_refused_call(call, call.refused)
@@ -5526,27 +6131,17 @@ class _Driver:
                 compacted: Final = await compacted_attempt(self._core._port, self._plan, deployment, call)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # raised before the provider call, so no cooldown reads it
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
-            admission = await self._admit(step, deployment, call)  # rebind-ok: see above
-            # The deployment's max_parallel_requests slot; an open chat or speech stream takes it along.
+            admission = await self._admit(request, deployment, call)  # rebind-ok: see above
             port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
             with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
-                # A search tool is no deployment: nothing to check; Python's `_arerank` and
-                # `amoderation` run no routing pre-call checks either.
-                if self._plan.kind not in _NO_ROUTING_PRE_CALL_CHECKS:
-                    try:
-                        await routing_pre_call_checks(
-                            self._core._checks.routing_callbacks(),  # pyright: ignore[reportPrivateUsage]  # see above
-                            as_str_mapping(step.get("deployment")) or {},
-                        )
-                    except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
-                        # Only `_acompletion` hands the check its logging object.
-                        if self._plan.kind == "chat":
-                            _log_refused_pick(self._request, refused)
-                        await self._give_turn_back(admission)
-                        return await self._refused(step, deployment, call, refused)
+                refused_pick: Final = await self._routing_refusal(step)
+                if refused_pick is not None:
+                    await self._give_turn_back(admission)
+                    return await self._refused(step, deployment, call, refused_pick)
                 first_to_log: Final = not failure_already_logged(call.kwargs, "async_failure")
                 logs_failure = first_to_log  # rebind-ok: whether a failure here is this attempt's to log
                 in_call = True  # rebind-ok: see above
+                first_output: Final = first_output_deadline(self._op, self._request, call.kwargs)
                 pending: Final[object] = (
                     self._core._endpoints.create_file_everywhere(  # pyright: ignore[reportPrivateUsage]  # see above
                         _with_target_order(call.kwargs, step.get("target_order")),
@@ -5558,15 +6153,24 @@ class _Driver:
                 )
                 # The generic helper awaits whatever the handler returns, as the Python router does.
                 awaited: Final = self._plan.kind == "generic" or inspect.isawaitable(pending)
-                answered: Final[object] = await pending if awaited else pending  # pyright: ignore[reportGeneralTypeIssues, reportUnknownVariableType]  # see above
+                answered: Final[object] = await answered_before(pending, first_output) if awaited else pending  # pyright: ignore[reportArgumentType, reportUnknownVariableType]  # see above
+                if isinstance(answered, FirstOutputMissed):
+                    reading_stream = self._stream_attempt(step, call.kwargs, slot)  # rebind-ok: logs the expiry
+                    raise first_output_expiry(reading_stream, answered)
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage, reportUnknownArgumentType]  # see above
-                stream: Final = self._stream_attempt(step, call.kwargs, slot)
+                stream: Final = self._stream_attempt(
+                    step,
+                    call.kwargs,
+                    slot,
+                    None if lease is not None and is_cached_stream_response(answered) else lease,
+                )
                 logs_failure = first_to_log  # rebind-ok: the stream's own failure logging, for its first chunk
                 in_call = True  # rebind-ok: see above
                 reading_stream = stream  # rebind-ok: None until the attempt opens a stream
-                response: Final = await open_attempt_stream(stream, answered)  # pyright: ignore[reportUnknownArgumentType]  # see above
+                response: Final = await open_attempt_stream(stream, answered, first_output)  # pyright: ignore[reportUnknownArgumentType]  # see above
+                self._track_pod_stream(response, stream)
                 logs_failure = False  # rebind-ok: see above
                 in_call = False  # rebind-ok: see above
                 # `self.success_calls[model_name] += 1`, inside the try: a counter replaced with a
@@ -5585,6 +6189,7 @@ class _Driver:
         except TotalTimeoutNotApplicable:
             raise
         except Exception as error:  # noqa: BLE001  # every attempt failure is classified and handed to the Rust call loop
+            await self.discard_pending_pod_stream()
             if call is not None:
                 try:
                     await released(self._release(call, attempt, refund_io_tokens=True))
@@ -5599,13 +6204,36 @@ class _Driver:
         # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
         if not served.get("deferred") and self._core.outcome_callbacks(call.kwargs, sync=False).get("success", True):
             await self._core.repin_after_success(stream.logged(), response)
+        await self._count_realtime_session(call, stream)
+        return served
+
+    async def _count_realtime_session(self, call: AttemptCall, stream: StreamAttempt) -> None:
         session_deployment: Final = clean_realtime_session_deployment(call)
         if session_deployment is not None:
             await self._core.count_realtime_session_success(session_deployment)
-        return served
+        refusal: Final = realtime_session_refusal(call)
+        if refusal is not None:
+            await self._core.count_realtime_session_refusal(
+                stream.failure_logged(refusal),
+                self._core.outcome_callbacks(call.kwargs, sync=False),
+                sent=stream.request,
+            )
 
-    def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object]:
-        step = self._resolve_pods_sync(step)  # rebind-ok: see attempt
+    def _given_up_to_total_timeout(self, call: AttemptCall) -> BaseException:
+        self._core._endpoints.counters.retract_start(self._plan, call)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        return _total_timeout_error(self)
+
+    def attempt_sync(self, step: Mapping[str, object]) -> Mapping[str, object] | BaseException:
+        resolved, lease = self._resolve_pods_sync(step, RoutedAttempt().attempt_id)
+        try:
+            return self._routed_attempt_sync(resolved, lease)
+        finally:
+            if lease is not None and not lease.transferred:
+                lease.close()
+
+    def _routed_attempt_sync(
+        self, step: Mapping[str, object], lease: PodAttemptLease | None
+    ) -> Mapping[str, object] | BaseException:
         deployment: Mapping[str, object] = as_str_mapping(step.get("deployment")) or {}  # rebind-ok: see attempt
         # A guardrail configuration error is terminal and never a provider attempt failure.
         _validate_deployment_guardrails(deployment)
@@ -5617,29 +6245,45 @@ class _Driver:
         if refused_call is not None:
             return {**self._failed(step, self._default_copy(step), None, refused_call), "recorded": True}
         try:
-            deployment, call = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
+            deployment, call, _ = self._call(step)  # rebind-ok: rebound as the Python router rebinds it
             if call.refused is not None:
                 log_refused_call_sync(call, call.refused)
                 raise call.refused
+            if _total_timeout_spent():
+                return self._given_up_to_total_timeout(call)
             try:
                 self._core._endpoints.sync_pre_call_checks(self._plan, deployment, self._request)  # pyright: ignore[reportPrivateUsage]  # see above
             except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
                 # The sync path records no outcome for a refused pre-call check: no cooldown.
                 return {**self._failed(step, deployment, call, refused), "recorded": True}
+            bounded: Final = within_total_timeout(call.kwargs)
+            if bounded is None:
+                io_token_refund_failure(self._core._usage, call.kwargs)  # pyright: ignore[reportPrivateUsage]  # see above
+                return self._given_up_to_total_timeout(call)
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
-            answered: Final = self._core._host.invoke(call.host_op)(**call.kwargs)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            invoke: Final = self._core._host.invoke(call.host_op)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            first_output_attempt: Final = self._stream_attempt(step, call.kwargs)
+            first_output: Final = first_output_deadline_sync(self._op, self._request, first_output_attempt)
+            answered: Final = answered_before_sync(lambda: invoke(**bounded), first_output, first_output_attempt)
+            if isinstance(answered, FirstOutputMissed):
+                raise first_output_expiry_sync(first_output_attempt, answered)
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
             if inspect.isawaitable(answered):
                 raise _NotSynchronous(f"the host's {call.host_op} endpoint is not synchronous")
             self._core._endpoints.check_response(self._plan, answered, call)  # pyright: ignore[reportPrivateUsage]  # see above
-            stream: Final = self._stream_attempt(step, call.kwargs)
+            stream: Final = self._stream_attempt(
+                step,
+                call.kwargs,
+                pod_lease=None if lease is not None and is_cached_stream_response(answered) else lease,
+            )
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
             self._reading_first_chunk = True
-            response: Final = open_attempt_stream_sync(stream, answered)
+            response: Final = open_attempt_stream_sync(stream, answered, first_output)
+            self._track_pod_stream(response, stream)
             self._reading_first_chunk = False
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
@@ -5647,15 +6291,21 @@ class _Driver:
         except _NotSynchronous:
             raise
         except Exception as error:  # noqa: BLE001  # see attempt
-            failed: Final = self._failed(step, deployment, call, error)
-            return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
+            self.discard_pending_pod_stream_sync()
+            cut_off: Final = _cut_off_by_total_timeout(error)
+            failed: Final = self._failed(step, deployment, call, error, counts_failure=not cut_off)
+            return {
+                **failed,
+                "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call),
+                **({"outside_deployment": True} if cut_off else {}),
+            }
         return self._succeeded(call, response, "", stream)
 
     async def select(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
-        messages, input = self._plan.pick_input(request)
+        messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         if step.get("stage") == "callback_filters":
-            answer, error = await self._core._answer_callback_filters(step, request, messages)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+            answer, error = await self._core._answer_callback_filters(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             if isinstance(error, Exception):
                 # The try failed with the filter's error: the level raises it if nothing else serves.
                 _ = self._pick_raised(error, logged=True)
@@ -5667,8 +6317,9 @@ class _Driver:
 
     def select_sync(self, step: Mapping[str, object]) -> object:
         request: Final = self._request
+        messages, input = self._plan.pick_input(request, for_context_window=step.get("stage") == "pre_call")
         try:
-            return self._core._answer_select_sync(step, request, *self._plan.pick_input(request))  # pyright: ignore[reportPrivateUsage]  # see above
+            return self._core._answer_select_sync(step, request, messages, input)  # pyright: ignore[reportPrivateUsage]  # see above
         except Exception as error:  # noqa: BLE001  # see select
             return self._pick_raised(error, logged=False)
 
@@ -5689,7 +6340,10 @@ class _Driver:
             return self._pick_raised(error, logged=False)
 
     async def allow_fallback(self, target: str) -> object:
-        """`_is_fallback_target_authorized`, then `_is_fallback_target_within_budget`. A check that raises
+        """`_is_fallback_target_authorized`, an OCR call's skip of a group whose every deployment the
+        caller's team reaches through it, its alias or its routing group has a ``model_info.mode``,
+        else a cost map mode, of another kind and whose own fallbacks reach no group that may, then
+        `_is_fallback_target_within_budget`. A check that raises
         ends the chain outside any hop's ``try``, as a chain's own failure: the level raises what it
         would have (``async_function_with_fallbacks_common_utils`` catches it), and its note or an
         order path reads the error as the next level's."""
@@ -5708,6 +6362,9 @@ class _Driver:
             ):
                 self._walk.targets().record_skip(target, FallbackSkipReason.NOT_AUTHORIZED)
                 return False
+            if self._plan.handler in _OCR_HANDLERS and self._cannot_reach_ocr(target, request):
+                self._walk.targets().record_skip(target, FallbackSkipReason.MODE_INCOMPATIBLE)
+                return False
             if not await ctx.fallback_budget_allowed(model=target, request_kwargs=request):
                 self._walk.targets().record_skip(target, FallbackSkipReason.OVER_BUDGET)
                 return False
@@ -5720,6 +6377,24 @@ class _Driver:
             self._level_errors[self._level + 1] = error
             return {**attempt_failure(error), "raised": True}
         return True
+
+    def _cannot_reach_ocr(self, target: str, request: Mapping[str, object]) -> bool:
+        """A group the walk would try only to reach its own fallbacks is skipped only when neither it
+        nor a group those fallbacks reach, outside the primary's own chain, may serve OCR."""
+        from litellm.router_utils.fallback_event_handlers import fallback_lookup_groups
+
+        registry: Final = self._core.registry()
+        team_id: Final = get_request_team_id(request)
+        if not _no_deployment_serves_ocr(_fallback_target_deployments(registry, target, team_id)):
+            return False
+        walked: Final = self._core._walked_fallbacks  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        fallbacks: Final = request.get("fallbacks", walked["fallbacks"])
+        primary_lookup: Final = fallback_lookup_groups(request, str(request.get("model")))
+        tried: Final = frozenset((*primary_lookup, *_fallback_chain_names(fallbacks, primary_lookup), target))
+        reached: Final = _groups_reached_through(registry, fallbacks, primary_lookup, (target,), tried) - tried
+        return all(
+            _no_deployment_serves_ocr(_fallback_target_deployments(registry, group, team_id)) for group in reached
+        )
 
     def refuse_fallbacks(self, step: Mapping[str, object]) -> bool:
         """``run_async_fallback``'s check of a chain's dict targets: a refused chain ends the walk
@@ -5734,7 +6409,11 @@ class _Driver:
     def _head_response(self) -> object | None:
         """``set_response_headers`` up to its usage read: the deployment id, the model group the
         response was served as and the routers' decisions."""
-        response: Final = prepare_response_for_header_attachment(self._last_response)
+        last: Final = self._last_response
+        sync_stream: Final = self._plan.sync and hasattr(last, "__next__")
+        if sync_stream and hasattr(last, "__dict__") and not response_has_hidden_params(last):
+            set_hidden_params(last, {})
+        response: Final = last if sync_stream else prepare_response_for_header_attachment(last)
         if response is None:
             return None
         name, kwargs = self._served
@@ -5743,6 +6422,9 @@ class _Driver:
         additional["x-litellm-model-group"] = name
         apply_quality_router_decision_headers(additional, kwargs)
         additional.update(complexity_router_decision_headers(kwargs))
+        ignored: Final = self._latest_call[1].ignored_cache_controls if self._latest_call is not None else ()
+        if ignored:
+            additional[IGNORED_CACHE_CONTROLS_HEADER] = ",".join(ignored)
         return response
 
     def _count_response(self, response: object, step: Mapping[str, object]) -> object:
@@ -5769,6 +6451,15 @@ class _Driver:
             asyncify.run_async_function(await_all, pending)  # pyright: ignore[reportUnknownMemberType]  # the untyped sync bridge
 
     def finish(self, step: Mapping[str, object]) -> object:
+        try:
+            response: Final = self._finish_sync(step)
+        except BaseException:
+            self.discard_pending_pod_stream_sync()
+            raise
+        self._pending_pod_stream = None
+        return response
+
+    def _finish_sync(self, step: Mapping[str, object]) -> object:
         """The response with the router's headers, in the order ``make_call`` and the wrappers above it
         stamp them: a usage read that raises leaves the counts off."""
         self.clear_errors()
@@ -5790,7 +6481,41 @@ class _Driver:
         self.log_outcomes_sync()
         return counted
 
+    def _track_pod_stream(self, response: object, stream: StreamAttempt) -> None:
+        if stream.pod_lease is not None and stream.pod_lease.transferred:
+            self._pending_pod_stream = (response, stream)
+
+    def take_response(self) -> object:
+        self._pending_pod_stream = None
+        return self._last_response
+
+    def _take_pending_pod_stream(self) -> tuple[object, StreamAttempt] | None:
+        pending: Final = self._pending_pod_stream
+        self._pending_pod_stream = None
+        return pending
+
+    def discard_pending_pod_stream_sync(self) -> None:
+        pending: Final = self._take_pending_pod_stream()
+        if pending is not None:
+            response, stream = pending
+            close_unclaimed_attempt_stream_sync(response, stream)
+
+    async def discard_pending_pod_stream(self) -> None:
+        pending: Final = self._take_pending_pod_stream()
+        if pending is not None:
+            response, stream = pending
+            await close_unclaimed_attempt_stream(response, stream)
+
     async def finish_async(self, step: Mapping[str, object]) -> object:
+        try:
+            response: Final = await self._finish_async(step)
+        except BaseException:
+            await self.discard_pending_pod_stream()
+            raise
+        self._pending_pod_stream = None
+        return response
+
+    async def _finish_async(self, step: Mapping[str, object]) -> object:
         """``finish``, with the usage read on the call's own loop."""
         self.clear_errors()
         if not self._plan.sets_headers:
@@ -5822,22 +6547,50 @@ class _Driver:
             self.clear_errors()
 
     def _failure(self, step: Mapping[str, object]) -> BaseException:
-        if self._queue_rejection is not None:
-            return self._queue_rejection
+        if self._ending_error is not None:
+            return self._ending_error
         model: Final = str(self._request.get("model"))
-        primary: Final = self._level_errors.get(self._base_level)
+        primary: Final = self._error_the_client_gets()
         if primary is None:
-            return self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
+            refusal: Final = self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
                 step, model, self._last_error, request=self._request, has_input=self._has_input(), tags=not self._sync
             )
+            return response_not_found(self._plan, self._request, refusal)
+        if self._order_failure is not None:
+            own, last, label = self._order_failure
+            message: Final[object] = getattr(primary, "message", None)
+            terminal_order_error: Final = primary is own or primary is last
+            if terminal_order_error and isinstance(message, str):
+                exposes_order_failure: Final = (
+                    self._core._host.dynamic().expose_router_debug_in_errors  # pyright: ignore[reportPrivateUsage]  # see above
+                    and not _answered_without_an_image(primary)
+                    and not self._is_create_that_may_already_exist(primary)
+                )
+                if exposes_order_failure:
+                    first: Final = self._first_base_attempt_error or own
+                    first_detail: Final = (
+                        message if primary is first else self._fallback_detail(primary, provider_error(first))
+                    )
+                    primary.message = (  # pyright: ignore[reportAttributeAccessIssue]  # checked above
+                        f"{first_detail}{ROUTER_OUTCOME_LEAD}{model}' failed with the error above. "
+                        f"{label}{FALLBACK_ALSO_FAILED}{self._fallback_detail(primary, provider_error(last))}"
+                    )
+                    return primary
         if (
             self._base_level == 0
-            and self._explains_failure
+            and (self._explains_failure or (not self._fallback_ran and self._is_create_that_may_already_exist(primary)))
             and self._core._host.dynamic().expose_router_debug_in_errors  # pyright: ignore[reportPrivateUsage]  # see above
             and hasattr(primary, "message")
         ):
             primary.message += self._explanation(primary, model)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # checked above
         return primary
+
+    def _error_the_client_gets(self) -> BaseException | None:
+        primary: Final = self._level_errors.get(self._base_level)
+        billed_answer: Final = self._answer_without_an_image
+        if primary is None or billed_answer is None or _answered_without_an_image(primary):
+            return primary
+        return billed_answer
 
     def _hop_failure_explainer(
         self, step: Mapping[str, object]
@@ -5883,6 +6636,8 @@ class _Driver:
 
     def _kind_hint(self, error: BaseException, model: str, fallbacks: object) -> str:
         """The hint a context-window or content-policy error gets when its own list is unset."""
+        if _answered_without_an_image(error):
+            return ""
         import litellm.exceptions as litellm_exceptions
 
         walked: Final = self._core._walked_fallbacks  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
@@ -5902,6 +6657,8 @@ class _Driver:
     def _explanation(self, primary: BaseException, model: str, failed_hop: BaseException | None = None) -> str:
         """What ``async_function_with_fallbacks_common_utils`` appends to the error it re-raises
         under ``expose_router_debug_in_errors``, from the resolved settings and what the call did."""
+        if _answered_without_an_image(primary):
+            return ""
         import litellm.exceptions as litellm_exceptions
         from litellm.router_utils.fallback_event_handlers import (
             check_non_standard_fallback_format,
@@ -5909,6 +6666,8 @@ class _Driver:
             get_fallback_model_group_for_lookup_groups,
         )
 
+        if self._is_create_that_may_already_exist(primary):
+            return format_fallback_outcome_message(model, None, "")
         walked: Final = self._core._walked_fallbacks  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
         request: Final = self._request
         # The request's own lists replace the router's (`kwargs.get("fallbacks", router)`).

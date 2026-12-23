@@ -13,6 +13,7 @@ Moved out of ``spend_tracking_utils`` unchanged. The helpers both builders share
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from enum import Enum
 from functools import reduce
 from types import MappingProxyType
 from typing import (
@@ -81,6 +82,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     _get_spend_logs_metadata,
     _is_configured_model_group,
     _is_non_secret_key_value,
+    _map_nested_error_strings,
     _masked_ip_text,
     _model_group_provider,
     _sanitize_request_body_for_spend_logs_payload,
@@ -101,6 +103,7 @@ from litellm.types.utils import (
     CallTypes,
     LiteLLMBatch,
     StandardLoggingMCPToolCall,
+    StandardLoggingMetadata,
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
     batch_chat_usage,
@@ -136,6 +139,17 @@ def _sl_attribution_fallback(
     if standard_logging_payload is None:
         return ""
     return _string_or_empty(standard_logging_payload.get(field))
+
+
+def _nested_payload_text(
+    standard_logging_payload: StandardLoggingPayload | None,
+    field: Literal["hidden_params", "model_map_information", "metadata"],
+    key: Literal["model_id", "model_map_key", "user_api_key_user_id"],
+) -> str:
+    container: Final = as_str_mapping(
+        standard_logging_payload.get(field) if standard_logging_payload is not None else None
+    )
+    return _string_or_empty(container.get(key)) if container is not None else ""
 
 
 def _looks_like_model_name(model: str) -> bool:
@@ -192,9 +206,16 @@ def _scrub_raw_model_from_error_information(
     return cast(
         StandardLoggingPayloadErrorInformation,
         {
-            key: _scrub_raw_model_from_error_text(value, spellings)
-            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
-            else value
+            key: (
+                _scrub_raw_model_from_error_text(value, spellings)
+                if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+                else _map_nested_error_strings(
+                    _OBJECT_MAPPING.validate_python(value),
+                    lambda text: _scrub_raw_model_from_error_text(text, spellings),
+                )
+                if key == "provider_specific_fields" and isinstance(value, Mapping)
+                else value
+            )
             for key, value in error_information.items()
         },
     )
@@ -375,7 +396,7 @@ def _redacted_when_message_logging_is_off(
     if not should_redact_message_logging(model_call_details=model_call_details):
         return request_body
     redacted: Final = _convert_mapping_to_json_serializable(without_classifier_audit(request_body))
-    perform_redaction(model_call_details=redacted, result=None)
+    perform_redaction(model_call_details=redacted, result=None, call_type=kwargs.get("call_type"))
     return redacted
 
 
@@ -417,6 +438,8 @@ def _convert_to_json_serializable_dict(obj: object, visited: set[int] | None = N
             result: Final = obj.model_dump()
             # Recursively process the dumped dict
             return _convert_to_json_serializable_dict(result, visited, max_depth - 1)
+        elif isinstance(obj, Enum):
+            return obj
         elif isinstance(obj, dict):
             return {k: _convert_to_json_serializable_dict(v, visited, max_depth - 1) for k, v in obj.items()}
         elif isinstance(obj, list):
@@ -589,9 +612,9 @@ def _sanitize_proxy_server_request_body(request_body: Mapping[str, object]) -> M
 
 
 def _get_proxy_server_request_for_spend_logs_payload(
-    metadata: dict,
+    metadata: Mapping[str, object],
     litellm_params: Mapping[str, object],
-    kwargs: dict | None = None,
+    kwargs: Mapping[str, object] | None = None,
     drop_requester_ip_address: bool = False,
 ) -> str:
     """
@@ -642,7 +665,7 @@ def _get_proxy_server_request_for_spend_logs_payload(
 
 def _get_response_for_spend_logs_payload(
     payload: StandardLoggingPayload | None,
-    kwargs: dict | None = None,
+    kwargs: dict[str, object] | None = None,
 ) -> str:
     if payload is None:
         return "{}"
@@ -784,6 +807,10 @@ def logging_payload(
 
     id = get_spend_logs_id(call_type or "acompletion", response_obj_dict, kwargs, metadata)
     standard_logging_payload: Final = cast(StandardLoggingPayload | None, kwargs.get("standard_logging_object", None))
+    standard_logging_metadata: Final = cast(  # cast-ok: excluded fields can remove metadata from the payload
+        StandardLoggingMetadata,
+        (standard_logging_payload.get("metadata") if standard_logging_payload is not None else None) or {},
+    )
 
     end_user_id = get_end_user_id_for_cost_tracking(
         dict(litellm_params) if isinstance(litellm_params, Mapping) else litellm_params
@@ -800,12 +827,16 @@ def logging_payload(
         standard_logging_total_tokens = standard_logging_payload.get("total_tokens", 0)
     _trusted_hash = metadata.get("user_api_key_hash")
     _key_alias = metadata.get("user_api_key_alias")
+    _user_id: Final = metadata.get("user_api_key_user_id")
     _key_already_redacted = (
         isinstance(_trusted_hash, str)
-        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias)
+        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias, user_id=_user_id)
         and _trusted_hash == api_key
     )
-    api_key = redact_logged_api_key(api_key, already_redacted=_key_already_redacted, key_alias=_key_alias) or ""
+    api_key = (
+        redact_logged_api_key(api_key, already_redacted=_key_already_redacted, key_alias=_key_alias, user_id=_user_id)
+        or ""
+    )
 
     if (
         standard_logging_payload is not None
@@ -813,14 +844,15 @@ def logging_payload(
         api_key = (
             api_key
             or redact_logged_api_key(
-                standard_logging_payload["metadata"].get("user_api_key_hash"),
+                standard_logging_metadata.get("user_api_key_hash"),
                 already_redacted=True,
-                key_alias=standard_logging_payload["metadata"].get("user_api_key_alias"),
+                key_alias=standard_logging_metadata.get("user_api_key_alias"),
+                user_id=_nested_payload_text(standard_logging_payload, "metadata", "user_api_key_user_id"),
             )
             or ""
         )
         if not litellm.disable_end_user_cost_tracking:
-            end_user_id = end_user_id or standard_logging_payload["metadata"].get("user_api_key_end_user_id")
+            end_user_id = end_user_id or standard_logging_metadata.get("user_api_key_end_user_id")
     request_tags = safe_dumps(metadata.get("tags", [])) if isinstance(metadata.get("tags", []), list) else "[]"
     if (
         standard_logging_payload is not None and standard_logging_payload.get("request_tags") is not None
@@ -881,6 +913,14 @@ def logging_payload(
         if model_is_placeholdered and _model_group == raw_model and not _looks_like_model_name(raw_model)
         else _model_group
     )
+    uses_catalog_attribution: Final = (
+        _get_status_for_spend_log(metadata=metadata) == "success" and not model_is_placeholdered
+    )
+    stored_model_group: Final = persisted_model_group or (
+        _nested_payload_text(standard_logging_payload, "model_map_information", "model_map_key")
+        if uses_catalog_attribution
+        else ""
+    )
     route_call_type: Final = _adapter_route_call_type(
         call_type if isinstance(call_type, str) else None,
         cast("Mapping[str, object]", metadata),  # cast-ok: request metadata is an untyped dict here
@@ -898,18 +938,18 @@ def logging_payload(
         kwargs.get("litellm_call_id") or litellm_params.get("litellm_call_id"),
     )
 
+    no_log: Final = spend_tracking_utils.is_no_log_call(kwargs)
     # clean up litellm metadata
     clean_metadata = _get_spend_logs_metadata(
         persisted_metadata,
+        no_log=no_log,
         is_silent_experiment=(
             standard_logging_payload is not None
-            and "is_silent_experiment" in standard_logging_payload["metadata"]
-            and standard_logging_payload["metadata"]["is_silent_experiment"]
+            and "is_silent_experiment" in standard_logging_metadata
+            and standard_logging_metadata["is_silent_experiment"]
         ),
         applied_guardrails=(
-            standard_logging_payload["metadata"].get("applied_guardrails", None)
-            if standard_logging_payload is not None
-            else None
+            standard_logging_metadata.get("applied_guardrails", None) if standard_logging_payload is not None else None
         ),
         batch_models=(
             standard_logging_payload.get("hidden_params", {}).get("batch_models", None)
@@ -927,22 +967,24 @@ def logging_payload(
             else None
         ),
         mcp_tool_call_metadata=(
-            standard_logging_payload["metadata"].get("mcp_tool_call_metadata", None)
+            standard_logging_metadata.get("mcp_tool_call_metadata", None)
             if standard_logging_payload is not None
             else None
         ),
         vector_store_request_metadata=(
-            standard_logging_payload["metadata"].get("vector_store_request_metadata", None)
+            standard_logging_metadata.get("vector_store_request_metadata", None)
             if standard_logging_payload is not None
             else None
         ),
         usage_object=(
-            standard_logging_payload["metadata"].get("usage_object", None)
+            (standard_logging_metadata.get("usage_object", None) or usage or None)
             if standard_logging_payload is not None
             else None
         ),
         model_map_information=(
-            standard_logging_payload["model_map_information"] if standard_logging_payload is not None else None
+            standard_logging_payload.get("model_map_information", None)  # pyright: ignore[reportUnknownMemberType]  # StandardLoggingPayload has unparameterized list and dict fields
+            if standard_logging_payload is not None
+            else None
         ),
         guardrail_information=(
             standard_logging_payload.get("guardrail_information", None)
@@ -950,7 +992,7 @@ def logging_payload(
             else (metadata.get("standard_logging_guardrail_information", None) if metadata is not None else None)
         ),
         cold_storage_object_key=(
-            standard_logging_payload["metadata"].get("cold_storage_object_key", None)
+            standard_logging_metadata.get("cold_storage_object_key", None)
             if standard_logging_payload is not None
             else None
         ),
@@ -986,9 +1028,8 @@ def logging_payload(
             proxy_stamped_used_client_oauth_token(litellm_params.get("metadata"), litellm_params), custom_llm_provider
         ),
         subscription_usage=(
-            standard_logging_payload["metadata"]["claude_subscription_usage"]
-            if standard_logging_payload is not None
-            and "claude_subscription_usage" in standard_logging_payload["metadata"]
+            standard_logging_metadata["claude_subscription_usage"]
+            if standard_logging_payload is not None and "claude_subscription_usage" in standard_logging_metadata
             else subscription_usage
         ),
         kubernetes_pod_routing=kubernetes_pod_routing,
@@ -1035,6 +1076,7 @@ def logging_payload(
         clean_metadata["error_information"],
         original_exception=failure_exception,
         metadata=_SPEND_LOGS_PRIVACY_METADATA_ADAPTER.validate_python(metadata),
+        no_log=no_log,
     )
 
     if litellm.cache is None:
@@ -1080,18 +1122,29 @@ def logging_payload(
             request_tags=request_tags,
             end_user=end_user_id or "",
             api_base=_api_base,
-            model_group=persisted_model_group,
-            model_id=_model_id,
+            model_group=stored_model_group,
+            model_id=_model_id
+            or (
+                _nested_payload_text(standard_logging_payload, "hidden_params", "model_id")
+                if uses_catalog_attribution
+                else ""
+            ),
             mcp_namespaced_tool_name=mcp_namespaced_tool_name,
             agent_id=agent_id,
             billing_agent_id=clean_metadata.get("billing_agent_id"),
             requester_ip_address=clean_metadata.get("requester_ip_address", None),
             custom_llm_provider=custom_llm_provider or "",
-            messages=_get_messages_for_spend_logs_payload(
+            messages="{}"
+            if no_log
+            else _get_messages_for_spend_logs_payload(
                 standard_logging_payload=standard_logging_payload, metadata=metadata
             ),
-            response=_get_response_for_spend_logs_payload(payload=standard_logging_payload, kwargs=kwargs),
-            proxy_server_request=_get_proxy_server_request_for_spend_logs_payload(
+            response="{}"
+            if no_log
+            else _get_response_for_spend_logs_payload(payload=standard_logging_payload, kwargs=kwargs),
+            proxy_server_request="{}"
+            if no_log
+            else _get_proxy_server_request_for_spend_logs_payload(
                 metadata=metadata,
                 litellm_params=(
                     _placeholder_stored_request_body(litellm_params, persisted_model_group, raw_model)

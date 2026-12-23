@@ -201,13 +201,9 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
       allTeams,
       organizations,
       teamMemberBudgets,
-      onSelectKey: (key: KeyResponse) => {
-        resetDetailState();
-        void setSelectedKeyId(key.token);
-      },
       applyUserBudgetToTeamKeys,
     }),
-    [allTeams, organizations, teamMemberBudgets, setSelectedKeyId, applyUserBudgetToTeamKeys, resetDetailState],
+    [allTeams, organizations, teamMemberBudgets, applyUserBudgetToTeamKeys],
   );
   const isReadOnly = isViewOnly || !isAuthorized || isAuthLoading;
   const bulkSelectionAllowed = Boolean(accessToken && userId) && !isReadOnly && keyListOptions.status !== "deleted";
@@ -349,6 +345,13 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
         data={keyList}
         columns={columns}
         getRowId={(row) => row.token}
+        onRowClick={(key) => {
+          resetDetailState();
+          void setSelectedKeyId(key.token);
+        }}
+        getRowLabel={(key) =>
+          t("apiKeys.virtualKeysTable.openKeyRowLabel", { name: key.key_alias || key.key_name || key.token })
+        }
         enableRowSelection={isRowSelectable}
         rowSelection={rowSelection}
         onRowSelectionChange={onRowSelectionChange}

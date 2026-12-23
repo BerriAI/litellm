@@ -40,6 +40,21 @@ describe("useMCPServerTools", () => {
     expect(networking.listMCPTools).toHaveBeenCalledWith("test-token-123", "a");
   });
 
+  it("reads the tools of a server the caller cannot call when they may see every server", async () => {
+    vi.mocked(networking.listMCPTools).mockResolvedValue({ tools: [], error: "access_denied", status: 403 });
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ tools: [{ name: "forecast" }] }), {
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+
+    const { result } = renderHook(() => useMCPServerTools(["a"], new Set(["a"]), true), { wrapper });
+
+    await waitFor(() => expect(result.current.get("a")?.tools).toEqual([{ name: "forecast", description: "" }]));
+    fetch.mockRestore();
+  });
+
   it("isolates a failing server from the others", async () => {
     vi.mocked(networking.listMCPTools).mockImplementation(async (_token, serverId) =>
       serverId === "bad" ? { tools: [], error: "http_500", message: "upstream down" } : toolsFor(serverId),

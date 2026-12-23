@@ -5,7 +5,9 @@ import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
+
+from pydantic import BaseModel
 
 from litellm._logging import format_base64_size, verbose_logger
 from litellm.constants import (
@@ -13,8 +15,9 @@ from litellm.constants import (
     BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS,
     BASE64_TRUNCATION_OFFLOAD_THRESHOLD_STRINGS,
     MAX_BASE64_LENGTH_FOR_LOGGING,
+    TRUNCATED_BASE64_MARKER,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, get_litellm_metadata_from_kwargs
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, get_litellm_metadata_from_kwargs
 from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
@@ -47,6 +50,8 @@ Helper utils used for logging callbacks
 # Regex matching data-URI base64 content: "data:<mime>;base64,<payload>"
 # Captures: group(1)=mime_type, group(2)=base64_payload
 _DATA_URI_RE: Final = re.compile(r"data:([^;,\s]{1,255});base64,([A-Za-z0-9+/=]+)")
+_RAW_BASE64_RE: Final = re.compile(r"[A-Za-z0-9+/=_\-\r\n]*")
+_RAW_BASE64_PROBE_CHARS: Final = 256
 _DATA_URI_PREFIX: Final = "data:"
 _DATA_URI_BASE64_MARKER: Final = ";base64,"
 
@@ -62,7 +67,36 @@ def _base64_data_uri_replacer(match: re.Match[str]) -> str:
     if len(payload) <= MAX_BASE64_LENGTH_FOR_LOGGING:
         return match.group(0)
     size_str: Final = format_base64_size(len(payload))
-    return f"data:{mime_type};base64,[base64_data truncated: {size_str}]"
+    return f"data:{mime_type};base64,{TRUNCATED_BASE64_MARKER}{size_str}]"
+
+
+def _truncate_base64_source_data(data: str) -> str:
+    if len(data) <= MAX_BASE64_LENGTH_FOR_LOGGING:
+        return data
+    return f"[base64_data truncated: {format_base64_size(len(data))}]"
+
+
+def _keep_text(text: str) -> str:
+    return text
+
+
+def _starts_like_raw_base64(value: str) -> bool:
+    return _RAW_BASE64_RE.fullmatch(value, 0, _RAW_BASE64_PROBE_CHARS) is not None
+
+
+def _truncate_dict_string(
+    container: Mapping[str, object],
+    container_key: str | None,
+    key: str,
+    value: str,
+    truncate_data_uris: Callable[[str], str],
+    truncate_source_data: Callable[[str], str],
+) -> str:
+    if key == "data" and container.get("type") == "base64":
+        return truncate_source_data(value)
+    if key == "data" and container_key == "input_audio" and _starts_like_raw_base64(value):
+        return truncate_source_data(value)
+    return truncate_data_uris(value)
 
 
 def _may_contain_base64_data_uri(value: str) -> bool:
@@ -78,77 +112,259 @@ def _truncate_base64_in_string(value: str) -> str:
 
 def _truncate_base64_in_value(
     value: str | dict[str, object] | list[object] | None,
-    truncate_string: Callable[[str], str],
+    truncate_data_uris: Callable[[str], str],
+    truncate_source_data: Callable[[str], str],
 ) -> str | dict[str, object] | list[object] | None:
-    """Iteratively truncate base64 data URIs in a JSON-like value (str/list/dict).
+    """Iteratively truncate base64 data URIs, Anthropic base64 sources and OpenAI input_audio data in a JSON-like value.
 
     Uses an explicit stack instead of recursion to satisfy the project's
     recursive-function detector and avoid stack-overflow on deep payloads.
     """
-    # Stack entries: (source_value, depth, parent_container, key_or_index)
     # We mutate *copies* of dicts/lists in-place via parent references.
     if isinstance(value, str):
-        return truncate_string(value)
+        return truncate_data_uris(value)
     if not isinstance(value, (dict, list)):
         return value
 
     # Shallow-copy the root so we don't mutate the caller's data.
     root: Final = {k: v for k, v in value.items()} if isinstance(value, dict) else list(value)
-    stack: Final[list[tuple[dict[str, object] | list[object], int]]] = [(root, 0)]  # mutable-ok: explicit stack
+    stack: Final[list[tuple[dict[str, object] | list[object], int, str | None]]] = [  # mutable-ok: explicit stack
+        (root, 0, None)
+    ]
 
     while stack:
-        container, depth = stack.pop()
+        container, depth, container_key = stack.pop()
         if depth > _MAX_TRUNCATION_DEPTH:
             continue
         if isinstance(container, dict):
             for k, v in container.items():
                 if isinstance(v, str):
-                    container[k] = truncate_string(v)
+                    container[k] = _truncate_dict_string(
+                        container, container_key, k, v, truncate_data_uris, truncate_source_data
+                    )
                 elif isinstance(v, dict):
                     copy: dict[str, object] | list[object] = {ck: cv for ck, cv in v.items()}
                     container[k] = copy
-                    stack.append((copy, depth + 1))
+                    stack.append((copy, depth + 1, k))
                 elif (items := as_object_list(v)) is not None:
                     copy = list(items)
                     container[k] = copy
-                    stack.append((copy, depth + 1))
+                    stack.append((copy, depth + 1, None))
         else:
             for i, v in enumerate(container):
                 if isinstance(v, str):
-                    container[i] = truncate_string(v)
+                    container[i] = truncate_data_uris(v)
                 elif isinstance(v, dict):
                     copy = {ck: cv for ck, cv in v.items()}
                     container[i] = copy
-                    stack.append((copy, depth + 1))
+                    stack.append((copy, depth + 1, None))
                 elif (items := as_object_list(v)) is not None:
                     copy = list(items)
                     container[i] = copy
-                    stack.append((copy, depth + 1))
+                    stack.append((copy, depth + 1, None))
 
     return root
 
 
 def truncate_base64_in_messages(
     messages: str | list | dict | None,
-) -> str | list | dict | None:
+) -> str | list[object] | dict[str, object] | None:
     """
-    Return a copy of *messages* with long base64 data-URI payloads replaced
-    by human-readable size placeholders.
+    Return a copy of *messages* with long base64 data-URI payloads, Anthropic base64 source ``data``
+    and OpenAI ``input_audio`` ``data`` replaced by human-readable size placeholders.
     """
     if messages is None or MAX_BASE64_LENGTH_FOR_LOGGING <= 0:
         return messages
-    return _copy_messages(messages, _truncate_base64_in_string)
+    return _copy_messages(messages, _truncate_base64_in_string, _truncate_base64_source_data)
+
+
+def truncate_base64_data_uris_in_messages(messages: Sequence[object]) -> object:
+    """Return a copy of *messages* with long base64 data URIs shortened and raw base64 ``data`` kept whole."""
+    return _copy_messages(list(messages), _truncate_base64_in_string, _keep_text)
 
 
 def _copy_messages(
     messages: str | dict[str, object] | list[object],  # mutable-ok: same contract as truncate_base64_in_messages
-    truncate_string: Callable[[str], str],
+    truncate_data_uris: Callable[[str], str],
+    truncate_source_data: Callable[[str], str],
 ) -> str | dict[str, object] | list[object] | None:  # mutable-ok: same contract as truncate_base64_in_messages
     try:
-        return _truncate_base64_in_value(messages, truncate_string)
+        return _truncate_base64_in_value(messages, truncate_data_uris, truncate_source_data)
     except Exception as e:
         verbose_logger.debug("Failed to truncate base64 in messages: %s", e)
         return messages
+
+
+_ATTACHMENT_PART_TYPES: Final = frozenset(
+    {
+        "image_url",
+        "input_image",
+        "image",
+        "image_file",
+        "file",
+        "input_file",
+        "document",
+        "container_upload",
+        "input_audio",
+        "audio",
+        "audio_url",
+        "video",
+        "video_url",
+        "input_video",
+        "media",
+        "document_url",
+        "computer_screenshot",
+        "image_generation_call",
+    }
+)
+
+
+_PART_LIST_KEYS: Final = ("content", "output", "outputs", "images")
+_IMAGE_LIST_KEY: Final = "images"
+_REQUEST_MESSAGE_KEYS: Final = ("messages", "input")
+_CALLER_REQUEST_KEYS: Final = ("body", "originating_request_masked")
+_PROVIDER_REQUEST_KEYS: Final = ("complete_input_dict", "retried_request_body", "raw_request_typed_dict")
+
+
+_LoggedValue = TypeVar("_LoggedValue")
+
+
+def _is_attachment_part(part: object) -> bool:
+    mapping: Final = as_str_mapping(part)
+    if mapping is None:
+        return False
+    part_type: Final = mapping.get("type")
+    return part_type in _ATTACHMENT_PART_TYPES if isinstance(part_type, str) else "file" in mapping
+
+
+def _plain(value: object) -> object:
+    return value.model_dump() if isinstance(value, BaseModel) else value
+
+
+def _as_parts(value: object) -> Sequence[object] | None:
+    return tuple(_plain(part) for part in value) if isinstance(value, list | tuple) else None
+
+
+def _copy_of(value: object) -> tuple[object, dict[str, object] | None]:  # mutable-ok: the copy is rewritten in place
+    mapping: Final = as_str_mapping(value)
+    if mapping is None:
+        return value, None
+    copy: Final = dict(mapping)
+    return copy, copy
+
+
+def strip_file_parts_from_messages(
+    messages: _LoggedValue,
+) -> _LoggedValue | list[object]:  # mutable-ok: truncate_base64_in_messages and the payload take a list
+    """
+    Return a copy of *messages* without the file, image, audio, and video parts under each ``content``,
+    ``output``, ``outputs``, or ``images`` key, including those nested inside a kept part such as a tool result. SDK
+    callers can pass tuples and pydantic objects, which come back as lists and dicts.
+    """
+    entries: Final = _as_parts(messages)
+    if entries is None:
+        return messages
+    copies: Final = tuple(_copy_of(entry) for entry in entries if not _is_attachment_part(entry))
+    stack: Final[list[dict[str, object]]] = [  # mutable-ok: explicit stack
+        holder for _, holder in copies if holder is not None
+    ]
+    while stack:
+        holder = stack.pop()
+        for key in _PART_LIST_KEYS:
+            value = _plain(holder.get(key))
+            if _is_attachment_part(value):
+                del holder[key]
+                continue
+            copy, nested = _copy_of(value)
+            if nested is not None:
+                holder[key] = copy
+                stack.append(nested)
+                continue
+            parts = _as_parts(value)
+            if parts is None:
+                continue
+            kept = tuple(_copy_of(part) for part in parts if key != _IMAGE_LIST_KEY and not _is_attachment_part(part))
+            holder[key] = [copy for copy, _ in kept]
+            stack.extend(nested for _, nested in kept if nested is not None)
+        audio = as_str_mapping(_plain(holder.get("audio")))
+        if audio is not None and "data" in audio:
+            holder["audio"] = {key: value for key, value in audio.items() if key != "data"}
+    return [copy for copy, _ in copies]
+
+
+def logged_request_messages(messages: _LoggedValue) -> _LoggedValue:
+    """Return *messages* as the logging payload records them under ``litellm.strip_base64_files_from_logs``."""
+    if litellm.strip_base64_files_from_logs is not True:
+        return messages
+    stripped: Final = strip_file_parts_from_messages(messages)
+    return cast(_LoggedValue, stripped)  # cast-ok: a list comes back as copies of its entries minus attachments
+
+
+def logs_provider_request() -> bool:
+    """Whether loggers may record the request body in the provider's own format, where attachments take a different
+    shape per provider, so ``litellm.strip_base64_files_from_logs`` leaves the body out instead of filtering it."""
+    return litellm.strip_base64_files_from_logs is not True
+
+
+def logged_call_input(details: Mapping[str, object]) -> object:
+    """Return the ``input`` of *details* as loggers record it under ``litellm.strip_base64_files_from_logs``. A handler
+    can set ``input`` to the body it sends the provider, as text, so the caller's messages take its place."""
+    call_input: Final = details["input"]
+    messages: Final = details.get("messages")
+    return logged_request_messages(call_input if logs_provider_request() or messages is None else messages)
+
+
+def _with_logged_messages(source: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: logged_request_messages(value) if key in _REQUEST_MESSAGE_KEYS else value
+        for key, value in source.items()
+        if key not in _PROVIDER_REQUEST_KEYS
+    }
+
+
+def logged_request_body(body: object) -> object:
+    """Return *body*, the caller's request, as loggers record it under ``litellm.strip_base64_files_from_logs``."""
+    if logs_provider_request():
+        return body
+    fields: Final = as_str_mapping(body)
+    return None if fields is None else _with_logged_messages(fields)
+
+
+def _logged_provider_args(details: Mapping[str, object]) -> Mapping[str, object]:
+    additional_args: Final = as_str_mapping(details.get("additional_args"))
+    return {} if additional_args is None else {"additional_args": _with_logged_messages(additional_args)}
+
+
+def _logged_client_request(details: Mapping[str, object]) -> Mapping[str, object]:
+    litellm_params: Final = as_str_mapping(details.get("litellm_params"))
+    proxy_request: Final = as_str_mapping(litellm_params.get("proxy_server_request")) if litellm_params else None
+    if litellm_params is None or proxy_request is None:
+        return {}
+    return {
+        "litellm_params": {
+            **litellm_params,
+            "proxy_server_request": {
+                key: logged_request_body(value) if key in _CALLER_REQUEST_KEYS else value
+                for key, value in proxy_request.items()
+            },
+        }
+    }
+
+
+def logged_call_details(
+    details: dict[str, object],  # mutable-ok: callbacks take the call details as a dict
+) -> dict[str, object]:  # mutable-ok: callbacks take the call details as a dict
+    """Return *details* for a logger that records them whole. Under ``litellm.strip_base64_files_from_logs`` each copy of
+    the request messages goes through ``logged_request_messages``, and the copies of the request body in the provider's
+    own format are left out."""
+    if logs_provider_request():
+        return details
+    return {
+        **_with_logged_messages(details),
+        **({"input": logged_call_input(details)} if "input" in details else {}),
+        **_logged_provider_args(details),
+        **_logged_client_request(details),
+    }
 
 
 _StringTree = str | Sequence["_StringTree"] | Mapping[str, "_StringTree"] | None
@@ -176,7 +392,7 @@ def _is_few_plain_strings(leaves: tuple[str, ...]) -> bool:
 
 async def truncate_base64_in_messages_async(
     messages: str | list | dict | None,  # mutable-ok: same contract as truncate_base64_in_messages
-) -> str | list | dict | None:  # mutable-ok: same contract as truncate_base64_in_messages
+) -> str | list[object] | dict[str, object] | None:  # mutable-ok: same contract as truncate_base64_in_messages
     """
     Same result as truncate_base64_in_messages, but payloads whose string content
     reaches BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS are copied in a worker thread,
@@ -192,7 +408,7 @@ async def truncate_base64_in_messages_async(
     if total_chars < BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS:
         return truncate_base64_in_messages(messages)
     if total_chars < BASE64_TRUNCATION_INLINE_COPY_MAX_CHARS and _is_few_plain_strings(leaves):
-        return _copy_messages(messages, lambda text: text)
+        return _copy_messages(messages, _keep_text, _truncate_base64_source_data)
     return await asyncio.to_thread(truncate_base64_in_messages, messages)
 
 
@@ -372,7 +588,7 @@ def track_llm_api_timing():
 
     def decorator(func):
         @functools.wraps(func)
-        async def async_wrapper(*args, **kwargs):
+        async def async_wrapper(*args: object, **kwargs):
             start_time: Final = datetime.now()
             start_time_float: Final = time.time()
             logging_obj: Final = kwargs.get("logging_obj", None)
@@ -419,7 +635,7 @@ def track_llm_api_timing():
                     verbose_logger.debug("Error in service logging: %s", e)
 
         @functools.wraps(func)
-        def sync_wrapper(*args, **kwargs):
+        def sync_wrapper(*args: object, **kwargs):
             start_time: Final = datetime.now()
             start_time_float: Final = time.time()
             logging_obj: Final = kwargs.get("logging_obj", None)

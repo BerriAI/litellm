@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 
@@ -43,10 +44,12 @@ from litellm.llms.custom_httpx.http_handler import (
     exclude_rsa_key_exchange_and_chacha20,
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # its params dict is untyped
 )
-from litellm.rust_bridge import _native
+from litellm.rust_bridge import _rust
+from litellm.rust_bridge._rust import StsFailure
 from litellm.rust_bridge.host import callbacks_legacy_python
 from litellm.rust_bridge.host.routes import messages as messages_host
 from litellm.rust_bridge.host.routes.messages import response
+from litellm.types.utils import ModelResponse, Usage
 
 
 def test_response_is_a_detached_public_messages_dict() -> None:
@@ -126,6 +129,7 @@ def test_settings_project_caller_configuration_without_resolving_a_model(monkeyp
         "detached_drain_timeout": None,
         "detached_drain_limit": None,
         "connect_retry": False,
+        "pricing": None,
     }
 
 
@@ -204,6 +208,26 @@ def test_additional_drop_params_keep_only_string_paths(configured: object, expec
     assert settings["additional_drop_params"] == expected
 
 
+def test_rust_messages_keep_authenticated_metadata_when_filtering_optional_fields() -> None:
+    from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        body: Final = messages_host.body_params(
+            {
+                "model": "claude-sonnet-4-5",
+                "messages": [],
+                "max_tokens": 8,
+                "metadata": {"user_id": "caller-id"},
+                "additional_drop_params": ["metadata", ".metadata..user_id"],
+            },
+            asynchronous=True,
+        )
+        settings: Final = messages_host.settings({"additional_drop_params": ["metadata", ".metadata..user_id"]})
+
+    assert body["metadata"] == {"user_id": "authenticated-id"}
+    assert settings["additional_drop_params"] == ()
+
+
 def test_native_request_rejections_map_to_the_public_400() -> None:
     from types import MappingProxyType
 
@@ -235,6 +259,26 @@ def test_native_request_rejections_map_to_the_public_400() -> None:
     assert not isinstance(
         messages_host.map_failure(ValueError("plain"), request.resolved, "anthropic"), litellm.BadRequestError
     )
+
+
+@pytest.mark.parametrize("custom_llm_provider", (None, "anthropic"), ids=("provider-in-the-model", "provider-passed"))
+def test_a_rejection_before_the_send_names_the_resolved_provider_and_is_raised_as_python_raises_it(
+    custom_llm_provider: str | None,
+) -> None:
+    rejected: Final = ValueError("messages: no message has content left after dropping empty or non-string text blocks")
+    rejected.messages_request_error = True  # pyright: ignore[reportAttributeAccessIssue]  # marker the native host sets
+    rejected.messages_unresolved_rejection = True  # pyright: ignore[reportAttributeAccessIssue]  # marker the native host sets
+
+    mapped: Final = messages_host.map_failure(
+        rejected,
+        {"model": "anthropic/claude-sonnet-5", "custom_llm_provider": custom_llm_provider, "messages": []},
+        "anthropic",
+    )
+
+    assert isinstance(mapped, litellm.BadRequestError)
+    assert mapped.status_code == 400
+    assert (mapped.model, mapped.llm_provider) == ("anthropic/claude-sonnet-5", "anthropic")
+    assert mapped.__traceback__ is not None
 
 
 def test_stream_hidden_params_projects_upstream_headers_the_way_the_python_handler_does() -> None:
@@ -444,6 +488,71 @@ def test_body_params_derive_no_effort_from_a_param_the_deployment_lists(
     assert set(messages_host.body_params(request, asynchronous=True)).difference({"messages", "model"}) == expected_keys
 
 
+_CLEAR_THINKING_EDIT: Final = {"type": "clear_thinking_20251015"}
+_CLEAR_TOOL_USES_EDIT: Final = {"type": "clear_tool_uses_20250919"}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("model", "thinking", "kept_edits"),
+    [
+        pytest.param(
+            "claude-sonnet-4-5",
+            {"type": "enabled", "budget_tokens": 1024},
+            [_CLEAR_TOOL_USES_EDIT],
+            id="dropped-thinking-takes-the-edit",
+        ),
+        pytest.param(
+            "claude-sonnet-5-5",
+            {"type": "adaptive"},
+            [_CLEAR_THINKING_EDIT, _CLEAR_TOOL_USES_EDIT],
+            id="model-thinking-by-default-keeps-the-edit",
+        ),
+        pytest.param(
+            "claude-sonnet-4-5",
+            None,
+            [_CLEAR_THINKING_EDIT, _CLEAR_TOOL_USES_EDIT],
+            id="no-thinking-sent-keeps-the-edit",
+        ),
+    ],
+)
+def test_body_params_drop_the_clear_thinking_edit_with_a_deployment_dropped_thinking(
+    model: str, thinking: dict[str, object] | None, kept_edits: list[dict[str, str]]
+) -> None:
+    request: Final[dict[str, object]] = {
+        "model": model,
+        "custom_llm_provider": "anthropic",
+        "messages": [],
+        "max_tokens": 2048,
+        "thinking": thinking,
+        "context_management": {"edits": [_CLEAR_THINKING_EDIT, _CLEAR_TOOL_USES_EDIT]},
+        "additional_drop_params": ["thinking"],
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert (body.get("thinking"), body["context_management"]) == (None, {"edits": kept_edits})
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_body_params_keep_the_clear_thinking_edit_when_the_effort_turns_thinking_back_on() -> None:
+    edits: Final = [_CLEAR_THINKING_EDIT, _CLEAR_TOOL_USES_EDIT]
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-4-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [],
+        "max_tokens": 2048,
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "high"},
+        "context_management": {"edits": edits},
+        "additional_drop_params": ["thinking"],
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["context_management"] == {"edits": edits}
+
+
 @pytest.mark.parametrize(
     ("thread", "expected"),
     [
@@ -504,7 +613,7 @@ def test_body_params_keep_a_call_param_and_an_unknown_key_out_of_the_body() -> N
 
 
 def test_the_rust_route_reads_the_params_the_python_handler_keeps() -> None:
-    assert frozenset(_native.messages_optional_params()) == anthropic_messages_optional_param_keys()
+    assert frozenset(_rust.messages_optional_params()) == anthropic_messages_optional_param_keys()
 
 
 def _marked(phase: str | None = None, *args: object) -> ValueError:
@@ -1069,6 +1178,20 @@ def test_settings_resolve_a_latest_alias_keeping_the_provider_prefix(
         ({"api_base": _OPENCODE, "session_id": "s-1", "extra_headers": {"x-opencode-session": "mine"}}, None),
         ({"api_base": "https://other.example/v1", "session_id": "s-1"}, None),
         ({"api_base": _OPENCODE, "session_id": "s-1", "mock_response": "hi"}, None),
+        ({"provider_affinity_header": "x-session-affinity", "session_id": "s-1"}, {"x-session-affinity": "s-1"}),
+        (
+            {"api_base": _OPENCODE, "provider_affinity_header": "x-session-affinity", "session_id": "s-1"},
+            {"x-session-affinity": "s-1"},
+        ),
+        (
+            {
+                "provider_affinity_header": "x-session-affinity",
+                "session_id": "s-1",
+                "extra_headers": {"X-Session-Affinity": "mine"},
+            },
+            None,
+        ),
+        ({"provider_affinity_header": "x-session-affinity"}, None),
     ],
 )
 def test_settings_add_only_the_affinity_header_the_caller_did_not_send(
@@ -1077,6 +1200,30 @@ def test_settings_add_only_the_affinity_header_the_caller_did_not_send(
     settings: Final = messages_host.settings({}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", **extra})
 
     assert settings["extra_headers"] == expected
+
+
+@pytest.mark.parametrize(
+    "target",
+    [{"provider_affinity_header": "x-session-affinity"}, {"api_base": _OPENCODE}],
+    ids=["configured", "default"],
+)
+@pytest.mark.parametrize(
+    "control", ["\r\nx-injected: 1", "\nx-injected: 1", "\0", "\u00e9"], ids=["crlf", "lf", "nul", "non_ascii"]
+)
+def test_settings_reject_a_session_id_the_affinity_header_cannot_carry(target: dict[str, object], control: str) -> None:
+    with pytest.raises(litellm.BadRequestError, match=r"session_id (cannot contain HTTP header control|must be ASCII)"):
+        messages_host.settings(
+            {}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", "session_id": f"s{control}", **target}
+        )
+
+
+@pytest.mark.parametrize("header", ["anthropic-version", "Anthropic-Beta"])
+def test_settings_never_send_the_session_id_as_an_anthropic_protocol_header(header: str) -> None:
+    settings: Final = messages_host.settings(
+        {}, {**_CALL, "model": "anthropic/claude-sonnet-4-5", "session_id": "s-1", "provider_affinity_header": header}
+    )
+
+    assert settings["extra_headers"] is None
 
 
 @pytest.mark.parametrize("variable", ["ANTHROPIC_API_BASE", "ANTHROPIC_BASE_URL"])
@@ -1778,6 +1925,77 @@ async def test_pre_request_hooks_keep_the_callers_provider_over_the_hook(monkeyp
     assert hooked["custom_llm_provider"] == "anthropic"
 
 
+def _tool_round(tool_use_id: str) -> list[dict[str, object]]:
+    return [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": tool_use_id, "name": "Bash", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": "ok"}]},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "api_base", "base_env", "sent_id"),
+    [
+        pytest.param("anthropic/kimi-k2", "http://kimi.test", None, "functions.Bash:0", id="other-model-custom-base"),
+        pytest.param("anthropic/sonnet-prod", "http://gateway.test", None, "functions.Bash:0", id="alias-gateway-base"),
+        pytest.param(
+            "anthropic/claude-sonnet-4-5", "http://kimi.test", None, "functions.Bash:0", id="claude-name-custom-base"
+        ),
+        pytest.param("anthropic/kimi-k2", None, "ANTHROPIC_API_BASE", "functions.Bash:0", id="anthropic-api-base-env"),
+        pytest.param("anthropic/kimi-k2", None, None, "functions_Bash_0", id="anthropics-own-api"),
+        pytest.param(
+            "anthropic/my-sonnet",
+            "https://example.services.ai.azure.com/anthropic",
+            None,
+            "functions_Bash_0",
+            id="foundry",
+        ),
+        pytest.param("deepseek/deepseek-chat", None, None, "functions_Bash_0", id="other-native-provider"),
+        pytest.param("kimi-k2", "http://kimi.test", None, "functions_Bash_0", id="unresolved-provider"),
+    ],
+)
+async def test_pre_request_hooks_rewrite_tool_use_ids_only_for_an_upstream_that_enforces_anthropics_pattern(
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str | None, base_env: str | None, sent_id: str
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_hook({})])
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    if base_env is not None:
+        monkeypatch.setenv(base_env, "http://kimi.test")
+
+    hooked: Final = await messages_host.pre_request_hooks(
+        _hook_request(model=model, api_base=api_base, messages=_tool_round("functions.Bash:0"))
+    )
+
+    assert hooked["messages"] == _tool_round(sent_id)
+
+
+@pytest.mark.parametrize("asynchronous", [True, False])
+@pytest.mark.parametrize(
+    ("model", "sent_id"),
+    [
+        pytest.param("anthropic/kimi-k2", "functions.Bash:0", id="other-model"),
+        pytest.param("anthropic/claude-sonnet-4-5", "functions.Bash:0", id="claude-name"),
+    ],
+)
+def test_body_params_keep_tool_use_ids_for_a_custom_anthropic_base_whatever_the_model_name(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool, model: str, sent_id: str
+) -> None:
+    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", False)
+
+    fields: Final = messages_host.body_params(
+        {
+            "model": model,
+            "api_base": "http://kimi.test",
+            "messages": _tool_round("functions.Bash:0"),
+            "cache_control_injection_points": [{"location": "message", "role": "system"}],
+        },
+        asynchronous=asynchronous,
+    )
+
+    assert fields["messages"] == _tool_round(sent_id)
+
+
 def test_body_params_hand_hooked_messages_on_as_already_sanitized() -> None:
     hooked: Final = [{"role": "user", "content": [{"type": "text", "text": ""}]}]
 
@@ -1884,7 +2102,7 @@ def test_agentic_stream_tags_the_head_only_when_a_hook_runs(monkeypatch: pytest.
     call: Final = bound["call"]
     assert isinstance(call, messages_host._AgenticCall)  # pyright: ignore[reportPrivateUsage]  # the partial binds the handler call
     assert call.messages == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
-    assert call.params == {"stream": True, "tools": request["tools"]}
+    assert call.params == {"max_tokens": 16, "stream": True, "tools": request["tools"]}
     assert call.params["tools"] is request["tools"]
     assert call.kwargs["api_key"] == "sk-test"
     assert "tools" not in call.kwargs
@@ -1909,7 +2127,7 @@ def test_agentic_params_take_the_callers_system_not_the_hoisted_wire_system(
 
     params: Final = messages_host._agentic_params(sent, requested, {"model": "azure_ai/claude-sonnet-4-5"})  # pyright: ignore[reportPrivateUsage]  # the follow-up params the handler's hooks read
 
-    assert params == {"stream": False, **expected}
+    assert params == {"stream": False, "max_tokens": 16, **expected}
 
 
 _DANGEROUS_TOOL_USE: Final = [{"type": "dangerous_tool_use"}]
@@ -2078,7 +2296,7 @@ async def test_answer_hands_the_interceptor_the_call_as_the_handler_does() -> No
         "litellm_call_id": "call-1",
     }
 
-    handed: Final = await messages_host.answer(owner, request, stream=False, hooked=False)
+    handed: Final = await messages_host.respond(owner, request, stream=False, hooked=False)
 
     assert isinstance(handed, dict)
     assert handed["messages"] == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
@@ -2112,7 +2330,7 @@ async def test_answer_hands_a_hooked_call_on_with_the_callers_stream(
         **({"_websearch_interception_converted_stream": True} if converted else {}),
     }
 
-    handed: Final = await messages_host.answer(_Claims("anthropic"), request, stream=stream, hooked=True)
+    handed: Final = await messages_host.respond(_Claims("anthropic"), request, stream=stream, hooked=True)
 
     assert isinstance(handed, dict)
     assert handed["messages"] is hooked_messages
@@ -2242,12 +2460,12 @@ def test_sync_answer_serves_the_gateway_after_a_mock(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(mcp_handler, "anthropic_messages_with_mcp", run)
 
-    served: Final = messages_host.sync_answer(_gateway_request())
-    mocked: Final = messages_host.sync_answer({**_gateway_request(), "mock_response": "hi"})
+    served: Final = messages_host.sync_respond(_gateway_request())
+    mocked: Final = messages_host.sync_respond({**_gateway_request(), "mock_response": "hi"})
 
     assert served is not None and served.value is sentinel
     assert mocked is not None and isinstance(mocked.value, dict)
-    assert messages_host.sync_answer({**_CALL, "model": "anthropic/claude-sonnet-4-5"}) is None
+    assert messages_host.sync_respond({**_CALL, "model": "anthropic/claude-sonnet-4-5"}) is None
 
 
 @pytest.mark.parametrize(
@@ -2608,7 +2826,7 @@ def test_an_attributed_unsupported_param_names_the_provider_and_model(
 ) -> None:
     text: Final = (
         "claude-sonnet-4-5 does not support anthropic-version=latest. "
-        "To drop unsupported params, set `litellm.drop_params = True`."
+        "To drop unsupported params, set `litellm.drop_params = True`, or `drop_params: true` under `litellm_settings` in the proxy config."
     )
     rejected: Final = ValueError(text)
     rejected.messages_request_error = True  # pyright: ignore[reportAttributeAccessIssue]  # marker the Rust host sets
@@ -2751,9 +2969,11 @@ def _tls_endpoint(certificate: tuple[str, str]) -> int:
     return _serve(handle)
 
 
-def _closed_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        return _port(listener)
+@contextlib.contextmanager
+def _refusing_port() -> Iterator[int]:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+        holder.bind(("127.0.0.1", 0))
+        yield _port(holder)
 
 
 def _port(listener: socket.socket) -> int:
@@ -2785,9 +3005,8 @@ def _azure_identity_reason(monkeypatch: pytest.MonkeyPatch, environment: Mapping
 
 
 def test_an_unreachable_proxy_is_worded_as_requests_words_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    port: Final = _closed_port()
-
-    reason: Final = _azure_identity_reason(monkeypatch, {"HTTPS_PROXY": f"http://127.0.0.1:{port}"})
+    with _refusing_port() as port:
+        reason: Final = _azure_identity_reason(monkeypatch, {"HTTPS_PROXY": f"http://127.0.0.1:{port}"})
 
     assert reason == messages_host.requests_proxy_unreachable("127.0.0.1", port, errno.ECONNREFUSED)
 
@@ -3118,37 +3337,78 @@ def _credential_failure(kind: str) -> RuntimeError:
 
 @pytest.mark.usefixtures("no_aws_credentials")
 @pytest.mark.parametrize("kind", ("no_credentials", "replay"))
-def test_a_bedrock_credential_failure_raises_what_python_signing_raises(kind: str) -> None:
+def test_a_bedrock_credential_failure_answers_401_with_what_python_signing_raises(kind: str) -> None:
     from botocore.exceptions import NoCredentialsError
 
     mapped: Final = messages_host.map_failure(
         _credential_failure(kind), {"model": _BEDROCK_INVOKE, "messages": [], "aws_region_name": "us-east-1"}, "bedrock"
     )
 
-    assert type(mapped) is NoCredentialsError
-    assert str(mapped) == "Unable to locate credentials"
+    assert type(mapped) is litellm.AuthenticationError
+    assert mapped.status_code == 401
+    assert type(mapped.__context__) is NoCredentialsError
     assert mapped.__traceback__ is not None
 
 
+@pytest.mark.usefixtures("no_aws_credentials")
+def test_a_bedrock_sso_profile_without_a_usable_token_answers_401(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config: Final = tmp_path / "config"
+    config.write_text(
+        "[profile logged-out-sso]\n"
+        "sso_session = litellm-unit-test-session-never-logged-in\n"
+        "sso_account_id = 111111111111\n"
+        "sso_role_name = Dev\n"
+        "[sso-session litellm-unit-test-session-never-logged-in]\n"
+        "sso_start_url = https://example.awsapps.com/start\n"
+        "sso_region = us-west-2\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+
+    mapped: Final = messages_host.map_failure(
+        _credential_failure("replay"),
+        {
+            "model": _BEDROCK_INVOKE,
+            "messages": [],
+            "aws_region_name": "us-east-1",
+            "aws_profile_name": "logged-out-sso",
+        },
+        "bedrock",
+    )
+
+    from botocore.exceptions import SSOTokenLoadError
+
+    assert type(mapped) is litellm.AuthenticationError
+    assert mapped.status_code == 401
+    assert type(mapped.__context__) is SSOTokenLoadError
+
+
+@pytest.mark.usefixtures("no_aws_credentials")
 @pytest.mark.parametrize(
     ("sts_failure", "raised", "status"),
     (
         pytest.param(
-            ("rejected", "AssumeRole", "AccessDenied", "denied"), "ClientError", None, id="assume-role-denied"
+            StsFailure("rejected", "AssumeRole", "AccessDenied", "denied"),
+            "ClientError",
+            None,
+            id="assume-role-denied",
         ),
         pytest.param(
-            ("rejected", "AssumeRoleWithWebIdentity", "ExpiredTokenException", "expired"),
+            StsFailure("rejected", "AssumeRoleWithWebIdentity", "ExpiredTokenException", "expired"),
             "ClientError",
             None,
             id="expired-token",
         ),
-        pytest.param(("invalid_web_identity_token", "", "", "bad"), "AwsAuthError", 401, id="invalid-web-identity"),
-        pytest.param(("unreachable", "", "", ""), "EndpointConnectionError", None, id="sts-unreachable"),
-        pytest.param(None, "ValueError", None, id="no-sts-call"),
+        pytest.param(
+            StsFailure("invalid_web_identity_token", "", "", "bad"), "AwsAuthError", 401, id="invalid-web-identity"
+        ),
+        pytest.param(StsFailure("unreachable", "", "", ""), "EndpointConnectionError", None, id="sts-unreachable"),
+        pytest.param(None, "AuthenticationError", 401, id="no-sts-call"),
     ),
 )
 def test_a_bedrock_mantle_sts_failure_raises_the_class_the_mantle_signer_lets_through(
-    sts_failure: tuple[str, str, str, str] | None, raised: str, status: int | None
+    sts_failure: StsFailure | None, raised: str, status: int | None
 ) -> None:
     from botocore.exceptions import ClientError
 
@@ -3164,12 +3424,12 @@ def test_a_bedrock_mantle_sts_failure_raises_the_class_the_mantle_signer_lets_th
     assert mapped.__traceback__ is not None
     if isinstance(mapped, ClientError):
         assert sts_failure is not None
-        assert mapped.response.get("Error", {}).get("Code") == sts_failure[2]
-        assert mapped.operation_name == sts_failure[1]
+        assert mapped.response.get("Error", {}).get("Code") == sts_failure.code
+        assert mapped.operation_name == sts_failure.operation
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
-def test_an_access_key_without_its_secret_raises_the_partial_credentials_error_python_signing_raises(
+def test_an_access_key_without_its_secret_answers_401_with_the_partial_credentials_error_python_signing_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from botocore.exceptions import PartialCredentialsError
@@ -3182,8 +3442,9 @@ def test_an_access_key_without_its_secret_raises_the_partial_credentials_error_p
         "bedrock",
     )
 
-    assert type(mapped) is PartialCredentialsError
-    assert str(mapped) == "Partial credentials found in env, missing: AWS_SECRET_ACCESS_KEY"
+    assert type(mapped) is litellm.AuthenticationError
+    assert type(mapped.__context__) is PartialCredentialsError
+    assert getattr(mapped.__context__, "kwargs", None) == {"provider": "env", "cred_var": "AWS_SECRET_ACCESS_KEY"}
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
@@ -3584,18 +3845,18 @@ def test_a_refused_reply_raises_an_api_error_500(
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
-@pytest.mark.parametrize("kind", ("no_credentials", "replay"))
-def test_a_bedrock_mantle_credential_failure_raises_the_mantle_value_error(kind: str) -> None:
-    from litellm.llms.bedrock_mantle.common_utils import MANTLE_AUTH_FAILED
+def test_a_bedrock_mantle_credential_failure_answers_401_with_the_mantle_auth_error() -> None:
+    from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
 
     mapped: Final = messages_host.map_failure(
-        _credential_failure(kind),
+        _credential_failure("no_credentials"),
         {"model": _BEDROCK_MANTLE, "messages": [], "api_base": "https://mantle.test"},
         "bedrock_mantle",
     )
 
-    assert type(mapped) is ValueError
-    assert str(mapped) == MANTLE_AUTH_FAILED
+    assert type(mapped) is litellm.AuthenticationError
+    assert mapped.status_code == 401
+    assert type(mapped.__context__) is BedrockMantleAuthError
     assert mapped.__traceback__ is not None
 
 
@@ -3613,7 +3874,7 @@ def test_a_bedrock_mantle_web_identity_failure_keeps_the_aws_auth_error(kind: st
 
 
 @pytest.mark.usefixtures("no_aws_credentials")
-def test_a_bedrock_mantle_route_credential_failure_raises_botocores_error_unwrapped() -> None:
+def test_a_bedrock_mantle_route_credential_failure_answers_401() -> None:
     from botocore.exceptions import NoCredentialsError
 
     mapped: Final = messages_host.map_failure(
@@ -3622,18 +3883,19 @@ def test_a_bedrock_mantle_route_credential_failure_raises_botocores_error_unwrap
         "bedrock",
     )
 
-    assert type(mapped) is NoCredentialsError
+    assert type(mapped) is litellm.AuthenticationError
+    assert type(mapped.__context__) is NoCredentialsError
 
 
 @pytest.mark.parametrize(
-    ("model", "request_provider", "raised"),
+    ("model", "request_provider", "raised_by_signing"),
     (
         pytest.param(_MANTLE_ROUTE, "bedrock", "ProfileNotFound", id="mantle-route"),
-        pytest.param(_BEDROCK_MANTLE, "bedrock_mantle", "ValueError", id="bedrock-mantle"),
+        pytest.param(_BEDROCK_MANTLE, "bedrock_mantle", "BedrockMantleAuthError", id="bedrock-mantle"),
     ),
 )
-def test_a_mantle_missing_profile_raises_what_python_signing_raises(
-    model: str, request_provider: str, raised: str
+def test_a_mantle_missing_profile_answers_401_with_what_python_signing_raises(
+    model: str, request_provider: str, raised_by_signing: str
 ) -> None:
     rust_error: Final = _credential_failure("profile_not_found")
     rust_error.messages_missing_profile = "absent-profile"  # pyright: ignore[reportAttributeAccessIssue]  # set by the Rust host
@@ -3642,9 +3904,8 @@ def test_a_mantle_missing_profile_raises_what_python_signing_raises(
         rust_error, {"model": model, "messages": [], "aws_region_name": "us-east-1"}, request_provider
     )
 
-    assert type(mapped).__name__ == raised
-    if raised == "ProfileNotFound":
-        assert getattr(mapped, "kwargs", None) == {"profile": "absent-profile"}
+    assert type(mapped) is litellm.AuthenticationError
+    assert type(mapped.__context__).__name__ == raised_by_signing
 
 
 def _refused(text: str, **markers: object) -> ValueError:
@@ -3799,13 +4060,15 @@ def test_a_mantle_route_credential_failure_logs_the_model_id_rust_names() -> Non
 @pytest.mark.parametrize(
     ("sts_failure", "raised"),
     (
-        pytest.param(None, "NoCredentialsError", id="no-credentials"),
-        pytest.param(("rejected", "AssumeRole", "AccessDenied", "denied"), "ClientError", id="assume-role-denied"),
-        pytest.param(("unreachable", "", "", ""), "EndpointConnectionError", id="sts-unreachable"),
+        pytest.param(None, "AuthenticationError", id="no-credentials"),
+        pytest.param(
+            StsFailure("rejected", "AssumeRole", "AccessDenied", "denied"), "ClientError", id="assume-role-denied"
+        ),
+        pytest.param(StsFailure("unreachable", "", "", ""), "EndpointConnectionError", id="sts-unreachable"),
     ),
 )
 def test_a_mantle_route_credential_failure_maps_the_kind_rust_names(
-    sts_failure: tuple[str, str, str, str] | None, raised: str
+    sts_failure: StsFailure | None, raised: str
 ) -> None:
     rust_error: Final = _credential_failure("unavailable")
     rust_error.messages_sts_failure = sts_failure  # pyright: ignore[reportAttributeAccessIssue]  # set by the Rust host
@@ -3914,8 +4177,8 @@ async def test_anthropic_messages_refuses_diagnostics_a_provider_rejects_without
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "drop",
-    ({"drop_params": True}, {"additional_drop_params": ["diagnostics"]}),
-    ids=("drop_params", "additional_drop_params"),
+    ({"drop_params": True}, {"best_effort": True}, {"additional_drop_params": ["diagnostics"]}),
+    ids=("drop_params", "best_effort", "additional_drop_params"),
 )
 async def test_anthropic_messages_drops_diagnostics_a_provider_rejects_when_asked(
     recording_upstream: tuple[str, list[dict[str, object]]],
@@ -3937,3 +4200,435 @@ async def test_anthropic_messages_drops_diagnostics_a_provider_rejects_when_aske
 
     assert _JSON_OBJECT.validate_python(response)["id"] == "msg_test"
     assert "diagnostics" not in bodies[0]
+
+
+@pytest.fixture
+def unavailable_container_credentials(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://127.0.0.1:{server.server_port}/credentials")
+    yield
+    server.shutdown()
+
+
+@pytest.mark.usefixtures("no_aws_credentials", "unavailable_container_credentials")
+@pytest.mark.parametrize("kind", ("unavailable", "replay"))
+def test_a_bedrock_mantle_credential_source_outage_stays_the_retryable_mantle_value_error(kind: str) -> None:
+    from litellm.llms.bedrock_mantle.common_utils import MANTLE_AUTH_FAILED
+
+    mapped: Final = messages_host.map_failure(
+        _credential_failure(kind),
+        {"model": _BEDROCK_MANTLE, "messages": [], "aws_region_name": "us-east-1"},
+        "bedrock_mantle",
+    )
+
+    assert type(mapped) is ValueError
+    assert str(mapped) == MANTLE_AUTH_FAILED
+
+
+@pytest.mark.usefixtures("no_aws_credentials")
+def test_a_bedrock_mantle_sso_profile_without_a_usable_token_answers_401(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from botocore.exceptions import SSOTokenLoadError
+
+    config: Final = tmp_path / "config"
+    config.write_text(
+        "[profile logged-out-sso]\n"
+        "sso_session = litellm-unit-test-session-never-logged-in\n"
+        "sso_account_id = 111111111111\n"
+        "sso_role_name = Dev\n"
+        "[sso-session litellm-unit-test-session-never-logged-in]\n"
+        "sso_start_url = https://example.awsapps.com/start\n"
+        "sso_region = us-west-2\n"
+    )
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+
+    mapped: Final = messages_host.map_failure(
+        _credential_failure("unavailable"),
+        {
+            "model": _BEDROCK_MANTLE,
+            "messages": [],
+            "aws_region_name": "us-east-1",
+            "aws_profile_name": "logged-out-sso",
+        },
+        "bedrock_mantle",
+    )
+
+    assert type(mapped) is litellm.AuthenticationError
+    assert type(mapped.__context__) is SSOTokenLoadError
+
+
+@pytest.mark.usefixtures("no_aws_credentials", "unavailable_container_credentials")
+def test_a_mantle_route_credential_source_outage_stays_the_retryable_credential_error() -> None:
+    from botocore.exceptions import CredentialRetrievalError
+
+    mapped: Final = messages_host.map_failure(
+        _credential_failure("unavailable"),
+        {"model": _MANTLE_ROUTE, "messages": [], "aws_region_name": "us-east-1"},
+        "bedrock",
+    )
+
+    assert type(mapped) is CredentialRetrievalError
+
+
+def _priced_logger(litellm_params: Mapping[str, object]) -> Logging:
+    logger: Final = Logging(
+        model="claude-opus-5-5",
+        messages=[],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="priced",
+        function_id="priced",
+    )
+    logger.litellm_params = dict(litellm_params)
+    logger.model_call_details["litellm_params"] = logger.litellm_params
+    return logger
+
+
+_ROUTED: Final = MappingProxyType({"metadata": {"model_info": {"id": "deployment-1", "base_model": "claude-opus-5-5"}}})
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "expected"),
+    [
+        (
+            "anthropic/claude-opus-5-5",
+            _ROUTED,
+            {
+                "deployment_id": "deployment-1",
+                "base_model": "claude-opus-5-5",
+                "region": None,
+                "vertex_location": None,
+                "data_residency": None,
+            },
+        ),
+        (
+            "vertex_ai/claude-opus-5-5",
+            {"vertex_location": "us-east5", "data_residency": "EU"},
+            {
+                "deployment_id": None,
+                "base_model": None,
+                "region": None,
+                "vertex_location": "us-east5",
+                "data_residency": "EU",
+            },
+        ),
+        (
+            _MANTLE_ROUTE,
+            {"aws_region_name": "us-gov-west-1"},
+            {
+                "deployment_id": None,
+                "base_model": None,
+                "region": "us-gov-west-1",
+                "vertex_location": None,
+                "data_residency": None,
+            },
+        ),
+        ("anthropic/claude-opus-5-5", {**_ROUTED, "input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}, None),
+        (
+            "anthropic/claude-opus-5-5",
+            {"metadata": {"model_info": {"id": "deployment-1", "pricing_provider": "bedrock"}}},
+            None,
+        ),
+    ],
+)
+def test_settings_hand_the_route_the_deployment_facts_its_logging_would_price_with(
+    model: str, litellm_params: Mapping[str, object], expected: Mapping[str, object] | None
+) -> None:
+    logger: Final = _priced_logger(litellm_params)
+
+    settings: Final = messages_host.settings(
+        {"litellm_logging_obj": logger}, {**_CALL, **litellm_params, "model": model}
+    )
+
+    assert settings["pricing"] == expected
+
+
+_FAILED_DEPLOYMENT: Final = MappingProxyType(
+    {"litellm_metadata": {"model_info": {"id": "failed-deployment", "base_model": "claude-haiku-4-5"}}}
+)
+
+
+@pytest.mark.parametrize(
+    ("routed", "expected"),
+    [
+        pytest.param(
+            {"litellm_metadata": {"model_info": {"id": "answering-deployment", "base_model": "claude-opus-5-5"}}},
+            {
+                "deployment_id": "answering-deployment",
+                "base_model": "claude-opus-5-5",
+                "region": None,
+                "vertex_location": None,
+                "data_residency": None,
+            },
+            id="another-base-model",
+        ),
+        pytest.param(
+            {
+                "litellm_metadata": {"model_info": {"id": "answering-deployment"}},
+                "input_cost_per_token": 7e-6,
+                "output_cost_per_token": 7e-6,
+            },
+            None,
+            id="a-custom-price-python-prices",
+        ),
+        pytest.param(
+            {"litellm_metadata": {"model_info": {"id": "answering-deployment", "pricing_provider": "bedrock"}}},
+            None,
+            id="a-pricing-provider-python-prices",
+        ),
+    ],
+)
+def test_a_retry_or_fallback_is_priced_as_the_deployment_it_was_routed_to_not_the_one_that_failed(
+    routed: Mapping[str, object], expected: Mapping[str, object] | None
+) -> None:
+    logger: Final = _priced_logger(_FAILED_DEPLOYMENT)
+
+    settings: Final = messages_host.settings(
+        {"litellm_logging_obj": logger}, {**_CALL, **routed, "model": "anthropic/claude-opus-5-5"}
+    )
+
+    assert settings["pricing"] == expected
+
+
+def test_the_route_prices_at_the_routed_deployments_vertex_location_before_the_logger_holds_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "vertex_location", "global")
+    logger: Final = _priced_logger({})
+    request: Final = {**_CALL, "vertex_location": "us-east5", "model": "vertex_ai/claude-opus-5-5"}
+
+    priced_at: Final = messages_host.settings({"litellm_logging_obj": logger}, request)["pricing"]
+
+    assert isinstance(priced_at, dict)
+    assert priced_at["vertex_location"] == "us-east5"
+
+
+@pytest.mark.parametrize("deployment_location", ["us-east5", None])
+def test_the_route_prices_at_the_vertex_location_its_logging_would_price_at(
+    monkeypatch: pytest.MonkeyPatch, deployment_location: str | None
+) -> None:
+    """The route resolves the location without the call's optional params, which Logging reads, so the two must
+    agree once the resolved call is logged: the optional params Logging then holds are the Messages body fields."""
+    from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
+
+    monkeypatch.setattr(litellm, "vertex_location", "europe-west4")
+    deployment: Final = {} if deployment_location is None else {"vertex_location": deployment_location}
+    logger: Final = _priced_logger(deployment)
+    request: Final = {**_CALL, **deployment, "model": "vertex_ai/claude-opus-5-5", "litellm_logging_obj": logger}
+
+    priced_at: Final = messages_host.settings({"litellm_logging_obj": logger}, request)["pricing"]
+    messages_host.log_resolved_call(request, "vertex_ai")
+    logged_at: Final = resolve_vertex_location_for_cost(
+        custom_llm_provider="vertex_ai",
+        litellm_params=logger.litellm_params,
+        optional_params=logger.optional_params,
+        model=logger.model,
+    )
+
+    assert isinstance(priced_at, dict)
+    assert priced_at["vertex_location"] == logged_at == (deployment_location or "europe-west4")
+
+
+_LONDON_BEDROCK: Final = MappingProxyType(
+    {
+        "model": "bedrock/amazon.nova-pro-v1:0",
+        "api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com",
+        "aws_region_name": "us-east-1",
+    }
+)
+
+
+def test_a_bedrock_call_hands_the_route_the_region_of_the_aws_host_that_serves_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+
+    pricing: Final = messages_host.settings({"litellm_logging_obj": _priced_logger({})}, {**_CALL, **_LONDON_BEDROCK})[
+        "pricing"
+    ]
+
+    assert isinstance(pricing, dict)
+    assert pricing["region"] == "eu-west-2"
+
+
+def test_a_bedrock_model_id_call_python_prices_is_priced_for_the_aws_host_that_serves_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    logger: Final = _priced_logger({})
+    request: Final = {
+        **_CALL,
+        **_LONDON_BEDROCK,
+        "model_id": "arn:aws:bedrock:eu-west-2:123456789012:application-inference-profile/abc123",
+        "litellm_logging_obj": logger,
+    }
+
+    assert messages_host.settings({"litellm_logging_obj": logger}, request)["pricing"] is None
+    messages_host.log_resolved_call(request, "bedrock")
+    price: Final = litellm.model_cost["bedrock/eu-west-2/amazon.nova-pro-v1:0"]
+
+    assert logger.response_cost_calculator(
+        result=ModelResponse(usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000))
+    ) == pytest.approx(1000 * (price["input_cost_per_token"] + price["output_cost_per_token"]))
+
+
+def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> None:
+    logger: Final = _priced_logger(_ROUTED)
+
+    settings: Final = messages_host.settings(
+        {"litellm_logging_obj": logger}, {**_CALL, "model": "anthropic/claude-opus-5-5", "model_id": "arn:profile"}
+    )
+
+    assert settings["pricing"] is None
+
+
+@pytest.mark.parametrize("enable_prompt_caching", [False, True])
+@pytest.mark.parametrize(
+    ("advisor_model", "sent_model"),
+    [
+        ("code/claude-opus-4-8", "claude-opus-4-8"),
+        ("opus-alias", "claude-opus-4-8"),
+        ("wild/claude-opus-4-8", "claude-opus-4-8"),
+        ("bedrock-opus", "bedrock-opus"),
+        ("claude-opus-4-8", "claude-opus-4-8"),
+        ("claude-opus-5-5", "claude-opus-5-5"),
+        ("claude-opus-4-6", "claude-opus-4-6"),
+        ("claude-opus-4-7", "claude-opus-4-6"),
+        ("claude-opus-5-unreleased", "claude-opus-4-7"),
+        ("claude-not-in-the-router", "claude-not-in-the-router"),
+    ],
+)
+def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_serves(
+    monkeypatch: pytest.MonkeyPatch, advisor_model: str, sent_model: str, enable_prompt_caching: bool
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {"model_name": "wild/*", "litellm_params": {"model": "anthropic/*"}},
+                {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+                {"model_name": "claude-opus-5*", "litellm_params": {"model": "anthropic/claude-opus-4-7"}},
+                {"model_name": "claude-opus-4-7", "litellm_params": {"model": "anthropic/claude-opus-4-6"}},
+            ],
+            model_group_alias={
+                "opus-alias": "code/claude-opus-4-8",
+                "claude-opus-4-6": "code/claude-opus-4-8",
+                "claude-opus-4-7": "code/claude-opus-4-8",
+            },
+        ),
+    )
+    lookup_tool: Final = {"name": "lookup_record", "input_schema": {"type": "object", "properties": {}}}
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [{"role": "user", "content": "is 91 prime"}],
+        "max_tokens": 8,
+        "tools": [lookup_tool, advisor_tool],
+        "enable_prompt_caching": enable_prompt_caching,
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["tools"] == [lookup_tool, {**advisor_tool, "model": sent_model}]
+    assert advisor_tool["model"] == advisor_model, "the caller's tool must not be rewritten in place"
+
+
+@pytest.mark.parametrize("enable_prompt_caching", [False, True])
+@pytest.mark.parametrize("metadata_bucket", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(
+    ("team_id", "advisor_model", "sent_model"),
+    [
+        ("team-a", "team-advisor", "claude-opus-4-7"),
+        ("team-b", "team-advisor", "claude-opus-4-6"),
+        ("team-c", "team-advisor", "team-advisor"),
+        (None, "team-advisor", "team-advisor"),
+        ("team-a", "shared-advisor", "claude-opus-4-7"),
+        ("team-b", "shared-advisor", "claude-opus-4-8"),
+        ("team-a", "claude-opus-4-5", "claude-opus-4-7"),
+        ("team-b", "claude-opus-4-5", "claude-opus-4-5"),
+        ("team-a", "claude-opus-4-6", "claude-opus-4-8"),
+        ("team-b", "claude-opus-4-6", "claude-opus-4-8"),
+        ("team-a", "claude-opus-4-1", "claude-opus-4-1"),
+        ("team-a", "claude-opus-5-5", "claude-opus-5-5"),
+    ],
+)
+def test_body_params_send_an_advisor_tool_with_the_model_the_callers_team_serves_under_that_name(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_prompt_caching: bool,
+    metadata_bucket: str,
+    team_id: str | None,
+    advisor_model: str,
+    sent_model: str,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "shared-advisor", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {
+                    "model_name": "model_name_team-a_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "team-advisor"},
+                },
+                {
+                    "model_name": "model_name_team-b_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+                    "model_info": {"team_id": "team-b", "team_public_model_name": "team-advisor"},
+                },
+                {
+                    "model_name": "model_name_team-a_2",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "shared-advisor"},
+                },
+                {"model_name": "claude-opus-4-6", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {"model_name": "claude-opus-5*", "litellm_params": {"model": "anthropic/claude-opus-4-7"}},
+                {
+                    "model_name": "model_name_team-a_3",
+                    "litellm_params": {"model": "openai/gpt-4o"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "claude-opus-4-6"},
+                },
+                {
+                    "model_name": "model_name_team-a_4",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "claude-opus-4-5"},
+                },
+            ],
+            model_group_alias={"claude-opus-4-1": "shared-advisor"},
+        ),
+    )
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model}
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [{"role": "user", "content": "is 91 prime"}],
+        "max_tokens": 8,
+        "tools": [advisor_tool],
+        "enable_prompt_caching": enable_prompt_caching,
+        metadata_bucket: {"user_api_key_team_id": team_id},
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["tools"] == [{**advisor_tool, "model": sent_model}]

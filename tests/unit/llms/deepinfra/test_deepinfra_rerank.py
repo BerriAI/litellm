@@ -4,12 +4,16 @@ Tests for DeepInfra rerank functionality following repository patterns.
 
 import asyncio
 import json
+from decimal import Decimal
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
 
 # Add litellm to path
 import litellm
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 
 def assert_response_shape(response, custom_llm_provider):
@@ -285,9 +289,7 @@ def test_deepinfra_rerank_error_handling(mock_post):
     )
 
     # Verify that the response contains error information
-    assert (
-        response._hidden_params["status"] == "unknown"
-    )  # Default status when error occurs
+    assert response._hidden_params["status"] == "unknown"  # Default status when error occurs
 
 
 def test_deepinfra_rerank_models():
@@ -340,3 +342,142 @@ def test_deepinfra_rerank_minimal_response(mock_post):
     # Should have default values for missing fields
     assert response.meta["tokens"]["input_tokens"] == 0  # Default when missing
     assert response._hidden_params["status"] == "unknown"  # Default when missing
+
+
+def _deepinfra_scores_response(scores: list[float]) -> MagicMock:
+    body: Final = {"scores": scores, "input_tokens": 20}
+    mock_response: Final = MagicMock()
+    mock_response.json = lambda: body
+    mock_response.status_code = 200
+    mock_response.headers = {"content-type": "application/json"}
+    mock_response.text = json.dumps(body)
+    return mock_response
+
+
+def _deepinfra_client(sync_mode: bool, scores: list[float]) -> MagicMock:
+    if sync_mode:
+        sync_client: Final = MagicMock(spec=HTTPHandler)
+        sync_client.post.return_value = _deepinfra_scores_response(scores)
+        return sync_client
+    async_client: Final = MagicMock(spec=AsyncHTTPHandler)
+    async_client.post = AsyncMock(return_value=_deepinfra_scores_response(scores))
+    return async_client
+
+
+@pytest.mark.parametrize(
+    ("top_n", "expected"),
+    [
+        pytest.param(None, [(1, 0.95), (3, 0.8), (2, 0.4), (0, 0.01)], id="no_top_n_returns_all_sorted"),
+        pytest.param(2, [(1, 0.95), (3, 0.8)], id="top_n_keeps_most_relevant"),
+        pytest.param(1, [(1, 0.95)], id="top_n_one"),
+        pytest.param(10, [(1, 0.95), (3, 0.8), (2, 0.4), (0, 0.01)], id="top_n_above_document_count"),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+def test_deepinfra_rerank_sorts_by_relevance_and_applies_top_n(
+    sync_mode: bool, top_n: int | None, expected: list[tuple[int, float]]
+) -> None:
+    client: Final = _deepinfra_client(sync_mode, [0.01, 0.95, 0.40, 0.80])
+    call: Final = litellm.rerank if sync_mode else litellm.arerank
+    pending: Final = call(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="capital of France",
+        documents=["doc0", "doc1", "doc2", "doc3"],
+        top_n=top_n,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=client,
+    )
+    response: Final = pending if sync_mode else asyncio.run(pending)
+
+    assert [(r["index"], r["relevance_score"]) for r in response.results] == expected
+    assert json.loads(client.post.call_args.kwargs["data"]) == {
+        "queries": ["capital of France"] * 4,
+        "documents": ["doc0", "doc1", "doc2", "doc3"],
+    }
+
+
+def test_deepinfra_rerank_keeps_input_order_for_tied_scores() -> None:
+    response: Final = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2", "doc3"],
+        top_n=3,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=_deepinfra_client(True, [0.5, 0.9, 0.5, 0.5]),
+    )
+
+    assert [r["index"] for r in response.results] == [1, 0, 2]
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+@pytest.mark.parametrize(
+    "top_n",
+    [0, -1, True, 1.5, 0.0, "0", "-2", "2.5", "Request timed out", pytest.param("9" * 5000, id="5000 digits")],
+)
+def test_deepinfra_rerank_ignores_a_top_n_that_is_not_a_positive_integer(top_n: object, drop_params: bool) -> None:
+    client: Final = _deepinfra_client(True, [0.01, 0.95, 0.40])
+
+    response: Final = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2"],
+        top_n=top_n,
+        drop_params=drop_params,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=client,
+    )
+
+    assert [r["index"] for r in response.results] == [1, 2, 0]
+    assert "top_n" not in json.loads(client.post.call_args.kwargs["data"])
+
+
+def test_deepinfra_rerank_applies_valid_top_n_when_drop_params_is_set() -> None:
+    response: Final = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2"],
+        top_n=2,
+        drop_params=True,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=_deepinfra_client(True, [0.01, 0.95, 0.40]),
+    )
+
+    assert [r["index"] for r in response.results] == [1, 2]
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+@pytest.mark.parametrize("top_n", [2.0, "2", "2.0", " 2", "+2", Decimal(2), np.int64(2), np.float32(2.0)])
+def test_deepinfra_rerank_applies_a_whole_number_top_n_of_any_type(top_n: object, drop_params: bool) -> None:
+    client: Final = _deepinfra_client(True, [0.01, 0.95, 0.40])
+
+    response: Final = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2"],
+        top_n=top_n,
+        drop_params=drop_params,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=client,
+    )
+
+    assert [r["index"] for r in response.results] == [1, 2]
+    assert "top_n" not in json.loads(client.post.call_args.kwargs["data"])
+
+
+def test_deepinfra_rerank_ranks_a_nan_score_last() -> None:
+    response: Final = litellm.rerank(
+        model="deepinfra/Qwen/Qwen3-Reranker-0.6B",
+        query="q",
+        documents=["doc0", "doc1", "doc2", "doc3"],
+        top_n=2,
+        api_key="test_key",
+        api_base="https://api.deepinfra.com",
+        client=_deepinfra_client(True, [0.5, float("nan"), 0.9, 0.1]),
+    )
+
+    assert [r["index"] for r in response.results] == [2, 0]

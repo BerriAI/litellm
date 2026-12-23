@@ -27,11 +27,13 @@ if TYPE_CHECKING:
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import *
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import validate_budget_duration
+from litellm.proxy.management_endpoints.key_management_endpoints import require_model_max_budget_license
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     handle_update_object_permission_common,
@@ -43,7 +45,7 @@ from litellm.proxy.utils import handle_exception_on_proxy
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import end_user_counter
 from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.chunked_in import find_many_in, update_many_in
 from litellm.repositories.end_user_repository import EndUserRepository
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
@@ -58,6 +60,11 @@ from litellm.types.proxy.management_endpoints.customer_endpoints import (
 _RowT_co = TypeVar("_RowT_co", covariant=True)
 _STR_OBJECT_DICT: Final = TypeAdapter(dict[str, object])
 _CLEARABLE_LIST_FIELDS: Final = frozenset({"models"})
+_LISTED_ENTRIES: Final = TypeAdapter(list[object])
+
+
+def _listed_entries() -> Sequence[object]:
+    return _LISTED_ENTRIES.validate_python(litellm.blocked_user_list or [])
 
 
 def _should_update_field(field: str, value: object, sent_fields: AbstractSet[str]) -> bool:
@@ -182,7 +189,7 @@ async def block_user(data: BlockUsers):
     from litellm.proxy.proxy_server import prisma_client
 
     try:
-        records: Final = []
+        records: Final[list[PrismaEndUserRow]] = []
         if prisma_client is not None:
             for id in data.user_ids:
                 record = await _typed_table(EndUserRepository(prisma_client)).upsert(
@@ -218,7 +225,7 @@ async def block_user(data: BlockUsers):
     dependencies=[Depends(user_api_key_auth)],
     response_model=UnblockUsersResponse,
 )
-async def unblock_user(data: BlockUsers):
+async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
     """
     [BETA] Unblock calls with this user id
 
@@ -231,38 +238,44 @@ async def unblock_user(data: BlockUsers):
     }'
     ```
     """
-    try:
-        from litellm.enterprise.enterprise_hooks.blocked_user_list import (
-            ENTERPRISE_BlockedUserList,
-        )
-    except ImportError:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": "Blocked user check was never set. This call has no effect."
-                + CommonProxyErrors.missing_enterprise_package_docker.value
-            },
-        )
+    from litellm.proxy.proxy_server import prisma_client
 
-    if (
-        not any(isinstance(x, ENTERPRISE_BlockedUserList) for x in litellm.callbacks)
-        or litellm.blocked_user_list is None
-    ):
+    if isinstance(litellm.blocked_user_list, str):
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "`blocked_user_list` must be set as a list. Filepaths can't be updated."},
+        )
+    if prisma_client is None and litellm.blocked_user_list is None:
         raise HTTPException(
             status_code=400,
             detail={"error": "Blocked user check was never set. This call has no effect."},
         )
 
-    if isinstance(litellm.blocked_user_list, list):
-        for id in data.user_ids:
-            litellm.blocked_user_list.remove(id)
-    else:
-        raise HTTPException(
-            status_code=500,
-            detail={"error": "`blocked_user_list` must be set as a list. Filepaths can't be updated."},
+    if prisma_client is not None:
+        _ = await update_many_in(
+            EndUserRepository(prisma_client).table,
+            "user_id",
+            data.user_ids,
+            data={"blocked": False},
+            atomicity="per_chunk_ok",
         )
+        await _evict_end_user_cache_keys(_end_user_cache_keys(data.user_ids))
+    unblocked: Final = frozenset(data.user_ids)
+    still_listed: Final = [entry for entry in _listed_entries() if not isinstance(entry, str) or entry not in unblocked]
+    if isinstance(litellm.blocked_user_list, list):
+        litellm.blocked_user_list[:] = still_listed
+    return UnblockUsersResponse(blocked_users=[entry for entry in still_listed if isinstance(entry, str)])
 
-    return {"blocked_users": litellm.blocked_user_list}
+
+_BUDGET_JSON_COLUMNS: Final = ("model_max_budget", "model_tpm_limit", "model_rpm_limit")
+
+
+def _json_text_columns(budget_fields: Mapping[str, object]) -> Mapping[str, str]:
+    return {
+        column: safe_dumps(budget_fields[column])
+        for column in _BUDGET_JSON_COLUMNS
+        if budget_fields.get(column) is not None
+    }
 
 
 def new_budget_request(data: NewCustomerRequest) -> BudgetNewRequest | None:
@@ -429,6 +442,7 @@ async def new_end_user(
         )
     try:
         ## VALIDATION ##
+        require_model_max_budget_license(data.model_max_budget)
         if data.default_model is not None:
             if llm_router is None:
                 raise HTTPException(
@@ -448,10 +462,12 @@ async def new_end_user(
         ## CREATE BUDGET ## if set
         _new_budget: Final = new_budget_request(data)
         if _new_budget is not None:
+            budget_fields: Final = _new_budget.model_dump(exclude_unset=True)
             try:
                 budget_record: Final = await _typed_table(BudgetRepository(prisma_client)).create(
                     data={
-                        **prisma_client.jsonify_object(_new_budget.model_dump(exclude_unset=True)),
+                        **budget_fields,
+                        **_json_text_columns(budget_fields),
                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                         "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                     }

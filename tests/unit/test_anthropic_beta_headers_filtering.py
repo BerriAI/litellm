@@ -519,19 +519,56 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == ["dangerous-tool-use-2026-09-03"]
 
-    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai"])
+    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai", "bedrock"])
     def test_inline_tools_forwarded(self, provider: str) -> None:
         """inline-tools-2026-09-15 lets a `tool_addition` system message carry a new tool mid-conversation.
         Anthropic documents it for the Claude API
         (https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages, fetched 2026-10-07),
         and a live Vertex rawPredict call on claude-opus-5-5 honored it on 2026-10-07 while answering 400 on the
-        `tool_addition` block without it."""
+        `tool_addition` block without it. AWS documents it for Bedrock InvokeModel and answers 400 to a
+        `tool_definition` block sent without it
+        (https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-anthropic-claude-messages-tool-use.html,
+        fetched 2026-11-29)."""
         filtered: Final = filter_and_transform_beta_headers(
             beta_headers=["inline-tools-2026-09-15"],
             provider=provider,
         )
 
         assert filtered == ["inline-tools-2026-09-15"]
+
+    def test_mcp_client_2026_11_21_forwarded_to_anthropic(self) -> None:
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["mcp-client-2026-11-21"],
+            provider="anthropic",
+        )
+
+        assert filtered == ["mcp-client-2026-11-21"]
+
+    @pytest.mark.parametrize("provider", ["bedrock_converse", "bedrock", "bedrock_mantle", "vertex_ai", "databricks"])
+    def test_mcp_client_2026_11_21_follows_the_earlier_mcp_client_beta_on_platforms_without_mcp(
+        self, provider: str
+    ) -> None:
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["mcp-client-2025-11-20", "mcp-client-2026-11-21"],
+            provider=provider,
+        )
+
+        assert filtered == []
+
+    @pytest.mark.parametrize(
+        "provider",
+        ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "bedrock_mantle", "vertex_ai", "databricks"],
+    )
+    def test_thinking_display_titles_beta_reaches_the_platforms_that_serve_titles(self, provider: str) -> None:
+        """Live calls on 2026-12-22 to the Claude API, Azure AI Foundry, Bedrock InvokeModel, Bedrock Converse,
+        Vertex streamRawPredict, and Databricks on claude-sonnet-5-5, and to Bedrock Mantle on claude-opus-5-5,
+        streamed thinking titles with the beta and answered 400 to `thinking.display: "titles"` without it."""
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["thinking-display-titles-2026-12-01"],
+            provider=provider,
+        )
+
+        assert filtered == ["thinking-display-titles-2026-12-01"]
 
     @pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
     def test_task_budgets_and_computer_use_betas_reach_every_platform(self, provider: str) -> None:
@@ -556,6 +593,17 @@ class TestAnthropicBetaHeadersFiltering:
         headers: Final = update_headers_with_filtered_beta({"anthropic-beta": ",".join(claude_code_betas)}, provider)
 
         assert frozenset(headers["anthropic-beta"].split(",")) == claude_code_betas
+
+    @pytest.mark.parametrize("provider", ["bedrock", "bedrock_mantle", "databricks"])
+    def test_platforms_forward_the_server_side_fallback_beta_they_take(self, provider: str) -> None:
+        """A `fallback` content block in the history needs server-side-fallback-2026-06-01, or the platform answers
+        400 "Input tag 'fallback' found using 'type' does not match any of the expected tags". Live probes on
+        2026-11-19 in us-east-1 found Bedrock Invoke and Bedrock Mantle answer 200 to a fallback-block history with
+        server-side-fallback-2026-06-01 and reject server-side-fallback-2026-07-01 with "Unexpected value(s)", and
+        Databricks answered the same way on databricks-claude-haiku-4-5 on 2026-11-23."""
+        assert update_headers_with_filtered_beta(
+            {"anthropic-beta": "server-side-fallback-2026-06-01,server-side-fallback-2026-07-01"}, provider
+        ) == {"anthropic-beta": "server-side-fallback-2026-06-01"}
 
     @pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
     def test_every_anthropic_sdk_beta_has_a_decision_for_the_probed_platforms(self, provider: str) -> None:

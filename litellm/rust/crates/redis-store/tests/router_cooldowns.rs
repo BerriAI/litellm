@@ -125,7 +125,7 @@ async fn an_ended_cooldown_is_not_active_but_still_counts_toward_the_minimum(
     }
 
     assert_eq!(
-        store.minimum(&models).await.unwrap(),
+        store.get_min_cooldown(&models).await.unwrap(),
         Some(Number::Float(0.5))
     );
     assert_eq!(read_active(&store, &models).await, vec![]);
@@ -319,6 +319,50 @@ async fn reading_an_active_cooldown_corrects_a_memory_entry(
 }
 
 #[rstest]
+#[case::longer(1.0, 60.0)]
+#[case::equal(2.0, 2.0)]
+#[case::shorter(60.0, 5.0)]
+#[tokio::test]
+async fn cooling_a_deployment_again_restarts_its_cooldown(
+    #[values("json", "str_dict")] format: &str,
+    #[case] first: f64,
+    #[case] second: f64,
+) {
+    let clock = StepClock::at(1_730_000_000.0);
+    let store = std::sync::Arc::new(RouterCooldowns::with_clock(None, POLICY, clock.clock()));
+    let [case, _] = cooldowns();
+    let model_ids = [case.model_id.to_owned()];
+    let cooling = |timestamp: f64, seconds: f64| Cooldown {
+        timestamp: Number::Float(timestamp),
+        cooldown_time: Number::Float(seconds),
+        ..case.cooldown.clone()
+    };
+    let cool = async |cooldown: &Cooldown, seconds: f64| {
+        let ttl = Duration::from_secs_f64(seconds);
+        match format {
+            "json" => store.put(case.model_id, cooldown, ttl).await,
+            _ => store.put_str(case.model_id, cooldown, ttl).await,
+        }
+        .unwrap();
+    };
+    let recooled = cooling(1_730_000_000.5, second);
+
+    cool(&cooling(1_730_000_000.0, first), first).await;
+    clock.advance(Duration::from_secs_f64(0.5));
+    cool(&recooled, second).await;
+    clock.advance(Duration::from_secs_f64(second - 0.1));
+    let just_before_the_new_end = read_active(&store, &model_ids).await;
+    clock.advance(Duration::from_secs_f64(0.2));
+    let just_after_the_new_end = read_active(&store, &model_ids).await;
+
+    assert_eq!(
+        just_before_the_new_end,
+        vec![(case.model_id.to_owned(), recooled)]
+    );
+    assert_eq!(just_after_the_new_end, vec![]);
+}
+
+#[rstest]
 #[tokio::test]
 async fn reading_an_ended_cooldown_drops_it_from_memory() {
     let clock = StepClock::at(1_730_000_000.75);
@@ -418,6 +462,39 @@ async fn a_miss_is_read_from_redis_again_only_after_the_one_second_refresh(
     assert_eq!(throttled, vec![]);
     assert_eq!(
         refreshed,
+        vec![(case.model_id.to_owned(), case.cooldown.clone())]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn flushing_memory_forgets_the_refresh_throttle_so_the_next_read_goes_to_redis(
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let time = StepClock::at(1_730_000_000.75);
+    let store = std::sync::Arc::new(RouterCooldowns::with_clock(
+        Some(remote(connect(&deployment))),
+        POLICY,
+        time.clock(),
+    ));
+    let [case, _] = cooldowns();
+
+    let before = read_active(&store, &[case.model_id.to_owned()]).await;
+    raw.send(commands::set(
+        case.key,
+        case.str_dict,
+        Duration::from_secs(60),
+    ))
+    .await
+    .unwrap();
+    store.flush_local().unwrap();
+    let after_flush = read_active(&store, &[case.model_id.to_owned()]).await;
+
+    assert_eq!(before, vec![]);
+    assert_eq!(
+        after_flush,
         vec![(case.model_id.to_owned(), case.cooldown.clone())]
     );
 }

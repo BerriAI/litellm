@@ -524,7 +524,7 @@ async fn a_param_named_outside_its_shape_declines_before_the_call(
     .unwrap_err();
 
     assert_eq!(
-        error.declined(),
+        error.as_declined(),
         Some(&Decline::new("unrecognized request parameter"))
     );
 }
@@ -556,7 +556,7 @@ async fn a_client_side_credential_outside_the_opt_in_declines_before_the_call(
     .unwrap_err();
 
     assert_eq!(
-        error.declined(),
+        error.as_declined(),
         Some(&Decline::new(
             "client-side credential needs general_settings.allow_client_side_credentials or the deployment's configurable_clientside_auth_params"
         ))

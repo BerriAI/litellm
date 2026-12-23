@@ -1,5 +1,5 @@
-use litellm_python_compat::number;
 pub use litellm_python_compat::repr::float_repr;
+use litellm_python_compat::{number, scalar::value_truthy};
 use serde_json::{Map, Value};
 
 use super::{Out, PythonServed, printable::NOT_PRINTABLE};
@@ -56,16 +56,8 @@ pub fn text(value: &Value) -> Out<Option<&str>> {
 }
 
 pub fn truthy(value: &Value) -> Out<bool> {
-    Ok(match py(value)? {
-        Py::None => false,
-        Py::Bool(flag) => flag,
-        Py::Int(int) => int != 0,
-        Py::BigInt(_) => true,
-        Py::Float(float) => float != 0.0,
-        Py::Str(text) => !text.is_empty(),
-        Py::List(items) => !items.is_empty(),
-        Py::Dict(fields) => !fields.is_empty(),
-    })
+    py(value)?;
+    Ok(value_truthy(value))
 }
 
 pub fn length(text: &str) -> i128 {
@@ -212,7 +204,7 @@ pub fn python_int_text(text: &str) -> Out<Option<i128>> {
         .transpose()
 }
 
-pub fn truncated(float: f64) -> Out<Option<i128>> {
+pub fn float_to_int(float: f64) -> Out<Option<i128>> {
     if !float.is_finite() {
         return Ok(None);
     }

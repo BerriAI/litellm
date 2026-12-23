@@ -217,7 +217,7 @@ pub(crate) fn routing_group_has_alternatives(
             .iter()
             .map(|member| {
                 registry
-                    .named(member)
+                    .core_deployments_named(member)
                     .map_or(0, |members| deployment.peers_in(&members, batch_call))
             })
             .sum::<usize>()
@@ -281,7 +281,8 @@ fn skips_cooldown_logic(
         FailureKind::Declined
             | FailureKind::CallerCredentialAuthentication
             | FailureKind::CallerCredentialRateLimit
-    ) || failure.caller_scoped;
+    ) || failure.caller_scoped
+        || failure.is_proxy_model_access_denial();
     let policy = deployment.model_info.allowed_fails_policy.as_ref();
     let status_cools =
         is_cooldown_required(failure) || deployment_allowed_fails(policy, failure).is_some();
@@ -371,14 +372,7 @@ pub(crate) fn cooldown_rule(
 /// cooldown and the TTL of the deployment's `allowed_fails:generic` counter.
 fn configured_cooldown(deployment: &Deployment) -> Option<Duration> {
     deployment
-        .model_info
-        .cooldown_time
-        .or_else(|| {
-            deployment
-                .raw_params
-                .get("cooldown_time")
-                .and_then(|v| v.as_f64())
-        })
+        .cooldown_time()
         .filter(|seconds| *seconds >= 0.0)
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
 }
@@ -390,19 +384,18 @@ pub enum Outcome {
     Failure(AttemptError),
 }
 
-#[derive(Clone)]
-pub struct Health<C> {
-    cache: C,
+pub struct Health<'a, C> {
+    cache: &'a C,
     clock: Arc<dyn Clock>,
 }
 
-impl<C: RouterCache> Health<C> {
-    pub fn new(cache: C, clock: Arc<dyn Clock>) -> Self {
+impl<'a, C: RouterCache> Health<'a, C> {
+    pub fn new(cache: &'a C, clock: Arc<dyn Clock>) -> Self {
         Self { cache, clock }
     }
 
-    pub fn cache(&self) -> &C {
-        &self.cache
+    pub fn cache(&self) -> &'a C {
+        self.cache
     }
 
     pub(crate) fn now_time(&self) -> SystemTime {
@@ -422,7 +415,7 @@ impl<C: RouterCache> Health<C> {
         &self,
         ids: &[String],
     ) -> Result<Vec<(String, CooldownValue)>, Error> {
-        let values = self.cache.cooldowns(ids).await?;
+        let values = self.cache.get_cooldowns(ids).await?;
         let now = self.now();
         Ok(ids
             .iter()
@@ -479,7 +472,7 @@ impl<C: RouterCache> Health<C> {
 
     /// The successes and fails this worker saw this minute.
     pub async fn outcomes_this_minute(&self, id: &str) -> Result<Outcomes, Error> {
-        Ok(self.cache.outcomes(id).await?)
+        Ok(self.cache.get_outcomes(id).await?)
     }
 
     /// `increment_deployment_successes_for_current_minute`.
@@ -514,12 +507,7 @@ impl<C: RouterCache> Health<C> {
             .model_info
             .cooldown_time
             .or(call_cooldown)
-            .or_else(|| {
-                deployment
-                    .raw_params
-                    .get("cooldown_time")
-                    .and_then(|v| v.as_f64())
-            })
+            .or_else(|| deployment.params_cooldown_time())
             .filter(|seconds| *seconds >= 0.0)
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok());
         configured
@@ -649,10 +637,10 @@ impl<C: RouterCache> Health<C> {
     }
 
     /// This minute's (tpm, rpm) for a deployment.
-    pub async fn usage(&self, deployment: &Deployment) -> Result<(u64, u64), Error> {
+    pub async fn read_minute_usage(&self, deployment: &Deployment) -> Result<(u64, u64), Error> {
         let counts = self
             .cache
-            .usage(&self.usage_window(deployment, None))
+            .get_usage(&self.usage_window(deployment, None))
             .await?;
         let count = |value: Option<f64>| value.map_or(0, |count| count as u64);
         Ok((count(counts.tokens), count(counts.requests)))
@@ -701,6 +689,82 @@ mod tests {
             is_cooldown_required(&AttemptError::new(kind, status)),
             expected
         );
+    }
+
+    fn raised(body: &str) -> String {
+        format!("litellm.NotFoundError: AnthropicException - {body}")
+    }
+
+    fn relayed(body: &str) -> String {
+        let message = format!(
+            "{}\n\nLiteLLM: model group 'm' failed with the error above.",
+            raised(body)
+        );
+        serde_json::json!({"type": "error", "error": {"type": "not_found_error", "message": message}}).to_string()
+    }
+
+    fn proxy_denial(proxy_type: &str) -> String {
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "not_found_error",
+                "message": "The requested model 'claude-opus-5-5' is not available for this API key.",
+                "litellm_error_type": proxy_type,
+            },
+        })
+        .to_string()
+    }
+
+    fn provider_model_not_found(model: &str) -> String {
+        let message = format!("model: {model}");
+        serde_json::json!({"type": "error", "error": {"type": "not_found_error", "message": message}}).to_string()
+    }
+
+    const MODEL_NAMING_A_DENIAL: &str = r#"x","litellm_error_type":"team_model_access_denied"#;
+
+    #[rstest]
+    #[case::a_proxy_model_denial(raised(&proxy_denial("team_model_access_denied")), false)]
+    #[case::a_compact_proxy_model_denial(
+        r#"{"error":{"litellm_error_type":"key_model_access_denied"}}"#.to_owned(),
+        false
+    )]
+    #[case::a_proxy_model_denial_another_proxy_relayed(
+        raised(&relayed(&proxy_denial("customer_model_access_denied"))),
+        false
+    )]
+    #[case::a_proxy_model_denial_two_proxies_relayed(
+        raised(&relayed(&relayed(&proxy_denial("team_model_access_denied")))),
+        false
+    )]
+    #[case::another_proxy_error_relayed(raised(&relayed(&proxy_denial("not_found_error"))), true)]
+    #[case::another_proxy_error(r#"{"error": {"litellm_error_type": "not_found_error"}}"#.to_owned(), true)]
+    #[case::a_provider_not_found(raised(&provider_model_not_found("claude-x")), true)]
+    #[case::a_model_name_the_provider_echoed(raised(&provider_model_not_found(MODEL_NAMING_A_DENIAL)), true)]
+    #[case::a_model_name_echoed_then_relayed(
+        raised(&relayed(&provider_model_not_found(MODEL_NAMING_A_DENIAL))),
+        true
+    )]
+    #[case::a_model_name_echoed_with_another_proxys_prefix(
+        raised(&provider_model_not_found(&raised(r#"{"error":{"litellm_error_type":"team_model_access_denied"}}"#))),
+        true
+    )]
+    #[case::a_model_name_echoed_in_plain_text(
+        r#"litellm.NotFoundError: GroqException - The model `x "litellm_error_type":"team_model_access_denied"` does not exist."#.to_owned(),
+        true
+    )]
+    fn a_404_cools_down_unless_a_litellm_proxy_denied_the_model(
+        #[case] detail: String,
+        #[case] cools: bool,
+    ) {
+        let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
+        let failure = AttemptError::from_provider(404, &detail, None);
+        let rule = cooldown_rule(&defaults(), &deployment, AMONG_OTHERS, &failure, MINUTE);
+        let expected = if cools {
+            ratio(404, false)
+        } else {
+            CooldownRule::Never
+        };
+        assert_eq!(rule, expected);
     }
 
     /// An exception with no `status_code` is Python's status `""`, which no rule cools down.
@@ -753,8 +817,8 @@ mod tests {
         .unwrap()
     }
 
-    fn health() -> Health<InMemoryRouterCache> {
-        Health::new(InMemoryRouterCache::default(), Arc::new(SystemClock))
+    fn health(cache: &InMemoryRouterCache) -> Health<'_, InMemoryRouterCache> {
+        Health::new(cache, Arc::new(SystemClock))
     }
 
     fn settings(dynamic: RouterDynamicConfig) -> Settings {
@@ -772,7 +836,8 @@ mod tests {
         #[case] counted: u64,
         #[case] cooled: bool,
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let mut failure = AttemptError::new(FailureKind::RateLimit, Some(429));
         failure.outside_deployment = outside_deployment;
@@ -809,7 +874,8 @@ mod tests {
         #[case] status: u16,
         #[case] base_class: &str,
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let failure = AttemptError::new(kind, Some(status));
 
@@ -847,7 +913,8 @@ mod tests {
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let failure = AttemptError::new(FailureKind::RateLimit, Some(429));
 
-        let cooldown = health()
+        let cache = InMemoryRouterCache::default();
+        let cooldown = health(&cache)
             .record_failure(
                 &settings,
                 &deployment,
@@ -875,6 +942,18 @@ mod tests {
         let mut failure = server_error();
         failure.caller_scoped = true;
         failure
+    }
+
+    fn proxy_model_denial() -> AttemptError {
+        AttemptError::from_provider(
+            404,
+            r#"{"error":{"type":"not_found_error","litellm_error_type":"team_model_access_denied"}}"#,
+            None,
+        )
+    }
+
+    fn provider_not_found() -> AttemptError {
+        AttemptError::from_provider(404, r#"{"error":{"type":"not_found_error"}}"#, None)
     }
 
     fn allowed_fails(allowed: u32) -> RouterDynamicConfig {
@@ -1022,6 +1101,18 @@ mod tests {
     #[case::a_failure_of_the_callers_own_credential(
         defaults(), serde_json::json!({}), AMONG_OTHERS, caller_scoped(), CooldownRule::Never
     )]
+    #[case::a_proxy_model_denial_under_a_deployment_not_found_policy(
+        defaults(), serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), AMONG_OTHERS,
+        proxy_model_denial(), CooldownRule::Never
+    )]
+    #[case::a_proxy_model_denial_under_a_router_not_found_policy(
+        router(serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), RouterDynamicConfig::default()),
+        serde_json::json!({}), AMONG_OTHERS, proxy_model_denial(), CooldownRule::Never
+    )]
+    #[case::a_provider_404_under_a_deployment_not_found_policy(
+        defaults(), serde_json::json!({"allowed_fails_policy": {"NotFoundErrorAllowedFails": 0}}), AMONG_OTHERS,
+        provider_not_found(), counter(0.0, Some("NotFoundError"), default_window())
+    )]
     #[case::cooldowns_are_off(
         router(serde_json::json!({"disable_cooldowns": true}), RouterDynamicConfig::default()),
         serde_json::json!({}), AMONG_OTHERS, server_error(), CooldownRule::Never
@@ -1098,7 +1189,8 @@ mod tests {
         #[case] first_cools: bool,
         #[case] second_cools: bool,
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let settings = settings(allowed_fails(allowed));
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let fail = || async {
@@ -1121,7 +1213,8 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn the_failure_ratio_spares_a_lone_deployment_that_fails_with_500s() {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let fail = || async {
             health
@@ -1144,7 +1237,8 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn the_failure_ratio_cools_one_of_several_on_the_fifth_failure_of_a_minute() {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
         let fail = || async {
             health
@@ -1193,7 +1287,8 @@ mod tests {
         #[case] shape: GroupShape,
         #[case] next_counts: [f64; 3],
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", info)).unwrap();
         health
             .record_failure(
@@ -1205,7 +1300,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let cache = health.cache();
+        let cache = &cache;
         let next = |suffix| async move {
             cache
                 .increment_allowed_fails("a", suffix, MINUTE)
@@ -1294,7 +1389,8 @@ mod tests {
         #[case] info: serde_json::Value,
         #[case] cooled: bool,
     ) {
-        let health = health();
+        let cache = InMemoryRouterCache::default();
+        let health = health(&cache);
         let deployment = Deployment::from_spec(deployment("a", info)).unwrap();
         let mut failure = AttemptError::new(FailureKind::BadRequest, None);
         failure.status_absent = true;
@@ -1321,7 +1417,7 @@ mod tests {
     async fn usage_is_keyed_by_the_model_served(#[case] model: Option<&str>, #[case] keyed: &str) {
         let cache = InMemoryRouterCache::default();
         let clock = Arc::new(SystemClock);
-        let health = Health::new(cache.clone(), clock.clone());
+        let health = Health::new(&cache, clock.clone());
         let deployment = Deployment::from_spec(deployment("a", serde_json::json!({}))).unwrap();
 
         health
@@ -1335,7 +1431,7 @@ mod tests {
             minute: current_minute(clock.now()),
         };
         assert_eq!(
-            cache.counted(&window),
+            cache.usage_counts(&window),
             UsageCounts {
                 tokens: Some(15.0),
                 requests: Some(1.0),

@@ -501,7 +501,8 @@ async def test_recover_key_metadata_from_spend_logs_never_caches_repeated_query_
 async def test_recover_key_metadata_from_spend_logs_treats_a_dropped_connection_error_as_a_short_lived_miss():
     digest: Final = hash_token("cli-session-dropped-connection")
     window: Final = (datetime(2026, 9, 7), datetime(2026, 9, 10))
-    cache: Final = InMemoryCache(default_ttl=SPEND_LOG_KEY_METADATA_CACHE_TTL)
+    clock: Final = _FakeClock()
+    cache: Final = InMemoryCache(default_ttl=SPEND_LOG_KEY_METADATA_CACHE_TTL, clock=clock)
     mock_prisma: Final = MagicMock()
     _spend_log_transaction(
         mock_prisma,
@@ -512,14 +513,13 @@ async def test_recover_key_metadata_from_spend_logs_treats_a_dropped_connection_
             ]
         ),
     )
-    started: Final = time.time()
 
     assert await recover_key_metadata_from_spend_logs(mock_prisma, {digest}, window, cache=cache) == {}
 
     miss_key: Final = next(key for key in cache.ttl_dict if digest in key and not key.endswith(":missed-before"))
-    assert cache.ttl_dict[miss_key] - started <= SPEND_LOG_KEY_METADATA_MISS_CACHE_TTL + 1
+    assert cache.ttl_dict[miss_key] == clock.now + SPEND_LOG_KEY_METADATA_MISS_CACHE_TTL
     assert f"{miss_key}:missed-before" not in cache.ttl_dict
-    cache.ttl_dict[miss_key] = time.time() - 1
+    clock.advance(SPEND_LOG_KEY_METADATA_MISS_CACHE_TTL + 1)
 
     result: Final = await recover_key_metadata_from_spend_logs(mock_prisma, {digest}, window, cache=cache)
 
@@ -717,6 +717,43 @@ async def test_fill_missing_api_key_aliases_resolves_cli_session_keys_without_a_
     assert filled[0]["team_id"] == "team-a"
     assert filled[0]["spend"] == 2.0
     assert mock_prisma.db.litellm_usertable.find_many.call_args.kwargs["where"] == {"user_id": {"in": ["alice"]}}
+
+
+@pytest.mark.asyncio
+async def test_recover_cli_session_key_metadata_names_the_user_of_a_jwt_session_key_only_if_the_suffix_is_a_real_user():
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
+        return_value=[SimpleNamespace(user_id="alice", user_email="alice@example.com", teams=[])]
+    )
+
+    result: Final = await recover_cli_session_key_metadata(
+        mock_prisma, {"jwt-session-alice", "jwt-session-deleted-user", "jwt-session-", hash_token("jwt-session-alice")}
+    )
+
+    assert dict(result) == {"jwt-session-alice": {"key_alias": "jwt-session-alice", "user_id": "alice"}}
+    assert sorted(mock_prisma.db.litellm_usertable.find_many.call_args.kwargs["where"]["user_id"]["in"]) == [
+        "alice",
+        "deleted-user",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_fill_missing_api_key_aliases_gives_a_jwt_session_key_its_users_email_but_never_a_team():
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.query_raw = AsyncMock(side_effect=AssertionError("no reverse-hash lookup expected"))
+    mock_prisma.db.litellm_usertable.find_many = AsyncMock(
+        return_value=[SimpleNamespace(user_id="alice", user_email="alice@example.com", teams=["team-a"])]
+    )
+    rows: Final = (
+        {"api_key": "jwt-session-alice", "api_key_alias": None, "team_id": None, "user_email": None, "spend": 2.0},
+    )
+
+    filled: Final = await fill_missing_api_key_aliases(mock_prisma, rows)
+
+    assert filled[0]["api_key_alias"] == "jwt-session-alice"
+    assert filled[0]["user_email"] == "alice@example.com"
+    assert filled[0]["team_id"] is None
+    assert filled[0]["spend"] == 2.0
 
 
 @pytest.mark.asyncio

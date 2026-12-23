@@ -20,7 +20,9 @@ pub enum CustomerScope {
     AppGroupOrganization,
 }
 
-/// One budget's spend counter. `parse` and `key` round-trip `main`'s `spend:*` keys exactly.
+const FLOOR_PREFIX: &str = "spend_db_floor:";
+
+/// One budget's spend counter. `parse` and `key` round-trip Python's `spend:*` keys exactly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SpendCounter {
     /// The charges-only twin of a key, team, user, org or end user lifetime counter, which budget
@@ -80,9 +82,10 @@ impl SpendCounter {
             }
             Self::Key { token, window } => windowed("key", token, window),
             Self::Team { team_id, window } => windowed("team", team_id, window),
-            Self::TeamMember { user_id, team_id } => {
-                format!("spend:team_member:{user_id}:{team_id}")
-            }
+            Self::TeamMember { user_id, team_id } => format!(
+                "spend:team_member:{user_id}:{}",
+                team_id.replace('%', "%25").replace(':', "%3A")
+            ),
             Self::CustomerWindow {
                 scope,
                 entity_id,
@@ -111,7 +114,7 @@ impl SpendCounter {
 
     /// The charges-only twin of a key, team, user, org or end user lifetime counter; `None` for any
     /// other counter, which has no twin.
-    pub fn committed(self) -> Option<Self> {
+    pub fn committed_twin(self) -> Option<Self> {
         matches!(
             self,
             Self::Key { window: None, .. }
@@ -123,13 +126,26 @@ impl SpendCounter {
         .then(|| Self::Committed(Box::new(self)))
     }
 
+    /// `spend_db_floor:{key}`, where a process keeps the spend it last read from the counter's
+    /// row for a few seconds.
+    pub fn floor_key(&self) -> String {
+        format!("{FLOOR_PREFIX}{}", self.key())
+    }
+
+    /// The counter a `spend_db_floor:` key keeps the row's spend for.
+    pub fn parse_floor(key: &str) -> Result<Self, NotASpendCounter> {
+        key.strip_prefix(FLOOR_PREFIX)
+            .ok_or_else(|| NotASpendCounter(key.to_owned()))
+            .and_then(Self::parse)
+    }
+
     pub fn parse(key: &str) -> Result<Self, NotASpendCounter> {
         let invalid = || NotASpendCounter(key.to_owned());
         let rest = key.strip_prefix("spend:").ok_or_else(invalid)?;
         if let Some(twin) = rest.strip_prefix("committed:") {
             return Self::parse(&format!("spend:{twin}"))
                 .ok()
-                .and_then(Self::committed)
+                .and_then(Self::committed_twin)
                 .ok_or_else(invalid);
         }
         let (scope, id) = rest.split_once(':').ok_or_else(invalid)?;
@@ -172,7 +188,7 @@ impl SpendCounter {
                 let (user_id, team_id) = id.rsplit_once(':').ok_or_else(invalid)?;
                 Self::TeamMember {
                     user_id: user_id.to_owned(),
-                    team_id: team_id.to_owned(),
+                    team_id: team_id.replace("%3A", ":").replace("%25", "%"),
                 }
             }
             "user" => Self::User(id.to_owned()),
@@ -244,11 +260,29 @@ mod tests {
         #[case] key: &str,
         #[case] twin: Option<&str>,
     ) {
-        let committed = SpendCounter::parse(key).unwrap().committed();
+        let committed = SpendCounter::parse(key).unwrap().committed_twin();
         assert_eq!(committed.as_ref().map(SpendCounter::key).as_deref(), twin);
         if let Some(twin) = twin {
             assert_eq!(SpendCounter::parse(twin).ok(), committed);
         }
+    }
+
+    #[rstest]
+    #[case::plain("user@example.com", "team", "spend:team_member:user@example.com:team")]
+    #[case::colon_team("u", "idp:group", "spend:team_member:u:idp%3Agroup")]
+    #[case::colon_user("idp:user", "team", "spend:team_member:idp:user:team")]
+    #[case::percent_team("u", "a%3Ab", "spend:team_member:u:a%253Ab")]
+    fn team_member_keys_round_trip_ids_with_colons(
+        #[case] user_id: &str,
+        #[case] team_id: &str,
+        #[case] key: &str,
+    ) {
+        let counter = SpendCounter::TeamMember {
+            user_id: user_id.to_owned(),
+            team_id: team_id.to_owned(),
+        };
+        assert_eq!(counter.key(), key);
+        assert_eq!(SpendCounter::parse(key).unwrap(), counter);
     }
 
     #[rstest]

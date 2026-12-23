@@ -18,6 +18,7 @@ import { DEBOUNCE_WAIT_MS } from "@/utils/debounceConstants";
 
 import { MemoryDetailDrawer } from "./MemoryDetailDrawer";
 import { MemoryEditModal } from "./MemoryEditModal";
+import { MemorySettings } from "./MemorySettings";
 import { MemoryTable } from "./MemoryTable";
 
 interface MemoryViewProps {
@@ -206,6 +207,7 @@ export const MemoryView: React.FC<MemoryViewProps> = ({ accessToken }) => {
           </PageHeaderControls>
         </PageHeader>
 
+        {accessToken && <MemorySettings />}
         <MemoryTable
           data={rows}
           isLoading={isLoading}

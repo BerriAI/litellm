@@ -552,6 +552,46 @@ async def test_anthropic_messages_claude_platform_sends_exact_body_through_stric
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_base", "anthropic_base_url"),
+    [("https://aws-external-anthropic.us-west-2.api.aws", None), (None, "https://api.deepseek.com/anthropic")],
+    ids=["explicit_api_base", "anthropic_base_url_elsewhere"],
+)
+async def test_anthropic_messages_claude_platform_drops_another_models_unsigned_thought(
+    monkeypatch, api_base, anthropic_base_url
+):
+    import litellm
+
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    if anthropic_base_url is not None:
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", anthropic_base_url)
+    requests: Final[list[dict]] = []
+
+    await litellm.anthropic_messages(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[
+            {"role": "user", "content": "Pick a number."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Gemini's plan", "signature": ""},
+                    {"type": "text", "text": "Seven."},
+                ],
+            },
+            {"role": "user", "content": "Double it."},
+        ],
+        max_tokens=10,
+        api_base=api_base,
+        client=_async_gateway_client(requests),
+        workspace_id="wrkspc_test",
+        **API_KEY_KWARGS,
+    )
+
+    assert [request["body"]["messages"][1]["content"] for request in requests] == [[{"type": "text", "text": "Seven."}]]
+
+
+@pytest.mark.asyncio
 async def test_anthropic_messages_claude_platform_workspace_and_region_lookups_leave_the_event_loop_free(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -613,6 +653,189 @@ def test_chat_completion_claude_platform_override_kwarg_is_honoured_and_not_sent
     )
 
     assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "context_management": context_management}
+
+
+@pytest.mark.parametrize(
+    "nested",
+    [
+        {"aws_probe": 1},
+        *({alias: "wrkspc_test"} for alias in WORKSPACE_ALIASES),
+        {"aws_region_name": "us-west-2"},
+        {"aws_role_name": None},
+        {"claude_platform_unsupported_params": []},
+    ],
+    ids=["aws_param", *WORKSPACE_ALIASES, "same_region", "unset_role", "override_key"],
+)
+def test_chat_completion_claude_platform_drops_rejected_keys_nested_under_extra_body(
+    nested: Mapping[str, object],
+) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        extra_body={**nested, "top_k": 5},
+        client=_sync_gateway_client(requests),
+        **API_KEY_KWARGS,
+    )
+
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "top_k": 5}
+    assert requests[0]["headers"]["anthropic-workspace-id"] == "wrkspc_test"
+
+
+WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+@pytest.mark.parametrize(
+    ("top_level", "nested", "sent"),
+    [
+        (
+            {"temperature": 0.5},
+            {"temperature": 0.5, "claude_platform_unsupported_params": ["temperature"]},
+            {"temperature": 0.5},
+        ),
+        (
+            {"claude_platform_unsupported_params": ["max_tokens"]},
+            {"max_tokens": 20, "claude_platform_unsupported_params": ["max_tokens"]},
+            {"max_tokens": 20},
+        ),
+    ],
+    ids=["extra_body_sends_the_param_itself", "same_override"],
+)
+def test_chat_completion_claude_platform_accepts_nested_override_that_changes_nothing(
+    top_level: Mapping[str, object], nested: Mapping[str, object], sent: Mapping[str, object]
+) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        extra_body=nested,
+        client=_sync_gateway_client(requests),
+        **top_level,
+        **API_KEY_KWARGS,
+    )
+
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, **sent}
+
+
+@pytest.mark.parametrize(
+    ("top_level", "nested"),
+    [
+        *(({}, {alias: "wrkspc_other"}) for alias in WORKSPACE_ALIASES),
+        ({}, {"aws_region_name": "eu-west-1"}),
+        ({}, {"aws_role_name": "other-role"}),
+        (
+            {"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}},
+            {"claude_platform_unsupported_params": []},
+        ),
+        (
+            {
+                "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+                "claude_platform_unsupported_params": [],
+            },
+            {"claude_platform_unsupported_params": ["context_management"]},
+        ),
+        (
+            {"tools": [WEATHER_TOOL], "drop_params": True},
+            {"claude_platform_unsupported_params": ["tools"], "tools": [WEATHER_TOOL]},
+        ),
+        (
+            {"drop_params": True},
+            {"claude_platform_unsupported_params": ["max_tokens"], "max_tokens": 20},
+        ),
+        (
+            {"claude_platform_unsupported_params": ["max_tokens"]},
+            {"claude_platform_unsupported_params": [], "max_tokens": 20},
+        ),
+    ],
+    ids=[
+        *WORKSPACE_ALIASES,
+        "region",
+        "role",
+        "override_keeps_param",
+        "override_drops_param",
+        "override_drops_guarded_param",
+        "override_drops_capped_param",
+        "override_keeps_cap",
+    ],
+)
+def test_chat_completion_claude_platform_rejects_extra_body_settings_it_would_ignore(
+    top_level: Mapping[str, object], nested: Mapping[str, object]
+) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+
+    with pytest.raises(litellm.BadRequestError, match=f"{next(iter(nested))} inside 'extra_body'") as raised:
+        litellm.completion(
+            model="bedrock/claude_platform/claude-sonnet-4-6",
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=10,
+            workspace_id="wrkspc_test",
+            extra_body={**nested, "top_k": 5},
+            client=_sync_gateway_client(requests, respond=lambda url, headers, data: _anthropic_response(url)),
+            **top_level,
+            **API_KEY_KWARGS,
+        )
+
+    assert raised.value.status_code == 400
+    assert requests == []
+
+
+@pytest.mark.parametrize("override", [None, ["context_management"], []], ids=["default", "listed", "empty"])
+def test_chat_completion_claude_platform_passes_context_management_nested_under_extra_body_through(
+    override: list[str] | None,
+) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+    context_management: Final = {"edits": [{"type": "clear_tool_uses_20250919"}]}
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        extra_body={"context_management": context_management, "aws_probe": 1},
+        client=_sync_gateway_client(requests, respond=lambda url, headers, data: _anthropic_response(url)),
+        **({} if override is None else {"claude_platform_unsupported_params": override}),
+        **API_KEY_KWARGS,
+    )
+
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "context_management": context_management}
+
+
+@pytest.mark.parametrize("malformed", ["not-an-object", ["context_management"]], ids=["string", "list"])
+def test_chat_completion_claude_platform_rejects_non_object_extra_body_with_a_400(malformed: object) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body': expected an object") as raised:
+        litellm.completion(
+            model="bedrock/claude_platform/claude-sonnet-4-6",
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=10,
+            workspace_id="wrkspc_test",
+            extra_body=malformed,
+            client=_sync_gateway_client(requests),
+            **API_KEY_KWARGS,
+        )
+
+    assert raised.value.status_code == 400
+    assert requests == []
 
 
 _RISK_ANSWER: Final = {"tier": 2, "summary": "ok"}

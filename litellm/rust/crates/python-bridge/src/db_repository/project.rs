@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::ProjectRepository;
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The project repository. `find_with_budget` answers a project with its budget as JSON text, or `None`.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustProjectRepository(Arc<ProjectRepository>);
 #[pymethods]
 impl RustProjectRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(ProjectRepository::new(
             database.repository_database()?,
         ))))

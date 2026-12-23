@@ -15,7 +15,7 @@ pub struct HealthState {
 pub struct HealthStates(pub Vec<(String, HealthState)>);
 
 impl HealthState {
-    /// What main's readers take from a record: extra fields are ignored, any falsy flag is
+    /// What Python's readers take from a record: extra fields are ignored, any falsy flag is
     /// unhealthy and a missing one healthy, and a timestamp that is no number reads as `0` (stale).
     fn read(fields: &[(Value, Value)]) -> Self {
         let field = |name: &str| {

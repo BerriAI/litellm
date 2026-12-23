@@ -3,11 +3,18 @@ from http import HTTPStatus
 from typing import Final
 
 import pytest
-from fastapi import HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException, Response
+from fastapi.testclient import TestClient
 
 from litellm.litellm_core_utils.bug_report import NOTICE_PREFIX
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
-from litellm.proxy.management_endpoints.scim.scim_errors import scim_error_from, scim_error_response
+from litellm.proxy.management_endpoints.scim.scim_errors import (
+    ScimError,
+    ScimRoute,
+    scim_detail_of,
+    scim_error_from,
+    scim_error_response,
+)
 from litellm.proxy.management_endpoints.scim.scim_v2 import RosterWriteFailure, SCIMRosterSyncError
 from litellm.proxy.utils import handle_exception_on_proxy
 
@@ -179,3 +186,45 @@ def test_the_http_exception_headers_reach_the_scim_response():
         "Bearer",
         "application/scim+json",
     )
+
+
+def test_explicit_scim_error_type_reaches_the_response():
+    error: Final = ScimError(400, "Unsupported SCIM filter", scim_type="invalidFilter")
+    response: Final = scim_error_response(error)
+
+    assert scim_detail_of(error) == "Unsupported SCIM filter"
+    assert response.status_code == 400
+    assert json.loads(bytes(response.body)) == {
+        "schemas": [_SCIM_ERROR_URN],
+        "status": "400",
+        "detail": "Unsupported SCIM filter",
+        "scimType": "invalidFilter",
+    }
+
+
+def _scim_route_client() -> TestClient:
+    router: Final = APIRouter(route_class=ScimRoute)
+
+    @router.delete("/Users/{user_id}", status_code=204)
+    async def delete_user(user_id: str) -> Response:
+        return Response(status_code=204)
+
+    @router.get("/Users/{user_id}")
+    async def get_user(user_id: str) -> dict[str, str]:
+        return {"id": user_id}
+
+    app: Final = FastAPI()
+    app.include_router(router)
+    return TestClient(app)
+
+
+def test_a_scim_reply_with_no_body_carries_no_content_type():
+    response: Final = _scim_route_client().delete("/Users/jane")
+
+    assert (response.status_code, response.content, response.headers.get_list("content-type")) == (204, b"", [])
+
+
+def test_a_scim_reply_with_a_body_carries_the_scim_content_type():
+    response: Final = _scim_route_client().get("/Users/jane")
+
+    assert (response.json(), response.headers.get_list("content-type")) == ({"id": "jane"}, ["application/scim+json"])
