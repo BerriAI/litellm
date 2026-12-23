@@ -105,7 +105,12 @@ func skipAccessGroupsOnlyUpdate(d *schema.ResourceDiff) error {
 	if d.Id() == "" || state.IsNull() || config.IsNull() || !state.GetAttr("access_groups").IsNull() || !config.GetAttr("access_groups").IsNull() {
 		return nil
 	}
+	attrs := resourceLiteLLMModel().Schema
 	for _, key := range d.GetChangedKeysPrefix("") {
+		// The SDK drops write-only values from the plan after CustomizeDiff, so they are not a planned change.
+		if attr := attrs[key]; attr != nil && attr.WriteOnly {
+			continue
+		}
 		if !strings.HasPrefix(key, "access_groups.") {
 			return nil
 		}

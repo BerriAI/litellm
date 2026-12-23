@@ -1797,9 +1797,11 @@ func TestResourceLiteLLMModelPlansAccessGroupsOnStateWrittenBeforeTheAttribute(t
 	cases := map[string]struct {
 		state, config cty.Value
 		tpm           int64
+		secret        bool
 		wantChanged   []string
 	}{
 		"omitted, nothing else changed": {state: unset, config: unset, tpm: 1000, wantChanged: []string{}},
+		"omitted, write-only key set":   {state: unset, config: unset, tpm: 1000, secret: true, wantChanged: []string{"model_api_key_wo"}},
 		"omitted, tpm changed":          {state: unset, config: unset, tpm: 2000, wantChanged: []string{"access_groups", "tpm"}},
 		"omitted, groups already read":  {state: teamA, config: unset, tpm: 1000, wantChanged: []string{}},
 		"configured":                    {state: unset, config: teamA, tpm: 1000, wantChanged: []string{"access_groups"}},
@@ -1832,6 +1834,17 @@ func TestResourceLiteLLMModelPlansAccessGroupsOnStateWrittenBeforeTheAttribute(t
 			proposed := config
 			if tc.config.IsKnown() && tc.config.IsNull() {
 				proposed = model(tc.tpm, tc.state)
+			}
+			if tc.secret {
+				withSecret := func(v cty.Value) cty.Value {
+					vals := v.AsValueMap()
+					vals["model_api_key_wo"] = cty.StringVal("sk-your-key")
+					vals["model_api_key_wo_version"] = cty.NumberIntVal(1)
+					return cty.ObjectVal(vals)
+				}
+				vals := prior.AsValueMap()
+				vals["model_api_key_wo_version"] = cty.NumberIntVal(1)
+				prior, config, proposed = cty.ObjectVal(vals), withSecret(config), withSecret(proposed)
 			}
 			state, err := res.ShimInstanceStateFromValue(prior)
 			if err != nil {
