@@ -15,7 +15,7 @@ memory in long-lived deployments.
 import asyncio
 import re
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Optional
@@ -100,7 +100,9 @@ def recorded_window_spend(
     return float(row.spend or 0.0)
 
 
-_SPEND_ROWS: Final[TypeAdapter[list[dict[str, float | None]]]] = TypeAdapter(list[dict[str, float | None]])
+_SPEND_ROWS: Final[TypeAdapter[Sequence[Mapping[str, float | None]]]] = TypeAdapter(
+    Sequence[Mapping[str, float | None]]
+)
 
 
 def _spend_only_select(counter_key: str) -> tuple[str, tuple[str, ...]] | None:
@@ -109,9 +111,7 @@ def _spend_only_select(counter_key: str) -> tuple[str, tuple[str, ...]] | None:
         return None
     if counter_key.startswith("spend:team_member:"):
         member: Final = parse_team_member_counter(counter_key)
-        return (
-            None if member is None else ('"LiteLLM_TeamMembership" WHERE "user_id" = {} AND "team_id" = {}', member)
-        )
+        return None if member is None else ('"LiteLLM_TeamMembership" WHERE "user_id" = {} AND "team_id" = {}', member)
     for prefix, source in (
         ("spend:key:", '"LiteLLM_VerificationToken" WHERE "token" = {}'),
         ("spend:team:", '"LiteLLM_TeamTable" WHERE "team_id" = {}'),
@@ -216,15 +216,11 @@ class SpendCounterReseed:
         if SpendCounterReseed._is_key_or_team_window_counter(counter_key):
             return None
         spend_only: Final = _spend_only_select(counter_key)
-        if spend_only is not None:
-            try:
+        try:
+            if spend_only is not None:
                 return await bounded_db_lookup(
                     SpendCounterReseed._spend_only(prisma_client, *spend_only), name="spend_counter"
                 )
-            except Exception:
-                verbose_proxy_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
-                return None
-        try:
             row: Final = await bounded_db_lookup(
                 SpendCounterReseed._counter_row(prisma_client, counter_key), name="spend_counter"
             )
