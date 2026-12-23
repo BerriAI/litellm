@@ -3173,6 +3173,55 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
         assert data["system"] == CLAUDE_CODE_BILLING_HEADER
 
     @pytest.mark.asyncio
+    async def test_string_system_a_second_guardrail_empties_keeps_only_the_billing_header_block(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": f"{CLAUDE_CODE_BILLING_HEADER}\nPOISON",
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockPassThroughGuardrail(guardrail_name="no-op")
+        )
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement=" ")
+        )
+
+        assert data["system"] == [{"type": "text", "text": CLAUDE_CODE_BILLING_HEADER}]
+
+    @pytest.mark.asyncio
+    async def test_system_blocks_a_guardrail_empties_are_left_out_and_the_rest_keep_their_order(self):
+        handler: Final = AnthropicMessagesHandler()
+        kept_block: Final = {"type": "text", "text": "You are helpful.", "cache_control": {"type": "ephemeral"}}
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [{"type": "text", "text": "POISON"}, dict(kept_block), {"type": "text", "text": "POISON"}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+        )
+
+        assert data["system"] == [kept_block]
+
+    @pytest.mark.asyncio
+    async def test_system_blocks_a_guardrail_empties_entirely_send_no_system_prompt(self):
+        handler: Final = AnthropicMessagesHandler()
+        data: Final = {
+            "model": "claude-sonnet-4-5",
+            "system": [{"type": "text", "text": "POISON"}],
+            "messages": [{"role": "user", "content": "hello"}],
+        }
+
+        await handler.process_input_messages(
+            data=data, guardrail_to_apply=MockCanaryMaskingGuardrail(canary="POISON", replacement="")
+        )
+
+        assert "system" not in data
+
+    @pytest.mark.asyncio
     async def test_structured_rewrite_of_a_string_system_keeps_the_billing_header_first(self):
         handler: Final = AnthropicMessagesHandler()
         data: Final = {

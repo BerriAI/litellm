@@ -611,6 +611,26 @@ def _write_back_system_block(system: object, scanned_indexes: tuple[int, ...], b
         block["text"] = response
 
 
+def _system_blocks_a_guardrail_emptied(
+    scanned: Sequence[ScannedText], responses: Sequence[str], scanned_indexes: tuple[int, ...]
+) -> frozenset[int]:
+    return frozenset(
+        scanned_indexes[item.target.block_idx]
+        for item, response in zip(scanned, responses)
+        if isinstance(item.target, SystemBlockTextTarget)
+        and item.target.block_idx < len(scanned_indexes)
+        and item.text.strip()
+        and not response.strip()
+    )
+
+
+def _system_blocks_without(system: object, dropped_indexes: frozenset[int]) -> Sequence[object] | None:
+    blocks: Final = as_object_list(system)
+    if blocks is None:
+        return None
+    return [block for idx, block in enumerate(blocks) if idx not in dropped_indexes]
+
+
 def _claude_code_billing_header_only(system: object) -> str | Sequence[object] | None:
     billing_header: Final = claude_code_billing_header_text(system, only_claude_code_fields=True)
     blocks: Final = as_object_list(system)
@@ -1814,6 +1834,13 @@ class AnthropicMessagesHandler(BaseTranslation):
                     _write_back_message_text(messages[message_target.msg_idx], message_target, guardrail_response)
                 case _:
                     assert_never(item.target)
+        emptied_system_blocks: Final = _system_blocks_a_guardrail_emptied(scanned, responses, system_block_indexes)
+        if emptied_system_blocks:
+            remaining_system: Final = _system_blocks_without(data.get("system"), emptied_system_blocks)
+            if remaining_system:
+                data["system"] = remaining_system  # rebind-ok: write-back mutates the request payload in place
+            else:
+                data.pop("system", None)
 
     @staticmethod
     def _apply_guardrail_tool_calls_to_input(
