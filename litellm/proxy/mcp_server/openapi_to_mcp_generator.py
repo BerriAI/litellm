@@ -226,6 +226,10 @@ def _sanitize_path_parameter_value(param_value: object, param_name: str) -> str:
     return quote(value_str, safe="")
 
 
+def _has_argument_value(value: object) -> bool:
+    return value not in (None, "", [], {})
+
+
 def load_openapi_spec(filepath: str) -> _OpenAPISpec:
     """
     Sync wrapper. For URL specs, use the shared/custom MCP httpx client.
@@ -746,7 +750,7 @@ def create_tool_function(
         # Apply path traversal validation and URL encoding
         for param_name in path_params:
             param_value = kwargs.get(param_name, "")
-            if param_value:
+            if _has_argument_value(param_value):
                 try:
                     # Sanitize and encode path parameter to prevent traversal attacks
                     safe_value = _sanitize_path_parameter_value(param_value, param_name)
@@ -760,7 +764,7 @@ def create_tool_function(
         params: Final[dict[str, object]] = {}
         for param_name in query_params:
             param_value = kwargs.get(param_name, "")
-            if param_value:
+            if _has_argument_value(param_value):
                 # Use original parameter name in query string (as expected by API)
                 params[param_name] = param_value
 
