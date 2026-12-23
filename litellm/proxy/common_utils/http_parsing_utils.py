@@ -600,6 +600,11 @@ def _is_utf8(body: bytes) -> bool:
     return True
 
 
+def _refuse_json_nested_too_deep(body: bytes) -> None:
+    if isinstance(decode_json_within_nesting_limit(body), JsonNestedTooDeep):
+        raise _invalid_json_payload(JsonNestedTooDeep().reason)
+
+
 def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
@@ -609,8 +614,7 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
     except meteorjson.JSONDecodeError as e:
         if parses_request_body_like_route():
             return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
-    if isinstance(decode_json_within_nesting_limit(body.decode("utf-8", errors="replace")), JsonNestedTooDeep):
-        raise _invalid_json_payload(JsonNestedTooDeep().reason)
+    _refuse_json_nested_too_deep(body)
     return {}
 
 
@@ -843,10 +847,13 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
                     parsed_body = dict(_decode_json_object(body))
                 except meteorjson.JSONDecodeError as e:
                     _check_json_repair_size(body, e)  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
-                    if not _is_utf8(body) and parses_request_body_like_route():
+                    utf8: Final = _is_utf8(body)
+                    if not utf8 and parses_request_body_like_route():
                         non_utf8_body: Final = dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
                         safe_set_request_parsed_body(request=request, parsed_body=non_utf8_body)
                         return non_utf8_body
+                    if not utf8:
+                        _refuse_json_nested_too_deep(body)
 
                     # First try the standard json module which is more forgiving
                     # First decode bytes to string if needed

@@ -168,12 +168,17 @@ async def test_json_body_nested_past_the_limit_under_a_protobuf_label_is_rejecte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("parses_like_route", [True, False])
 @pytest.mark.parametrize("content_type", ["application/json", "application/x-protobuf"])
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
 @pytest.mark.parametrize("depth", [http_parsing_utils.MAX_JSON_NESTING + 1, 50_000])
 async def test_json_body_nested_past_the_limit_in_a_non_utf8_encoding_is_rejected(
-    depth: int, encoding: str, content_type: str
+    depth: int, encoding: str, content_type: str, parses_like_route: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Routes that decode the raw body themselves read it the way ``json.loads`` does, in any of its encodings."""
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"parse_request_body_like_route": parses_like_route}
+    )
     body: Final = _json_body_nested(depth).decode().encode(encoding)
     with pytest.raises(ProxyException) as exc_info:
         await read_request_body(_starlette_request(body, content_type))
