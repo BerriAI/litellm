@@ -15348,3 +15348,58 @@ async def test_user_config_metadata_cannot_change_who_the_request_is_attributed_
     assert metadata.get("user_api_key_team_id") is None
     assert metadata.get("user_api_key_customer_usage") is None
     assert (metadata.get("attempted_fallbacks"), metadata.get("original_model_group")) == (0, "user-config-chat")
+
+
+@pytest.mark.asyncio
+async def test_user_config_keeps_everything_but_proxy_owned_metadata() -> None:
+    sent_user_config: Final = {
+        "num_retries": 1,
+        "model_list": [
+            "not-a-deployment",
+            {"model_name": "no-params"},
+            {"model_name": "string-params", "litellm_params": "not-a-mapping"},
+            {
+                "model_name": "user-config-chat",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "metadata": {"tags": ["deployment-tag"], "user_api_key_team_id": "other-team"},
+                    "litellm_metadata": "not-a-mapping",
+                },
+            },
+        ],
+        "default_litellm_params": {
+            "temperature": 0,
+            "metadata": {"tags": ["default-tag"], "attempted_fallbacks": 7, "user_api_key_auth": {"user_id": "x"}},
+        },
+    }
+
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "user-config-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user_config": copy.deepcopy(sent_user_config),
+        },
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-caller-key"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["user_config"] == {
+        "num_retries": 1,
+        "model_list": [
+            "not-a-deployment",
+            {"model_name": "no-params"},
+            {"model_name": "string-params", "litellm_params": "not-a-mapping"},
+            {
+                "model_name": "user-config-chat",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "metadata": {"tags": ["deployment-tag"]},
+                    "litellm_metadata": "not-a-mapping",
+                },
+            },
+        ],
+        "default_litellm_params": {"temperature": 0, "metadata": {"tags": ["default-tag"]}},
+    }
