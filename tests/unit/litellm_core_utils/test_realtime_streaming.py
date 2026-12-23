@@ -749,6 +749,24 @@ async def test_client_ack_messages_keeps_beta_session_shape_for_beta_clients():
 
 
 @pytest.mark.asyncio
+async def test_client_audio_chunks_reach_the_backend_without_a_pre_call_log_per_chunk():
+    audio_chunk: Final = json.dumps({"type": "input_audio_buffer.append", "audio": "AAAA"})
+    commit: Final = json.dumps({"type": "input_audio_buffer.commit"})
+    client_ws = MagicMock()
+    client_ws.receive_text = AsyncMock(side_effect=[audio_chunk, audio_chunk, commit, Exception("connection closed")])
+    backend_ws = MagicMock()
+    backend_ws.send = AsyncMock()
+    logging_obj: Final = _mock_logging()
+    logging_obj.pre_call = MagicMock()
+    streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
+
+    await streaming.client_ack_messages()
+
+    assert [call.args[0] for call in backend_ws.send.call_args_list] == [audio_chunk, audio_chunk, commit]
+    assert [call.kwargs["input"] for call in logging_obj.pre_call.call_args_list] == [commit]
+
+
+@pytest.mark.asyncio
 async def test_client_ack_messages_keeps_beta_session_shape_for_beta_backend():
     client_ws = MagicMock()
     session_update = json.dumps(

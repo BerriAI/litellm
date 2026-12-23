@@ -485,6 +485,10 @@ class RealtimeUsageMeter(Protocol):
     def snapshot(self) -> object: ...
 
 
+_UNLOGGED_CLIENT_AUDIO_EVENT_TYPES: Final = frozenset(
+    {"input_audio_buffer.append", "session.input_audio_buffer.append"}
+)
+
 DefaultLoggedRealTimeEventTypes: Final = [
     "session.created",
     "response.create",
@@ -928,6 +932,8 @@ class RealTimeStreaming:
         """Store input message. ``event`` is ``message`` already decoded, when the caller has it."""
         self.input_message = message if isinstance(message, dict) else {}
         self._collect_user_input_from_client_event(message, event)
+        if event is not None and event.get("type") in _UNLOGGED_CLIENT_AUDIO_EVENT_TYPES:
+            return
         if self.logging_obj:
             self.logging_obj.pre_call(input=message, api_key="")
 
