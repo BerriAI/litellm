@@ -7,7 +7,7 @@ import io
 import itertools
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Iterator, Mapping, Sequence
 from datetime import datetime
 from queue import SimpleQueue
 from types import MappingProxyType, SimpleNamespace
@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Final, Literal
 import anyio
 import httpx
 import pytest
+from openai.lib.streaming.chat import ChatCompletionStreamState
+from openai.types.chat import ChatCompletionChunk
 
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
@@ -69,6 +71,7 @@ from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
     CallTypes,
     CallTypesLiteral,
+    ChatCompletionDeltaToolCall,
     Choices,
     Delta,
     GenericGuardrailAPIInputs,
@@ -3761,10 +3764,73 @@ def _tool_call_chunk(
     )
 
 
-def _streamed_tool_call_arguments(out: list[object]) -> str:
+def _streamed_tool_calls(out: Sequence[object]) -> tuple[ChatCompletionDeltaToolCall, ...]:
     choices: Final = itertools.chain.from_iterable(getattr(item, "choices", None) or [] for item in out)
-    tool_calls: Final = itertools.chain.from_iterable(choice.delta.tool_calls or [] for choice in choices)
-    return "".join(tool_call.function.arguments or "" for tool_call in tool_calls)
+    return tuple(itertools.chain.from_iterable(choice.delta.tool_calls or [] for choice in choices))
+
+
+def _streamed_tool_call_arguments(out: Sequence[object]) -> str:
+    return "".join(tool_call.function.arguments or "" for tool_call in _streamed_tool_calls(out))
+
+
+def _tool_calls_read_by_id(out: Sequence[object]) -> tuple[tuple[str, object], ...]:
+    fragments: Final = _streamed_tool_calls(out)
+    ids: Final = tuple(itertools.accumulate((each.id for each in fragments), lambda held, sent: sent or held))
+    calls: Final = tuple(
+        tuple(each.function for call_id, each in zip(ids, fragments, strict=True) if call_id == wanted)
+        for wanted in dict.fromkeys(ids)
+    )
+    return tuple(
+        ("".join(each.name or "" for each in call), json.loads("".join(each.arguments or "" for each in call)))
+        for call in calls
+    )
+
+
+def _tool_calls_read_by_the_openai_sdk(out: Sequence[ModelResponseStream]) -> tuple[tuple[str, object], ...]:
+    state: Final = ChatCompletionStreamState()
+    for item in out:
+        state.handle_chunk(ChatCompletionChunk.model_validate({**item.model_dump(), "model": "gpt-4o"}))
+    calls: Final = state.get_final_completion().choices[0].message.tool_calls or ()
+    return tuple((call.function.name, json.loads(call.function.arguments)) for call in calls)
+
+
+def _tool_calls_end() -> ModelResponseStream:
+    return ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="tool_calls")])
+
+
+_SPLIT_NAME: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_"),
+    _tool_call_chunk(0, name="email", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, arguments='IL_k7f>"}'),
+)
+_SPLIT_NAME_ID_REPEATED: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, call_id="a", name="email", arguments='IL_k7f>"}'),
+)
+_SPLIT_NAME_ID_LATE: Final = (
+    _tool_call_chunk(0, name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, call_id="a", name="email", arguments='IL_k7f>"}'),
+)
+_SPLIT_NAME_NO_ID: Final = (
+    _tool_call_chunk(0, name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, name="email", arguments='IL_k7f>"}'),
+)
+_NEW_ID_ON_EVERY_CHUNK: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_email", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, call_id="b", arguments='IL_k7f>"}'),
+)
+_REUSED_INDEX: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_email", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, arguments='IL_k7f>"}'),
+    _tool_call_chunk(0, call_id="b", name="log", arguments='{"note": "<EMAIL_k7f>"}'),
+    _tool_call_chunk(1, call_id="c", name="log", arguments='{"note": "sent"}'),
+)
+_REUSED_INDEX_AND_SPLIT_NAMES: Final = (
+    _tool_call_chunk(0, call_id="a", name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, call_id="a", name="email", arguments='IL_k7f>"}'),
+    _tool_call_chunk(0, call_id="b", name="lo", arguments='{"note": "<EMA'),
+    _tool_call_chunk(0, call_id="b", name="g", arguments='IL_k7f>"}'),
+)
 
 
 @contextlib.contextmanager
@@ -4216,6 +4282,74 @@ class TestTokenMapReplies:
         assert [call.function.arguments for call in calls] == [f'["{EMAIL}"]', "", f'["{EMAIL}"]']
         assert calls[0].id and not calls[1].id
         assert calls[2].id == "call_2" != calls[0].id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            pytest.param(_SPLIT_NAME, id="split_name"),
+            pytest.param(_SPLIT_NAME_ID_REPEATED, id="split_name_id_repeated"),
+            pytest.param(_SPLIT_NAME_ID_LATE, id="split_name_id_late"),
+            pytest.param(_SPLIT_NAME_NO_ID, id="split_name_no_id"),
+            pytest.param(_NEW_ID_ON_EVERY_CHUNK, id="new_id_on_every_chunk"),
+        ],
+    )
+    async def test_the_openai_sdk_reads_a_restored_streamed_tool_call_under_its_own_name(
+        self, chunks: tuple[ModelResponseStream, ...]
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
+
+        out: Final = await _served_stream(request, [*chunks, _tool_calls_end()])
+
+        assert _tool_calls_read_by_the_openai_sdk(out) == (("send_email", {"to": QUOTED_NAME}),)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("chunks", "expected"),
+        [
+            pytest.param(
+                _REUSED_INDEX,
+                (("send_email", {"to": EMAIL}), ("log", {"note": EMAIL}), ("log", {"note": "sent"})),
+                id="reused_index",
+            ),
+            pytest.param(
+                _REUSED_INDEX_AND_SPLIT_NAMES,
+                (("send_email", {"to": EMAIL}), ("log", {"note": EMAIL})),
+                id="reused_index_and_split_names",
+            ),
+        ],
+    )
+    async def test_streamed_tool_calls_that_share_an_index_keep_their_own_names_and_arguments(
+        self, chunks: tuple[ModelResponseStream, ...], expected: tuple[tuple[str, object], ...]
+    ) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+
+        out: Final = await _served_stream(request, [*chunks, _tool_calls_end()])
+
+        assert _tool_calls_read_by_id(out) == expected
+        assert [(each.index, each.id, each.function.name) for each in _streamed_tool_calls(out)] == [
+            (each.index, each.id, each.function.name) for each in _streamed_tool_calls(chunks)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            pytest.param(_SPLIT_NAME, id="split_name"),
+            pytest.param(_REUSED_INDEX, id="reused_index"),
+            pytest.param(_REUSED_INDEX_AND_SPLIT_NAMES, id="reused_index_and_split_names"),
+        ],
+    )
+    async def test_streamed_tool_calls_with_nothing_to_restore_reach_the_client_as_the_provider_sent_them(
+        self, chunks: tuple[ModelResponseStream, ...]
+    ) -> None:
+        _, request = _restoring_request({"<EMAIL_other>": EMAIL}, stream=True)
+
+        out: Final = await _served_stream(request, [*chunks, _tool_calls_end()])
+
+        assert [each.model_dump() for each in _streamed_tool_calls(out)] == [
+            each.model_dump() for each in _streamed_tool_calls(chunks)
+        ]
 
     @pytest.mark.asyncio
     async def test_every_streamed_tool_call_of_every_choice_is_restored_with_its_own_arguments(self) -> None:

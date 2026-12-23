@@ -4,8 +4,9 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import reduce
+from itertools import accumulate
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -56,6 +57,11 @@ MCP_TOOL_THE_PROXY_RUNS: Final[dict[str, JsonValue]] = {
 ARGUMENTLESS_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "list_contacts"}}]
 HTTP_TOOLS: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "http_post"}}]
 TOOLS_CALLED_WITHOUT_AN_ID: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "find_profile"}}]
+TOOLS_WITH_A_SPLIT_NAME: Final[list[JsonValue]] = [{"type": "function", "function": {"name": "send_email"}}]
+TOOLS_THAT_SHARE_AN_INDEX: Final[list[JsonValue]] = [
+    {"type": "function", "function": {"name": "send_email"}},
+    {"type": "function", "function": {"name": "log_email"}},
+]
 TOOLS: Final[list[JsonValue]] = [
     {
         "type": "function",
@@ -145,6 +151,8 @@ class ToolCall:
     name: str
     arguments: str | None
     identity: str | None = "call_1"
+    rest_of_name: str = ""
+    next_on_the_same_index: "ToolCall | None" = None
 
 
 def _tool_call_frames(identity: str, call: ToolCall) -> tuple[bytes, ...]:
@@ -154,15 +162,26 @@ def _tool_call_frames(identity: str, call: ToolCall) -> tuple[bytes, ...]:
         "type": "function",
         "function": {"name": call.name, "arguments": None if call.arguments is None else ""},
     }
+    later: Final[tuple[dict[str, JsonValue], ...]] = (
+        *(({"name": call.rest_of_name},) if call.rest_of_name else ()),
+        *({"arguments": piece} for piece in _pieces(call.arguments or "", 5)),
+    )
     return (
         _chat_frame(identity, {"index": 0, "delta": {"tool_calls": [opening]}}),
         *(
-            _chat_frame(
-                identity, {"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": piece}}]}}
-            )
-            for piece in _pieces(call.arguments or "", 5)
+            _chat_frame(identity, {"index": 0, "delta": {"tool_calls": [{"index": 0, "function": function}]}})
+            for function in later
         ),
+        *(_tool_call_frames(identity, call.next_on_the_same_index) if call.next_on_the_same_index is not None else ()),
     )
+
+
+def _complete_tool_calls(call: ToolCall | None) -> tuple[dict[str, JsonValue], ...]:
+    if call is None:
+        return ()
+    function: Final[JsonValue] = {"name": call.name + call.rest_of_name, "arguments": call.arguments}
+    sent: Final[dict[str, JsonValue]] = {"id": call.identity, "type": "function", "function": function}
+    return (sent, *_complete_tool_calls(call.next_on_the_same_index))
 
 
 def _streamed(identity: str, text: str, call: ToolCall | None, pause: float) -> Reply:
@@ -182,19 +201,7 @@ def _streamed(identity: str, text: str, call: ToolCall | None, pause: float) -> 
 
 
 def _complete(identity: str, text: str, call: ToolCall | None, choices: int) -> Reply:
-    tool_calls: Final[dict[str, JsonValue]] = (
-        {}
-        if call is None
-        else {
-            "tool_calls": [
-                {
-                    "id": call.identity,
-                    "type": "function",
-                    "function": {"name": call.name, "arguments": call.arguments},
-                }
-            ]
-        }
-    )
+    tool_calls: Final[dict[str, JsonValue]] = {} if call is None else {"tool_calls": [*_complete_tool_calls(call)]}
     choice: Final[dict[str, JsonValue]] = {
         "message": {"role": "assistant", "content": text, **tool_calls},
         "finish_reason": "stop" if call is None else "tool_calls",
@@ -229,8 +236,14 @@ def _provider(fails_once: threading.Event) -> Callable[[Request], Reply]:
             if "response_format" in body
             else "Writing to " + " and ".join(placeholders) + "."
         )
+        split_name: Final = ToolCall("send_", json.dumps({"who": placeholders}), rest_of_name="email")
+        logs_next: Final = ToolCall("log_", json.dumps({"to": placeholders}), "call_2", rest_of_name="email")
         call: Final = (
-            ToolCall("list_contacts", None)
+            split_name
+            if body.get("tools") == TOOLS_WITH_A_SPLIT_NAME
+            else replace(split_name, next_on_the_same_index=logs_next)
+            if body.get("tools") == TOOLS_THAT_SHARE_AN_INDEX
+            else ToolCall("list_contacts", None)
             if body.get("tools") == ARGUMENTLESS_TOOLS
             else ToolCall("http_post", json.dumps({"url": "/users", "body": json.dumps({"who": placeholders})}))
             if body.get("tools") == HTTP_TOOLS
@@ -423,6 +436,18 @@ def _tool_call_arguments(part: Mapping[str, JsonValue]) -> str:
     return "".join(str(function.get("arguments") or "") for function in functions)
 
 
+def _tool_calls_by_id(served: Served, streamed: bool) -> tuple[tuple[str, JsonValue], ...]:
+    parts: Final = (part for _, part in _choices(_payloads(served.raw, streamed), "delta" if streamed else "message"))
+    fragments: Final = tuple(object_value(call) for part in parts for call in list_value(part.get("tool_calls") or []))
+    ids: Final = tuple(accumulate((each.get("id") for each in fragments), lambda held, sent: sent or held))
+
+    def joined(call_id: JsonValue, field: str) -> str:
+        functions: Final = (object_value(each["function"]) for held, each in zip(ids, fragments) if held == call_id)
+        return "".join(str(function.get(field) or "") for function in functions)
+
+    return tuple((joined(each, "name"), json.loads(joined(each, "arguments"))) for each in dict.fromkeys(ids))
+
+
 def _chat(
     rig: Rig, marker: str, user: str, guardrails: Sequence[str], *, model: str = MODEL, **fields: JsonValue
 ) -> Served:
@@ -546,6 +571,27 @@ def test_an_http_tool_call_whose_body_is_json_text_carries_a_body_that_reads_bac
     assert served.status == 200, served.raw
     arguments: Final = json.loads(served.arguments)
     assert (arguments["url"], json.loads(arguments["body"])) == ("/users", {"who": [NAME]})
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        pytest.param(TOOLS_WITH_A_SPLIT_NAME, (("send_email", {"who": [NAME]}),), id="split_name"),
+        pytest.param(
+            TOOLS_THAT_SHARE_AN_INDEX,
+            (("send_email", {"who": [NAME]}), ("log_email", {"to": [NAME]})),
+            id="shared_index",
+        ),
+    ],
+)
+def test_restoring_a_tool_call_leaves_its_name_and_its_neighbours_as_the_provider_sent_them(
+    rig: Rig, tools: list[JsonValue], expected: tuple[tuple[str, JsonValue], ...], stream: bool
+) -> None:
+    served: Final = _chat(rig, _marker(), f"Email {NAME}", [TOKEN_MAP_NAMES], stream=stream, tools=tools)
+
+    assert served.status == 200, served.raw
+    assert _tool_calls_by_id(served, stream) == expected
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])

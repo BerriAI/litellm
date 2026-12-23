@@ -207,10 +207,16 @@ def _function_tool_call_fragments(
                     yield (choice.index, tool_call.index), tool_call
 
 
-def _copied_with_tool_call_ids(chunks: Sequence[object]) -> Sequence[object]:
-    """The reply rebuilt from a stream leaves out a call without an id, so its arguments would keep their
-    placeholders. A complete reply gets the missing id the same way."""
+def _copied_with_separate_tool_calls(chunks: Sequence[object]) -> Sequence[object]:
+    """The reply rebuilt from a stream joins calls that reuse an index and leaves out a call without an id, so in
+    this copy each call has an index and an id of its own. A complete reply gets the missing id the same way."""
     copied: Final = copy.deepcopy(chunks)
+    calls: Final[dict[tuple[int, int], tuple[int, str | None]]] = {}  # mutable-ok: the call each index holds so far
+    for number, (key, fragment) in enumerate(_function_tool_call_fragments(copied)):
+        call, call_id = calls.get(key, (number, None))
+        opens_another = fragment.id and fragment.function.name and call_id not in (None, fragment.id)
+        fragment.index = number if opens_another else call
+        calls[key] = (fragment.index, fragment.id or call_id)
     fragments: Final = tuple(_function_tool_call_fragments(copied))
     identified: Final = frozenset(key for key, fragment in fragments if fragment.id)
     opening: Final = {key: fragment for key, fragment in reversed(fragments) if key not in identified}
@@ -1221,7 +1227,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         its chunks, then the raw tool-call chunks a tool-call hold kept back for that verdict and the refusal as the
         guardrail rewrote it in that copy. A block ends the stream first, so neither is ever released."""
         holds_refusal: Final = any(self._chunk_has_refusal(item) for item in responses_so_far)
-        copied: Final = _copied_with_tool_call_ids if rewrites_tool_calls else copy.deepcopy
+        copied: Final = _copied_with_separate_tool_calls if rewrites_tool_calls else copy.deepcopy
         inspected: Final = copied(responses_so_far) if inspect or holds_refusal else ()
         if inspected:
             async for out in self._inspect_full_response_for_block(
@@ -1238,6 +1244,11 @@ class UnifiedLLMGuardrails(CustomLogger):
                 deliver_rewrites=holds_refusal or rewrites_tool_calls,
             ):
                 yield out
+        if rewrites_tool_calls:
+            for (_, sent), (_, rewritten) in zip(
+                _function_tool_call_fragments(responses_so_far), _function_tool_call_fragments(inspected), strict=True
+            ):
+                rewritten.index, rewritten.function.name = sent.index, sent.function.name
         releasable: Final = (
             self._with_rewritten_tool_calls(held_tool_call_chunks, responses_so_far, inspected)
             if rewrites_tool_calls and held_tool_call_chunks
