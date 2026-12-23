@@ -6195,7 +6195,7 @@ def _bedrock_conflict() -> Exception:
     return ClientError(
         {
             "Error": {"Code": "ConflictException", "Message": "The job is not in a state that can be stopped"},
-            "ResponseMetadata": {"HTTPStatusCode": 409},
+            "ResponseMetadata": {"HTTPStatusCode": 400},
         },
         "StopModelInvocationJob",
     )

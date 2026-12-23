@@ -470,6 +470,7 @@ _UNSAVED_BATCH_NOT_CANCELLED_MESSAGE: Final = (
 
 _CANCEL_RETRY_STATUSES: Final = frozenset({408, 409, 429})
 _FIRST_SERVER_ERROR_STATUS: Final = 500
+_AWS_CONFLICT_CODE: Final = "ConflictException"
 _CANCEL_RETRY_SECONDS: Final = 1.0
 
 
@@ -614,15 +615,21 @@ async def _send_cancel(
     return None
 
 
-def _aws_status_code(error: Exception) -> object:
+def _aws_response_field(error: Exception, section: str, field: str) -> object:
     response: Final = as_str_mapping(getattr(error, "response", None))
-    metadata: Final = None if response is None else as_str_mapping(response.get("ResponseMetadata"))
-    return None if metadata is None else metadata.get("HTTPStatusCode")
+    fields: Final = None if response is None else as_str_mapping(response.get(section))
+    return None if fields is None else fields.get(field)
 
 
 def _provider_asks_for_a_retry(error: Exception) -> bool:
+    if _aws_response_field(error, "Error", "Code") == _AWS_CONFLICT_CODE:
+        return True
     status_code: Final[object] = getattr(error, "status_code", None)
-    answered: Final = status_code if isinstance(status_code, int) else _aws_status_code(error)
+    answered: Final = (
+        status_code
+        if isinstance(status_code, int)
+        else _aws_response_field(error, "ResponseMetadata", "HTTPStatusCode")
+    )
     return isinstance(answered, int) and (answered in _CANCEL_RETRY_STATUSES or answered >= _FIRST_SERVER_ERROR_STATUS)
 
 
