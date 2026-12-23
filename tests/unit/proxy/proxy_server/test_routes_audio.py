@@ -38,8 +38,11 @@ from starlette.types import Message
 import litellm
 from litellm import Router
 from litellm.caching.caching import Cache
+from litellm.caching.dual_cache import DualCache
 from litellm.constants import AUDIO_SPEECH_CHUNK_SIZE
+from litellm.exceptions import ServiceUnavailableError
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.on_end_byte_stream import OnEndAsyncByteStream, StreamEnd, StreamFailed
 from litellm.proxy import proxy_server
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
@@ -47,7 +50,7 @@ from litellm.proxy.common_utils.http_parsing_utils import get_form_data
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
 from litellm.proxy.route_llm_request import route_request
-from litellm.proxy.utils import _failure_fields_to_lift
+from litellm.proxy.utils import ProxyLogging, _failure_fields_to_lift
 from litellm.types.guardrails import GuardrailEventHooks, GuardrailStreamScope
 from litellm.types.llms.openai import HttpxBinaryResponseContent
 from litellm.types.proxy.policy_engine.pipeline_types import GuardrailPipeline, PipelineStep
@@ -385,6 +388,43 @@ def test_audio_transcription_routes_json_array_form_fallbacks_as_a_list(
     assert [data[field] for data in routed] == [expected]
 
 
+@pytest.mark.parametrize(
+    ("field", "raw", "expected"),
+    [("num_retries", "1", 1), ("max_retries", "2", 2), ("cooldown_time", "0", 0.0)],
+)
+def test_audio_transcription_routes_numeric_form_routing_fields_as_numbers(
+    client, auth_as, patched_transcription, monkeypatch, field, raw, expected
+):
+    routed: Final[list[Mapping[str, object]]] = []
+
+    async def _llm_call() -> Mapping[str, str]:
+        return {"text": "hello world"}
+
+    async def _capture_route_request(*, data: Mapping[str, object], **_: object) -> Awaitable[Mapping[str, str]]:
+        routed.append(data)
+        return _llm_call()
+
+    monkeypatch.setattr(proxy_server, "route_request", _capture_route_request)
+    _transcription_form_with(monkeypatch, {field: raw})
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files={"file": ("audio.mp3", b"\x00", "audio/mpeg")})
+    assert response.status_code == 200, response.text
+    assert [(type(data[field]), data[field]) for data in routed] == [(type(expected), expected)]
+
+
+@pytest.mark.parametrize("field", ["num_retries", "max_retries", "cooldown_time"])
+def test_audio_transcription_rejects_a_non_numeric_form_routing_field_as_a_bad_request(
+    client, auth_as, patched_transcription, monkeypatch, field
+):
+    _transcription_form_with(monkeypatch, {field: "soon"})
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files={"file": ("audio.mp3", b"\x00", "audio/mpeg")})
+    assert response.status_code == 400, response.text
+    error: Final = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == field
+
+
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])
 def test_audio_transcription_over_the_file_size_cap_is_rejected_as_a_bad_request(
     client, auth_as, patched_transcription, monkeypatch, path
@@ -501,6 +541,69 @@ def test_audio_transcription_keeps_the_status_of_a_proxy_rejection(
         response = client.post("/v1/audio/transcriptions", files=files, data={"model": "whisper-1"})
     assert response.status_code == int(rejection.code)
     assert response.json()["error"] == rejection.to_dict()
+
+
+def test_audio_transcription_keeps_the_retry_after_of_a_proxy_rejection(
+    client, auth_as, patched_transcription, monkeypatch
+):
+    async def _reject(data, **kwargs):
+        raise ProxyException(
+            message="capacity_limit",
+            type="throttling_error",
+            param=None,
+            code=429,
+            headers={"Retry-After": "17", "X-Test-Reason": "capacity_limit", "Authorization": "<CALLBACK_CREDENTIAL>"},
+        )
+
+    monkeypatch.setattr(proxy_server, "add_litellm_data_to_request", _reject)
+    files = {"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")}
+    with auth_as():
+        response = client.post("/v1/audio/transcriptions", files=files, data={"model": "whisper-1"})
+    assert response.status_code == 429, response.text
+    relayed = {name: response.headers.get(name) for name in ("retry-after", "x-test-reason", "authorization")}
+    assert relayed == {"retry-after": "17", "x-test-reason": "capacity_limit", "authorization": None}, response.headers
+
+
+class _RejectsBeforeTheCall(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        rejection: Final = ServiceUnavailableError(message="budget reached", llm_provider="", model="")
+        rejection.headers = {"Retry-After": "17", "X-Check": "kept", "Set-Cookie": "session=1", "Content-Length": "1"}
+        raise rejection
+
+
+def test_audio_speech_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(proxy_server, "llm_router", MagicMock())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsBeforeTheCall()])
+    with auth_as():
+        response: Final = client.post("/v1/audio/speech", json={"model": "tts-1", "input": "hi", "voice": "alloy"})
+    assert response.status_code == 503, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+
+
+def test_audio_transcription_keeps_the_safe_headers_of_a_litellm_error_a_callback_raised(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = MagicMock()
+    router.model_names = ["whisper-1"]
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    monkeypatch.setattr(litellm, "callbacks", [_RejectsBeforeTheCall()])
+    with auth_as():
+        response: Final = client.post(
+            "/v1/audio/transcriptions",
+            files={"file": ("audio.mp3", b"\x00\x01\x02", "audio/mpeg")},
+            data={"model": "whisper-1"},
+        )
+    assert response.status_code == 503, response.text
+    relayed: Final = {name: response.headers.get(name) for name in ("retry-after", "x-check", "set-cookie")}
+    assert relayed == {"retry-after": "17", "x-check": "kept", "set-cookie": None}, response.headers
+    assert response.headers["content-length"] == str(len(response.content))
 
 
 @pytest.mark.parametrize("path", ["/v1/audio/transcriptions", "/audio/transcriptions"])
