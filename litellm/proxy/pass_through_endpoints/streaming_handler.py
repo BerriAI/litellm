@@ -206,7 +206,7 @@ class PassThroughStreamingHandler:
             AnthropicPassthroughLoggingHandler.record_partial_usage_for_failure(
                 litellm_logging_obj=litellm_logging_obj,
                 request_body=request_body,
-                all_chunks=PassThroughStreamingHandler._convert_raw_bytes_to_str_lines(raw_bytes),
+                all_chunks=raw_bytes,
                 url_route=stream_context.url_route if stream_context is not None else None,
             )
             return
@@ -556,7 +556,7 @@ class PassThroughStreamingHandler:
                     litellm_logging_obj=litellm_logging_obj,
                     endpoint_type=endpoint_type,
                     request_body=request_body,
-                    raw_bytes=raw_bytes,
+                    raw_bytes=(complete_frames,),
                     exception=provider_error,
                     stream_context=PassThroughStreamContext(
                         passthrough_success_handler_obj=passthrough_success_handler_obj,
