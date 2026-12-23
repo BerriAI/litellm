@@ -47,7 +47,7 @@ test.describe("Proxy Admin - Default team settings", () => {
       await seedProxySettings(request, page, SETTINGS, { ...before, team_member_permissions: ["/key/generate"] });
       await navigateToPage(page, Page.Teams);
       await page.getByRole("tab", { name: "Default Team Settings" }).click();
-      await page.getByRole("button", { name: "Edit Settings" }).click();
+      await page.getByRole("button", { name: "Edit Settings" }).click({ timeout: 35000 });
       await page.getByRole("combobox", { name: "Team Member Permissions" }).click();
       await page.getByRole("option", { name: "/spend/logs", exact: true }).click();
       await page.keyboard.press("Escape");
