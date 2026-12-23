@@ -1149,7 +1149,7 @@ async def test_audit_writes_past_the_waiting_limit_are_counted_as_lost_and_the_e
     )
     with (
         patch("litellm.proxy.management_helpers.audit_logs._AUDIT_WRITE_CALLER_WAIT_SECONDS", 0.01),
-        patch("litellm.proxy.management_helpers.audit_logs._MAX_PENDING_AUDIT_TASKS", 2),
+        patch("litellm.proxy.management_helpers.audit_logs._MAX_PENDING_AUDIT_WRITES", 2),
     ):
         for write in writes:
             await create_audit_log_for_update(write)
@@ -1159,6 +1159,28 @@ async def test_audit_writes_past_the_waiting_limit_are_counted_as_lost_and_the_e
 
     assert counted_while_stuck == ["audit_log_database"]
     assert [row["id"] for row in audit_log_store.rows] == ["audit-0", "audit-1"]
+
+
+@pytest.mark.asyncio
+async def test_audit_callbacks_do_not_count_toward_the_waiting_write_limit(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    batch: Final = tuple(
+        _audit_log(datetime.now(timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"}) for n in range(5)
+    )
+    exported: Final = CustomLogger()
+    with (
+        patch("litellm.audit_log_callbacks", [exported]),
+        patch.object(exported, "async_log_audit_log_event", new=AsyncMock()) as export,
+        patch("litellm.proxy.management_helpers.audit_logs._MAX_PENDING_AUDIT_WRITES", 2),
+    ):
+        await create_audit_logs_for_updates(batch)
+        await drain_audit_tasks()
+
+    assert export.await_count == 5
+    assert [row["id"] for row in audit_log_store.rows] == [f"audit-{n}" for n in range(5)]
+    assert audit_failure_metric.callback_names == []
 
 
 @pytest.mark.asyncio
