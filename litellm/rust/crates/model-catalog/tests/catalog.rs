@@ -254,6 +254,39 @@ fn escaped_row_paths_and_row_validation_share_the_parse_rules() {
 }
 
 #[rstest]
+#[case::band_listed_after_the_switch_stays(true, vec!["/m/scheduled_pricing/0"])]
+#[case::switch_listed_after_the_band_removes_it(false, vec![])]
+fn entries_due_at_the_same_instant_apply_in_list_order(
+    #[case] band_listed_last: bool,
+    #[case] expected: Vec<&str>,
+) {
+    let at = "2027-01-01T00:00:00Z";
+    let switch = json!({
+        "effective_at": at,
+        "input_cost_per_token_above_200k_tokens": null,
+        "tiered_pricing": [
+            {"range": [0, 200000], "input_cost_per_token": 1e-6},
+            {"range": [200000, 1000000], "input_cost_per_token": 2e-6}
+        ]
+    });
+    let band = json!({"effective_at": at, "input_cost_per_token_above_200k_tokens": 3e-6});
+    let schedule = if band_listed_last {
+        [switch, band]
+    } else {
+        [band, switch]
+    };
+    let row = json!({
+        "litellm_provider": "test",
+        "input_cost_per_token": 1e-6,
+        "input_cost_per_token_above_200k_tokens": 2e-6,
+        "scheduled_pricing": schedule
+    });
+    let errors = Catalog::row_errors("m", row.as_object().unwrap());
+    let paths: BTreeSet<&str> = errors.iter().map(Error::path).collect();
+    assert_eq!(paths, expected.into_iter().collect());
+}
+
+#[rstest]
 fn malformed_fallback_is_collected_while_models_are_read() {
     let parsed = loaded(json!({
         "fallback_generalizations": {"rules": "bad"},
