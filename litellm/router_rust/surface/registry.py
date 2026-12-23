@@ -1162,6 +1162,11 @@ class HostRegistry(HostModelInfo):
     async def _arefresh_deployment_model_info_or_unchanged(
         self, raw_deployment: Mapping[str, object], *, client: "AsyncHTTPHandler | None"
     ) -> bool:
+        """One deployment's refresh. It gives the event loop a turn first, since a deployment with nothing
+        to ask never waits on I/O and a long list of them would hold every request until the last."""
+        import asyncio
+
+        await asyncio.sleep(0)
         try:
             return await self._arefresh_deployment_model_info(raw_deployment, client=client)
         except Exception:  # noqa: BLE001  # one invalid deployment must not prevent refreshing the others

@@ -3,6 +3,7 @@ The core's registry and its settings, which are static after construction: ``app
 (and ``aapply``) is the only way to change them, and a direct attribute write is routed into one.
 """
 
+import asyncio
 import copy
 from collections.abc import Callable, Mapping
 
@@ -506,6 +507,20 @@ def test_apply_refuses_refresh_model_info_and_applies_nothing(make_core: MakeCor
     assert core.settings().as_dict()["num_retries"] == 1
     assert core.registry().version == version_before
     assert core.registry().has_deployment("a")
+
+
+@pytest.mark.asyncio
+async def test_refreshing_model_info_lets_other_work_run_between_deployments(make_core: MakeCore) -> None:
+    async def turns_during_a_refresh_of(count: int) -> int:
+        core = make_core(model_list=[deployment("gpt", str(i)) for i in range(count)])
+        refresh = asyncio.create_task(core.aapply(ChangeSet(refresh_model_info=True)))
+        turns = 0
+        while not refresh.done():
+            await asyncio.sleep(0)
+            turns += 1
+        return turns
+
+    assert await turns_during_a_refresh_of(400) > 5 * await turns_during_a_refresh_of(8)
 
 
 # -- the settings() snapshot --------------------------------------------------------------------
