@@ -10240,7 +10240,6 @@ def _coreweave_models(provider: str, params: LiteLLM_Params) -> tuple[str, ...]:
     if not api_key or not api_base or not api_base.strip():
         return bundled_provider_models(provider)
 
-    # Resolve the route before caching so a change of account or endpoint gets its own listing.
     listing_params: Final = params.model_copy(update={"api_key": api_key, "api_base": api_base})
     ids: Final = _get_valid_models_from_provider_api(litellm.WandbConfig(), provider, listing_params)
     return tuple(f"{provider}/{model_id}" for model_id in ids)
