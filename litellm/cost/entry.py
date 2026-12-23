@@ -40,6 +40,7 @@ from litellm.cost.shared.candidates import (
 )
 from litellm.cost.shared.constants import (
     CALL_TYPES_WITH_DEDICATED_PRICING,
+    SPEECH_CALL_TYPES,
 )
 from litellm.cost.shared.cost_request import CostRequest, ResolvedCandidate
 from litellm.cost.shared.model_resolution import (
@@ -57,10 +58,12 @@ from litellm.cost.shared.model_resolution import (
     subscription_api_rate_model,
 )
 from litellm.cost.shared.model_resolution import response_api_base as _response_api_base
+from litellm.cost.shared.ptu import call_is_covered_by_ptu
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.reported_cost import split_reported_cost_by_cost_map_ratio
 from litellm.cost.shared.response_costs import (
     breakdown_total,
+    provider_stated_cost_is_overridden,
     without_provider_stated_cost,
 )
 from litellm.cost.shared.response_usage import (
@@ -68,6 +71,7 @@ from litellm.cost.shared.response_usage import (
     get_usage_object,
     infer_call_type,
     normalize_service_tier,
+    requested_completion_window,
     resolve_billable_service_tier,
     served_service_tier,
 )
@@ -77,6 +81,12 @@ from litellm.cost.tools.a2a import A2ACostCalculator
 from litellm.cost.tools.mcp import MCPCostCalculator
 from litellm.cost.transcription.route import transcription_cost
 from litellm.cost.video.route import video_cost
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    claude_subscription_covers_cost,
+    claude_subscription_usage,
+)
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.decisions import DecisionsResponse, OpenAIDecisionResponse
@@ -160,6 +170,14 @@ def _response_carries_usage(completion_response: object) -> bool:
     )
 
 
+def _sets_a_speech_price(row: ModelInfo) -> bool:
+    """Whether ``row`` sets a price speech is billed by. Speech is never billed per second."""
+    return any(
+        row.get(key) is not None
+        for key in ("input_cost_per_character", "input_cost_per_token", "output_cost_per_token")
+    )
+
+
 def _cost_request(
     *,
     completion_response: object | None,
@@ -189,9 +207,12 @@ def _cost_request(
     service_tier: str | None,
     data_residency: str | None,
     vertex_location: str | None,
+    provider_cost_is_overridden: bool,
 ) -> CostRequest:
     cost_per_token_usage_object: Final[Usage | None] = (
-        without_provider_stated_cost(provider_usage_object) if custom_pricing else provider_usage_object
+        without_provider_stated_cost(provider_usage_object)
+        if custom_pricing and provider_cost_is_overridden
+        else provider_usage_object
     )
     explicit_tier: Final = normalize_service_tier(service_tier)
     billable_service_tier: Final = (
@@ -207,9 +228,7 @@ def _cost_request(
         subscription_api_rate_model(model, custom_llm_provider) if custom_pricing is not True else None
     )
     explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
-    caller_set_prices: Final = (
-        explicit_pricing or custom_cost_per_token is not None or custom_cost_per_second is not None
-    )
+    caller_set_prices: Final = provider_cost_is_overridden
     custom_priced_request_model: Final = model if custom_pricing is True else None
     base_model_provider: Final = (
         base_model_pricing_provider(
@@ -231,17 +250,6 @@ def _cost_request(
         LOGGED_LITELLM_PARAMS.validate_python(optional_params) if optional_params is not None else None,
         litellm_logging_obj,
     )
-    selected_model: Final = select_model_name_for_cost_calc(
-        model=model,
-        completion_response=completion_response,
-        custom_llm_provider=pricing_provider_override or custom_llm_provider,
-        custom_pricing=custom_pricing,
-        base_model=priced_base_model,
-        router_model_id=router_model_id,
-        region_name=region_name,
-        invoked_model_id=invoked_model_id,
-    )
-
     bedrock_model_info: Final = bedrock_pricing_info(
         model or get_response_model(completion_response),
         invoked_model_id,
@@ -249,7 +257,7 @@ def _cost_request(
         explicit_pricing,
     )
     request_pricing_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
-    deployment_model_info: Final = (
+    deployment_row: Final = (
         foreign_deployment_model_info(
             router_model_id,
             custom_pricing,
@@ -258,6 +266,21 @@ def _cost_request(
         if requested_model_info_override is None and call_type not in CALL_TYPES_WITH_DEDICATED_PRICING
         else None
     )
+    deployment_row_cannot_price_speech: Final = (
+        deployment_row is not None and call_type in SPEECH_CALL_TYPES and not _sets_a_speech_price(deployment_row)
+    )
+    deployment_model_info: Final = None if deployment_row_cannot_price_speech else deployment_row
+    selected_model: Final = select_model_name_for_cost_calc(
+        model=model,
+        completion_response=completion_response,
+        custom_llm_provider=pricing_provider_override or custom_llm_provider,
+        custom_pricing=custom_pricing,
+        base_model=priced_base_model,
+        router_model_id=None if deployment_row_cannot_price_speech else router_model_id,
+        region_name=region_name,
+        invoked_model_id=invoked_model_id,
+    )
+
     model_info_override: Final = requested_model_info_override or deployment_model_info
     raw_candidates: Final = (
         (
@@ -304,6 +327,7 @@ def _cost_request(
         standard_built_in_tools_params=standard_built_in_tools_params,
         litellm_logging_obj=litellm_logging_obj,
         service_tier=billable_service_tier,
+        completion_window=requested_completion_window(call_type, completion_response, optional_params),
         data_residency=data_residency,
         vertex_location=vertex_location,
         response_api_base=response_api_base,
@@ -370,14 +394,26 @@ def completion_cost(
     """
     if cache_hit is True:
         return 0.0
+    if call_is_covered_by_ptu(litellm_logging_obj, completion_response):
+        return 0.0
 
-    caller_passed_prices: Final = (
-        bool(custom_pricing)
-        or custom_cost_per_token is not None
-        or custom_cost_per_second is not None
-        or requested_model_info_override is not None
+    # A request price is a set of rates, so it still runs through the route below. It only stops the provider's total.
+    provider_cost_is_overridden: Final = provider_stated_cost_is_overridden(
+        custom_pricing=custom_pricing,
+        custom_cost_per_token=custom_cost_per_token,
+        custom_cost_per_second=custom_cost_per_second,
+        requested_model_info_override=requested_model_info_override,
+        request_set_prices=getattr(litellm_logging_obj, "prices_set_by_request", False) is True,
+        router_model_id=router_model_id,
+        call_type=infer_call_type(call_type, completion_response),
     )
-    if not caller_passed_prices:
+    if not provider_cost_is_overridden and not custom_pricing and custom_llm_provider in (None, "anthropic"):
+        details: Final = as_str_mapping(attribute_or_none(litellm_logging_obj, "model_call_details"))
+        if claude_subscription_covers_cost(
+            claude_subscription_usage(details or {"custom_llm_provider": custom_llm_provider}, completion_response)
+        ):
+            return 0.0
+    if not provider_cost_is_overridden:
         stated_cost: Final = _header_stated_cost(
             completion_response=completion_response,
             model=model,
@@ -471,6 +507,7 @@ def completion_cost(
         service_tier=service_tier,
         data_residency=data_residency,
         vertex_location=vertex_location,
+        provider_cost_is_overridden=provider_cost_is_overridden,
     )
     match cost_route(request.call_type):
         case A2ARoute():

@@ -32,12 +32,24 @@ pub(super) async fn read_python_provider(
                 .map_err(Error::from)
         }
         (SecretManager::HashicorpVault(client), SecretOperationContext::Hashicorp(context)) => {
+            let value = match request
+                .primary_secret_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+            {
+                Some(primary) => {
+                    client
+                        .async_read_primary_secret_field(primary, &request.secret_name)
+                        .await
+                }
+                None => {
+                    client
+                        .async_read_secret_with_context(&request.secret_name, context)
+                        .await
+                }
+            };
             Ok(PythonSecretRead::Value(
-                client
-                    .async_read_secret_with_context(&request.secret_name, context)
-                    .await
-                    .unwrap_or(None)
-                    .map(Secret::String),
+                value.unwrap_or(None).map(Secret::String),
             ))
         }
         (SecretManager::Cyberark(client), SecretOperationContext::Cyberark(_)) => {

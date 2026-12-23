@@ -18,7 +18,13 @@ from pydantic import ConfigDict, TypeAdapter
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_DONE_STRING
 from litellm.litellm_core_utils.asyncify import run_async_function
-from litellm.litellm_core_utils.core_helpers import process_response_headers, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    process_response_headers,
+    proxy_request_headers,
+    require_attributes,
+    stream_cost_injection_requested,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.thread_pool_executor import executor
@@ -128,6 +134,7 @@ class BaseInteractionsAPIStreamingIterator:
                 ):
                     self.completed_response = streaming_response
                     self._handle_logging_completed_response()
+                    return self._with_litellm_cost(streaming_response)
 
                 return streaming_response
 
@@ -154,6 +161,44 @@ class BaseInteractionsAPIStreamingIterator:
                 "generated_audio_outputs": len(self._audio_steps),
             }
         return logging_response
+
+    def _with_litellm_cost(self, event: InteractionsAPIStreamingResponse) -> InteractionsAPIStreamingResponse:
+        """
+        A stream's headers are sent before the cost is known, so a caller that opts in with
+        ``include_cost_in_streaming_usage`` or its request header reads litellm's bill for the call on the
+        terminal event's ``usage.cost``, priced the way the spend row is.
+        """
+        nested: Final = event.event_type == "interaction.completed" and event.interaction is not None
+        usage: Final = event.interaction.get("usage") if nested and event.interaction is not None else event.usage
+        if not isinstance(usage, Mapping):
+            return event
+        try:
+            bill: Final = self._litellm_bill()
+        except Exception:  # noqa: BLE001  # a pricing failure leaves the client usage as the upstream sent it
+            return event
+        if bill is None:
+            return event
+        stamped_usage: Final = {**usage, "cost": bill}
+        if nested and event.interaction is not None:
+            return event.model_copy(update={"interaction": {**event.interaction, "usage": stamped_usage}})
+        return event.model_copy(update={"usage": stamped_usage})
+
+    def _litellm_bill(self) -> float | None:
+        request_headers: Final = proxy_request_headers(
+            as_str_mapping(self.logging_obj.model_call_details.get("litellm_params"))
+        )
+        if not stream_cost_injection_requested(request_headers):
+            return None
+        logged: Final = self._completed_response_for_logging()
+        priced: Final = None if logged is None else self.logging_obj.assemble_completed_interaction_response(logged)
+        if priced is None:
+            return None
+        bill: Final = self.logging_obj.response_cost_calculator(result=priced)
+        if isinstance(bill, bool) or not isinstance(bill, (int, float)):
+            return None
+        if bill <= 0 and not self.logging_obj.is_usage_explicitly_free(priced):
+            return None
+        return float(bill)
 
     def _handle_logging_completed_response(self):
         """Base implementation - should be overridden by subclasses."""

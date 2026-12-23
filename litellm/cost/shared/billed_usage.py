@@ -240,6 +240,7 @@ def call_context(
     data_residency: str | None,
     vertex_location: str | None,
     current_time: datetime | None,
+    completion_window: str | None = None,
 ) -> RustCallContext:
     """The call facts that pick a price. A missing ``current_time`` is the pinned billing moment, and a
     naive one is read as UTC."""
@@ -251,4 +252,5 @@ def call_context(
         at=reference.astimezone(timezone.utc)
         if reference.tzinfo is not None
         else reference.replace(tzinfo=timezone.utc),
+        completion_window=completion_window,
     )

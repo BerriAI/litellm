@@ -18,10 +18,10 @@ import {
 } from "./decisionModelQuestion";
 
 const groups = [
-  { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
-  { model_group: "clef", providers: ["cloudflare"], mode: "evaluation" },
+  { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
+  { model_group: "clef", providers: ["cloudflare"], mode: "decisions" },
   { model_group: "gpt-5", providers: ["openai"], mode: "chat" },
-  { model_group: "no-provider", mode: "evaluation" },
+  { model_group: "no-provider", mode: "decisions" },
 ];
 
 const draft = (overrides: Partial<DecisionModelCheckDraft>): DecisionModelCheckDraft => ({
@@ -44,11 +44,11 @@ describe("parseDecisionModelGroups", () => {
       parseDecisionModelGroups([
         null,
         { providers: ["typesafe"] },
-        { model_group: "jev-latest", providers: ["typesafe", 7], mode: "evaluation" },
+        { model_group: "jev-latest", providers: ["typesafe", 7], mode: "decisions" },
         { model_group: "bare", providers: "typesafe", mode: 3 },
       ]),
     ).toEqual([
-      { model_group: "jev-latest", providers: ["typesafe"], mode: "evaluation" },
+      { model_group: "jev-latest", providers: ["typesafe"], mode: "decisions" },
       { model_group: "bare", providers: [], mode: null },
     ]);
   });
@@ -57,11 +57,11 @@ describe("parseDecisionModelGroups", () => {
 describe("decisionModelOptions", () => {
   const allowed = ["typesafe", "openrouter", "cloudflare", "openai"];
 
-  it("lists every evaluation model on an allowed provider with that provider, sorted by name", () => {
+  it("lists every decisions model on an allowed provider with that provider, sorted by name", () => {
     const mixed = [
-      { model_group: "zeta-eval", providers: ["typesafe"], mode: "evaluation" },
+      { model_group: "zeta-eval", providers: ["typesafe"], mode: "decisions" },
       ...groups,
-      { model_group: "nimble", providers: ["bespoke"], mode: "evaluation" },
+      { model_group: "nimble", providers: ["bespoke"], mode: "decisions" },
     ];
 
     expect(decisionModelOptions(allowed, mixed, null)).toEqual([
@@ -82,7 +82,7 @@ describe("decisionModelOptions", () => {
 
   it("labels a group with its first allowed provider", () => {
     const shared = [
-      { model_group: "shared-eval", providers: ["bespoke", "openrouter", "typesafe"], mode: "evaluation" },
+      { model_group: "shared-eval", providers: ["bespoke", "openrouter", "typesafe"], mode: "decisions" },
     ];
 
     expect(decisionModelOptions(allowed, shared, null)).toEqual([{ model: "shared-eval", provider: "openrouter" }]);
