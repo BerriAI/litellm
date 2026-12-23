@@ -13,10 +13,12 @@ _JSON_REPLY_FORMATS: Final = ("json_object", "json_schema")
 
 
 def _asks_for_a_json_reply(request_data: Mapping[str, object], logging_obj: object) -> bool:
-    """A model can set ``response_format`` in its own params, which only the logged call shows."""
-    logged_call: Final = as_str_mapping(attribute_or_none(logging_obj, "model_call_details")) or {}
-    formats: Final = (as_str_mapping(asked.get("response_format")) for asked in (request_data, logged_call))
-    return any(asked is not None and asked.get("type") in _JSON_REPLY_FORMATS for asked in formats)
+    """The model that answered can set the format itself, as ``text`` when it is called through the Responses API."""
+    model_params: Final = as_str_mapping(attribute_or_none(logging_obj, "optional_params")) or {}
+    text: Final = as_str_mapping(model_params.get("text")) or {}
+    asked: Final = (request_data.get("response_format"), model_params.get("response_format"), text.get("format"))
+    formats: Final = (as_str_mapping(each) or {} for each in asked)
+    return any(each.get("type") in _JSON_REPLY_FORMATS for each in formats)
 
 
 def _with_restored_arguments(tool_call: object, token_map: TokenMap) -> object:

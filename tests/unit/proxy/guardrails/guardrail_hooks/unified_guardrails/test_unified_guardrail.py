@@ -4123,15 +4123,18 @@ class TestTokenMapReplies:
         ("model_params", "served_value"),
         [
             ({"response_format": {"type": "json_object"}}, json.dumps(QUOTED_NAME)[1:-1]),
+            ({"text": {"format": {"type": "json_object"}}}, json.dumps(QUOTED_NAME)[1:-1]),
             ({"response_format": {"type": "text"}}, QUOTED_NAME),
             ({"temperature": 0}, QUOTED_NAME),
         ],
-        ids=["json_object", "text", "no_response_format"],
+        ids=["json_object", "json_object_through_the_responses_api", "text", "no_response_format"],
     )
-    async def test_a_value_is_escaped_when_the_model_itself_is_set_to_reply_in_json(
+    async def test_a_value_is_escaped_only_when_the_model_that_answered_is_set_to_reply_in_json(
         self, model_params: dict[str, object], served_value: str
     ) -> None:
         log, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
+        failed_attempt: Final = {"response_format": {"type": "json_object"}}
+        log.update_environment_variables(litellm_params={}, optional_params=failed_attempt)
         log.update_environment_variables(litellm_params={}, optional_params=model_params)
 
         out: Final = await _served_stream(
