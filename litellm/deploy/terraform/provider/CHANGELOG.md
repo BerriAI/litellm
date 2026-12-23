@@ -20,6 +20,7 @@ longer signal it.
 
 ### Fixed
 
+- **model**: The first `terraform apply -refresh=false` after upgrading from a version without `access_groups` no longer updates every `litellm_model` that omits it. That update reset values changed outside Terraform, such as `tpm` and token prices, and replaced resources that use `replace_triggered_by` on a model
 - **team_member, team_member_add**: An omitted `max_budget_in_team` is no longer sent as `0`, which gave the member a $0 budget and failed every request with `Budget has been exceeded`. The provider now reads the raw configuration, so an omitted budget is left out of `/team/member_add` and `/team/member_update`, an explicit `0` is still sent, and removing the argument sends `null` to clear the member budget. Both resources gain a computed `max_budget_in_team_configured` attribute so that switching between omitted and `0` shows up as a change. Members created by an earlier provider version keep their $0 budget until `max_budget_in_team` is set or the member is recreated, because Terraform sees no change to apply
 
 ### Added

@@ -25,7 +25,7 @@ from litellm.constants import (
     GITHUB_COPILOT_PER_USER_AUTH_TYPE,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
-from litellm.litellm_core_utils.litellm_logging import get_masked_values, has_sensitive_keyword
+from litellm.litellm_core_utils.litellm_logging import get_masked_values, has_sensitive_keyword, is_masked_value
 from litellm.llms.anthropic.wif import (
     ExportedJwks,
     NotAnInternalIssuerCredential,
@@ -93,7 +93,6 @@ _DISPLAY_NAME_MAX_LENGTH: Final = 255
 _DISPLAY_NAME_FORBIDDEN_CATEGORIES: Final = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _MASK_UNMASKED_LENGTH: Final = 4
 _MASK_ASTERISKS: Final = 4
-_SHORT_SECRET_MASK: Final = "*****"
 _MASKED_READ_BACK_DEPTH: Final = 20
 _NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
 
@@ -1011,15 +1010,6 @@ def update_db_credential(
     return merged_credential
 
 
-def _is_masked_read_back(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    if value == _SHORT_SECRET_MASK:
-        return True
-    shown: Final = _MASK_UNMASKED_LENGTH // 2
-    return len(value) == _MASK_UNMASKED_LENGTH + _MASK_ASTERISKS and value[shown:-shown] == "*" * _MASK_ASTERISKS
-
-
 def _as_fields(value: object) -> Mapping[str, object] | None:
     try:
         return _CREDENTIAL_DICT_ADAPTER.validate_python(value, strict=True)
@@ -1033,7 +1023,7 @@ def _kept_value(key: str, value: object, stored: Mapping[str, object], depth: in
     fields: Final = _as_fields(value)
     if fields is not None and depth < _MASKED_READ_BACK_DEPTH:
         return key, _without_masked_read_backs(fields, _as_fields(stored.get(key)) or _NO_FIELDS, depth + 1)
-    if not _is_masked_read_back(value):
+    if not is_masked_value(value, _MASK_UNMASKED_LENGTH, _MASK_ASTERISKS):
         return key, value
     if key in stored:
         return key, stored[key]

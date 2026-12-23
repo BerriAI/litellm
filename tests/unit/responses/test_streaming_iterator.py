@@ -27,6 +27,7 @@ from litellm.exceptions import MidStreamFallbackError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import UPSTREAM_USAGE_COST, billed_usage_cost
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.model_cost_table import changed_in_place
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.bigmodel.responses.transformation import BigModelResponsesAPIConfig
@@ -1404,15 +1405,29 @@ async def test_faked_azure_stream_reports_the_served_model_charge(
 @pytest.mark.parametrize("sync", [False, True])
 @pytest.mark.parametrize("status", ["completed", "incomplete"])
 @pytest.mark.parametrize(
-    ("deployment_price", "replayed_cost"),
-    [(None, None), ({"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}, 20 * 1e-6 + 60 * 2e-6)],
-    ids=["unpriced_deployment", "priced_deployment"],
+    ("deployment_price", "price_at_replay", "replayed_cost"),
+    [
+        (None, None, None),
+        (
+            {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+            {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+            20 * 1e-6 + 60 * 2e-6,
+        ),
+        (
+            {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6},
+            {"input_cost_per_token": 2e-6, "output_cost_per_token": 4e-6},
+            20 * 1e-6 + 60 * 2e-6,
+        ),
+        ({"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}, None, 20 * 1e-6 + 60 * 2e-6),
+    ],
+    ids=["unpriced_deployment", "priced_deployment", "price_raised_before_replay", "replay_on_unpriced_deployment"],
 )
-async def test_cache_hit_on_a_faked_azure_stream_does_not_repeat_the_served_model_charge(
+async def test_cache_hit_on_a_faked_azure_stream_shows_only_what_the_deployment_price_billed_first(
     monkeypatch: pytest.MonkeyPatch,
     sync: bool,
     status: str,
     deployment_price: dict[str, float] | None,
+    price_at_replay: dict[str, float] | None,
     replayed_cost: float | None,
 ) -> None:
     from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
@@ -1480,6 +1495,15 @@ async def test_cache_hit_on_a_faked_azure_stream_does_not_repeat_the_served_mode
     first_events: Final = list(first) if sync else [event async for event in first]
     await _wait_until(lambda: len(written) == 1)
 
+    if price_at_replay is None:
+        monkeypatch.delitem(litellm.model_cost, f"azure/{deployment}", raising=False)
+    else:
+        monkeypatch.setitem(
+            litellm.model_cost,
+            f"azure/{deployment}",
+            {**price_at_replay, "litellm_provider": "azure", "mode": "responses"},
+        )
+    changed_in_place()
     replay: Final = CachedResponsesAPIStreamingIterator(
         response=ResponsesAPIResponse(**json.loads(written[0])), logging_obj=azure_logging_obj()
     )
