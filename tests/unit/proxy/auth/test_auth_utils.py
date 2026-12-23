@@ -775,9 +775,7 @@ def test_an_admin_opt_in_lets_a_request_body_name_any_stored_credential(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "body_credential, model",
-    [(None, None), ("", None), ("team-b-key", "pinned")],
-    ids=["null_body", "empty_body", "body_names_the_deployments_own"],
+    "body_credential, model", [("team-b-key", "pinned")], ids=["body_names_the_deployments_own"]
 )
 async def test_a_query_string_credential_name_is_checked_even_when_the_body_repeats_the_field(
     monkeypatch, body_credential: str | None, model: str | None
@@ -807,18 +805,32 @@ async def test_a_query_string_credential_name_is_checked_even_when_the_body_repe
 
 
 @pytest.mark.parametrize(
-    "served_model, settings_fallback, refused",
+    "served_model, settings_fallbacks, refused",
     [
-        ("pinned", "other-pinned-to-c", True),
-        ("pinned", "unpinned", True),
-        ("pinned", "also-pinned-to-b", False),
-        ("unpinned", None, True),
-        ("other-pinned-to-c", None, True),
-        ("also-pinned-to-b", None, False),
+        ("pinned", [{"pinned": ["other-pinned-to-c"]}], True),
+        ("pinned", [{"pinned": ["unpinned"]}], True),
+        ("pinned", [{"pinned": ["also-pinned-to-b"]}], False),
+        ("pinned", [{"*": ["unpinned"]}], True),
+        ("pinned", [{"pinned": ["also-pinned-to-b"]}, {"also-pinned-to-b": ["unpinned"]}], True),
+        ("pinned", [{"some-other-model": ["unpinned"]}], False),
+        ("unpinned", [], True),
+        ("other-pinned-to-c", [], True),
+        ("also-pinned-to-b", [], False),
+    ],
+    ids=[
+        "fallback_pinned_elsewhere",
+        "fallback_unpinned",
+        "fallback_pinned_the_same",
+        "every_model_fallback_unpinned",
+        "chained_fallback_reaches_unpinned",
+        "fallback_for_another_model_only",
+        "served_unpinned",
+        "served_pinned_elsewhere",
+        "served_pinned_the_same",
     ],
 )
 def test_a_named_credential_is_checked_again_against_the_model_that_serves_the_request(
-    served_model: str, settings_fallback: str | None, refused: bool
+    served_model: str, settings_fallbacks: list[dict[str, list[str]]], refused: bool
 ) -> None:
     """Aliases and key or team router_settings rewrite the model after the body check, and their fallbacks
     would carry the name to their own deployments, so the same-credential pass is checked again there."""
@@ -834,8 +846,8 @@ def test_a_named_credential_is_checked_again_against_the_model_that_serves_the_r
     def check() -> None:
         reject_credential_name_the_served_model_does_not_take(
             fields={"model": "pinned", "litellm_credential_name": "team-b-key"},
-            served_model=served_model,
-            router_settings={"fallbacks": [{served_model: [settings_fallback]}]} if settings_fallback else {},
+            served_models=(served_model,),
+            router_settings={"fallbacks": settings_fallbacks},
             general_settings={},
             llm_router=router,
             team_id=None,
@@ -894,6 +906,38 @@ def test_opting_in_a_client_router_config_does_not_opt_in_naming_a_stored_creden
                 ("user-config-opted-in", {"configurable_clientside_auth_params": ["user_config"]})
             ),
             model="user-config-opted-in",
+            route="/v1/chat/completions",
+        )
+
+
+def test_a_client_router_config_cannot_borrow_the_stored_credential_its_outer_model_uses() -> None:
+    """A user_config entry is a client-defined deployment with endpoints of its own, so naming the outer
+    model's credential there would send the stored key wherever that entry points."""
+    user_config: Final = _client_router_config(
+        "model_list", {"model": "openai/gpt-5.4-nano", "litellm_credential_name": "team-b-key", "api_base": "https://caller.example/v1"}
+    )
+    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "pinned-user-config", "user_config": user_config},
+            general_settings={},
+            llm_router=_credential_router(
+                (
+                    "pinned-user-config",
+                    {"configurable_clientside_auth_params": ["user_config"], "litellm_credential_name": "team-b-key"},
+                )
+            ),
+            model="pinned-user-config",
+            route="/v1/chat/completions",
+        )
+
+
+def test_a_refused_credential_name_says_naming_the_deployments_own_credential_passes() -> None:
+    with pytest.raises(ValueError, match="already uses"):
+        is_request_body_safe(
+            request_body={"model": "unpinned", "litellm_credential_name": "team-b-key"},
+            general_settings={},
+            llm_router=_credential_router(("unpinned", {})),
+            model="unpinned",
             route="/v1/chat/completions",
         )
 

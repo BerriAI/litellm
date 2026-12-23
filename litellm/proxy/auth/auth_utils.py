@@ -467,6 +467,50 @@ def _allow_model_level_clientside_configurable_parameters(
     )
 
 
+def _every_deployment_opts_in(
+    model: str, param: str, request_body_value: object, llm_router: Router, team_id: str | None
+) -> bool:
+    deployments: Final = _model_group_deployments(model, llm_router, team_id)
+    return bool(deployments) and all(
+        _is_param_allowed(param, request_body_value, deployment_clientside_auth_params(deployment["litellm_params"]))
+        for deployment in deployments
+    )
+
+
+def _reject_client_router_credential_name(
+    params: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    opt_in_groups: Callable[[], "_OptInGroups"],
+    *,
+    defer_model_checks: bool,
+) -> None:
+    """A client router config's entries are client-defined deployments with endpoints of their own, so naming a
+    stored credential there needs the admin's opt-in, never the pass for the credential the outer model uses."""
+    if STORED_CREDENTIAL_PARAM not in params or general_settings.get("allow_client_side_credentials") is True:
+        return
+    if defer_model_checks:
+        return
+    groups: Final = opt_in_groups()
+    value: Final = params[STORED_CREDENTIAL_PARAM]
+    if (
+        llm_router is not None
+        and groups.every
+        and all(
+            _every_deployment_opts_in(group, STORED_CREDENTIAL_PARAM, value, llm_router, groups.team_id)
+            for group in groups.every
+        )
+    ):
+        return
+    raise _banned_param_error(STORED_CREDENTIAL_PARAM)
+
+
+def _a_group_has_no_deployment(model_groups: tuple[str, ...], llm_router: Router | None, team_id: str | None) -> bool:
+    return llm_router is not None and any(
+        not _model_group_deployments(model_group, llm_router, team_id) for model_group in model_groups
+    )
+
+
 def _names_no_credential(credential_name: object) -> bool:
     return credential_name is None or (isinstance(credential_name, str) and not credential_name.strip())
 
@@ -971,13 +1015,19 @@ def _banned_param_error(param: str) -> ValueError:
         if setting is None
         else f" To allow specific values only, list them in `general_settings.{setting}`{team_hint}."
     )
+    own_credential_hint: Final = (
+        " A request may also name the stored credential that every deployment it can reach already uses."
+        if param == STORED_CREDENTIAL_PARAM
+        else ""
+    )
     return ValueError(
         f"Rejected Request: {param} is not allowed in request body. "
         "Clientside passthrough requires explicit admin opt-in via "
         "either `general_settings.allow_client_side_credentials = true` "
         "(proxy-wide) or `configurable_clientside_auth_params` on the "
         "deployment in your proxy config.yaml. "
-        f"Relevant Issue: https://huntr.com/bounties/4001e1a2-7b7a-4776-a3ae-e6692ec3d997{allowlist_hint}",
+        f"Relevant Issue: https://huntr.com/bounties/4001e1a2-7b7a-4776-a3ae-e6692ec3d997{allowlist_hint}"
+        f"{own_credential_hint}",
     )
 
 
@@ -1020,6 +1070,7 @@ def _check_banned_params(
     opt_in_groups: Callable[[], _OptInGroups],
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
+    defer_credential_name_on_unknown_model: bool = False,
 ) -> None:
     """Raise ``ValueError`` if ``body`` carries a banned param without admin opt-in.
 
@@ -1055,6 +1106,12 @@ def _check_banned_params(
         if defer_s3_buckets and param in REQUEST_S3_BUCKET_PARAMS:
             continue
         if defer_model_checks:
+            continue
+        if (
+            defer_credential_name_on_unknown_model
+            and param == STORED_CREDENTIAL_PARAM
+            and _a_group_has_no_deployment(opt_in_groups().every, llm_router, opt_in_groups().team_id)
+        ):
             continue
         if all(
             _allow_model_level_clientside_configurable_parameters(
@@ -1226,6 +1283,7 @@ def is_request_body_safe(
     team_id: str | None = None,
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
+    defer_credential_name_on_unknown_model: bool = False,
 ) -> bool:
     """
     Check if the request body is safe.
@@ -1274,6 +1332,7 @@ def is_request_body_safe(
         opt_in_groups=opt_in_groups,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=defer_s3_buckets,
+        defer_credential_name_on_unknown_model=defer_credential_name_on_unknown_model,
     )
     for nested_key in _NESTED_CONFIG_KEYS:
         nested = _coerce_metadata_to_dict(request_body.get(nested_key))
@@ -1342,14 +1401,8 @@ def is_request_body_safe(
             _reject_url_valued_fallback_target(target)
     for user_config_params in _iter_user_config_litellm_params(request_body.get("user_config")):
         _reject_client_chosen_federation(user_config_params, manages_deployments=manages_deployments)
-        _check_banned_params(
-            _stored_credential_name_only(user_config_params),
-            general_settings,
-            llm_router,
-            manages_deployments=manages_deployments,
-            banned_params=(STORED_CREDENTIAL_PARAM,),
-            opt_in_groups=opt_in_groups,
-            defer_model_checks=defer_model_checks,
+        _reject_client_router_credential_name(
+            user_config_params, general_settings, llm_router, opt_in_groups, defer_model_checks=defer_model_checks
         )
     litellm_params: Final = _coerce_metadata_to_dict(request_body.get("litellm_params"))
     if litellm_params is not None:
@@ -1507,7 +1560,7 @@ def enforce_team_s3_bucket_allowlist(
 
 def reject_credential_name_the_served_model_does_not_take(
     fields: Mapping[str, object],
-    served_model: str,
+    served_models: tuple[str, ...],
     router_settings: Mapping[str, object],
     general_settings: Mapping[str, object],
     llm_router: Router | None,
@@ -1520,10 +1573,11 @@ def reject_credential_name_the_served_model_does_not_take(
     if STORED_CREDENTIAL_PARAM not in fields:
         return
     also_requested: Final = (
+        *served_models[1:],
         *request_fallback_model_names(fields),
-        *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
+        *settings_fallback_model_names(router_settings, served_models),
     )
-    opt_in_groups: Final = cache(lambda: _resolve_opt_in_groups(served_model, also_requested, llm_router, team_id))
+    opt_in_groups: Final = cache(lambda: _resolve_opt_in_groups(served_models[0], also_requested, llm_router, team_id))
     _check_banned_params(
         _stored_credential_name_only(fields),
         general_settings,
@@ -1533,6 +1587,37 @@ def reject_credential_name_the_served_model_does_not_take(
         banned_params=(STORED_CREDENTIAL_PARAM,),
         opt_in_groups=opt_in_groups,
     )
+
+
+_EVERY_MODEL_FALLBACK_KEY: Final = frozenset(("*",))
+
+
+def _fallback_target_lists(router_settings: Mapping[str, object], primaries: frozenset[str]) -> Iterator[object]:
+    for field in _FALLBACK_FIELDS:
+        for entry in _mappings_in(router_settings.get(field)):
+            for primary, targets in entry.items():
+                if primary in primaries:
+                    yield targets
+
+
+def _settings_fallback_hop(
+    frontier_and_reached: tuple[frozenset[str], frozenset[str]], router_settings: Mapping[str, object]
+) -> tuple[frozenset[str], frozenset[str]]:
+    frontier, reached = frontier_and_reached
+    targets: Final = chain.from_iterable(
+        _iter_fallback_targets(target_list, 0)
+        for target_list in _fallback_target_lists(router_settings, frontier | _EVERY_MODEL_FALLBACK_KEY)
+    )
+    next_hop: Final = frozenset(name for target in targets if (name := fallback_target_model_name(target))) - reached
+    return next_hop, reached | next_hop
+
+
+def settings_fallback_model_names(router_settings: Mapping[str, object], models: tuple[str, ...]) -> frozenset[str]:
+    """The groups a key's or team's router_settings fallbacks can reach from ``models``, chains included."""
+    start: Final = frozenset(models)
+    hops: Final = accumulate(repeat(router_settings), _settings_fallback_hop, initial=(start, start))
+    _, reached = next(hop for hop in hops if not hop[0])
+    return reached - start
 
 
 def query_fields_for_body_check(request: Request) -> Mapping[str, object]:
@@ -1597,6 +1682,7 @@ async def pre_db_read_auth_checks(
             route=route,
             defer_model_checks=defer_model_checks,
             defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+            defer_credential_name_on_unknown_model=True,
         )
 
     # Check 3. Check if IP address is allowed

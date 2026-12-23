@@ -3634,8 +3634,12 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
 )
 @pytest.mark.parametrize(
     "route, body_model",
-    [("/v1/chat/completions", {"model": "pinned"}), ("/v1beta/models/pinned:generateContent", {})],
-    ids=["model_in_body", "model_in_path"],
+    [
+        ("/v1/chat/completions", {"model": "pinned"}),
+        ("/v1beta/models/pinned:generateContent", {}),
+        ("/v1beta/models/pinned:generateContent", {"model": "also-pinned"}),
+    ],
+    ids=["model_in_body", "model_in_path", "model_in_path_beside_another_in_body"],
 )
 async def test_a_named_credential_follows_the_keys_own_rewrites_of_the_model(
     monkeypatch: pytest.MonkeyPatch,
@@ -3681,6 +3685,177 @@ async def test_a_named_credential_follows_the_keys_own_rewrites_of_the_model(
     if is_allowed:
         await user_api_key_auth(request=request, api_key="Bearer external-token")
         return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_settings, is_allowed",
+    [
+        ({"aliases": {"my-alias": "pinned"}}, True),
+        ({"router_settings": {"model_group_alias": {"my-alias": "pinned"}}}, True),
+        ({"aliases": {"my-alias": "unpinned"}}, False),
+        ({}, False),
+    ],
+    ids=["key_alias_to_the_pinned_model", "key_group_alias_to_the_pinned_model", "key_alias_to_an_unpinned_model", "no_alias"],
+)
+async def test_an_alias_name_passes_only_when_the_model_it_serves_uses_the_named_credential(
+    monkeypatch: pytest.MonkeyPatch, key_settings: Mapping[str, object], is_allowed: bool
+) -> None:
+    """An alias name has no deployment of its own, so the request is judged by the model the alias serves."""
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER, **key_settings)
+
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "pinned", "litellm_params": {"model": "openai/gpt-5.4-nano", "litellm_credential_name": "team-b-key"}},
+            {"model_name": "unpinned", "litellm_params": {"model": "openai/gpt-5.4-nano"}},
+        ]
+    )
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "llm_router": router,
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, value in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": route, "headers": [], "route": SimpleNamespace(path=route)},
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps({"model": "my-alias", "litellm_credential_name": "team-b-key"}).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_credential", [None, ""], ids=["null_body", "empty_body"])
+async def test_a_query_string_credential_name_hidden_behind_a_blank_body_one_is_refused(
+    monkeypatch: pytest.MonkeyPatch, body_credential: str | None
+) -> None:
+    """The vector store files list copies its query string over its data, so a blank body value must not
+    stand in for the credential the query string names."""
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    router: Final = litellm.Router(model_list=[{"model_name": "unpinned", "litellm_params": {"model": "openai/gpt-5.4-nano"}}])
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "llm_router": router,
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, value in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    route: Final = "/v1/vector_stores/vs-1/files"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": route,
+            "headers": [],
+            "query_string": b"litellm_credential_name=team-b-key&custom_llm_provider=openai",
+            "route": SimpleNamespace(path="/v1/vector_stores/{vector_store_id}/files"),
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps({"litellm_credential_name": body_credential}).encode(),
+            }
+        ),
+    )
+
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path, route_template, path_params",
+    [
+        ("/engines/unpinned/chat/completions", "/engines/{model:path}/chat/completions", {"model": "unpinned"}),
+        (
+            "/v1beta/models/unpinned:generateContent",
+            "/v1beta/models/{model_name:path}:generateContent",
+            {"model_name": "unpinned"},
+        ),
+    ],
+    ids=["engines", "generate_content"],
+)
+async def test_a_body_model_cannot_vouch_for_the_model_the_path_serves(
+    monkeypatch: pytest.MonkeyPatch, path: str, route_template: str, path_params: Mapping[str, str]
+) -> None:
+    """These routes serve the model their path names, so a body model whose deployment uses the named
+    credential must not let the name through to the path's model, which uses none."""
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "pinned", "litellm_params": {"model": "openai/gpt-5.4-nano", "litellm_credential_name": "team-b-key"}},
+            {"model_name": "unpinned", "litellm_params": {"model": "openai/gpt-5.4-nano"}},
+        ]
+    )
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "llm_router": router,
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, value in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    served_route: Final = next(
+        route for route in litellm.proxy.proxy_server.app.routes if getattr(route, "path", None) == route_template
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "headers": [],
+            "path_params": dict(path_params),
+            "route": served_route,
+            "endpoint": served_route.endpoint,
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps({"model": "pinned", "litellm_credential_name": "team-b-key"}).encode(),
+            }
+        ),
+    )
+
     with pytest.raises(ProxyException) as rejection:
         await user_api_key_auth(request=request, api_key="Bearer external-token")
     assert int(rejection.value.code) == 401
