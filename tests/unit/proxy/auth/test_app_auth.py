@@ -686,3 +686,40 @@ async def test_moving_app_changes_new_requests_and_preserves_the_inflight_group_
     )
     identity: Final = customer_hierarchy_ids_from_request({"litellm_params": stamped})
     assert identity is not None and identity.app_group_id == first.app_group_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("team_id", "allowed"), [("chat", False), ("search", True)])
+async def test_an_app_model_limit_reads_only_the_calling_teams_deployments(team_id: str, allowed: bool) -> None:
+    database: Final = AppDatabase()
+    store: Final = AppStore(database, NOW)
+    await seed_resources(database)
+    await store.put_definition(AppDefinition(resource_type=AppResourceType.TEAM))
+    app: Final = await store.create(AppCreate(resource_id=team_id, budget=Budget(allowed_models=["my-tag"])), "admin")
+    assert isinstance(app, App)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{owner}", "team_id": owner, "access_groups": [group]},
+            }
+            for owner, group in (("chat", "other-tag"), ("search", "my-tag"))
+        ]
+    )
+    resolution: Final = resolve_app_hierarchy(
+        None,
+        {"x-litellm-app": app.alias},
+        {},
+        cast("PrismaClient", SimpleNamespace(db=database)),  # cast-ok: in-memory Prisma edge
+        router,
+        "dup-name",
+        "/v1/chat/completions",
+        UserAPIKeyAuth(team_id=team_id),
+    )
+    if allowed:
+        assert (await resolution) is not None
+        return
+    with pytest.raises(ProxyException) as denied:
+        await resolution
+    assert int(denied.value.code) == 403

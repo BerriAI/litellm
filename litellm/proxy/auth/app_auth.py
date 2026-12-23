@@ -216,7 +216,7 @@ async def resolve_app_hierarchy(
 
     try:
         admitted: Final = await check_customer_hierarchy_access(
-            app_hierarchy, llm_router, request_model, route, metadata
+            app_hierarchy, llm_router, request_model, route, metadata, team_id=authenticated.team_id
         )
     except CustomerBudgetExceededError as error:
         raise CustomerBudgetExceededError(combined(error.customer_hierarchy.scopes), error) from error

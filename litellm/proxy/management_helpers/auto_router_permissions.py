@@ -290,7 +290,9 @@ async def authorize_auto_router_dependencies(
             )
         if objects is not None:
             if objects.organization is not None:
-                can_org_access_model(model=model, org_object=objects.organization, llm_router=llm_router)
+                can_org_access_model(
+                    model=model, org_object=objects.organization, llm_router=llm_router, team_id=team.team_id
+                )
             if objects.project is not None:
                 can_project_access_model(model=model, project_object=objects.project, llm_router=llm_router)
 

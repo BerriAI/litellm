@@ -3800,3 +3800,51 @@ async def test_master_key_impersonates_on_uncached_and_cached_requests(monkeypat
     second: Final = await authenticate()
     assert (first.user_id, first.impersonated_by) == (subject_id, "litellm_proxy_master_key")
     assert (second.user_id, second.impersonated_by) == (subject_id, "litellm_proxy_master_key")
+
+
+@pytest.mark.asyncio
+async def test_customer_header_model_limit_reads_only_the_calling_teams_deployments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.customer_member("customer-member-a"),
+        value=CustomerHierarchyAuth(
+            customer_member_id="customer-member-a",
+            scopes=(CustomerScopeAuth(key="customer_member", entity_id="customer-member-a", allowed_models=("my-tag",)),),
+        ),
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{owner}", "team_id": owner, "access_groups": [group]},
+            }
+            for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ]
+    )
+    monkeypatch.setattr(server, "prisma_client", MagicMock())
+    monkeypatch.setattr(server, "user_api_key_cache", cache)
+    monkeypatch.setattr(server, "spend_counter_store", FakeSpendCounters().store())
+    monkeypatch.setattr(server, "llm_router", router)
+    monkeypatch.setattr(server, "general_settings", {})
+    route: Final = "/v1/chat/completions"
+    request: Final = StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": ((b"x-litellm-customer-member-id", b"customer-member-a"),),
+        }
+    )
+    with pytest.raises(ProxyException) as denied:
+        await _authorize_authenticated_request(
+            UserAPIKeyAuth(token="team-x-key", team_id="team-x"),
+            request,
+            {"model": "dup-name", "messages": [{"role": "user", "content": "hi"}]},
+            route,
+            "team-x-key",
+        )
+    assert denied.value.type == ProxyErrorTypes.customer_model_access_denied

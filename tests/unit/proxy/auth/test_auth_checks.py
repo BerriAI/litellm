@@ -3214,3 +3214,58 @@ async def test_common_checks_enforces_key_max_budget_for_custom_auth_keys(
         assert (exc_info.value.current_cost, exc_info.value.max_budget) == (spend, max_budget)
     else:
         assert await run() is True
+
+
+def _two_teams_sharing_a_model_name() -> "litellm.Router":
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{team_id}", "team_id": team_id, "access_groups": [group]},
+            }
+            for team_id, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ]
+    )
+
+
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True), (None, True)])
+def test_end_user_model_limit_reads_only_the_calling_teams_deployments(team_id: str | None, allowed: bool) -> None:
+    from litellm.proxy.auth.auth_checks import can_customer_access_model
+
+    def check() -> Literal[True]:
+        return can_customer_access_model(
+            model="dup-name",
+            end_user_object=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["my-tag"]),
+            llm_router=_two_teams_sharing_a_model_name(),
+            valid_token=UserAPIKeyAuth(api_key="sk-caller", team_id=team_id),
+        )
+
+    if allowed:
+        assert check() is True
+        return
+    with pytest.raises(ProxyException) as denied:
+        check()
+    assert denied.value.code == "403"
+
+
+@pytest.mark.asyncio
+async def test_resolved_model_customer_limit_reads_only_the_calling_teams_deployments() -> None:
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
+
+    with pytest.raises(ProxyException) as denied:
+        await can_key_call_resolved_model(
+            model="dup-name",
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(
+                api_key="sk-caller",
+                team_id="team-x",
+                customer_hierarchy=CustomerHierarchyAuth(
+                    customer_member_id="customer-member",
+                    scopes=(CustomerScopeAuth(key="customer_member", entity_id="customer-member", allowed_models=("my-tag",)),),
+                ),
+            ),
+            llm_router=_two_teams_sharing_a_model_name(),
+        )
+    assert denied.value.type == "customer_model_access_denied"

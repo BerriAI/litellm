@@ -20761,3 +20761,37 @@ async def test_org_throughput_check_counts_the_updated_team_once(
 
     with nullcontext() if should_allow else pytest.raises(HTTPException, match="greater than organization TPM limit"):
         await _check_org_team_limits(org_table=org_table, data=request_data, prisma_client=prisma_client)
+
+
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True)])
+def test_moving_a_team_into_an_org_reads_only_that_teams_deployments(team_id: str, allowed: bool) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{owner}", "team_id": owner, "access_groups": [group]},
+            }
+            for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ]
+    )
+    team: Final = LiteLLM_TeamTable(team_id=team_id, models=["dup-name"])
+    organization: Final = LiteLLM_OrganizationTableWithMembers(
+        organization_id="org-my-tag",
+        budget_id="org-budget",
+        models=["my-tag"],
+        created_by="admin",
+        updated_by="admin",
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+
+    def move() -> bool:
+        return validate_team_org_change(team=team, organization=organization, llm_router=router, is_proxy_admin=True)
+
+    if allowed:
+        assert move() is True
+        return
+    with pytest.raises(ProxyException) as denied:
+        move()
+    assert denied.value.code == "403"

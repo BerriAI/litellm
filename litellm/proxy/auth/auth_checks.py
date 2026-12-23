@@ -5973,7 +5973,7 @@ async def _can_key_call_resolved_model(
 
     check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     if valid_token.customer_hierarchy is not None:
-        check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router)
+        check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router, valid_token.team_id)
     if not _key_inherits_team_models(valid_token):
         await can_key_call_model(
             model=model,
@@ -6094,16 +6094,15 @@ def can_org_access_model(
     org_object: LiteLLM_OrganizationTable | None,
     llm_router: Router | None,
     team_model_aliases: dict[str, str] | None = None,
+    team_id: str | None = None,
 ) -> Literal[True]:
-    """
-    Returns True if the team can access a specific model.
-
-    """
+    """Returns True if the org allows the model as served by `team_id`, the team acting under the org."""
     return can_object_call_model(
         model=model,
         llm_router=llm_router,
         models=org_object.models if org_object else [],
         team_model_aliases=team_model_aliases,
+        team_id=team_id,
         object_type="org",
     )
 
@@ -6294,6 +6293,7 @@ def _can_customer_scope_call_model(
             model=team_target,
             llm_router=llm_router,
             models=list(models),
+            team_id=team_id,
             key_model_aliases=key_model_aliases,
             object_type="customer",
         )

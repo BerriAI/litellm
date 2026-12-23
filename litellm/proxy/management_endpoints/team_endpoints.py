@@ -2581,6 +2581,7 @@ def validate_team_org_change(
                     model=model,
                     org_object=organization,
                     llm_router=llm_router,
+                    team_id=team.team_id,
                 )
 
     # Check if the team's budget is less than the org's max_budget

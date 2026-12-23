@@ -1247,3 +1247,33 @@ async def test_customer_window_floor_checks_reuse_main_cache_and_one_mget_per_re
     assert backend.redis == {counter.counter_key: 4.0 for counter in counters}
     assert len(backend.commands) == 2
     assert all(command.startswith("MGET ") for command in backend.commands)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True), (None, True)])
+async def test_customer_model_limit_reads_only_the_calling_teams_deployments(team_id: str | None, allowed: bool) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": f"dup-name-{owner}", "team_id": owner, "access_groups": [group]},
+            }
+            for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+        ]
+    )
+    resolution: Final = resolve_customer_hierarchy(
+        identity=CustomerRequestIdentity(customer_member_id="member-1"),
+        prisma_client=_Prisma(_MemberTable({"member-1": _row(template={"allowed_models": ["my-tag"]})})),  # pyright: ignore[reportArgumentType]  # test double
+        user_api_key_cache=UserApiKeyCache(),
+        llm_router=router,
+        request_model="dup-name",
+        route="/chat/completions",
+        team_id=team_id,
+    )
+    if allowed:
+        assert (await resolution) is not None
+        return
+    with pytest.raises(ProxyException) as denied:
+        await resolution
+    assert denied.value.code == "403"
