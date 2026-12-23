@@ -2380,6 +2380,7 @@ async def test_anthropic_post_retry_reserializes_mutated_body():
 
     provider_config = Mock()
     provider_config.max_retry_on_anthropic_messages_http_error = 2
+    provider_config.counted_anthropic_messages_http_error_retries = len
     provider_config.should_retry_anthropic_messages_on_http_error = Mock(return_value=True)
     provider_config.transform_anthropic_messages_request_on_http_error = _mutate
     # Re-sign returns no signed body (native anthropic path) -> must re-dump.

@@ -628,7 +628,9 @@ async fn send_recovering<'a>(
             return Err(failure.into());
         };
         let failed_attempt = send_attempt;
-        attempt += 1;
+        if takes_a_budgeted_attempt(&earlier_reasons, &retried.reasons) {
+            attempt += 1;
+        }
         recovered.push((failure.status, failure.text.clone()));
         earlier_reasons.extend(retried.reasons.iter().cloned());
         let trigger = recovery_trigger(&retried.reasons);
@@ -730,40 +732,63 @@ fn retry_context(
     }
 }
 
+/// The first retry that removes thinking stays out of the retry budget, since every later thinking error
+/// removes every thinking block, so thinking recovery never takes more of the budget than one retry.
+fn takes_a_budgeted_attempt(
+    earlier: &[litellm_host::interceptors::RetryReason],
+    reasons: &[litellm_host::interceptors::RetryReason],
+) -> bool {
+    let removes_thinking = |reasons: &[litellm_host::interceptors::RetryReason]| {
+        reasons.contains(&litellm_host::interceptors::RetryReason::ThinkingSignature)
+    };
+    !removes_thinking(reasons) || removes_thinking(earlier)
+}
+
 fn replayed_recoveries(
     config: &dyn BaseMessagesConfig,
     rebuilt: Value,
     recovered: &[(u16, String)],
     request: &ProviderCall,
 ) -> litellm_host::interceptors::RetriedRequest {
-    recovered.iter().zip(2..).fold(
-        litellm_host::interceptors::RetriedRequest {
-            reasons: Vec::new(),
-            body: rebuilt,
-            recovered_error: None,
-        },
-        |replayed, ((status, text), retried_attempt)| match config.retry_after_http_error(
+    let (replayed, _) = recovered.iter().fold(
+        (
+            litellm_host::interceptors::RetriedRequest {
+                reasons: Vec::new(),
+                body: rebuilt,
+                recovered_error: None,
+            },
+            1,
+        ),
+        |(replayed, attempt), (status, text)| match config.retry_after_http_error(
             *status,
             text,
             &replayed.body,
-            &retry_context(
-                request.transform_context,
-                retried_attempt,
-                &replayed.reasons,
-            ),
+            &retry_context(request.transform_context, attempt + 1, &replayed.reasons),
         ) {
-            Some(retried) => litellm_host::interceptors::RetriedRequest {
-                reasons: replayed
-                    .reasons
-                    .into_iter()
-                    .chain(retried.reasons)
-                    .collect(),
-                body: retried.body,
-                recovered_error: None,
-            },
-            None => replayed,
+            Some(retried) => {
+                let next_attempt = if takes_a_budgeted_attempt(&replayed.reasons, &retried.reasons)
+                {
+                    attempt + 1
+                } else {
+                    attempt
+                };
+                (
+                    litellm_host::interceptors::RetriedRequest {
+                        reasons: replayed
+                            .reasons
+                            .into_iter()
+                            .chain(retried.reasons)
+                            .collect(),
+                        body: retried.body,
+                        recovered_error: None,
+                    },
+                    next_attempt,
+                )
+            }
+            None => (replayed, attempt + 1),
         },
-    )
+    );
+    replayed
 }
 
 async fn send(

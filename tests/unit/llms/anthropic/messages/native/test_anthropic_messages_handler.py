@@ -939,17 +939,12 @@ def _anthropic_rejecting_the_first_bad_signature(request: httpx.Request) -> http
             id="the-blocks-after-a-rejected-one-survive",
         ),
         pytest.param(
-            [("bad", "good", "bad", "good"), (None, "good", "bad", "good"), (None, None, None, "good")],
-            id="each-rejection-also-removes-the-blocks-before-it",
+            [("bad", "good", "bad", "good"), (None, "good", "bad", "good"), (None, None, None, None)],
+            id="a-second-rejection-removes-every-block",
         ),
         pytest.param(
-            [
-                ("bad", "bad", "bad", "bad"),
-                (None, "bad", "bad", "bad"),
-                (None, None, "bad", "bad"),
-                (None, None, None, None),
-            ],
-            id="more-rejected-blocks-than-retries-clears-every-block-on-the-last-one",
+            [("bad", "bad", "bad", "bad"), (None, "bad", "bad", "bad"), (None, None, None, None)],
+            id="a-fully-damaged-history-takes-one-extra-call",
         ),
     ],
 )
@@ -1016,15 +1011,25 @@ def _tool_turn_after_signed_turns(*signatures: str | None, opener: dict[str, obj
     ]
 
 
+def _anthropic_rejecting_bad_signatures_then_a_tool_turn_without_thinking(request: httpx.Request) -> httpx.Response:
+    rejection: Final = _anthropic_rejecting_the_first_bad_signature(request)
+    body: Final = json.loads(request.content)
+    final_turn: Final = body["messages"][-2]["content"]
+    needs_leading_thinking: Final = "thinking" in body and final_turn[0]["type"] != "thinking"
+    if rejection.status_code == 200 and needs_leading_thinking:
+        return _anthropic_rejection(_MUST_START_WITH_THINKING_REJECTION)
+    return rejection
+
+
 @pytest.mark.asyncio
-async def test_the_last_retry_turns_thinking_off_when_it_strips_the_thinking_that_opens_the_tool_turn(
+async def test_a_tool_turn_that_loses_its_opening_thinking_to_a_second_rejection_falls_back_to_thinking_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     opener: Final = {"type": "thinking", "thinking": "Look up Paris.", "signature": "good"}
     with respx.mock(assert_all_called=True) as upstream:
         route: Final = upstream.post("http://gateway.test/v1/messages").mock(
-            side_effect=_anthropic_rejecting_the_first_bad_signature
+            side_effect=_anthropic_rejecting_bad_signatures_then_a_tool_turn_without_thinking
         )
         await python_messages.anthropic_messages(
             max_tokens=4096,
@@ -1039,8 +1044,45 @@ async def test_the_last_retry_turns_thinking_off_when_it_strips_the_thinking_tha
     assert [(body["messages"], body.get("thinking")) for body in sent] == [
         (_tool_turn_after_signed_turns("bad", "bad", "bad", opener=opener), _THINKING_ON),
         (_tool_turn_after_signed_turns(None, "bad", "bad", opener=opener), _THINKING_ON),
-        (_tool_turn_after_signed_turns(None, None, "bad", opener=opener), _THINKING_ON),
+        (_tool_turn_after_signed_turns(None, None, None, opener=None), _THINKING_ON),
         (_tool_turn_after_signed_turns(None, None, None, opener=None), None),
+    ]
+
+
+def _anthropic_rejecting_bad_signatures_then_strict_tools(request: httpx.Request) -> httpx.Response:
+    rejection: Final = _anthropic_rejecting_the_first_bad_signature(request)
+    tools: Final = json.loads(request.content).get("tools", [])
+    if rejection.status_code == 200 and any(tool.get("strict") for tool in tools):
+        return _anthropic_rejection(_STRICT_TOOLS_REJECTION)
+    return rejection
+
+
+@pytest.mark.asyncio
+async def test_rejected_thinking_blocks_leave_the_strict_tools_retry_its_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=_anthropic_rejecting_bad_signatures_then_strict_tools
+        )
+        await python_messages.anthropic_messages(
+            max_tokens=4096,
+            messages=_signed_history("bad", "bad", "bad", "good"),
+            model="anthropic/sonnet-prod",
+            api_base="http://gateway.test",
+            api_key="<API_KEY>",
+            thinking=_THINKING_ON,
+            tools=[_bash_tool(strict=True)],
+            drop_params=True,
+        )
+
+    sent: Final = [json.loads(call.request.content) for call in route.calls]
+    assert [(body["messages"], body.get("thinking"), body["tools"]) for body in sent] == [
+        (_signed_history("bad", "bad", "bad", "good"), _THINKING_ON, [_bash_tool(strict=True)]),
+        (_signed_history(None, "bad", "bad", "good"), _THINKING_ON, [_bash_tool(strict=True)]),
+        (_signed_history(None, None, None, None), _THINKING_ON, [_bash_tool(strict=True)]),
+        (_signed_history(None, None, None, None), _THINKING_ON, [_bash_tool(strict=False)]),
     ]
 
 

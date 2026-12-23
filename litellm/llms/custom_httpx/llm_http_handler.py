@@ -3108,7 +3108,8 @@ class BaseLLMHTTPHandler:
                     )
                     else None
                 )
-                hit_max_attempt = len(recovered_errors) + 1 == max_attempts
+                counted_retries = provider_config.counted_anthropic_messages_http_error_retries(recovered_errors)
+                hit_max_attempt = counted_retries + 1 == max_attempts
                 should_retry = provider_config.should_retry_anthropic_messages_on_http_error(
                     e=e,
                     litellm_params=litellm_params_dict,
@@ -3139,14 +3140,18 @@ class BaseLLMHTTPHandler:
                         provider_config.transform_anthropic_messages_request_on_http_error(
                             e=recovered_error,
                             request_data=request_body,
-                            final_retry=recovered_index + 2 == max_attempts,
+                            final_retry=provider_config.counted_anthropic_messages_http_error_retries(
+                                recovered_errors[:recovered_index]
+                            )
+                            + 2
+                            == max_attempts,
                             earlier_errors=recovered_errors[:recovered_index],
                         )
                 else:
                     provider_config.transform_anthropic_messages_request_on_http_error(
                         e=e,
                         request_data=request_body,
-                        final_retry=len(recovered_errors) + 2 == max_attempts,
+                        final_retry=counted_retries + 2 == max_attempts,
                         earlier_errors=recovered_errors,
                     )
                     recovered_errors = (*recovered_errors, e)

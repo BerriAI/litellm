@@ -202,6 +202,11 @@ class BaseAnthropicMessagesConfig(ABC):
         """
         return 4
 
+    def counted_anthropic_messages_http_error_retries(self, errors: Sequence[httpx.HTTPStatusError]) -> int:
+        from litellm.llms.anthropic.common_utils import counted_thinking_retries
+
+        return counted_thinking_retries(tuple(error.response.text for error in errors))
+
     def should_retry_anthropic_messages_on_http_error(
         self,
         e: httpx.HTTPStatusError,
@@ -213,11 +218,12 @@ class BaseAnthropicMessagesConfig(ABC):
         """
         When True, async_anthropic_messages_handler will transform the request body
         and issue one more attempt (bounded by max_retry_on_anthropic_messages_http_error).
-        A binding-mismatch 400 is never retried, so the caller sees it and drops its own stale thinking.
+        A binding-mismatch 400 goes back to the caller, so it drops its own stale thinking, unless it
+        follows LiteLLM's own removal of a rejected block in ``earlier_errors``.
         A final turn that must open with thinking is retried only when LiteLLM removed the
         thinking that opened that turn of ``caller_messages``, by the unsigned strip before
         sending or by a retry for one of ``earlier_errors``, since otherwise the caller sent
-        it that way. A binding mismatch is retried only after such a retry too.
+        it that way.
         """
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_missing_leading_thinking_error,
@@ -280,11 +286,10 @@ class BaseAnthropicMessagesConfig(ABC):
         earlier_errors: Sequence[httpx.HTTPStatusError] = (),
     ) -> dict[str, object]:
         """
-        Mutates request_data in place when retrying after a recoverable HTTP error. The final retry removes
-        every thinking block, since a history with more invalid blocks than retries would otherwise end in a 400,
-        and also turns thinking off when that removes the thinking the final turn opens with, since no retry is
-        left for a provider that requires it. A binding mismatch after an earlier retry removed a rejected block also
-        removes every thinking block.
+        Mutates request_data in place when retrying after a recoverable HTTP error. The first rejected thinking block
+        goes with the blocks before it, and a thinking error after that, or on the final retry, removes every thinking
+        block, as a single retry used to. The final retry also turns thinking off when that removes the thinking the
+        final turn opens with, since no retry is left for a provider that requires it.
         """
         from litellm.llms.anthropic.common_utils import (
             drop_clear_thinking_edits,
@@ -297,12 +302,14 @@ class BaseAnthropicMessagesConfig(ABC):
             messages_with_renamed_tool_use_ids,
             messages_without_invalid_thinking_blocks,
             strip_thinking_blocks_from_anthropic_messages_request_dict,
+            stripped_thinking_after,
             tools_without_strict,
             warn_claude_strict_tools_dropped,
         )
 
+        earlier_texts: Final = tuple(earlier.response.text for earlier in earlier_errors)
         unbound_by_the_strip: Final = e.response.status_code == 400 and is_binding_mismatch_after_a_thinking_strip(
-            e.response.text, (earlier.response.text for earlier in earlier_errors)
+            e.response.text, earlier_texts
         )
         rejected_thinking: Final = unbound_by_the_strip or (
             e.response.status_code == 400 and is_anthropic_thinking_strip_error(e.response.text)
@@ -315,7 +322,9 @@ class BaseAnthropicMessagesConfig(ABC):
             strip_thinking_blocks_from_anthropic_messages_request_dict(request_data)
         without_bad_thinking: Final = (
             messages_without_invalid_thinking_blocks(
-                request_data.get("messages"), e.response.text, every_block=final_retry or unbound_by_the_strip
+                request_data.get("messages"),
+                e.response.text,
+                every_block=final_retry or stripped_thinking_after(earlier_texts),
             )
             if rejected_thinking and not turns_thinking_off
             else None

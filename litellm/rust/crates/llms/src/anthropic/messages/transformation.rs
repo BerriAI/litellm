@@ -350,7 +350,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         strip_invalid_thinking_blocks_from_anthropic_messages_request(
             request_body,
             error_text,
-            final_retry || unbound_by_the_strip,
+            final_retry || thinking_stripped_by_an_earlier_retry,
         )
     } else {
         request_body
@@ -2773,5 +2773,55 @@ mod tests {
             .map(|case| case["name"].as_str().unwrap())
             .collect();
         assert_eq!(mismatched, Vec::<&str>::new());
+    }
+
+    fn thinking_then_tool_turn(thinking: bool) -> Value {
+        let opened = |signature: &str, rest: Value| -> Value {
+            let opener = thinking
+                .then(|| json!({"type": "thinking", "thinking": "plan", "signature": signature}));
+            Value::Array(opener.into_iter().chain([rest]).collect())
+        };
+        let greeting = opened("first", json!({"type": "text", "text": "Hi!"}));
+        let tool_call = opened(
+            "second",
+            json!({"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}),
+        );
+        json!([
+            {"role": "user", "content": "Say hi."},
+            {"role": "assistant", "content": greeting},
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "content": tool_call},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C"}]}
+        ])
+    }
+
+    #[rstest]
+    #[case::the_final_retry_turns_thinking_off(true, false, None)]
+    #[case::a_later_retry_keeps_it(false, true, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
+    fn a_retry_that_clears_the_thinking_opening_the_tool_turn_turns_thinking_off_only_when_it_is_the_last(
+        #[case] final_retry: bool,
+        #[case] thinking_stripped_by_an_earlier_retry: bool,
+        #[case] thinking_after: Option<Value>,
+    ) {
+        let body = json!({
+            "thinking": {"type": "enabled", "budget_tokens": 2048},
+            "messages": thinking_then_tool_turn(true),
+        });
+
+        let retried = transform_anthropic_messages_request_on_http_error(
+            400,
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+            body,
+            final_retry,
+            thinking_stripped_by_an_earlier_retry,
+        );
+
+        assert_eq!(
+            (
+                retried.body["messages"].clone(),
+                retried.body.get("thinking").cloned()
+            ),
+            (thinking_then_tool_turn(false), thinking_after)
+        );
     }
 }

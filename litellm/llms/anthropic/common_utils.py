@@ -2641,6 +2641,18 @@ def stripped_thinking_after(earlier_error_texts: Iterable[str]) -> bool:
     return any(is_anthropic_thinking_strip_error(earlier) for earlier in earlier_error_texts)
 
 
+def counted_thinking_retries(error_texts: Sequence[str]) -> int:
+    """
+    The first retry that removes thinking stays out of the retry budget, since every later thinking error removes
+    every thinking block, so thinking recovery never takes more of the budget than the one retry it used to.
+    """
+    removed_thinking: Final = any(
+        is_anthropic_thinking_strip_error(text) or is_anthropic_missing_leading_thinking_error(text)
+        for text in error_texts
+    )
+    return len(error_texts) - 1 if removed_thinking else len(error_texts)
+
+
 def is_binding_mismatch_after_a_thinking_strip(error_text: str, earlier_error_texts: Iterable[str]) -> bool:
     """
     A binding mismatch that follows LiteLLM's own removal of a rejected block, such as a history whose system prompt

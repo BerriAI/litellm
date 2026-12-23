@@ -633,12 +633,12 @@ fn tool_turn_after_signed_turns(signed: [bool; 3], opener: Option<Value>) -> Val
 
 #[rstest]
 #[case::a_middle_block(&[3], &[[true; 4], [false, false, true, true]])]
-#[case::more_rejected_blocks_than_retries(
-    &[1, 3, 5],
-    &[[true; 4], [false, true, true, true], [false, false, true, true], [false; 4]]
+#[case::a_second_rejection_removes_every_block(
+    &[1, 3],
+    &[[true; 4], [false, true, true, true], [false; 4]]
 )]
 #[tokio::test]
-async fn each_retry_removes_the_rejected_block_and_every_earlier_one_and_keeps_thinking(
+async fn a_rejected_block_goes_with_the_blocks_before_it_and_a_second_rejection_clears_them_all(
     call: MessagesCall,
     #[case] rejected_messages: &[usize],
     #[case] sent_histories: &[[bool; 4]],
@@ -727,13 +727,13 @@ async fn a_binding_mismatch_after_a_removed_block_removes_every_thinking_block_a
 
 #[rstest]
 #[tokio::test]
-async fn the_last_retry_turns_thinking_off_when_it_strips_the_thinking_that_opens_the_tool_turn(
+async fn a_tool_turn_that_loses_its_opening_thinking_to_a_second_rejection_falls_back_to_thinking_off(
     call: MessagesCall,
     #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
 ) {
     let opener = json!({"type": "thinking", "thinking": "Look up Paris.", "signature": "good"});
     let upstream = upstream(
-        [1, 3, 5]
+        [1, 3]
             .iter()
             .map(|index| {
                 rejection(
@@ -741,7 +741,7 @@ async fn the_last_retry_turns_thinking_off_when_it_strips_the_thinking_that_open
                     &format!("messages.{index}.content.0: Invalid `signature` in `thinking` block"),
                 )
             })
-            .chain([message_response()]),
+            .chain([rejection(400, MUST_START_WITH_THINKING), message_response()]),
     )
     .await;
     let host = RecordingCall::<Messages>::new(route(thinking_on(
@@ -768,14 +768,68 @@ async fn the_last_retry_turns_thinking_off_when_it_strips_the_thinking_that_open
                 Some(enabled())
             ),
             (
-                tool_turn_after_signed_turns([false, true, true], Some(opener.clone())),
+                tool_turn_after_signed_turns([false, true, true], Some(opener)),
                 Some(enabled())
             ),
             (
-                tool_turn_after_signed_turns([false, false, true], Some(opener)),
+                tool_turn_after_signed_turns([false; 3], None),
                 Some(enabled())
             ),
             (tool_turn_after_signed_turns([false; 3], None), None),
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn rejected_thinking_blocks_leave_the_strict_tools_retry_its_attempt(call: MessagesCall) {
+    let upstream = upstream([
+        rejection(
+            400,
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+        ),
+        rejection(
+            400,
+            "messages.3.content.0: Invalid `signature` in `thinking` block",
+        ),
+        rejection(400, STRICT_REJECTION),
+        message_response(),
+    ])
+    .await;
+    let strict_tool = json!({"name": "a", "input_schema": {"type": "object"}, "strict": true});
+    let host = RecordingCall::<Messages>::new(with_fields(
+        strict_tools(call, upstream.uri(), false, true),
+        json!({
+            "max_tokens": 4096,
+            "thinking": enabled(),
+            "messages": signed_history([true; 4]),
+            "tools": [strict_tool],
+        }),
+    ));
+
+    execute(&host)
+        .await
+        .expect("the strict tools retry still has its attempt");
+
+    let sent: Vec<(Value, Value)> = received(&upstream)
+        .await
+        .iter()
+        .map(|request| {
+            let body = request.json();
+            (body["messages"].clone(), body["tools"].clone())
+        })
+        .collect();
+    let without_strict = json!([{"name": "a", "input_schema": {"type": "object"}}]);
+    assert_eq!(
+        sent,
+        vec![
+            (signed_history([true; 4]), json!([strict_tool])),
+            (
+                signed_history([false, true, true, true]),
+                json!([strict_tool])
+            ),
+            (signed_history([false; 4]), json!([strict_tool])),
+            (signed_history([false; 4]), without_strict),
         ]
     );
 }

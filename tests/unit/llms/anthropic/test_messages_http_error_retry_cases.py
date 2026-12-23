@@ -347,3 +347,54 @@ def test_the_tool_use_id_retry_matches_the_shared_cases(
     assert transformed == (
         {**body, "messages": list(TOOL_USE_ID_RETRY["renamed_messages"])} if case["retried"] else body
     )
+
+
+def _signature_rejection(message_index: int) -> httpx.HTTPStatusError:
+    request: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    return httpx.HTTPStatusError(
+        "rejected",
+        request=request,
+        response=httpx.Response(
+            400, text=f"messages.{message_index}.content.0: Invalid `signature` in `thinking` block", request=request
+        ),
+    )
+
+
+def _thinking_then_tool_turn(thinking: bool) -> list[dict[str, object]]:
+    def opened(signature: str) -> list[dict[str, object]]:
+        return [{"type": "thinking", "thinking": "plan", "signature": signature}] if thinking else []
+
+    return [
+        {"role": "user", "content": "Say hi."},
+        {"role": "assistant", "content": [*opened("first"), {"type": "text", "text": "Hi!"}]},
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": [*opened("second"), {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18 C"}]},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("final_retry", "earlier_errors", "thinking_after"),
+    [
+        pytest.param(True, (), None, id="the-final-retry-turns-thinking-off"),
+        pytest.param(
+            False, (_signature_rejection(1),), {"type": "enabled", "budget_tokens": 2048}, id="a-later-retry-keeps-it"
+        ),
+    ],
+)
+def test_a_retry_that_clears_the_thinking_opening_the_tool_turn_turns_thinking_off_only_when_it_is_the_last(
+    final_retry: bool, earlier_errors: tuple[httpx.HTTPStatusError, ...], thinking_after: Mapping[str, object] | None
+) -> None:
+    body: Final = {"thinking": {"type": "enabled", "budget_tokens": 2048}, "messages": _thinking_then_tool_turn(True)}
+
+    transformed: Final = AnthropicMessagesConfig().transform_anthropic_messages_request_on_http_error(
+        e=_signature_rejection(1),
+        request_data=copy.deepcopy(body),
+        final_retry=final_retry,
+        earlier_errors=earlier_errors,
+    )
+
+    assert (transformed["messages"], transformed.get("thinking")) == (_thinking_then_tool_turn(False), thinking_after)
