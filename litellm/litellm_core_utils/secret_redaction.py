@@ -19,7 +19,9 @@ _MINIMUM_TOKEN_LENGTH: Final = min(MINIMUM_CUSTOM_KEY_LENGTH, len("xoxb-") + 10)
 
 _PEM_PRIVATE_KEY_BLOCK: Final = r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----"
 
-_AWS_ACCESS_KEY_ID: Final = r"(?:AKIA|ASIA)[0-9A-Z]{16}"
+_AWS_ACCESS_KEY_ID: Final = (
+    r"(?-i:(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4}))(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))"
+)
 _SIGV4_LINE_BREAK: Final = r"(?:\n|\\{1,2}n)"
 _SIGV4_SIGNED_HEADERS: Final = r"[a-z0-9-]+(?:;[a-z0-9-]+)*"
 _SIGV4_HASHED_PAYLOAD: Final = r"(?:[0-9a-f]{64}|UNSIGNED-PAYLOAD|STREAMING-[A-Z0-9-]+)"

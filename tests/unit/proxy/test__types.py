@@ -848,3 +848,18 @@ def test_a_proxy_exception_keeps_the_aws_signing_details_out_of_what_it_reports(
     assert all(message.startswith("An error occurred (InvalidSignatureException)") for message in reported)
     assert all("should have been\nREDACTED" in message for message in reported)
     assert not [message for message in reported if session_token in message or canonical_request in message]
+
+
+@pytest.mark.parametrize(
+    "message",
+    (
+        "Invalid model name passed in model=asiapacificsalesassistant",
+        "End user AsiaPacificCustomer12345 is over budget",
+        "No deployment for team_alias=eastasiaproductiondeployment",
+        "Key alias 'akiainternalanalyticsbot' already exists",
+    ),
+)
+def test_a_proxy_exception_reports_a_name_holding_asia_or_akia_as_written(message: str) -> None:
+    error: Final = ProxyException(message=message, type="None", param="None", code=400)
+
+    assert (error.message, str(error), error.to_dict()["message"]) == (message, message, message)

@@ -454,6 +454,86 @@ def test_disabling_redaction_leaves_an_aws_error_as_aws_sent_it() -> None:
     assert redact_aws_sigv4_echoes_in_body(echoed.encode()) == b"<Code>InvalidToken</Code>REDACTED"
 
 
+_ACCESS_KEY_ID: Final = "AKIAIOSFODNN7EXAMPLE"
+
+
+def _redacted_as_a_body(text: str) -> str:
+    return redact_aws_sigv4_echoes_in_body(text.encode()).decode()
+
+
+_ACCESS_KEY_ID_REDACTORS: Final = (
+    pytest.param(redact_aws_sigv4_echoes, False, id="aws_error_paths"),
+    pytest.param(_redacted_as_a_body, False, id="aws_error_bodies"),
+    pytest.param(redact_string, False, id="redact_string-python"),
+    pytest.param(redact_string, True, id="redact_string-rust"),
+    pytest.param(redact_internal_details_from_client_message, False, id="client_message-python"),
+    pytest.param(redact_internal_details_from_client_message, True, id="client_message-rust"),
+)
+
+
+@pytest.mark.parametrize(("redact", "native"), _ACCESS_KEY_ID_REDACTORS)
+@pytest.mark.parametrize(
+    "message",
+    (
+        "model=asiapacificsalesassistant",
+        "End user AsiaPacificCustomer12345",
+        "team_alias=eastasiaproductiondeployment",
+        "Key alias 'akiainternalanalyticsbot'",
+        _ACCESS_KEY_ID.lower(),
+        f"x{_ACCESS_KEY_ID}",
+        f"1{_ACCESS_KEY_ID}",
+        f"{_ACCESS_KEY_ID}x",
+        f"{_ACCESS_KEY_ID}1",
+    ),
+    ids=(
+        "model_name",
+        "end_user",
+        "team_alias",
+        "key_alias",
+        "lowercase_key_id_shape",
+        "after_a_letter",
+        "after_a_digit",
+        "before_a_letter",
+        "before_a_digit",
+    ),
+)
+def test_a_name_that_only_holds_an_access_key_id_prefix_is_kept(
+    monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, message: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact(message) == message
+
+
+@pytest.mark.parametrize(("redact", "native"), _ACCESS_KEY_ID_REDACTORS)
+@pytest.mark.parametrize(
+    "echoed, expected",
+    (
+        (
+            f"Credential={_ACCESS_KEY_ID}/20261222/us-west-2/bedrock/aws4_request, SignedHeaders=host",
+            "Credential=REDACTED/20261222/us-west-2/bedrock/aws4_request, SignedHeaders=host",
+        ),
+        (
+            f"<AWSAccessKeyId>{_ACCESS_KEY_ID}</AWSAccessKeyId><RequestId>R1</RequestId>",
+            "<AWSAccessKeyId>REDACTED</AWSAccessKeyId><RequestId>R1</RequestId>",
+        ),
+        (
+            f'{{\\"AWSAccessKeyId\\":\\"{_ACCESS_KEY_ID}\\"}}',
+            '{\\"AWSAccessKeyId\\":\\"REDACTED\\"}',
+        ),
+        (f"Credential\\n{_ACCESS_KEY_ID}\\n20261222", "Credential\\nREDACTED\\n20261222"),
+        (f"\\u003e{_ACCESS_KEY_ID}\\u003c", "\\u003eREDACTED\\u003c"),
+    ),
+    ids=("credential_scope", "s3_xml", "escaped_json_quotes", "escaped_newlines", "unicode_escapes"),
+)
+def test_an_echoed_access_key_id_is_redacted(
+    monkeypatch: pytest.MonkeyPatch, redact: Callable[[str], str], native: bool, echoed: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact(echoed) == expected
+
+
 @pytest.mark.parametrize(
     "connection_string",
     [

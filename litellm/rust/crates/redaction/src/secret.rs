@@ -48,7 +48,13 @@ fn secret_patterns(minimum_custom_key_length: usize) -> Vec<(Cow<'static, str>, 
         plain(r"-----BEGIN[A-Z \-]*PRIVATE KEY-----[\s\S]*?-----END[A-Z \-]*PRIVATE KEY-----"),
         plain(r"\bya29\.[A-Za-z0-9_.~+/-]+"),
         plain(r#"(?:client_secret|azure_password|azure_username)\s+[^\s,'"})\]{}>]+"#),
-        plain(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+        (
+            Cow::Borrowed(concat!(
+                r"(?-i:(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4}))",
+                r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9]))",
+            )),
+            Shape::Around(&["AKIA", "ASIA"]),
+        ),
         (
             Cow::Borrowed(concat!(
                 r#"(?:(?<=x-amz-security-token[:=])|(?<=x-amz-security-token: )|"#,
@@ -539,6 +545,47 @@ mod tests {
     #[case::url_credentials("postgres://user:pass@host/db", "postgres://REDACTED@host/db")]
     #[case::case_insensitive("BEARER ABCDEFGHIJKLMNOP", "REDACTED")]
     #[case::aws_key("AKIAABCDEFGHIJKLMNOP", "REDACTED")]
+    #[case::aws_key_in_a_credential_scope(
+        "Credential=AKIAIOSFODNN7EXAMPLE/20261222/us-west-2/bedrock/aws4_request, SignedHeaders=host",
+        "Credential=REDACTED/20261222/us-west-2/bedrock/aws4_request, SignedHeaders=host"
+    )]
+    #[case::aws_key_in_s3_xml(
+        "<AWSAccessKeyId>ASIAIOSFODNN7EXAMPLE</AWSAccessKeyId>",
+        "<AWSAccessKeyId>REDACTED</AWSAccessKeyId>"
+    )]
+    #[case::aws_key_in_escaped_quotes(
+        r#"{\"AWSAccessKeyId\":\"AKIAIOSFODNN7EXAMPLE\"}"#,
+        r#"{\"AWSAccessKeyId\":\"REDACTED\"}"#
+    )]
+    #[case::aws_key_between_escaped_newlines(
+        r"Credential\nAKIAIOSFODNN7EXAMPLE\n20261222",
+        r"Credential\nREDACTED\n20261222"
+    )]
+    #[case::aws_key_after_a_unicode_escape(
+        r"\u003eAKIAIOSFODNN7EXAMPLE\u003c",
+        r"\u003eREDACTED\u003c"
+    )]
+    #[case::model_name_holding_asia(
+        "model=asiapacificsalesassistant",
+        "model=asiapacificsalesassistant"
+    )]
+    #[case::end_user_holding_asia(
+        "End user AsiaPacificCustomer12345",
+        "End user AsiaPacificCustomer12345"
+    )]
+    #[case::team_alias_holding_asia(
+        "team_alias=eastasiaproductiondeployment",
+        "team_alias=eastasiaproductiondeployment"
+    )]
+    #[case::key_alias_holding_akia(
+        "Key alias 'akiainternalanalyticsbot'",
+        "Key alias 'akiainternalanalyticsbot'"
+    )]
+    #[case::lowercase_key_id_shape("akiaiosfodnn7example", "akiaiosfodnn7example")]
+    #[case::key_id_shape_after_a_letter("xAKIAIOSFODNN7EXAMPLE", "xAKIAIOSFODNN7EXAMPLE")]
+    #[case::key_id_shape_after_a_digit("1AKIAIOSFODNN7EXAMPLE", "1AKIAIOSFODNN7EXAMPLE")]
+    #[case::key_id_shape_before_a_letter("AKIAIOSFODNN7EXAMPLEx", "AKIAIOSFODNN7EXAMPLEx")]
+    #[case::key_id_shape_before_a_digit("AKIAIOSFODNN7EXAMPLE1", "AKIAIOSFODNN7EXAMPLE1")]
     #[case::sas_signature("https://x.blob/a?sv=1&sig=abc%2B=", "https://x.blob/a?sv=1&REDACTED")]
     #[case::aws_session_token_header(
         r"host:bedrock-runtime.us-west-2.amazonaws.com\nx-amz-security-token:FwoGZXIvYXdz/token+value==\n\nhost;x-amz-security-token",
@@ -699,6 +746,11 @@ mod tests {
         "bearer\t",
         "AKIA",
         "ASIA",
+        "akia",
+        "Asia",
+        "\\n",
+        "\\u003e",
+        "\\\"",
         "ya29.",
         "eyJ",
         "abc.def",
