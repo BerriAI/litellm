@@ -109,11 +109,11 @@ class _OnTransaction:
 
 @dataclass(frozen=True, slots=True)
 class PermissionHolder:
-    """A row that links a permission row. ``permission_id`` is the link when the edit was planned."""
+    """A row that links a permission row. ``id`` is None until that row exists."""
 
     kind: Literal["key"]
-    id: str | None
-    permission_id: str | None
+    id: str | None = None
+    permission_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

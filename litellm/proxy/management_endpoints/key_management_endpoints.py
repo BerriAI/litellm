@@ -2135,21 +2135,15 @@ async def _common_key_generation_helper(
             prisma_client,
             data,
             as_str_mapping(_as_object_dict(data_json).get("object_permission")) or {},
-            grants,
             grant_budget,
-            team_table,
-            owner_role=(
-                await _stored_user_role(prisma_client, data.user_id)
-                if data.team_id is None and litellm.personal_key_model_access_from_teams
-                else None
-            ),
+            caller=user_api_key_dict,
         )
         if grants
         else None
     )
     if grants_writer is not None:
         data_json.pop("object_permission", None)
-        data_json["object_permission_id"] = grants_writer.permission.object_permission_id
+        data_json["object_permission_id"] = grants_writer.permission.write.object_permission_id
         data_json["access_group_ids"] = list(grants_writer.groups)
     should_create_object_permission: Final = prisma_client is not None and isinstance(
         data_json.get("object_permission"), dict

@@ -130,6 +130,23 @@ def test_each_key_selects_its_own_machine_on_the_interactive_server(
             assert _upstream_client(peer, issuer) == expected
 
 
+def test_a_key_keeps_its_account_when_another_permission_field_changes(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer],
+) -> None:
+    gateway, peer, issuer = tickets
+    with gateway.scenario() as scenario:
+        key: Final = scenario.key(object_permission=_permission(_SERVER, "Reader"))
+        updated: Final = gateway.request(
+            "POST", "/key/update", {"key": key, "object_permission": {"vector_stores": ["added-later"]}}
+        )
+        assert updated.status_code == 200, updated.text
+        assert _saved_grant(gateway, key) == [{"mcp_auth_profiles": {_SERVER: "Reader"}, "soft_budget": None}]
+        peer.drain()
+        response: Final = call_tool(gateway, key, _SERVER, "tickets-add", {"a": 2, "b": 3})
+        assert response.status_code == 200, response.text
+        assert _upstream_client(peer, issuer) == "reader"
+
+
 @pytest.mark.parametrize("grants", [{}, {"mcp_auth_profiles": None}, {"mcp_auth_profiles": {}}])
 def test_unpinned_keys_keep_the_original_identity_and_soft_budget(
     tickets: tuple[Gateway, McpPeer, AuthorizationServer], grants: dict[str, JsonValue]
@@ -205,13 +222,11 @@ def test_strict_scope_blocks_an_open_server_grant_outside_the_team_list(
     with owned_proxy(gateway, tmp_path, _ENV, config=config, workers=2, state=OwnedState.PRIVATE) as strict:
         with strict.scenario() as scenario:
             team: Final = scenario.team(object_permission={"mcp_servers": [_SERVER]})
-            before: Final = _row_counts(strict)
-            response: Final = strict.request(
-                "POST", "/key/generate", {"team_id": team, "object_permission": _permission(_PLAIN, "default")}
-            )
-            assert response.status_code == 400, response.text
-            assert "accessible config server ID" in response.text
-            assert _row_counts(strict) == before
+            key: Final = scenario.key(team_id=team, object_permission=_permission(_PLAIN, "default"))
+            peer.drain()
+            response: Final = call_tool(strict, key, _PLAIN, "archive-add", {"a": 2, "b": 3})
+            assert response.status_code == 403, response.text
+            assert not tool_calls(peer.drain())
 
 
 @pytest.fixture(scope="module")
@@ -256,13 +271,9 @@ def test_profile_grant_respects_inherited_scope(inherited_scope: Gateway, person
                 database_url=gateway.database_url,
             )
             scenario.team(team_id="default-team", organization_id="org")
-        before: Final = _row_counts(gateway)
-        result: Final = gateway.request(
-            "POST", "/key/generate", {**fields, "object_permission": _permission(_PLAIN, "default")}
-        )
-        assert result.status_code == 400, result.status_code
-        assert "accessible config server ID" in result.text
-        assert _row_counts(gateway) == before
+        outside: Final = scenario.key(**fields, object_permission=_permission(_PLAIN, "default"))
+        refused: Final = call_tool(gateway, outside, _PLAIN, "archive-add", {"a": 2, "b": 3})
+        assert refused.status_code == 403, refused.text
         key: Final = scenario.key(**fields, object_permission=_permission(_SERVER, "default"))
         response: Final = call_tool(gateway, key, _SERVER, "tickets-add", {"a": 2, "b": 3})
         assert response.status_code == 200, response.text
