@@ -177,7 +177,7 @@ def _entry_guardrail_names(entry: object) -> frozenset[str]:
         return frozenset()
 
 
-def _listed_guardrail_names(bucket: object) -> frozenset[str]:
+def listed_guardrail_names(bucket: object) -> frozenset[str]:
     try:
         entries: Final = _STRING_KEYED.validate_python(bucket).get("guardrails")
     except ValidationError:
@@ -194,7 +194,7 @@ def _unregistered_metadata_guardrails(metadata: object, loaded: frozenset[str]) 
         entries: Final = _STRING_KEYED.validate_python(metadata).get("guardrails")
         toggles: Final = _STRING_KEYED.validate_python(entries, strict=True)
     except ValidationError:
-        return _listed_guardrail_names(metadata) - loaded
+        return listed_guardrail_names(metadata) - loaded
     return frozenset(
         name
         for name in toggles.keys() - loaded
@@ -207,7 +207,7 @@ def reject_unregistered_request_guardrails(
 ) -> None:
     loaded: Final = loaded_guardrail_names()
     unregistered: Final = (
-        ((_listed_guardrail_names(data) | _listed_guardrail_names(data.get("litellm_metadata"))) - loaded)
+        ((listed_guardrail_names(data) | listed_guardrail_names(data.get("litellm_metadata"))) - loaded)
         | _unregistered_metadata_guardrails(data.get("metadata"), loaded)
         | frozenset(name for name in pipeline_names if PipelineExecutor.find_guardrail_callback(name) is None)
     )

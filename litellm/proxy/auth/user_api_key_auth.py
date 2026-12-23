@@ -3874,6 +3874,7 @@ async def _authorize_authenticated_request_checks(
                 request=request,
                 llm_model_list=llm_model_list,
                 llm_router=llm_router,
+                team_aliases_grant_access=not key_check_required,
             )
 
         store: Final = AgentIdentityStore.from_client(prisma_client) if prisma_client is not None else None
@@ -4428,6 +4429,7 @@ async def enforce_key_and_fallback_model_access(
     request: Request | None,
     llm_model_list: Sequence[object] | None,
     llm_router: litellm.Router | None,
+    team_aliases_grant_access: bool = False,
 ) -> None:
     """
     Key-level model allowlist and client fallbacks (same as standard auth).
@@ -4452,6 +4454,7 @@ async def enforce_key_and_fallback_model_access(
                 llm_model_list=llm_model_list,
                 valid_token=valid_token,
                 llm_router=llm_router,
+                team_aliases_grant_access=team_aliases_grant_access,
             )
 
         fallback_names: Final = tuple(
@@ -4466,6 +4469,7 @@ async def enforce_key_and_fallback_model_access(
                 llm_model_list=llm_model_list,
                 valid_token=valid_token,
                 llm_router=llm_router,
+                team_aliases_grant_access=team_aliases_grant_access,
             )
             await is_valid_fallback_model(
                 model=_name,

@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from openai import OpenAIError
 from pydantic import ConfigDict
 
+from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -91,6 +92,10 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
     }
 
 
+def _without_tag_routing(metadata: dict[str, object]) -> dict[str, object]:  # mutable-ok: router mutates it
+    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: ()} if "tags" in metadata else metadata
+
+
 def router_embedder(
     router: Router,
     embedding_model: str,
@@ -107,7 +112,7 @@ def router_embedder(
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
-            "metadata": embedding_spend_metadata(user_api_key_dict),
+            "metadata": _without_tag_routing(embedding_spend_metadata(user_api_key_dict)),
         }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(
