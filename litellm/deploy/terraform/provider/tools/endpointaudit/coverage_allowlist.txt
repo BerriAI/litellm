@@ -88,6 +88,7 @@ GET /user/available_users
 
 # Imperative one-shot operations: bulk edits, rotation, health probes, test hooks,
 # migrations, and approval workflows; procedural, not declarative state
+GET /budget/applied/migration
 GET /cache/ping
 GET /cache/redis/info
 GET /credentials/migrate-encryption/check
@@ -98,6 +99,7 @@ POST /claude-code/plugins/upload
 POST /coordination_redis/settings/test
 GET /guardrails/submissions
 GET /guardrails/submissions/{guardrail_id}
+POST /budget/applied/migration
 POST /credentials/migrate-encryption
 POST /customer/block
 POST /customer/unblock
