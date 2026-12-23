@@ -74,7 +74,7 @@ _TextPart: TypeAlias = tuple[str, ChatCompletionCachedContent | None]
 
 
 def _as_mapping(value: object) -> Mapping[str, object] | None:
-    return value if isinstance(value, Mapping) else None
+    return value if isinstance(value, (dict, Mapping)) else None
 
 
 def parts_of(value: object) -> tuple[object, ...]:

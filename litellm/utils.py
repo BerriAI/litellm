@@ -1191,7 +1191,32 @@ class _MessageToolCallIds(BaseModel):
     tool_calls: tuple[_ToolCallIdRef, ...] | None = None
 
 
+def _plain_tool_call_ids(message: dict[object, object]) -> tuple[str | None, ...] | None:  # mutable-ok: read only
+    tool_call_id: Final = message.get("tool_call_id")
+    tool_calls: Final = message.get("tool_calls")
+    if not isinstance(tool_call_id, str | None) or not (tool_calls is None or type(tool_calls) is list):
+        return None
+    ids: Final[list[str | None]] = [tool_call_id]  # mutable-ok: built here, returned as a tuple
+    for call in cast("list[object]", tool_calls or []):  # cast-ok: exact list checked above
+        call_id = (
+            cast("dict[object, object]", call).get("id")  # cast-ok: exact dict checked on this line
+            if type(call) is dict
+            else 0
+        )
+        if not isinstance(call_id, str | None):
+            return None
+        ids.append(call_id)
+    return tuple(ids)
+
+
 def _tool_call_ids(message: object) -> tuple[str | None, ...]:
+    if type(message) is dict:
+        plain_message: Final = cast("dict[object, object]", message)  # cast-ok: exact dict checked above
+        if "tool_calls" not in plain_message and "tool_call_id" not in plain_message:
+            return ()
+        plain: Final = _plain_tool_call_ids(plain_message)
+        if plain is not None:
+            return plain
     if isinstance(message, Mapping) and (
         message.keys().isdisjoint(("tool_calls", "tool_call_id"))
         or not isinstance(message.get("tool_calls"), list | tuple | None)
@@ -10921,8 +10946,7 @@ def cleanup_none_field_in_message(message: AllMessageValues):
 
     remove None fields in the message - e.g. {"function": None} - some providers raise validation errors
     """
-    new_message: Final = message.copy()
-    return {k: v for k, v in new_message.items() if v is not None}
+    return {k: v for k, v in message.items() if v is not None}
 
 
 def validate_chat_completion_user_messages(

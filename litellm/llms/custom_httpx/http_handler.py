@@ -452,7 +452,7 @@ _SURROGATE_RE: Final = re.compile(r"[\ud800-\udfff]")
 
 
 def _repair_surrogates(value: str) -> str:
-    if not _SURROGATE_RE.search(value):
+    if value.isascii() or not _SURROGATE_RE.search(value):
         return value
     return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="replace")
 

@@ -2620,9 +2620,15 @@ def _object_without_unsignable_thinking(message: object) -> object | None:
     return message if fields is None else _without_unsignable_thinking(dict(fields))
 
 
+def _carries_unsignable_thinking(message: object) -> bool:
+    fields: Final = as_str_mapping(message)
+    content: Final = as_object_list(fields.get("content")) if fields is not None else None
+    return content is not None and any(map(is_unsignable_thinking_block, content))
+
+
 def messages_without_unsignable_thinking(messages: object) -> Sequence[object] | None:
     listed: Final = as_object_list(messages)
-    if listed is None:
+    if listed is None or not any(map(_carries_unsignable_thinking, listed)):
         return None
     kept: Final = tuple(message for message in map(_object_without_unsignable_thinking, listed) if message is not None)
     return None if kept == tuple(listed) else kept

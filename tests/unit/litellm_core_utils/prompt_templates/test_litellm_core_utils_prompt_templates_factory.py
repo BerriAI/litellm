@@ -6059,6 +6059,21 @@ def test_make_valid_bedrock_tool_name_preserves_hyphens():
     )
 
 
+@pytest.mark.parametrize(
+    ("name", "valid_name"),
+    [
+        ("get_weather", "get_weather"),
+        ("1tool", "a1tool"),
+        ("my.tool/name", "my_tool_name"),
+        ("_tool", "a_tool"),
+        ("tool\n", "tool_"),
+        ("caf\u00e9", "caf\u00e9"),
+    ],
+)
+def test_make_valid_bedrock_tool_name_rewrites_only_what_bedrock_rejects(name: str, valid_name: str) -> None:
+    assert make_valid_bedrock_tool_name(name) == valid_name
+
+
 def test_bedrock_tool_name_sanitized_consistently_in_tools_and_tool_use():
     """toolSpec and toolUse names must match after sanitization (issue #5007)."""
     raw_name = "foo@bar"
@@ -8194,6 +8209,55 @@ def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model
 
     assert stripped is not None
     assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+
+
+@pytest.mark.parametrize(
+    "signed_message",
+    [
+        {"role": "tool", "tool_call_id": f"call_1{THOUGHT_SIGNATURE_SEPARATOR}sig", "content": "Sunny"},
+        {"role": "assistant", "tool_calls": [{"id": f"call_1{THOUGHT_SIGNATURE_SEPARATOR}sig", "type": "function"}]},
+        {
+            "role": "assistant",
+            "tool_call_id": None,
+            "tool_calls": [{"type": "function"}, {"id": f"call_1{THOUGHT_SIGNATURE_SEPARATOR}sig"}],
+        },
+        {
+            "role": "assistant",
+            "tool_calls": [
+                ChatCompletionMessageToolCall(
+                    id=f"call_1{THOUGHT_SIGNATURE_SEPARATOR}sig", function={"name": "f", "arguments": "{}"}
+                )
+            ],
+        },
+    ],
+    ids=["tool_result", "tool_call", "after_a_call_without_an_id", "pydantic_tool_call"],
+)
+def test_a_signed_id_is_found_in_a_long_history_of_plain_messages(signed_message: dict[str, object]) -> None:
+    unsigned_turns: Final = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "call_0", "type": "function"}]},
+        {"role": "tool", "tool_call_id": "call_0", "content": "ok"},
+        {"role": "assistant", "content": "done", "tool_calls": None},
+    ] * 50
+
+    assert messages_without_foreign_thought_signatures("completion", "gpt-4", unsigned_turns, "openai") is None
+    assert (
+        messages_without_foreign_thought_signatures("completion", "gpt-4", [*unsigned_turns, signed_message], "openai")
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "malformed_message",
+    [
+        {"role": "tool", "tool_call_id": 7, "content": "ok"},
+        {"role": "assistant", "tool_calls": [{"id": 7}]},
+        {"role": "assistant", "tool_calls": ["call_1"]},
+    ],
+    ids=["integer_tool_call_id", "integer_call_id", "call_that_is_a_string"],
+)
+def test_a_message_whose_tool_call_ids_are_malformed_carries_no_signature(malformed_message: dict[str, object]) -> None:
+    assert messages_without_foreign_thought_signatures("completion", "gpt-4", [malformed_message], "openai") is None
 
 
 def test_thought_signatures_are_cut_from_tool_calls_sent_as_a_tuple() -> None:

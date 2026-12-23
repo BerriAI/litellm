@@ -647,6 +647,20 @@ async def _asend_repairing_rejected_requests(
     return response
 
 
+_IMMUTABLE_LEAF_TYPES: Final = frozenset({str, int, float, bool, type(None)})
+
+
+def _copied_message_tree(value: object) -> object:
+    if type(value) in _IMMUTABLE_LEAF_TYPES:
+        return value
+    if type(value) is dict:
+        fields: Final = cast("dict[object, object]", value)  # cast-ok: exact dict checked above
+        return {key: _copied_message_tree(item) for key, item in fields.items()}
+    if type(value) is list:
+        return [_copied_message_tree(item) for item in cast("list[object]", value)]  # cast-ok: exact list checked above
+    return copy.deepcopy(value)
+
+
 class AnthropicChatCompletion(BaseLLM):
     def __init__(self) -> None:
         super().__init__()
@@ -808,7 +822,7 @@ class AnthropicChatCompletion(BaseLLM):
             forwarded_strict_tool_names(_STR_KEYED_MAPPING.validate_python(optional_params)) or frozenset[str]()
         )
         _is_function_call: Final = False
-        messages = copy.deepcopy(messages)
+        messages = cast("list[AllMessageValues]", _copied_message_tree(messages))  # cast-ok: a copy keeps its shape
         from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
 
         auth_config: Final = (

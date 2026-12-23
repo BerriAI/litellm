@@ -7143,6 +7143,9 @@ def _bedrock_converse_messages_pt(
     return [*converse_messages[:-1], _assistant_turn_rstripped(converse_messages[-1])]
 
 
+_VALID_BEDROCK_TOOL_NAME: Final = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]*")
+
+
 def make_valid_bedrock_tool_name(input_tool_name: str) -> str:
     """Normalize tool names to Bedrock pattern [a-zA-Z][a-zA-Z0-9_-]*."""
 
@@ -7152,7 +7155,7 @@ def make_valid_bedrock_tool_name(input_tool_name: str) -> str:
         return "_"
 
     # If the string is empty, return a default valid identifier
-    if input_tool_name is None or len(input_tool_name) == 0:
+    if input_tool_name is None or len(input_tool_name) == 0 or _VALID_BEDROCK_TOOL_NAME.fullmatch(input_tool_name):
         return input_tool_name
     bedrock_tool_name = copy.copy(input_tool_name)
     # If it doesn't start with a letter, prepend 'a'
