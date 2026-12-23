@@ -28,7 +28,7 @@ from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KE
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
@@ -453,8 +453,8 @@ class _TeamLedger:
         return ({"batch_count": 0, "table_bytes": 0},)
 
     async def execute(self, query: str, *args: object) -> int:
-        if query == ROLLUP_LOCK_TIMEOUT_SQL:
-            self.lock_timeout_seconds = int(str(args[0]).removesuffix("ms")) / 1000
+        if query.startswith("SET LOCAL lock_timeout = "):
+            self.lock_timeout_seconds = int(query.removeprefix("SET LOCAL lock_timeout = ")) / 1000
         if "pg_advisory_xact_lock" in query:
             self.team_lock_waits += 1
         if "pg_advisory_xact_lock" in query and args[0] in self.held_teams:

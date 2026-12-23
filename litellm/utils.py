@@ -159,6 +159,7 @@ from litellm.litellm_core_utils.tool_fields import (
     resolve_deployment_tool_fields,
     tools_without_hosted_mcp,
 )
+from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
 from litellm.rust_bridge import tokenizer as tokenizer_dispatch
 from litellm.rust_bridge._rust import ModelCostMap, RustPrices, RustRegistered
 from litellm.rust_bridge.catalog import decision
@@ -328,6 +329,9 @@ from litellm.types.utils import (
 )
 
 _CALL_TYPE_ENUM_MAP: Final[Mapping[str, CallTypes]] = {ct.value: ct for ct in CallTypes}
+_DEPLOYMENT_HOOK_CALL_TYPES: Final[Mapping[str, CallTypes]] = {
+    value: ct for value, ct in _CALL_TYPE_ENUM_MAP.items() if ct is not CallTypes.alist_batches
+}
 _BACKFILL_MODES: Final[frozenset[str]] = frozenset({"chat", "responses"})
 
 # +-----------------------------------------------+
@@ -1710,9 +1714,9 @@ def function_setup(
 
         if add_breadcrumb:
             try:
-                from litellm.litellm_core_utils.core_helpers import safe_deep_copy
+                from litellm.litellm_core_utils.core_helpers import safe_deep_copy, with_parent_otel_span_hidden
 
-                details_to_log = safe_deep_copy(kwargs)
+                details_to_log = safe_deep_copy(with_parent_otel_span_hidden(kwargs))
             except Exception:
                 details_to_log = kwargs
 
@@ -2224,10 +2228,7 @@ async def async_pre_call_deployment_hook(
 
     Use this instead of 'async_pre_call_hook' when you need to modify the request AFTER a deployment is selected, but BEFORE the request is sent.
     """
-    try:
-        typed_call_type = CallTypes(call_type)
-    except ValueError:
-        typed_call_type = None  # unknown call type
+    typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
 
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
     resolved: Final = resolve_deployment_tool_fields(kwargs, route)
@@ -2417,10 +2418,7 @@ async def async_post_call_failure_deployment_hook(
     every hop of the live fallback walk, so a callback calling ``.record()``
     on it would make the router skip a deployment it hasn't actually tried.
     """
-    try:
-        typed_call_type = CallTypes(call_type)
-    except ValueError:
-        typed_call_type = None  # unknown call type
+    typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
 
     _raw_fallback_depth: Final = request_data.get("fallback_depth")
     fallback_depth: Final = _raw_fallback_depth if isinstance(_raw_fallback_depth, int) else None
@@ -2763,8 +2761,11 @@ def client(original_function):
                 with retrying_call(retries_itself=retries_itself):
                     result = original_function(*args, **kwargs)
             except Exception as deployment_error:
-                report_failed_sync_fallback_attempt(kwargs, call_type, deployment_error)
-                raise
+                attempt_error: Final = first_output_miss_or(deployment_error)
+                report_failed_sync_fallback_attempt(kwargs, call_type, attempt_error)
+                if attempt_error is deployment_error:
+                    raise
+                raise attempt_error from deployment_error
             end_time = datetime.datetime.now()
             if _returns_requested_stream(kwargs, call_type, result) or _is_converted_stream_result(result):
                 if "complete_response" in kwargs and kwargs["complete_response"] is True:
@@ -3130,8 +3131,7 @@ def client(original_function):
                 original_function=original_function,
                 rules_obj=rules_obj,
             )
-            # Only run if call_type is a valid value in CallTypes
-            _call_type_enum: Final = _CALL_TYPE_ENUM_MAP.get(call_type)
+            _call_type_enum: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
             if _call_type_enum is not None:
                 result = await async_post_call_success_deployment_hook(
                     request_data=_guardrail_view_of_requested_stream(call_kwargs)
@@ -5398,10 +5398,27 @@ def get_optional_params_transcription(
 
     sends_through_openai_sdk: Final = custom_llm_provider in ("openai", "azure")
     drops_unsupported_params: Final = normalized_drop_params is True or litellm.drop_params is True
+    provider_config: Final = (
+        ProviderConfigManager.get_provider_audio_transcription_config(
+            model=model,
+            provider=LlmProviders(custom_llm_provider),
+        )
+        if custom_llm_provider is not None
+        else None
+    )
+    provider_keywords: Final = (
+        ("keywords",)
+        if provider_config is not None and "keywords" in provider_config.get_supported_openai_params(model=model)
+        else ()
+    )
     transcription_params: Final = (
         OPENAI_TRANSCRIPTION_PARAMS
         if sends_through_openai_sdk or drops_unsupported_params or custom_llm_provider == "gnani"
-        else [param for param in OPENAI_TRANSCRIPTION_PARAMS if param not in _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS]
+        else [
+            param
+            for param in OPENAI_TRANSCRIPTION_PARAMS
+            if param not in _OPENAI_SDK_ONLY_TRANSCRIPTION_PARAMS or param in provider_keywords
+        ]
     )
     extra_openai_params: Final = GNANI_REJECTED_OPENAI_TRANSCRIPTION_PARAMS if custom_llm_provider == "gnani" else ()
     default_params: Final = {
@@ -5438,13 +5455,6 @@ def get_optional_params_transcription(
                         message=f"Setting `{k}` is not supported by {custom_llm_provider}. To drop it from the call, set `litellm.drop_params = True`.",
                     )
             return non_default_params
-
-    provider_config: BaseAudioTranscriptionConfig | None = None
-    if custom_llm_provider is not None:
-        provider_config = ProviderConfigManager.get_provider_audio_transcription_config(
-            model=model,
-            provider=LlmProviders(custom_llm_provider),
-        )
 
     if custom_llm_provider == "openai" or custom_llm_provider == "azure":
         optional_params = non_default_params
@@ -6082,21 +6092,25 @@ def remove_additional_properties(schema: _SchemaT) -> _SchemaT:
 _remove_additional_properties = remove_additional_properties
 
 
+_SCHEMA_NAME_MAPS: Final = frozenset(
+    {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"}
+)
+
+
 def remove_strict_from_schema(schema: _SchemaT) -> _SchemaT:
     """
     Relevant Issues: https://github.com/BerriAI/litellm/issues/6136, https://github.com/BerriAI/litellm/issues/6088
     """
     if isinstance(schema, dict):
-        # Remove the 'additionalProperties' key if it exists and is set to False
-        if "strict" in schema:
-            del schema["strict"]
-
-        # Recursively process all dictionary values
+        schema.pop("strict", None)
         for key, value in schema.items():
-            remove_strict_from_schema(value)
+            if key in _SCHEMA_NAME_MAPS and isinstance(value, dict):
+                for named_schema in value.values():
+                    remove_strict_from_schema(named_schema)
+            else:
+                remove_strict_from_schema(value)
 
     elif isinstance(schema, list):
-        # Recursively process all items in the list
         for item in schema:
             remove_strict_from_schema(item)
 
@@ -8628,6 +8642,7 @@ def _look_up_model_info(
                 supports_low_reasoning_effort=_model_info.get("supports_low_reasoning_effort", None),
                 supports_xhigh_reasoning_effort=_model_info.get("supports_xhigh_reasoning_effort", None),
                 supports_max_reasoning_effort=_model_info.get("supports_max_reasoning_effort", None),
+                supports_persistent_reasoning=_model_info.get("supports_persistent_reasoning", None),
                 reasoning_effort_levels=_model_info.get("reasoning_effort_levels", None),
                 reasoning_modes=_model_info.get("reasoning_modes", None),
                 reasoning_contexts=_model_info.get("reasoning_contexts", None),
@@ -8680,6 +8695,8 @@ def _build_model_info(
     custom_llm_provider: str | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    *,
+    catalog_only: bool = False,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     supported_openai_params = litellm.get_supported_openai_params(model=model, custom_llm_provider=custom_llm_provider)
 
@@ -8688,6 +8705,7 @@ def _build_model_info(
         custom_llm_provider=custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
+        catalog_only=catalog_only,
         declared_keys=_PUBLIC_MODEL_INFO_KEYS,
     )
     _model_info: Final = looked_up.value if isinstance(looked_up, FailedLookup) else looked_up
@@ -8746,6 +8764,15 @@ def _cached_get_model_info(
     api_key: str | None = None,
 ) -> ModelInfo | FailedLookup[ModelInfo]:
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
+
+
+@VersionCached
+def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -> ModelInfo | FailedLookup[ModelInfo]:
+    """``get_model_info`` read from the cost map alone, never asking a provider's server about the model."""
+    from litellm.cost.shared.batch_rates import with_batch_rates
+
+    built: Final = _build_model_info(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
+    return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
 
 
 @VersionCached

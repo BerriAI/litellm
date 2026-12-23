@@ -16,16 +16,17 @@ from typing import Final, TypeAlias, TypeVar
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.cost.shared.batch_rates import with_batch_rates
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_model
-from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base, deployment_server
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
+from litellm.llms.ollama.common_utils import server_reported_model_info
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
 from litellm.proxy.common_utils.model_listing_utils import CallerAliases, alias_map, dispatched_model
-from litellm.proxy.common_utils.token_count_settings import cost_map_entry
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.responses.main import strip_responses_routing_prefix
 from litellm.router import Router
@@ -36,7 +37,10 @@ from litellm.types.utils import LlmProviders
 from litellm.utils import (
     AZURE_MODEL_PLACEHOLDER,
     ProviderConfigManager,
+    get_catalog_model_info,
+    get_model_info_for_call,
     get_valid_models,
+    looks_up_model_info_at_runtime,
     potential_model_names_in_lookup_order,
 )
 
@@ -1105,9 +1109,31 @@ def routed_model_name(llm_router: Router, listed_name: str) -> str:
     return llm_router.registry().resolve(listed_name, kind="alias") or listed_name
 
 
+def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
+    try:
+        return get_catalog_model_info(model, custom_llm_provider)
+    except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
+        return MappingProxyType({})
+
+
 def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
     provider, _, _ = model.partition("/")
-    return cost_map_entry(model) or cost_map_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
+    return _catalog_entry(model) or _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
+
+
+_OLLAMA_PROVIDERS: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
+
+
+def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
+    if not looks_up_model_info_at_runtime(model, None):
+        return litellm.get_model_info(model)
+    server: Final = deployment_server(litellm_params)
+    model_info: Final = with_batch_rates(get_model_info_for_call(model, None, *server))
+    if model.partition("/")[0] not in _OLLAMA_PROVIDERS:
+        return model_info
+    reported: Final = server_reported_model_info(model, server.api_base, server.api_key if server.api_base else None)
+    return {**model_info, **{name: value for name, value in reported.items() if model_info.get(name) is None}}
 
 
 def _get_wildcard_models(

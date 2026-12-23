@@ -683,3 +683,35 @@ def test_invoke_separates_search_result_text_from_an_unscannable_pdf(action: str
     attachments = find_request_attachments(data, CallTypes.allm_passthrough_route.value, False, False)
     assert attachments.unscannable == ("document",)
     assert attachments.document_texts == ("catalog\nResult\nhello",)
+
+
+@pytest.mark.parametrize("call_type", [CallTypes.decisions.value, CallTypes.adecisions.value])
+def test_decisions_input_file_and_documents_are_flagged_as_unscannable(call_type: str) -> None:
+    data = {
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "check invoice"},
+                    {"type": "input_file", "file_data": f"data:application/pdf;base64,{PDF_B64}"},
+                ],
+            }
+        ],
+        "documents": [f"data:application/pdf;base64,{PDF_B64}"],
+    }
+
+    attachments = find_request_attachments(data, call_type, False, False)
+
+    assert attachments.unscannable == ("input_file", "document")
+
+
+@pytest.mark.parametrize("call_type", [CallTypes.systemone.value, CallTypes.asystemone.value])
+def test_systemone_documents_are_flagged_as_unscannable(call_type: str) -> None:
+    data = {
+        "state": "check invoice",
+        "documents": [f"data:application/pdf;base64,{PDF_B64}", "https://example.com/a.pdf"],
+    }
+
+    attachments = find_request_attachments(data, call_type, False, False)
+
+    assert attachments.unscannable == ("document", "document")
