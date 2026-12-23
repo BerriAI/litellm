@@ -4,8 +4,6 @@
 use litellm_db::Call;
 
 use super::queries::{self, KeyOwners};
-use crate::database::DefaultSchema;
-
 use crate::{Database, Side};
 
 const PREFETCH_AUTH_OBJECTS: Call = Call {
@@ -38,18 +36,17 @@ impl KeyOwnersRepository {
     pub async fn find(&self, ids: KeyOwnerIds<'_>) -> Result<KeyOwners, litellm_db::Error> {
         self.database
             .run(PREFETCH_AUTH_OBJECTS, || {
-                self.database
-                    .query(Side::Read, DefaultSchema::SearchPath, async |db| {
-                        queries::find_key_owners(
-                            db,
-                            ids.user_id,
-                            ids.team_id,
-                            ids.membership_user_id,
-                            ids.organization_id,
-                            ids.project_id,
-                        )
-                        .await
-                    })
+                self.database.read_on_search_path(Side::Read, async |db| {
+                    queries::find_key_owners(
+                        db,
+                        ids.user_id,
+                        ids.team_id,
+                        ids.membership_user_id,
+                        ids.organization_id,
+                        ids.project_id,
+                    )
+                    .await
+                })
             })
             .await
     }

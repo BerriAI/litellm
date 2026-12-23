@@ -80,6 +80,18 @@ impl Database {
         self.open_session(side).await?.query(default, step).await
     }
 
+    /// [`Session::read_on_search_path`] on a connection from `side`.
+    pub(crate) async fn read_on_search_path<T>(
+        &self,
+        side: Side,
+        read: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
+    ) -> Result<T, litellm_db::Error> {
+        self.open_session(side)
+            .await?
+            .read_on_search_path(read)
+            .await
+    }
+
     /// Runs `steps` in one transaction on the writer. It commits when they return `Ok` and rolls back when they
     /// fail or the operation is dropped, so the second attempt `run` makes on a stale plan starts from nothing.
     pub(crate) async fn transaction<T>(
@@ -133,6 +145,18 @@ impl<'a> Session<'a> {
     ) -> Result<T, litellm_db::Error> {
         self.transaction(default, async |tx| step(tx.executor()).await)
             .await
+    }
+
+    /// Runs the one unqualified SELECT in `read`. It goes out without BEGIN and COMMIT unless the URL names a schema,
+    /// which is set per transaction, or statements are unnamed, which a transaction pooler could split.
+    pub(crate) async fn read_on_search_path<T>(
+        &mut self,
+        read: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
+    ) -> Result<T, litellm_db::Error> {
+        if self.named && self.checkout.schema.is_none() {
+            return read(Statements::new(&mut *self.checkout.connection, true)).await;
+        }
+        self.query(DefaultSchema::SearchPath, read).await
     }
 
     pub(crate) async fn transaction<T>(
@@ -222,11 +246,11 @@ async fn in_transaction<T>(
 mod tests {
     use std::error::Error as StdError;
 
-    use litellm_db::Statements;
+    use litellm_db::{Checkout, Statements};
     use rstest::rstest;
     use sqlx::{PgConnection, PgPool};
 
-    use super::{Connections, Side, in_transaction};
+    use super::{Connections, Session, Side, in_transaction};
     use crate::test_support::database_pool;
 
     #[rstest]
@@ -250,6 +274,37 @@ mod tests {
         })
         .await?;
         assert_eq!(path, "pg_catalog, public");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::named_statements(true, None, "pg_catalog, public")]
+    #[case::unnamed_statements(false, None, "pg_catalog, public")]
+    #[case::a_schema_in_the_url(true, Some("tenant"), "tenant")]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_search_path_read_looks_in_the_schema_its_url_names_or_else_its_session(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] named: bool,
+        #[case] schema: Option<&'static str>,
+        #[case] expected: &str,
+    ) -> Result<(), Box<dyn StdError>> {
+        use sqlx::{Executor, Row};
+        let mut connection = database_pool?.acquire().await?;
+        connection
+            .execute("SET search_path TO pg_catalog, public")
+            .await?;
+        let mut checkout = Checkout::unpooled(connection);
+        checkout.schema = schema;
+        let path = Session::new(checkout, named)
+            .read_on_search_path(async |db| {
+                Ok(db
+                    .fetch_one("SHOW search_path")
+                    .await?
+                    .try_get::<String, _>(0)?)
+            })
+            .await?;
+        assert_eq!(path, expected);
         Ok(())
     }
 
