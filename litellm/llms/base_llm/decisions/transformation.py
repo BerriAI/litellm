@@ -751,6 +751,7 @@ class BaseDecisionsConfig(ABC):
     max_total_image_bytes: int | None = None
     image_media_types: frozenset[str] | None = None
     inlines_remote_images: bool = False
+    takes_google_requests: bool = False
     sends_images_as_assets: bool = False
     openai_evidence_fields: frozenset[str] = frozenset()
     provider_request_fields: tuple[str, ...] = ()

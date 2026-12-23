@@ -15,6 +15,7 @@ from typing_extensions import assert_never
 import litellm
 from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
 from litellm.cost.shared.model_resolution import cost_map_key_prices_anything
+from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsCarry, google_carry
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -306,6 +307,65 @@ class OpenAIDecisionRequestFields:
 
 
 RequestFields: TypeAlias = SystemOneRequestFields | OpenAIDecisionRequestFields
+
+
+@dataclass(frozen=True, slots=True)
+class _UnsentGoogleFields:
+    names: tuple[str, ...]
+    changed_by_hook: bool
+
+
+def _sent_systemone_fields(fields: SystemOneRequestFields) -> Mapping[str, object]:
+    media: Final = (
+        ("images", fields.images),
+        ("audio", fields.audio),
+        ("videos", fields.videos),
+        ("documents", fields.documents),
+    )
+    return {
+        "state": fields.state,
+        "questions": fields.questions,
+        **{name: value for name, value in media if value},
+    }
+
+
+def _google_body(
+    carried: GoogleDecisionsCarry, kwargs: Mapping[str, object]
+) -> Mapping[str, object] | _UnsentGoogleFields:
+    if not carried.non_http_uris:
+        return carried.body
+    if _drops_params(kwargs):
+        return carried.body_without_non_http_uris
+    return _UnsentGoogleFields(carried.non_http_uris, changed_by_hook=False)
+
+
+def _google_request(
+    sent: RequestFields,
+    provider_config: BaseDecisionsConfig,
+    sends_caller_request: bool,
+    carried: GoogleDecisionsCarry | None,
+    kwargs: Mapping[str, object],
+) -> Mapping[str, object] | _UnsentGoogleFields | None:
+    if carried is None or not isinstance(sent, SystemOneRequestFields):
+        return None
+    if (
+        provider_config.takes_google_requests
+        and sends_caller_request
+        and _sent_systemone_fields(sent) == carried.systemone_fields
+    ):
+        return _google_body(carried, kwargs)
+    if carried.unsupported and not _drops_params(kwargs):
+        return _UnsentGoogleFields(carried.unsupported, changed_by_hook=provider_config.takes_google_requests)
+    return None
+
+
+def _unsent_reason(unsent: _UnsentGoogleFields, provider: str, model: str) -> str:
+    if unsent.changed_by_hook:
+        return (
+            f"A proxy hook changed this request, so the proxy has to translate it for {provider}, "
+            f"and the translation cannot carry {list(unsent.names)}, for model={model}."
+        )
+    return f"The proxy cannot send {list(unsent.names)} to {provider} for model={model}."
 
 
 def _dropped_request_image_positions(fields: RequestFields, drops_params: bool) -> frozenset[int]:
@@ -1064,6 +1124,20 @@ def prepare_call(
             model=model,
             llm_provider=provider,
         )
+    carried: Final = google_carry(kwargs.get(GOOGLE_REQUEST_KEY))
+    google_request: Final = _google_request(
+        sent_fields, provider_config, ir_request is caller_ir_request, carried, kwargs
+    )
+    if isinstance(google_request, _UnsentGoogleFields):
+        raise litellm.UnsupportedParamsError(
+            message=(
+                f"{_unsent_reason(google_request, provider, model)} "
+                "Remove them, or set `drop_params` or `best_effort` in the request, or for proxy:\n\n"
+                "`litellm_settings:\n drop_params: true`\n"
+            ),
+            model=model,
+            llm_provider=provider,
+        )
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     served_location: Final = provider_config.served_location(canonical_model, kwargs)
     if isinstance(logging_obj, LiteLLMLoggingObj):
@@ -1086,7 +1160,7 @@ def prepare_call(
         custom_llm_provider=provider,
         provider_config=provider_config,
         request=request,
-        ir_request=ir_request,
+        ir_request=replace(ir_request, google_request=google_request, google_route=carried is not None),
         api_base=resolved_api_base,
         api_key=resolved_api_key,
         logging_obj=logging_obj if isinstance(logging_obj, LiteLLMLoggingObj) else None,
@@ -1098,7 +1172,7 @@ def prepare_call(
 
 
 def _remote_image_urls(call: DecisionsCall) -> tuple[str, ...]:
-    if not call.provider_config.inlines_remote_images:
+    if not call.provider_config.inlines_remote_images or call.ir_request.google_request is not None:
         return ()
     return remote_image_urls(call.ir_request.input)
 
@@ -1239,6 +1313,18 @@ def _checked_image_count(call: DecisionsCall) -> DecisionsCall:
     )
 
 
+def _checked_images(call: DecisionsCall) -> DecisionsCall:
+    if call.ir_request.google_request is not None:
+        return call
+    return _checked_image_count(_checked_image_encoding(_checked_image_types(call)))
+
+
+def _checked_inlined_images(call: DecisionsCall) -> DecisionsCall:
+    if call.ir_request.google_request is not None:
+        return call
+    return _checked_image_sizes(_checked_image_types(call))
+
+
 def _decoded_base64_bytes(data: str) -> int:
     return len(data.rstrip("=")) * 3 // 4
 
@@ -1367,8 +1453,8 @@ def _map_upstream_exception(error: Exception, call: DecisionsCall) -> Exception:
 
 
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_encoding(_checked_image_types(call)))
-    inlined: Final = _checked_image_sizes(_checked_image_types(await _async_with_remote_images_inlined(supported)))
+    supported: Final = _checked_images(call)
+    inlined: Final = _checked_inlined_images(await _async_with_remote_images_inlined(supported))
     body: Final = _request_body(inlined)
     try:
         response: Final = await _HANDLER.adecisions(
@@ -1391,8 +1477,8 @@ async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionRespon
 
 
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_image_count(_checked_image_encoding(_checked_image_types(call)))
-    inlined: Final = _checked_image_sizes(_checked_image_types(_with_remote_images_inlined(supported)))
+    supported: Final = _checked_images(call)
+    inlined: Final = _checked_inlined_images(_with_remote_images_inlined(supported))
     body: Final = _request_body(inlined)
     try:
         response: Final = _HANDLER.decisions(
