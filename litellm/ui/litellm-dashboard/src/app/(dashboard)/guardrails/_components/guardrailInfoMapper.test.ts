@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { populateGuardrailProviderMap } from "./guardrail_info_helpers";
-import { buildGuardrailUpdatePayload, guardrailInfoToFormValues, mergeOptionalParams } from "./guardrailInfoMapper";
+import {
+  buildGuardrailUpdatePayload,
+  guardrailInfoToFormValues,
+  withLatestOptionalParams,
+} from "./guardrailInfoMapper";
 
 type StoredGuardrail = { guardrail_name: string; litellm_params: Record<string, unknown> };
 
@@ -14,10 +18,10 @@ const saveForm = (
   stored: StoredGuardrail,
   setting: string,
   edits: Record<string, unknown>,
-  tier: "optional" | "provider" = "optional",
+  { tier = "optional", type = "number" }: { tier?: "optional" | "provider"; type?: string } = {},
 ) => {
   const guardrail = String(stored.litellm_params.guardrail);
-  const field = { description: setting, type: "number" };
+  const field = { description: setting, type };
   const fields =
     tier === "provider" ? { [setting]: field } : { optional_params: { type: "nested", fields: { [setting]: field } } };
   const providerParams = { [guardrail]: { ui_friendly_name: guardrail, ...fields } };
@@ -102,7 +106,7 @@ describe("a guardrail with optional_params", () => {
   it("keeps the running value of a provider field that optional_params overrides", () => {
     const stored = storedTwice("openai_moderation", "streaming_sampling_rate", 2, 7);
     expect(guardrailInfoToFormValues(stored).streaming_sampling_rate).toBe(7);
-    expect(saveForm(stored, "streaming_sampling_rate", {}, "provider")).toMatchObject({
+    expect(saveForm(stored, "streaming_sampling_rate", {}, { tier: "provider" })).toMatchObject({
       streaming_sampling_rate: 7,
       optional_params: { streaming_sampling_rate: 7 },
     });
@@ -110,16 +114,58 @@ describe("a guardrail with optional_params", () => {
 
   it("clears a provider field without falling back to the optional_params copy", () => {
     const stored = storedTwice("zscaler_ai_guard", "timeout", 30, 10);
-    expect(saveForm(stored, "timeout", { timeout: "" }, "provider")).toMatchObject({
+    expect(saveForm(stored, "timeout", { timeout: "" }, { tier: "provider" })).toMatchObject({
       timeout: null,
       optional_params: { timeout: 10 },
     });
   });
 
-  it("applies only the edited settings on top of what another admin saved meanwhile", () => {
-    const opened = { edited: 1, cleared: 2, theirs: 3, removed: 4 };
-    const saved = { edited: 5, theirs: 3, removed: 4 };
-    const latest = { edited: 1, cleared: 2, theirs: 6, added: null };
-    expect(mergeOptionalParams(opened, saved, latest)).toEqual({ edited: 5, theirs: 6, added: null });
+  it.each([
+    { guardrail: "cisco_ai_defense", setting: "enabled_rules", type: "array", nested: [{ rule_name: "PII" }] },
+    { guardrail: "compresr", setting: "compression_params", type: "dict", nested: { a: 1 } },
+  ])(
+    "leaves the stored $setting alone when its text box is typed in or erased",
+    ({ guardrail, setting, type, nested }) => {
+      const stored = storedTwice(guardrail, setting, null, nested);
+      const nestedAfter = (text: string) =>
+        saveForm(stored, setting, { optional_params: { [setting]: text } }, { type }).optional_params;
+      expect(nestedAfter("")).toEqual({ [setting]: nested, untouched: "kept" });
+      expect(nestedAfter("abc")).toEqual({ [setting]: nested, untouched: "kept" });
+    },
+  );
+
+  describe("saved while someone else changed optional_params", () => {
+    const merge = (edits: Record<string, unknown>, saved: Record<string, unknown>, latest: Record<string, unknown>) => {
+      const guardrailData = {
+        guardrail_name: "open-in-two-tabs",
+        litellm_params: { guardrail: "zscaler_ai_guard", rate: 7, optional_params: { rate: 2, other: 3 } },
+      };
+      const shown = guardrailInfoToFormValues(guardrailData);
+      const values = { ...shown, optional_params: { ...(shown.optional_params as object), ...edits } };
+      const updateData = { litellm_params: { optional_params: saved } };
+      const latestGuardrail = { litellm_params: { optional_params: latest } };
+      return withLatestOptionalParams({ values, guardrailData }, updateData, latestGuardrail).litellm_params
+        .optional_params;
+    };
+
+    it("keeps their change to a setting the admin did not touch", () => {
+      expect(merge({ other: 5 }, { rate: 7, other: 5 }, { rate: 4, other: 3, added: 1 })).toEqual({
+        rate: 4,
+        other: 5,
+        added: 1,
+      });
+    });
+
+    it("keeps the admin's edit even when it equals the old optional_params copy", () => {
+      expect(merge({ rate: 2 }, { rate: 2, other: 3 }, { rate: 4, other: 3 })).toEqual({ rate: 2, other: 3 });
+    });
+
+    it("still brings a stale copy in line when nobody changed it", () => {
+      expect(merge({}, { rate: 7, other: 3 }, { rate: 2, other: 3 })).toEqual({ rate: 7, other: 3 });
+    });
+
+    it("keeps a setting the admin cleared or they removed out of the block", () => {
+      expect(merge({ rate: "" }, { other: 3 }, { rate: 2 })).toEqual({});
+    });
   });
 });

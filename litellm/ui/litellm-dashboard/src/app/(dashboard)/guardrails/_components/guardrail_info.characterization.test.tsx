@@ -1,5 +1,5 @@
 import * as networking from "@/components/networking";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import GuardrailInfoView from "./guardrail_info";
@@ -309,28 +309,6 @@ describe("GuardrailInfoView update payload characterization", () => {
 
     await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
     expect(lastPayload()).toEqual({ litellm_params: { severity_threshold: 4 } });
-  });
-
-  it("keeps an optional_params value that was changed elsewhere while the form was open", async () => {
-    const stored = (other: string) =>
-      guardrail({
-        guardrailIdentifier: "gr-abc",
-        severity_threshold: 2,
-        optional_params: { severity_threshold: 2, other },
-      });
-    vi.mocked(networking.getGuardrailInfo).mockResolvedValueOnce(stored("opened")).mockResolvedValue(stored("newer"));
-    const user = userEvent.setup({ delay: null });
-    renderView();
-    await openEditor(user);
-
-    const threshold = screen.getByPlaceholderText("Severity threshold");
-    fireEvent.change(threshold, { target: { value: "4" } });
-    await saveChanges(user);
-
-    await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
-    expect(lastPayload()).toEqual({
-      litellm_params: { severity_threshold: 4, optional_params: { severity_threshold: 4, other: "newer" } },
-    });
   });
 
   it("keeps a dotted nested provider field out of the payload entirely", async () => {
