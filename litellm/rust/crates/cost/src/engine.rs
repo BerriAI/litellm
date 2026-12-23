@@ -158,6 +158,10 @@ mod parity {
                 images: case["n"].as_u64(),
                 returned_images: case["returned_images"].as_u64().unwrap_or(0),
                 billable_input_images: case["billable_input_images"].as_u64().unwrap_or(0),
+                quality: case["quality"].as_str().map(Into::into),
+                resolution: case["resolution"].as_str().map(Into::into),
+                edit: case["edit"] == true,
+                reports_billable_units: case["reports_billable_units"] == true,
                 ratio: case["ratio"].as_str().map(Into::into),
                 requested_size: case["size"].as_str().map(Into::into),
                 returned: case["returned"]
@@ -495,6 +499,16 @@ mod parity {
         "volcengine_input_images_without_free_ones"
     )]
     #[case::image_volcengine_row_without_tiers("image", "volcengine_row_without_tiers")]
+    #[case::image_xai_default_quality_and_resolution("image", "xai_default_quality_and_resolution")]
+    #[case::image_xai_low_quality_2k("image", "xai_low_quality_2k")]
+    #[case::image_xai_low_quality_edit("image", "xai_low_quality_edit")]
+    #[case::image_fal_ai_resolution_as_written("image", "fal_ai_resolution_as_written")]
+    #[case::image_fal_ai_resolution_in_lower_case("image", "fal_ai_resolution_in_lower_case")]
+    #[case::image_fal_ai_fractional_resolution("image", "fal_ai_fractional_resolution")]
+    #[case::image_fal_ai_resolution_without_reported_units(
+        "image",
+        "fal_ai_resolution_without_reported_units"
+    )]
     #[case::session_closed_live_voice_session("session", "closed_live_voice_session")]
     #[case::session_reported_seconds_of_an_open_session(
         "session",

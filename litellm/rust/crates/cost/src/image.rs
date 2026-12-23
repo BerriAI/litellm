@@ -53,6 +53,27 @@ pub struct ImageQuery {
     /// Each returned image that carries a URL or data, for a provider that prices every image by its own size
     #[cfg_attr(feature = "serde", serde(default))]
     pub returned: Vec<ReturnedImage>,
+    /// The quality the call settled on, which xAI reads as `auto` when nothing names one
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub quality: Option<Box<str>>,
+    /// The request's `resolution`, as xAI and fal.ai spell it
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub resolution: Option<Box<str>>,
+    /// The call is an image edit
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub edit: bool,
+    /// The response carries fal.ai's `x-fal-billable-units` header with a usable count
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reports_billable_units: bool,
+}
+
+/// The price of one image at the resolution the request names, tried as written and then in upper case
+fn resolution_meter(quote: &crate::quote::Quote<'_>, resolution: &str) -> Option<Meter> {
+    [resolution.to_owned(), resolution.to_uppercase()]
+        .iter()
+        .filter_map(|size| ImageSize::new(size))
+        .map(|size| Meter::Output(OutputUnit::Image(Some(size))))
+        .find(|meter| quote.rate(meter).is_some())
 }
 
 /// What Volcengine's calculator reads off one returned image
@@ -148,6 +169,11 @@ enum Rule {
     ResolutionTier,
     /// Volcengine: every returned image at its own size tier's price, plus the input images beyond the free ones
     SizeTierPerImage,
+    /// xAI: a low quality 1k or 2k image at its resolution price, else the first listed unit
+    LowQualityResolution,
+    /// fal.ai: every returned image at the requested resolution's price. Billable units and the quality and size
+    /// keyed rows stay in Python
+    RequestedResolution,
 }
 
 fn rule(header: &Header) -> Rule {
@@ -162,6 +188,8 @@ fn rule(header: &Header) -> Rule {
             "tencent" => Rule::TokensOrReturnedImages,
             "runwayml" => Rule::ResolutionTier,
             "volcengine" => Rule::SizeTierPerImage,
+            "xai" => Rule::LowQualityResolution,
+            "fal_ai" => Rule::RequestedResolution,
             _ => Rule::FirstListedUnit,
         },
         _ => Rule::FirstListedUnit,
@@ -197,9 +225,15 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
             );
         }
     }
-    if matches!(rule, Rule::ResolutionTier | Rule::SizeTierPerImage)
-        && query.header.source != PriceSource::Catalog
-    {
+    let catalog_only = matches!(
+        rule,
+        Rule::ResolutionTier
+            | Rule::SizeTierPerImage
+            | Rule::LowQualityResolution
+            | Rule::RequestedResolution
+    );
+    let reported = rule == Rule::LowQualityResolution && query.header.reported.is_some();
+    if (catalog_only && query.header.source != PriceSource::Catalog) || reported {
         return Unpriced::NotPorted(Kind::Image).into();
     }
     metered::price_row(source, &query.header, Kind::Image, |facts, _, quote| {
@@ -243,6 +277,41 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                     )
                 });
                 return Billed::Summed(outputs.chain(inputs).collect());
+            }
+            Rule::LowQualityResolution => {
+                let quality = query.quality.as_deref().unwrap_or("auto");
+                let resolution = query.resolution.as_deref().unwrap_or("1k");
+                let low = quality == "low" || (quality == "auto" && !query.edit);
+                let meter = (low && matches!(resolution, "1k" | "2k"))
+                    .then(|| ImageSize::new(&resolution.to_uppercase()))
+                    .flatten()
+                    .map(|size| Meter::Output(OutputUnit::Image(Some(size))))
+                    .filter(|meter| quote.rate(meter).is_some());
+                if let Some(meter) = meter {
+                    let images = query.images.unwrap_or(query.returned_images);
+                    return Billed::Charges(vec![Charge::completion(
+                        meter,
+                        Quantity::Count(images),
+                    )]);
+                }
+            }
+            Rule::RequestedResolution => {
+                let units = quote
+                    .rate(&Meter::Output(OutputUnit::BillableUnit))
+                    .is_some();
+                let meter = query
+                    .resolution
+                    .as_deref()
+                    .and_then(|resolution| resolution_meter(quote, resolution));
+                return match meter {
+                    Some(meter) if !(units && query.reports_billable_units) => {
+                        Billed::Charges(vec![Charge::completion(
+                            meter,
+                            Quantity::Count(query.returned_images),
+                        )])
+                    }
+                    _ => Billed::NotPorted,
+                };
             }
             Rule::ReturnedAndInputImages if !lists_output => return Billed::NextCandidate,
             Rule::ReturnedAndInputImages => {
@@ -294,7 +363,7 @@ mod tests {
     use rstest::rstest;
 
     use super::{INPUT_IMAGE, INPUT_PIXEL, ImageQuery, OUTPUT_IMAGE, PixelSize, price};
-    use crate::price::Meter;
+    use crate::price::{ImageSize, Meter, OutputUnit};
     use crate::query::Provider;
     use crate::testing::{TestSource, candidate, header, total_of, unit_row};
 
@@ -313,6 +382,10 @@ mod tests {
             ratio: None,
             requested_size: None,
             returned: Vec::new(),
+            quality: None,
+            resolution: None,
+            edit: false,
+            reports_billable_units: false,
         }
     }
 
@@ -330,6 +403,10 @@ mod tests {
             ratio: None,
             requested_size: None,
             returned: Vec::new(),
+            quality: None,
+            resolution: None,
+            edit: false,
+            reports_billable_units: false,
         }
     }
 
@@ -374,6 +451,64 @@ mod tests {
     ) {
         let source = TestSource::with_row("dall-e-3", unit_row(rates));
         assert_eq!(total_of(price(&source, &query)), expected);
+    }
+
+    fn two_k() -> Meter {
+        Meter::Output(OutputUnit::Image(ImageSize::new("2K")))
+    }
+
+    fn at_resolution(provider: &str, resolution: Option<&str>) -> ImageQuery {
+        ImageQuery {
+            resolution: resolution.map(Into::into),
+            ..returned(provider, 2, 0)
+        }
+    }
+
+    #[rstest]
+    #[case::fal_ai_bills_returned_images_at_the_resolution(
+        at_resolution("fal_ai", Some("2k")),
+        Some(1.5)
+    )]
+    #[case::fal_ai_without_a_resolution_stays_in_python(at_resolution("fal_ai", None), None)]
+    #[case::fal_ai_with_an_unlisted_resolution_stays_in_python(
+        at_resolution("fal_ai", Some("8K")),
+        None
+    )]
+    #[case::fal_ai_with_reported_billable_units_stays_in_python(
+        ImageQuery { reports_billable_units: true, ..at_resolution("fal_ai", Some("2K")) },
+        None
+    )]
+    #[case::xai_bills_requested_images_at_the_resolution(
+        at_resolution("xai", Some("2k")),
+        Some(6.75)
+    )]
+    #[case::xai_high_quality_reads_the_first_listed_unit(
+        ImageQuery { quality: Some("high".into()), ..at_resolution("xai", Some("2k")) },
+        Some(36.0)
+    )]
+    #[case::xai_edit_at_automatic_quality_reads_the_first_listed_unit(
+        ImageQuery { edit: true, ..at_resolution("xai", Some("2k")) },
+        Some(36.0)
+    )]
+    #[case::xai_unlisted_resolution_reads_the_first_listed_unit(
+        at_resolution("xai", Some("4k")),
+        Some(36.0)
+    )]
+    fn a_resolution_priced_provider_reads_the_resolution_the_request_names(
+        #[case] query: ImageQuery,
+        #[case] expected: Option<f64>,
+    ) {
+        let rates = [
+            (INPUT_IMAGE, 4.0),
+            (two_k(), 0.75),
+            (Meter::Output(OutputUnit::BillableUnit), 0.125),
+        ];
+        let source = TestSource::with_row("flux", unit_row(&rates));
+        let total = match price(&source, &query) {
+            crate::receipt::PriceOutcome::Priced(receipt) => Some(receipt.total),
+            crate::receipt::PriceOutcome::Unpriced(_) => None,
+        };
+        assert_eq!(total, expected);
     }
 
     #[rstest]

@@ -3390,6 +3390,217 @@
    "expected": {
     "total": 0.057142858
    }
+  },
+  {
+   "kind": "image",
+   "name": "xai_default_quality_and_resolution",
+   "row_key": "xai/grok-imagine-image-quality",
+   "row": {
+    "deprecation_date": "2026-11-02",
+    "deprecation_source": "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2",
+    "input_cost_per_image": 0.04,
+    "litellm_provider": "xai",
+    "mode": "image_generation",
+    "output_cost_per_image_1K": 0.04,
+    "output_cost_per_image_2K": 0.06,
+    "source": "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2",
+    "successor_model": "xai/grok-imagine-image-2.0",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ],
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ]
+   },
+   "provider": "xai",
+   "images": 2,
+   "returned_images": 2,
+   "edit": false,
+   "expected": {
+    "total": 0.08
+   }
+  },
+  {
+   "kind": "image",
+   "name": "xai_low_quality_2k",
+   "row_key": "xai/grok-imagine-image-quality",
+   "row": {
+    "deprecation_date": "2026-11-02",
+    "deprecation_source": "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2",
+    "input_cost_per_image": 0.04,
+    "litellm_provider": "xai",
+    "mode": "image_generation",
+    "output_cost_per_image_1K": 0.04,
+    "output_cost_per_image_2K": 0.06,
+    "source": "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2",
+    "successor_model": "xai/grok-imagine-image-2.0",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ],
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ]
+   },
+   "provider": "xai",
+   "images": 3,
+   "returned_images": 3,
+   "edit": false,
+   "quality": "low",
+   "resolution": "2k",
+   "expected": {
+    "total": 0.18
+   }
+  },
+  {
+   "kind": "image",
+   "name": "xai_low_quality_edit",
+   "row_key": "xai/grok-imagine-image-quality",
+   "row": {
+    "deprecation_date": "2026-11-02",
+    "deprecation_source": "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2",
+    "input_cost_per_image": 0.04,
+    "litellm_provider": "xai",
+    "mode": "image_generation",
+    "output_cost_per_image_1K": 0.04,
+    "output_cost_per_image_2K": 0.06,
+    "source": "https://docs.x.ai/developers/migration/imagine-image-quality-nov-2",
+    "successor_model": "xai/grok-imagine-image-2.0",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ],
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "image"
+    ]
+   },
+   "provider": "xai",
+   "images": 2,
+   "returned_images": 2,
+   "edit": true,
+   "quality": "low",
+   "resolution": "1k",
+   "expected": {
+    "total": 0.08
+   }
+  },
+  {
+   "kind": "image",
+   "name": "fal_ai_resolution_as_written",
+   "row_key": "fal_ai/fal-ai/nano-banana-2",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "metadata": {
+     "comment": "priced by the request's resolution field (0.5K, 1K default, 2K, 4K); the web search and high thinking surcharges are not modeled"
+    },
+    "mode": "image_generation",
+    "output_cost_per_image": 0.08,
+    "output_cost_per_image_0.5K": 0.06,
+    "output_cost_per_image_1K": 0.08,
+    "output_cost_per_image_2K": 0.12,
+    "output_cost_per_image_4K": 0.16,
+    "source": "https://fal.ai/models/fal-ai/nano-banana-2",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ]
+   },
+   "provider": "fal_ai",
+   "returned_images": 2,
+   "resolution": "2K",
+   "expected": {
+    "total": 0.24
+   }
+  },
+  {
+   "kind": "image",
+   "name": "fal_ai_resolution_in_lower_case",
+   "row_key": "fal_ai/fal-ai/nano-banana-2",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "metadata": {
+     "comment": "priced by the request's resolution field (0.5K, 1K default, 2K, 4K); the web search and high thinking surcharges are not modeled"
+    },
+    "mode": "image_generation",
+    "output_cost_per_image": 0.08,
+    "output_cost_per_image_0.5K": 0.06,
+    "output_cost_per_image_1K": 0.08,
+    "output_cost_per_image_2K": 0.12,
+    "output_cost_per_image_4K": 0.16,
+    "source": "https://fal.ai/models/fal-ai/nano-banana-2",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ]
+   },
+   "provider": "fal_ai",
+   "returned_images": 3,
+   "resolution": "4k",
+   "expected": {
+    "total": 0.48
+   }
+  },
+  {
+   "kind": "image",
+   "name": "fal_ai_fractional_resolution",
+   "row_key": "fal_ai/fal-ai/nano-banana-2",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "metadata": {
+     "comment": "priced by the request's resolution field (0.5K, 1K default, 2K, 4K); the web search and high thinking surcharges are not modeled"
+    },
+    "mode": "image_generation",
+    "output_cost_per_image": 0.08,
+    "output_cost_per_image_0.5K": 0.06,
+    "output_cost_per_image_1K": 0.08,
+    "output_cost_per_image_2K": 0.12,
+    "output_cost_per_image_4K": 0.16,
+    "source": "https://fal.ai/models/fal-ai/nano-banana-2",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ]
+   },
+   "provider": "fal_ai",
+   "returned_images": 1,
+   "resolution": "0.5K",
+   "expected": {
+    "total": 0.06
+   }
+  },
+  {
+   "kind": "image",
+   "name": "fal_ai_resolution_without_reported_units",
+   "row_key": "fal_ai/google/nano-banana-2.1",
+   "row": {
+    "litellm_provider": "fal_ai",
+    "metadata": {
+     "comment": "fal bills this endpoint by tokens and reports the charge in the x-fal-billable-units response header, priced at output_cost_per_billable_unit dollars per unit. The per-image prices are fal's representative costs by the request's resolution field (1K default, 2K, 4K) for a short prompt, used when the header is absent"
+    },
+    "mode": "image_generation",
+    "output_cost_per_billable_unit": 1.0,
+    "output_cost_per_image": 0.04,
+    "output_cost_per_image_1K": 0.04,
+    "output_cost_per_image_2K": 0.059,
+    "output_cost_per_image_4K": 0.134,
+    "source": "https://fal.ai/models/google/nano-banana-2.1",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ]
+   },
+   "provider": "fal_ai",
+   "returned_images": 2,
+   "resolution": "2K",
+   "expected": {
+    "total": 0.118
+   }
   }
  ]
 }
