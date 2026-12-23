@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Final, List, Literal, Optional, cast
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -3022,6 +3023,76 @@ class TestTemporaryMCPSessionEndpoints:
         assert result is expected_auth
         _, call_kwargs = auth_builder_mock.call_args
         assert call_kwargs["api_key"] == "Bearer sk-header-key"
+
+    @staticmethod
+    def _oauth_request(method: str, path: str, headers: dict[str, str]) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": method,
+                "scheme": "http",
+                "server": ("gateway.test", 80),
+                "path": path,
+                "query_string": b"redirect_uri=http%3A%2F%2Fapp.test%2Fcb&state=abc",
+                "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+            }
+        )
+
+    @staticmethod
+    async def _oauth_auth_with_rejected_key(request: Request) -> UserAPIKeyAuth:
+        from litellm.proxy._types import ProxyException
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+            _mcp_oauth_user_api_key_auth,
+        )
+
+        rejection = ProxyException(message="Malformed API Key passed in.", type="auth_error", param=None, code=401)
+        with (
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.user_api_key_auth_builder",
+                AsyncMock(side_effect=rejection),
+            ),
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.read_request_body",
+                AsyncMock(return_value={}),
+            ),
+        ):
+            return await _mcp_oauth_user_api_key_auth(request)
+
+    @pytest.mark.asyncio
+    async def test_signed_out_browser_on_authorize_is_sent_to_login_and_back(self):
+        request = self._oauth_request("GET", "/v1/mcp/server/oauth/linear/authorize", {"Accept": "text/html,*/*"})
+
+        with pytest.raises(HTTPException) as redirect:
+            await self._oauth_auth_with_rejected_key(request)
+
+        assert redirect.value.status_code == 303
+        location = urlparse(redirect.value.headers["Location"])
+        assert (location.netloc, location.path) == ("gateway.test", "/sso/key/generate")
+        assert parse_qs(location.query) == {
+            "return_to": ["/v1/mcp/server/oauth/linear/authorize?redirect_uri=http%3A%2F%2Fapp.test%2Fcb&state=abc"]
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "path", "headers"),
+        [
+            pytest.param("GET", "/v1/mcp/server/oauth/linear/authorize", {}, id="api-client-without-html-accept"),
+            pytest.param(
+                "GET",
+                "/v1/mcp/server/oauth/linear/authorize",
+                {"Accept": "text/html", "Authorization": "not-a-bearer-key"},
+                id="bad-authorization-header",
+            ),
+            pytest.param("POST", "/v1/mcp/server/oauth/linear/token", {"Accept": "text/html"}, id="token-exchange"),
+        ],
+    )
+    async def test_rejected_key_outside_browser_authorize_still_gets_401(self, method, path, headers):
+        from litellm.proxy._types import ProxyException
+
+        with pytest.raises(ProxyException) as rejection:
+            await self._oauth_auth_with_rejected_key(self._oauth_request(method, path, headers))
+
+        assert str(rejection.value.code) == "401"
 
     @pytest.mark.asyncio
     async def test_mcp_oauth_user_api_key_auth_requires_oauth2_for_delegate_bypass(

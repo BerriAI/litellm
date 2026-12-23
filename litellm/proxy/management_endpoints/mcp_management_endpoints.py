@@ -187,6 +187,7 @@ if MCP_AVAILABLE:
         MCPUserEnvVarsRequest,
         MCPUserEnvVarsStatus,
         NewMCPServerRequest,
+        ProxyException,
         RejectMCPServerRequest,
         SpecialMCPServerName,
         UpdateMCPServerRequest,
@@ -263,6 +264,7 @@ if MCP_AVAILABLE:
     )
     from litellm.proxy.mcp_server.discoverable_endpoints import (  # noqa: F401  # legacy module exports
         _raise_if_not_oauth2,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+        _redirect_to_litellm_login,  # pyright: ignore[reportPrivateUsage]  # the login round trip /authorize already uses
         authorize_with_server,
         client_supplied_application_type,
         client_supplied_redirect_uris,
@@ -2679,17 +2681,35 @@ if MCP_AVAILABLE:
         )
         request_data = populate_request_with_path_params(request_data=request_data, request=request)
 
-        authenticated: Final = await user_api_key_auth_builder(
-            request=request,
-            api_key=api_key,
-            azure_api_key_header="",
-            anthropic_api_key_header=None,
-            google_ai_studio_api_key_header=None,
-            azure_apim_header=None,
-            request_data=request_data,
-        )
+        try:
+            authenticated: Final = await user_api_key_auth_builder(
+                request=request,
+                api_key=api_key,
+                azure_api_key_header="",
+                anthropic_api_key_header=None,
+                google_ai_studio_api_key_header=None,
+                azure_apim_header=None,
+                request_data=request_data,
+            )
+        except (ProxyException, HTTPException) as auth_error:
+            if _is_signed_out_browser_authorize(request, auth_error):
+                raise HTTPException(
+                    status_code=status.HTTP_303_SEE_OTHER,
+                    headers={"Location": _redirect_to_litellm_login(request).headers["location"]},
+                ) from auth_error
+            raise
         enforce_request_key_ip_allowlist(authenticated.allowed_ips, request)
         return authenticated
+
+    def _is_signed_out_browser_authorize(request: Request, auth_error: ProxyException | HTTPException) -> bool:
+        status_code: Final = auth_error.code if isinstance(auth_error, ProxyException) else auth_error.status_code
+        return (
+            str(status_code) == str(status.HTTP_401_UNAUTHORIZED)
+            and request.method == "GET"
+            and request.url.path.rstrip("/").endswith("/authorize")
+            and not request.headers.get("Authorization")
+            and "text/html" in request.headers.get("Accept", "")
+        )
 
     async def _get_cached_temporary_mcp_server_or_404(
         server_id: str,
