@@ -579,14 +579,10 @@ fn the_bundled_catalog_serves_the_registry_like_a_full_parse() {
 }
 
 #[rstest]
-fn the_converse_sampling_flag_is_read_flat_and_in_the_bedrock_provider_config() {
+fn the_converse_sampling_flag_is_read_from_its_flat_field() {
     let document = json!({
         "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
-        "Test": {
-            "litellm_provider": "bedrock_converse",
-            "bedrock_converse_supports_sampling_params": false,
-            "bedrock_provider_config": {"converse_supports_sampling_params": false}
-        }
+        "Test": {"litellm_provider": "bedrock_converse", "bedrock_converse_supports_sampling_params": false}
     });
     let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
         .iter()
@@ -599,13 +595,24 @@ fn the_converse_sampling_flag_is_read_flat_and_in_the_bedrock_provider_config() 
         model.attributes.bedrock_converse_supports_sampling_params,
         Some(false)
     );
-    assert_eq!(
-        model
-            .attributes
-            .bedrock_provider_config
-            .as_ref()
-            .unwrap()
-            .converse_supports_sampling_params,
-        Some(false)
+}
+
+#[rstest]
+fn the_converse_sampling_flag_inside_bedrock_provider_config_is_refused() {
+    let document = json!({
+        "fallback_generalizations": {"rules": [{"name": "family", "pattern": "^new-", "model_info": {}}]},
+        "Test": {
+            "litellm_provider": "bedrock_converse",
+            "bedrock_provider_config": {"converse_supports_sampling_params": false}
+        }
+    });
+    let problems: Vec<String> = Catalog::problems(document.to_string().as_bytes())
+        .iter()
+        .map(report)
+        .collect();
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(
+        problems[0].contains("unknown field `converse_supports_sampling_params`"),
+        "{problems:#?}"
     );
 }

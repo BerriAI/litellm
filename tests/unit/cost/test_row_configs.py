@@ -116,12 +116,6 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
             "bedrock_provider_config", "supports_tool_call_streaming", False, "bedrock_supports_tool_call_streaming"
         ),
         pytest.param(
-            "bedrock_provider_config",
-            "converse_supports_sampling_params",
-            False,
-            "bedrock_converse_supports_sampling_params",
-        ),
-        pytest.param(
             "vertex_ai_provider_config",
             "supports_speaker_labels_with_custom_vocabulary",
             True,
