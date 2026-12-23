@@ -1356,14 +1356,14 @@ async def test_a_finished_read_never_bills_a_response_already_billed_or_billed_b
     assert table.rows == stored
 
 
-def _configured_deployment_router(fetched: ResponsesAPIResponse) -> MagicMock:
+def _configured_deployment_router(fetched: ResponsesAPIResponse, model: str = "openai/gpt-5.6") -> MagicMock:
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 
     router: Final = MagicMock()
     router.get_deployment = MagicMock(
         return_value=Deployment(
             model_name="gpt-5.6",
-            litellm_params=LiteLLM_Params(model="openai/gpt-5.6"),
+            litellm_params=LiteLLM_Params(model=model),
             model_info=ModelInfo(id="deployment-read"),
         )
     )
@@ -1450,20 +1450,26 @@ def _request_for(method: str, path: str, body: bytes):
     [("get_response", "completed"), ("cancel_response", "cancelled")],
 )
 @pytest.mark.parametrize(
-    "read_body, billed_input_tokens, deployment_fetches",
-    [(b"", 1000, 0), (b'{"api_base": "https://caller.example/v1"}', 100, 1)],
+    "read_body, deployment_model, billed_input_tokens, deployment_fetches",
+    [
+        (b"", "openai/gpt-5.6", 1000, 0),
+        (b'{"api_base": "https://caller.example/v1"}', "openai/gpt-5.6", 100, 1),
+        (b'{"aws_region_name": "eu-west-1"}', "openai/gpt-5.6", 1000, 0),
+        (b'{"aws_region_name": "eu-west-1"}', "bedrock/us.anthropic.claude-haiku-5-5", 100, 1),
+    ],
 )
 async def test_a_finished_read_or_cancel_bills_usage_only_the_configured_deployment_reported(
     monkeypatch: pytest.MonkeyPatch,
     endpoint_name: str,
     finished_status: str,
     read_body: bytes,
+    deployment_model: str,
     billed_input_tokens: int,
     deployment_fetches: int,
 ):
     """A read or cancel the caller sends to its own endpoint returns whatever usage that endpoint
     claims, so it bills from a fetch through the configured deployment instead, and either way the
-    response reports the cost it billed."""
+    response reports the cost it billed. AWS fields redirect only a deployment that reads them."""
     from fastapi import Response as FastAPIResponse
 
     from litellm.integrations.custom_logger import CustomLogger
@@ -1476,7 +1482,9 @@ async def test_a_finished_read_or_cancel_bills_usage_only_the_configured_deploym
     spend_events: Final = _CapturingLogger()
     monkeypatch.setattr(litellm, "_async_success_callback", [spend_events])
     stored: Final = _one_pending_background_response()
-    router: Final = _configured_deployment_router(_background_response(stored.response_id, finished_status, 100))
+    router: Final = _configured_deployment_router(
+        _background_response(stored.response_id, finished_status, 100), deployment_model
+    )
     processor: Final = MagicMock()
     processor.base_process_llm_request = AsyncMock(
         return_value=_background_response(stored.response_id, finished_status, 1000)

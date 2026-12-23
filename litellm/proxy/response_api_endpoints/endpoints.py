@@ -142,6 +142,7 @@ from litellm.responses.streaming_iterator import (
     spawn_logging_task,
     turn_refusal_frame,
 )
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router import Router
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
@@ -149,6 +150,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 from litellm.types.responses.main import DeleteResponseResult
+from litellm.types.router import Deployment
 from litellm.types.token_count import TokenCountSourceFields
 from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, CallTypes, TokenCountResponse
 from litellm.utils import get_base_model_from_metadata
@@ -988,7 +990,9 @@ async def get_response(
 
     # Normal provider response flow
     data: Final[dict[str, object]] = await read_request_body(request=request)
-    read_settles_billing: Final = not carries_client_side_overrides(data)
+    read_settles_billing: Final = not carries_client_side_overrides(
+        data, serving_deployment=_serving_deployment(response_id, llm_router)
+    )
     data["response_id"] = response_id
     retrieve_extra_query: Final = _extra_query_with_query_params(
         data.get("extra_query"), request, _RETRIEVE_QUERY_PARAMS
@@ -1143,6 +1147,13 @@ class _BackgroundCostCheck(Protocol):
         response: ResponsesAPIResponse,
         track_untracked: _UntrackedResponseTracker | None = None,
     ) -> _BilledCharge | None: ...
+
+
+def _serving_deployment(response_id: str, llm_router: Router | None) -> Deployment | None:
+    model_id: Final = ResponsesAPIRequestUtils.get_model_id_from_response_id(response_id)
+    if llm_router is None or model_id is None:
+        return None
+    return llm_router.registry().deployment(model_id)
 
 
 def _background_cost_check() -> _BackgroundCostCheck | None:
@@ -2148,7 +2159,9 @@ async def cancel_response(
 
     # Normal provider response flow
     data: Final = await read_request_body(request=request)
-    read_settles_billing: Final = not carries_client_side_overrides(data)
+    read_settles_billing: Final = not carries_client_side_overrides(
+        data, serving_deployment=_serving_deployment(response_id, llm_router)
+    )
     data["response_id"] = response_id
     processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:

@@ -123,6 +123,7 @@ from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
     abbreviate_api_key,
     bearer_credential,
+    carries_aws_credential_or_region,
     checks_team_s3_buckets_in_handler,
     enforce_request_key_ip_allowlist,
     fallback_target_model_name,
@@ -143,6 +144,7 @@ from litellm.proxy.auth.auth_utils import (
     refusals_fail_authentication,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
+    request_fallback_model_names,
     request_fields_for_body_check,
     route_in_additonal_public_routes,
 )
@@ -438,6 +440,29 @@ async def budget_served_model(
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
     return request_served_model(model, valid_token, group_alias, llm_router)
+
+
+async def body_check_served_models(
+    request_data: Mapping[str, object], valid_token: UserAPIKeyAuth, llm_router: litellm.Router | None
+) -> tuple[str, ...]:
+    from litellm.proxy import proxy_server as proxy
+
+    settings: Final = await proxy.proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=valid_token, prisma_client=proxy.prisma_client, proxy_logging_obj=proxy.proxy_logging_obj
+    )
+    router_settings: Final[Mapping[str, object]] = settings if isinstance(settings, Mapping) else MappingProxyType({})
+    selected: Final = (
+        request_data.get("model"),
+        proxy.user_model_view(),
+        proxy.general_settings_view().get("completion_model"),
+    )
+    requested: Final = (
+        *(name for name in selected if isinstance(name, str) and name),
+        *request_fallback_model_names(request_data),
+        *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
+    )
+    group_alias: Final = router_settings.get("model_group_alias")
+    return tuple(dict.fromkeys(request_served_model(name, valid_token, group_alias, llm_router) for name in requested))
 
 
 async def _persistent_chat_budget_model(
@@ -3008,6 +3033,30 @@ async def _load_team_member_default_model_budget(
     )
 
 
+async def _recheck_request_body_after_key_lookup(
+    user_api_key_auth_obj: UserAPIKeyAuth, request: Request, request_data: Mapping[str, object], route: str
+) -> None:
+    from litellm.proxy.proxy_server import general_settings_view, llm_router
+
+    body: Final = request_fields_for_body_check(request, request_data)
+    carries_aws: Final = carries_aws_credential_or_region(body)
+    if not carries_aws and getattr(request.state, "deferred_model_body_check", False) is not True:
+        return
+    body_model: Final = request_data.get("model")
+    is_request_body_safe(
+        request_body=body,
+        general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings_view()),
+        llm_router=llm_router,
+        model=body_model if isinstance(body_model, str) else "",
+        route=route,
+        team_id=user_api_key_auth_obj.team_id,
+        defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+        served_models=(
+            await body_check_served_models(request_data, user_api_key_auth_obj, llm_router) if carries_aws else None
+        ),
+    )
+
+
 @tracer.wrap()
 async def run_centralized_common_checks(
     user_api_key_auth_obj: UserAPIKeyAuth,
@@ -3053,17 +3102,8 @@ async def run_centralized_common_checks(
         user_custom_auth,
     )
 
-    if not sub_call and getattr(request.state, "deferred_model_body_check", False) is True:
-        body_model: Final = request_data.get("model")
-        is_request_body_safe(
-            request_body=request_fields_for_body_check(request, request_data),
-            general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
-            llm_router=llm_router,
-            model=body_model if isinstance(body_model, str) else "",
-            route=route,
-            team_id=user_api_key_auth_obj.team_id,
-            defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
-        )
+    if not sub_call:
+        await _recheck_request_body_after_key_lookup(user_api_key_auth_obj, request, request_data, route)
 
     # Public routes (e.g. /health/liveness) are exempt from
     # auth in the builder — the wrapper must not retroactively apply

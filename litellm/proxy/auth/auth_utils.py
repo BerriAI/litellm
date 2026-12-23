@@ -411,6 +411,9 @@ _AWS_CREDENTIAL_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
         LlmProviders.STRANDS_DECIDER.value,
     )
 )
+_AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = _AWS_CREDENTIAL_READING_PROVIDERS | frozenset(
+    (LlmProviders.AUTO_ROUTER.value,)
+)
 
 
 def _deployment_provider(litellm_params: LiteLLMParamsTypedDict) -> str | None:
@@ -431,6 +434,22 @@ def _model_group_reads(
     deployments: Final = _model_group_deployments(model, llm_router, team_id)
     providers: Final = frozenset(_deployment_provider(deployment["litellm_params"]) for deployment in deployments)
     return not deployments or None in providers or bool(providers & reading_providers)
+
+
+UnresolvedModel: TypeAlias = Literal["reads", "deferred"]
+
+
+def _model_group_reads_aws(
+    model: str, llm_router: Router | None, team_id: str | None, unresolved: UnresolvedModel
+) -> bool:
+    deployments: Final = _model_group_deployments(model, llm_router, team_id) if llm_router is not None else ()
+    if deployments:
+        providers: Final = frozenset(_deployment_provider(deployment["litellm_params"]) for deployment in deployments)
+        return None in providers or bool(providers & _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS)
+    provider: Final = inferred_provider(model)
+    if provider is not None:
+        return provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+    return llm_router is None or not model or unresolved == "reads"
 
 
 def _allow_model_level_clientside_configurable_parameters(
@@ -568,6 +587,7 @@ _TRANSCRIPTION_SESSION_ROUTES: Final[frozenset[str]] = frozenset(
 _TRANSCRIPTION_SESSION_FIELDS: Final[frozenset[str]] = frozenset(("client_secret",))
 _TOKEN_INTROSPECTION_ROUTE: Final = "/introspect"
 _RAG_INGEST_ROUTES: Final[frozenset[str]] = frozenset(("/v1/rag/ingest", "/rag/ingest"))
+_AWS_CREDENTIAL_AND_REGION_FIELDS: Final = frozenset(AWS_CREDENTIAL_AND_REGION_PARAMS)
 _RAG_INGEST_VECTOR_STORE_FIELDS: Final[frozenset[str]] = frozenset(("aws_region_name",))
 _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS | frozenset(
     (*_AZURE_ENTRA_CREDENTIAL_PARAMS, *AWS_CREDENTIAL_AND_REGION_PARAMS)
@@ -875,7 +895,14 @@ def _distinct_opt_in_groups(
 
 
 def _resolve_opt_in_groups(
-    model: str, also_requested_models: tuple[str, ...], llm_router: Router | None, team_id: str | None = None
+    model: str,
+    also_requested_models: tuple[str, ...],
+    llm_router: Router | None,
+    team_id: str | None = None,
+    *,
+    served_models: tuple[str, ...] | None = None,
+    unresolved: UnresolvedModel = "reads",
+    aws_fields_reach_provider: bool = True,
 ) -> _OptInGroups:
     if len(frozenset(also_requested_models)) > _MAX_OPT_IN_FALLBACK_MODELS:
         raise ValueError(
@@ -885,16 +912,23 @@ def _resolve_opt_in_groups(
     every: Final = _distinct_opt_in_groups(
         _opt_in_model_groups(model, also_requested_models, llm_router, team_id), llm_router, team_id
     )
+    served: Final = (
+        every
+        if served_models is None
+        else _distinct_opt_in_groups(
+            _opt_in_model_groups(served_models[0] if served_models else "", served_models[1:], llm_router, team_id),
+            llm_router,
+            team_id,
+        )
+    )
     return _OptInGroups(
         every=every,
         vertex_target=tuple(
             group for group in every if _model_group_reads(_VERTEX_TARGET_READING_PROVIDERS, group, llm_router, team_id)
         ),
-        aws=tuple(
-            group
-            for group in every
-            if _model_group_reads(_AWS_CREDENTIAL_READING_PROVIDERS, group, llm_router, team_id)
-        ),
+        aws=tuple(group for group in served if _model_group_reads_aws(group, llm_router, team_id, unresolved))
+        if aws_fields_reach_provider
+        else (),
         team_id=team_id,
     )
 
@@ -1200,6 +1234,9 @@ def is_request_body_safe(
     team_id: str | None = None,
     defer_model_checks: bool = False,
     defer_s3_buckets: bool = False,
+    served_models: tuple[str, ...] | None = None,
+    unresolved: UnresolvedModel = "reads",
+    aws_fields_reach_provider: bool = True,
 ) -> bool:
     """
     Check if the request body is safe.
@@ -1235,8 +1272,17 @@ def is_request_body_safe(
         *request_fallback_model_names(root_body),
         *((route_model,) if route_model else ()),
     )
+    served: Final = None if served_models is None else (*served_models, *((route_model,) if route_model else ()))
     opt_in_groups: Final = cache(
-        lambda: _resolve_opt_in_groups(model or route_model or "", also_requested_models, llm_router, team_id)
+        lambda: _resolve_opt_in_groups(
+            model or route_model or "",
+            also_requested_models,
+            llm_router,
+            team_id,
+            served_models=served,
+            unresolved=unresolved,
+            aws_fields_reach_provider=aws_fields_reach_provider,
+        )
     )
     _check_banned_params(
         root_body,
@@ -1392,11 +1438,34 @@ def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
     return tuple(mapping for entry in entries if (mapping := _coerce_metadata_to_dict(entry)) is not None)
 
 
-def carries_client_side_overrides(request_body: object) -> bool:
+def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool:
+    fallback_targets: Final = tuple(
+        target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping)
+    )
+    bodies: Final = (request_body, *_nested_configs(request_body), *fallback_targets)
+    return any(not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in bodies)
+
+
+def deployment_reads_aws_fields(deployment: Deployment | None) -> bool:
+    if deployment is None:
+        return True
+    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(
+        deployment.litellm_params.model
+    )
+    return provider is None or provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+
+
+def carries_client_side_overrides(request_body: object, *, serving_deployment: Deployment | None) -> bool:
     if not isinstance(request_body, dict):
         return False
     try:
-        return not is_request_body_safe(request_body=request_body, general_settings={}, llm_router=None, model="")
+        return not is_request_body_safe(
+            request_body=request_body,
+            general_settings={},
+            llm_router=None,
+            model="",
+            aws_fields_reach_provider=deployment_reads_aws_fields(serving_deployment),
+        )
     except ValueError:
         return True
 
@@ -1516,6 +1585,7 @@ async def pre_db_read_auth_checks(
         route=route,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+        unresolved="deferred" if defer_team_checks else "reads",
     )
 
     # Check 3. Check if IP address is allowed
