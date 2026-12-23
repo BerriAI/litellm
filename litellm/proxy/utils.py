@@ -4996,13 +4996,48 @@ class ProxyLogging:
         """
         return ProxyLogging.callback_capabilities().has_iterator_override
 
-    def needs_per_chunk_streaming_hook(self) -> bool:
-        """Whether ``async_data_generator`` needs to call the per-chunk
-        ``_apply_streaming_chunk_hooks`` for every emitted chunk. Instance
-        method for the same reason as :py:meth:`needs_iterator_wrap`.
-        """
+    def needs_per_chunk_streaming_hook(
+        self,
+        data: dict[str, object],  # mutable-ok: the proxy request dict check_and_merge_model_level_guardrails takes
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> tuple[CustomLogger, ...]:
+        """:py:meth:`streaming_chunk_callbacks` as an instance method, for the same reason as
+        :py:meth:`needs_iterator_wrap`."""
+        return ProxyLogging.streaming_chunk_callbacks(data, user_api_key_dict)
+
+    @staticmethod
+    def streaming_chunk_callbacks(
+        data: dict[str, object],  # mutable-ok: the proxy request dict check_and_merge_model_level_guardrails takes
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> tuple[CustomLogger, ...]:
+        """The callbacks whose ``async_post_call_streaming_hook`` runs on this request's stream."""
         caps: Final = ProxyLogging.callback_capabilities()
-        return caps.has_streaming_chunk_override or caps.has_guardrail
+        if not caps.has_streaming_chunk_override and not caps.has_guardrail:
+            return ()
+        overrides: Final = tuple(
+            callback
+            for callback in caps.resolved_callbacks
+            if isinstance(callback, CustomLogger)
+            and (
+                _overrides_hook(callback, "async_post_call_streaming_hook")
+                or "async_post_call_streaming_hook" in vars(callback)
+            )
+        )
+        if not any(isinstance(callback, CustomGuardrail) for callback in overrides):
+            return overrides
+        from litellm.proxy.proxy_server import llm_router
+
+        pipeline_gated: Final = stream_gated_guardrail_names(data, user_api_key_dict)
+        merged: Final = check_and_merge_model_level_guardrails(data=data, llm_router=llm_router)
+        return tuple(
+            callback
+            for callback in overrides
+            if not isinstance(callback, CustomGuardrail)
+            or (
+                callback.guardrail_name not in pipeline_gated
+                and callback.should_run_guardrail(data=merged, event_type=GuardrailEventHooks.post_call) is True
+            )
+        )
 
     @staticmethod
     def has_during_call_guardrails() -> bool:
@@ -6171,6 +6206,7 @@ class ProxyLogging:
         response: object,
         user_api_key_dict: UserAPIKeyAuth,
         str_so_far: str | None = None,
+        chunk_callbacks: Sequence[CustomLogger] | None = None,
     ) -> object:
         """
         Allow user to modify outgoing streaming data -> per chunk
@@ -6178,17 +6214,13 @@ class ProxyLogging:
         Covers:
         1. /chat/completions
         """
-        # Per-chunk fast path: skip the response-string materialization and
-        # callback scan when no configured callback overrides
-        # ``async_post_call_streaming_hook`` AND no CustomGuardrail is
-        # active. ``get_response_string`` walks every choice/delta on the
-        # chunk so paying it per chunk for no-op callbacks dominated stream
-        # CPU time even after the iterator-chain fix.
-        caps: Final = ProxyLogging.callback_capabilities()
-        if not caps.has_streaming_chunk_override and not caps.has_guardrail:
+        callbacks: Final = (
+            ProxyLogging.streaming_chunk_callbacks(data, user_api_key_dict)
+            if chunk_callbacks is None
+            else chunk_callbacks
+        )
+        if not callbacks:
             return response
-
-        from litellm.proxy.proxy_server import llm_router
 
         response_str: str | None = None
         if isinstance(response, (ModelResponse, ModelResponseStream)):
@@ -6198,60 +6230,20 @@ class ProxyLogging:
 
             response_str = extract_text_from_a2a_response(response)
         if response_str is not None:
-            # Cache model-level guardrails check per-request to avoid repeated
-            # dict lookups + llm_router.get_deployment() per callback per chunk.
-            _cached_guardrail_data: dict | None = None
-            _guardrail_data_computed = False
-            pipeline_gated: Final = (
-                stream_gated_guardrail_names(data, user_api_key_dict) if caps.has_guardrail else frozenset()
-            )
-
-            for callback in litellm.callbacks:
-                try:
-                    _callback: CustomLogger | None = None
-                    if isinstance(callback, CustomGuardrail):
-                        if callback.guardrail_name in pipeline_gated:
-                            continue
-                        # Main - V2 Guardrails implementation
-                        from litellm.types.guardrails import GuardrailEventHooks
-
-                        ## CHECK FOR MODEL-LEVEL GUARDRAILS (cached per-request)
-                        if not _guardrail_data_computed:
-                            _cached_guardrail_data = check_and_merge_model_level_guardrails(
-                                data=data, llm_router=llm_router
-                            )
-                            _guardrail_data_computed = True
-
-                        if (
-                            callback.should_run_guardrail(
-                                data=_cached_guardrail_data,
-                                event_type=GuardrailEventHooks.post_call,
-                            )
-                            is not True
-                        ):
-                            continue
-                    if isinstance(callback, str):
-                        _callback = litellm.litellm_core_utils.litellm_logging.get_custom_logger_compatible_class(
-                            cast(_custom_logger_compatible_callbacks_literal, callback)
-                        )
-                    else:
-                        _callback = callback
-                    if _callback is not None and isinstance(_callback, CustomLogger):
-                        response = _drop_token_ids_ahead_of_chunk_check(  # rebind-ok: hooks see the filtered chunk
-                            _callback, response, data
-                        )
-                        if not response_str:
-                            continue
-                        callback_response = await self._invoke_streaming_chunk_callback(
-                            callback=_callback,
-                            user_api_key_dict=user_api_key_dict,
-                            response_text=(str_so_far or "") + response_str,
-                            data=data,
-                        )
-                        if callback_response is not None:
-                            response = callback_response
-                except Exception as e:
-                    raise e
+            for callback in callbacks:
+                response = _drop_token_ids_ahead_of_chunk_check(  # rebind-ok: hooks see the filtered chunk
+                    callback, response, data
+                )
+                if not response_str:
+                    continue
+                callback_response = await self._invoke_streaming_chunk_callback(
+                    callback=callback,
+                    user_api_key_dict=user_api_key_dict,
+                    response_text=(str_so_far or "") + response_str,
+                    data=data,
+                )
+                if callback_response is not None:
+                    response = callback_response
         return response
 
     async def _invoke_streaming_chunk_callback(

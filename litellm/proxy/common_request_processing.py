@@ -6468,19 +6468,10 @@ class ProxyBaseLLMRequestProcessing:
         before output, as the reply a block on the first attempt gets.
         """
         verbose_proxy_logger.debug("inside generator")
-        # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
-        # is needed. When no callback overrides ``async_post_call_streaming_hook``,
-        # no CustomGuardrail is active, and cost injection is disabled, the
-        # per-chunk hook returns the chunk unchanged, ``str_so_far`` is never
-        # consumed, and cost injection is a no-op -- so the per-chunk coroutine
-        # await, response-string materialization, and cost-injection call are
-        # pure overhead on the streaming hot path (the default config).
-        caps: Final = ProxyLogging.callback_capabilities()
         request_headers: Final = proxy_request_headers(
             request_data  # pyright: ignore[reportUnknownArgumentType]  # request_data is the untyped proxy request dict
         )
         cost_injection_enabled: Final = stream_cost_injection_requested(request_headers)
-        fast_path = not caps.has_streaming_chunk_override and not caps.has_guardrail and not cost_injection_enabled
         debug_enabled: Final = verbose_proxy_logger.isEnabledFor(logging.DEBUG)
         stream_completed = False
         client_disconnected = False
@@ -6499,6 +6490,11 @@ class ProxyBaseLLMRequestProcessing:
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         _hold_stream_failures(timing_sink)
         try:
+            chunk_callbacks: Final = ProxyLogging.streaming_chunk_callbacks(
+                request_data,  # pyright: ignore[reportUnknownArgumentType]  # request_data is the untyped proxy request dict
+                user_api_key_dict,
+            )
+            fast_path: Final = not chunk_callbacks and not cost_injection_enabled
             str_so_far = ""
             async for chunk in guarded_stream:
                 chunk_received_at = time.perf_counter()
@@ -6513,6 +6509,7 @@ class ProxyBaseLLMRequestProcessing:
                         response=chunk,
                         data=request_data,
                         str_so_far=str_so_far,
+                        chunk_callbacks=chunk_callbacks,
                     )
 
                     if isinstance(chunk, (ModelResponse, ModelResponseStream)):

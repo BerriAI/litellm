@@ -1132,7 +1132,7 @@ def test_serialize_streaming_chunk_invalid_input_raises_attribute_error():
 async def test_apply_streaming_chunk_hooks_appends_to_str_so_far(monkeypatch):
     chunk = _simple_chunk(content="abc")
 
-    async def _passthrough(*, user_api_key_dict, response, data, str_so_far=None):
+    async def _passthrough(*, user_api_key_dict, response, data, str_so_far=None, chunk_callbacks=None):
         return response
 
     monkeypatch.setattr(ps.proxy_logging_obj, "async_post_call_streaming_hook", _passthrough)
@@ -1214,7 +1214,7 @@ def _patch_logging_flags(monkeypatch, needs_wrap=False, needs_per_chunk=False):
     monkeypatch.setattr(
         ps.proxy_logging_obj,
         "needs_per_chunk_streaming_hook",
-        lambda: needs_per_chunk,
+        lambda *_: needs_per_chunk,
     )
     # ``_fire_deferred_stream_logging`` is a classmethod — patch the
     # underlying function so the no-wrap branch is a no-op rather than

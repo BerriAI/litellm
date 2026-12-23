@@ -241,16 +241,21 @@ def test_needs_iterator_wrap_error_raises(proxy_logging, monkeypatch):
         proxy_logging.needs_iterator_wrap()
 
 
-def test_needs_per_chunk_streaming_hook_truth_table(proxy_logging, monkeypatch, mock_callbacks_disabled):
+def test_needs_per_chunk_streaming_hook_truth_table(
+    proxy_logging, monkeypatch, mock_callbacks_disabled, make_user_api_key_auth
+):
+    def needs() -> bool:
+        return bool(proxy_logging.needs_per_chunk_streaming_hook({}, make_user_api_key_auth()))
+
     snapshot = {
-        "empty_false": proxy_logging.needs_per_chunk_streaming_hook(),
+        "empty_false": needs(),
     }
     monkeypatch.setattr(litellm, "callbacks", [_OverridesPerChunk()])
     ProxyLogging._callback_capabilities_cache.clear()
-    snapshot["per_chunk_override_true"] = proxy_logging.needs_per_chunk_streaming_hook()
+    snapshot["per_chunk_override_true"] = needs()
     monkeypatch.setattr(litellm, "callbacks", [_OverridesIterator()])
     ProxyLogging._callback_capabilities_cache.clear()
-    snapshot["only_iter_override_false"] = proxy_logging.needs_per_chunk_streaming_hook()
+    snapshot["only_iter_override_false"] = needs()
     assert snapshot == {
         "empty_false": False,
         "per_chunk_override_true": True,
@@ -258,7 +263,7 @@ def test_needs_per_chunk_streaming_hook_truth_table(proxy_logging, monkeypatch, 
     }
 
 
-def test_needs_per_chunk_streaming_hook_error_raises(proxy_logging, monkeypatch):
+def test_needs_per_chunk_streaming_hook_error_raises(proxy_logging, monkeypatch, make_user_api_key_auth):
     monkeypatch.setattr(litellm, "callbacks", ["x"])
     monkeypatch.setattr(
         litellm.litellm_core_utils.litellm_logging,
@@ -266,7 +271,7 @@ def test_needs_per_chunk_streaming_hook_error_raises(proxy_logging, monkeypatch)
         lambda *a, **kw: (_ for _ in ()).throw(KeyError("oops")),
     )
     with pytest.raises(KeyError):
-        proxy_logging.needs_per_chunk_streaming_hook()
+        proxy_logging.needs_per_chunk_streaming_hook({}, make_user_api_key_auth())
 
 
 def test_has_during_call_guardrails_truth_table(monkeypatch, mock_callbacks_disabled):

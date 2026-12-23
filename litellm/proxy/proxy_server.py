@@ -10581,12 +10581,14 @@ async def _apply_streaming_chunk_hooks(
     user_api_key_dict: UserAPIKeyAuth,
     request_data: dict[str, object],
     str_so_far: str,
+    chunk_callbacks: Sequence[CustomLogger] | None = None,
 ) -> tuple[object, str]:
     chunk = await proxy_logging_obj.async_post_call_streaming_hook(
         user_api_key_dict=user_api_key_dict,
         response=chunk,
         data=request_data,
         str_so_far=str_so_far if str_so_far else None,
+        chunk_callbacks=chunk_callbacks,
     )
 
     if isinstance(chunk, (ModelResponse, ModelResponseStream)):
@@ -10908,12 +10910,9 @@ async def async_data_generator(
         # wrap is needed when any callback overrides
         # ``async_post_call_streaming_iterator_hook`` or has
         # ``apply_guardrail``; the per-chunk hook (which builds ``str_so_far``
-        # and calls ``async_post_call_streaming_hook``) is only needed when
-        # there is an active CustomGuardrail or a class that overrides the
-        # per-chunk hook. Coalescing them into a single flag forced wasted
-        # ``get_response_string`` work per chunk on every deployment that
-        # happened to ship a streaming-iterator override (the default).
-        needs_per_chunk_hook: Final = proxy_logging_obj.needs_per_chunk_streaming_hook()
+        # and calls ``async_post_call_streaming_hook``) is only needed when a
+        # callback overriding it runs for this request.
+        chunk_callbacks: Final = proxy_logging_obj.needs_per_chunk_streaming_hook(request_data, user_api_key_dict)
         stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
@@ -10953,13 +10952,14 @@ async def async_data_generator(
             chunk = item
             provider_answered = True
             chunk_received_at = time.perf_counter()
-            if needs_per_chunk_hook:
+            if chunk_callbacks:
                 ### CALL HOOKS ### - modify outgoing data
                 chunk, _str_so_far = await _apply_streaming_chunk_hooks(
                     chunk=chunk,
                     user_api_key_dict=user_api_key_dict,
                     request_data=request_data,
                     str_so_far=_str_so_far,
+                    chunk_callbacks=chunk_callbacks,
                 )
             stream_started = True
 
