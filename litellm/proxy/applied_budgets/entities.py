@@ -84,6 +84,31 @@ USER: Final = EntitySpec(
     ),
 )
 
+TEAM: Final = EntitySpec(
+    entity_type="team",
+    table='"LiteLLM_TeamTable"',
+    keys=("team_id",),
+    entity_id="{a}.team_id",
+    limits=OwnLimits(
+        rule_columns=(
+            "max_budget",
+            "soft_budget",
+            "budget_duration",
+            "tpm_limit",
+            "rpm_limit",
+            "tpd_limit",
+            "max_parallel_requests",
+            "model_max_budget",
+        ),
+        progress_columns=("budget_reset_at",),
+        limited=(
+            "{a}.max_budget IS NOT NULL OR {a}.soft_budget IS NOT NULL OR {a}.budget_duration IS NOT NULL"
+            " OR {a}.tpm_limit IS NOT NULL OR {a}.rpm_limit IS NOT NULL OR {a}.tpd_limit IS NOT NULL"
+            " OR {a}.max_parallel_requests IS NOT NULL OR COALESCE({a}.model_max_budget, '{{}}') <> '{{}}'"
+        ),
+    ),
+)
+
 TAG: Final = EntitySpec(
     entity_type="tag",
     table='"LiteLLM_TagTable"',
@@ -147,6 +172,7 @@ END_USER: Final = EntitySpec(
 # reset paths all follow the stored state.
 MIGRATED: Final[tuple[EntitySpec, ...]] = (
     USER,
+    TEAM,
     TEAM_MEMBER,
     ORGANIZATION,
     ORGANIZATION_MEMBER,

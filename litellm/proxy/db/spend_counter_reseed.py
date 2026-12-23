@@ -29,6 +29,7 @@ from litellm.proxy.applied_budgets.entities import (
     END_USER,
     ORGANIZATION,
     PROJECT,
+    TEAM,
     TEAM_MEMBER,
     USER,
     EntitySpec,
@@ -109,7 +110,7 @@ def recorded_window_spend(
 
 
 _APPLIED_COUNTERS: Final[Mapping[str, EntitySpec]] = MappingProxyType(
-    {"spend:user:": USER, "spend:org:": ORGANIZATION, "spend:project:": PROJECT}
+    {"spend:user:": USER, "spend:team:": TEAM, "spend:org:": ORGANIZATION, "spend:project:": PROJECT}
 )
 
 

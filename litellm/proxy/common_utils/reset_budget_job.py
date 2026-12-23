@@ -49,7 +49,8 @@ from litellm.proxy._types import (
     LiteLLM_UserTable,
     LiteLLM_VerificationToken,
 )
-from litellm.proxy.applied_budgets.spend import return_spend_of_due_budgets, user_period_spend
+from litellm.proxy.applied_budgets.entities import TEAM
+from litellm.proxy.applied_budgets.spend import entity_period_spend, return_spend_of_due_budgets, user_period_spend
 from litellm.proxy.common_utils.cache_invalidation_pubsub import broadcast_evictions
 from litellm.proxy.common_utils.timezone_utils import (
     BudgetResetSettings,
@@ -2058,14 +2059,26 @@ class ResetBudgetJob:
             updated_teams: Final[list[_RowReset[_TeamResetRow]]] = []
             failed_teams: Final[list[Mapping[str, object]]] = []
             if teams_to_reset is not None and len(teams_to_reset) > 0:
+                reset_team_keys: Final = tuple(
+                    (team_id,) for team in teams_to_reset if isinstance(team_id := getattr(team, "team_id", None), str)
+                )
+                team_period_spend: Final = await self._with_db_retry(
+                    lambda: entity_period_spend(self.prisma_client.db, TEAM, reset_team_keys),
+                    reason="reset_budget_read_teams_failure",
+                )
                 for team in teams_to_reset:
                     try:
+                        reset_team = (
+                            team.model_copy(update={"spend": team_period_spend[team.team_id]})
+                            if team.team_id in team_period_spend
+                            else team
+                        )
                         pre_reset_spend, expected_reset_at = (
-                            float(team.spend or 0.0),
-                            team.budget_reset_at,
+                            float(reset_team.spend or 0.0),
+                            reset_team.budget_reset_at,
                         )
                         updated_team = await ResetBudgetJob._reset_budget_for_team(
-                            team=team,
+                            team=reset_team,
                             current_time=now,
                             reset_settings=self.reset_settings,
                         )

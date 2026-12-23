@@ -65,6 +65,7 @@ from litellm.proxy.applied_budgets.entities import (
     ORGANIZATION_MEMBER,
     PROJECT,
     TAG,
+    TEAM,
     TEAM_MEMBER,
     EntitySpec,
 )
@@ -2869,8 +2870,16 @@ class DBSpendUpdateWriter:
                         prisma_client, "LiteLLM_TeamTable", outer_transaction=outer_transaction
                     ) as transaction:
                         async with transaction.batch_() as batcher:
+                            if flush_decides_destination():
+                                add_linked_spend(
+                                    batcher,
+                                    TEAM,
+                                    [((team_id,), cost) for team_id, cost in team_list_transactions.items()],
+                                )
                             # Sort by team_id for consistent lock ordering across pods to prevent deadlocks.
-                            for team_id, response_cost in sorted(team_list_transactions.items()):
+                            for team_id, response_cost in (
+                                () if flush_decides_destination() else sorted(team_list_transactions.items())
+                            ):
                                 verbose_proxy_logger.debug(
                                     "Updating spend for team id=%s by %s", team_id, response_cost
                                 )

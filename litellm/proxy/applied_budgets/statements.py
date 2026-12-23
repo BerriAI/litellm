@@ -68,18 +68,20 @@ WITH {_STATE}, entities AS (
     WHERE state.at IN {_TAKES_LIMITS}
     FOR UPDATE OF e
 ), budget AS (
-    INSERT INTO "LiteLLM_BudgetTable" (
+    INSERT INTO "LiteLLM_BudgetTable" AS stored (
         budget_id, {_columns(rule)}, budget_reset_at, created_by, updated_by, updated_at
     )
     SELECT budget_id, {_columns(rule)}, TIMESTAMP '9999-12-31 00:00:00', 'applied_budgets', 'applied_budgets', {_NOW}
     FROM entities WHERE limited
     ON CONFLICT (budget_id) DO UPDATE SET {rule_updates}, updated_at = EXCLUDED.updated_at
+    WHERE ({_columns(rule, "stored.")}) IS DISTINCT FROM ({_columns(rule, "EXCLUDED.")})
 ), applied AS (
-    INSERT INTO "LiteLLM_AppliedBudget" (id, entity_type, entity_id, budget_id, {_columns(progress)}, updated_at)
+    INSERT INTO "LiteLLM_AppliedBudget" AS stored (id, entity_type, entity_id, budget_id, {_columns(progress)}, updated_at)
     SELECT gen_random_uuid()::text, '{kind}', entity_id, budget_id, {_columns(progress)}, {_NOW}
     FROM entities WHERE limited
     ON CONFLICT (entity_type, entity_id, budget_id) DO UPDATE SET
         {progress_updates}, updated_at = EXCLUDED.updated_at
+    WHERE ({_columns(progress, "stored.")}) IS DISTINCT FROM ({_columns(progress, "EXCLUDED.")})
 ), removed AS (
     DELETE FROM "LiteLLM_AppliedBudget" AS gone USING entities
     WHERE NOT entities.limited AND gone.entity_type = '{kind}' AND gone.entity_id = entities.entity_id

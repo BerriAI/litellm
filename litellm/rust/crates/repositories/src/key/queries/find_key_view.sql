@@ -49,7 +49,10 @@ SELECT v.token,
        v.last_rotation_at,
        v.key_rotation_at,
        v.budget_limits AS "budget_limits: RawJson",
-       t.spend AS "team_spend?",
+       t.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.entity_type = 'team' AND a.entity_id = t.team_id AND a.budget_id = 'applied-own:team:' || t.team_id
+       ), 0) AS "team_spend?",
        t.max_budget AS team_max_budget,
        t.soft_budget AS team_soft_budget,
        t.model_max_budget AS "team_model_max_budget?: RawJson",

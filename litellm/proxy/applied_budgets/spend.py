@@ -56,9 +56,9 @@ def add_user_spend(batch: SpendBatch, costs: Mapping[str, float]) -> None:
 
 
 def add_linked_spend(batch: SpendBatch, spec: EntitySpec, costs: Sequence[tuple[tuple[str, ...], float]]) -> None:
-    """Adds each cost to the entity named by its key values, given in the order of ``spec.keys``. The link to the
-    shared budget is brought up to date first, in the same transaction, so a new or relinked entity is charged on
-    the side the stored state names without waiting for the job."""
+    """Adds each cost to the entity named by its key values, given in the order of ``spec.keys``. Its applied
+    budget is brought up to date first, in the same transaction, so an entity whose limits were written by a path
+    that skipped the copy is still charged on the side the stored state names without waiting for the job."""
     ordered: Final = sorted(costs)
     key_arrays: Final = [[keys[at] for keys, _cost in ordered] for at in range(len(spec.keys))]
     batch.execute_raw(apply_limits(spec), *key_arrays)

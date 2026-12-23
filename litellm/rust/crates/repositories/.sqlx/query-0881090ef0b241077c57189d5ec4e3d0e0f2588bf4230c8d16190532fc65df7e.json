@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT t.team_id,\n       t.team_alias,\n       t.organization_id,\n       COALESCE(t.admins, '{}') AS \"admins!\",\n       COALESCE(t.members, '{}') AS \"members!\",\n       t.members_with_roles AS \"members_with_roles: RawJson\",\n       t.metadata AS \"metadata: RawJson\",\n       t.max_budget,\n       t.soft_budget,\n       t.spend,\n       COALESCE(t.models, '{}') AS \"models!\",\n       t.max_parallel_requests,\n       t.tpm_limit,\n       t.rpm_limit,\n       t.tpd_limit,\n       t.budget_duration,\n       t.budget_reset_at,\n       t.blocked,\n       t.created_at,\n       t.updated_at,\n       t.model_spend AS \"model_spend: RawJson\",\n       t.model_max_budget AS \"model_max_budget: RawJson\",\n       t.router_settings AS \"router_settings: RawJson\",\n       COALESCE(t.team_member_permissions, '{}') AS \"team_member_permissions!\",\n       COALESCE(t.access_group_ids, '{}') AS \"access_group_ids!\",\n       COALESCE(t.policies, '{}') AS \"policies!\",\n       COALESCE(t.default_team_member_models, '{}') AS \"default_team_member_models!\",\n       t.budget_limits AS \"budget_limits: RawJson\",\n       t.model_id,\n       t.allow_team_guardrail_config,\n       t.object_permission_id,\n       CASE WHEN m.id IS NOT NULL THEN jsonb_build_object(\n           'id', m.id, 'model_aliases', m.aliases, 'created_by', m.created_by, 'updated_by', m.updated_by\n       ) END AS \"litellm_model_table?: RawJson\"\nFROM \"LiteLLM_TeamTable\" AS t\nLEFT JOIN \"LiteLLM_ModelTable\" AS m ON m.id = t.model_id\nWHERE t.team_id = $1\n",
+  "query": "SELECT t.team_id,\n       t.team_alias,\n       t.organization_id,\n       COALESCE(t.admins, '{}') AS \"admins!\",\n       COALESCE(t.members, '{}') AS \"members!\",\n       t.members_with_roles AS \"members_with_roles: RawJson\",\n       t.metadata AS \"metadata: RawJson\",\n       t.max_budget,\n       t.soft_budget,\n       t.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.entity_type = 'team' AND a.entity_id = t.team_id AND a.budget_id = 'applied-own:team:' || t.team_id\n       ), 0) AS \"spend!\",\n       COALESCE(t.models, '{}') AS \"models!\",\n       t.max_parallel_requests,\n       t.tpm_limit,\n       t.rpm_limit,\n       t.tpd_limit,\n       t.budget_duration,\n       t.budget_reset_at,\n       t.blocked,\n       t.created_at,\n       t.updated_at,\n       t.model_spend AS \"model_spend: RawJson\",\n       t.model_max_budget AS \"model_max_budget: RawJson\",\n       t.router_settings AS \"router_settings: RawJson\",\n       COALESCE(t.team_member_permissions, '{}') AS \"team_member_permissions!\",\n       COALESCE(t.access_group_ids, '{}') AS \"access_group_ids!\",\n       COALESCE(t.policies, '{}') AS \"policies!\",\n       COALESCE(t.default_team_member_models, '{}') AS \"default_team_member_models!\",\n       t.budget_limits AS \"budget_limits: RawJson\",\n       t.model_id,\n       t.allow_team_guardrail_config,\n       t.object_permission_id,\n       CASE WHEN m.id IS NOT NULL THEN jsonb_build_object(\n           'id', m.id, 'model_aliases', m.aliases, 'created_by', m.created_by, 'updated_by', m.updated_by\n       ) END AS \"litellm_model_table?: RawJson\"\nFROM \"LiteLLM_TeamTable\" AS t\nLEFT JOIN \"LiteLLM_ModelTable\" AS m ON m.id = t.model_id\nWHERE t.team_id = $1\n",
   "describe": {
     "columns": [
       {
@@ -94,14 +94,9 @@
       },
       {
         "ordinal": 9,
-        "name": "spend",
+        "name": "spend!",
         "type_info": "Float8",
-        "origin": {
-          "Table": {
-            "table": "\"LiteLLM_TeamTable\"",
-            "name": "spend"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 10,
@@ -331,7 +326,7 @@
       false,
       true,
       true,
-      false,
+      null,
       null,
       true,
       true,
@@ -356,5 +351,5 @@
       null
     ]
   },
-  "hash": "8acb0d9dde65b5603af856c78c573582a9536ca76aa3c4053773fe77c888703b"
+  "hash": "0881090ef0b241077c57189d5ec4e3d0e0f2588bf4230c8d16190532fc65df7e"
 }

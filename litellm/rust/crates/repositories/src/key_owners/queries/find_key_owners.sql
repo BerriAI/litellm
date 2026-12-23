@@ -51,6 +51,10 @@ SELECT
   ) AS "user_row: RawJson",
   (
     SELECT to_jsonb(t) || jsonb_build_object(
+      'spend', t.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.entity_type = 'team' AND a.entity_id = t.team_id AND a.budget_id = 'applied-own:team:' || t.team_id
+       ), 0),
       'admins', COALESCE(to_jsonb(t.admins), '[]'::jsonb),
       'members', COALESCE(to_jsonb(t.members), '[]'::jsonb),
       'models', COALESCE(to_jsonb(t.models), '[]'::jsonb),

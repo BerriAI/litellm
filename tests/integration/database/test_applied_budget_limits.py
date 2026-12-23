@@ -18,6 +18,7 @@ from litellm.proxy.applied_budgets.entities import (
     ORGANIZATION_MEMBER,
     PROJECT,
     TAG,
+    TEAM,
     TEAM_MEMBER,
     EntitySpec,
     compound_entity_id,
@@ -822,3 +823,33 @@ async def test_a_team_member_cost_starts_its_lifetime_spend_at_the_period_spend_
                WHERE user_id = 'member:user' AND team_id = 'member-team'"""
         ),
     ) == ([{"applied": applied}], [legacy])
+
+
+async def test_a_team_cost_follows_its_limits_between_the_team_row_and_its_applied_budget(database: Database) -> None:
+    await database.enter("on", "done")
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_TeamTable" (team_id, max_budget, spend, total_spend, updated_at)
+           VALUES ('own-team', 10, 2, 7, NOW())"""
+    )
+    flush: Final = Flush(database, [])
+    team: Final[LiteralString] = """SELECT spend, total_spend FROM "LiteLLM_TeamTable" WHERE team_id = 'own-team'"""
+    applied: Final[LiteralString] = """
+        SELECT a.spend, a.unrecorded_total_spend AS unrecorded, b.max_budget
+        FROM "LiteLLM_AppliedBudget" AS a JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = a.budget_id
+        WHERE a.entity_type = 'team' AND a.entity_id = 'own-team'"""
+
+    add_linked_spend(flush, TEAM, [(("own-team",), 0.5)])
+    for statement in flush.waiting:
+        _ = await statement
+    limited: Final = (await database.rows(applied), await database.rows(team))
+    _ = await database.connection.execute("""UPDATE "LiteLLM_TeamTable" SET max_budget = NULL""")
+    flush.waiting.clear()
+    add_linked_spend(flush, TEAM, [(("own-team",), 0.25)])
+    for statement in flush.waiting:
+        _ = await statement
+
+    assert (limited, await database.rows(applied), await database.rows(team)) == (
+        ([{"spend": 0.5, "unrecorded": 0.5, "max_budget": 10.0}], [{"spend": 2.0, "total_spend": 7.0}]),
+        [],
+        [{"spend": 2.75, "total_spend": 7.75}],
+    )

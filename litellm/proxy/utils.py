@@ -99,7 +99,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
 )
 from litellm.proxy.applied_budgets.entities import END_USER
-from litellm.proxy.applied_budgets.limits import apply_user_limits
+from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_applied_budgets
 from litellm.proxy.applied_budgets.spend import add_linked_spend, flush_decides_destination
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
@@ -8732,6 +8732,7 @@ class PrismaClient:
                 async with self.tx() as transaction:
                     _ = await transaction.query_raw(_LOCK_TEAMS_BY_ID_SQL, team_id_list)
                     _ = await transaction.litellm_teamtable.delete_many(where={"team_id": {"in": team_id_list}})
+                    await delete_applied_budgets(transaction, "team", team_id_list)
                 return {"deleted_teams": team_id_list}
             elif table_name == "key" and team_id_list is not None and isinstance(team_id_list, list):
                 # admin only endpoint -> `/team/delete`

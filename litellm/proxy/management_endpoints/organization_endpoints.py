@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.budget import CUSTOMER_ONLY_BUDGET_FIELDS
 from litellm.proxy._types import *
+from litellm.proxy.applied_budgets.limits import delete_applied_budgets
 from litellm.proxy.applied_budgets.spend import organizations_with_period_spend
 from litellm.proxy.auth.auth_checks import (
     can_user_call_model,
@@ -1140,6 +1141,11 @@ async def delete_organization(
         async with prisma_client.tx() as transaction:
             _ = await transaction.query_raw(_LOCK_ORG_TEAMS_SQL, organization_id)
             _ = await transaction.litellm_teamtable.delete_many(where={"organization_id": organization_id})
+            await delete_applied_budgets(
+                transaction,
+                "team",
+                tuple(team.team_id for team in teams_in_deleted_orgs if team.organization_id == organization_id),
+            )
         async with prisma_client.tx() as transaction:
             _ = await transaction.query_raw(_LOCK_ORG_MEMBERS_SQL, organization_id)
             _ = await transaction.litellm_organizationmembership.delete_many(where={"organization_id": organization_id})
