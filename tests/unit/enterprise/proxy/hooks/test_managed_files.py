@@ -6215,6 +6215,62 @@ async def test_post_call_batch_create_sends_a_failing_provider_cancel_exactly_tw
     assert cancel_route.call_count == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_cancels_a_provider_only_batch_with_the_stored_credential_it_named(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import litellm
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    cancel_route: Final = _provider_batch_cancel_route(200)
+    stored: Final = CredentialItem(
+        credential_name="stored-openai", credential_info={}, credential_values={"api_key": "sk-stored-key"}
+    )
+
+    with patch.object(litellm, "credential_list", [stored]):
+        client_error: Final = await _client_error_of_unsaved_batch_create(
+            None,
+            RAW_PROVIDER_BATCH_ID,
+            {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai"},
+            {**_BATCH_CREATE_REQUEST, "litellm_credential_name": "stored-openai"},
+        )
+
+    assert client_error.message == (
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
+    )
+    assert [call.request.headers["authorization"] for call in cancel_route.calls] == ["Bearer sk-stored-key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_sends_the_cancel_once_more_after_a_dropped_connection(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def _no_pause(_: float) -> None:
+        return None
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    cancel_route: Final = respx.post(f"{_OPENAI_API_BASE}/batches/{RAW_PROVIDER_BATCH_ID}/cancel").mock(
+        side_effect=[httpx.ConnectError("connection dropped"), _cancel_answer(200)]
+    )
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        None,
+        RAW_PROVIDER_BATCH_ID,
+        {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai"},
+        managed_files=_managed_files_whose_batch_writes_fail(sleep=_no_pause),
+    )
+
+    assert (cancel_route.call_count, client_error.message) == (
+        2,
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+    )
+
+
 class _RouterWhoseCancelAnswers:
     def __init__(self, *answers: Exception | None) -> None:
         self._answers: Final = iter(answers)

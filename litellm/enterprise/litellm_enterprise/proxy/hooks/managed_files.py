@@ -510,7 +510,7 @@ class _UnroutableBatch:
 
 _UnsavedBatch = _DeploymentBatch | _ModelBatch | _ProviderBatch | _UnroutableBatch
 
-_CANCEL_SETTINGS: Final = frozenset(CredentialLiteLLMParams.model_fields) | {"organization"}
+_CANCEL_SETTINGS: Final = frozenset(CredentialLiteLLMParams.model_fields) | {"organization", "litellm_credential_name"}
 _CANCEL_REQUEST_SETTINGS: Final = frozenset({"organization", "extra_headers"})
 _CANCEL_EXTRA_HEADERS: Final[TypeAdapter[dict[str, str] | None]] = TypeAdapter(dict[str, str] | None)
 
@@ -631,6 +631,8 @@ def _aws_response_field(error: Exception, section: str, field: str) -> object:
 
 
 def _provider_asks_for_a_retry(error: Exception) -> bool:
+    if isinstance(error, (httpx.TransportError, APIConnectionError)):
+        return True
     if _aws_response_field(error, "Error", "Code") == _AWS_CONFLICT_CODE:
         return True
     status_code: Final[object] = getattr(error, "status_code", None)
