@@ -135,6 +135,8 @@ export function useDiscovery(token: string) {
         if (signal.aborted) return;
         const refused = refusal(error);
         if (refused === "access_lost") return revoke();
+        // Any other refusal the proxy names shows access is back, and the user needs Refresh to get past it.
+        if (refused !== "unavailable") setRevoked(false);
         if (refused === "unknown_source" && source) setUnknownSource(source);
         if (refused === "inventory_changed") setConflict(selectionKey);
         setNotice(refused);

@@ -1,12 +1,14 @@
 import asyncio
 import base64
 import json
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Final
 
 import pytest
 
+from litellm.llms.vertex_ai.credentials_source import VertexCredentialsJson
 from litellm.models.credentials import CredentialItem
 from litellm.proxy.agent_discovery import credentials
 from litellm.proxy.agent_discovery.contracts import DiscoverySource
@@ -145,6 +147,22 @@ async def test_a_lookup_that_hangs_is_cut(monkeypatch: pytest.MonkeyPatch) -> No
 
     with pytest.raises(Unavailable):
         await asyncio.wait_for(environment(AWS, hung), 2)
+
+
+async def test_a_key_file_that_stalls_is_cut(monkeypatch: pytest.MonkeyPatch) -> None:
+    released: Final = threading.Event()
+
+    def stalled(value: str) -> VertexCredentialsJson:
+        released.wait(2)
+        return VertexCredentialsJson(ACCOUNT, value)
+
+    monkeypatch.setattr(credentials, "load_vertex_credentials_source", stalled)
+    monkeypatch.setattr(credentials, "_LOOKUP_SECONDS", 0.05)
+    try:
+        with pytest.raises(Unavailable):
+            await environment(VERTEX, holding({"vertex_credentials": "/mnt/key.json"}))
+    finally:
+        released.set()
 
 
 @pytest.mark.parametrize("name", ["Finance Team / US", " padded ", "名前", "a" * 200])
