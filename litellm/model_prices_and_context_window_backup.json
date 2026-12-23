@@ -93686,7 +93686,7 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": false,
+        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": false,
         "reasoning_effort_levels": [
@@ -93707,7 +93707,7 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": false,
+        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "reasoning_effort_levels": [
@@ -93728,7 +93728,7 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": false,
+        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "reasoning_effort_levels": [
@@ -93749,7 +93749,7 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": false,
+        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "reasoning_effort_levels": [
@@ -93770,7 +93770,7 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": false,
+        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "reasoning_effort_levels": [
@@ -93791,7 +93791,7 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": false,
+        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "reasoning_effort_levels": [
@@ -93812,7 +93812,7 @@
         "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": false,
+        "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "reasoning_effort_levels": [

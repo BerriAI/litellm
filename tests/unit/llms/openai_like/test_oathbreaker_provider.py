@@ -5,6 +5,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
 OATHBREAKER_MODELS: Final = (
@@ -176,7 +177,7 @@ def test_a_field_oathbreaker_rejects_answers_400_or_drops_under_drop_params(
     assert body["max_tokens"] == 16
 
 
-def test_a_codex_style_responses_request_reaches_oathbreaker_chat_without_the_fields_it_rejects(
+def test_a_codex_style_responses_request_goes_to_oathbreaker_responses_with_its_fields(
     monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
 ) -> None:
     monkeypatch.setenv("OATHBREAKER_API_KEY", "fake-environment-key")
@@ -186,21 +187,84 @@ def test_a_codex_style_responses_request_reaches_oathbreaker_chat_without_the_fi
         "name": "shell",
         "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
     }
-    with respx.mock() as upstream:
-        route: Final = upstream.post("https://oathbreaker.ai/v1/chat/completions").respond(
+    with respx.mock(assert_all_called=False) as upstream:
+        chat: Final = upstream.post("https://oathbreaker.ai/v1/chat/completions").respond(
             200, json=_plain_chat_completion(model)
+        )
+        route: Final = upstream.post("https://oathbreaker.ai/v1/responses").respond(
+            200,
+            json={
+                "id": "resp_oathbreaker",
+                "object": "response",
+                "created_at": 1,
+                "model": model,
+                "status": "completed",
+                "output": [
+                    {
+                        "id": "msg_oathbreaker",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "pong", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 1, "total_tokens": 11},
+            },
         )
         response: Final = litellm.responses(
             model=f"oathbreaker/{model}",
             input="ping",
-            tools=[shell_tool, {"type": "web_search"}],
+            tools=[shell_tool],
             reasoning={"effort": "high"},
             prompt_cache_key="codex-session",
-            drop_params=True,
+            store=False,
         )
-    body: Final = json.loads(route.calls.last.request.content)
-    assert "prompt_cache_key" not in body
-    assert "web_search_options" not in body
-    assert [tool["function"]["name"] for tool in body["tools"]] == ["shell"]
-    assert body["reasoning_effort"] == "high"
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    assert chat.call_count == 0
+    assert request.headers["authorization"] == "Bearer fake-environment-key"
+    assert body["model"] == model
+    assert body["prompt_cache_key"] == "codex-session"
+    assert body["store"] is False
+    assert [tool["name"] for tool in body["tools"]] == ["shell"]
     assert response.output[0].content[0].text == "pong"
+
+
+@pytest.mark.asyncio
+async def test_an_anthropic_messages_request_goes_to_oathbreaker_messages_with_stop_sequences(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+) -> None:
+    monkeypatch.setenv("OATHBREAKER_API_KEY", "fake-environment-key")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    model: Final = "oathbreaker-qwen4-35b-a3b"
+    with respx.mock(assert_all_called=False) as upstream:
+        chat: Final = upstream.post("https://oathbreaker.ai/v1/chat/completions").respond(
+            200, json=_plain_chat_completion(model)
+        )
+        route: Final = upstream.post("https://oathbreaker.ai/v1/messages").respond(
+            200,
+            json={
+                "id": "msg_oathbreaker",
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [{"type": "text", "text": "pong"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        )
+        response: Final = await litellm.anthropic.messages.acreate(
+            model=f"oathbreaker/{model}",
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=512,
+            stop_sequences=["END"],
+        )
+    request: Final = route.calls.last.request
+    body: Final = json.loads(request.content)
+    assert chat.call_count == 0
+    assert request.headers["authorization"] == "Bearer fake-environment-key"
+    assert body["model"] == model
+    assert body["stop_sequences"] == ["END"]
+    assert response["content"][0]["text"] == "pong"

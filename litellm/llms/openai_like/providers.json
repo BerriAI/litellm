@@ -353,6 +353,7 @@
   "oathbreaker": {
     "base_url": "https://oathbreaker.ai/v1",
     "api_key_env": "OATHBREAKER_API_KEY",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"],
     "unsupported_params": [
       "frequency_penalty",
       "presence_penalty",
