@@ -36,6 +36,7 @@ import CredentialModal from "../model_add/CredentialModal";
 import { federatedProviderOf } from "../model_add/credential_federation";
 import { buildNewCredential, type CredentialSubmission } from "../model_add/credential_form_helpers";
 import { ProviderLogo } from "../molecules/models/ProviderLogo";
+import { getProviderPickerOptions } from "../provider_info_helpers";
 import AccessGroupTagsCombobox from "./AccessGroupTagsCombobox";
 import AdvancedSettings from "./advanced_settings";
 import ConditionalPublicModelName from "./conditional_public_model_name";
@@ -300,7 +301,7 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
                         {(control) => (
                           <SearchSelect
                             inputId={control.id}
-                            options={providerOptions}
+                            options={getProviderPickerOptions(providerOptions, selectedProvider)}
                             emptyText={providerMetadataErrorText ?? t("addModel.addModelForm.noProvidersFound")}
                             placeholder={
                               isProviderMetadataLoading
