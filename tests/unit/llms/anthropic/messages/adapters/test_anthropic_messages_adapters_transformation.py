@@ -1662,7 +1662,7 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_chained_litell
     "api_base",
     ["https://api.groq.com/openai/v1", "https://generativelanguage.googleapis.com/v1beta/openai/"],
 )
-def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_shape_at_another_host(
+def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_shape_at_hosts_that_reject_it(
     custom_llm_provider: str, api_base: str
 ):
     assert "prompt_cache_key" in litellm.get_supported_openai_params(
@@ -1676,8 +1676,17 @@ def test_translate_anthropic_to_openai_skips_prompt_cache_key_for_openai_shape_a
 
 
 @pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
-@pytest.mark.parametrize("api_base", ["https://api.openai.com/v1", "https://eu.api.openai.com/v1"])
-def test_translate_anthropic_to_openai_keeps_prompt_cache_key_for_openai_shape_at_openais_host(
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://api.openai.com/v1",
+        "https://eu.api.openai.com/v1",
+        "https://openrouter.ai/api/v1",
+        "https://my-resource.openai.azure.com/openai/v1",
+        "https://gateway.example.com/v1",
+    ],
+)
+def test_translate_anthropic_to_openai_keeps_prompt_cache_key_for_openai_shape_at_other_hosts(
     custom_llm_provider: str, api_base: str
 ):
     openai_request = _translate_with_metadata(
