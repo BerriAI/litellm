@@ -25,11 +25,16 @@ _OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
 _ROW_IDENTITY_FIELDS: Final = frozenset({"key", "litellm_provider"})
 
 
-def _describes_the_model(row: object, providers: frozenset[object]) -> bool:
+def _is_row_of(row: object, providers: frozenset[object]) -> bool:
     fields: Final = as_str_mapping(row)
-    if fields is None or fields.get("litellm_provider") not in providers:
-        return False
-    return any(value is not None for name, value in fields.items() if name not in _ROW_IDENTITY_FIELDS)
+    return fields is not None and fields.get("litellm_provider") in providers
+
+
+def _holds_a_value(row: object) -> bool:
+    fields: Final = as_str_mapping(row)
+    return fields is not None and any(
+        value is not None for name, value in fields.items() if name not in _ROW_IDENTITY_FIELDS
+    )
 
 
 _SERVER_REPORTED_FIELDS: Final = (
@@ -248,9 +253,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
             for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
         )
         providers: Final = OllamaModelInfo._providers_the_static_lookup_accepts(model)
-        return tuple(
-            row for key, row in (*published().items(),) if key.lower() in names and _describes_the_model(row, providers)
-        )
+        return tuple(row for key, row in (*published().items(),) if key.lower() in names and _is_row_of(row, providers))
 
     @staticmethod
     def _is_static_ollama_model(model: str) -> bool:
@@ -261,7 +264,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         """Whether the loaded cost map has a row for the model. A row that holds only what a router or
         ``register_model`` wrote does not count."""
         return any(
-            not isinstance(row, AliasedCostEntry) or row.keys() - row.registered_fields
+            _holds_a_value(row) and (not isinstance(row, AliasedCostEntry) or row.keys() - row.registered_fields)
             for row in OllamaModelInfo._static_rows(model)
         )
 

@@ -878,6 +878,40 @@ def test_proxy_model_info_reads_the_ollama_server_when_no_row_of_the_model_provi
     assert set(asked) == {name}
 
 
+@pytest.mark.parametrize("deployment", [_config_file_deployment, _dashboard_deployment], ids=["config-file", "dashboard"])
+def test_a_deployed_ollama_model_asks_the_server_only_for_proxy_model_info_never_on_the_call_path(
+    monkeypatch: pytest.MonkeyPatch, deployment: Callable[[str, str], Mapping[str, str]]
+) -> None:
+    from litellm.proxy.auth.model_checks import deployment_model_info
+
+    name: Final = _bare_name_another_provider_prices()
+    litellm_params: Final = deployment("ollama_chat", name)
+    asked: Final[list[str]] = []  # mutable-ok: the stub records each lookup
+    show_response: Final = {"capabilities": ["completion", "tools"], "model_info": {"llama.context_length": 8192}}
+
+    def show(url: str, json: Mapping[str, str], headers: Mapping[str, str] | None = None) -> DummyResponse:
+        asked.append(json["name"])
+        return DummyResponse(show_response, status_code=200)
+
+    monkeypatch.setattr("litellm.module_level_client.post", show)
+    litellm.Router(model_list=[{"model_name": "cloud", "litellm_params": litellm_params}])
+    litellm.get_model_info.cache_clear()
+    try:
+        litellm.get_model_info(
+            litellm_params["model"],
+            custom_llm_provider=litellm_params.get("custom_llm_provider"),
+            api_base=litellm_params["api_base"],
+        )
+        asked_on_the_call_path: Final = tuple(asked)
+        model_info: Final = deployment_model_info(litellm_params["model"], litellm_params)
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert asked_on_the_call_path == ()
+    assert set(asked) == {name}
+    assert (model_info.get("max_input_tokens"), model_info.get("supports_function_calling")) == (8192, True)
+
+
 @pytest.mark.parametrize("provider", ["ollama", "ollama_chat"])
 @pytest.mark.parametrize("prefixed", [True, False], ids=["prefixed", "bare-with-provider"])
 def test_an_ollama_model_is_never_priced_at_the_rates_of_another_provider_with_the_same_bare_name(
