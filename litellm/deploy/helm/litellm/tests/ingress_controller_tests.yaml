@@ -181,7 +181,7 @@ tests:
       ingress.controller: traefik
     asserts:
       - failedTemplate:
-          errorMessage: 'ingress.controller: unknown controller "traefik", expected one of alb, nginx'
+          errorMessage: 'ingress.controller: unknown controller "traefik", expected one of alb, appgw, nginx'
 
   - it: rejects an extraPaths entry that repeats a built-in path once ingress-nginx normalizes its pathType
     set:
@@ -193,6 +193,137 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "ingress.extraPaths[0]: path /favicon.ico with pathType ImplementationSpecific is already routed by this chart, and a duplicate would take it over rather than add to it"
+
+  - it: renders no alb grouping annotations and no placeholder backends for appgw, which only the AWS Load Balancer Controller resolves
+    set:
+      ingress.enabled: true
+      ingress.controller: appgw
+    asserts:
+      - notExists:
+          path: metadata.annotations
+      - notExists:
+          path: spec.rules[0].http.paths[?(@.backend.service.port.name == "use-annotation")]
+
+  - it: fits Azure's 100 path rules per URL map on appgw with headroom for extraPaths
+    set:
+      ingress.enabled: true
+      ingress.controller: appgw
+    asserts:
+      - notExists:
+          path: spec.rules[0].http.paths[95]
+
+  - it: collapses gateway prefixes sharing a stem into one appgw path, which Application Gateway serves as the string pattern stem*
+    set:
+      ingress.enabled: true
+      ingress.controller: appgw
+    asserts:
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /vertex
+            pathType: Prefix
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /azure
+            pathType: Prefix
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
+      - notContains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /vertex_ai
+          any: true
+      - notContains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /azure_ai
+          any: true
+      - notContains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /v1/embeddings
+          any: true
+
+  - it: keeps the grouped gateway routes, the ui routes, and the backend catch-all reachable on appgw
+    set:
+      ingress.enabled: true
+      ingress.controller: appgw
+    asserts:
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /chat
+            pathType: Prefix
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /v1/chat
+            pathType: Prefix
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /eu_jev/v1/systemone
+            pathType: Exact
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-gateway
+                port:
+                  number: 4000
+      - contains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /ui
+            pathType: Prefix
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-ui
+                port:
+                  number: 3000
+      - notContains:
+          path: spec.rules[0].http.paths
+          content:
+            path: /*.txt
+          any: true
+      - equal:
+          path: spec.rules[0].http.paths[-1]
+          value:
+            path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: RELEASE-NAME-litellm-backend
+                port:
+                  number: 4001
+
+  - it: rejects an extraPaths entry that repeats a gateway prefix an appgw stem already captures
+    set:
+      ingress.enabled: true
+      ingress.controller: appgw
+      ingress.extraPaths:
+        - path: /azure_ai
+          service: gateway
+    asserts:
+      - failedTemplate:
+          errorMessage: "ingress.extraPaths[0]: path /azure_ai with pathType Prefix is already routed by this chart, and a duplicate would take it over rather than add to it"
 
   - it: renders a dotted extraPaths entry as ImplementationSpecific for ingress-nginx
     set:

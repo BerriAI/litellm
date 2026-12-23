@@ -45,8 +45,8 @@
 {{- $uiPort := .Values.ui.service.port -}}
 {{- $proxyName := include "litellm.proxy.fullname" . -}}
 {{- $controller := .Values.ingress.controller | default "alb" -}}
-{{- if not (has $controller (list "alb" "nginx")) }}
-{{- fail (printf "ingress.controller: unknown controller %q, expected one of alb, nginx" $controller) }}
+{{- if not (has $controller (list "alb" "appgw" "nginx")) }}
+{{- fail (printf "ingress.controller: unknown controller %q, expected one of alb, appgw, nginx" $controller) }}
 {{- end }}
 {{/*
   Backends addressable from ingress.extraPaths, keyed by the `service` field.
@@ -120,6 +120,32 @@
 {{- range $gatewayPrefixGroups -}}
 {{- $gatewayPrefixes = concat $gatewayPrefixes . -}}
 {{- end -}}
+{{/*
+  Azure Application Gateway (AGIC) serves a Prefix path as the string pattern
+  <path>*, the same startswith match the gateway's Python allowlist applies,
+  and Azure allows 100 path rules per URL map. The stems below each capture
+  every gateway prefix they start as one rule, any prefix another candidate
+  already starts is dropped, and tests/unit/gateway/routes/test_allowlist.py
+  fails when a stem would also capture a backend-served path or the rendered
+  rule count leaves no headroom under 100.
+*/}}
+{{- $appgwStemPatterns := list "/fine" "/v1/fi" "/vertex" "/v1/e" "/v1/i" "/v1/s" "/v1/v" -}}
+{{- $appgwPrefixes := list -}}
+{{- if eq $controller "appgw" -}}
+{{- $appgwCandidates := concat $appgwStemPatterns $gatewayPrefixes -}}
+{{- range $p := $appgwCandidates -}}
+{{- $covered := false -}}
+{{- range $q := $appgwCandidates -}}
+{{- if and (ne $p $q) (hasPrefix $q $p) -}}
+{{- $covered = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $covered -}}
+{{- $appgwPrefixes = append $appgwPrefixes $p -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $renderedGatewayPrefixes := ternary $appgwPrefixes $gatewayPrefixes (eq $controller "appgw") -}}
 {{- $gatewayExactPaths := list "/test" "/debug/memory/summary" "/eu_jev/v1/systemone" -}}
 {{/*
   /test is gateway-only as an EXACT path (GATEWAY_EXACT_PATHS), but its
@@ -284,7 +310,12 @@ spec:
                   name: use-annotation
           {{- end }}
           {{- end }}
-          {{- range (ternary list $gatewayPrefixes $albGrouping) }}
+          {{- if eq $controller "appgw" }}
+          {{- range $gatewayPrefixes }}
+          {{- $builtinPathKeys = append $builtinPathKeys (printf "%s|Prefix" .) }}
+          {{- end }}
+          {{- end }}
+          {{- range (ternary list $renderedGatewayPrefixes $albGrouping) }}
           {{- $pathType := include "litellm.ingress.pathType" (dict "controller" $controller "path" . "pathType" "Prefix") }}
           {{- $builtinPathKeys = append $builtinPathKeys (printf "%s|%s" . $pathType) }}
           - path: {{ . }}
