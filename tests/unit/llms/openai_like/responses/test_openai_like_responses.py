@@ -4,6 +4,7 @@ Tests for OpenAI-like Responses API support in the JSON provider system.
 
 import os
 import sys
+from collections.abc import Mapping
 from unittest.mock import patch
 
 import pytest
@@ -342,7 +343,7 @@ class TestStreamedOutputItemRequiredFields:
         )
         return create_responses_config_class(provider)()
 
-    def _sent_event(self, item: dict, event_type: str):
+    def _sent_event(self, item: Mapping[str, object], event_type: str):
         from unittest.mock import MagicMock
 
         return self._config().transform_streaming_response(
@@ -356,7 +357,7 @@ class TestStreamedOutputItemRequiredFields:
             logging_obj=MagicMock(),
         )
 
-    def _client_view(self, item: dict, event_type: str):
+    def _client_view(self, item: Mapping[str, object], event_type: str):
         from openai.types.responses import ResponseStreamEvent
         from pydantic import TypeAdapter
 
@@ -455,7 +456,7 @@ class TestStreamedOutputItemRequiredFields:
         ],
     )
     def test_finished_item_is_not_given_an_empty_value_in_place_of_the_streamed_one(
-        self, item, field
+        self, item: Mapping[str, object], field: str
     ):
         sent = self._sent_event(item, "response.output_item.done")
 
