@@ -364,17 +364,17 @@ class TestBuildAgentEnv:
         assert "OPENAI_API_KEY" not in env
 
     def test_copilot_profile_points_its_provider_at_the_proxy_chat_completions_route(self):
-        env = build_agent_env({}, "http://localhost:4000/", "sk-key", frozenset({"copilot"}))
+        env = build_agent_env({}, "http://localhost:4000/", "<API_KEY>", frozenset({"copilot"}))
         assert env == {
             "COPILOT_PROVIDER_TYPE": "openai",
             "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
-            "COPILOT_PROVIDER_API_KEY": "sk-key",
-            "COPILOT_PROVIDER_BEARER_TOKEN": "sk-key",
+            "COPILOT_PROVIDER_API_KEY": "<API_KEY>",
+            "COPILOT_PROVIDER_BEARER_TOKEN": "<API_KEY>",
         }
 
     def test_copilot_profile_keeps_a_requested_anthropic_wire_on_the_proxy_root(self):
         env = build_agent_env(
-            {"COPILOT_PROVIDER_TYPE": "anthropic"}, "http://localhost:4000/", "sk-key", frozenset({"copilot"})
+            {"COPILOT_PROVIDER_TYPE": "anthropic"}, "http://localhost:4000/", "<API_KEY>", frozenset({"copilot"})
         )
         assert env["COPILOT_PROVIDER_TYPE"] == "anthropic"
         assert env["COPILOT_PROVIDER_BASE_URL"] == "http://localhost:4000"
@@ -382,7 +382,7 @@ class TestBuildAgentEnv:
     @pytest.mark.parametrize("provider_type", ["azure", "google", ""])
     def test_copilot_profile_replaces_a_provider_type_the_proxy_does_not_serve(self, provider_type):
         env = build_agent_env(
-            {"COPILOT_PROVIDER_TYPE": provider_type}, "http://localhost:4000", "sk-key", frozenset({"copilot"})
+            {"COPILOT_PROVIDER_TYPE": provider_type}, "http://localhost:4000", "<API_KEY>", frozenset({"copilot"})
         )
         assert env["COPILOT_PROVIDER_TYPE"] == "openai"
         assert env["COPILOT_PROVIDER_BASE_URL"] == "http://localhost:4000/v1"
@@ -397,12 +397,12 @@ class TestBuildAgentEnv:
             "COPILOT_PROVIDER_WIRE_API": "responses",
             "COPILOT_MODEL": "my-model",
         }
-        env = build_agent_env(base, "http://localhost:4000", "sk-key", frozenset({"copilot"}))
+        env = build_agent_env(base, "http://localhost:4000", "<API_KEY>", frozenset({"copilot"}))
         assert env == {
             "COPILOT_PROVIDER_TYPE": "openai",
             "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
-            "COPILOT_PROVIDER_API_KEY": "sk-key",
-            "COPILOT_PROVIDER_BEARER_TOKEN": "sk-key",
+            "COPILOT_PROVIDER_API_KEY": "<API_KEY>",
+            "COPILOT_PROVIDER_BEARER_TOKEN": "<API_KEY>",
             "COPILOT_PROVIDER_WIRE_API": "responses",
             "COPILOT_MODEL": "my-model",
         }
@@ -816,21 +816,21 @@ class TestCopilotModelSync:
             {"id": "first-chat", "object": "model", "mode": "chat"},
             {"id": "second-chat", "object": "model"},
         )
-        env = copilot_model_sync_env({}, "http://localhost:4000/", "sk-key", get=_routed_get(captured, listing, ()))
+        env = copilot_model_sync_env({}, "http://localhost:4000/", "<API_KEY>", get=_routed_get(captured, listing, ()))
         assert env == {"COPILOT_MODEL": "first-chat"}
         assert captured["urls"] == ["http://localhost:4000/v1/models"]
-        assert captured["headers"] == {"Authorization": "Bearer sk-key"}
+        assert captured["headers"] == {"Authorization": "Bearer <API_KEY>"}
 
     def test_a_model_the_user_exported_is_kept_without_asking_the_proxy(self):
         def boom(*a, **k):
             raise AssertionError("an exported COPILOT_MODEL needs no listing")
 
-        assert copilot_model_sync_env({"COPILOT_MODEL": "mine"}, "http://localhost:4000", "sk-key", get=boom) == {}
+        assert copilot_model_sync_env({"COPILOT_MODEL": "mine"}, "http://localhost:4000", "<API_KEY>", get=boom) == {}
 
     def test_a_key_with_no_chat_model_is_reported(self):
         listing = self._listing({"id": "embed", "object": "model", "mode": "embedding"})
         result = copilot_model_sync_env(
-            {}, "http://localhost:4000/", "sk-key", get=lambda *a, **k: _FakeResponse(200, listing)
+            {}, "http://localhost:4000/", "<API_KEY>", get=lambda *a, **k: _FakeResponse(200, listing)
         )
         assert isinstance(result, ModelSyncSkipped)
         assert "http://localhost:4000/v1/models lists no chat model" in result.reason
@@ -839,7 +839,7 @@ class TestCopilotModelSync:
         def boom(*a, **k):
             raise requests.ConnectionError("refused")
 
-        result = copilot_model_sync_env({}, "http://localhost:4000", "sk-key", get=boom)
+        result = copilot_model_sync_env({}, "http://localhost:4000", "<API_KEY>", get=boom)
         assert isinstance(result, ModelSyncSkipped)
         assert "refused" in result.reason
 
@@ -849,7 +849,7 @@ class TestCopilotModelSync:
             "/opt/bin/copilot",
             {},
             "http://localhost:4000",
-            "sk-key",
+            "<API_KEY>",
             False,
             get=lambda *a, **k: _FakeResponse(200, listing),
         )
@@ -859,7 +859,7 @@ class TestCopilotModelSync:
         def boom(*a, **k):
             raise AssertionError("--skip-verify must not touch the proxy")
 
-        result = agent_model_sync_env("copilot", {}, "http://localhost:4000", "sk-key", True, get=boom)
+        result = agent_model_sync_env("copilot", {}, "http://localhost:4000", "<API_KEY>", True, get=boom)
         assert isinstance(result, ModelSyncSkipped)
         assert "--skip-verify" in result.reason
 
@@ -1778,7 +1778,7 @@ class TestRunAgent:
         listing = {"object": "list", "data": [{"id": "proxy-model", "object": "model", "mode": "chat"}]}
         run_agent(
             "http://localhost:4000",
-            "sk-key",
+            "<API_KEY>",
             ["copilot", "-p", "hi"],
             base_env={"HOME": "/home/me", "COPILOT_PROVIDERS_CONFIG": "/home/me/providers.json"},
             sync_models=lambda binary, env, base_url, api_key, skip_verify: agent_model_sync_env(
@@ -1795,8 +1795,8 @@ class TestRunAgent:
                 "HOME": "/home/me",
                 "COPILOT_PROVIDER_TYPE": "openai",
                 "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
-                "COPILOT_PROVIDER_API_KEY": "sk-key",
-                "COPILOT_PROVIDER_BEARER_TOKEN": "sk-key",
+                "COPILOT_PROVIDER_API_KEY": "<API_KEY>",
+                "COPILOT_PROVIDER_BEARER_TOKEN": "<API_KEY>",
                 "COPILOT_MODEL": "proxy-model",
             },
         }
