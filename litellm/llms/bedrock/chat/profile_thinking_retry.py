@@ -14,9 +14,9 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.application_inference_profile import (
+    AssumedBudgetThinkingRejection,
     aclaude_model_behind_profile,
     claude_model_behind_profile,
-    forget_budget_thinking_rejection,
     rejects_budget_thinking,
     remember_budget_thinking_rejection,
 )
@@ -144,12 +144,13 @@ def _retry_unexplained_rejection(
     if ctx.acompletion:
         return _aretry_unexplained_rejection(error, ctx, attempt, profile, lookup_params)
     claude_model: Final = claude_model_behind_profile(profile, lookup_params)
-    remember_budget_thinking_rejection(profile)
     try:
-        return attempt(_adaptive_retry_context(error, ctx, profile, claude_model))
+        with AssumedBudgetThinkingRejection(profile):
+            retried: Final = attempt(_adaptive_retry_context(error, ctx, profile, claude_model))
     except BaseLLMException:
-        forget_budget_thinking_rejection(profile)
         raise error from None
+    remember_budget_thinking_rejection(profile)
+    return retried
 
 
 async def _aretry_unexplained_rejection(
@@ -160,13 +161,14 @@ async def _aretry_unexplained_rejection(
     lookup_params: Mapping[str, object],
 ) -> NativeOutputResponse:
     claude_model: Final = await aclaude_model_behind_profile(profile, lookup_params)
-    remember_budget_thinking_rejection(profile)
     try:
-        retried: Final = attempt(_adaptive_retry_context(error, ctx, profile, claude_model))
-        return await retried if isinstance(retried, Coroutine) else retried
+        with AssumedBudgetThinkingRejection(profile):
+            retried: Final = attempt(_adaptive_retry_context(error, ctx, profile, claude_model))
+            answered: Final = await retried if isinstance(retried, Coroutine) else retried
     except BaseLLMException:
-        forget_budget_thinking_rejection(profile)
         raise error from None
+    remember_budget_thinking_rejection(profile)
+    return answered
 
 
 def _adaptive_retry_context(
