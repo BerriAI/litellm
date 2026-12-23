@@ -1159,8 +1159,10 @@ class _CountingProxyLogging(ProxyLogging):
         chunk_callbacks: Sequence[CustomLogger] | None = None,
     ) -> object:
         self.per_chunk_calls += 1
+        if chunk_callbacks is None:
+            return await super().async_post_call_streaming_hook(data, response, user_api_key_dict, str_so_far)
         return await super().async_post_call_streaming_hook(
-            data, response, user_api_key_dict, str_so_far, chunk_callbacks
+            data, response, user_api_key_dict, str_so_far, chunk_callbacks=chunk_callbacks
         )
 
 
