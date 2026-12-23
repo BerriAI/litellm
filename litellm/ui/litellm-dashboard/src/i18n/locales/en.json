@@ -673,6 +673,9 @@
       "team": "Team {{team}}",
       "restored": "Restored version {{version}}",
       "decisionBy": "Decided by {{actor}}",
+      "you": "You",
+      "decidedByYou": "Decided by you",
+      "decidedByAdmin": "Decided by an admin",
       "snapshot": "Full configuration",
       "yours": "What you proposed",
       "noDiff": "This change cannot be read, so it can only be rejected.",
@@ -5289,26 +5292,32 @@
     },
     "cacheLeakage": {
       "sortBy": "Sort by {{label}}",
-      "subjects": {
-        "models": "Models",
-        "keys": "Keys"
-      },
       "columns": {
         "model": "Model",
         "key": "Key",
         "uncachedTokens": {
-          "label": "Uncached input tokens",
-          "info": "Input tokens you sent in this range that weren't served from or written to the cache"
+          "label": "Uncached / total input",
+          "info": "Uncached input tokens out of total input tokens and the uncached percentage (total input minus cache reads and cache writes)."
+        },
+        "cacheReads": {
+          "label": "Cache reads",
+          "info": "Input tokens read from the provider cache in this range."
+        },
+        "cacheWrites": {
+          "label": "Cache writes",
+          "info": "Input tokens written to the provider cache in this range."
         },
         "cacheHitRate": {
           "label": "Cache hit rate",
-          "info": "Share of your input tokens that were served from the cache"
+          "info": "Share of total input tokens read from the provider cache (cache reads ÷ total input tokens). Cache writes are shown separately and do not count as hits."
         },
         "potentialSavings": {
-          "label": "Potential savings",
-          "info": "About how much you'd save if this uncached input used prompt caching. Estimated as uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Blank when caching is not currently saving anything overall."
+          "label": "Est. potential savings",
+          "info": "Estimated savings if this uncached input used prompt caching: uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Shows a dash when caching is not currently saving anything overall."
         }
       },
+      "uncachedOfTotal": "{{uncached}} / {{total}}",
+      "uncachedShare": "({{percent}})",
       "nouns": {
         "model": "model",
         "key": "key",
@@ -5317,7 +5326,10 @@
       "keyLoadFailed": "Could not load key usage for this range.",
       "empty": "No {{noun}} usage in this range.",
       "title": "Cache leakage by {{dimension}}",
-      "description": "{{subject}} sending large volumes of uncached input with a low cache hit rate are likely missing prompt caching. Potential savings is approximate: uncached input priced at what your cached traffic nets per cached token, after cache-write premiums.",
+      "descriptions": {
+        "key": "Up to 10 keys with uncached input from the top 20 candidate keys by non-cache-read input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; keys with all writes and no uncached input are excluded. Potential savings is an estimate.",
+        "model": "Top 10 models with uncached input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; models with all writes and no uncached input are excluded. Potential savings is an estimate."
+      },
       "tabs": {
         "byKey": "By Virtual Key",
         "byModel": "By model"
@@ -8050,6 +8062,8 @@
       "enterpriseFeature": "✨ Enterprise Feature",
       "saveChanges": "Save Changes",
       "testAlerts": "Test Alerts",
+      "loadFailed": "Could not load the saved alert settings, so saving is turned off until they load",
+      "retryLoad": "Retry",
       "toasts": {
         "saved": "Alerts updated successfully",
         "testTriggered": "Alert test triggered. Test request to slack made - check logs/alerts on slack to verify"
