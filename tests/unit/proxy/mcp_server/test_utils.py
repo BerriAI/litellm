@@ -1,3 +1,4 @@
+from typing import Final
 from unittest.mock import patch
 
 import pytest
@@ -258,13 +259,13 @@ class TestBuildSyntheticMcpRequest:
         ("otel_v2", "ignore", "kept"), [("true", "true", True), ("true", "false", False), ("false", "true", False)]
     )
     def test_keeps_a_forwarded_traceparent_only_while_otel_v2_ignores_context_propagation(
-        self, monkeypatch, otel_v2, ignore, kept
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, otel_v2: str, ignore: str, kept: bool
+    ) -> None:
         """add_litellm_data_to_request takes the request's LiteLLM trace id from this traceparent,
         and with the flag on the server span no longer names the caller's trace to fall back on."""
         from litellm.integrations.otel.model.config import is_otel_v2_enabled
 
-        traceparent = "00-11111111111111111111111111111111-2222222222222222-01"
+        traceparent: Final = "00-11111111111111111111111111111111-2222222222222222-01"
         monkeypatch.setenv("LITELLM_OTEL_V2", otel_v2)
         monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", ignore)
         is_otel_v2_enabled.cache_clear()

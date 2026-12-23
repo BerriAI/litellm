@@ -49,7 +49,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E4
     InMemorySpanExporter,
 )
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope  # noqa: E402
-from opentelemetry.trace import SpanKind, TraceFlags, get_current_span  # noqa: E402
+from opentelemetry.trace import Span, SpanKind, TraceFlags, get_current_span  # noqa: E402
 from opentelemetry.trace.propagation.tracecontext import (  # noqa: E402
     TraceContextTextMapPropagator,
 )
@@ -842,16 +842,17 @@ def test_inject_trace_context_keeps_caller_traceparent_from_another_trace():
     assert propagated.get_span_context().trace_id != parent.get_span_context().trace_id
 
 
-def test_inject_trace_context_replaces_caller_traceparent_from_another_trace_when_ignoring_propagation(monkeypatch):
+def test_inject_trace_context_replaces_caller_traceparent_from_another_trace_when_ignoring_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(ctx_mod, "ignores_context_propagation", lambda: True)
 
-    def run():
-        tracer = _test_tracer()
-        parent = tracer.start_span("litellm_request")
-        headers = {"Traceparent": _CALLER_TRACEPARENT, "Tracestate": "vendor=caller", "x-keep": "1"}
-        result = ctx_mod.inject_trace_context(headers, parent_span=parent)
-        propagated = get_current_span(TraceContextTextMapPropagator().extract(result))
-        return result, parent, propagated
+    def run() -> tuple[dict[str, str], Span, Span]:
+        tracer: Final = _test_tracer()
+        parent: Final = tracer.start_span("litellm_request")
+        headers: Final = {"Traceparent": _CALLER_TRACEPARENT, "Tracestate": "vendor=caller", "x-keep": "1"}
+        injected: Final = ctx_mod.inject_trace_context(headers, parent_span=parent)
+        return injected, parent, get_current_span(TraceContextTextMapPropagator().extract(injected))
 
     result, parent, propagated = ContextVarContext().run(run)
     assert propagated.get_span_context().trace_id == parent.get_span_context().trace_id
