@@ -3032,7 +3032,7 @@ async fn a_guardrail_block_on_a_fallback_retry_is_raised_to_the_caller(mut confi
 
 #[rstest]
 #[tokio::test]
-async fn a_sensitive_data_reroute_on_a_retry_is_retried(mut config: RouterConfig) {
+async fn a_sensitive_data_reroute_on_a_retry_ends_the_call(mut config: RouterConfig) {
     config.retry_policy = serde_json::from_value(json!({"InternalServerErrorRetries": 3})).unwrap();
     let reroute = AttemptError {
         kind: FailureKind::GuardrailIntervention,
@@ -3043,9 +3043,11 @@ async fn a_sensitive_data_reroute_on_a_retry_is_retried(mut config: RouterConfig
         vec![server_error(), reroute],
     ));
     let router = router(config, json!({"num_retries": 3}), host.clone());
-    let answered = router.call(Op::from("acompletion"), request()).await;
-    assert!(answered.is_ok());
-    assert_eq!((host.retries(), host.selected().len()), (2, 3));
+    let rerouted = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(rerouted, Err(Error::Attempt { failure, .. }) if failure.is_a("SensitiveDataRouteException"))
+    );
+    assert_eq!((host.retries(), host.selected().len()), (1, 2));
 }
 
 #[rstest]
