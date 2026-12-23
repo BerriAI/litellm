@@ -194,6 +194,9 @@ RUN uv sync --frozen --no-install-package litellm-proxy --no-default-groups --no
 
 RUN uv pip install --python /app/.venv/bin/python --no-deps /wheels/litellm_proxy-*.whl
 
+# auditwheel-grafted libraries under *.libs are left alone, stripping can corrupt what patchelf rewrote
+RUN find /app/.venv -type f -name "*.so*" ! -path "*.libs/*" -exec strip --strip-unneeded {} +
+
 FROM builder-source AS builder-app-fips
 ENV AWS_LC_FIPS_SYS_CC=clang
 ARG MATURIN_PEP517_ARGS="--features fips"
@@ -214,9 +217,16 @@ RUN if [ "$TARGETARCH" = arm64 ]; then export AWS_LC_FIPS_SYS_CC=gcc; fi; \
 FROM builder-app-${FLAVOR} AS builder
 RUN cp -r litellm/enterprise litellm/runtime "$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/litellm/"
 
-RUN HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
+# This image runs only the engine built for its own platform, and nothing reads the build-time download cache
+RUN find litellm/schema.prisma .venv/lib -name schema.prisma \
+      -exec sed -i 's/^  binaryTargets = .*/  binaryTargets = ["native"]/' {} + && \
+    HOME=/opt/prisma XDG_CACHE_HOME=/opt/prisma/.cache PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
     npm_config_cache=/root/.npm \
-    prisma generate --schema=litellm/schema.prisma
+    prisma generate --schema=litellm/schema.prisma && \
+    rm -rf /opt/prisma/.cache && \
+    for engine in /opt/prisma/binaries/node_modules/prisma/query-engine-*; do \
+      ln -sf "../../prisma/${engine##*/}" "/opt/prisma/binaries/node_modules/@prisma/engines/${engine##*/}"; \
+    done
 
 RUN sed -i 's/\r$//' litellm/deploy/docker/docker-entrypoint.sh && chmod +x litellm/deploy/docker/docker-entrypoint.sh
 
@@ -226,13 +236,23 @@ RUN mkdir -p /var/lib/litellm/ui /var/lib/litellm/assets && \
     touch /var/lib/litellm/ui/.litellm_ui_ready
 
 RUN export PYTHONDONTWRITEBYTECODE=1 && \
-    find /app/.venv -depth -type d -path "*/tornado/test" -exec rm -rf {} + && \
-    python -m compileall -q -j0 --invalidation-mode checked-hash \
+    find /app/.venv -depth -type d \( -name tests -o -path "*/tornado/test" \) -exec rm -rf {} + && \
+    python -m compileall -q -f -j0 --invalidation-mode checked-hash \
         "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && \
     PRISMA_PATH="$(python -c 'import os, prisma; print(os.path.dirname(prisma.__file__))')" && \
     PROXY_EXTRAS_PATH="$(python -c 'import os, litellm_proxy_extras; print(os.path.dirname(litellm_proxy_extras.__file__))')" && \
     chmod -R g=u,g+w "$PRISMA_PATH" "$PROXY_EXTRAS_PATH" /var/lib/litellm && \
     chmod -R a+rX /opt/prisma
+
+# An upgrade downloads only the layers whose bytes changed, so the venv ships as three: wheels over 10 MB, which rarely
+# change, the other wheels, and what every release changes. Fixed mtimes keep a rebuilt layer identical when its files are.
+FROM builder AS venv-layers
+RUN mkdir -p /layers/release/bin /layers/release/lib/python3.13/site-packages /layers/stable/lib/python3.13/site-packages && \
+    cd /app/.venv/lib/python3.13/site-packages && \
+    mv litellm* prisma /layers/release/lib/python3.13/site-packages/ && \
+    { [ ! -e /app/.venv/bin/litellm-gateway ] || mv /app/.venv/bin/litellm-gateway /layers/release/bin/; } && \
+    du -sk -- * | awk '$1 > 10000 {print $2}' | xargs mv -t /layers/stable/lib/python3.13/site-packages/ && \
+    find /app/.venv /layers/stable /opt/prisma -exec touch -h -d 2000-01-01 {} +
 
 FROM $LITELLM_BUILD_IMAGE AS liteadmin-builder
 COPY --from=uvbin /uv /usr/local/bin/uv
@@ -242,7 +262,8 @@ ADD --checksum=sha256:4fb1847e28e2be30ba76dac94f02c4903291326516a0f4ba772f6ffb8b
 RUN mkdir /tmp/liteadmin && tar xzf /tmp/liteadmin.tar.gz --strip-components=1 -C /tmp/liteadmin && \
     uv venv /opt/liteadmin --python python3.13 && \
     uv pip install --python /opt/liteadmin/bin/python --require-hashes -r /tmp/liteadmin/requirements.txt && \
-    uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin
+    uv pip install --python /opt/liteadmin/bin/python --no-deps /tmp/liteadmin && \
+    find /opt/liteadmin -exec touch -h -d 2000-01-01 {} +
 
 # Runtime stage
 FROM $LITELLM_RUNTIME_IMAGE AS runtime-os-standard
@@ -301,7 +322,9 @@ RUN mkdir -p /app/.cache /app/litellm/proxy /app/ui/docker-entrypoint.d /var/run
     chown -R 65532:0 /app /var/run/litellm /var/lib/litellm && \
     chmod 0775 /app/.cache /var/run/litellm /var/lib/litellm
 
-COPY --chown=65532:0 --from=builder /app/.venv /app/.venv
+COPY --chown=65532:0 --from=venv-layers /layers/stable /app/.venv
+COPY --chown=65532:0 --from=venv-layers /app/.venv /app/.venv
+COPY --chown=65532:0 --from=venv-layers /layers/release /app/.venv
 
 FROM runtime-venv AS runtime-venv-standard
 COPY --from=liteadmin-builder /opt/liteadmin /opt/liteadmin
@@ -314,7 +337,7 @@ COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/litellm/sche
 COPY --chown=65532:0 --from=builder /app/litellm/schema.prisma /app/schema.prisma
 COPY --chown=65532:0 --from=builder /app/litellm/runtime/gateway /app/gateway
 COPY --chown=65532:0 --from=builder /app/litellm/proxy/prisma_migration.py /app/litellm/proxy/prisma_migration.py
-COPY --from=builder /opt/prisma /opt/prisma
+COPY --from=venv-layers /opt/prisma /opt/prisma
 COPY --chown=65532:0 --from=builder /var/lib/litellm /var/lib/litellm
 COPY litellm/ui/nginx.conf /etc/nginx/nginx.conf
 COPY --chown=65532:0 litellm/ui/docker-entrypoint.d/40-litellm-runtime-config.sh /app/ui/docker-entrypoint.d/40-litellm-runtime-config.sh

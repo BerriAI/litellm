@@ -45,6 +45,7 @@ env/
 .coverage
 htmlcov/
 dist/
+litellm/enterprise/dist/
 build/
 *.egg-info/
 .DS_Store

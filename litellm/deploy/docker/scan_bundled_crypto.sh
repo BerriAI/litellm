@@ -82,22 +82,10 @@ is_waived_package() {
 
 is_waived_prisma() {
   case "$1" in
-    .cache/prisma/master/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/debian-openssl-1.1.x/query-engine) ;;
-    .cache/prisma/master/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/debian-openssl-3.0.x/query-engine) ;;
-    .cache/prisma/master/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/debian-openssl-3.0.x/schema-engine) ;;
-    .cache/prisma/master/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/linux-arm64-openssl-3.0.x/query-engine) ;;
-    .cache/prisma/master/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/linux-arm64-openssl-3.0.x/schema-engine) ;;
-    .cache/prisma/master/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/linux-musl-openssl-3.0.x/query-engine) ;;
-    .cache/prisma/master/ac9d7041ed77bcc8a8dbd2ab6616b39013829574/linux-musl/query-engine) ;;
-    binaries/node_modules/@prisma/engines/query-engine-debian-openssl-3.0.x) ;;
-    binaries/node_modules/@prisma/engines/query-engine-linux-arm64-openssl-3.0.x) ;;
     binaries/node_modules/@prisma/engines/schema-engine-debian-openssl-3.0.x) ;;
     binaries/node_modules/@prisma/engines/schema-engine-linux-arm64-openssl-3.0.x) ;;
-    binaries/node_modules/prisma/query-engine-debian-openssl-1.1.x) ;;
     binaries/node_modules/prisma/query-engine-debian-openssl-3.0.x) ;;
     binaries/node_modules/prisma/query-engine-linux-arm64-openssl-3.0.x) ;;
-    binaries/node_modules/prisma/query-engine-linux-musl) ;;
-    binaries/node_modules/prisma/query-engine-linux-musl-openssl-3.0.x) ;;
     *) return 1 ;;
   esac
 }
