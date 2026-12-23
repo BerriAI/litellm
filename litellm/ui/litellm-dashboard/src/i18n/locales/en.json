@@ -591,6 +591,91 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "What would change",
+      "previous": "Before",
+      "notSet": "Not set",
+      "proposedValue": "Proposed",
+      "destination": "Destination",
+      "headers": "Header names",
+      "protected": "Protected values",
+      "unchanged": "No protected values changed.",
+      "protection": {
+        "added": "Added",
+        "removed": "Removed",
+        "modified": "Changed"
+      }
+    },
+    "discovery": {
+      "title": "Discovered",
+      "registered": "Registered",
+      "source": "Source",
+      "all": "All sources",
+      "status": "Status",
+      "listed": "Listed",
+      "missing": "No longer listed",
+      "refresh": "Refresh",
+      "sync": "Sync",
+      "next": "Next",
+      "agent": "Agent",
+      "registration": "LiteLLM registration",
+      "revoked": "Access unavailable",
+      "loading": "Loading inventory",
+      "empty": "No agents in this view",
+      "scanning": "Scanning",
+      "queued": "Eligible at {{time}}",
+      "lastSuccess": "Last success {{time}}",
+      "retry": "Provider retry after {{time}}",
+      "noFreshResults": "No fresh scan results yet.",
+      "unknown": "Unknown. Refresh inventory to check registration.",
+      "staleInventory": "No fresh sources. Showing the last known inventory.",
+      "previous": "Showing previous results for {{source}} ({{state}}).",
+      "missingCoverage_one": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
+      "missingCoverage_other": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
+      "coverage_one": "{{count}} agent in fresh results ({{covered}} of {{total}} sources)",
+      "coverage_other": "{{count}} agents in fresh results ({{covered}} of {{total}} sources)",
+      "seen": "Observed from {{start}} to {{end}}",
+      "since": "Missing since {{time}}",
+      "retiredSource": "{{name}} (retired)",
+      "registeredAs": "Registered as {{names}}",
+      "versioned": "{{name}} (version {{version}})",
+      "listSeparator": ", ",
+      "notRegistered": "No matching registration",
+      "reason": {
+        "lookup_unavailable": "Unknown. Registration lookup unavailable",
+        "unresolved_registration": "Unknown. Could not rule out: {{names}}",
+        "stale_source": "Unknown. Stale source"
+      },
+      "stale": {
+        "stopped": "Stopped",
+        "paused": "Paused",
+        "retired": "Retired",
+        "never_scanned": "Waiting for the first scan",
+        "failed": "Last scan failed",
+        "cancelled": "Last scan cancelled",
+        "overdue": "Scan overdue",
+        "awaiting_resume": "Waiting for a scan after Resume"
+      },
+      "failure": {
+        "denied": "The cloud denied access",
+        "throttled": "The cloud limited the request rate",
+        "timeout": "The scan timed out",
+        "invalid": "The cloud returned an invalid response",
+        "scope": "The response did not match the configured account or project",
+        "limit": "The scan exceeded a size limit",
+        "crash": "The scan stopped unexpectedly",
+        "internal": "The proxy could not complete the scan",
+        "transient": "The cloud was temporarily unavailable"
+      },
+      "errors": {
+        "invalid_input": "Invalid request. Refresh to start over.",
+        "scanning_stopped": "Scanning is stopped.",
+        "source_inactive": "This source is not active.",
+        "unknown_source": "Unknown source. Refresh to see all sources.",
+        "inventory_changed": "Inventory changed. Refresh to continue.",
+        "unavailable": "Discovery unavailable. Refresh to retry."
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
@@ -5146,7 +5231,7 @@
         "unattributed": "Per-router records differ from recorded savings by {{amount}}, for example history from before per-router tracking, so the baseline comparison is unavailable",
         "actualSpend": {
           "label": "Actual auto-router spend",
-          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
+          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
         },
         "llmSpend": "LLM spend",
         "classificationCost": "Classification cost",
@@ -5176,7 +5261,7 @@
         "loading": "Loading auto-router usage...",
         "forbidden": "Auto-router usage is visible to proxy admin roles only",
         "unavailable": "Auto-router usage is unavailable right now",
-        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
+        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
         "sessionNote": "Session metrics cover every session that overlaps the range, including its turns outside the range."
       },
       "metrics": {
@@ -7825,6 +7910,8 @@
       },
       "labels": {
         "llmExceptions": "LLM Exceptions",
+        "agentChangeProposed": "Agent change proposed",
+        "agentChangeDecided": "Agent change decided",
         "llmTooSlow": "LLM Responses Too Slow",
         "llmRequestsHanging": "LLM Requests Hanging",
         "budgetAlerts": "Budget Alerts (API Keys, Users)",
@@ -11943,6 +12030,7 @@
         "percentYes": "{{percentage}}% yes",
         "yes": "Yes",
         "selectedChoice": "Selected choice",
+        "selectedChoices": "Selected choices",
         "confidence": "{{percentage}}% confidence",
         "score": "Score",
         "refused": "Model refused to answer",
@@ -13743,7 +13831,7 @@
         "blockedCount": "{{value}} blocked",
         "avgLatency": "Avg. latency added",
         "latencyValue": "{{value}}ms",
-        "perRequest": "Per request (avg)",
+        "perRequest": "Per run (avg)",
         "noData": "No data"
       }
     },
@@ -20297,6 +20385,7 @@
       "teamSelectionRequiredDescription": "As a team admin, you need to select your team first before adding models.",
       "provider": "Provider",
       "providerHint": "E.g. OpenAI, Azure OpenAI, Anthropic, Bedrock, etc.",
+      "browseProviderPlugins": "Browse community plugins in the Provider Directory",
       "required": "Required",
       "noProvidersFound": "No providers found",
       "loadingProviders": "Loading providers...",
@@ -22143,6 +22232,8 @@
         "maxBudgetDescription": "Default maximum budget for new users",
         "resetBudget": "Reset Budget",
         "resetBudgetDescription": "How often the default budget resets",
+        "tpmLimitDescription": "Default tokens per minute limit for new users",
+        "rpmLimitDescription": "Default requests per minute limit for new users",
         "maxParallelRequestsDescription": "Default maximum parallel requests for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",

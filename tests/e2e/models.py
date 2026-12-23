@@ -1513,7 +1513,7 @@ class LiteLLMParamsBody(BaseModel):
     order: int | None = None
 
 
-ModelMode = Literal["chat", "embedding", "batch", "realtime", "image_generation"]
+ModelMode = Literal["chat", "responses", "embedding", "batch", "realtime", "image_generation"]
 
 
 class TokenCountModelBody(BaseModel, frozen=True):

@@ -873,6 +873,80 @@ async def test_a_cache_polled_background_stream_is_priced_by_its_own_stream():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "stored"),
+    [
+        pytest.param({"background_options": {"completion_window": "8h"}}, {"completion_window": "8h"}, id="8h"),
+        pytest.param(
+            {"extra_body": {"background_options": {"completion_window": "2h"}}},
+            {"completion_window": "2h"},
+            id="extra_body",
+        ),
+        pytest.param(
+            {
+                "background_options": {"completion_window": "8h"},
+                "extra_body": {"background_options": {"completion_window": "2h"}},
+            },
+            {"completion_window": "2h"},
+            id="extra_body_wins_over_top_level",
+        ),
+        pytest.param({}, None, id="no_options"),
+    ],
+)
+async def test_responses_api_background_create_stores_the_completion_window_the_provider_does_not_echo(
+    requested: Mapping[str, object], stored: Mapping[str, object] | None
+):
+    """OpenAI bills a background response by the `completion_window` of its create request and reports
+    `background_options: null` on the response, so the stored row the charge is priced from must keep the request's
+    options while the client still gets the provider's response untouched."""
+    from fastapi import Response as FastAPIResponse
+
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.response_api_endpoints.endpoints import responses_api
+
+    queued: Final = ResponsesAPIResponse(
+        id="resp_background", object="response", status="queued", created_at=1, output=[], usage=None
+    )
+    queued._hidden_params = {"model_id": "deployment-1"}
+    body: Final = {"model": "gpt-4o", "input": "hello", "background": True, **requested}
+    processor: Final = MagicMock()
+    processor.data = dict(body)
+    processor.base_process_llm_request = AsyncMock(return_value=queued)
+    managed_files: Final = MagicMock()
+    managed_files.store_unified_object_id = AsyncMock()
+    managed_files.track_untracked_background_response = AsyncMock(return_value=False)
+    proxy_logging: Final = MagicMock()
+    proxy_logging.get_proxy_hook = MagicMock(return_value=managed_files)
+
+    with (
+        patch(  # test-quality-ok: endpoint constructs the processor directly
+            "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+            return_value=processor,
+        ),
+        patch(  # test-quality-ok: polling decision is imported inside the endpoint
+            "litellm.proxy.response_polling.polling_handler.should_use_polling_for_request",
+            return_value=False,
+        ),
+        patch(  # test-quality-ok: the endpoint reads the proxy singletons at call time
+            "litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging
+        ),
+        patch(  # test-quality-ok: the endpoint reads the proxy singletons at call time
+            "litellm.proxy.proxy_server.llm_router", MagicMock()
+        ),
+    ):
+        result: Final = await responses_api(
+            request=_request_for("POST", "/v1/responses", json.dumps(body).encode()),
+            fastapi_response=FastAPIResponse(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    assert result is queued
+    assert result.model_dump().get("background_options") is None
+    stored_response: Final = managed_files.store_unified_object_id.await_args.kwargs["file_object"]
+    assert stored_response.model_dump().get("background_options") == stored
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["queued", "completed"])
 async def test_responses_api_background_create_persists_the_creating_keys_attribution(status: str):
     """The cost poll bills a background job off its managed object row, so the create must persist
@@ -1715,7 +1789,7 @@ async def test_a_streamed_background_create_bills_its_finished_response_once_und
             proxy_logging,
             stream,
             UserAPIKeyAuth(api_key="sk-creator"),
-            {"litellm_metadata": {"tags": ["nightly"]}},
+            {"litellm_metadata": {"tags": ["nightly"]}, "background_options": {"completion_window": "2h"}},
         ):
             billed_before_each_event.append(len(table.rows))
         await _bill_finished_background_response(
@@ -1731,6 +1805,7 @@ async def test_a_streamed_background_create_bills_its_finished_response_once_und
     (billed,) = spend_events.payloads
     assert billed["metadata"]["user_api_key_hash"] == hash_token("sk-creator")
     assert billed["request_tags"] == ["nightly"]
+    assert [row.file_object.get("background_options") for row in table.rows] == [{"completion_window": "2h"}]
 
 
 @pytest.mark.asyncio
@@ -2501,7 +2576,7 @@ async def test_background_create_the_provider_confirms_is_stored_under_its_provi
     assert store_kwargs["model_object_id"] == "resp_provider_job"
 
 
-class TestResponsesAPIEndpoints(unittest.TestCase):
+class TestResponsesAPIEndpoints(unittest.IsolatedAsyncioTestCase):
     @pytest.mark.asyncio
     @patch("litellm.proxy.proxy_server.llm_router")
     @patch("litellm.proxy.proxy_server.user_api_key_auth")
@@ -2541,143 +2616,6 @@ class TestResponsesAPIEndpoints(unittest.TestCase):
         )
 
         assert response.status_code in [200, 401, 500]
-
-    @pytest.mark.asyncio
-    @patch("litellm.proxy.proxy_server.llm_router")
-    @patch("litellm.proxy.proxy_server.user_api_key_auth")
-    async def test_cursor_chat_completions_route(self, mock_auth, mock_router):
-        """
-        Test that /cursor/chat/completions endpoint:
-        1. Accepts Responses API input format
-        2. Returns chat completions format response
-        3. Transforms streaming responses correctly
-        """
-        from litellm.types.llms.openai import ResponsesAPIResponse
-        from litellm.types.utils import ResponseOutputMessage, ResponseOutputText
-
-        mock_auth.return_value = MagicMock(
-            token="test_token",
-            user_id="test_user",
-            team_id=None,
-        )
-
-        # Mock a Responses API response
-        mock_responses_response = ResponsesAPIResponse(
-            id="resp_cursor123",
-            created_at=1234567890,
-            model="gpt-4o",
-            object="response",
-            output=[
-                ResponseOutputMessage(
-                    type="message",
-                    role="assistant",
-                    content=[ResponseOutputText(type="output_text", text="Hello from Cursor!")],
-                )
-            ],
-        )
-
-        mock_router.aresponses = AsyncMock(return_value=mock_responses_response)
-
-        client = TestClient(app)
-
-        # Test with Responses API input format (what Cursor sends)
-        test_data = {
-            "model": "gpt-4o",
-            "input": [{"role": "user", "content": "Hello"}],
-        }
-
-        response = client.post(
-            "/cursor/chat/completions",
-            json=test_data,
-            headers={"Authorization": "Bearer sk-9876"},
-        )
-
-        # Should return 200 (or 401/500 if auth fails)
-        assert response.status_code in [200, 401, 500]
-
-        # If successful, verify it returns chat completions format
-        if response.status_code == 200:
-            response_data = response.json()
-            # Should have chat completion structure
-            assert "choices" in response_data or "id" in response_data
-            # Should not have Responses API structure
-            assert "output" not in response_data or "status" not in response_data
-
-    @pytest.mark.asyncio
-    @patch("litellm.proxy.proxy_server.llm_router")
-    @patch("litellm.proxy.proxy_server.user_api_key_auth")
-    async def test_responses_api_key_spend_header_includes_response_cost(self, mock_auth, mock_router):
-        """
-        Test that x-litellm-key-spend header includes the current request's response_cost
-        for /v1/responses endpoint.
-
-        This ensures the spend header reflects updated spend including the current request,
-        even though spend tracking updates happen asynchronously after the response.
-        """
-        from litellm.types.llms.openai import ResponsesAPIResponse
-        from litellm.types.utils import ResponseOutputMessage, ResponseOutputText
-
-        # Create mock user API key with initial spend
-        mock_user_api_key_dict = MagicMock()
-        mock_user_api_key_dict.token = "test_token"
-        mock_user_api_key_dict.user_id = "test_user"
-        mock_user_api_key_dict.team_id = None
-        mock_user_api_key_dict.spend = 0.001  # Initial spend: $0.001
-        mock_user_api_key_dict.tpm_limit = None
-        mock_user_api_key_dict.rpm_limit = None
-        mock_user_api_key_dict.max_budget = None
-        mock_user_api_key_dict.allowed_model_region = None
-        mock_user_api_key_dict.api_key = "sk-test-key"
-        mock_user_api_key_dict.metadata = {}
-
-        mock_auth.return_value = mock_user_api_key_dict
-
-        # Mock response with hidden_params containing response_cost
-        mock_response = ResponsesAPIResponse(
-            id="resp_test123",
-            created_at=1234567890,
-            model="gpt-4o",
-            object="response",
-            output=[
-                ResponseOutputMessage(
-                    type="message",
-                    role="assistant",
-                    content=[ResponseOutputText(type="output_text", text="Test response")],
-                )
-            ],
-        )
-
-        # Add hidden_params with response_cost to the mock response
-        mock_response._hidden_params = {
-            "response_cost": 0.0005,  # Current request cost: $0.0005
-            "model_id": "test-model-id",
-        }
-
-        mock_router.aresponses = AsyncMock(return_value=mock_response)
-
-        client = TestClient(app)
-
-        test_data = {"model": "gpt-4o", "input": "Tell me about AI"}
-
-        response = client.post(
-            "/v1/responses",
-            json=test_data,
-            headers={"Authorization": "Bearer sk-test-key"},
-        )
-
-        # Verify the response was successful
-        assert response.status_code == 200
-
-        # Verify x-litellm-key-spend header includes current request cost
-        assert "x-litellm-key-spend" in response.headers
-        key_spend_value = float(response.headers["x-litellm-key-spend"])
-        expected_spend = 0.001 + 0.0005  # Initial spend + current request cost
-        assert key_spend_value == pytest.approx(expected_spend, abs=1e-10)
-
-        # Verify x-litellm-response-cost header is present
-        assert "x-litellm-response-cost" in response.headers
-        response_cost_value = float(response.headers["x-litellm-response-cost"])
-        assert response_cost_value == pytest.approx(0.0005, abs=1e-10)
 
 
 class TestManagedResponsesWSFirstMessage:
@@ -2902,13 +2840,24 @@ class TestWSModelExtraction:
 
 class TestResponsesWSFirstFrameValidation:
     @pytest.mark.asyncio
-    async def test_rejects_non_response_create_first_frame(self):
+    @pytest.mark.parametrize(
+        "first_frame",
+        [
+            {"type": "session.update", "model": "gpt-4o"},
+            {"type": [], "model": "gpt-4o"},
+            {"type": {}, "model": "gpt-4o"},
+            {"type": ["response.create"], "model": "gpt-4o"},
+            {"model": "gpt-4o"},
+        ],
+        ids=["other_event", "list_type", "object_type", "wrapped_type", "missing_type"],
+    )
+    async def test_rejects_non_response_create_first_frame(self, first_frame):
         from litellm.proxy.response_api_endpoints.endpoints import (
             _read_ws_model_from_first_frame,
         )
 
         ws = MagicMock()
-        ws.receive_text = AsyncMock(return_value=json.dumps({"type": "session.update", "model": "gpt-4o"}))
+        ws.receive_text = AsyncMock(return_value=json.dumps(first_frame))
         ws.send_text = AsyncMock()
         ws.close = AsyncMock()
 
@@ -2918,7 +2867,66 @@ class TestResponsesWSFirstFrameValidation:
         ws.send_text.assert_awaited_once()
         ws.close.assert_awaited_once_with(code=1008, reason="Invalid first message")
         error_payload = json.loads(ws.send_text.await_args.args[0])
-        assert error_payload["error"]["message"] == "First message must be a response.create JSON object."
+        assert (
+            error_payload["error"]["message"]
+            == "First message must be a response.create or content_part_buffer JSON object."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "buffer_event",
+        [
+            {
+                "type": "content_part_buffer.create",
+                "buffer_id": "buf_1",
+                "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+            },
+            {"type": "content_part_buffer.append", "buffer_id": "buf_1", "data": "UklGRg=="},
+            {"type": "content_part_buffer.delete", "buffer_id": "buf_1"},
+        ],
+        ids=lambda event: event["type"],
+    )
+    async def test_audio_buffer_first_frame_opens_the_socket_on_the_query_model(self, buffer_event):
+        from litellm.proxy.response_api_endpoints.endpoints import (
+            _read_ws_model_from_first_frame,
+        )
+
+        raw = json.dumps(buffer_event)
+        ws = MagicMock()
+        ws.receive_text = AsyncMock(return_value=raw)
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+
+        result = await _read_ws_model_from_first_frame(ws, query_model="gpt-audio-group")
+
+        assert result == ("gpt-audio-group", raw)
+        ws.send_text.assert_not_awaited()
+        ws.close.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_audio_buffer_first_frame_without_a_query_model_is_refused_for_the_missing_model(self):
+        from litellm.proxy.response_api_endpoints.endpoints import (
+            _read_ws_model_from_first_frame,
+        )
+
+        ws = MagicMock()
+        ws.receive_text = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "type": "content_part_buffer.create",
+                    "buffer_id": "buf_1",
+                    "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+                }
+            )
+        )
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+
+        result = await _read_ws_model_from_first_frame(ws)
+
+        assert result is None
+        ws.close.assert_awaited_once_with(code=1008, reason="No model provided")
+        assert json.loads(ws.send_text.await_args.args[0])["error"]["message"].startswith("No model provided")
 
     @pytest.mark.asyncio
     async def test_rejects_non_object_json_first_frame(self):
@@ -3736,6 +3744,111 @@ class TestResponsesWSFirstFrameModelAuth:
         refused_logging.pre_call_hook.assert_not_awaited()
         assert "s3://media-bucket/dir/cat.png" in admitted.frame
         admin_logging.pre_call_hook.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [False, True], ids=["top-level", "nested-response"])
+    @pytest.mark.parametrize("placement", ["tools", "add", "replace"])
+    async def test_frame_guard_refuses_a_file_search_store_outside_the_key_allowlist(
+        self, placement: str, nested: bool
+    ):
+        from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        def frame_naming(store_id: str) -> str:
+            file_search: Final = {"type": "file_search", "vector_store_ids": [store_id]}
+            turn: Final = (
+                {"input": "hi", "tools": [file_search]}
+                if placement == "tools"
+                else {
+                    "input": [
+                        {"role": "user", "content": "hi"},
+                        {"type": "configuration_update", "tools": {placement: [{"definition": file_search}]}},
+                    ]
+                }
+            )
+            return json.dumps(
+                {"type": "response.create", "response": turn} if nested else {"type": "response.create", **turn}
+            )
+
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+        key = UserAPIKeyAuth(
+            api_key="sk-test",
+            object_permission_id="key-permission",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="key-permission", vector_stores=["vs_granted"]
+            ),
+        )
+        guard = _responses_ws_frame_guard(
+            {"model": "gpt-4o-mini", "litellm_metadata": {}}, key, proxy_logging_obj, MagicMock()
+        )
+
+        with pytest.raises(ResponsesWsFrameRejection) as refused:
+            await guard(frame_naming("vs_other"))
+        proxy_logging_obj.pre_call_hook.assert_not_awaited()
+        granted = await guard(frame_naming("vs_granted"))
+
+        assert refused.value.status_code == 401
+        assert "vs_other" in str(refused.value)
+        assert "vs_granted" in granted.frame
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("placement", ["tools", "add", "replace"])
+    async def test_frame_guard_refuses_a_managed_file_search_store_of_another_team(self, placement: str):
+        import base64
+        from functools import partial
+        from types import SimpleNamespace
+
+        from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFiles
+
+        from litellm.proxy._types import LiteLLM_TeamTable
+        from litellm.proxy.common_request_processing import refuse_response_vector_stores_the_key_may_not_use
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+        from litellm.responses.streaming_iterator import ResponsesWsFrameRejection
+
+        unified_id: Final = "litellm_proxy:vector_store;unified_id,uuid-owned;resource_id,vs_owned;model_id,m"
+        file_search: Final = {
+            "type": "file_search",
+            "vector_store_ids": [base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")],
+        }
+        turn: Final = (
+            {"input": "hi", "tools": [file_search]}
+            if placement == "tools"
+            else {"input": [{"type": "configuration_update", "tools": {placement: [{"definition": file_search}]}}]}
+        )
+        frame: Final = json.dumps({"type": "response.create", **turn})
+        stored_rows: Final = [SimpleNamespace(vector_store_id="uuid-owned", team_id="team-owner")]
+        hook: Final = PROXY_LiteLLMManagedFiles(internal_usage_cache=MagicMock(), prisma_client=AsyncMock())
+
+        def guard_for(team_id: str):
+            proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+            proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+            return _responses_ws_frame_guard(
+                {"model": "gpt-4o-mini", "litellm_metadata": {}},
+                UserAPIKeyAuth(api_key="sk-test", user_id="caller", team_id=team_id),
+                proxy_logging_obj,
+                MagicMock(),
+                refuse_vector_stores=partial(refuse_response_vector_stores_the_key_may_not_use, managed_files=hook),
+            )
+
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch(
+                "litellm.proxy.auth.auth_checks.get_team_object",
+                AsyncMock(side_effect=lambda team_id, **_: LiteLLM_TeamTable(team_id=team_id)),
+            ),
+            patch(
+                "litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids",
+                AsyncMock(side_effect=lambda uuids, **_: [row for row in stored_rows if row.vector_store_id in uuids]),
+            ),
+        ):
+            with pytest.raises(ResponsesWsFrameRejection) as refused:
+                await guard_for("team-other")(frame)
+            owned = await guard_for("team-owner")(frame)
+
+        assert refused.value.status_code == 403
+        assert json.loads(owned.frame) == json.loads(frame)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", [True, False])

@@ -10,6 +10,7 @@ import copy
 import json
 import uuid
 from collections.abc import Callable
+from functools import reduce
 from itertools import chain
 from typing import Any, Final, List, Literal, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -253,6 +254,50 @@ class FlatShapeGuardrail(CustomGuardrail):
         return {**inputs, "tool_calls": flat_tool_calls}
 
 
+class ObjectArgumentsMaskingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = [
+            {
+                **tool_call,
+                "function": {
+                    **tool_call["function"],
+                    "arguments": json.loads(tool_call["function"]["arguments"].replace("persimmon", "[MASKED]")),
+                },
+            }
+            for tool_call in inputs.get("tool_calls", [])
+        ]
+        return {**inputs, "tool_calls": tool_calls}
+
+
+class EchoObjectArgumentsGuardrail(CustomGuardrail):
+    def __init__(self, nesting: int = 0, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.nesting = nesting
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        def answer(arguments: object) -> object:
+            parsed = arguments if isinstance(arguments, dict) else json.loads(arguments)
+            return reduce(lambda inner, _: {"a": inner}, range(self.nesting), parsed)
+
+        tool_calls = [
+            {**tool_call, "function": {**tool_call["function"], "arguments": answer(tool_call["function"]["arguments"])}}
+            for tool_call in inputs.get("tool_calls", [])
+        ]
+        return {**inputs, "tool_calls": tool_calls}
+
+
 class DroppingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
@@ -286,6 +331,186 @@ async def test_history_tool_call_answer_that_cannot_be_written_back_is_rejected_
         await OpenAIResponsesHandler().process_input_messages(data, guardrail)
 
     assert excinfo.value.guardrail_name == "dropper"
+    assert data["input"] == original["input"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True], ids=["ignored", "rejected-with-tool-call-text-flag"])
+async def test_tool_search_call_answer_that_is_not_json_is_not_written_back(strict: bool) -> None:
+    guardrail: Final = ArgumentsRedactingGuardrail(guardrail_name="redact")
+    guardrail.scan_tool_calls_as_text = strict
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "find the invoice tool"},
+            {"type": "tool_search_call", "id": "ts_1", "call_id": "ts_1", "arguments": {"query": "invoices"}},
+        ],
+    }
+    original: Final = copy.deepcopy(data)
+
+    if strict:
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+    else:
+        await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert data["input"] == original["input"]
+
+
+def _only_scanning_tool_results(guardrail: CustomGuardrail) -> CustomGuardrail:
+    guardrail.scan_only_tool_results = True
+    return guardrail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_guardrail", "masked"),
+    [
+        (lambda: PersimmonMaskingGuardrail(guardrail_name="mask"), "[MASKED]"),
+        (
+            lambda: ContentFilterGuardrail(
+                guardrail_name="mask-persimmon",
+                blocked_words=[BlockedWord(keyword="persimmon", action=ContentFilterAction.MASK)],
+            ),
+            "[KEYWORD_REDACTED]",
+        ),
+        (lambda: _only_scanning_tool_results(PersimmonMaskingGuardrail(guardrail_name="mask")), "persimmon"),
+    ],
+    ids=["guardrail-returns-new-calls", "guardrail-edits-calls-in-place", "only-tool-results-in-scope"],
+)
+async def test_history_tool_call_arguments_reach_a_text_guardrail_without_the_tool_call_text_flag(
+    make_guardrail: Callable[[], CustomGuardrail], masked: str
+) -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note": "plain"}'},
+            {"type": "function_call", "call_id": "call_2", "name": "pay", "arguments": '{"note": "persimmon"}'},
+            {"type": "tool_search_call", "id": "ts_1", "call_id": "ts_1", "arguments": {"query": "persimmon"}},
+            {"type": "tool_search_call", "id": "ts_2", "call_id": "ts_2", "arguments": "find persimmon"},
+        ],
+    }
+
+    await OpenAIResponsesHandler().process_input_messages(data, make_guardrail())
+
+    assert [item.get("arguments") for item in data["input"]] == [
+        None,
+        '{"note": "plain"}',
+        f'{{"note": "{masked}"}}',
+        {"query": masked},
+        f"find {masked}",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [False, True], ids=["default", "tool-call-text-flag"])
+async def test_history_tool_call_arguments_a_guardrail_returns_as_an_object_are_written_back(strict: bool) -> None:
+    guardrail: Final = ObjectArgumentsMaskingGuardrail(guardrail_name="mask")
+    guardrail.scan_tool_calls_as_text = strict
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note":"plain"}'},
+            {"type": "function_call", "call_id": "call_2", "name": "pay", "arguments": '{"note":"persimmon","shop":"café"}'},
+            {"type": "tool_search_call", "id": "ts_1", "call_id": "ts_1", "arguments": {"query": "persimmon"}},
+        ],
+    }
+
+    await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert [item.get("arguments") for item in data["input"]] == [
+        None,
+        '{"note":"plain"}',
+        '{"note": "[MASKED]", "shop": "café"}',
+        {"query": "[MASKED]"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_history_tool_call_object_answer_with_text_utf8_cannot_hold_is_written_as_escaped_json() -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note":"persimmon","tag":"\\ud83d"}'},
+        ],
+    }
+
+    await OpenAIResponsesHandler().process_input_messages(data, ObjectArgumentsMaskingGuardrail(guardrail_name="mask"))
+
+    assert data["input"][1]["arguments"] == '{"note": "[MASKED]", "tag": "\\ud83d"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "written"),
+    [
+        ('{"note":"persimmon","note":"plain"}', '{"note": "plain"}'),
+        ('{"pay":{"to":"persimmon","to":"plain"}}', '{"pay": {"to": "plain"}}'),
+    ],
+    ids=["top-level", "nested"],
+)
+async def test_history_tool_call_object_answer_equal_to_text_with_a_repeated_key_is_written_back(
+    arguments: str, written: str
+) -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": arguments},
+        ],
+    }
+
+    await OpenAIResponsesHandler().process_input_messages(data, ObjectArgumentsMaskingGuardrail(guardrail_name="mask"))
+
+    assert data["input"][1]["arguments"] == written
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "nesting"),
+    [({"note": "plain"}, 0), ('{"note":"plain"}', 0), ('{"note":"plain"}', 20000)],
+    ids=["object-sent-back-unchanged", "text-sent-back-as-an-equal-object", "object-too-deep-to-write"],
+)
+async def test_history_tool_call_object_answer_that_changes_nothing_or_cannot_be_written_leaves_the_call_as_sent(
+    arguments: object, nesting: int
+) -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": arguments},
+        ],
+    }
+    original: Final = copy.deepcopy(data)
+
+    await OpenAIResponsesHandler().process_input_messages(
+        data, EchoObjectArgumentsGuardrail(nesting=nesting, guardrail_name="echo")
+    )
+
+    assert data["input"] == original["input"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guardrail_type", [DroppingGuardrail, FlatShapeGuardrail], ids=["different-count", "no-arguments-string"]
+)
+async def test_history_tool_call_answer_that_cannot_be_written_back_is_ignored_without_the_tool_call_text_flag(
+    guardrail_type: type[CustomGuardrail],
+) -> None:
+    data: Final = {
+        "model": "gpt-4o",
+        "input": [
+            {"type": "message", "role": "user", "content": "pay the invoice"},
+            {"type": "function_call", "call_id": "call_1", "name": "send_payment", "arguments": '{"note": "x"}'},
+        ],
+    }
+    original: Final = copy.deepcopy(data)
+
+    await OpenAIResponsesHandler().process_input_messages(data, guardrail_type(guardrail_name="dropper"))
+
     assert data["input"] == original["input"]
 
 
