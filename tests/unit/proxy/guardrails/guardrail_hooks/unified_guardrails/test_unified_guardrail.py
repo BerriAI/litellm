@@ -29,7 +29,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.guardrail_token_map import token_map_of, token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
+from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, served_stream_output_texts
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -3797,6 +3797,17 @@ async def _served_stream(request: dict[str, object], chunks: list[ModelResponseS
     ]
 
 
+async def _restore(request: dict[str, object], text: str, *, stream: bool) -> None:
+    if stream:
+        final: Final = StreamingChoices(index=0, delta=Delta(content=text), finish_reason="stop")
+        await _served_stream(request, [ModelResponseStream(choices=[final])])
+        return
+    message: Final = Message(role="assistant", content=text)
+    await UnifiedLLMGuardrails().async_post_call_success_hook(
+        data=request, user_api_key_dict=CHAT_KEY, response=ModelResponse(choices=[Choices(index=0, message=message)])
+    )
+
+
 class TestTokenMapReplies:
     @pytest.fixture(autouse=True)
     def _use_the_chat_and_responses_handlers(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4018,6 +4029,31 @@ class TestTokenMapReplies:
         logged: Final = "\n".join(record.getMessage() for record in caplog.records)
         assert "Processing choice" in logged and "Generic Guardrail API response" in logged
         assert EMAIL not in logged
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+    async def test_the_log_takes_what_an_earlier_guardrail_made_of_the_reply_with_its_placeholders(
+        self, stream: bool
+    ) -> None:
+        _, log, request = _restoring_request({PLACEHOLDER: EMAIL})
+        text: Final = f"[HIDDEN] to {PLACEHOLDER}"
+
+        await _restore(request, text, stream=stream)
+
+        [logged] = log.model_call_details[SERVED_OUTPUT_TEXTS_KEY]
+        assert logged.content == text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+    async def test_the_log_takes_no_text_that_another_token_map_already_restored(self, stream: bool) -> None:
+        _, log, request = _restoring_request({PLACEHOLDER: EMAIL})
+        log.guardrail_token_maps.open_slot("names")
+        log.guardrail_token_maps.keep("names", token_map_of({"<NAME_1>": "Jane"}))
+        log.guardrail_token_maps.drop("names")
+
+        await _restore(request, f"Jane, write to {PLACEHOLDER}", stream=stream)
+
+        assert SERVED_OUTPUT_TEXTS_KEY not in log.model_call_details
 
     @pytest.mark.asyncio
     async def test_a_guardrail_that_returns_no_token_map_rewrites_the_provider_reply_itself_as_before(self) -> None:

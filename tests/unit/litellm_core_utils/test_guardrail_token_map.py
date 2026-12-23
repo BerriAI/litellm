@@ -216,6 +216,13 @@ def test_two_guardrails_may_return_the_same_placeholders_and_one_may_use_overlap
     assert _park(token_maps, "office", phones) is None
 
 
+def test_a_guardrail_may_add_a_placeholder_that_overlaps_one_of_its_own() -> None:
+    token_maps: Final = _open_for("mobile")
+    assert _park(token_maps, "mobile", {"PHONE_1": "555-0001"}) is None
+    assert _park(token_maps, "mobile", {"PHONE_10": "555-0010"}) is None
+    assert _values(token_maps, "mobile") == {"PHONE_1": "555-0001", "PHONE_10": "555-0010"}
+
+
 def test_a_value_that_holds_an_earlier_guardrails_placeholder_is_kept_restored() -> None:
     token_maps: Final = _open_for("emails", "contacts")
     assert _park(token_maps, "emails", {"<EMAIL_1>": EMAIL}) is None
