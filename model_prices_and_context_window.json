@@ -155382,5 +155382,25 @@
         "supported_output_modalities": [
             "video"
         ]
+    },
+    "mistral/deepseek-v4-1-flash-1214": {
+        "cache_read_input_token_cost": 7e-09,
+        "cache_read_input_token_cost_batches": 3.5e-09,
+        "input_cost_per_token": 3e-07,
+        "input_cost_per_token_batches": 1.5e-07,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token_batches": 6e-07,
+        "source": "https://docs.mistral.ai/resources/release-notes/2026-12-22-deepseek-v4-1-flash-1214-release",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     }
 }
