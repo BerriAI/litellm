@@ -1250,7 +1250,7 @@ async def handle_sampling_create_message(
 
         from litellm.proxy.hooks.parallel_request_limiter_v3 import borrowing_request_slot
 
-        with borrowing_request_slot(slot_lender):
+        async with borrowing_request_slot(slot_lender):
             response: Final = require_attributes(
                 await _releasing_holds_on_failure(
                     _run_guardrails_and_call_llm(

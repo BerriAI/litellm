@@ -164,9 +164,9 @@ def test_only_a_reviewer_of_a_pending_submission_sees_its_address_and_sender(mon
     decided: Final = client.get("/guardrails/submissions/theirs").json()
 
     assert waiting["litellm_params"]["api_base"] == f"https://{SECRET}-waiting.example.com"
-    assert waiting["litellm_params"]["headers"] == "[hidden]"
+    assert "headers" not in waiting["litellm_params"]
     assert (waiting["submitted_by_user_id"], waiting["submitted_by_email"]) == ("user-waiting", None)
-    assert decided["litellm_params"]["api_base"] == "[hidden]"
+    assert "api_base" not in decided["litellm_params"]
     assert decided["submitted_by_user_id"] is None
 
 
@@ -234,7 +234,7 @@ def test_the_list_gains_another_teams_config_guardrail_without_its_settings(monk
     assert [(each["guardrail_definition_location"], each["guardrail_info"]) for each in seen] == [
         ("config", {"description": "about the file one"})
     ]
-    assert seen[0]["litellm_params"]["api_base"] is None
+    assert "api_base" not in seen[0]["litellm_params"]
     assert SECRET not in str(seen)
 
 
@@ -257,8 +257,6 @@ def test_details_opened_by_a_role_have_no_settings(monkeypatch: pytest.MonkeyPat
         "litellm_params": {
             "guardrail": "generic_guardrail_api",
             "mode": "pre_call",
-            "api_base": "[hidden]",
-            "headers": "[hidden]",
         },
         "guardrail_info": {"description": "about theirs"},
         "guardrail_definition_location": "db",

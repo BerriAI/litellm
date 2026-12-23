@@ -26925,3 +26925,83 @@ def test_key_list_sorts_by_user_id_with_unowned_keys_last() -> None:
         {"user_id": {"sort": "desc", "nulls": "last"}},
         {"token": "asc"},
     ]
+
+
+def _sql_matches(row: Mapping[str, object], where: Mapping[str, object]) -> bool:
+    def matches(field: str, condition: object) -> bool:
+        if field == "AND":
+            return all(_sql_matches(row, part) for part in condition)
+        if field == "OR":
+            return any(_sql_matches(row, part) for part in condition)
+        value: Final = row[field]
+        if isinstance(condition, Mapping):
+            return value is not None and value != condition["not"]
+        return value == condition
+
+    return all(matches(field, condition) for field, condition in where.items())
+
+
+class _KeyRows:
+    def __init__(self, rows: Sequence[Mapping[str, object]]) -> None:
+        self._rows: Final = rows
+
+    async def count(self, where: Mapping[str, object]) -> int:
+        return sum(_sql_matches(row, where) for row in self._rows)
+
+    async def find_many(
+        self,
+        where: Mapping[str, object],
+        skip: int,
+        take: int,
+        order: Mapping[str, object] | Sequence[Mapping[str, object]],
+        include: Mapping[str, object] | None = None,
+    ) -> Sequence[SimpleNamespace]:
+        ((field, direction),) = (order if isinstance(order, Mapping) else order[0]).items()
+        descending: Final = (direction if isinstance(direction, str) else direction["sort"]) == "desc"
+        matching: Final = sorted((row for row in self._rows if _sql_matches(row, where)), key=lambda row: row["token"])
+        with_value: Final = tuple(row for row in matching if row[field] is not None)
+        rows: Final = (
+            *sorted(with_value, key=lambda row: row[field], reverse=descending),
+            *(row for row in matching if row[field] is None),
+        )
+        return [
+            SimpleNamespace(model_dump=lambda row=row: {**row, "object_permission_id": None})
+            for row in rows[skip : skip + take]
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sort_order", "expected"),
+    [("asc", ["t4", "t1", "t2", "t3", "t5", "t6"]), ("desc", ["t1", "t4", "t2", "t3", "t5", "t6"])],
+)
+@pytest.mark.parametrize("status", [None, "deleted"])
+@pytest.mark.parametrize("size", [1, 2, 3, 4, 10])
+async def test_key_list_pages_empty_and_null_owners_after_owned_keys(
+    sort_order: str, expected: Sequence[str], status: str | None, size: int
+) -> None:
+    owners: Final = {"t1": "zoe", "t2": "", "t3": None, "t4": "amy", "t5": "", "t6": None}
+    table: Final = _KeyRows([{"token": token, "user_id": owner, "team_id": None} for token, owner in owners.items()])
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_verificationtoken = _KeyRows([]) if status else table
+    prisma_client.db.litellm_deletedverificationtoken = table if status else _KeyRows([])
+
+    pages: Final = [
+        await list_key_helper(
+            prisma_client=prisma_client,
+            page=page,
+            size=size,
+            user_id=None,
+            team_id=None,
+            organization_id=None,
+            key_alias=None,
+            key_hash=None,
+            sort_by="user_id",
+            sort_order=sort_order,
+            status=status,
+        )
+        for page in range(1, len(owners) // size + 2)
+    ]
+
+    assert [token for page in pages for token in page["keys"]] == expected
+    assert {page["total_count"] for page in pages} == {len(owners)}
