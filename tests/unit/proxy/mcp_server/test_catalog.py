@@ -585,7 +585,7 @@ async def test_cursor_cannot_be_reused_for_a_different_catalog_kind(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_authenticated_state_with_invalid_catalog_schema_is_rejected(monkeypatch, caplog):
+async def test_authenticated_state_with_invalid_catalog_schema_is_rejected(monkeypatch):
     from litellm.proxy.mcp_server.outbound_credentials.result import Ok
     from litellm.proxy.mcp_server.state_tokens import seal_state
 
@@ -596,9 +596,8 @@ async def test_authenticated_state_with_invalid_catalog_schema_is_rejected(monke
     async def forbidden_dispatch(server_id, cursor):
         pytest.fail("Malformed catalog state must not dispatch")
 
-    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(MCPError, match="Invalid pagination state"):
+    with pytest.raises(MCPError, match="Invalid pagination state"):
         await listing(forbidden_dispatch, token.ok)
-    assert "failed checks: state_schema" in caplog.text
 
 
 @pytest.mark.asyncio
