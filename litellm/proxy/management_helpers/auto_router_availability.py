@@ -1,13 +1,12 @@
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import lru_cache
 from types import MappingProxyType
 from typing import Final
 
 from pydantic import Json, TypeAdapter, ValidationError
 
-from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, get_salt_key
+from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
     capability_limit_violation,
@@ -38,9 +37,6 @@ class _CatalogSource(LiteLLMBaseModel):
     model_info: Json[_CatalogModelInfo] | _CatalogModelInfo | None = None
 
 
-_CATALOG_SOURCES: Final = TypeAdapter(tuple[_CatalogSource, ...])
-
-
 @dataclass(frozen=True, slots=True)
 class AutoRouterCatalogEntry:
     model_id: str
@@ -55,19 +51,11 @@ def _catalog_field(value: object, key: str) -> object:
     return decrypt_value_helper(value, key=key, exception_type="debug", return_original_value=True)
 
 
-@lru_cache(maxsize=65_536)
-def _stores_a_complexity_router(stored_model: str, salt_key: str | None) -> bool:
-    """Keyed on the stored text, so a reload decrypts only the models written since the last one."""
-    model: Final = _catalog_field(stored_model, "model")
-    return isinstance(model, str) and classify_strategy_router_model(model) == "complexity"
-
-
 def build_auto_router_catalog(rows: Sequence[object]) -> tuple[AutoRouterCatalogEntry, ...] | None:
     try:
-        sources: Final = _CATALOG_SOURCES.validate_python(rows, from_attributes=True)
+        sources: Final = TypeAdapter(tuple[_CatalogSource, ...]).validate_python(rows, from_attributes=True)
     except ValidationError:
         return None
-    salt_key: Final = get_salt_key()
     return tuple(
         AutoRouterCatalogEntry(
             model_id=row.model_id,
@@ -77,7 +65,7 @@ def build_auto_router_catalog(rows: Sequence[object]) -> tuple[AutoRouterCatalog
                 {
                     "litellm_params": MappingProxyType(
                         {
-                            "model": _catalog_field(stored_model, "model"),
+                            "model": model,
                             "complexity_router_config": _catalog_field(
                                 row.litellm_params.get("complexity_router_config"), "complexity_router_config"
                             ),
@@ -88,8 +76,8 @@ def build_auto_router_catalog(rows: Sequence[object]) -> tuple[AutoRouterCatalog
             ),
         )
         for row in sources
-        if isinstance(stored_model := row.litellm_params.get("model"), str)
-        and _stores_a_complexity_router(stored_model, salt_key)
+        if isinstance(model := _catalog_field(row.litellm_params.get("model"), "model"), str)
+        and classify_strategy_router_model(model) == "complexity"
     )
 
 

@@ -196,7 +196,7 @@ from litellm.proxy.common_utils.callback_utils import (
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401, RUF100  # legacy module exports
     realtime_request_body,
 )
-from litellm.proxy.common_utils.served_db_rows import ServedDbRows, db_row_snapshot, secret_reference
+from litellm.proxy.common_utils.served_db_rows import ServedDbRows, db_row_digest, secret_reference
 from litellm.proxy.common_utils.token_count_settings import (
     TOKENIZER_LOAD_MAX_RUNNING,
     TOKENIZER_LOAD_REUSE_SECONDS,
@@ -8566,6 +8566,9 @@ class ProxyConfig:
             decrypt_value_helper(value=value, key=key, return_original_value=True) if isinstance(value, str) else value
         )
 
+    def _decrypt_db_litellm_params(self, params: Mapping[str, object]) -> Mapping[str, object]:
+        return {k: self._decrypt_db_litellm_param(key=k, value=v) for k, v in params.items()}
+
     def _add_deployment(self, db_models: list) -> int:
         """
         Iterate through db models
@@ -8583,27 +8586,26 @@ class ProxyConfig:
             return ()
 
         registry: Final = llm_router.registry()
-        served_rows: Final = self._served_db_rows.for_context((get_salt_key(), premium_user))
+        load_context: Final = (get_salt_key(), premium_user)
         added_ids: Final[list[str]] = []  # mutable-ok: filled by the loop below
         ## ADD MODEL LOGIC
         with model_cost_registration_batch():
             for m in db_models:
                 _litellm_params = m.litellm_params
                 if isinstance(_litellm_params, dict):
-                    row = db_row_snapshot(m, model_name=m.model_name, litellm_params=_litellm_params)
-                    if served_rows.is_served(row, registry.deployment_dict(row.model_id)):
+                    row_digest = db_row_digest(m, load_context)
+                    if self._served_db_rows.is_served(m.model_id, row_digest, registry.deployment_dict(m.model_id)):
                         continue
                     # decrypt values
-                    decrypted_params = {
-                        k: self._decrypt_db_litellm_param(key=k, value=v) for k, v in row.litellm_params.items()
-                    }
-                    secrets = {
-                        k: (reference, get_secret(reference))
+                    decrypted_params = self._decrypt_db_litellm_params(_litellm_params)
+                    references = {
+                        k: reference
                         for k, v in decrypted_params.items()
                         if (reference := secret_reference(k, v)) is not None
                     }
+                    secrets = {reference: get_secret(reference) for reference in references.values()}
                     _litellm_params.update(decrypted_params)
-                    _litellm_params.update({k: resolved for k, (_, resolved) in secrets.items()})
+                    _litellm_params.update({k: secrets[reference] for k, reference in references.items()})
                     _litellm_params = LiteLLM_Params.model_validate(_litellm_params)
 
                 else:
@@ -8623,7 +8625,7 @@ class ProxyConfig:
                 if added is not None:
                     added_ids.append(str(_model_info.id))
                 if added is not None or registry.serves(deployment):
-                    served_rows.remember(row, tuple(secrets.values()), registry.deployment_dict(row.model_id))
+                    self._served_db_rows.remember(m.model_id, row_digest, secrets, registry.deployment_dict(m.model_id))
         return tuple(added_ids)
 
     def add_deployments_and_refresh_model_info(self, db_models: Sequence[_ProxyModelRow]) -> int:

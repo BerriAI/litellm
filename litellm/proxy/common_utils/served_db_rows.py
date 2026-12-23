@@ -1,12 +1,12 @@
 """
-The model rows the router already serves, so a reconcile only does work for the rows that changed.
+Which model rows the router already serves, so a reconcile only does work for the rows that changed.
 
 A reload reads every row of ``LiteLLM_ProxyModelTable``. Decrypting, validating and comparing each
 one on the event loop is what made a one-model change cost as much as loading them all.
 """
 
-from collections.abc import Hashable, Mapping
-from copy import copy, deepcopy
+import hashlib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -15,19 +15,9 @@ from litellm.types.router import holds_secret_pointer
 
 
 @dataclass(frozen=True, slots=True)
-class DbRowSnapshot:
-    model_id: str
-    model_name: str
-    litellm_params: Mapping[str, object]
-    model_info: object
-    audit: tuple[object, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class _ServedRow:
-    row: DbRowSnapshot
-    secrets: tuple[tuple[str, object], ...]
-    entry: Mapping[str, object]
+    secret_references: tuple[str, ...]
+    fingerprint: bytes
 
 
 def secret_reference(key: str, value: object) -> str | None:
@@ -37,48 +27,48 @@ def secret_reference(key: str, value: object) -> str | None:
     return None
 
 
-def db_row_snapshot(row: object, model_name: str, litellm_params: Mapping[str, object]) -> DbRowSnapshot:
-    """The row as read, copied because loading it writes its decrypted params back into it."""
-    model_info: Final[object] = getattr(row, "model_info", None)
-    return DbRowSnapshot(
-        model_id=str(getattr(row, "model_id", None)),
-        model_name=model_name,
-        litellm_params=dict(litellm_params),
-        model_info=copy(model_info),
-        audit=tuple(
-            getattr(row, name, None) for name in ("blocked", "created_at", "updated_at", "created_by", "updated_by")
-        ),
-    )
+def _digest(value: object) -> bytes:
+    return hashlib.sha256(repr(value).encode()).digest()
+
+
+def db_row_digest(row: object, context: tuple[object, ...]) -> bytes:
+    """The row as read, so taken before loading it writes its decrypted params back into it. ``context``
+    is whatever else decides what the row loads as."""
+    columns: Final = ("model_name", "litellm_params", "model_info", "blocked")
+    audit: Final = ("created_at", "updated_at", "created_by", "updated_by")
+    return _digest((context, tuple(getattr(row, name, None) for name in columns + audit)))
+
+
+def _fingerprint(row_digest: bytes, secrets: Sequence[object], entry: Mapping[str, object]) -> bytes:
+    return _digest((row_digest, tuple(secrets), entry))
 
 
 class ServedDbRows:
+    """Holds a hash per row and never the row, its params or its secrets."""
+
     def __init__(self) -> None:
-        self._context: Hashable = None
         self._rows: dict[str, _ServedRow] = {}
 
-    def for_context(self, context: Hashable) -> "ServedDbRows":
-        """These rows, forgotten when what turns a row into a deployment changed since."""
-        if context != self._context:
-            self._context = context
-            self._rows = {}
-        return self
-
-    def is_served(self, row: DbRowSnapshot, entry: Mapping[str, object] | None) -> bool:
+    def is_served(self, model_id: str, row_digest: bytes, entry: Mapping[str, object] | None) -> bool:
         """Whether ``entry``, the router's live one, is still what this same row was loaded as. A
         secret the row points at is read again, so a rotated one is still picked up."""
-        served: Final = self._rows.get(row.model_id)
+        served: Final = self._rows.get(model_id)
         return (
             served is not None
-            and served.entry == entry
-            and served.row == row
-            and all(get_secret(reference) == value for reference, value in served.secrets)
+            and entry is not None
+            and served.fingerprint
+            == _fingerprint(row_digest, tuple(get_secret(name) for name in served.secret_references), entry)
         )
 
     def remember(
-        self, row: DbRowSnapshot, secrets: tuple[tuple[str, object], ...], entry: Mapping[str, object] | None
+        self, model_id: str, row_digest: bytes, secrets: Mapping[str, object], entry: Mapping[str, object] | None
     ) -> None:
+        """``secrets`` maps each reference the row holds to the value it was loaded with."""
         if entry is not None:
-            self._rows[row.model_id] = _ServedRow(row=row, secrets=secrets, entry=deepcopy(entry))
+            self._rows[model_id] = _ServedRow(
+                secret_references=tuple(secrets),
+                fingerprint=_fingerprint(row_digest, tuple(secrets.values()), entry),
+            )
 
     def keep_only(self, model_ids: frozenset[str]) -> None:
         self._rows = {model_id: served for model_id, served in self._rows.items() if model_id in model_ids}
