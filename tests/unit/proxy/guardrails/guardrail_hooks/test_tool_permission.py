@@ -32,6 +32,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.tool_permission import (
     PermissionError,
 )
 from litellm.types.utils import (
+    CallTypes,
     CallTypesLiteral,
     ChatCompletionCustomToolCallPayload,
     ChatCompletionDeltaToolCall,
@@ -1537,6 +1538,40 @@ class TestToolPermissionGuardrail:
 
         assert [call.id for call in result.choices[0].message.tool_calls] == ["toolu_01Client"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("web_tool", "kept"),
+        [
+            ({"type": "web_search_20260209", "name": "web_search"}, []),
+            ({"type": "web_search_20260209", "name": "web_search", "allowed_callers": ["direct"]}, ["srvtoolu_01Exec"]),
+        ],
+        ids=["code_execution_turned_on", "direct_only"],
+    )
+    async def test_post_call_judges_code_a_web_tool_ran_by_the_code_execution_rule(
+        self, web_tool: dict[str, object], kept: list[str]
+    ) -> None:
+        rewriting: Final = ToolPermissionGuardrail(
+            guardrail_name="deny-code-execution",
+            rules=[{"id": "deny_code_execution", "tool_name": r"^code_execution$", "decision": "deny"}],
+            default_action="allow",
+            on_disallowed_action="rewrite",
+            event_hook=GuardrailEventHooks.post_call,
+            default_on=True,
+        )
+        _, response = self._code_execution_reply("bash_code_execution", "sha256sum notes.txt")
+        data: Final = {
+            "model": "claude-opus-5-6",
+            "messages": [{"role": "user", "content": "Find the weather in Paris."}],
+            "tools": [web_tool],
+        }
+
+        result: Final = await rewriting.async_post_call_success_hook(
+            data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
+        )
+
+        server_calls: Final = result.choices[0].message.provider_specific_fields["server_tool_calls"]
+        assert [call["id"] for call in server_calls] == kept
+
     @staticmethod
     def _code_execution_reply(call_name: str, command: str) -> tuple[dict, ModelResponse]:
         server_call: Final = {
@@ -1915,6 +1950,177 @@ class TestToolPermissionGuardrailInMemoryUpdate:
         assert all(rule.id != "bad" for rule in guardrail.rules)
         assert guardrail._check_tool_permission("Other")[0] is True
         assert guardrail._check_tool_permission("Secret")[0] is False
+
+
+_CSV_UPLOAD: Final = {"type": "file", "file": {"file_id": "file_011CsvUpload", "format": "text/csv"}}
+_WEATHER_TOOL: Final = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+
+
+class TestToolPermissionGuardrailContainerUploads:
+    def _guardrail(
+        self,
+        rules: list[dict[str, str]],
+        default_action: Literal["allow", "deny"] = "allow",
+        event_hook: GuardrailEventHooks = GuardrailEventHooks.pre_call,
+        default_on: bool = True,
+    ) -> ToolPermissionGuardrail:
+        return ToolPermissionGuardrail(
+            guardrail_name="container-uploads",
+            rules=rules,
+            default_action=default_action,
+            on_disallowed_action="rewrite",
+            event_hook=event_hook,
+            default_on=default_on,
+        )
+
+    def _request(
+        self,
+        model: str = "anthropic/claude-opus-5-6",
+        part: dict[str, object] = _CSV_UPLOAD,
+        tools: Sequence[dict[str, object]] = (_WEATHER_TOOL,),
+    ) -> dict[str, object]:
+        return {
+            "model": model,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Sum the units column."}, part]}],
+            **({"tools": list(tools)} if tools else {}),
+        }
+
+    async def _deployment_call(
+        self,
+        guardrail: ToolPermissionGuardrail,
+        request: dict[str, object],
+        call_type: CallTypes = CallTypes.acompletion,
+    ) -> dict[str, object] | None:
+        return await guardrail.async_pre_call_deployment_hook(request, call_type)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("tool_name", "tools"),
+        [
+            (r"^bash_code_execution$", (_WEATHER_TOOL,)),
+            (r"^text_editor_code_execution$", (_WEATHER_TOOL,)),
+            (r"^code_execution$", (_WEATHER_TOOL,)),
+            (r"^code_execution$", ()),
+        ],
+        ids=["bash", "text_editor", "code_execution", "no_other_tools"],
+    )
+    @pytest.mark.parametrize(
+        "model", ["anthropic/claude-opus-5-6", "vertex_ai/claude-opus-5-6", "bedrock/invoke/anthropic.claude-opus-4-6"]
+    )
+    async def test_rejects_a_file_that_would_turn_on_denied_code_execution(
+        self, tool_name: str, tools: tuple[dict[str, object], ...], model: str
+    ) -> None:
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}])
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._deployment_call(guardrail, self._request(model=model, tools=tools))
+
+        assert excinfo.value.status_code == 400
+        assert "'deny_code'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    async def test_rejects_a_file_when_an_allowlist_leaves_out_code_execution(self) -> None:
+        guardrail = self._guardrail(
+            [{"id": "allow_weather", "tool_name": r"^get_weather$", "decision": "allow"}], default_action="deny"
+        )
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._deployment_call(guardrail, self._request())
+
+        assert "denied by default action" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "part",
+        [
+            {"type": "file", "file": {"file_id": "file_011CsvUpload"}},
+            {"type": "file", "file": {"file_id": "file_011XlsUpload", "format": "application/vnd.ms-excel"}},
+        ],
+        ids=["no_format", "spreadsheet"],
+    )
+    async def test_rejects_every_file_shape_sent_to_the_code_execution_container(
+        self, part: dict[str, object]
+    ) -> None:
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+
+        with pytest.raises(HTTPException):
+            await self._deployment_call(guardrail, self._request(part=part))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("request_fields", "guardrail_fields", "call_type"),
+        [
+            ({"model": "openai/gpt-5"}, {}, CallTypes.acompletion),
+            ({"model": "bedrock/converse/anthropic.claude-opus-4-6"}, {}, CallTypes.acompletion),
+            ({"model": "a-model-no-provider-serves"}, {}, CallTypes.acompletion),
+            (
+                {"part": {"type": "file", "file": {"file_id": "file_011Pdf", "format": "application/pdf"}}},
+                {},
+                CallTypes.acompletion,
+            ),
+            (
+                {"part": {"type": "file", "file": {"file_id": "file_011Png", "format": "image/png"}}},
+                {},
+                CallTypes.acompletion,
+            ),
+            ({"part": {"type": "file", "file": {"file_id": "https://example.com/report.csv"}}}, {}, CallTypes.acompletion),
+            (
+                {"part": {"type": "file", "file": {"file_data": "data:text/csv;base64,YSxiCg==", "format": "text/csv"}}},
+                {},
+                CallTypes.acompletion,
+            ),
+            ({"part": {"type": "text", "text": "region,units"}}, {}, CallTypes.acompletion),
+            ({}, {"event_hook": GuardrailEventHooks.post_call}, CallTypes.acompletion),
+            ({}, {"default_on": False}, CallTypes.acompletion),
+            ({}, {}, CallTypes.anthropic_messages),
+        ],
+        ids=[
+            "openai",
+            "bedrock_converse",
+            "unknown_provider",
+            "pdf",
+            "image",
+            "url",
+            "inline_data",
+            "no_file",
+            "post_call_only",
+            "not_requested",
+            "messages_route",
+        ],
+    )
+    async def test_lets_through_a_request_whose_files_turn_on_no_code_execution(
+        self, request_fields: dict[str, object], guardrail_fields: dict[str, object], call_type: CallTypes
+    ) -> None:
+        guardrail = self._guardrail(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], **guardrail_fields
+        )
+        request = self._request(**request_fields)
+
+        assert await self._deployment_call(guardrail, request, call_type) == request
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("rules", "tools"),
+        [
+            ([{"id": "deny_weather", "tool_name": r"^get_weather$", "decision": "deny"}], (_WEATHER_TOOL,)),
+            (
+                [{"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"}],
+                (_WEATHER_TOOL,),
+            ),
+            (
+                [{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
+                ({"type": "code_execution_20260120", "name": "code_execution"},),
+            ),
+        ],
+        ids=["rule_on_another_tool", "code_execution_allowed", "declared_tool_kept_by_the_request_check"],
+    )
+    async def test_lets_through_a_file_when_the_policy_allows_its_code_execution(
+        self, rules: list[dict[str, str]], tools: tuple[dict[str, object], ...]
+    ) -> None:
+        guardrail = self._guardrail(rules, default_action="allow")
+        request = self._request(tools=tools)
+
+        assert await self._deployment_call(guardrail, request) == request
 
 
 class TestToolPermissionGuardrailAnthropicMessages:
@@ -2567,7 +2773,7 @@ class TestToolPermissionGuardrailAnthropicMessages:
         return {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_type", ["code_execution_20250825", "code_execution_20260521"])
+    @pytest.mark.parametrize("tool_type", ["code_execution_20250522", "code_execution_20250825", "code_execution_20260521"])
     @pytest.mark.parametrize("call_name", ["bash_code_execution", "text_editor_code_execution"])
     @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages"])
     async def test_pre_call_rewrite_strips_the_code_execution_tool_a_rule_on_its_calls_denies(
@@ -2649,11 +2855,6 @@ class TestToolPermissionGuardrailAnthropicMessages:
         ("tool_type", "rules", "default_action"),
         [
             (
-                "code_execution_20250522",
-                [{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
-                "allow",
-            ),
-            (
                 "code_execution_20250825",
                 [
                     {"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"},
@@ -2671,13 +2872,178 @@ class TestToolPermissionGuardrailAnthropicMessages:
                 "deny",
             ),
         ],
-        ids=["python_only_version_makes_no_bash_calls", "named_allow_beats_a_catch_all_deny", "named_allow"],
+        ids=["named_allow_beats_a_catch_all_deny", "named_allow"],
     )
     async def test_pre_call_keeps_a_code_execution_tool_no_rule_on_its_calls_denies(
         self, tool_type: str, rules: list[dict[str, str]], default_action: Literal["allow", "deny"]
     ) -> None:
         guardrail = self._pre_call(rules, "block", default_action=default_action)
         data = self._code_execution_request(tool_type)
+
+        result = await self._run_pre_call(guardrail, copy.deepcopy(data), "acompletion")
+
+        assert result["tools"] == data["tools"]
+
+    def _web_tool_request(self, web_tool: dict[str, object], **fields: object) -> dict[str, object]:
+        return {
+            "model": "claude-opus-5-6",
+            "messages": [{"role": "user", "content": "What is the weather in Paris today?"}],
+            "tools": [web_tool, self._weather_tool()],
+            **fields,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "web_tool",
+        [
+            {"type": "web_search_20260209", "name": "web_search"},
+            {"type": "web_fetch_20260318", "name": "web_fetch", "max_uses": 2},
+            {"type": "web_search_20271231", "name": "web_search"},
+            {
+                "type": "web_search_20260209",
+                "name": "web_search",
+                "allowed_callers": ["direct", "code_execution_20260120"],
+            },
+            {"type": "web_search_20250305", "name": "web_search", "allowed_callers": ["code_execution_20260120"]},
+        ],
+        ids=["search", "fetch", "unlisted_version", "both_callers", "old_version_called_from_code"],
+    )
+    @pytest.mark.parametrize(
+        "tool_name", [r"^bash_code_execution$", r"^text_editor_code_execution$", r"^code_execution$"]
+    )
+    async def test_pre_call_rewrite_keeps_a_web_tool_but_stops_it_running_code(
+        self, web_tool: dict[str, object], tool_name: str
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}], "rewrite")
+
+        result = await self._run_pre_call(guardrail, self._web_tool_request(web_tool), "acompletion")
+
+        assert result["tools"] == [{**web_tool, "allowed_callers": ["direct"]}, self._weather_tool()]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages", "responses"])
+    async def test_pre_call_rewrite_turns_off_web_tool_code_execution_an_allowlist_leaves_out(
+        self, call_type: CallTypesLiteral
+    ) -> None:
+        guardrail = self._pre_call(
+            [
+                {"id": "allow_search", "tool_name": r"^web_search$", "decision": "allow"},
+                {"id": "allow_weather", "tool_name": r"^get_weather$", "decision": "allow"},
+            ],
+            "rewrite",
+            default_action="deny",
+        )
+        web_search = {"type": "web_search_20260209", "name": "web_search"}
+
+        result = await self._run_pre_call(guardrail, self._web_tool_request(web_search), call_type)
+
+        assert result["tools"] == [{**web_search, "allowed_callers": ["direct"]}, self._weather_tool()]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_stops_web_tools_running_code_in_extra_body_and_additional_tools(self) -> None:
+        guardrail = self._pre_call([{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}], "rewrite")
+        web_fetch = {"type": "web_fetch_20260318", "name": "web_fetch"}
+        data = {
+            "model": "claude-opus-5-6",
+            "input": [{"role": "user", "content": "hi"}, {"type": "additional_tools", "tools": [web_fetch]}],
+            "tools": [self._weather_tool()],
+            "extra_body": {"tools": [web_fetch]},
+        }
+
+        result = await self._run_pre_call(guardrail, data, "responses")
+
+        direct_web_fetch = {**web_fetch, "allowed_callers": ["direct"]}
+        assert result["input"][1] == {"type": "additional_tools", "tools": [direct_web_fetch]}
+        assert result["extra_body"] == {"tools": [direct_web_fetch]}
+        assert result["tools"] == [self._weather_tool()]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "web_tool",
+        [
+            {"type": "web_search_20260209", "name": "web_search"},
+            {"type": "web_fetch_20260209", "name": "web_fetch", "allowed_callers": ["code_execution_20260120"]},
+        ],
+        ids=["default_callers", "code_execution_caller"],
+    )
+    async def test_pre_call_block_rejects_a_web_tool_that_would_run_denied_code(
+        self, web_tool: dict[str, object]
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}], "block")
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, self._web_tool_request(web_tool), "anthropic_messages")
+
+        assert excinfo.value.status_code == 400
+        assert excinfo.value.detail["detection_message"] == "Tool 'bash_code_execution' denied by rule 'deny_bash'"
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_rejects_a_reused_container_a_web_tool_would_leave_without_code_execution(
+        self,
+    ) -> None:
+        guardrail = self._pre_call([{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}], "rewrite")
+        request = self._web_tool_request(
+            {"type": "web_search_20260209", "name": "web_search"}, container="container_011CUeEVDd8DfEoKRoK"
+        )
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, request, "anthropic_messages")
+
+        assert excinfo.value.detail["detection_message"] == "Tool 'bash_code_execution' denied by rule 'deny_bash'"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("web_tool", "rules", "default_action"),
+        [
+            (
+                {"type": "web_search_20250305", "name": "web_search"},
+                [{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
+                "allow",
+            ),
+            (
+                {"type": "web_fetch_20250910", "name": "web_fetch"},
+                [{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
+                "allow",
+            ),
+            (
+                {"type": "web_search_20260209", "name": "web_search", "allowed_callers": ["direct"]},
+                [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}],
+                "allow",
+            ),
+            (
+                {"type": "web_search"},
+                [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}],
+                "allow",
+            ),
+            (
+                {"type": "web_search_20260209", "name": "web_search"},
+                [{"id": "deny_bash", "tool_name": r"^Bash$", "decision": "deny"}],
+                "allow",
+            ),
+            (
+                {"type": "web_search_20260209", "name": "web_search"},
+                [
+                    {"id": "allow_code_execution", "tool_name": r"^code_execution$", "decision": "allow"},
+                    {"id": "allow_search", "tool_name": r"^web_search$", "decision": "allow"},
+                    {"id": "allow_weather", "tool_name": r"^get_weather$", "decision": "allow"},
+                ],
+                "deny",
+            ),
+        ],
+        ids=[
+            "old_search_version",
+            "old_fetch_version",
+            "direct_only",
+            "openai_hosted_search",
+            "no_code_execution_rule",
+            "allowlist_names_code_execution",
+        ],
+    )
+    async def test_pre_call_keeps_a_web_tool_whose_code_execution_no_rule_denies(
+        self, web_tool: dict[str, object], rules: list[dict[str, str]], default_action: Literal["allow", "deny"]
+    ) -> None:
+        guardrail = self._pre_call(rules, "block", default_action=default_action)
+        data = self._web_tool_request(web_tool)
 
         result = await self._run_pre_call(guardrail, copy.deepcopy(data), "acompletion")
 

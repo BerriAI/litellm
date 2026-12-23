@@ -99,6 +99,7 @@ from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    CONTAINER_UPLOAD_CODE_EXECUTION_TYPE,
     FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
@@ -2857,7 +2858,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tools.append(
                 AnthropicCodeExecutionTool(
                     name="code_execution",
-                    type="code_execution_20250522",
+                    type=CONTAINER_UPLOAD_CODE_EXECUTION_TYPE,
                 )
             )
         return tools

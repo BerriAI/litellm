@@ -2965,6 +2965,28 @@ def anthropic_infer_file_id_content_type(
         return "container_upload"
 
 
+def _anthropic_file_id_block_type(
+    file_id: str, format: str | None
+) -> Literal["document", "image", "document_url", "container_upload"]:
+    return (
+        select_anthropic_content_block_type_for_file(format)
+        if format
+        else anthropic_infer_file_id_content_type(file_id)
+    )
+
+
+def becomes_anthropic_container_upload(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    file: Final = as_str_mapping(fields.get("file")) if fields is not None and fields.get("type") == "file" else None
+    file_id: Final = file.get("file_id") if file is not None and not file.get("file_data") else None
+    format: Final = file.get("format") if file is not None else None
+    return (
+        isinstance(file_id, str)
+        and bool(file_id)
+        and _anthropic_file_id_block_type(file_id, format if isinstance(format, str) else None) == "container_upload"
+    )
+
+
 def anthropic_process_openai_file_message(
     message: ChatCompletionFileObject,
 ) -> AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam:
@@ -2994,11 +3016,7 @@ def anthropic_process_openai_file_message(
         )
         return anthropic_document_param
     elif file_id:
-        content_block_type: Final = (
-            select_anthropic_content_block_type_for_file(format)
-            if format
-            else anthropic_infer_file_id_content_type(file_id)
-        )
+        content_block_type: Final = _anthropic_file_id_block_type(file_id, format)
         return_block_param: (
             AnthropicMessagesDocumentParam | AnthropicMessagesImageParam | AnthropicMessagesContainerUploadParam | None
         ) = None
