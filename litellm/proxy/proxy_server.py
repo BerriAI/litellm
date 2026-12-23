@@ -5872,12 +5872,25 @@ def _model_guardrail_names(model: Mapping[str, object] | None) -> frozenset[str]
     return listed_guardrail_names(None if model is None else model.get("litellm_params"))
 
 
+def _guardrails_named_before(
+    previous: Mapping[str, Mapping[str, object]], model_id: str, model: Mapping[str, object]
+) -> frozenset[str]:
+    if model_id in previous:
+        return _model_guardrail_names(previous[model_id])
+    same_name: Final = tuple(
+        _model_guardrail_names(earlier)
+        for earlier in previous.values()
+        if earlier.get("model_name") == model.get("model_name")
+    )
+    return same_name[0].intersection(*same_name[1:]) if same_name else frozenset()
+
+
 def _unloaded_guardrails_by_model(
     previous: Mapping[str, Mapping[str, object]], models: Mapping[str, Mapping[str, object]]
 ) -> Mapping[str, frozenset[str]]:
     loaded: Final = loaded_guardrail_names()
     added: Final = (
-        (model_id, _model_guardrail_names(model) - _model_guardrail_names(previous.get(model_id)) - loaded)
+        (model_id, _model_guardrail_names(model) - _guardrails_named_before(previous, model_id, model) - loaded)
         for model_id, model in models.items()
         if not _serves_one_deployment_per_organization(model)
     )

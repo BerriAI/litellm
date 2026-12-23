@@ -3026,6 +3026,23 @@ async def test_bucket_config_reload_moves_a_model_to_a_guardrail_only_once_the_w
 
 
 @pytest.mark.asyncio
+async def test_bucket_config_reload_still_applies_an_edit_to_a_model_that_booted_naming_an_unloaded_guardrail(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    bucket: Final = _FakeBucket({"model_list": [_luna_entry("luna-fast", {"guardrails": ["luna-dlp-never-defined"]})]})
+    proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {"model_list": [_luna_entry("luna-fast", {"guardrails": ["luna-dlp-never-defined"], "rpm": 101})]}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await proxy_config.reload_bucket_config_models()
+
+    (luna_fast,) = _deployments_named(router, "luna-fast")
+    assert luna_fast.litellm_params.rpm == 101
+    assert _reload_warnings(caplog, "has not loaded") == ()
+
+
+@pytest.mark.asyncio
 async def test_bucket_config_reload_with_a_db_adds_a_callback_without_a_restart_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
