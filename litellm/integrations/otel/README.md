@@ -181,39 +181,14 @@ matching the FastAPI server span); only a genuine error sets `ERROR`.
 - **Server spans** (one per HTTP route) are created by the
   `opentelemetry-instrumentation-fastapi` package. It stamps `http.*` attributes
   and extracts inbound `traceparent` headers, unless `OTEL_IGNORE_CONTEXT_PROPAGATION` is `true`
-  in any letter case (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts
-  every HTTP server span as the root of a new trace, lets a `trace_id` in the request metadata name
-  the Langfuse trace, leaves the caller's `traceparent`, `tracestate` and `baggage` out of the headers
-  a pass-through relay or `/plugin-proxy` copies, so they send the proxy's own trace instead
-  (`without_ignored_caller_trace_context` in `litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`),
-  keeps the spans of the MCP SDK, on `/mcp` and on the admin MCP server, off a message's
-  `_meta` trace context, and runs the request without the caller's `baggage` (`_WithoutCallerBaggage`
-  in `mount.py`), so the baggage processor copies none of its entries onto spans, its `user.id` does
-  not name the request's user, and its `session.id` does not set the request's session ID
-  (`_session_id_from_baggage` in `litellm/proxy/litellm_pre_call_utils.py`). Explicit choices still
-  read or send it: `request_tag_mappings` still map baggage entries to request tags, a route's
-  `preserve_trace_context` still sends the caller's `traceparent` and `tracestate` (never its
-  `baggage`), and a `baggage` named in a route's, MCP server's or A2A agent's headers still goes
-  upstream as configured, whatever the caller sent, and so does a `traceparent` the operator
-  configures, with its `tracestate`. A caller's explicit `x-pass-traceparent` or
-  `x-pass-baggage` header still goes upstream and still replaces a route-configured value of the same
-  name, and an A2A caller's `x-a2a-<agent>-baggage` still goes upstream unless the agent's
-  `static_headers` set one, as they do with the flag off. An MCP server's or A2A agent's `extra_headers`
-  that names `traceparent` sends the caller's unchanged, with its `tracestate` only when
-  `extra_headers` names that too. The flag covers the W3C headers the proxy reads, so relays still copy
-  other trace formats, such as B3, `uber-trace-id`, `x-amzn-trace-id` or `sentry-trace`, as on main.
-  The caller's sampling flag is ignored too, so the SDK's sampler (`OTEL_TRACES_SAMPLER`) decides
-  whether a request is recorded. LiteLLM's
-  request trace ID takes the proxy's new trace ID, not the `traceparent` one, and so do the spend log's fallback
-  session, the `missing_session_id: generate` session, the `langfuse` callback's trace ID and A2A's
-  `X-LiteLLM-Trace-Id`. The ClickHouse spend log's `trace_id` and `span_id` and New Relic events still read the
-  caller's `traceparent` header, as they do with the flag off. This package does **not** create
+  (`ignores_context_propagation` in `plumbing/named_trace.py`). That flag starts every HTTP server span as the
+  root of a new trace, so the request's spans sit in the proxy's own trace, the SDK's sampler decides whether it
+  is recorded, and a `trace_id` in the request metadata can name it. Everything else that reads the caller's
+  `traceparent` or `baggage` reads it as with the flag off. This package does **not** create
   server spans. It renames passthrough server spans, sets `litellm.call_id` on
   them, and returns each sampled server span to the client in a `traceresponse`
   response header (`trace_response.py`). A relayed upstream `traceresponse` is
-  kept, and the server span links to it when that upstream restarted the trace. With the flag on, that includes an
-  upstream that continues the caller's trace through `preserve_trace_context` or `x-pass-traceparent`, so its
-  `traceresponse` names the caller's trace and the server span links to it.
+  kept, and the server span links to it when that upstream restarted the trace.
 - **Gen-AI spans** (LLM calls, guardrails, internal service calls) are created
   by this package from LiteLLM's logging callbacks. Request-level spans parent to
   the server span via the captured anchor; DB/service spans parent to the active

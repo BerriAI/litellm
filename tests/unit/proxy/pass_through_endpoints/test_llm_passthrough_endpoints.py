@@ -39,46 +39,6 @@ async def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_pro
     assert await caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
 
 
-@pytest.fixture
-def otel_v2(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    from litellm.integrations.otel.model.config import is_otel_v2_enabled
-
-    monkeypatch.setenv("LITELLM_OTEL_V2", "true" if request.param else "false")
-    is_otel_v2_enabled.cache_clear()
-    yield
-    is_otel_v2_enabled.cache_clear()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "otel_v2, setting, copied",
-    [(True, "true", False), (True, "false", True), (False, "true", True)],
-    indirect=["otel_v2"],
-    ids=["ignoring", "honouring", "otel-v1"],
-)
-@pytest.mark.usefixtures("otel_v2")
-async def test_a_built_in_relay_copies_the_callers_trace_context_only_while_the_proxy_honours_its_propagation(
-    monkeypatch: pytest.MonkeyPatch, setting: str, copied: bool
-) -> None:
-    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
-    trace_context: Final = {
-        "traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
-        "tracestate": "vendor=caller",
-        "baggage": "tenant=caller",
-    }
-    request: Final = Request(
-        {
-            "type": "http",
-            "headers": [(name.encode(), value.encode()) for name, value in trace_context.items()]
-            + [(b"x-api-key", b"provider-key")],
-        }
-    )
-
-    assert await caller_headers_without_litellm_secrets(request, UserAPIKeyAuth(), frozenset()) == (
-        {**trace_context, "x-api-key": "provider-key"} if copied else {"x-api-key": "provider-key"}
-    )
-
-
 @pytest.mark.asyncio
 async def test_iap_native_passthrough_drops_a_separate_litellm_key(
     rust_auth_stores, monkeypatch: pytest.MonkeyPatch

@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 import anyio
 import anyio.to_thread
-from opentelemetry import baggage
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.trace import (
     INVALID_SPAN,
@@ -286,10 +285,9 @@ def ignores_context_propagation() -> bool:
 
 
 def _server_span_context(kind: SpanKind, context: Context | None) -> Context | None:
-    """``context`` without the caller's span and Baggage for a server span when the proxy ignores context
-    propagation."""
+    """``context`` without the caller's span for a server span when the proxy ignores context propagation."""
     if kind is SpanKind.SERVER and ignores_context_propagation():
-        return set_span_in_context(INVALID_SPAN, baggage.clear(context))
+        return set_span_in_context(INVALID_SPAN, context)
     return context
 
 

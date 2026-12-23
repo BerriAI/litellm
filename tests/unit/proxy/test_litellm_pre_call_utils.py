@@ -5219,37 +5219,6 @@ def test_add_litellm_metadata_from_request_headers_baggage_sets_session_id_only(
     assert "litellm_trace_id" not in data
 
 
-@pytest.fixture
-def otel_v2(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
-    from litellm.integrations.otel.model.config import is_otel_v2_enabled
-
-    monkeypatch.setenv("LITELLM_OTEL_V2", "true" if request.param else "false")
-    is_otel_v2_enabled.cache_clear()
-    yield
-    is_otel_v2_enabled.cache_clear()
-
-
-@pytest.mark.parametrize(
-    "otel_v2, setting, names_the_session",
-    [(True, "true", False), (True, "TRUE", False), (True, "false", True), (True, "1", True), (False, "true", True)],
-    indirect=["otel_v2"],
-)
-def test_a_baggage_session_id_names_the_session_only_while_the_proxy_honours_context_propagation(
-    monkeypatch: pytest.MonkeyPatch, otel_v2: None, setting: str, names_the_session: bool
-):
-    from litellm.proxy.litellm_pre_call_utils import _session_id_from_baggage
-
-    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
-    data: Final[dict[str, object]] = {"metadata": {}}
-    LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
-        headers={"baggage": "session.id=baggage-session-42,user.id=7"}, data=data, _metadata_variable_name="metadata"
-    )
-
-    session: Final = "baggage-session-42" if names_the_session else None
-    assert data.get("litellm_session_id") == session, data
-    assert _session_id_from_baggage("session.id=baggage-session-42") == session
-
-
 def test_add_litellm_metadata_from_request_headers_baggage_session_id_not_logged_raw(caplog):
     """The raw baggage session.id value must never reach the debug log line -
     it isn't sanitized until set_session_id() runs much later in
@@ -5617,38 +5586,6 @@ async def test_add_litellm_data_to_request_defaults_trace_id_to_otel_server_span
     assert data["litellm_trace_id"] == format(otel_trace_id, "032x")
     assert data["metadata"]["trace_id"] == format(otel_trace_id, "032x")
     assert "litellm_session_id" not in data
-
-
-@pytest.mark.parametrize(
-    "otel_v2, setting, follows_the_caller",
-    [(True, "true", False), (True, "TRUE", False), (True, "false", True), (True, "1", True), (False, "true", True)],
-    indirect=["otel_v2"],
-)
-@pytest.mark.asyncio
-async def test_a_caller_traceparent_names_the_litellm_trace_only_while_the_proxy_honours_context_propagation(
-    monkeypatch: pytest.MonkeyPatch, otel_v2: None, setting: str, follows_the_caller: bool
-):
-    caller_trace_id: Final = "4bf92f3577b34da6a3ce929d0e0e4736"
-    proxy_trace_id: Final = 0x0AF7651916CD43DD8448EB211C80319C
-    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
-    request_mock: Final = _request_mock_without_trace_headers()
-    request_mock.headers = {
-        "Content-Type": "application/json",
-        "traceparent": f"00-{caller_trace_id}-00f067aa0ba902b7-01",
-    }
-
-    data: Final = await add_litellm_data_to_request(
-        data={"model": "gpt-5.6", "messages": [{"role": "user", "content": "hi"}]},
-        request=request_mock,
-        user_api_key_dict=UserAPIKeyAuth(
-            api_key="hashed-key", parent_otel_span=_otel_span_with_trace_id(proxy_trace_id)
-        ),
-        proxy_config=MagicMock(),
-        general_settings={},
-    )
-
-    expected: Final = caller_trace_id if follows_the_caller else format(proxy_trace_id, "032x")
-    assert (data["litellm_trace_id"], data["metadata"]["trace_id"]) == (expected, expected), data
 
 
 @pytest.mark.asyncio

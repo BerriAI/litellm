@@ -32,7 +32,6 @@ from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEAS
 
 if TYPE_CHECKING:
     from litellm_admin_mcp.gateway import Authorization  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-    from starlette.applications import Starlette
 
 
 _REQUEST_HEADERS: Final = frozenset(
@@ -334,19 +333,6 @@ class _CallerContext:
             self.caller.reset(token)
 
 
-def _keep_sdk_spans_off_ignored_trace_context(admin_app: "Starlette") -> None:
-    """Keeps the admin MCP server's SDK spans off a message's ``_meta`` trace context while the proxy ignores context
-    propagation, as the proxy's own MCP server does."""
-    from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
-    from starlette.routing import Route
-
-    from litellm.proxy.mcp_server.server import keep_sdk_spans_off_ignored_trace_context
-
-    for admin_route in admin_app.router.routes:
-        if isinstance(admin_route, Route) and isinstance(admin_route.endpoint, StreamableHTTPASGIApp):
-            keep_sdk_spans_off_ignored_trace_context(admin_route.endpoint.session_manager.app)
-
-
 @asynccontextmanager
 async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     enabled: Final = os.environ.get("LITELLM_ENABLE_ADMIN_MCP", "false").strip().lower()
@@ -457,7 +443,6 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         gateway: Final = Gateway(config, client, authorizer=hosted_authorizer)
         admin_app: Final = create_http_app(gateway)
-        _keep_sdk_spans_off_ignored_trace_context(admin_app)
         route: Final = Mount("/admin", app=_CallerContext(admin_app, caller), name="admin_mcp")
         async with admin_app.router.lifespan_context(admin_app):
             app.router.routes.insert(0, route)

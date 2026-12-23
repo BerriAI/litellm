@@ -3409,9 +3409,7 @@ async def _relay_request_headers(
 ) -> Mapping[str, str]:
     tracestate: Final = request.headers.getlist("tracestate") if preserve_trace_context else ()
     cached: Final = safe_get_request_headers(request)
-    incoming: Final = await passthrough_request_headers(
-        request, without_ignored_caller_trace_context(cached, preserving_trace_context=preserve_trace_context)
-    )
+    incoming: Final = await passthrough_request_headers(request, cached)
     request_headers: Final = {**incoming, "tracestate": ",".join(tracestate)} if len(tracestate) > 1 else incoming
     relay_headers: Final = (
         _with_caller_trace_headers(custom_headers, request_headers)
@@ -3449,30 +3447,6 @@ def _with_trace_context(headers: Mapping[str, str], parent_span: object) -> dict
     except ImportError:
         return dict(headers)
     return inject_trace_context(headers, parent_span=parent_span)
-
-
-def the_proxy_trace_context() -> Mapping[str, str]:
-    """This request's own W3C trace context, as relays inject it upstream, empty when no span records the request."""
-    return _with_trace_context({}, parent_span=None)
-
-
-_CALLER_TRACE_CONTEXT_HEADERS: Final = frozenset(("traceparent", "tracestate", "baggage"))
-_CALLER_BAGGAGE_HEADER: Final = frozenset(("baggage",))
-
-
-def without_ignored_caller_trace_context(
-    caller_headers: Mapping[str, str], *, preserving_trace_context: bool = False
-) -> Mapping[str, str]:
-    """The caller's request headers a relay copies upstream, less its ``baggage``, and its ``traceparent`` and
-    ``tracestate`` unless the route preserves them, while the proxy ignores context propagation."""
-    try:
-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
-    except ImportError:
-        return caller_headers
-    if not ignores_context_propagation():
-        return caller_headers
-    dropped: Final = _CALLER_BAGGAGE_HEADER if preserving_trace_context else _CALLER_TRACE_CONTEXT_HEADERS
-    return MappingProxyType({name: value for name, value in caller_headers.items() if name.lower() not in dropped})
 
 
 @dataclass(frozen=True, slots=True)

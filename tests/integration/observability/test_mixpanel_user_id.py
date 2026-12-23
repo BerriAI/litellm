@@ -357,21 +357,6 @@ def operator_setup(
 
 
 @pytest.fixture(scope="module")
-def ignoring_operator_setup(
-    mixpanel: ConnectSink, otel_audit_config: AuditConfigWriter, tmp_path_factory: pytest.TempPathFactory
-) -> Iterator[OwnedProxy]:
-    directory: Final = tmp_path_factory.mktemp("mixpanel-ignoring-operator")
-    with _booted(
-        directory,
-        otel_audit_config(directory, {"callbacks": ["mixpanel"]}),
-        mixpanel,
-        OPERATOR_TOKEN,
-        environment={"OTEL_IGNORE_CONTEXT_PROPAGATION": "true"},
-    ) as owned:
-        yield owned
-
-
-@pytest.fixture(scope="module")
 def eu_operator_setup(
     mixpanel: ConnectSink, otel_audit_config: AuditConfigWriter, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[OwnedProxy]:
@@ -687,32 +672,6 @@ def test_the_baggage_header_names_the_caller_only_once_auth_has_passed(
 
     assert named not in json.dumps([span["attributes"] for span in rejected_spans])
     assert _without_the_id(_outside_auth(accepted_spans), named) == []
-
-
-def test_a_proxy_ignoring_context_propagation_never_names_the_caller_from_the_baggage_header(
-    ignoring_operator_setup: OwnedProxy, provider: Wire, mixpanel: ConnectSink
-) -> None:
-    proxy: Final = ignoring_operator_setup.gateway
-    named: Final = f"named-{uuid.uuid4().hex}"
-    end_user: Final = f"end-user-{uuid.uuid4().hex}"
-    with proxy.scenario() as scenario:
-        model: Final = scenario.model(api_base=provider.url + "/v1")
-        key: Final = scenario.key(key_alias=f"mixpanel-ignoring-{uuid.uuid4().hex}")
-        response: Final = proxy.request(
-            "POST",
-            "/v1/chat/completions",
-            {"model": model, **_chat_call("hi"), "user": end_user},
-            key=key,
-            headers={
-                "baggage": f"{USER_ID}={named}",
-                "traceparent": f"00-{uuid.uuid4().hex}-{uuid.uuid4().hex[:16]}-01",
-            },
-        )
-        assert response.status_code == 200, response.text
-        spans: Final = _settled_trace(mixpanel.control_url, response.headers["traceresponse"].split("-")[1])
-
-    assert named not in json.dumps([span["attributes"] for span in spans])
-    assert _without_the_id(_outside_auth(spans), end_user) == []
 
 
 def test_a_collector_never_gets_the_id_only_a_team_project_asked_for(

@@ -91,29 +91,6 @@ class _RequestTraceExclusionMiddleware:
                 await self.app(scope, request_receive, send)
 
 
-class _WithoutCallerBaggage:
-    """Runs ``app`` without the Baggage the caller sent while the proxy ignores context propagation, checked on each
-    call since the proxy's config can set the flag after the stack is built."""
-
-    def __init__(self, app: "ASGIApp") -> None:
-        self.app = app
-
-    async def __call__(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
-
-        if not ignores_context_propagation():
-            await self.app(scope, receive, send)
-            return
-        from opentelemetry import baggage
-        from opentelemetry.context import attach, detach
-
-        token: Final = attach(baggage.clear())
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            detach(token)
-
-
 class _SupportsSetDefault(Protocol):
     def setdefault(self, key: str, default: object, /) -> object: ...
 
@@ -266,9 +243,6 @@ def instrument_fastapi_app(
         def server_error_stack() -> "ASGIApp":
             stack: Final = plain_stack()
             holder: Final = _holder_of_server_error_middleware(stack, ServerErrorMiddleware)
-            server_error: Final = stack if holder is None else holder.app
-            if isinstance(server_error, ServerErrorMiddleware):
-                server_error.app = _WithoutCallerBaggage(server_error.app)
             if holder is None:
                 return stack
             outer_wrappers.append((stack, holder))

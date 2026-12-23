@@ -349,20 +349,9 @@ def add_otel_trace_id_to_request(
         metadata["trace_id"] = trace_id
 
 
-def _ignores_context_propagation() -> bool:
-    try:
-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
-    except ImportError:
-        return False
-    return ignores_context_propagation()
-
-
 def _session_id_from_baggage(baggage: str) -> str | None:
     """Extract a session.id entry from a W3C Baggage header
-    (https://www.w3.org/TR/baggage/), e.g. "session.id=abc-123,user.id=42". None while the proxy ignores
-    context propagation, which ignores the caller's baggage too."""
-    if not baggage or _ignores_context_propagation():
-        return None
+    (https://www.w3.org/TR/baggage/), e.g. "session.id=abc-123,user.id=42"."""
     for pair in baggage.split(","):
         key, _, value = pair.strip().partition("=")
         if key.strip() == "session.id" and value.strip():
@@ -2843,7 +2832,7 @@ class LiteLLMProxyRequestSetup:
         # - but lets a caller's existing traceparent/baggage headers (from
         # real OTel instrumentation) correlate with litellm's own logs instead
         # of generating an unrelated trace_id.
-        if "litellm_trace_id" not in data and not _ignores_context_propagation():
+        if "litellm_trace_id" not in data:
             traceparent: Final = normalized_headers.get("traceparent")
             if isinstance(traceparent, str):
                 trace_id_from_traceparent: Final = _trace_id_from_traceparent(traceparent)

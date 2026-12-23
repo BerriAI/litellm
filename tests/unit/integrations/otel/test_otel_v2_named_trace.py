@@ -299,7 +299,9 @@ def test_langfuse_gets_an_applications_own_request_span_on_litellms_provider_as_
             LITELLM_TRACER_NAME, {GenAI.OPERATION_NAME: "execute_tool", GenAI.REQUEST_MODEL: "m"}, id="tool-call"
         ),
         pytest.param(
-            LITELLM_TRACER_NAME, {GenAI.OPERATION_NAME: "chat", LANGFUSE_OBSERVATION_TYPE: "generation"}, id="model-call"
+            LITELLM_TRACER_NAME,
+            {GenAI.OPERATION_NAME: "chat", LANGFUSE_OBSERVATION_TYPE: "generation"},
+            id="model-call",
         ),
         pytest.param(
             LITELLM_TRACER_NAME,
@@ -475,9 +477,9 @@ def test_a_callers_traceparent_parents_the_request_unless_the_proxy_ignores_cont
     assert _trace_ids(proxy.otel, "llm") == _trace_ids(proxy.otel)
 
 
-@pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
-def test_a_callers_baggage_reaches_the_request_unless_the_proxy_ignores_context_propagation(
-    monkeypatch: pytest.MonkeyPatch, setting: str, ignored: bool
+@pytest.mark.parametrize("setting", ["true", "false"])
+def test_a_callers_baggage_reaches_the_request_whether_or_not_the_proxy_ignores_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, setting: str
 ) -> None:
     monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
 
@@ -487,39 +489,25 @@ def test_a_callers_baggage_reaches_the_request_unless_the_proxy_ignores_context_
     proxy: Final = _instrumented(monkeypatch, route=baggage_route)
 
     response: Final = proxy.client.post(
-        PATHS[0], json={"model": "m"}, headers={"baggage": "litellm.team.id=team-from-caller,user.id=user-from-caller"}
+        PATHS[0],
+        json={"model": "m"},
+        headers={
+            "traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-01",
+            "baggage": "litellm.team.id=team-from-caller,user.id=user-from-caller",
+        },
     )
 
     (server,) = [span for span in proxy.otel.get_finished_spans() if span.kind is SpanKind.SERVER]
-    assert (LiteLLM.TEAM_ID not in (server.attributes or {})) is ignored, server.attributes
-    assert (response.json()["user"] is None) is ignored, response.json()
-    assert (response.json()["baggage"] == {}) is ignored, response.json()
+    assert (server.attributes or {}).get(LiteLLM.TEAM_ID) == "team-from-caller", server.attributes
+    assert response.json() == {
+        "user": "user-from-caller",
+        "baggage": {"litellm.team.id": "team-from-caller", "user.id": "user-from-caller"},
+    }
 
 
-def test_a_proxy_whose_config_turns_on_ignoring_context_propagation_after_startup_ignores_the_callers_baggage(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("OTEL_IGNORE_CONTEXT_PROPAGATION", raising=False)
-
-    async def baggage_route(request: fastapi.Request):
-        return {"user": inbound_user_id(), "baggage": dict(baggage.get_all(resolve_request_span_context()))}
-
-    proxy: Final = _instrumented(monkeypatch, route=baggage_route)
-
-    with proxy.client as client:
-        monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
-        response: Final = client.post(
-            PATHS[0],
-            json={"model": "m"},
-            headers={"baggage": "litellm.team.id=team-from-caller,user.id=user-from-caller"},
-        )
-
-    (server,) = [span for span in proxy.otel.get_finished_spans() if span.kind is SpanKind.SERVER]
-    assert LiteLLM.TEAM_ID not in (server.attributes or {}), server.attributes
-    assert response.json() == {"user": None, "baggage": {}}
-
-
-@pytest.mark.parametrize("kind, detached", [(SpanKind.SERVER, True), (SpanKind.INTERNAL, False), (SpanKind.CLIENT, False)])
+@pytest.mark.parametrize(
+    "kind, detached", [(SpanKind.SERVER, True), (SpanKind.INTERNAL, False), (SpanKind.CLIENT, False)]
+)
 def test_a_proxy_ignoring_context_propagation_starts_only_its_server_spans_in_a_new_trace(
     monkeypatch: pytest.MonkeyPatch, kind: SpanKind, detached: bool
 ) -> None:
@@ -660,9 +648,7 @@ def test_a_request_counts_the_time_spent_reading_its_body_but_not_the_time_it_wa
             clock.shift(UPLOAD)
             yield payload[10:]
 
-        response: Final = rig.client.post(
-            PATHS[1], content=slow_upload(), headers={"content-type": "application/json"}
-        )
+        response: Final = rig.client.post(PATHS[1], content=slow_upload(), headers={"content-type": "application/json"})
 
     (server,) = [span for span in rig.langfuse.get_finished_spans() if span.kind is SpanKind.SERVER]
     received_at: Final = datetime.fromisoformat(response.headers["x-received-at"])

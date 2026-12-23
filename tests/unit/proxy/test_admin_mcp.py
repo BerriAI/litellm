@@ -243,49 +243,6 @@ def test_mount_keeps_existing_mcp_and_manages_restart(management_app: FastAPI) -
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
-@pytest.mark.parametrize("setting, ignored", [("true", True), ("false", False)])
-async def test_admin_mcp_sdk_spans_leave_the_meta_trace_only_while_the_proxy_ignores_context_propagation(
-    management_app: FastAPI, monkeypatch: pytest.MonkeyPatch, setting: str, ignored: bool
-) -> None:
-    from mcp.shared import _otel
-
-    from litellm.integrations.otel.model.config import is_otel_v2_enabled
-    from litellm.integrations.otel.plumbing.providers import in_memory_provider
-
-    caller_trace: Final = "11111111111111111111111111111111"
-    provider, exporter = in_memory_provider()
-    monkeypatch.setattr(_otel, "_tracer", provider.get_tracer("admin-mcp-ignore-context-test"))
-    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
-    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
-    is_otel_v2_enabled.cache_clear()
-    try:
-        async with management_app.router.lifespan_context(management_app):
-            async with httpx2.AsyncClient(
-                transport=httpx2.ASGITransport(app=management_app), base_url="http://localhost:4000"
-            ) as client:
-                response: Final = await client.post(
-                    "/admin/mcp",
-                    headers={"Authorization": "Bearer admin-a", "Accept": "application/json, text/event-stream"},
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {
-                            "name": "list_keys",
-                            "_meta": {"traceparent": f"00-{caller_trace}-2222222222222222-01"},
-                        },
-                    },
-                )
-                assert response.status_code == 200, response.text
-    finally:
-        provider.shutdown()
-        is_otel_v2_enabled.cache_clear()
-
-    (sdk,) = [span for span in exporter.get_finished_spans() if span.name == "tools/call list_keys"]
-    assert (f"{sdk.context.trace_id:032x}" == caller_trace) is not ignored, sdk
-
-
-@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 @pytest.mark.parametrize("root_path", ["", "/gateway"])
 @pytest.mark.parametrize("prefix_mode", ["ingress", "scalar", "multiple"])
 async def test_concurrent_calls_preserve_identity_network_context_and_strip_cookies(
