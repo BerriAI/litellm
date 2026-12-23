@@ -51,7 +51,7 @@ def proxy(tmp_path_factory: pytest.TempPathFactory, intake: Wire) -> Iterator[Ga
     environment: Final = {"DD_API_KEY": "integration-dd-key", "DD_SITE": "datadog.invalid", "DD_BASE_URL": intake.url}
     with (
         gateway_from_environment() as base,
-        owned_proxy(base, directory, environment, config=path, workers=2) as owned,
+        owned_proxy(base, directory, environment, config=path) as owned,
     ):
         yield owned
 
