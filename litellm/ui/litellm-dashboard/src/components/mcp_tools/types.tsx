@@ -414,6 +414,7 @@ export type CallMCPToolResponse = {
 // Props for the main component
 export interface MCPToolsViewerProps {
   serverId: string;
+  managesServers?: boolean;
   accessToken: string | null;
   auth_type?: string | null;
   /** Backend OAuth2 grant; `client_credentials` marks an M2M server. */

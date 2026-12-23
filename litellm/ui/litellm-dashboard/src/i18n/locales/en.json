@@ -14625,6 +14625,7 @@
       "description": "Anyone who can reach the gateway can call this server without a LiteLLM key. The caller's Authorization header is forwarded to the upstream verbatim, per-key and per-team rate limits and spend tracking do not apply, and the upstream is fully responsible for authenticating callers. Choose OAuth Delegate instead if callers should still authenticate to LiteLLM."
     },
     "servers": {
+      "permissionsUnavailable": "Your permissions could not be loaded. Some actions your role allows may be missing. Reload the page to try again.",
       "sort": {
         "label": "Sort",
         "options": {
