@@ -257,12 +257,16 @@ def _person_identity(caller: UserAPIKeyAuth) -> str:
     return f"user:{_digest(*person, _jwt_claim(caller, 'iss'))}"
 
 
+def _key_identity(api_key: str | None) -> str:
+    return f"key:{_digest(api_key)}" if api_key else ""
+
+
 def _caller_identity(caller: UserAPIKeyAuth) -> str:
     if caller.is_session_token and caller.token:
         return f"login:{_digest(caller.token)}"
     if caller.api_key and not caller.via_oauth2_introspection:
-        return caller.api_key
-    return _person_identity(caller) or caller.api_key or ""
+        return _key_identity(caller.api_key)
+    return _person_identity(caller) or _key_identity(caller.api_key)
 
 
 def _extract_identity(kwargs: Mapping[str, object]) -> str:
@@ -858,7 +862,10 @@ class CodeInterpreterInterceptionLogger(CustomLogger):
         try:
             yield
         finally:
-            index: Final = next(i for i, running in enumerate(self._running_containers) if running is container)
+            index: Final = next(
+                (i for i, running in enumerate(self._running_containers) if running is container),
+                len(self._running_containers),
+            )
             self._running_containers = self._running_containers[:index] + self._running_containers[index + 1 :]
 
     def _is_running(self, container: ContainerHandle) -> bool:

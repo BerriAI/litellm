@@ -29,12 +29,14 @@ from litellm.integrations.code_interpreter_interception.handler import (
     _SANDBOX_KEY,
     _SANDBOX_LOST_RESULT_OUTPUT,
     _SANDBOX_UNAVAILABLE_OUTPUT,
+    _SESSION_IDENTITY_KEY,
     _SESSION_SCOPED_KEY,
     LITELLM_CODE_EXECUTION_TOOL_NAME,
     CodeInterpreterInterceptionLogger,
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_choice_excludes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.chat_completion_agentic_loop import replay_billed_for_every_round
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -1537,6 +1539,38 @@ async def test_proxy_keys_sharing_a_session_id_get_separate_sandboxes(
     assert key_a[_SESSION_SCOPED_KEY] is True and key_b[_SESSION_SCOPED_KEY] is True
     assert key_a[_SANDBOX_KEY] == key_a_again[_SANDBOX_KEY]
     assert key_a[_SANDBOX_KEY] != key_b[_SANDBOX_KEY]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_key_and_session_id_that_join_into_another_callers_pair_get_a_separate_sandbox(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+
+    async def sandbox_key(api_key: str, session_id: str) -> object:
+        session_body: Final = {**body, "metadata": {"session_id": session_id}}
+        caller: Final = UserAPIKeyAuth(api_key=api_key)
+        return (await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller))[_SANDBOX_KEY]
+
+    assert await sandbox_key("tenant:a", "notebook") != await sandbox_key("tenant", "a:notebook")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "body", "call_type"), _PROXY_ROUTES)
+async def test_a_raw_bearer_token_stays_out_of_the_code_interpreter_request_metadata(
+    route: str, body: Mapping[str, object], call_type: CallTypes
+):
+    logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
+    session_body: Final = {**body, "metadata": {"session_id": "notebook"}}
+    raw_token: Final = "raw-bearer-token-on-an-open-proxy"
+    caller: Final = UserAPIKeyAuth(api_key=raw_token)
+
+    hooked: Final = await _proxy_hooked_kwargs(logger, route, session_body, call_type, caller)
+    stamped: Final = as_str_mapping(hooked["litellm_metadata"])
+
+    assert stamped is not None and stamped[_SESSION_SCOPED_KEY] is True
+    assert raw_token not in json.dumps([stamped[_SANDBOX_KEY], stamped[_SESSION_IDENTITY_KEY]])
 
 
 def _cli_login(user_id: str) -> UserAPIKeyAuth:
