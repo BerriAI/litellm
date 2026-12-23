@@ -173,6 +173,12 @@ async def hold_live(tx: PrismaTransaction, agent_id: str) -> LiveAgent | None:
     return LiveAgent(version, snapshot)
 
 
+async def config_at(tx: PrismaTransaction, agent_id: str, version: int) -> AgentSnapshot | None:
+    """The configuration history holds under ``version``. None for one it never held, or for a deletion."""
+    stored: Final = next(iter(await tx.query_raw(_CONFIG_AT, agent_id, version)), None)
+    return None if stored is None or stored["config"] is None else unseal(str(stored["config"]))
+
+
 async def save_version(
     client: PrismaClient,
     agent_id: str | None,

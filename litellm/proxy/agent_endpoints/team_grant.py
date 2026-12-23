@@ -20,7 +20,7 @@ from litellm.proxy.mcp_server.ui_session_utils import clone_user_api_key_auth_wi
 from litellm.proxy.utils import PrismaClient
 
 MEMBERSHIP_REQUIRED: Final = Refused("membership_required", "Select an active team you belong to.", "team_id")
-_NOT_A_PERSON: Final = Refused("forbidden", "An agent's key or an impersonating token cannot propose changes.")
+_NOT_A_PERSON: Final = Refused("forbidden", "An agent's key or an impersonating token cannot use change requests.")
 _AGENT_NOT_ALLOWED: Final = Refused("agent_not_allowed", "Choose an agent your team and key can access.", "resource_id")
 _MEMBERSHIP_UNAVAILABLE: Final = Refused("membership_unavailable", "Could not verify team membership. Try again.")
 _ACCESS_UNAVAILABLE: Final = Refused("access_unavailable", "Could not verify access to this agent. Try again.")
@@ -34,6 +34,11 @@ class TeamIdentity:
 
     team_id: str
     created_at: datetime
+
+
+def not_a_person(auth: UserAPIKeyAuth) -> Refused | None:
+    """Why no change request route serves this caller: only a person proposes, reads or decides a change."""
+    return None if auth.agent_id is None and auth.impersonated_by is None else _NOT_A_PERSON
 
 
 async def access_of_author(
@@ -52,10 +57,11 @@ async def access_of_author(
     tokens are refused, and under ``agent_access_default_deny`` a team with no agent rules is refused even when the
     key grants the agent. It reads outside any transaction, so call it before opening one.
     """
+    machine: Final = not_a_person(auth)
+    if machine is not None:
+        return machine
     if auth.user_role in _VIEWERS or team_id == UI_TEAM_ID:
         return MEMBERSHIP_REQUIRED
-    if auth.agent_id is not None or auth.impersonated_by is not None:
-        return _NOT_A_PERSON
     # A dashboard session's key names no real team, so its user picks one of their own.
     if not auth.user_id or auth.team_id not in (team_id, UI_TEAM_ID):
         return MEMBERSHIP_REQUIRED

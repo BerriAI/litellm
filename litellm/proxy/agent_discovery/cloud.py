@@ -99,7 +99,7 @@ class _Credentials(Protocol):
 
 @runtime_checkable
 class _ServiceAccounts(Protocol):
-    def from_service_account_file(self, filename: str, *, scopes: tuple[str, ...]) -> object: ...
+    def from_service_account_info(self, info: object, *, scopes: tuple[str, ...]) -> object: ...
 
 
 def _vertex(source: DiscoverySource, cursor: str | None) -> object:
@@ -109,8 +109,8 @@ def _vertex(source: DiscoverySource, cursor: str | None) -> object:
     if not isinstance(factory, _ServiceAccounts):
         raise TypeError("Missing Google credentials")
     try:
-        credentials: Final = factory.from_service_account_file(
-            os.environ["GOOGLE_APPLICATION_CREDENTIALS"],
+        credentials: Final = factory.from_service_account_info(
+            json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]),
             scopes=("https://www.googleapis.com/auth/cloud-platform",),
         )
         if not isinstance(credentials, _Credentials):

@@ -98,10 +98,11 @@ import {
 } from "../utils/roles";
 import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApps";
 import { useLensService } from "@/components/lens/useLensService";
+import { NavLeafLabel } from "@/components/NavLeafLabel";
+import { useLensView } from "@/components/lens/lensView";
 import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
 
 export type { MenuVisibilityContext };
-import BetaBadge from "./BetaBadge";
 import SidebarAccountMenu from "./SidebarAccountMenu/SidebarAccountMenu";
 import SidebarUsageCard from "./SidebarUsageCard";
 import { routeSegmentForPathname, uiHref } from "@/utils/uiHref";
@@ -122,6 +123,8 @@ export interface MenuItem {
   route?: string;
   label: React.ReactNode;
   untranslatedLabel?: string;
+  secondaryLabel?: "shell.nav.items.spendInsights";
+  badge?: React.ReactNode;
   roles?: string[];
   children?: MenuItem[];
   icon?: React.ReactNode;
@@ -369,6 +372,21 @@ const menuGroups: MenuGroup[] = [
         label: "shell.nav.items.usage",
       },
       {
+        key: "lens",
+        page: "lens",
+        label: null,
+        untranslatedLabel: productNames.lens,
+        secondaryLabel: "shell.nav.items.spendInsights",
+        icon: <Aperture {...ICON} />,
+      },
+      {
+        key: "lens-settings-personal",
+        page: "lens-settings",
+        label: "shell.nav.items.lensSettings",
+        icon: <SettingsIcon {...ICON} />,
+        roles: internalUserRoles,
+      },
+      {
         key: "alerts",
         page: "alerts",
         label: "shell.nav.items.alerts",
@@ -383,24 +401,6 @@ const menuGroups: MenuGroup[] = [
         label: "shell.nav.items.costOptimization",
       },
       { key: "logs", page: "logs", label: "shell.nav.items.logs", icon: <Activity {...ICON} /> },
-      {
-        key: "lens",
-        page: "lens",
-        label: (
-          <span className="flex items-center gap-2">
-            {productNames.lens} <BetaBadge />
-          </span>
-        ),
-        untranslatedLabel: productNames.lens,
-        icon: <Aperture {...ICON} />,
-      },
-      {
-        key: "lens-settings-personal",
-        page: "lens-settings",
-        label: "shell.nav.items.lensSettings",
-        icon: <SettingsIcon {...ICON} />,
-        roles: internalUserRoles,
-      },
       {
         key: "guardrails-monitor",
         page: "guardrails-monitor",
@@ -658,7 +658,8 @@ const Sidebar_: React.FC<SidebarProps> = ({
           [...menuGroups, ...customerPortalGroups, controlPlaneMenuGroup],
           controlPlane ? [] : [HOME_ROUTE],
         );
-  const inLensWorkspace = currentRoute === LENS_ROUTE;
+  const [lensView] = useLensView();
+  const inLensWorkspace = currentRoute === LENS_ROUTE && lensView === "traces";
 
   const [openGroups, setOpenGroups] = useState<Set<string>>(() => groupsOpenFor(currentRoute));
 
@@ -735,17 +736,25 @@ const Sidebar_: React.FC<SidebarProps> = ({
   const leafContent = (item: MenuItem) => (
     <>
       {item.icon}
-      <span className="flex-1 truncate group-data-[collapsible=icon]:hidden">{labelOf(item)}</span>
+      <NavLeafLabel label={labelOf(item)} secondary={item.secondaryLabel && t(item.secondaryLabel)} />
+      {item.badge && (
+        <>
+          {" "}
+          <span className="group-data-[collapsible=icon]:hidden">{item.badge}</span>
+        </>
+      )}
       {item.external_url && (
         <ExternalLink className="size-3.5 shrink-0 opacity-70 group-data-[collapsible=icon]:hidden" />
       )}
     </>
   );
+  const titleOf = (item: MenuItem) =>
+    [term(labelText(item)), item.secondaryLabel && t(item.secondaryLabel)].filter(Boolean).join(" ");
   const renderLeaf = (item: MenuItem, nested = false) => (
     <SidebarLeaf
       key={item.key}
       active={selectedKeys.includes(item.key)}
-      title={!nested && collapsed ? term(labelText(item)) : undefined}
+      title={!nested && collapsed ? titleOf(item) : undefined}
       link={leafLink(item)}
       nested={nested}
       className={nested ? navMenuSubButtonClassName : navMenuButtonClassName}

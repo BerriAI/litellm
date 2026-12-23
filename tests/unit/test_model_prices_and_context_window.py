@@ -555,6 +555,27 @@ def test_github_copilot_messages_claude_rows_keep_their_anthropic_thinking_capab
     }
 
 
+def _claude_thinking_capabilities(row: Mapping[str, JsonValue]) -> tuple[bool, ...]:
+    nested: Final = row.get("anthropic_chat_model_config")
+    nested_between_tools: Final = isinstance(nested, dict) and nested.get("supports_between_tools_thinking") is True
+    return (*(row.get(key) is True for key in _THINKING_KEYS), nested_between_tools)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_every_sonnet_5_6_row_thinks_like_the_anthropic_row(path: Path) -> None:
+    prices: Final = TypeAdapter(dict[str, dict[str, JsonValue]]).validate_json(path.read_bytes())
+    sonnet_5_6_rows: Final = {
+        key: row
+        for key, row in prices.items()
+        if key.replace(".", "-").removesuffix("@default").endswith("claude-sonnet-5-6") and key != "claude-sonnet-5-6"
+    }
+    assert sonnet_5_6_rows
+    expected: Final = _claude_thinking_capabilities(prices["claude-sonnet-5-6"])
+    assert {key: _claude_thinking_capabilities(row) for key, row in sonnet_5_6_rows.items()} == dict.fromkeys(
+        sonnet_5_6_rows, expected
+    )
+
+
 def find_duplicate_keys(path: Path) -> list[str]:
     duplicates: list[str] = []
 
@@ -1464,6 +1485,19 @@ def test_azure_realtime_specialized_models_follow_openai_modes(prices: dict, mod
     assert openai["mode"] == azure["mode"] == mode
     assert azure["supports_audio_input"] is True
     assert set(openai.get("supported_endpoints", ())) <= set(azure.get("supported_endpoints", ()))
+
+
+def test_elevenlabs_rows_list_realtime_only_for_speech_to_text(prices: dict) -> None:
+    realtime_modes: Final = {
+        name: entry["mode"]
+        for name, entry in prices.items()
+        if name.startswith("elevenlabs/") and "/v1/realtime" in entry.get("supported_endpoints", ())
+    }
+
+    assert realtime_modes
+    assert set(realtime_modes.values()) == {"audio_transcription"}, (
+        "released proxies health check every elevenlabs row listing /v1/realtime on the speech-to-text socket"
+    )
 
 
 _DATED_SNAPSHOT: Final = re.compile(r"(?P<alias>.+)-\d{4}-\d{2}-\d{2}")
