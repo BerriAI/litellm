@@ -115,6 +115,12 @@ describe("access group tool grants", () => {
     mcp_tool_permissions: { "uuid-1": ["list"] },
   });
 
+  const withToolsById = group({
+    access_group_id: "g-3",
+    access_mcp_server_ids: ["uuid-1"],
+    mcp_tool_permissions: { "uuid-1": ["list"] },
+  });
+
   it("counts a group that names tools on the server, however the group spells the server", () => {
     expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [withTools])).toBe(true);
     expect(mcpAccessGroupsMayGrantToolsOn("notes", [notes], [withTools])).toBe(true);
@@ -140,6 +146,13 @@ describe("access group tool grants", () => {
   ])("adds nothing once a granting group is unrestricted through %s", (_case, unrestricted) => {
     expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [unrestricted])).toBe(false);
     expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [withTools, unrestricted])).toBe(false);
+  });
+
+  it("judges each server sharing a name on its own groups", () => {
+    const twin = { ...notes, server_id: "uuid-2" };
+    const unrestrictedOnTwin = group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-2"] });
+    expect(mcpAccessGroupsMayGrantToolsOn("Notes", [notes, twin], [withToolsById, unrestrictedOnTwin])).toBe(true);
+    expect(mcpAccessGroupsMayGrantToolsOn("Notes", [notes, twin], [unrestrictedOnTwin])).toBe(false);
   });
 
   it("assumes a grant for a server the catalog cannot resolve when a group grants any server", () => {

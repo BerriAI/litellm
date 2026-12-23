@@ -179,14 +179,16 @@ export const mcpAccessGroupsMayGrantToolsOn = (
   if (groups === null) return true;
   const serverIds = mcpServersForIdentifier(allServers, serverIdentifier).map((server) => server.server_id);
   if (serverIds.length === 0) return groups.some((group) => group.access_mcp_server_ids.length > 0);
-  const names = (identifier: string): boolean =>
-    mcpServersForIdentifier(allServers, identifier).some((server) => serverIds.includes(server.server_id));
-  const grants = groups
-    .filter((group) => group.access_mcp_server_ids.some(names))
-    .map((group) => Object.entries(group.mcp_tool_permissions ?? {}).filter(([key]) => names(key)));
-  const tools = grants.flatMap((entries) => entries.flatMap(([, allowed]) => allowed));
-  const unrestricted = grants.some((entries) => entries.length === 0) || tools.includes(MCP_ALL_TOOLS_WILDCARD);
-  return !unrestricted && tools.length > 0;
+  return serverIds.some((serverId) => {
+    const names = (identifier: string): boolean =>
+      mcpServersForIdentifier(allServers, identifier).some((server) => server.server_id === serverId);
+    const grants = groups
+      .filter((group) => group.access_mcp_server_ids.some(names))
+      .map((group) => Object.entries(group.mcp_tool_permissions ?? {}).filter(([key]) => names(key)));
+    const tools = grants.flatMap((entries) => entries.flatMap(([, allowed]) => allowed));
+    const unrestricted = grants.some((entries) => entries.length === 0) || tools.includes(MCP_ALL_TOOLS_WILDCARD);
+    return !unrestricted && tools.length > 0;
+  });
 };
 
 // Tool names the given toolsets grant on this server, `undefined` when they grant none.
