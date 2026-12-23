@@ -337,7 +337,7 @@ class ModelInfo(MirroredPricingParams):
     # admin-toggled pause flag; mirrors LiteLLM_ProxyModelTable.blocked
     blocked: bool | None = None
     discoverable: bool | None = None
-    codex_priority: StrictInt | None = None
+    codex_priority: int | None = None
 
     access_windows: tuple[ModelAccessWindow, ...] | None = None
 
