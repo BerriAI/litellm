@@ -17,6 +17,12 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from tests.unit.integrations.prometheus_rust_support import enable_rust_prometheus, rust_failure, rust_success
+
+
+@pytest.fixture(autouse=True)
+def rust_prometheus(monkeypatch):
+    enable_rust_prometheus(monkeypatch)
 
 
 def _clear_prometheus_registry() -> None:
@@ -63,6 +69,18 @@ def _standard_logging_payload_with_requester_metadata() -> dict:
     }
 
 
+def _success_payload() -> dict:
+    return {
+        **_standard_logging_payload_with_requester_metadata(),
+        "model": "gpt-4o-mini",
+        "prompt_tokens": 0,
+        "cache_hit": False,
+        "stream": False,
+        "end_user": None,
+        "hidden_params": {"additional_headers": None, "litellm_overhead_time_ms": None},
+    }
+
+
 def _metric_samples(metric_name: str):
     return [sample for metric in REGISTRY.collect() for sample in metric.samples if sample.name == metric_name]
 
@@ -83,7 +101,8 @@ async def test_async_log_failure_event_accepts_custom_metadata_labels(
     }
 
     with caplog.at_level(logging.ERROR):
-        await prometheus_logger.async_log_failure_event(
+        await rust_failure(
+            prometheus_logger,
             kwargs=kwargs,
             response_obj=None,
             start_time=None,
@@ -99,7 +118,8 @@ async def test_async_log_failure_event_accepts_custom_metadata_labels(
     )
 
 
-def test_virtual_key_rate_limit_metrics_accept_custom_metadata_labels(
+@pytest.mark.asyncio
+async def test_virtual_key_rate_limit_metrics_accept_custom_metadata_labels(
     monkeypatch: pytest.MonkeyPatch,
 ):
     prometheus_logger = _create_prometheus_logger_with_custom_labels(monkeypatch)
@@ -109,19 +129,14 @@ def test_virtual_key_rate_limit_metrics_accept_custom_metadata_labels(
         "litellm-key-remaining-tokens-gpt-4o-mini": 200,
     }
     kwargs = {
+        "model": "gpt-4o-mini",
         "litellm_params": {
             "metadata": metadata,
         },
-        "standard_logging_object": _standard_logging_payload_with_requester_metadata(),
+        "standard_logging_object": _success_payload(),
     }
 
-    prometheus_logger._set_virtual_key_rate_limit_metrics(
-        user_api_key="test-hash",
-        user_api_key_alias="test-alias",
-        kwargs=kwargs,
-        metadata=metadata,
-        model_id="model-123",
-    )
+    await rust_success(prometheus_logger, kwargs, None)
 
     samples = _metric_samples("litellm_remaining_api_key_requests_for_model")
     assert any(
@@ -132,7 +147,8 @@ def test_virtual_key_rate_limit_metrics_accept_custom_metadata_labels(
     )
 
 
-def test_virtual_key_rate_limit_metrics_preserve_zero_remaining_values(
+@pytest.mark.asyncio
+async def test_virtual_key_rate_limit_metrics_preserve_zero_remaining_values(
     monkeypatch: pytest.MonkeyPatch,
 ):
     prometheus_logger = _create_prometheus_logger_with_custom_labels(monkeypatch)
@@ -142,19 +158,14 @@ def test_virtual_key_rate_limit_metrics_preserve_zero_remaining_values(
         "litellm-key-remaining-tokens-gpt-4o-mini": 0,
     }
     kwargs = {
+        "model": "gpt-4o-mini",
         "litellm_params": {
             "metadata": metadata,
         },
-        "standard_logging_object": _standard_logging_payload_with_requester_metadata(),
+        "standard_logging_object": _success_payload(),
     }
 
-    prometheus_logger._set_virtual_key_rate_limit_metrics(
-        user_api_key="test-hash",
-        user_api_key_alias="test-alias",
-        kwargs=kwargs,
-        metadata=metadata,
-        model_id="model-123",
-    )
+    await rust_success(prometheus_logger, kwargs, None)
 
     request_samples = _metric_samples("litellm_remaining_api_key_requests_for_model")
     token_samples = _metric_samples("litellm_remaining_api_key_tokens_for_model")
@@ -468,18 +479,14 @@ async def _call(
             ("SIMPLE", "heuristic_scorer", "tier-up", "from-header"),
             id="auto-routed success",
         ),
-        pytest.param(
-            "tier-up", _SUCCESS_REQUEST_METRICS, ("None", "None", "None", "from-header"), id="direct success"
-        ),
+        pytest.param("tier-up", _SUCCESS_REQUEST_METRICS, ("None", "None", "None", "from-header"), id="direct success"),
         pytest.param(
             "smart-router-down",
             _FAILURE_EVENT_METRICS,
             ("SIMPLE", "heuristic_scorer", "tier-down", "from-header"),
             id="auto-routed failure",
         ),
-        pytest.param(
-            "tier-down", _FAILURE_EVENT_METRICS, ("None", "None", "None", "from-header"), id="direct failure"
-        ),
+        pytest.param("tier-down", _FAILURE_EVENT_METRICS, ("None", "None", "None", "from-header"), id="direct failure"),
     ],
 )
 @pytest.mark.asyncio
@@ -710,9 +717,7 @@ _COOLDOWN_LABELS: Final = {
             {**_COOLDOWN_LABELS, "metadata_department": "None"},
             id="metadata",
         ),
-        pytest.param(
-            {"custom_prometheus_tags": ["prod"]}, {**_COOLDOWN_LABELS, "tag_prod": "false"}, id="tags"
-        ),
+        pytest.param({"custom_prometheus_tags": ["prod"]}, {**_COOLDOWN_LABELS, "tag_prod": "false"}, id="tags"),
         pytest.param(
             {"custom_prometheus_metadata_labels": ["metadata.department"], "custom_prometheus_tags": ["prod"]},
             {**_COOLDOWN_LABELS, "metadata_department": "None", "tag_prod": "false"},

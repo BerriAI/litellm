@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::{
     attempt::Moment,
     emit::{Emitter, Labels, callback_error, py_float},
-    labels::{LabelContext, LabelValues, Settings, label_strings, sanitize_label_value},
+    labels::{LabelContext, LabelValues, Settings},
     store::{Op, Store, StoreError},
     wire::{is_py_number, is_truthy, or_empty, py_str, py_type_name},
 };
@@ -153,6 +153,9 @@ pub enum OpName {
     /// `proxy_failure`.
     #[strum(serialize = "proxy_failure")]
     ProxyFailure,
+    /// `billed_failure`.
+    #[strum(serialize = "billed_failure")]
+    BilledFailure,
     /// `budget`.
     #[strum(serialize = "budget")]
     Budget,
@@ -181,14 +184,6 @@ fn deserialize_given<'de, D: Deserializer<'de>>(
     Value::deserialize(deserializer).map(Some)
 }
 
-/// The items of a list fact, none for any other value.
-fn items<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Value>, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Array(items) => items,
-        _ => Vec::new(),
-    })
-}
-
 /// `set_litellm_deployment_state`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -214,15 +209,18 @@ pub struct DeploymentFailure {
     /// Whether the request raised.
     #[serde(deserialize_with = "is_true")]
     pub has_exception: bool,
+    /// Whether the provider answered an image prompt without an image, billing the call as
+    /// served, so it counts as one of the deployment's successes.
+    #[serde(deserialize_with = "is_true")]
+    pub refused_prompt: bool,
 }
 
-/// `increment_deployment_cooled_down`: the label values in the family's order.
+/// `increment_deployment_cooled_down`: a deployment cooled down.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CooledDown {
-    /// The label values, in the family's order.
-    #[serde(deserialize_with = "items")]
-    pub values: Vec<Value>,
+    /// The `UserAPIKeyLabelValues` the labels are picked from.
+    pub values: LabelValues,
 }
 
 /// `_record_guardrail_metrics`: one guardrail run.
@@ -374,6 +372,14 @@ pub struct LimiterLabels {
     pub team: Value,
     /// The `team_alias` label.
     pub team_alias: Value,
+    /// The `hashed_api_key` label.
+    pub hashed_api_key: Value,
+    /// The `api_key_alias` label.
+    pub api_key_alias: Value,
+    /// The `customer_org_id` label.
+    pub customer_org_id: Value,
+    /// The `customer_org_alias` label.
+    pub customer_org_alias: Value,
     /// The `priority` label.
     pub priority: Value,
 }
@@ -421,6 +427,22 @@ pub struct Fallback {
 pub struct ProxyFailure {
     /// The `UserAPIKeyLabelValues` the labels are picked from.
     pub values: LabelValues,
+}
+
+/// `_increment_billed_row_metrics`: the spend and tokens a failed call was charged.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BilledFailure {
+    /// The `UserAPIKeyLabelValues` of the deployment the call was charged on.
+    pub values: LabelValues,
+    /// What the call was billed.
+    pub spend: Value,
+    /// The tokens billed.
+    pub total_tokens: Value,
+    /// The input tokens billed.
+    pub input_tokens: Value,
+    /// The output tokens billed.
+    pub output_tokens: Value,
 }
 
 /// One entity's budget: what is left of it, its maximum, and the hours until it resets.
@@ -520,6 +542,8 @@ pub enum OpFacts {
     Fallback(Fallback),
     /// The `proxy_failure` op.
     ProxyFailure(ProxyFailure),
+    /// The `billed_failure` op.
+    BilledFailure(BilledFailure),
     /// The `budget` op.
     Budget(Budget),
     /// The `team_members` op.
@@ -553,6 +577,7 @@ impl OpFacts {
             Self::DynamicLimiterThrottled(_) => OpName::DynamicLimiterThrottled,
             Self::Fallback(_) => OpName::Fallback,
             Self::ProxyFailure(_) => OpName::ProxyFailure,
+            Self::BilledFailure(_) => OpName::BilledFailure,
             Self::Budget(_) => OpName::Budget,
             Self::TeamMembers(_) => OpName::TeamMembers,
             Self::Counts(_) => OpName::Counts,
@@ -596,6 +621,7 @@ impl OpFacts {
             }
             OpName::Fallback => Self::Fallback(Deserialize::deserialize(facts)?),
             OpName::ProxyFailure => Self::ProxyFailure(Deserialize::deserialize(facts)?),
+            OpName::BilledFailure => Self::BilledFailure(Deserialize::deserialize(facts)?),
             OpName::Budget => Self::Budget(Deserialize::deserialize(facts)?),
             OpName::TeamMembers => Self::TeamMembers(Deserialize::deserialize(facts)?),
             OpName::Counts => Self::Counts(Deserialize::deserialize(facts)?),
@@ -761,14 +787,18 @@ impl Ops<'_> {
         )
     }
 
+    /// A failed call counted against its deployment. A provider that answered an image prompt
+    /// without an image billed the call as served, so it counts as one of its successes.
     fn deployment_failure(&self, facts: &DeploymentFailure) -> OpResult {
-        if facts.has_exception {
-            self.record_labelled(
-                "litellm_deployment_failure_responses",
-                &facts.values,
-                Op::Inc(1.0),
-                true,
-            )?;
+        let counted = if facts.refused_prompt {
+            Some("litellm_deployment_success_responses")
+        } else if facts.has_exception {
+            Some("litellm_deployment_failure_responses")
+        } else {
+            None
+        };
+        if let Some(metric) = counted {
+            self.record_labelled(metric, &facts.values, Op::Inc(1.0), true)?;
         }
         self.record_labelled(
             "litellm_deployment_total_requests",
@@ -779,11 +809,11 @@ impl Ops<'_> {
     }
 
     fn cooled_down(&self, facts: &CooledDown) -> OpResult {
-        let values: Vec<Option<String>> = facts.values.iter().map(sanitize_label_value).collect();
-        self.record_positional(
+        self.record_labelled(
             "litellm_deployment_cooled_down",
-            &label_strings(&values),
+            &facts.values,
             Op::Inc(1.0),
+            false,
         )
     }
 
@@ -1064,6 +1094,19 @@ impl Ops<'_> {
         )
     }
 
+    fn billed_failure(&self, billed: &BilledFailure) -> OpResult {
+        for (amount, metric) in [
+            (&billed.spend, "litellm_spend_metric"),
+            (&billed.total_tokens, "litellm_total_tokens_metric"),
+            (&billed.input_tokens, "litellm_input_tokens_metric"),
+            (&billed.output_tokens, "litellm_output_tokens_metric"),
+        ] {
+            let amount = py_float(amount)?;
+            self.record_labelled(metric, &billed.values, Op::Inc(amount), true)?;
+        }
+        Ok(())
+    }
+
     fn budget(&self, facts: &Budget) -> OpResult {
         let entity = py_str(&facts.entity);
         let (remaining, max, hours) = match entity.as_str() {
@@ -1188,6 +1231,7 @@ impl Ops<'_> {
             OpFacts::DynamicLimiterThrottled(facts) => self.dynamic_limiter_throttled(facts),
             OpFacts::Fallback(facts) => self.fallback(facts),
             OpFacts::ProxyFailure(facts) => self.proxy_failure(facts),
+            OpFacts::BilledFailure(facts) => self.billed_failure(facts),
             OpFacts::Budget(facts) => self.budget(facts),
             OpFacts::TeamMembers(facts) => self.team_members(facts),
             OpFacts::Counts(facts) => self.counts(facts),
@@ -1202,6 +1246,10 @@ impl LimiterLabels {
             .with("model_group", self.model_group.clone())
             .with("team", self.team.clone())
             .with("team_alias", self.team_alias.clone())
+            .with("hashed_api_key", self.hashed_api_key.clone())
+            .with("api_key_alias", self.api_key_alias.clone())
+            .with("customer_org_id", self.customer_org_id.clone())
+            .with("customer_org_alias", self.customer_org_alias.clone())
             .with("priority", self.priority.clone())
     }
 }
@@ -1314,6 +1362,7 @@ mod tests {
         let op = OpFacts::DeploymentFailure(DeploymentFailure {
             values: LabelValues::default().with("team", json!("team-1")),
             has_exception: true,
+            refused_prompt: false,
         });
         assert_eq!(op.name(), OpName::DeploymentFailure);
         assert_eq!(record(&store, &Settings::default(), &op), Ok(()));
@@ -1368,6 +1417,62 @@ mod tests {
         assert_eq!(
             apply(&store, "deployment_failure", facts).map_err(|error| error.kind),
             Err(ErrorKind::Value)
+        );
+    }
+
+    #[rstest]
+    fn a_billed_failure_counts_only_its_spend_and_tokens() {
+        let store = Store::new(SeriesLimits::default(), Box::new(ManualClock::default()));
+        for name in [
+            "litellm_proxy_failed_requests_metric",
+            "litellm_proxy_total_requests_metric",
+            "litellm_spend_metric",
+            "litellm_total_tokens_metric",
+            "litellm_input_tokens_metric",
+            "litellm_output_tokens_metric",
+        ] {
+            store
+                .register(FamilySpec {
+                    declared: name.to_owned(),
+                    documentation: "doc".to_owned(),
+                    kind: Kind::Counter,
+                    labelnames: vec!["model".to_owned()],
+                    excluded: Vec::new(),
+                    buckets: Vec::new(),
+                    mode: GaugeMode::All,
+                    is_wrapped: false,
+                    is_overflow_shared: true,
+                })
+                .unwrap_or_else(|error| panic!("{error}"));
+            store.declare_labels(name, vec!["model".to_owned()]);
+        }
+        let facts = json!({
+            "values": {"model": "billed"},
+            "spend": 0.25,
+            "total_tokens": 30,
+            "input_tokens": 10,
+            "output_tokens": 20,
+        });
+        assert_eq!(apply(&store, "billed_failure", &facts.to_string()), Ok(()));
+        let billed = |amount| vec![(vec!["billed".to_owned()], amount)];
+        assert_eq!(
+            [
+                "litellm_proxy_failed_requests_metric",
+                "litellm_proxy_total_requests_metric",
+                "litellm_spend_metric",
+                "litellm_total_tokens_metric",
+                "litellm_input_tokens_metric",
+                "litellm_output_tokens_metric",
+            ]
+            .map(|name| counted(&store, name)),
+            [
+                Vec::new(),
+                Vec::new(),
+                billed(0.25),
+                billed(30.0),
+                billed(10.0),
+                billed(20.0)
+            ]
         );
     }
 
