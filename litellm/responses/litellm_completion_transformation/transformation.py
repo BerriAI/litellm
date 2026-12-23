@@ -2541,12 +2541,17 @@ class LiteLLMCompletionResponsesConfig:
                     tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...] | None,
                 ]
             ],
+            continues_into_client_tool_calls: bool,
         ) -> None:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             own_blocks: Final = _thinking_blocks(msg) or ()
             blocks: Final = pending_blocks + own_blocks
-            keeps_every_block: Final = _calls_only_client_tools(msg) or len(blocks) <= _server_tool_steps(msg) + 1
+            keeps_every_block: Final = (
+                _calls_only_client_tools(msg)
+                or continues_into_client_tool_calls
+                or len(blocks) <= _server_tool_steps(msg) + 1
+            )
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))
@@ -2588,7 +2593,21 @@ class LiteLLMCompletionResponsesConfig:
             ]
         ] = []
 
-        for msg in messages:
+        def _continues_into_client_tool_calls(index: int) -> bool:
+            """
+            Claude can write thinking after text in one turn, which reaches here as
+            a text message, then reasoning, then the message with the tool calls.
+            Every thinking block of such a turn is replayed, as the tool calls need.
+            """
+            turn: Final = tuple(takewhile(lambda later: _role(later) == "assistant", messages[index + 1 :]))
+            return (
+                not _tool_calls(messages[index])
+                and bool(turn)
+                and _calls_only_client_tools(turn[-1])
+                and _thinking_blocks(turn[0]) is not None
+            )
+
+        for index, msg in enumerate(messages):
             if (
                 _role(msg) == "assistant"
                 and _content(msg) is None
@@ -2599,7 +2618,7 @@ class LiteLLMCompletionResponsesConfig:
                 continue
 
             if _role(msg) == "assistant":
-                _apply_pending(msg, pending)
+                _apply_pending(msg, pending, _continues_into_client_tool_calls(index))
                 pending = []
             elif pending:
                 # Not followed by an assistant message — keep the reasoning

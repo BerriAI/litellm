@@ -780,3 +780,61 @@ def test_a_turn_with_thinking_after_text_goes_back_to_anthropic_in_the_order_it_
         {"type": "text", "text": "Checking Linz now."},
         {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
     ]
+
+
+def test_two_thinking_blocks_before_the_text_both_go_back_when_thinking_follows_that_text() -> None:
+    plan: Final = "I will check Linz first. "
+    opening_thinking: Final = {"type": "thinking", "thinking": "A warehouse question.", "signature": "sig-opening"}
+    first_thinking: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"}
+    second_thinking: Final = {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan"}
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": plan + "Checking Linz now.",
+                    "thinking_blocks": [
+                        opening_thinking,
+                        first_thinking,
+                        {**second_thinking, "text_offset": len(plan)},
+                    ],
+                    "reasoning_content": "A warehouse question.Which warehouse first?Linz or Graz? Linz.",
+                    "tool_calls": [
+                        {
+                            "id": "toolu_linz",
+                            "type": "function",
+                            "function": {"name": "get_inventory", "arguments": '{"warehouse": "Linz"}'},
+                        }
+                    ],
+                },
+            }
+        ]
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Check a warehouse", responses_api_request={}, chat_completion_response=turn
+    ).output
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(
+            [
+                {"role": "user", "content": "Check a warehouse"},
+                *(item.model_dump(exclude_none=True) for item in output),
+                {"type": "function_call_output", "call_id": "toolu_linz", "output": "42 units"},
+            ]
+        ),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert replayed[1]["content"] == [
+        opening_thinking,
+        first_thinking,
+        {"type": "text", "text": plan},
+        second_thinking,
+        {"type": "text", "text": "Checking Linz now."},
+        {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+    ]
