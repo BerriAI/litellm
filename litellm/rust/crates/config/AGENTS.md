@@ -29,7 +29,6 @@
 
 ## Spend settings
 
-- `GeneralSettings::spend` reads `use_spend_logs_ledger`, `use_redis_transaction_buffer`, and `disable_spend_logs` into `SpendSettings`, each on its own axis. `AccountingMode` is the first of them. A request the gateway serves is settled from its delivery whether `use_spend_logs_ledger` is unset, `false` or `true`, so `spend` always answers ledger; the flag only decides whether the Python proxy's own requests use deliveries too
+- `GeneralSettings::spend` reads `use_spend_logs_ledger`, `use_redis_transaction_buffer`, and `disable_spend_logs` into `SpendSettings`, each on its own axis. `AccountingMode` is the first of them. Only `use_spend_logs_ledger: true` answers `Ledger`, where a request's charge is stored as a delivery the accounting worker applies. Unset and `false` answer `Direct`, where the charge is written to the balances and the daily tables with the spend log
 - This crate says what was written, never what is served. Whether a host can carry the settings out, and which Redis it buffers in, belong to the host (`gateway`'s `Delivery` and `admit`)
 - No charge, row, or queue type lives here, and this crate never depends on `spend-log-row` or `spend-log-writer`
-- No config asks for `AccountingMode::Legacy` any more, and no Rust crate carries it out

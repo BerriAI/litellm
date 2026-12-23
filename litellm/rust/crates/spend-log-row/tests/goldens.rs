@@ -7,8 +7,8 @@ use std::sync::Arc;
 use litellm_python_compat::json;
 use litellm_redaction::TokenRedactor;
 use litellm_spend_log_row::{
-    AccountingSavings, AccountingWindow, LedgerColumns, LedgerInput, RowConfig, RowInput,
-    SpendLogRow, SpendLogRowBuilder,
+    AccountingSavings, AccountingWindow, Amount, ChargedTable, Contribution, LedgerColumns,
+    LedgerInput, RowConfig, RowInput, SpendLogRow, SpendLogRowBuilder, project, totals,
 };
 use rstest::rstest;
 use serde::Deserialize;
@@ -236,5 +236,147 @@ fn rust_ledger_columns_match_every_python_ledger_row() {
         mismatches.is_empty(),
         "{}",
         mismatch_report("ledger_rows.jsonl", total, &mismatches)
+    );
+}
+
+/// One contribution as `scripts/record_charge_goldens.py` wrote it from Python's `project`.
+#[derive(Debug, Deserialize, PartialEq)]
+struct RecordedContribution {
+    /// The `id` Python writes a customer member's daily row under.
+    row_id: Option<String>,
+    table: String,
+    key: Vec<(String, String)>,
+    increments: Vec<(String, Value)>,
+    values: Vec<(String, Option<String>)>,
+}
+
+impl RecordedContribution {
+    /// The Rust contribution in the recorder's shape. A count is a JSON integer and money a
+    /// float, as Python's `int` and `float` are.
+    fn of(contribution: &Contribution) -> Self {
+        Self {
+            row_id: (contribution.table == ChargedTable::DailyCustomerMemberSpend)
+                .then(|| contribution.hashed_row_id()),
+            table: contribution.table.to_string(),
+            key: contribution
+                .key
+                .iter()
+                .map(|(column, value)| ((*column).to_owned(), value.clone()))
+                .collect(),
+            increments: contribution
+                .increments
+                .iter()
+                .map(|(column, amount)| {
+                    let amount = match amount {
+                        Amount::Count(count) => Value::from(*count),
+                        Amount::Money(money) => Value::from(*money),
+                    };
+                    ((*column).to_owned(), amount)
+                })
+                .collect(),
+            values: contribution
+                .values
+                .iter()
+                .map(|(column, value)| ((*column).to_owned(), value.clone()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ChargeCase {
+    case: String,
+    payload: Value,
+    contributions: Vec<RecordedContribution>,
+}
+
+#[derive(Deserialize)]
+struct ChargeGoldens {
+    cases: Vec<ChargeCase>,
+    totals: Vec<RecordedContribution>,
+}
+
+fn charge_goldens() -> ChargeGoldens {
+    serde_json::from_str(&goldens("charges.json")).expect("charges.json parses")
+}
+
+fn recorded(contributions: &[Contribution]) -> Vec<RecordedContribution> {
+    contributions.iter().map(RecordedContribution::of).collect()
+}
+
+#[rstest]
+fn rust_contributions_match_every_python_projection() {
+    let cases = charge_goldens().cases;
+    let total = cases.len();
+    assert!(total > 0, "charges.json has no cases");
+    let mismatches: Vec<String> = cases
+        .into_iter()
+        .filter_map(|case| {
+            let projected = recorded(&project(&case.payload));
+            (projected != case.contributions).then(|| {
+                format!(
+                    "{}\n  rust:   {projected:?}\n  python: {:?}",
+                    case.case, case.contributions
+                )
+            })
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{}",
+        mismatch_report("charges.json", total, &mismatches)
+    );
+}
+
+/// Whether two summed rows are the same row with the same amounts. Python's `sum` compensates
+/// for rounding and Rust adds plainly, so money may differ in its last bits.
+fn same_total(rust: &RecordedContribution, python: &RecordedContribution) -> bool {
+    let close = |left: &Value, right: &Value| match (left.as_i64(), right.as_i64()) {
+        (Some(left), Some(right)) => left == right,
+        _ => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(left, right)| (left - right).abs() <= 1e-9 * right.abs().max(1.0)),
+    };
+    rust.table == python.table
+        && rust.row_id == python.row_id
+        && rust.key == python.key
+        && rust.values == python.values
+        && rust.increments.len() == python.increments.len()
+        && rust
+            .increments
+            .iter()
+            .zip(&python.increments)
+            .all(|((column, left), (name, right))| column == name && close(left, right))
+}
+
+/// Python orders the rows by table name and Rust by table, so both are put in one order first.
+#[rstest]
+fn rust_totals_match_python_over_every_case_at_once() {
+    let goldens = charge_goldens();
+    let destination = |row: &RecordedContribution| {
+        let window = row
+            .values
+            .iter()
+            .find(|(column, _)| column == "window_start");
+        format!("{} {:?} {window:?}", row.table, row.key)
+    };
+    let mut python = goldens.totals;
+    python.sort_by_key(destination);
+    let mut rust = recorded(&totals(
+        goldens.cases.iter().flat_map(|case| project(&case.payload)),
+    ));
+    rust.sort_by_key(destination);
+    assert_eq!(rust.len(), python.len());
+    let mismatches: Vec<String> = rust
+        .iter()
+        .zip(&python)
+        .filter(|(rust, python)| !same_total(rust, python))
+        .map(|(rust, python)| format!("  rust:   {rust:?}\n  python: {python:?}"))
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{}",
+        mismatch_report("charges.json totals", python.len(), &mismatches)
     );
 }

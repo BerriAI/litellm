@@ -5186,6 +5186,7 @@ dependencies = [
  "litellm-db-testing",
  "litellm-error",
  "litellm-python-compat",
+ "litellm-spend-log-row",
  "macro_rules_attribute",
  "rstest",
  "serde",
@@ -5480,6 +5481,7 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "strum",
  "thiserror 2.0.21",
  "veil",
 ]

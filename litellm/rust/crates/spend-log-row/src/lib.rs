@@ -18,6 +18,7 @@
 //! | [`text`] | prompt-leak, IP address and raw model scrubbing in error text |
 //! | [`stamps`] | end user, caller session, oauth, pod routing, spillover and classifier fields |
 //! | [`accounting`] | the ledger's spend, delivery id and accounting payload ([`LedgerColumns`]) |
+//! | [`charge`] | what a charged request adds to each spend table ([`Contribution`]) |
 //! | [`consts`] | the field and key tables copied from Python, pinned by `tests/goldens/constants.json` |
 //!
 //! Equality with Python is pinned by `tests/goldens.rs`, which replays rows and ledger columns
@@ -27,6 +28,7 @@
 //! deleted, the committed goldens become fixed fixtures and the recorder goes with it.
 
 mod accounting;
+mod charge;
 mod compaction;
 mod consts;
 mod input;
@@ -35,6 +37,7 @@ mod py;
 mod redaction;
 mod request;
 mod row;
+mod spend_endpoint;
 mod stamps;
 #[cfg(test)]
 mod test_support;
@@ -47,6 +50,7 @@ use litellm_redaction::TokenRedactor;
 pub use accounting::{
     AccountingSavings, AccountingWindow, LedgerColumns, LedgerInput, guardrail_information_cost,
 };
+pub use charge::{Amount, ChargedTable, Contribution, project, totals};
 pub use consts::VIDEO_STATUS_CALL_TYPES;
 pub use input::RowInput;
 pub use row::{

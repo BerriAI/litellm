@@ -10,7 +10,10 @@
 //! that a pre-ledger cost row already charged loses its delivery again, and only the logs whose
 //! delivery this commit accepted are written, all inside one transaction with its own deadline.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use litellm_db::Call;
@@ -19,8 +22,9 @@ use serde::Serialize;
 use serde_json::{Value, value::RawValue};
 use sqlx::types::Json;
 
+use super::charges;
 use super::queries;
-use super::record::{SpendLogDelivery, SpendLogRecord, SpendLogWrite};
+use super::record::{ChargedWrite, SpendLogDelivery, SpendLogRecord, SpendLogWrite};
 use crate::database::{Connections, DefaultSchema, Session};
 use crate::{Database, Side};
 
@@ -90,6 +94,28 @@ impl SpendLogRepository {
             .await
     }
 
+    /// Writes one statement's worth of requests the gateway charges itself, in one transaction
+    /// that gives up after `transaction_timeout`: the logs go in first, then the charge of every
+    /// request whose log was new or is not kept, so a replayed flush charges a logged request
+    /// once. Returns how many logs were new plus how many requests were charged with no log.
+    pub async fn insert_with_charges(
+        &self,
+        writes: &[ChargedWrite<'_>],
+        transaction_timeout: Duration,
+    ) -> Result<usize, Error> {
+        self.database
+            .run(INSERT_SPEND_LOGS, || async {
+                let mut session = self.database.open_session(Side::Writer).await?;
+                let commit = session.transaction(DefaultSchema::SearchPath, async |tx| {
+                    write_charges(tx, writes).await
+                });
+                tokio::time::timeout(transaction_timeout, commit)
+                    .await
+                    .unwrap_or(Err(Error::TransactionTimedOut))
+            })
+            .await
+    }
+
     async fn write(
         &self,
         writes: &[SpendLogWrite],
@@ -133,6 +159,44 @@ async fn commit_ledger(
     tokio::time::timeout(timeout, commit)
         .await
         .unwrap_or(Err(Error::TransactionTimedOut))
+}
+
+/// Writes the logs of `writes` on `transaction`, then applies the charges of the requests whose
+/// log this call inserted or that keep no log. A request whose log was already stored was
+/// charged by the write that stored it. Returns how many logs and unlogged charges were new.
+async fn write_charges(
+    transaction: &mut impl Connections,
+    writes: &[ChargedWrite<'_>],
+) -> Result<usize, Error> {
+    let logs: Vec<&SpendLogRecord> = writes.iter().filter_map(|write| write.log).collect();
+    let mut inserted: BTreeSet<String> = if logs.is_empty() {
+        BTreeSet::new()
+    } else {
+        transaction
+            .with(Side::Writer, async |db| {
+                queries::insert_spend_log_rows(db, json_text(&logs)?).await
+            })
+            .await?
+            .into_iter()
+            .collect()
+    };
+    let logged = inserted.len();
+    let charged: Vec<&ChargedWrite<'_>> = writes
+        .iter()
+        .filter(|write| match write.log {
+            Some(log) => inserted.remove(&log.request_id),
+            None => true,
+        })
+        .filter(|write| !write.charge.is_empty())
+        .collect();
+    let unlogged = charged.iter().filter(|write| write.log.is_none()).count();
+    let contributions = litellm_spend_log_row::totals(
+        charged
+            .iter()
+            .flat_map(|write| write.charge.iter().cloned()),
+    );
+    charges::apply(transaction, &contributions).await?;
+    Ok(logged + unlogged)
 }
 
 /// `rows` as the JSON array `jsonb_populate_recordset` and `jsonb_to_recordset` read.
@@ -231,7 +295,10 @@ mod tests {
     use serde_json::{Map, Value, json};
     use sqlx::{PgExecutor, PgPool};
 
-    use super::{commit_ledger, first_write_per_delivery, json_text, queries, write_ledger};
+    use super::{
+        ChargedWrite, commit_ledger, first_write_per_delivery, json_text, queries, write_charges,
+        write_ledger,
+    };
     use crate::{
         spend_log::record::{JsonText, SpendLogDelivery, SpendLogRecord, SpendLogWrite},
         test_support::{OneTransaction, database_pool},
@@ -608,6 +675,282 @@ mod tests {
                 .await?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    /// The accounting payload of a request by a key on a team, for a user, an end user and a
+    /// customer member, with a tag, a guardrail and a daily budget window on the key.
+    fn charge(request_id: &str) -> Vec<litellm_spend_log_row::Contribution> {
+        litellm_spend_log_row::project(&json!({
+            "request_id": request_id,
+            "call_type": "acompletion",
+            "api_key": "hashed",
+            "startTime": "2026-11-02T12:00:00+00:00",
+            "model": "gpt",
+            "user": "charged-user",
+            "team_id": "charged-team",
+            "organization_id": "",
+            "spend": 0.5,
+            "prompt_tokens": 1,
+            "completion_tokens": 2,
+            "request_tags": "[\"charged-tag\"]",
+            "end_user": "charged-end-user",
+            "model_group": "gpt-group",
+            "mcp_namespaced_tool_name": null,
+            "agent_id": "charged-agent",
+            "custom_llm_provider": "openai",
+            "request_duration_ms": 1000,
+            "status": "success",
+            "metadata": {
+                "status": "success",
+                "usage_object": {"cache_read_input_tokens": 4},
+                "cache_cost_breakdown": {"cache_read_cost": 0.125},
+                "user_api_key_customer_usage":
+                    "{\"customer_org_id\": \"corg\", \"customer_team_id\": \"cteam\", \"customer_member_id\": \"cmember\"}",
+                "guardrail_information": [{
+                    "guardrail_id": "charged-guardrail",
+                    "guardrail_usage": {"units": 3},
+                    "guardrail_cost_by_unit": {"units": 0.25},
+                }],
+                "accounting_entities": {
+                    "api_key": "hashed",
+                    "user": "charged-user",
+                    "team_id": "charged-team",
+                    "organization_id": "charged-org",
+                    "end_user": "charged-end-user",
+                    "agent_id": "charged-agent",
+                },
+                "accounting_savings": {},
+                "accounting_model_access_groups": [],
+                "accounting_windows": [{
+                    "entity_type": "key",
+                    "entity_id": "hashed",
+                    "window_duration": "1d",
+                    "window_start": "2026-11-02T00:00:00+00:00",
+                }],
+            },
+        }))
+    }
+
+    /// The rows a charge only adds to when they exist: the key, its user, and its team with the
+    /// user on the roster.
+    async fn insert_charged_owners(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    ) -> Result<(), sqlx::Error> {
+        for sql in [
+            r#"INSERT INTO "LiteLLM_VerificationToken" (token) VALUES ('hashed')"#,
+            r#"INSERT INTO "LiteLLM_UserTable" (user_id) VALUES ('charged-user')"#,
+            r#"INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles) VALUES ('charged-team', '[{"user_id": "charged-user", "role": "user"}]')"#,
+            r#"INSERT INTO "LiteLLM_TagTable" (tag_name) VALUES ('charged-tag')"#,
+        ] {
+            sqlx::query(sql).execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
+    async fn stored_number(
+        executor: impl PgExecutor<'_>,
+        sql: &'static str,
+    ) -> Result<Option<f64>, sqlx::Error> {
+        sqlx::query_scalar::<_, f64>(sql)
+            .fetch_optional(executor)
+            .await
+    }
+
+    const KEY_SPEND: &str =
+        r#"SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = 'hashed'"#;
+
+    #[rstest]
+    #[case::key(KEY_SPEND, 0.5)]
+    #[case::key_lifetime(r#"SELECT total_spend FROM "LiteLLM_VerificationToken" WHERE token = 'hashed' AND last_active IS NOT NULL"#, 0.5)]
+    #[case::user(
+        r#"SELECT spend FROM "LiteLLM_UserTable" WHERE user_id = 'charged-user'"#,
+        0.5
+    )]
+    #[case::team(
+        r#"SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = 'charged-team'"#,
+        0.5
+    )]
+    #[case::tag(
+        r#"SELECT spend FROM "LiteLLM_TagTable" WHERE tag_name = 'charged-tag'"#,
+        0.5
+    )]
+    #[case::end_user_created(r#"SELECT spend FROM "LiteLLM_EndUserTable" WHERE user_id = 'charged-end-user' AND NOT blocked"#, 0.5)]
+    #[case::team_member_created(r#"SELECT total_spend FROM "LiteLLM_TeamMembership" WHERE team_id = 'charged-team' AND user_id = 'charged-user'"#, 0.5)]
+    #[case::daily_user(r#"SELECT spend FROM "LiteLLM_DailyUserSpend" WHERE user_id = 'charged-user' AND date = '2026-11-02' AND endpoint = '/chat/completions'"#, 0.5)]
+    #[case::daily_team(r#"SELECT spend FROM "LiteLLM_DailyTeamSpend" WHERE team_id = 'charged-team' AND model_group = 'gpt-group'"#, 0.5)]
+    #[case::daily_organization(r#"SELECT spend FROM "LiteLLM_DailyOrganizationSpend" WHERE organization_id = 'charged-org'"#, 0.5)]
+    #[case::daily_end_user(
+        r#"SELECT spend FROM "LiteLLM_DailyEndUserSpend" WHERE end_user_id = 'charged-end-user'"#,
+        0.5
+    )]
+    #[case::daily_agent(
+        r#"SELECT spend FROM "LiteLLM_DailyAgentSpend" WHERE agent_id = 'charged-agent'"#,
+        0.5
+    )]
+    #[case::daily_tag(r#"SELECT spend FROM "LiteLLM_DailyTagSpend" WHERE tag = 'charged-tag' AND request_id = 'charged'"#, 0.5)]
+    #[case::daily_customer_member(r#"SELECT cache_cost FROM "LiteLLM_DailyCustomerMemberSpend" WHERE customer_member_id = 'cmember' AND customer_org_id = 'corg' AND app_id = '' AND priced_cache_tokens = 4"#, 0.125)]
+    #[case::daily_counters(r#"SELECT (api_requests + successful_requests + cache_read_input_tokens + total_response_time_ms)::float8 FROM "LiteLLM_DailyUserSpend" WHERE user_id = 'charged-user'"#, 1006.0)]
+    #[case::model_usage(r#"SELECT (request_count + prompt_tokens + completion_tokens)::float8 FROM "LiteLLM_DailyModelUsage" WHERE model_group = 'gpt-group' AND task_type = 'uncategorized'"#, 4.0)]
+    #[case::guardrail_units(r#"SELECT units::float8 + cost FROM "LiteLLM_DailyGuardrailUsageUnits" WHERE guardrail_id = 'charged-guardrail' AND usage_unit = 'units' AND untracked_units = 0"#, 3.25)]
+    #[case::budget_window(r#"SELECT spend FROM "LiteLLM_BudgetWindowSpend" WHERE entity_type = 'key' AND entity_id = 'hashed' AND window_start = '2026-11-02 00:00:00'"#, 0.5)]
+    #[case::no_delivery(
+        r#"SELECT COUNT(*)::float8 FROM "LiteLLM_SpendLogDelivery" WHERE request_id = 'charged'"#,
+        0.0
+    )]
+    #[case::log(
+        r#"SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id = 'charged'"#,
+        0.5
+    )]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_charge_is_applied_with_its_log_and_leaves_no_delivery(
+        #[case] stored: &'static str,
+        #[case] expected: f64,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_charged_owners(&mut tx).await?;
+        let log = row("charged");
+        let writes = [ChargedWrite {
+            log: Some(&log),
+            charge: charge("charged"),
+        }];
+        assert_eq!(
+            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            1
+        );
+        assert_eq!(stored_number(&mut *tx, stored).await?, Some(expected));
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::logged_twice(true, 0, 0.5)]
+    #[case::kept_no_log(false, 1, 1.0)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_replayed_write_charges_a_logged_request_once(
+        #[case] logged: bool,
+        #[case] replay_wrote: usize,
+        #[case] key_spend: f64,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_charged_owners(&mut tx).await?;
+        let log = row("charged");
+        let writes = [ChargedWrite {
+            log: logged.then_some(&log),
+            charge: charge("charged"),
+        }];
+        write_charges(&mut OneTransaction(&mut tx), &writes).await?;
+        assert_eq!(
+            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            replay_wrote
+        );
+        assert_eq!(stored_number(&mut *tx, KEY_SPEND).await?, Some(key_spend));
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn requests_in_one_write_are_summed_and_a_repeated_request_id_counts_once(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_charged_owners(&mut tx).await?;
+        let (first, second) = (row("charged"), row("charged-too"));
+        let writes = [
+            ChargedWrite {
+                log: Some(&first),
+                charge: charge("charged"),
+            },
+            ChargedWrite {
+                log: Some(&second),
+                charge: charge("charged-too"),
+            },
+            ChargedWrite {
+                log: Some(&first),
+                charge: charge("charged"),
+            },
+            ChargedWrite {
+                log: Some(&second),
+                charge: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            2
+        );
+        assert_eq!(stored_number(&mut *tx, KEY_SPEND).await?, Some(1.0));
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    const WINDOW: &str = r#"SELECT spend FROM "LiteLLM_BudgetWindowSpend" WHERE entity_type = 'key' AND entity_id = 'hashed' AND window_duration = '1d'"#;
+
+    #[rstest]
+    #[case::same_window_adds("2026-11-02 00:00:00", 2.5)]
+    #[case::later_window_keeps_the_late_request("2026-11-03 00:00:00", 2.5)]
+    #[case::earlier_window_rolls_forward("2026-11-01 00:00:00", 0.5)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_stored_budget_window_gains_the_charge_or_rolls_to_its_window(
+        #[case] stored_start: &str,
+        #[case] expected: f64,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            r#"INSERT INTO "LiteLLM_BudgetWindowSpend" (entity_type, entity_id, window_duration, window_start, spend, updated_at)
+               VALUES ('key', 'hashed', '1d', $1, 2.0, NOW())"#,
+        )
+        .bind(at(stored_start))
+        .execute(&mut *tx)
+        .await?;
+        let log = row("charged");
+        let writes = [ChargedWrite {
+            log: Some(&log),
+            charge: charge("charged"),
+        }];
+        write_charges(&mut OneTransaction(&mut tx), &writes).await?;
+        assert_eq!(stored_number(&mut *tx, WINDOW).await?, Some(expected));
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    /// A window with no row starts from what the key already logged in it: the earlier request,
+    /// and not this write's own log, which the charge adds.
+    #[rstest]
+    #[case::log_kept(true)]
+    #[case::log_not_kept(false)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_new_budget_window_starts_from_the_spend_already_logged_in_it(
+        #[case] logged: bool,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        let earlier = SpendLogRecord {
+            start_time: at("2026-11-02 08:00:00"),
+            ..row("earlier")
+        };
+        queries::insert_spend_log_rows(&mut *tx, json_text(&[&earlier])?).await?;
+        let log = row("charged");
+        let writes = [ChargedWrite {
+            log: logged.then_some(&log),
+            charge: charge("charged"),
+        }];
+        write_charges(&mut OneTransaction(&mut tx), &writes).await?;
+        assert_eq!(stored_number(&mut *tx, WINDOW).await?, Some(1.0));
+        tx.rollback().await?;
         Ok(())
     }
 }

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_TeamMembership\" (user_id, team_id, spend, total_spend)\nSELECT member.user_id, member.team_id, member.spend, member.spend\nFROM jsonb_to_recordset($1::jsonb) AS member(user_id text, team_id text, spend float8)\nWHERE EXISTS (\n    SELECT 1 FROM \"LiteLLM_TeamTable\" t\n    WHERE t.team_id = member.team_id\n      AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', member.user_id))\n)\n   OR EXISTS (\n    SELECT 1 FROM \"LiteLLM_TeamMembership\" m\n    WHERE m.user_id = member.user_id AND m.team_id = member.team_id\n)\nON CONFLICT (user_id, team_id) DO UPDATE\nSET spend = \"LiteLLM_TeamMembership\".spend + EXCLUDED.spend,\n    total_spend = GREATEST(\"LiteLLM_TeamMembership\".total_spend, \"LiteLLM_TeamMembership\".spend) + EXCLUDED.total_spend\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3c772f4e703097b6b6db95c9691d836497f45022890aa2ef7a3fafb2b44bdac4"
+}

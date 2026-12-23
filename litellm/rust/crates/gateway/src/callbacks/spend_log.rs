@@ -5,7 +5,8 @@
 //! The Python proxy's spend log monitor decides when the writer flushes, so the gateway runs its
 //! own: a pass every batch write interval and its jitter, or at once when a row asks for
 //! it, and a last drain at shutdown. A pass that fails keeps its rows at the head of the queue for
-//! the next one, unless `Delivery` parks it in the Redis transaction buffer as Python does.
+//! the next one, unless `Delivery` parks its deliveries in the Redis transaction buffer as Python
+//! does.
 
 use std::{
     sync::{Arc, Weak},
@@ -21,7 +22,7 @@ use litellm_redis_store::{Remote, auth_cache::AuthCache, spend_counters::SpendCo
 use litellm_repositories::{Database, SpendLogRepository};
 use litellm_spend_log_writer::{
     SpendLogWriter, WriterSettings,
-    ledger::{LedgerStore, PgLedgerStore, SpendLogFlusher},
+    ledger::{Charges, LedgerStore, PgLedgerStore, SpendLogFlusher},
 };
 use rand::Rng;
 use tokio::sync::Notify;
@@ -67,52 +68,67 @@ fn settings(environment: &Environment) -> WriterSettings {
     }
 }
 
-/// Where a pass of queued rows goes, fixed when the writer starts: the row and its delivery go to
-/// Postgres, and a failed pass is parked in `park` for a Python pod to write, or stays queued
-/// without one.
+/// Where a pass of queued rows goes, fixed when the writer starts. Each row goes to Postgres
+/// with its charge, which is applied in the same transaction or, on the ledger, stored as a
+/// delivery. A failed ledger pass is parked in `buffer` for a Python pod to write. Any other
+/// failed pass stays queued, since only the gateway applies the charges it holds.
 struct Delivery {
-    park: Option<TransactionBuffer>,
+    charges: Charges,
+    buffer: Option<TransactionBuffer>,
     keep_logs: bool,
 }
 
 impl Default for Delivery {
     fn default() -> Self {
         Self {
-            park: None,
+            charges: Charges::Applied,
+            buffer: None,
             keep_logs: true,
         }
     }
 }
 
 impl Delivery {
-    /// The delivery that serves `asked`, or the default when the gateway has none for it:
-    /// legacy accounting, which only Python carries out, buffered settings with no Redis
-    /// `buffer`, and unbuffered ones that turn the logs off. [`Delivery::settings`] then differs
-    /// from `asked`, which `admit` reads.
+    /// The delivery that serves `asked`, or the unbuffered one that keeps the logs when the
+    /// gateway has none for it: buffered settings with no Redis `buffer`, and unbuffered ones
+    /// that turn the logs off. [`Delivery::settings`] then differs from `asked`, which `admit`
+    /// reads.
     fn serving(asked: SpendSettings, buffer: Option<TransactionBuffer>) -> Self {
-        match (asked, buffer) {
-            (
-                SpendSettings {
-                    accounting: AccountingMode::Ledger,
-                    buffered: true,
-                    keep_logs,
-                },
-                Some(buffer),
-            ) => Self {
-                park: Some(buffer),
-                keep_logs,
+        let charges = match asked.accounting {
+            AccountingMode::Ledger => Charges::Delivered,
+            AccountingMode::Direct => Charges::Applied,
+        };
+        match (asked.buffered, buffer) {
+            (true, Some(buffer)) => Self {
+                charges,
+                buffer: Some(buffer),
+                keep_logs: asked.keep_logs,
             },
-            _ => Self::default(),
+            _ => Self {
+                charges,
+                ..Self::default()
+            },
         }
     }
 
     /// The spend settings this delivery carries out.
     fn settings(&self) -> SpendSettings {
         SpendSettings {
-            accounting: AccountingMode::Ledger,
-            buffered: self.park.is_some(),
+            accounting: match self.charges {
+                Charges::Delivered => AccountingMode::Ledger,
+                Charges::Applied => AccountingMode::Direct,
+            },
+            buffered: self.buffer.is_some(),
             keep_logs: self.keep_logs,
         }
+    }
+
+    /// Where a failed pass is parked: the Redis buffer, when the charges are deliveries a Python
+    /// pod can write.
+    fn park(&self) -> Option<&TransactionBuffer> {
+        self.buffer
+            .as_ref()
+            .filter(|_| self.charges == Charges::Delivered)
     }
 }
 
@@ -151,10 +167,6 @@ impl SpendLog {
         asked: SpendSettings,
     ) -> Self {
         let settings = settings(environment);
-        let store = PgLedgerStore::new(
-            SpendLogRepository::new(database.clone()),
-            settings.transaction_timeout,
-        );
         let delivery = Delivery::serving(
             asked,
             redis.transaction_buffer.clone().map(|client| {
@@ -172,6 +184,11 @@ impl SpendLog {
                 )
             }),
         );
+        let store = PgLedgerStore::new(
+            SpendLogRepository::new(database.clone()),
+            settings.transaction_timeout,
+        )
+        .with_charges(delivery.charges);
         let logs = SpendLogs::flushed(store, settings, batch_write_at, delivery);
         let counters = SpendCounters::new(redis.coordination.clone().map(|client| Remote {
             client,
@@ -206,7 +223,7 @@ impl SpendLog {
 
     /// The Redis lists a buffered delivery appends to, which the request counters share.
     pub(crate) fn buffered(&self) -> Option<TransactionBuffer> {
-        self.logs.delivery.park.clone()
+        self.logs.delivery.buffer.clone()
     }
 
     /// The spend counters the callback charges, which a spend reset another pod announces is
@@ -262,7 +279,7 @@ impl<S: LedgerStore + 'static> SpendLogs<S> {
     /// Delivers what is queued until the queue is empty or a delivery fails. A failed ledger
     /// batch is parked in Redis, or stays queued without a buffer to park it in.
     async fn flush(&self) {
-        let Delivery { park, keep_logs } = &self.delivery;
+        let (park, keep_logs) = (self.delivery.park(), &self.delivery.keep_logs);
         while !self.writer.is_empty() {
             let Err(failure) =
                 Box::pin(
@@ -364,6 +381,40 @@ mod tests {
             self.0.written.fetch_add(writes.len(), Ordering::SeqCst);
             Ok(writes.len())
         }
+    }
+
+    fn unbuffered(accounting: AccountingMode, keep_logs: bool) -> SpendSettings {
+        SpendSettings {
+            accounting,
+            buffered: false,
+            keep_logs,
+        }
+    }
+
+    #[rstest]
+    #[case::direct(
+        unbuffered(AccountingMode::Direct, true),
+        unbuffered(AccountingMode::Direct, true)
+    )]
+    #[case::ledger(
+        unbuffered(AccountingMode::Ledger, true),
+        unbuffered(AccountingMode::Ledger, true)
+    )]
+    #[case::logs_turned_off(
+        unbuffered(AccountingMode::Direct, false),
+        unbuffered(AccountingMode::Direct, true)
+    )]
+    #[case::buffered_with_no_redis(
+        SpendSettings { buffered: true, ..unbuffered(AccountingMode::Ledger, false) },
+        unbuffered(AccountingMode::Ledger, true)
+    )]
+    fn an_unbuffered_delivery_charges_as_asked_and_keeps_the_logs(
+        #[case] asked: SpendSettings,
+        #[case] carried_out: SpendSettings,
+    ) {
+        let delivery = Delivery::serving(asked, None);
+        assert_eq!(delivery.settings(), carried_out);
+        assert!(delivery.park().is_none());
     }
 
     fn row(request_id: &str) -> QueuedSpendLog {
