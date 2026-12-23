@@ -22,20 +22,20 @@ use crate::usage::{Characters, DurationMeter, Images, Search, Tokens, Usage, Web
 )]
 pub enum PriceQuery {
     Tokens(Box<TokensQuery>),
-    Image(Header),
-    Speech(Header),
-    Transcription(Header),
-    Ocr(Header),
-    Rerank(Header),
-    Search(Header),
+    Image(Box<crate::image::ImageQuery>),
+    Speech(Box<crate::speech::SpeechQuery>),
+    Transcription(Box<crate::transcription::TranscriptionQuery>),
+    Ocr(Box<crate::ocr::OcrQuery>),
+    Rerank(Box<crate::rerank::RerankQuery>),
+    Search(Box<crate::search::SearchQuery>),
     VectorStoreSearch(Header),
-    Video(Header),
+    Video(Box<crate::video::VideoQuery>),
     /// Realtime, Live and Responses websocket sessions
     Session(Header),
     BatchLine(Header),
-    Guardrail(Header),
-    A2a(Header),
-    Mcp(Header),
+    Guardrail(Box<crate::guardrail::GuardrailQuery>),
+    A2a(Box<crate::tools::A2aQuery>),
+    Mcp(Box<crate::tools::McpQuery>),
 }
 
 /// The kind of a query, named in `Unpriced::NotPorted`

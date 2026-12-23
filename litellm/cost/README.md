@@ -105,4 +105,6 @@ The rerank, speech, and transcription routes read their billed units off the res
 | `shared/` | code more than one route uses, such as model resolution, the candidate loop, usage parsing, the Rust bridge, and the cost breakdown |
 | `billing/` | clients that fetch daily cost from OpenAI, Azure, and AWS billing APIs. They are not part of the request path |
 
+The Rust crate at `litellm/rust/crates/cost` also holds ports of the OCR, search, rerank, speech, transcription, image, video, guardrail, A2A, and MCP rules, plus `cost_route`. Nothing in this folder calls them yet, so Python still prices every one of those calls.
+
 Unit tests live under `tests/unit/cost/`, and the suites that check billed spend through a live gateway live under `tests/integration/cost_calculation/`.

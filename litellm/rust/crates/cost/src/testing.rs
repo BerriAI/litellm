@@ -378,3 +378,36 @@ pub(crate) fn tokens_query(provider: Provider, model: &str, usage: TokenUsage) -
         requested_model: None,
     }
 }
+
+/// A catalog-priced header over `candidates` with no adjustments
+pub(crate) fn header(candidates: Vec<Candidate>) -> crate::query::Header {
+    crate::query::Header {
+        candidates,
+        source: crate::query::PriceSource::Catalog,
+        basis: basis(),
+        adjustments: crate::query::AdjustmentPolicy::None,
+        reported: None,
+    }
+}
+
+/// A row with these standard base rates and nothing else
+pub(crate) fn unit_row(rates: &[(Meter, f64)]) -> TestRow {
+    let rates: Vec<_> = rates
+        .iter()
+        .map(|(meter, rate)| (meter.clone(), ServiceTier::Standard, BASE, *rate))
+        .collect();
+    TestRow {
+        prices: prices(&rates),
+        ..TestRow::default()
+    }
+}
+
+/// The total of a priced outcome
+pub(crate) fn total_of(outcome: crate::receipt::PriceOutcome) -> f64 {
+    match outcome {
+        crate::receipt::PriceOutcome::Priced(receipt) => receipt.total,
+        crate::receipt::PriceOutcome::Unpriced(why) => {
+            panic!("expected a priced call, got {why:?}")
+        }
+    }
+}
