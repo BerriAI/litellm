@@ -536,9 +536,10 @@ async def test_a_team_wide_enqueued_token_limit_lifts_the_per_minute_and_daily_c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rows", ("rewritten on upload", "as written"))
 @pytest.mark.parametrize("mapping", ("router model_group_alias", "the caller's team model", "nothing"))
-async def test_a_batch_for_a_latest_name_draws_on_its_cost_map_models_project_cap_only_when_nothing_maps_it_elsewhere(
-    monkeypatch: pytest.MonkeyPatch, mapping: str
+async def test_a_batch_for_a_latest_name_draws_on_its_cost_map_models_project_cap_unless_a_mapping_serves_its_rows(
+    monkeypatch: pytest.MonkeyPatch, mapping: str, rows: str
 ):
     from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
     from litellm.router import Router
@@ -555,7 +556,10 @@ async def test_a_batch_for_a_latest_name_draws_on_its_cost_map_models_project_ca
         model_list=[other_model, team_model] if mapping == "the caller's team model" else [other_model],
         model_group_alias={alias: "ours"} if mapping == "router model_group_alias" else {},
     )
-    _counted_batch(monkeypatch, row_model=alias)
+    if rows == "as written":
+        _counted_batch(monkeypatch, row_model=alias)
+    else:
+        _counted_batch(monkeypatch, row_model=elsewhere.split("/", 1)[1], serving_model=alias)
     handler: Final = _native_handler()
     handler.batch_limiter = PROXY_BatchRateLimiter(
         internal_usage_cache=handler.internal_usage_cache,
@@ -573,4 +577,4 @@ async def test_a_batch_for_a_latest_name_draws_on_its_cost_map_models_project_ca
     await _submit_batch(handler, auth, alias)
 
     on_target: Final = BatchEnqueuedTokenScope(key="project_model", value=f"{auth.project_id}:{target}", limit=1)
-    assert await _enqueued_on(handler, on_target) == (600 if mapping == "nothing" else 0)
+    assert await _enqueued_on(handler, on_target) == (600 if mapping == "nothing" or rows == "as written" else 0)
