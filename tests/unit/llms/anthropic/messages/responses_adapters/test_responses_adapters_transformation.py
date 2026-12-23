@@ -3516,6 +3516,17 @@ def test_a_search_that_came_back_without_its_sources_shows_only_the_answer(sourc
     assert "server_tool_use" not in result["usage"]
 
 
+def test_a_search_call_the_openai_sdk_cannot_parse_leaves_the_rest_of_the_reply() -> None:
+    response: Final = _make_mock_response(
+        output=[{**PYTHON_SEARCH_CALL, "status": "incomplete"}, _make_output_message(["Python 3.15.3 is the latest."])]
+    )
+
+    result: Final[Any] = _ADAPTER.translate_response(response, web_search_requested=True)
+
+    assert result["content"] == [{"type": "text", "text": "Python 3.15.3 is the latest."}]
+    assert "server_tool_use" not in result["usage"]
+
+
 def test_usage_counts_each_search_the_reply_shows() -> None:
     def search(call_id: str, status: str) -> Mapping[str, object]:
         return {
