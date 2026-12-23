@@ -1377,6 +1377,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "type": "string",
                 "enum": ["low", "medium", "high", "max", "xhigh"],
             },
+            "bedrock_converse_supports_sampling_params": {"type": "boolean"},
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
             "bedrock_supports_tool_call_streaming": {"type": "boolean"},

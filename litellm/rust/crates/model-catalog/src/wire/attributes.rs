@@ -58,6 +58,7 @@ attributes! {
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
     bedrock_converse_reasoning_signer: String,
+    bedrock_converse_supports_sampling_params: bool,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
@@ -348,6 +349,7 @@ provider_config! {
     /// A row's `bedrock_provider_config`. An absent key leaves that behavior to the row's flat field.
     BedrockProviderCostMapConfig {
         converse_reasoning_signer: String,
+        converse_supports_sampling_params: bool,
         converse_supports_strict_tools: bool,
         cost_per_second: UnitPrice,
         guardrail_cost_per_unit: BTreeMap<String, UnitPrice>,
