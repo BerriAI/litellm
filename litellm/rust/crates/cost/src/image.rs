@@ -68,6 +68,9 @@ pub struct ImageQuery {
     /// The response carries `svg_usage`, the tokens a second model spent authoring an SVG
     #[cfg_attr(feature = "serde", serde(default))]
     pub svg_authoring: bool,
+    /// The request's `steps`, which picks a Bedrock Stability 1 model's row
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub steps: Option<u64>,
 }
 
 /// The price of one image at the resolution the request names, tried as written and then in upper case
@@ -183,6 +186,33 @@ enum Rule {
     /// fal.ai: every returned image at the requested resolution's price. Billable units and the quality and size
     /// keyed rows stay in Python
     RequestedResolution,
+    /// Bedrock: every returned image at the per-image price. A Stability 1 model reads the row named for its size
+    /// and step count. The calculators never read a deployment's own prices, so those stay in Python
+    Bedrock,
+}
+
+/// The row a Bedrock image model is priced on: Titan, Stability 3, and Stable Image models by their own name, any
+/// other model as Stability 1 by `<size>/<50-steps or max-steps>/<model>`
+fn bedrock_candidate(
+    candidate: &crate::query::Candidate,
+    query: &ImageQuery,
+) -> crate::query::Candidate {
+    let model = &*candidate.model;
+    if ["amazon.titan", "sd3", "stable-image"]
+        .iter()
+        .any(|family| model.contains(family))
+    {
+        return candidate.clone();
+    }
+    let size = query.requested_size.as_deref().unwrap_or("1024-x-1024");
+    let steps = match query.steps {
+        Some(steps) if steps > 50 => "max-steps",
+        _ => "50-steps",
+    };
+    crate::query::Candidate {
+        model: format!("{size}/{steps}/{model}").into(),
+        provider: candidate.provider.clone(),
+    }
 }
 
 fn rule(header: &Header) -> Rule {
@@ -203,6 +233,7 @@ fn rule(header: &Header) -> Rule {
             "fal_ai" => Rule::RequestedResolution,
             _ => Rule::FirstListedUnit,
         },
+        Some(Provider::Bedrock) => Rule::Bedrock,
         Some(Provider::VertexAi) => Rule::GroundedTokensOrReturnedImages,
         Some(Provider::AzureAi) => Rule::TokensOrRequestedImages,
         _ => Rule::FirstListedUnit,
@@ -268,6 +299,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
     let catalog_only = matches!(
         rule,
         Rule::ResolutionTier
+            | Rule::Bedrock
             | Rule::SizeTierPerImage
             | Rule::LowQualityResolution
             | Rule::RequestedResolution
@@ -276,7 +308,22 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
     if (catalog_only && query.header.source != PriceSource::Catalog) || reported {
         return Unpriced::NotPorted(Kind::Image).into();
     }
-    metered::price_row(source, &query.header, Kind::Image, |facts, _, quote| {
+    let bedrock_header;
+    let header = if rule == Rule::Bedrock {
+        bedrock_header = Header {
+            candidates: query
+                .header
+                .candidates
+                .iter()
+                .map(|candidate| bedrock_candidate(candidate, query))
+                .collect(),
+            ..query.header.clone()
+        };
+        &bedrock_header
+    } else {
+        &query.header
+    };
+    metered::price_row(source, header, Kind::Image, |facts, _, quote| {
         let returned = Charge::completion(OUTPUT_IMAGE, Quantity::Count(query.returned_images));
         let lists_output = quote.rate(&OUTPUT_IMAGE).is_some();
         match rule {
@@ -294,6 +341,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                 };
             }
             Rule::ReturnedImages
+            | Rule::Bedrock
             | Rule::TokensOrReturnedImages
             | Rule::GroundedTokensOrReturnedImages => {
                 return Billed::Charges(lists_output.then_some(returned).into_iter().collect());
@@ -442,6 +490,7 @@ mod tests {
             edit: false,
             reports_billable_units: false,
             svg_authoring: false,
+            steps: None,
         }
     }
 
@@ -464,6 +513,7 @@ mod tests {
             edit: false,
             reports_billable_units: false,
             svg_authoring: false,
+            steps: None,
         }
     }
 

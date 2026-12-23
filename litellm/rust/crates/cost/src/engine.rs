@@ -197,9 +197,13 @@ mod parity {
                 resolution: case["resolution"].as_str().map(Into::into),
                 edit: case["edit"] == true,
                 svg_authoring: false,
+                steps: case["steps"].as_u64(),
                 reports_billable_units: case["reports_billable_units"] == true,
                 ratio: case["ratio"].as_str().map(Into::into),
-                requested_size: case["size"].as_str().map(Into::into),
+                requested_size: case["requested_size"]
+                    .as_str()
+                    .or(case["size"].as_str())
+                    .map(Into::into),
                 returned: case["returned"]
                     .as_array()
                     .into_iter()
@@ -403,7 +407,7 @@ mod parity {
                     .unwrap();
                 (
                     TestSource::with_row(key, fixture_row(&case["row"])),
-                    vec![candidate(provider, key)],
+                    vec![candidate(provider, case["model"].as_str().unwrap_or(key))],
                 )
             }
             None => (TestSource::default(), Vec::new()),
@@ -562,6 +566,18 @@ mod parity {
         "dashscope_input_images_without_a_price"
     )]
     #[case::image_dashscope_billed_input_images("image", "dashscope_billed_input_images")]
+    #[case::image_bedrock_titan_returned_images("image", "bedrock_titan_returned_images")]
+    #[case::image_bedrock_stability_3_returned_images(
+        "image",
+        "bedrock_stability_3_returned_images"
+    )]
+    #[case::image_bedrock_stable_image_no_images("image", "bedrock_stable_image_no_images")]
+    #[case::image_bedrock_stability_1_default_size_and_steps(
+        "image",
+        "bedrock_stability_1_default_size_and_steps"
+    )]
+    #[case::image_bedrock_stability_1_max_steps("image", "bedrock_stability_1_max_steps")]
+    #[case::image_bedrock_stability_1_sized_row("image", "bedrock_stability_1_sized_row")]
     #[case::chat_openai_cached_prompt("chat", "openai_cached_prompt")]
     #[case::chat_openai_plain("chat", "openai_plain")]
     #[case::chat_azure_cached_prompt("chat", "azure_cached_prompt")]

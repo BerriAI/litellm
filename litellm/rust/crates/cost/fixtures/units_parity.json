@@ -1219,7 +1219,7 @@
     "mode": "image_generation",
     "output_cost_per_image": 0.04
    },
-   "provider": "bedrock",
+   "provider": "custom_openai",
    "n": 1,
    "size": null,
    "expected": {
@@ -1236,7 +1236,7 @@
     "mode": "image_generation",
     "output_cost_per_image": 0.04
    },
-   "provider": "bedrock",
+   "provider": "custom_openai",
    "n": 4,
    "size": "512x512",
    "expected": {
@@ -5541,6 +5541,122 @@
     "prompt": 6.4815000000000005,
     "completion": 0.0,
     "total": 6.4815000000000005
+   }
+  },
+  {
+   "kind": "image",
+   "name": "bedrock_titan_returned_images",
+   "row_key": "amazon.titan-image-generator-v2:0",
+   "row": {
+    "deprecation_date": "2026-06-30",
+    "input_cost_per_image": 0.0,
+    "output_cost_per_image": 0.008,
+    "litellm_provider": "bedrock",
+    "mode": "image_generation",
+    "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-titan-image-generator-g1-v2.html"
+   },
+   "provider": "bedrock",
+   "model": "amazon.titan-image-generator-v2:0",
+   "returned_images": 3,
+   "requested_size": null,
+   "steps": null,
+   "expected": {
+    "total": 0.024
+   }
+  },
+  {
+   "kind": "image",
+   "name": "bedrock_stability_3_returned_images",
+   "row_key": "stability.sd3-large-v1:0",
+   "row": {
+    "litellm_provider": "bedrock",
+    "max_input_tokens": 77,
+    "mode": "image_generation",
+    "output_cost_per_image": 0.08
+   },
+   "provider": "bedrock",
+   "model": "stability.sd3-large-v1:0",
+   "returned_images": 2,
+   "requested_size": null,
+   "steps": null,
+   "expected": {
+    "total": 0.16
+   }
+  },
+  {
+   "kind": "image",
+   "name": "bedrock_stable_image_no_images",
+   "row_key": "stability.stable-image-ultra-v1:0",
+   "row": {
+    "litellm_provider": "bedrock",
+    "max_input_tokens": 77,
+    "mode": "image_generation",
+    "output_cost_per_image": 0.14
+   },
+   "provider": "bedrock",
+   "model": "stability.stable-image-ultra-v1:0",
+   "returned_images": 0,
+   "requested_size": null,
+   "steps": null,
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "image",
+   "name": "bedrock_stability_1_default_size_and_steps",
+   "row_key": "1024-x-1024/50-steps/stability.stable-diffusion-xl-v1",
+   "row": {
+    "litellm_provider": "bedrock",
+    "max_input_tokens": 77,
+    "mode": "image_generation",
+    "output_cost_per_image": 0.04
+   },
+   "provider": "bedrock",
+   "model": "stability.stable-diffusion-xl-v1",
+   "returned_images": 2,
+   "requested_size": null,
+   "steps": null,
+   "expected": {
+    "total": 0.08
+   }
+  },
+  {
+   "kind": "image",
+   "name": "bedrock_stability_1_max_steps",
+   "row_key": "1024-x-1024/max-steps/stability.stable-diffusion-xl-v1",
+   "row": {
+    "litellm_provider": "bedrock",
+    "max_input_tokens": 77,
+    "mode": "image_generation",
+    "output_cost_per_image": 0.08
+   },
+   "provider": "bedrock",
+   "model": "stability.stable-diffusion-xl-v1",
+   "returned_images": 2,
+   "requested_size": "1024-x-1024",
+   "steps": 75,
+   "expected": {
+    "total": 0.16
+   }
+  },
+  {
+   "kind": "image",
+   "name": "bedrock_stability_1_sized_row",
+   "row_key": "512-x-512/50-steps/stability.stable-diffusion-xl-v0",
+   "row": {
+    "litellm_provider": "bedrock",
+    "max_input_tokens": 77,
+    "mode": "image_generation",
+    "output_cost_per_image": 0.018
+   },
+   "provider": "bedrock",
+   "model": "stability.stable-diffusion-xl-v0",
+   "returned_images": 3,
+   "requested_size": "512-x-512",
+   "steps": 50,
+   "expected": {
+    "total": 0.05399999999999999
    }
   }
  ]
