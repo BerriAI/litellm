@@ -606,6 +606,9 @@ def test_session_whose_first_compressed_turn_overshot_the_trigger_drops_thinking
     assert within_headroom["messages"] == [*first["messages"], _MODEL_TURN, _SHORT_TOOL_RESULT]
     assert "replayed_thinking_dropped" not in within_headroom
     assert past_headroom["replayed_thinking_dropped"] is True
+    assert past_headroom["compression_ratio"] == round(
+        1 - past_headroom["compressed_tokens"] / past_headroom["original_tokens"], 4
+    )
     assert not _replays_any_thinking(past_headroom["messages"])
     assert past_headroom["compressed_tokens"] < token_counter(
         model="gpt-4o", messages=[*first["messages"], _MODEL_TURN, _TOOL_RESULT]
@@ -645,4 +648,40 @@ def test_a_bound_follow_up_makes_one_embedding_call_whether_it_keeps_or_drops_it
         embedding_model_params={"api_key": "sk-test"},
     )
 
+    assert route.call_count == 1
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_a_bound_follow_up_with_nothing_left_to_cut_still_makes_one_embedding_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(side_effect=_embeddings_for_each_input)
+    marked_notes: Final = {
+        "role": "user",
+        "content": [{"type": "text", "text": "Gardening notes: tomatoes need sun. " * 300, "cache_control": {"type": "ephemeral"}}],
+    }
+    messages: Final = [
+        marked_notes,
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}]},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=1000,
+        embedding_model="text-embedding-3-small",
+        embedding_model_params={"api_key": "sk-test"},
+    )
+
+    assert _replays_any_thinking(result["messages"])
     assert route.call_count == 1

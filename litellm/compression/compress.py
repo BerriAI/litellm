@@ -346,7 +346,7 @@ def _compress_around_replayed_thinking(
     produced it and the turns from it on stay verbatim. Once the session has grown past both the trigger and the
     room compression made before that block, which stays so on every later turn, every replayed thinking block is
     dropped and the whole history compressed, since each later turn's thinking was then signed after a history with
-    none. The size check scores without embeddings, so a request makes one embedding call either way.
+    none. The size checks score without embeddings, so a request makes one embedding call either way.
     """
     if _cache_marker_after(original_messages, replayed_thinking_index):
         return _keep_replayed_thinking_turns(None, original_messages, replayed_thinking_index, original_tokens, model)
@@ -357,13 +357,23 @@ def _compress_around_replayed_thinking(
     )
     drop_threshold: Final = max(compression_trigger, sized_prefix["compressed_tokens"] + compression_headroom)
     if sized_kept["compressed_tokens"] > drop_threshold:
-        without_thinking: Final = compress_history(_without_replayed_thinking(original_messages), embedding_model)
+        stripped: Final = _without_replayed_thinking(original_messages)
+        sized_without_thinking: Final = compress_history(stripped, None)
+        without_thinking: Final = (
+            sized_without_thinking
+            if embedding_model is None or not sized_without_thinking["cache"]
+            else compress_history(stripped, embedding_model)
+        )
         if without_thinking["cache"]:
             return CompressedResult(
                 messages=without_thinking["messages"],
                 original_tokens=original_tokens,
                 compressed_tokens=without_thinking["compressed_tokens"],
-                compression_ratio=without_thinking["compression_ratio"],
+                compression_ratio=(
+                    round(1 - (without_thinking["compressed_tokens"] / original_tokens), 4)
+                    if original_tokens > 0
+                    else 0.0
+                ),
                 cache=without_thinking["cache"],
                 tools=without_thinking["tools"],
                 replayed_thinking_dropped=True,
