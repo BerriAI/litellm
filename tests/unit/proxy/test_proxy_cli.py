@@ -1,5 +1,4 @@
 import asyncio
-import gc
 import importlib
 import inspect
 import json
@@ -4682,7 +4681,6 @@ def probe_logger() -> Iterator[logging.Logger]:
     logger: Final = logging.getLogger(_PROBE_LOGGER)
     yield logger
     logger.setLevel(logging.NOTSET)
-    gc.unfreeze()
 
 
 def _log_config_source(kind: str, tmp_path: Path) -> str | dict[str, object]:

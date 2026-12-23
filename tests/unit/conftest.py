@@ -289,8 +289,6 @@ def pytest_collection_finish() -> None:
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_setup() -> None:
     _allow_loopback_only()
-    if gc.get_freeze_count() == 0:
-        gc.freeze()
 
 
 def _run_coroutine_if_needed(result: object) -> None:

@@ -1,5 +1,4 @@
 import asyncio
-import gc
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -122,10 +121,7 @@ async def test_every_entry_point_hands_routes_the_peer_rust_saw(
     monkeypatch.setattr(
         proxy_app.router, "routes", [APIRoute("/__rust_forward_peer_probe", _peer_probe), *proxy_app.router.routes]
     )
-    try:
-        served: Final = import_from_string(entry_point)()
-    finally:
-        gc.unfreeze()
+    served: Final = import_from_string(entry_point)()
     transport: Final = httpx.ASGITransport(app=served, client=("127.0.0.1", 60000))
     async with httpx.AsyncClient(transport=transport, base_url="http://proxy") as client:
         response: Final = await client.get(
