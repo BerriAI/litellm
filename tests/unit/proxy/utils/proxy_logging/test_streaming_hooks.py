@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from datetime import datetime
 from typing import Any, Dict, Final, List, Literal
 from unittest.mock import AsyncMock, MagicMock
@@ -29,6 +29,8 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import (
 )
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.caching.dual_cache import DualCache
+from litellm.proxy import proxy_server
 from litellm.proxy.proxy_server import async_data_generator
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses.streaming_iterator import drain_logging_tasks
@@ -1118,8 +1120,8 @@ async def test_stream_provider_failure_is_not_attributed_to_any_guardrail(
 
 
 class _ChunkGuardrail(CustomGuardrail):
-    def __init__(self, **kwargs: Any) -> None:
-        super().__init__(**kwargs)
+    def __init__(self, guardrail_name: str, event_hook: GuardrailEventHooks, default_on: bool = False) -> None:
+        super().__init__(guardrail_name=guardrail_name, event_hook=event_hook, default_on=default_on)
         self.seen: list[str] = []
         self.response_asks = 0
 
@@ -1143,42 +1145,59 @@ class _ApplyGuardrail(CustomGuardrail):
         return inputs
 
 
+class _CountingProxyLogging(ProxyLogging):
+    def __init__(self) -> None:
+        super().__init__(user_api_key_cache=DualCache())
+        self.per_chunk_calls = 0
+
+    async def async_post_call_streaming_hook(
+        self,
+        data: dict[str, object],
+        response: object,
+        user_api_key_dict: UserAPIKeyAuth,
+        str_so_far: str | None = None,
+        chunk_callbacks: Sequence[CustomLogger] | None = None,
+    ) -> object:
+        self.per_chunk_calls += 1
+        return await super().async_post_call_streaming_hook(
+            data, response, user_api_key_dict, str_so_far, chunk_callbacks
+        )
+
+
+_KEY: Final = UserAPIKeyAuth(api_key="sk-test-1234", user_id="test-user", team_id="test-team")
+
+
 async def _words() -> AsyncIterator[object]:
     for word in ("a", "b", "c"):
         yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=word, role="assistant"))])
 
 
-async def _serve_messages(request_data: dict[str, object], user_api_key_dict: UserAPIKeyAuth) -> list[object]:
+async def _serve_messages(
+    metadata: dict[str, object], proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> list[object]:
     return [
         frame
         async for frame in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
             response=_words(),
-            user_api_key_dict=user_api_key_dict,
-            request_data=request_data,
-            proxy_logging_obj=ProxyLogging(user_api_key_cache=MagicMock()),
+            user_api_key_dict=_KEY,
+            request_data={"model": "gpt-4o-mini", "stream": True, "metadata": metadata},
+            proxy_logging_obj=proxy_logging,
             serialize_chunk=ProxyBaseLLMRequestProcessing.return_sse_chunk,
             serialize_error=lambda e: "data: error\n\n",
         )
     ]
 
 
-async def _serve_chat(request_data: dict[str, object], user_api_key_dict: UserAPIKeyAuth) -> list[object]:
-    return [frame async for frame in async_data_generator(_words(), user_api_key_dict, request_data)]
+async def _serve_chat(
+    metadata: dict[str, object], proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> list[object]:
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o-mini", "stream": True, "metadata": metadata}
+    return [frame async for frame in async_data_generator(_words(), _KEY, request_data)]
 
 
+_Server = Callable[[dict[str, object], ProxyLogging, pytest.MonkeyPatch], Awaitable[list[object]]]
 _SERVERS: Final = pytest.mark.parametrize("serve", [_serve_chat, _serve_messages], ids=["chat", "messages"])
-
-
-def _count_per_chunk_hook(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    calls: Final = [0]
-    real: Final = ProxyLogging.async_post_call_streaming_hook
-
-    async def counting(self: ProxyLogging, *args: Any, **kwargs: Any) -> object:
-        calls[0] += 1
-        return await real(self, *args, **kwargs)
-
-    monkeypatch.setattr(ProxyLogging, "async_post_call_streaming_hook", counting)
-    return calls
 
 
 @_SERVERS
@@ -1193,35 +1212,32 @@ def _count_per_chunk_hook(monkeypatch: pytest.MonkeyPatch) -> list[int]:
 )
 @pytest.mark.asyncio
 async def test_stream_keeps_fast_path_when_registered_guardrail_is_not_requested(
-    serve, guardrail, make_user_api_key_auth, monkeypatch
-):
+    serve: _Server, guardrail: CustomGuardrail, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
-    calls: Final = _count_per_chunk_hook(monkeypatch)
+    proxy_logging: Final = _CountingProxyLogging()
 
-    frames: Final = await serve({"model": "gpt-4o-mini", "stream": True, "metadata": {}}, make_user_api_key_auth())
+    frames: Final = await serve({}, proxy_logging, monkeypatch)
 
-    assert (calls[0], len([frame for frame in frames if "[DONE]" not in str(frame)])) == (0, 3)
+    assert (proxy_logging.per_chunk_calls, len([frame for frame in frames if "[DONE]" not in str(frame)])) == (0, 3)
     assert getattr(guardrail, "seen", []) == []
 
 
 @_SERVERS
 @pytest.mark.parametrize(
-    "guardrail_kwargs, metadata",
-    [
-        ({"event_hook": GuardrailEventHooks.post_call}, {"guardrails": ["chunk-post"]}),
-        ({"event_hook": GuardrailEventHooks.post_call, "default_on": True}, {}),
-    ],
+    "default_on, metadata",
+    [(False, {"guardrails": ["chunk-post"]}), (True, {})],
     ids=["requested", "default_on"],
 )
 @pytest.mark.asyncio
 async def test_per_chunk_guardrail_that_runs_sees_every_chunk_and_is_asked_once(
-    serve, guardrail_kwargs, metadata, make_user_api_key_auth, monkeypatch
-):
-    guardrail: Final = _ChunkGuardrail(guardrail_name="chunk-post", **guardrail_kwargs)
-    bystander: Final = _ChunkGuardrail(guardrail_name="other-tenant", event_hook=GuardrailEventHooks.post_call)
+    serve: _Server, default_on: bool, metadata: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guardrail: Final = _ChunkGuardrail("chunk-post", GuardrailEventHooks.post_call, default_on=default_on)
+    bystander: Final = _ChunkGuardrail("other-tenant", GuardrailEventHooks.post_call)
     monkeypatch.setattr(litellm, "callbacks", [bystander, guardrail])
 
-    await serve({"model": "gpt-4o-mini", "stream": True, "metadata": metadata}, make_user_api_key_auth())
+    await serve(metadata, _CountingProxyLogging(), monkeypatch)
 
     assert (guardrail.seen, bystander.seen, guardrail.response_asks) == (["a", "ab", "abc"], [], 1)
 
@@ -1246,7 +1262,7 @@ class _InstanceChunkLogger(CustomLogger):
 @pytest.mark.parametrize(
     "neighbour",
     [
-        _ChunkGuardrail(guardrail_name="other-tenant", event_hook=GuardrailEventHooks.post_call),
+        _ChunkGuardrail("other-tenant", GuardrailEventHooks.post_call),
         CustomGuardrail(guardrail_name="pre-only", event_hook=GuardrailEventHooks.pre_call),
         _ClassChunkLogger(),
     ],
@@ -1254,12 +1270,12 @@ class _InstanceChunkLogger(CustomLogger):
 )
 @pytest.mark.asyncio
 async def test_per_chunk_hook_set_on_the_instance_still_sees_every_chunk(
-    serve, neighbour, make_user_api_key_auth, monkeypatch
-):
+    serve: _Server, neighbour: CustomLogger, monkeypatch: pytest.MonkeyPatch
+) -> None:
     logger: Final = _InstanceChunkLogger()
     monkeypatch.setattr(litellm, "callbacks", [neighbour, logger])
 
-    await serve({"model": "gpt-4o-mini", "stream": True, "metadata": {}}, make_user_api_key_auth())
+    await serve({}, _CountingProxyLogging(), monkeypatch)
 
     assert logger.seen == ["a", "ab", "abc"]
 
@@ -1267,19 +1283,19 @@ async def test_per_chunk_hook_set_on_the_instance_still_sees_every_chunk(
 @_SERVERS
 @pytest.mark.asyncio
 async def test_per_chunk_hook_set_on_the_instance_after_a_stream_sees_the_next_stream(
-    serve, make_user_api_key_auth, monkeypatch
-):
+    serve: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
     logger: Final = _ClassChunkLogger()
     monkeypatch.setattr(litellm, "callbacks", [CustomGuardrail(guardrail_name="pre-only"), logger])
-    await serve({"model": "gpt-4o-mini", "stream": True, "metadata": {}}, make_user_api_key_auth())
+    await serve({}, _CountingProxyLogging(), monkeypatch)
     seen: Final[list[str]] = []
 
     async def see(user_api_key_dict: UserAPIKeyAuth, response: str) -> object:
         seen.append(response)
         return None
 
-    monkeypatch.setattr(logger, "async_post_call_streaming_hook", see)
-    await serve({"model": "gpt-4o-mini", "stream": True, "metadata": {}}, make_user_api_key_auth())
+    logger.async_post_call_streaming_hook = see
+    await serve({}, _CountingProxyLogging(), monkeypatch)
 
     assert seen == ["a", "ab", "abc"]
 
@@ -1287,12 +1303,12 @@ async def test_per_chunk_hook_set_on_the_instance_after_a_stream_sees_the_next_s
 @_SERVERS
 @pytest.mark.asyncio
 async def test_stream_keeps_fast_path_when_only_an_instance_set_hook_is_registered(
-    serve, make_user_api_key_auth, monkeypatch
-):
+    serve: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
     logger: Final = _InstanceChunkLogger()
     monkeypatch.setattr(litellm, "callbacks", [logger])
-    calls: Final = _count_per_chunk_hook(monkeypatch)
+    proxy_logging: Final = _CountingProxyLogging()
 
-    await serve({"model": "gpt-4o-mini", "stream": True, "metadata": {}}, make_user_api_key_auth())
+    await serve({}, proxy_logging, monkeypatch)
 
-    assert (calls[0], logger.seen) == (0, [])
+    assert (proxy_logging.per_chunk_calls, logger.seen) == (0, [])
