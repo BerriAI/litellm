@@ -16,10 +16,14 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
 )
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
-from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
+from litellm.llms.anthropic.common_utils import (
+    claude_code_billing_header_text,
+    system_without_claude_code_billing_header,
+)
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part
 from litellm.llms.anthropic.messages.deferred_tools import is_deferred, routed_deferred_tools_mode
 from litellm.llms.anthropic.messages.utils import (
@@ -39,6 +43,7 @@ from litellm.llms.anthropic.messages.utils import (
     openai_strict_json_schema,
     prompt_cache_key_from_user_id,
     reasoning_off_level,
+    reject_malformed_anthropic_tool_choice,
     thinking_off_switch,
     unset_reasoning_effort,
 )
@@ -286,7 +291,24 @@ def target_keeps_claude_code_billing_header(
     names_no_model: Final = is_bedrock_application_inference_profile_arn(model)
     if names_no_model and base_model is None:
         return True
-    return get_bedrock_base_model(bedrock_capability_model(model, base_model)).startswith("anthropic.claude")
+    capability_model: Final = get_bedrock_base_model(bedrock_capability_model(model, base_model))
+    return capability_model.startswith("anthropic.claude") or (
+        names_no_model and _cost_map_lists_as_anthropic(capability_model)
+    )
+
+
+def _cost_map_lists_as_anthropic(base_model: str) -> bool:
+    entry: Final = GetModelCostMap.loaded_model_cost_map().get(base_model.removeprefix("anthropic/"))
+    return entry is not None and entry.get("litellm_provider") == "anthropic"
+
+
+def _billing_header_as_own_block(system: str, *, only_claude_code_fields: bool) -> str | Sequence[object]:
+    """Bedrock drops a whole text block that starts with the billing header, so the instructions need their own."""
+    header: Final = claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields)
+    instructions: Final = system.partition("\n")[2]
+    if header is None or not instructions:
+        return system
+    return [{"type": "text", "text": header}, {"type": "text", "text": instructions}]
 
 
 def _system_sent_to_target(
@@ -299,7 +321,9 @@ def _system_sent_to_target(
 ) -> str | Sequence[object] | None:
     if not target_keeps_claude_code_billing_header(model, custom_llm_provider, base_model):
         return system_without_claude_code_billing_header(system, only_claude_code_fields=only_claude_code_fields)
-    return system if isinstance(system, str) else as_object_list(system)
+    if isinstance(system, str):
+        return _billing_header_as_own_block(system, only_claude_code_fields=only_claude_code_fields)
+    return as_object_list(system)
 
 
 def target_supports_mid_conversation_system(model: str | None, custom_llm_provider: str | None) -> bool:
@@ -1014,20 +1038,19 @@ class LiteLLMAnthropicMessagesAdapter:
     def translate_anthropic_tool_choice_to_openai(
         self, tool_choice: AnthropicMessagesToolChoice
     ) -> ChatCompletionToolChoiceValues:
-        if tool_choice["type"] == "any":
-            return "required"
-        elif tool_choice["type"] == "auto":
-            return "auto"
-        elif tool_choice["type"] == "tool":
-            # Truncate tool name if it exceeds OpenAI's 64-char limit
-            original_name: Final = tool_choice.get("name", "")
-            truncated_name: Final = truncate_tool_name(original_name)
-            tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
-            return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
-        elif tool_choice["type"] == "none":
-            return "none"
-        else:
-            raise ValueError(f"Incompatible tool choice param submitted - {tool_choice}")
+        reject_malformed_anthropic_tool_choice(tool_choice)
+        match tool_choice["type"]:
+            case "any":
+                return "required"
+            case "auto":
+                return "auto"
+            case "tool":
+                # Truncate tool name if it exceeds OpenAI's 64-char limit
+                truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
+                tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
+                return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
+            case "none":
+                return "none"
 
     def translate_anthropic_tools_to_openai(
         self, tools: list[AllAnthropicToolsValues], model: str | None = None, keeps_deferral: bool = False

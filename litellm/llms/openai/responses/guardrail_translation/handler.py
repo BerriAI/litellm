@@ -75,7 +75,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     OpenAiResponsesToChatCompletionStreamIterator,
     tool_call_dict_from_output_item,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -96,6 +96,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_field,
     stream_item_fingerprint,
     stream_item_items,
+    tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
     with_web_search_call_arguments,
 )
@@ -577,7 +578,42 @@ def _scanned_tool_call_item(item: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _is_tool_call_input_item(item: object) -> bool:
-    return isinstance(item, Mapping) and item.get("type") in _TOOL_CALL_ITEM_TYPES
+    return isinstance(item, Mapping) and item.get("type") in _OUTPUT_TOOL_CALL_ITEM_TYPES
+
+
+def _unique_keys_object(pairs: Sequence[tuple[str, object]]) -> Mapping[str, object]:
+    """A decoded JSON object, refusing one that repeats a key."""
+    keys: Final = tuple(key for key, _ in pairs)
+    if len(set(keys)) != len(keys):
+        raise ValueError
+    return dict(pairs)
+
+
+def _sent_arguments_object(sent: object) -> Mapping[str, object] | None:
+    """Sent tool-call arguments as an object, or None when they are not one JSON object with unique keys."""
+    if not isinstance(sent, str):
+        return as_str_mapping(sent)
+    try:
+        return as_str_mapping(json.loads(sent, object_pairs_hook=_unique_keys_object))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _returned_arguments_text(returned: object, sent: object) -> object:
+    """A guardrail's tool-call arguments answer, with an object written as JSON text, or the sent value when equal to it."""
+    returned_object: Final = as_str_mapping(returned)
+    if returned_object is None:
+        return returned
+    sent_object: Final = _sent_arguments_object(sent)
+    try:
+        unchanged: Final = returned_object == sent_object
+        text: Final = "" if unchanged else json.dumps(returned_object, ensure_ascii=False)
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(returned_object)
+    except (TypeError, ValueError, RecursionError):
+        return returned
+    return sent if unchanged else text
 
 
 def _write_back_history_tool_calls(
@@ -585,15 +621,27 @@ def _write_back_history_tool_calls(
     sent_tool_calls: Sequence[ChatCompletionToolCallChunk],
     returned_tool_calls: Sequence[object] | None,
     guardrail_name: str | None,
+    *,
+    strict: bool,
 ) -> None:
+    """Write a guardrail's tool-call answer back to the input items.
+
+    An answer that cannot be applied fails the request when ``strict``; otherwise it is
+    ignored and the call is sent as it was, as the chat path does.
+    """
     if returned_tool_calls is None:
         return
     if len(returned_tool_calls) != len(sent_tool_calls):
-        raise unappliable_request_rewrite(guardrail_name)
+        if strict:
+            raise unappliable_request_rewrite(guardrail_name)
+        return
     rewrites: Final = (
         (
             item,
-            stream_item_field(stream_item_field(returned, "function"), "arguments"),
+            _returned_arguments_text(
+                stream_item_field(stream_item_field(returned, "function"), "arguments"),
+                sent["function"].get("arguments"),
+            ),
             sent["function"].get("arguments"),
         )
         for (_, item), sent, returned in zip(history_tool_call_items, sent_tool_calls, returned_tool_calls, strict=True)
@@ -602,8 +650,17 @@ def _write_back_history_tool_calls(
         if returned_arguments == sent_arguments:
             continue
         if not isinstance(item, dict) or not isinstance(returned_arguments, str):
-            raise unappliable_request_rewrite(guardrail_name)
-        item[_TOOL_CALL_PAYLOAD_FIELDS[str(item.get("type"))]] = returned_arguments
+            if strict:
+                raise unappliable_request_rewrite(guardrail_name)
+            continue
+        if item.get("type") != _TOOL_SEARCH_CALL_TYPE:
+            item[_TOOL_CALL_PAYLOAD_FIELDS[str(item.get("type"))]] = returned_arguments
+            continue
+        try:
+            item["arguments"] = json.loads(returned_arguments)
+        except json.JSONDecodeError:
+            if strict:
+                raise unappliable_request_rewrite(guardrail_name) from None
 
 
 def _scanned_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:
@@ -1434,12 +1491,12 @@ class OpenAIResponsesHandler(BaseTranslation):
         )
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
-            if effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply) and not isinstance(input_data, str)
+            if tool_calls_in_guardrail_scope(guardrail_to_apply) and not isinstance(input_data, str)
             else ()
         )
         history_tool_calls: Final = [_scanned_tool_call(item, item_idx) for item_idx, item in history_tool_call_items]
         if history_tool_calls:
-            extracted.inputs["tool_calls"] = history_tool_calls
+            extracted.inputs["tool_calls"] = copy.deepcopy(history_tool_calls)
         if not extracted.inputs.get("texts") and not extracted.inputs.get("tool_calls"):
             return data
         if scoped_structured_messages:
@@ -1480,6 +1537,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                 history_tool_calls,
                 guardrailed_inputs.get("tool_calls") if history_tool_calls else None,
                 guardrail_to_apply.guardrail_name,
+                strict=effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply),
             )
         verbose_proxy_logger.debug("OpenAI Responses API: Processed input messages: %s", data.get("input"))
         return data

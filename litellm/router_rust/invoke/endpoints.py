@@ -1802,9 +1802,10 @@ def _silent_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutabl
     """`_get_silent_experiment_kwargs`."""
     from litellm.litellm_core_utils.core_helpers import (
         safe_deep_copy,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+        with_parent_otel_span_hidden,
     )
 
-    silent: Final = safe_deep_copy(dict(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    silent: Final = safe_deep_copy(with_parent_otel_span_hidden(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     original_metadata: Final = kwargs.get("metadata")
     if original_metadata is not None and silent.get("metadata") is original_metadata:  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
         silent["metadata"] = dict(original_metadata)  # pyright: ignore[reportArgumentType, reportCallIssue]  # the request's metadata dict
@@ -2158,14 +2159,34 @@ class RustEndpoints:
         if name in _CONTAINER_ENDPOINTS:
             return await self._containers(plan, custom_llm_provider, kwargs)
         if name in _RESPONSE_ID_ENDPOINTS:
+            from litellm.exceptions import BadRequestError, NotFoundError
             from litellm.responses.utils import ResponsesAPIRequestUtils
+            from litellm.types.router import RouterErrors
 
             model_id: Final = ResponsesAPIRequestUtils.get_model_id_from_response_id(kwargs.get("response_id"))  # pyright: ignore[reportArgumentType]  # any id the caller sends
             if model_id is not None:
                 kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
                     "model"
                 ] = model_id
-            return await self._ageneric(plan, kwargs)
+            try:
+                return await self._ageneric(plan, kwargs)
+            except BadRequestError as error:
+                response_id: Final = kwargs.get("response_id")
+                refused_for_no_model: Final = (
+                    kwargs.get("model") is None
+                    and not error.llm_provider
+                    and error.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}")
+                )
+                if name == "acompact_responses" or response_id is None or not refused_for_no_model:
+                    raise
+                raise NotFoundError(
+                    message=(
+                        f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
+                        "so it was not sent to a provider"
+                    ),
+                    model=None,
+                    llm_provider=custom_llm_provider,
+                ) from error
         if name in _VECTOR_STORE_ENDPOINTS:
             return await self._vector_stores(name, plan, custom_llm_provider, kwargs)
         if name in _INTERACTION_ENDPOINTS or name == "create_interaction":

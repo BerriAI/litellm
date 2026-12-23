@@ -13,7 +13,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from types import EllipsisType, SimpleNamespace
+from types import EllipsisType, MappingProxyType, SimpleNamespace
 from typing import Any, Dict, Final, Literal, Optional, TypeVar, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8739,9 +8739,6 @@ class TestMCPServerManager:
                 False, None, None, {"models": ["MCP: docs-search"]}, False, True, id="policy-scoped-to-a-prefixed-tool"
             ),
             pytest.param(
-                False, None, None, {"models": ["MCP: search"]}, False, True, id="policy-scoped-to-a-bare-tool"
-            ),
-            pytest.param(
                 False,
                 None,
                 None,
@@ -8913,6 +8910,10 @@ class TestMCPServerManager:
                 "docs", {"models": ["MCP: docs-prod-*"]}, {}, False, id="wildcard-over-a-longer-prefixed-servers-tools"
             ),
             pytest.param("docs", {"models": ["MCP: wiki-*"]}, {}, False, id="wildcard-over-another-servers-tools"),
+            pytest.param("docs", {"models": ["MCP: search"]}, {}, False, id="tool-name-with-no-server-prefix"),
+            pytest.param("docs", {"models": ["MCP: gone-search"]}, {}, False, id="tool-of-a-deleted-server"),
+            pytest.param("docs", {"models": ["MCP: Docs-search"]}, {}, False, id="tool-of-a-wrong-case-server-name"),
+            pytest.param("docs", {"models": ["MCP: gone-*"]}, {}, False, id="wildcard-over-an-unregistered-server"),
             pytest.param(
                 "docs-prod", {"models": ["MCP: docs-search"]}, {}, False, id="exact-tool-of-the-shorter-prefixed-server"
             ),
@@ -9001,6 +9002,47 @@ class TestMCPServerManager:
 
         upstream_headers: Final = manager.create_mcp_client.await_args.kwargs["extra_headers"] or {}
         assert ("Authorization" in upstream_headers) is signed, upstream_headers.keys()
+
+    @pytest.mark.asyncio
+    async def test_listing_many_servers_resolves_tool_policy_prefixes_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
+        from litellm.proxy.mcp_server import mcp_server_manager
+        from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+        from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        manager = MCPServerManager()
+        manager.create_mcp_client = AsyncMock(return_value=_listing_client())
+        manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
+        servers: Final = {
+            name: MCPServer(
+                server_id=name, name=name, transport=MCPTransport.http, url=f"http://{name}", auth_type=MCPAuth.none
+            )
+            for name in (f"srv{index:02d}" for index in range(20))
+        }
+        registry: Final = MappingProxyType(servers)
+        monkeypatch.setattr(manager, "get_registry", lambda: registry)
+        prefix_reads: Final = MagicMock(side_effect=mcp_server_manager.iter_known_server_prefixes)
+        monkeypatch.setattr(mcp_server_manager, "iter_known_server_prefixes", prefix_reads)
+        get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["mcp-jwt-signer"]}}})
+        get_attachment_registry().load_attachments(
+            [{"policy": "sign-mcp", "teams": [f"team-{name}"], "models": [f"MCP: {name}-ping"]} for name in servers]
+        )
+        try:
+            for listed in servers.values():
+                await manager._get_tools_from_server(
+                    server=listed, user_api_key_auth=UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+                )
+        finally:
+            get_policy_registry().clear()
+            get_attachment_registry().clear()
+
+        assert prefix_reads.call_count <= 2 * len(servers), prefix_reads.call_count
 
     @pytest.mark.parametrize(
         ("signer", "static_headers"),

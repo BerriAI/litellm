@@ -47,10 +47,10 @@ def _vault(monkeypatch: pytest.MonkeyPatch, address: str) -> HashicorpSecretMana
     return HashicorpSecretManager()
 
 
-def _vault_body(value: str) -> dict[str, object]:
+def _vault_body(value: str, data_key: str = "key") -> dict[str, object]:
     return {
         "data": {
-            "data": {"key": value},
+            "data": {data_key: value},
             "metadata": {
                 "created_time": "",
                 "deletion_time": "",
@@ -752,6 +752,26 @@ async def test_public_native_cyberark_rotation_stops_after_a_failed_write(monkey
         assert "401" in response["message"]
         assert handle.sync_read_secret("OLD") == "old-value"
         assert tuple(request.method for request in server.requests) == ("POST", "GET", "POST", "POST")
+
+
+async def test_native_vault_handle_rotates_and_reads_the_field_hcp_vault_data_key_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HCP_VAULT_DATA_KEY", "api_key")
+    with recording_service() as server:
+        stored: Final = _vault_body("new-value", "api_key")
+        written: Final = {"data": {"version": 2}}
+        for body in (stored, written, stored, {}, stored):
+            server.enqueue(ResponseSpec(body=body))
+        server.expected_requests = 5
+        handle: Final = _native_handle(_vault(monkeypatch, server.base_url))
+        assert await handle.async_rotate_secret("OLD", "NEW", "new-value") == written
+        assert handle.sync_read_secret("NEW") == "new-value"
+        assert tuple(request.method for request in server.requests) == ("GET", "POST", "GET", "DELETE", "GET")
+        assert json.loads(server.requests[1].raw_body)["data"] == {
+            "api_key": "new-value",
+            "description": "Rotated from OLD",
+        }
 
 
 @pytest.mark.parametrize("description", (None, "", "purpose"))
