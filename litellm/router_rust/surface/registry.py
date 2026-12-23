@@ -184,6 +184,7 @@ _PTUMemo: TypeAlias = tuple[
 ]
 _MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _LITELLM_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_RATE_TIERS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _BACKEND_NEUTRAL_PARAMS: Final = frozenset(
     {"tpm", "rpm", "max_parallel_requests", "input_cost_per_token", "output_cost_per_token"}
 )
@@ -197,7 +198,7 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost",
     "cache_read_input_token_cost_above_200k_tokens",
 )
-_CACHE_RATE_PREFIXES: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
+_FLAT_CACHE_RATE_FIELDS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
 _TOKEN_THRESHOLD: Final = re.compile(r"_above_\d+k?_tokens")
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
@@ -328,7 +329,7 @@ def _backend_cost_entry(
 
 def _is_threshold_variant_of_set_cache_rate(field: str, model_info: Mapping[str, object]) -> bool:
     return (
-        field.startswith(_CACHE_RATE_PREFIXES)
+        field.startswith(_FLAT_CACHE_RATE_FIELDS)
         and ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field) is not None
         and model_info.get(_TOKEN_THRESHOLD.sub("", field, count=1)) is not None
     )
@@ -417,7 +418,10 @@ def _inherited_off_peak_base_rates(
     return {
         field: copy.deepcopy(value)
         for field, value in backend_entry.items()
-        if model_info.get(field) is None and value is not None and field not in superseded
+        if model_info.get(field) is None
+        and value is not None
+        and field not in superseded
+        and not _is_threshold_variant_of_set_cache_rate(field, model_info)
     }
 
 
@@ -445,6 +449,22 @@ def _inherited_base_rates_for_service_tier_only(
 
 def _is_token_rate(field: str) -> bool:
     return "token" in field and "cost" in field
+
+
+def _tiers_billing_set_cache_rates(entry: Mapping[str, object], declared: Mapping[str, object]) -> Mapping[str, object]:
+    set_cache_rates: Final = {
+        field: declared[field] for field in _FLAT_CACHE_RATE_FIELDS if declared.get(field) is not None
+    }
+    inherited_tiers: Final = None if declared.get("tiered_pricing") is not None else entry.get("tiered_pricing")
+    if not set_cache_rates or inherited_tiers is None:
+        return {}
+    superseded: Final = base_fields_replaced_by(declared)
+    return {
+        "tiered_pricing": [
+            {**{field: rate for field, rate in tier.items() if field not in superseded}, **set_cache_rates}
+            for tier in _RATE_TIERS_ADAPTER.validate_python(inherited_tiers)
+        ]
+    }
 
 
 def _inherited_unset_prices(
@@ -660,10 +680,11 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
     }
     off_peak: Final = {**tier_only, **_inherited_off_peak_base_rates(host, tier_only, rates_model, provider)}
     flat: Final = {**off_peak, **_inherited_unset_prices(host, off_peak, rates_model, provider)}
+    tier_cache: Final = {**flat, **_tiers_billing_set_cache_rates(flat, priced)}
     cached: Final = (
-        {**flat, **_inherited_cache_pricing(host, flat, rates_model, provider)}
-        if flat.get("input_cost_per_token") is not None
-        else flat
+        {**tier_cache, **_inherited_cache_pricing(host, tier_cache, rates_model, provider)}
+        if tier_cache.get("input_cost_per_token") is not None
+        else tier_cache
     )
     tiers: Final = {**cached, **_inherited_service_tier_pricing(host, cached, rates_model, provider)}
     tiered_output: Final = {**tiers, **_inherited_tiered_output_rate(host, tiers, rates_model, provider)}
@@ -679,7 +700,12 @@ def _bedrock_profile_pricing(backend_model: str, priced: Mapping[str, object]) -
     )
     if isinstance(profile_info, ModelInfoLookupMiss):
         return {}
-    return bedrock_profile_pricing(profile_info["key"], _MODEL_INFO_ADAPTER.validate_python(priced))
+    profile_pricing: Final = bedrock_profile_pricing(profile_info["key"], _MODEL_INFO_ADAPTER.validate_python(priced))
+    return {
+        field: value
+        for field, value in profile_pricing.items()
+        if not _is_threshold_variant_of_set_cache_rate(field, priced)
+    }
 
 
 def _backend_cost_map_keys(model: str, custom_llm_provider: str | None) -> tuple[str, ...]:
