@@ -422,7 +422,7 @@ def _assume_role_credentials(destination: Mapping[str, str]) -> Mapping[str, obj
     """
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 
-    credentials: Final["Credentials"] = BaseAWSLLM().get_credentials(
+    credentials: Final[Credentials] = BaseAWSLLM().get_credentials(
         aws_role_name=destination.get("s3_aws_role_name"),
         aws_session_name=destination.get("s3_aws_session_name"),
         aws_region_name=destination.get("s3_region_name"),
