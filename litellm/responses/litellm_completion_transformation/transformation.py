@@ -2983,11 +2983,11 @@ class LiteLLMCompletionResponsesConfig:
                 invalid_search: Final = _invalid_web_search_call(input_item)
                 if invalid_search is not None:
                     raise invalid_search from exc
+                replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
                 return [
                     GenericChatCompletionMessage(
                         role="assistant",
-                        content="Hosted web search: "
-                        + json.dumps(input_item, ensure_ascii=False, separators=(",", ":")),
+                        content="Hosted web search: " + replay.model_dump_json(exclude_none=True, warnings=False),
                     )
                 ]
             hosted_search_text: Final = "Hosted web search: " + search.model_dump_json(exclude_none=True)

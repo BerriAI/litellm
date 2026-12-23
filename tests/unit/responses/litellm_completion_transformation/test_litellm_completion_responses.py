@@ -6418,6 +6418,58 @@ class TestHostedWebSearchReplay:
         assert content.startswith("Hosted web search: ")
         assert json.loads(content.removeprefix("Hosted web search: ")) == item
 
+    def test_a_partial_search_replays_in_the_field_order_of_a_complete_one(self) -> None:
+        complete: Final = {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "status": "completed",
+            "action": {"type": "search", "query": "litellm release"},
+        }
+        partial: Final = {"type": "web_search_call", "id": "ws_1", "status": "completed"}
+
+        complete_text, partial_text = (
+            LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
+                input_item=item
+            )[0]["content"]
+            for item in (complete, partial)
+        )
+
+        assert isinstance(complete_text, str) and isinstance(partial_text, str)
+        complete_fields: Final = json.loads(complete_text.removeprefix("Hosted web search: "))
+        assert partial_text == "Hosted web search: " + json.dumps(
+            {key: value for key, value in complete_fields.items() if key != "action"}, separators=(",", ":")
+        )
+
+    def test_replays_a_partial_search_holding_sdk_objects_and_nulls(self) -> None:
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "action": {
+                        "type": "search",
+                        "query": "litellm release",
+                        "queries": None,
+                        "sources": [ActionSearchSource(type="url", url="https://example.com/release")],
+                    },
+                },
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: ")) == {
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "litellm release",
+                "sources": [{"type": "url", "url": "https://example.com/release"}],
+            },
+        }
+
     @pytest.mark.parametrize(
         "fields",
         (
