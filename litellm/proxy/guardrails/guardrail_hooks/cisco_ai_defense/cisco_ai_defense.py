@@ -22,7 +22,8 @@ import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from itertools import chain
+from itertools import chain, starmap
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
@@ -33,7 +34,7 @@ from typing_extensions import TypedDict, Unpack
 from litellm import DualCache
 from litellm._logging import verbose_proxy_logger
 from litellm._version import version as litellm_version
-from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_items
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -106,6 +107,17 @@ class _ScanContext:
 
     surface: str
     direction: str
+    trailing_assistant_as_prompt: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _InspectEntry:
+    """One message sent to AI Defense, with the request field and list index its text came from."""
+
+    role: str
+    content: str
+    field: str
+    index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -797,6 +809,28 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         direction: str = "input",
         response_obj: object = None,
     ) -> object:
+        scan_result: Final = await self._send_chat_inspection(
+            messages, request_data, user_api_key_dict, _ScanContext(surface="chat", direction=direction), response_obj
+        )
+        prompt_turn: Final = self._relabeled_prompt_turn(request_data) if direction == "input" else None
+        if prompt_turn is None:
+            return scan_result
+        return await self._send_chat_inspection(
+            prompt_turn,
+            request_data,
+            user_api_key_dict,
+            _ScanContext(surface="chat", direction=direction, trailing_assistant_as_prompt=True),
+            response_obj,
+        )
+
+    async def _send_chat_inspection(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        request_data: dict[str, object],
+        user_api_key_dict: UserAPIKeyAuth,
+        context: _ScanContext,
+        response_obj: object,
+    ) -> object:
         url: Final = f"{self.api_base}{self.inspect_path}"
         payload: Final = self._build_chat_payload(messages, request_data, user_api_key_dict)
         start_time: Final = datetime.now()
@@ -812,20 +846,20 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 request_data=request_data,
                 start_time=start_time,
                 surface="chat",
-                direction=direction,
+                direction=context.direction,
             )
 
         return self._finalize_inspection(
             inspect_response=inspect_response,
             request_data=request_data,
-            context=_ScanContext(surface="chat", direction=direction),
+            context=context,
             start_time=start_time,
             response_obj=response_obj,
         )
 
     def _build_chat_payload(
         self,
-        messages: list[dict[str, str]],
+        messages: Sequence[Mapping[str, str]],
         request_data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
     ) -> dict[str, object]:
@@ -834,6 +868,84 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             "metadata": self._build_metadata(request_data, user_api_key_dict),
             "config": self._build_config(),
         }
+
+    @classmethod
+    def _relabeled_prompt_turn(cls, request_data: Mapping[str, object]) -> tuple[Mapping[str, str], ...] | None:
+        entries: Final = cls._inspect_entries(request_data)
+        turn_start: Final = max(
+            (index + 1 for index, entry in enumerate(entries) if cls._is_prompt_role(entry.role)),
+            default=0,
+        )
+        scanned: Final = tuple(
+            (entry, index >= turn_start and cls._is_assistant_role(entry.role))
+            for index, entry in enumerate(entries)
+            if entry.content
+        )
+        if not any(relabeled for _, relabeled in scanned):
+            return None
+        return tuple(
+            {"role": "user" if relabeled else entry.role, "content": entry.content} for entry, relabeled in scanned
+        )
+
+    @classmethod
+    def _is_prompt_role(cls, role: object) -> bool:
+        return not (cls._is_assistant_role(role) or cls._is_instruction_role(role))
+
+    @staticmethod
+    def _is_assistant_role(role: object) -> bool:
+        return isinstance(role, str) and role.lower() == "assistant"
+
+    @classmethod
+    def _redact_trailing_assistant_turn(
+        cls, request_data: dict[str, object], sanitized_messages: Sequence[Mapping[str, object]] | None
+    ) -> bool:
+        sent: Final = tuple(entry for entry in cls._inspect_entries(request_data) if entry.content)
+        if sanitized_messages is None or len(sent) != len(sanitized_messages):
+            return False
+        masked: Final = tuple(
+            (entry, sanitized.get("content"))
+            for entry, sanitized in zip(sent, sanitized_messages, strict=True)
+            if sanitized.get("content") != entry.content
+        )
+        rewritten: Final = tuple(
+            (field, cls._with_masked_field(request_data.get(field), field, masked))
+            for field in frozenset(entry.field for entry, _ in masked)
+        )
+        if any(value is None for _, value in rewritten):
+            return False
+        request_data.update(rewritten)
+        return True
+
+    @classmethod
+    def _with_masked_field(cls, value: object, field: str, masked: Sequence[tuple[_InspectEntry, object]]) -> object:
+        masked_by_index: Final = MappingProxyType({entry.index: text for entry, text in masked if entry.field == field})
+        if None in masked_by_index:
+            whole_text: Final = masked_by_index[None]
+            return whole_text if isinstance(value, str) and isinstance(whole_text, str) else None
+        rewritten: Final = tuple(
+            cls._with_masked_text(item, masked_by_index[index]) if index in masked_by_index else item
+            for index, item in enumerate(object_items(value))
+        )
+        if any(item is None and index in masked_by_index for index, item in enumerate(rewritten)):
+            return None
+        return list(rewritten)
+
+    @classmethod
+    def _with_masked_text(cls, original: object, masked_text: object) -> Mapping[str, object] | None:
+        if (
+            not is_str_keyed_dict(original)
+            or not isinstance(masked_text, str)
+            or cls._extract_message_tool_argument_parts(original)
+        ):
+            return None
+        content: Final = original.get("content")
+        if isinstance(content, str):
+            return {**original, "content": masked_text}
+        parts: Final = object_items(content)
+        only_part: Final = parts[0] if len(parts) == 1 else None
+        if not is_str_keyed_dict(only_part) or only_part.get("type") not in cls._TEXT_PART_TYPES:
+            return None
+        return {**original, "content": [{**only_part, "text": masked_text}]}
 
     # ------------------------------------------------------------------
     # Shared HTTP / metadata helpers
@@ -1148,7 +1260,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         metadata_store: Final = request_data.setdefault("metadata", {})
         if not isinstance(metadata_store, dict):
             return
-        prefix: Final = f"cisco_ai_defense_{context.surface}_{context.direction}"
+        scan_suffix: Final = "_trailing_assistant" if context.trailing_assistant_as_prompt else ""
+        prefix: Final = f"cisco_ai_defense_{context.surface}_{context.direction}{scan_suffix}"
         metadata_store[f"{prefix}_is_safe"] = verdict.is_safe
         if verdict.action:
             metadata_store[f"{prefix}_action"] = verdict.action
@@ -1402,6 +1515,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 return self._set_mcp_tool_response_text(response_obj, verdict.sanitized_text)
             return False
         if context.surface == "chat" and context.direction == "input":
+            if context.trailing_assistant_as_prompt:
+                return self._redact_trailing_assistant_turn(request_data, verdict.sanitized_messages)
             return self._redact_chat_input(request_data, verdict.sanitized_text, verdict.sanitized_messages)
         if context.surface == "chat" and context.direction == "output":
             return self._redact_chat_output(response_obj, verdict.sanitized_text, verdict.sanitized_messages)
@@ -1910,48 +2025,44 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     # conversation history).
     _TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text", "summary_text", "reasoning_text"})
 
-    @staticmethod
-    def _extract_inspect_messages_from_request(
-        data: dict,
-    ) -> list[dict[str, str]]:
+    @classmethod
+    def _extract_inspect_messages_from_request(cls, data: Mapping[str, object]) -> list[dict[str, str]]:
         """Build {role, content} messages for the Cisco AI Defense chat API."""
-        messages: Final[list[dict[str, str]]] = []
+        messages: Final = [
+            {"role": entry.role, "content": entry.content} for entry in cls._inspect_entries(data) if entry.content
+        ]
+        if messages or data.get("prompt") is None:
+            return messages
+        prompt_text: Final = cls._normalize_message_content(data.get("prompt"))
+        return [{"role": "user", "content": prompt_text}] if prompt_text else []
 
-        instructions_text: Final = CiscoAIDefenseGuardrail._normalize_message_content(data.get("instructions"))
-        if instructions_text:
-            messages.append({"role": "system", "content": instructions_text})
+    @classmethod
+    def _inspect_entries(cls, data: Mapping[str, object]) -> tuple[_InspectEntry, ...]:
+        instructions_text: Final = cls._normalize_message_content(data.get("instructions"))
+        chat_entries: Final = tuple(
+            entry
+            for entry in starmap(cls._chat_message_entry, enumerate(object_items(data.get("messages"))))
+            if entry is not None
+        )
+        return (
+            ((_InspectEntry("system", instructions_text, "instructions"),) if instructions_text else ())
+            + chat_entries
+            + (cls._responses_input_entries(data.get("input")) if "input" in data else ())
+        )
 
-        raw_messages: Final = data.get("messages") or []
-        for message in raw_messages:
-            if not isinstance(message, dict):
-                continue
-            role = message.get("role")
-            if not role:
-                continue
-            parts: list[str] = []
-            text = CiscoAIDefenseGuardrail._normalize_message_content(message.get("content"))
-            if text:
-                parts.append(text)
-            parts.extend(CiscoAIDefenseGuardrail._extract_message_tool_argument_parts(message))
-            if parts:
-                messages.append({"role": role, "content": " ".join(parts)})
+    @classmethod
+    def _chat_message_entry(cls, index: int, message: object) -> _InspectEntry | None:
+        if not is_str_keyed_dict(message):
+            return None
+        role: Final = message.get("role")
+        if not isinstance(role, str) or not role:
+            return None
+        text: Final = cls._normalize_message_content(message.get("content"))
+        parts: Final = ((text,) if text else ()) + tuple(cls._extract_message_tool_argument_parts(message))
+        return _InspectEntry(role, " ".join(parts), "messages", index)
 
-        if "input" in data:
-            # Responses API ``input`` can be: a plain string, a list of
-            # message-shaped dicts (with role + nested content array), or
-            # a flat list of content-part dicts. Flatten properly so the
-            # scan sees every text segment, not just the top-level ones.
-            messages.extend(CiscoAIDefenseGuardrail._flatten_responses_input(data.get("input")))
-
-        if not messages and data.get("prompt") is not None:
-            prompt_text: Final = CiscoAIDefenseGuardrail._normalize_message_content(data.get("prompt"))
-            if prompt_text:
-                messages.append({"role": "user", "content": prompt_text})
-
-        return messages
-
-    @staticmethod
-    def _flatten_responses_input(input_value: object) -> list[dict[str, str]]:
+    @classmethod
+    def _responses_input_entries(cls, input_value: object) -> tuple[_InspectEntry, ...]:
         """Flatten the OpenAI Responses API ``input`` into chat-message form.
 
         Recognized shapes:
@@ -1966,26 +2077,24 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
 
         """
         if input_value is None:
-            return []
+            return ()
         if isinstance(input_value, str):
-            return [{"role": "user", "content": input_value}]
+            return (_InspectEntry("user", input_value, "input"),)
+        items: Final = object_items(input_value)
         if not isinstance(input_value, list):
-            text = str(input_value)
-            return [{"role": "user", "content": text}] if text else []
+            return (_InspectEntry("user", str(input_value), "input"),)
+        if any(is_str_keyed_dict(item) and "role" in item for item in items):
+            return tuple(
+                cls._responses_item_entry(index, item) for index, item in enumerate(items) if is_str_keyed_dict(item)
+            )
+        return (_InspectEntry("user", cls._normalize_message_content(list(items)), "input"),)
 
-        if any(isinstance(item, dict) and "role" in item for item in input_value):
-            result: Final[list[dict[str, str]]] = []
-            for item in input_value:
-                if not isinstance(item, dict):
-                    continue
-                role = item.get("role") or "user"
-                text = CiscoAIDefenseGuardrail._normalize_message_content([item])
-                if text:
-                    result.append({"role": role, "content": text})
-            return result
-
-        text = CiscoAIDefenseGuardrail._normalize_message_content(input_value)
-        return [{"role": "user", "content": text}] if text else []
+    @classmethod
+    def _responses_item_entry(cls, index: int, item: Mapping[str, object]) -> _InspectEntry:
+        role: Final = item.get("role")
+        return _InspectEntry(
+            role if isinstance(role, str) and role else "user", cls._normalize_message_content([item]), "input", index
+        )
 
     @staticmethod
     def _normalize_message_content(content: object) -> str:
