@@ -32,6 +32,7 @@ from litellm.proxy.auth.auth_utils import (
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
     carries_aws_credential_or_region,
+    carries_client_side_overrides,
     check_complete_credentials,
     check_if_request_size_is_safe,
     custom_auth_common_checks_warning,
@@ -57,6 +58,7 @@ from litellm.proxy.common_utils.http_parsing_utils import populate_request_with_
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
 from litellm.router import Router
+from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import oauth_token_exchange_litellm_params, server_owned_wif_litellm_params
 from litellm.types.workload_identity import ANTHROPIC_WIF_KWARGS_KEYS, OPENAI_WIF_KWARGS_KEYS
 
@@ -6183,6 +6185,25 @@ def test_carries_aws_credential_or_region_finds_every_field_the_body_check_rejec
 )
 def test_carries_aws_credential_or_region_ignores_bodies_without_one(body: dict[str, object]) -> None:
     assert carries_aws_credential_or_region(body) is False
+
+
+@pytest.mark.parametrize(
+    "serving_model, overrides",
+    [(None, True), ("openai/gpt-5.6", False), ("bedrock/us.anthropic.claude-haiku-5-5", True)],
+    ids=["unknown_deployment", "openai_deployment", "bedrock_deployment"],
+)
+def test_aws_fields_count_as_client_overrides_unless_the_serving_deployment_ignores_them(
+    serving_model: str | None, overrides: bool
+) -> None:
+    deployment: Final = (
+        None
+        if serving_model is None
+        else Deployment(
+            model_name="served", litellm_params=LiteLLM_Params(model=serving_model), model_info=ModelInfo(id="d")
+        )
+    )
+
+    assert carries_client_side_overrides({"aws_region_name": "eu-west-1"}, serving_deployment=deployment) is overrides
 
 
 _VERTEX_TARGET_PARAMS: Final =("vertex_location", "vertex_project", "vertex_ai_location", "vertex_ai_project")

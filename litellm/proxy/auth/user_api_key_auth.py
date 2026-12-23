@@ -456,13 +456,21 @@ async def body_check_served_models(
         proxy.user_model_view(),
         proxy.general_settings_view().get("completion_model"),
     )
-    requested: Final = (
-        *(name for name in selected if isinstance(name, str) and name),
-        *request_fallback_model_names(request_data),
-        *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
-    )
     group_alias: Final = router_settings.get("model_group_alias")
-    return tuple(dict.fromkeys(request_served_model(name, valid_token, group_alias, llm_router) for name in requested))
+    served: Final = (
+        request_served_model(name, valid_token, group_alias, llm_router)
+        for name in selected
+        if isinstance(name, str) and name
+    )
+    return tuple(
+        dict.fromkeys(
+            (
+                *served,
+                *request_fallback_model_names(request_data),
+                *request_fallback_model_names(MappingProxyType({"router_settings_override": router_settings})),
+            )
+        )
+    )
 
 
 async def _persistent_chat_budget_model(

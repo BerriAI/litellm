@@ -3629,6 +3629,24 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
         ({"aliases": {"key-alias": "no-aws"}}, "key-alias", {}, True),
         ({"router_settings": {"model_group_alias": {"key-alias": "no-aws"}}}, "key-alias", {}, True),
         ({"router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]}}, "no-aws", {}, False),
+        (
+            {
+                "aliases": {"pinned-bedrock": "no-aws"},
+                "router_settings": {"fallbacks": [{"no-aws": ["pinned-bedrock"]}]},
+            },
+            "no-aws",
+            {},
+            False,
+        ),
+        (
+            {
+                "aliases": {"no-aws-backup": "pinned-bedrock"},
+                "router_settings": {"fallbacks": [{"no-aws": ["no-aws-backup"]}]},
+            },
+            "no-aws",
+            {},
+            True,
+        ),
         ({"router_settings": {"model_group_alias": {"no-aws": "pinned-bedrock"}}}, "no-aws", {}, False),
         ({"aliases": {"key-alias": "pinned-bedrock"}}, "key-alias", {}, False),
         ({}, "no-aws", {"completion_model": "pinned-bedrock"}, False),
@@ -3639,6 +3657,8 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
         "key_alias_to_plain_group",
         "router_settings_alias_to_plain_group",
         "router_settings_fallback_to_bedrock",
+        "key_alias_does_not_rename_a_bedrock_fallback",
+        "key_alias_does_not_rename_a_plain_fallback",
         "router_settings_alias_to_bedrock",
         "key_alias_to_bedrock",
         "completion_model_bedrock",
@@ -3667,8 +3687,15 @@ async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_se
             model_list=[
                 {"model_name": "no-aws", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
                 {
+                    "model_name": "no-aws-backup",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"},
+                },
+                {
                     "model_name": "pinned-bedrock",
-                    "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+                    "litellm_params": {
+                        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                        "aws_region_name": "us-east-1",
+                    },
                 },
             ]
         ),
