@@ -19,11 +19,13 @@ from cryptography.x509.oid import NameOID
 from litellm.proxy.granian_respawn import CRASH_LOOP_WARNING, RESPAWN_ON_NOTICE, STOP_WARNING
 from tests._master_key import MASTER_KEY
 from tests._wait_helpers import wait_until
+from tests.integration._support.budget import readiness_seconds
 from tests.integration._support.database import scratch_database
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import kill_stray_process, paused, stop_child, stop_process_group
 
 WORKERS: Final = 2
+CRASH_HANDLER_SECONDS: Final = 180
 GRANIAN_EVENTS: Final = (
     "Respawning worker-",
     "Unexpected exit from worker-",
@@ -380,7 +382,7 @@ def test_granian_stops_once_replacements_exit_right_after_their_startup(tmp_path
             wait_until(
                 lambda: proxy.poll() is not None,
                 message="the proxy exiting once replacements kept exiting right after their startup",
-                timeout_s=180,
+                timeout_s=readiness_seconds(1) + CRASH_HANDLER_SECONDS,
                 interval_s=0.5,
             )
         finally:

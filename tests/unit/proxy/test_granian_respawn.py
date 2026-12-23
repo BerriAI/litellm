@@ -178,6 +178,8 @@ def test_a_replacement_that_keeps_running_after_its_startup_leaves_respawn_on() 
 
 
 NO_SUCH_PID: Final = 2**22 + 1
+DUMPING_CORE_STATUS: Final = b"Name:\tpython\nState:\tD (disk sleep)\nCoreDumping:\t1\nThreads:\t1\n"
+NOT_DUMPING_STATUS: Final = b"Name:\tpython\nState:\tS (sleeping)\nCoreDumping:\t0\nThreads:\t4\n"
 
 
 @pytest.mark.parametrize(
@@ -195,13 +197,18 @@ def test_process_is_running(pid: int, running: bool) -> None:
 @pytest.mark.parametrize(
     ("status", "running"),
     [
-        pytest.param(b"Name:\tpython\nState:\tD (disk sleep)\nCoreDumping:\t1\nThreads:\t1\n", False, id="dumping-core"),
-        pytest.param(b"Name:\tpython\nState:\tS (sleeping)\nCoreDumping:\t0\nThreads:\t4\n", True, id="not-dumping"),
-        pytest.param(b"", True, id="no-proc-status"),
+        pytest.param(DUMPING_CORE_STATUS, False, id="dumping-core"),
+        pytest.param(NOT_DUMPING_STATUS, True, id="not-dumping"),
     ],
 )
-def test_a_process_dumping_core_counts_as_exited(status: bytes, running: bool) -> None:
-    assert process_is_running(os.getpid(), lambda _pid: status) is running
+def test_a_process_dumping_core_counts_as_exited(tmp_path: Path, status: bytes, running: bool) -> None:
+    (tmp_path / str(os.getpid())).mkdir()
+    _ = (tmp_path / str(os.getpid()) / "status").write_bytes(status)
+    assert process_is_running(os.getpid(), proc=tmp_path) is running
+
+
+def test_a_process_with_no_proc_status_file_counts_as_running(tmp_path: Path) -> None:
+    assert process_is_running(os.getpid(), proc=tmp_path)
 
 
 def test_the_server_runs_without_respawn_when_the_host_has_no_temp_directory(tmp_path: Path) -> None:

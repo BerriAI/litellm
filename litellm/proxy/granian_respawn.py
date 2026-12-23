@@ -75,21 +75,22 @@ async def report_worker_failed() -> None:
         await asyncio.sleep(_POLL_SECONDS)
 
 
-def _proc_status(pid: int) -> bytes:
+def _dumping_core(pid: int, proc: Path) -> bool:
     try:
-        return Path(f"/proc/{pid}/status").read_bytes()
+        status: Final = (proc / str(pid) / "status").read_bytes()
     except OSError:
-        return b""
+        return False
+    return b"CoreDumping:\t1" in status.splitlines()
 
 
-def process_is_running(pid: int, proc_status: Callable[[int], bytes] = _proc_status) -> bool:
+def process_is_running(pid: int, proc: Path = Path("/proc")) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return b"CoreDumping:\t1" not in proc_status(pid).splitlines()
+    return not _dumping_core(pid, proc)
 
 
 def _exited_right_after_its_startup(report: Path, now_ns: int, worker_is_running: Callable[[int], bool]) -> bool:
