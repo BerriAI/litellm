@@ -1293,3 +1293,76 @@ def test_the_subscriber_reads_what_the_rust_gateway_reads(case: dict) -> None:
 @pytest.mark.parametrize("payload", _rust_gateway_fixture()["ignored"])
 def test_the_subscriber_ignores_what_the_rust_gateway_ignores(payload: str) -> None:
     assert parse_config_change(payload) is None
+
+
+class _DroppablePubSub(_QueuePubSub):
+    async def get_message(self, *, ignore_subscribe_messages: bool, timeout: float) -> Optional[object]:
+        message = await super().get_message(ignore_subscribe_messages=ignore_subscribe_messages, timeout=timeout)
+        if isinstance(message, ConnectionError):
+            raise message
+        return message
+
+
+async def _polls_at(config: object, times: Iterable[float]) -> List[float]:
+    polled: List[float] = []
+    clock = _FakeClock()
+
+    async def record_poll(**_: object) -> None:
+        polled.append(clock.now)
+
+    config.add_deployment = record_poll
+    for at in times:
+        clock.now = at
+        await config.add_deployment_when_due(MagicMock(), MagicMock(), monotonic=clock)
+    return polled
+
+
+async def _wait_until_connected(subscriber: ConfigSyncSubscriber, connected: bool) -> None:
+    async def poll() -> None:
+        while subscriber.connected is not connected:
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(poll(), timeout=5)
+
+
+async def test_scheduled_poll_slows_to_the_push_sync_interval_while_the_subscriber_is_connected() -> None:
+    from litellm.constants import PROXY_CONFIG_RELOAD_INTERVAL_WITH_PUSH_SYNC_SECONDS as slow
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config = ProxyConfig()
+    cache = _FakeRedisCache(_ScriptedPubSubRedisClient([_QueuePubSub()]))
+    config.start_config_sync_subscriber(prisma_client=MagicMock(), proxy_logging_obj=MagicMock(), redis_cache=cache)
+    subscriber = config.config_sync_subscriber
+    assert subscriber is not None
+    await _wait_until_connected(subscriber, True)
+
+    polled = await _polls_at(config, [1000.0, 1030.0, 1000.0 + slow - 1, 1000.0 + slow, 1030.0 + slow])
+    await config.stop_config_sync_subscriber()
+
+    assert polled == [1000.0, 1000.0 + slow]
+
+
+async def test_scheduled_poll_runs_every_tick_without_a_subscriber() -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    assert await _polls_at(ProxyConfig(), [1000.0, 1030.0, 1060.0]) == [1000.0, 1030.0, 1060.0]
+
+
+async def test_scheduled_poll_runs_every_tick_once_the_subscriber_loses_redis() -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config = ProxyConfig()
+    healthy = _DroppablePubSub()
+    cache = _FakeRedisCache(_ScriptedPubSubRedisClient([healthy]))
+    config.start_config_sync_subscriber(prisma_client=MagicMock(), proxy_logging_obj=MagicMock(), redis_cache=cache)
+    subscriber = config.config_sync_subscriber
+    assert subscriber is not None
+    await _wait_until_connected(subscriber, True)
+    first = await _polls_at(config, [1000.0])
+
+    healthy.queue.put_nowait(ConnectionError("connection lost"))
+    await _wait_until_connected(subscriber, False)
+    after_loss = await _polls_at(config, [1030.0, 1060.0])
+    await config.stop_config_sync_subscriber()
+
+    assert (first, after_loss) == ([1000.0], [1030.0, 1060.0])

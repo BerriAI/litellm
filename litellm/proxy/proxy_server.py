@@ -405,6 +405,7 @@ from litellm.constants import (
     PROXY_BUDGET_RESCHEDULER_MAX_TIME,
     PROXY_BUDGET_RESCHEDULER_MIN_TIME,
     PROXY_CONFIG_RELOAD_INTERVAL_SECONDS,
+    PROXY_CONFIG_RELOAD_INTERVAL_WITH_PUSH_SYNC_SECONDS,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     ROUTER_SETTINGS_MANAGED_OUTSIDE_CONFIG,
@@ -5950,6 +5951,7 @@ class ProxyConfig:
         self._cyberark_boot_env: dict[str, str | None] | None = None  # mutable-ok: deployment env snapshot, set once
         self.worker_registry: list[WorkerRegistryEntry] = []
         self.config_sync_subscriber: ConfigSyncSubscriber | None = None
+        self._last_polled_deployment_reload_at: float | None = None
         self.cache_invalidation: CacheInvalidation | None = None
         from litellm.litellm_core_utils.get_model_cost_map import (
             get_model_cost_map_loaded_at,
@@ -9036,6 +9038,34 @@ class ProxyConfig:
 
     _add_deployment_locked = add_deployment_locked
 
+    async def add_deployment_when_due(
+        self,
+        prisma_client: PrismaClient,
+        proxy_logging_obj: ProxyLogging,
+        *,
+        skip_unchanged_mcp_catalog: bool = False,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """The scheduled poll of the DB-backed config. While the Redis config sync subscriber is
+        connected every management write is pushed to this worker, so the poll only has to catch
+        writes that bypassed the publish and runs at the slower push-sync interval."""
+        now: Final = monotonic()
+        subscriber: Final = self.config_sync_subscriber
+        last_polled_at: Final = self._last_polled_deployment_reload_at
+        pushed: Final = subscriber is not None and subscriber.connected
+        if (
+            pushed
+            and last_polled_at is not None
+            and now - last_polled_at < PROXY_CONFIG_RELOAD_INTERVAL_WITH_PUSH_SYNC_SECONDS
+        ):
+            return
+        self._last_polled_deployment_reload_at = now
+        _ = await self.add_deployment(
+            prisma_client=prisma_client,
+            proxy_logging_obj=proxy_logging_obj,
+            skip_unchanged_mcp_catalog=skip_unchanged_mcp_catalog,
+        )
+
     def start_config_sync_subscriber(
         self,
         prisma_client: PrismaClient,
@@ -11915,7 +11945,7 @@ class ProxyStartupEvent:
             # MEMORY LEAK FIX: Increase interval from 10s to 30s minimum
             # Frequent polling was causing excessive memory allocations
             scheduler.add_job(
-                traced_background_job("deployment_reload", proxy_config.add_deployment),
+                traced_background_job("deployment_reload", proxy_config.add_deployment_when_due),
                 "interval",
                 seconds=config_reload_interval_seconds,
                 # REMOVED jitter parameter - major cause of memory leak

@@ -232,6 +232,7 @@ class ConfigSyncSubscriber:
         "_apply_model_ids",
         "_backoff_initial_seconds",
         "_backoff_max_seconds",
+        "_connected",
         "_debounce_seconds",
         "_jitter_max_seconds",
         "_last_resync_at",
@@ -273,6 +274,11 @@ class ConfigSyncSubscriber:
         self._task: asyncio.Task[None] | None = None
         self._last_resync_at: float | None = None
         self._resync_required = False
+        self._connected = False
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
 
     def start(self) -> None:
         if self._task is not None:
@@ -302,8 +308,10 @@ class ConfigSyncSubscriber:
                         await self._debounce_and_resync(pubsub)
                         self._resync_required = False
                     backoff_seconds = self._backoff_initial_seconds
+                    self._connected = True
                     await self._consume(pubsub)
                 finally:
+                    self._connected = False
                     await self._close_pubsub(pubsub)
             except asyncio.CancelledError:
                 raise
