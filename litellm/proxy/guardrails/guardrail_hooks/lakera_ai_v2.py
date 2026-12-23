@@ -487,10 +487,11 @@ class LakeraAIGuardrail(CustomGuardrail):
             if not isinstance(e, httpx.HTTPStatusError):
                 raise e
             verbose_proxy_logger.error("Lakera AI v2 guard returned %s: %s", e.response.status_code, e.response.text)
+            is_transient: Final = e.response.status_code in (408, 409, 429) or e.response.status_code >= 500
             raise HTTPException(
                 status_code=503,
                 detail=f"Guardrail '{self.guardrail_name}' failed: Lakera returned an error",
-                headers={SHOULD_RETRY_HEADER: "false"} if e.response.status_code in (400, 401, 403, 404) else None,
+                headers=None if is_transient else {SHOULD_RETRY_HEADER: "false"},
             ) from e
         finally:
             ####################################################
