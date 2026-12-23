@@ -8068,12 +8068,12 @@ def build_custom_logger_compatible_class(
         _in_memory_loggers.append(_gcs_bucket_logger)
         return _gcs_bucket_logger
     elif logging_integration == "s3_v2":
+        from litellm.integrations.s3 import get_org_s3_logger_for_request
         from litellm.integrations.s3_v2 import S3Logger as S3V2Logger
-        from litellm.integrations.s3_v2 import get_s3_logger_for_request
 
-        # An organization's S3 destination gets a per-destination logger isolated by
-        # DynamicLoggingCache; otherwise reuse (or build once) the proxy-wide singleton.
-        org_s3_logger: Final = get_s3_logger_for_request(
+        # An organization's S3 destination is delivered by a per-destination pure-Python boto3 logger
+        # isolated by DynamicLoggingCache; otherwise reuse (or build once) the proxy-wide s3_v2 singleton.
+        org_s3_logger: Final = get_org_s3_logger_for_request(
             custom_logger_init_args=custom_logger_init_args_value,
             in_memory_dynamic_logger_cache=in_memory_dynamic_logger_cache,
         )

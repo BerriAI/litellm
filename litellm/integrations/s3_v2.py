@@ -38,11 +38,10 @@ from litellm.integrations.custom_logger_v2.selection import Selection
 from litellm.integrations.s3 import resolve_s3_max_queue_size, resolve_s3_max_retry_age_seconds
 from litellm.llms.bedrock.web_identity_session_policy import S3_LOGGING_SESSION_POLICY, session_policy_document
 from litellm.secret_managers.main import get_secret, get_secret_str
-from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS, S3LoggerSettings, S3PartitionGranularity
+from litellm.types.integrations.s3_v2 import S3LoggerSettings, S3PartitionGranularity
 from litellm.types.utils import StandardAuditLogPayload, StandardBatchLineItemsPayload, StandardLoggingPayload
 
 if TYPE_CHECKING:
-    from litellm.litellm_core_utils.specialty_caches.dynamic_logging_cache import DynamicLoggingCache
     from litellm.rust_bridge._rust import S3Log
 
 CALLBACK_NAME: Final = "s3_v2"
@@ -391,14 +390,6 @@ class S3Logger(RustLogger):
             else None
         )
 
-    def stop(self) -> None:
-        """Cancel the periodic flush task so an evicted per-destination logger leaves nothing running.
-
-        Called by ``DynamicLoggingCache`` when a per-organization S3Logger expires.
-        """
-        if not self.periodic_flush_task.done():
-            self.periodic_flush_task.cancel()
-
     @on(Hook.attempt_ended, reads=_ATTEMPT_ENDED_READS, awaited=True)
     async def on_attempt_ended(self, view: object, ctx: CallContext[object]) -> Patch | Abort | None:
         return await self.run_rust(Hook.attempt_ended, _ATTEMPT_ENDED_READS, view, ctx)
@@ -482,41 +473,9 @@ class S3Logger(RustLogger):
             return None
 
 
-def _org_s3_destination(custom_logger_init_args: Mapping[str, object]) -> Mapping[str, str]:
-    return {
-        name: str(value)
-        for name, value in custom_logger_init_args.items()
-        if name in S3_DESTINATION_CALLBACK_VARS and value is not None
-    }
-
-
-def get_s3_logger_for_request(
-    custom_logger_init_args: Mapping[str, object],
-    in_memory_dynamic_logger_cache: "DynamicLoggingCache",
-) -> "S3Logger | None":
-    """Return the per-organization ``S3Logger`` for the request's S3 destination, or ``None``.
-
-    When the proxy stamped an organization's S3 destination, build (and cache per destination) an
-    ``S3Logger`` whose bucket, region, prefix, role, and session name come from the org and whose
-    object layout, encryption, endpoint, and base credentials come from the proxy's
-    ``s3_callback_params``. With no destination this returns ``None`` so the caller keeps using the
-    proxy-wide singleton. Mirrors ``DataDogHandler.get_datadog_logger_for_request``.
-    """
-    destination: Final = _org_s3_destination(custom_logger_init_args)
-    if not destination.get("s3_bucket_name"):
-        return None
-    cached: Final = in_memory_dynamic_logger_cache.get_cache(credentials=destination, service_name=CALLBACK_NAME)
-    if isinstance(cached, S3Logger):
-        return cached
-    logger: Final = S3Logger(s3_callback_params_override={**_resolved_params(None), **destination})
-    in_memory_dynamic_logger_cache.set_cache(credentials=destination, service_name=CALLBACK_NAME, logging_obj=logger)
-    return logger
-
-
 __all__ = [
     "S3BatchUploadError",
     "S3Logger",
     "S3StripBase64Files",
-    "get_s3_logger_for_request",
     "legacy_should_log",
 ]

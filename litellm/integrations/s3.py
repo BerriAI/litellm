@@ -1,11 +1,12 @@
 #### What this does ####
 #    On success + failure, log events to S3
 
+import asyncio
 import hashlib
 import os
 from collections.abc import Callable, Mapping
 from datetime import datetime
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, Protocol, cast
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -19,11 +20,20 @@ from litellm.constants import (
     S3_LOG_PROMPTS_ONLY_ENV_VAR,
     S3_PREFIX_DIGEST_CHARS,
 )
-from litellm.types.integrations.s3_v2 import S3PartitionGranularity
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS, S3PartitionGranularity
 from litellm.types.utils import StandardLoggingPayload
+
+if TYPE_CHECKING:
+    from litellm.litellm_core_utils.specialty_caches.dynamic_logging_cache import DynamicLoggingCache
 
 _S3_BOOL: Final = TypeAdapter(bool)
 _UPLOAD_BOUND: Final = TypeAdapter(int)
+_ORG_S3_SERVICE: Final = "org_s3"
+
+
+class S3PutObjectClient(Protocol):
+    def put_object(self, **kwargs: object) -> object: ...
 
 
 def resolve_s3_log_prompts_only(configured: object, environ: Mapping[str, str] | None = None) -> bool:
@@ -108,6 +118,8 @@ class S3Logger:
         s3_server_side_encryption: str | None = None,
         s3_sse_kms_key_id: str | None = None,
         s3_log_prompts_only: bool | None = None,
+        s3_callback_params_override: Mapping[str, object] | None = None,
+        s3_client: S3PutObjectClient | None = None,
         **kwargs,
     ):
         import boto3
@@ -116,12 +128,15 @@ class S3Logger:
             verbose_logger.debug("in init s3 logger - s3_callback_params %s", litellm.s3_callback_params)
 
             s3_use_team_prefix = False
+            configured: Final = (
+                litellm.s3_callback_params if s3_callback_params_override is None else s3_callback_params_override
+            )
             params: Final = {
                 key: litellm.get_secret(value) if isinstance(value, str) and value.startswith("os.environ/") else value
-                for key, value in (litellm.s3_callback_params or {}).items()
+                for key, value in (configured or {}).items()
             }
 
-            if litellm.s3_callback_params is not None:
+            if configured is not None:
                 s3_bucket_name = params.get("s3_bucket_name")
                 s3_region_name = params.get("s3_region_name")
                 s3_api_version = params.get("s3_api_version")
@@ -146,19 +161,22 @@ class S3Logger:
                 s3_server_side_encryption, s3_sse_kms_key_id
             )
             verbose_logger.debug("s3 logger using endpoint url %s", s3_endpoint_url)
-            # Create an S3 client with custom endpoint URL
-            self.s3_client = boto3.client(
-                "s3",
-                region_name=s3_region_name,
-                endpoint_url=s3_endpoint_url,
-                api_version=s3_api_version,
-                use_ssl=s3_use_ssl,
-                verify=s3_verify,
-                aws_access_key_id=s3_aws_access_key_id,
-                aws_secret_access_key=s3_aws_secret_access_key,
-                aws_session_token=s3_aws_session_token,
-                config=s3_config,
-                **kwargs,
+            self.s3_client = (
+                s3_client
+                if s3_client is not None
+                else boto3.client(
+                    "s3",
+                    region_name=s3_region_name,
+                    endpoint_url=s3_endpoint_url,
+                    api_version=s3_api_version,
+                    use_ssl=s3_use_ssl,
+                    verify=s3_verify,
+                    aws_access_key_id=s3_aws_access_key_id,
+                    aws_secret_access_key=s3_aws_secret_access_key,
+                    aws_session_token=s3_aws_session_token,
+                    config=s3_config,
+                    **kwargs,
+                )
             )
         except Exception as e:
             print_verbose(f"Got exception on init s3 client {e}")
@@ -371,3 +389,88 @@ def get_s3_object_key(
     )
     bounded_prefix: Final = _bounded_s3_prefix(configured_prefix, budget - len(shortest_file_name.encode("utf-8")))
     return bounded_prefix + date_segment + shortest_file_name + extension
+
+
+class OrgS3Logger(CustomLogger):
+    """An organization's S3 destination, delivered with the pure-Python boto3 ``S3Logger``.
+
+    One instance per destination (bucket, region, prefix, role, session name), cached by
+    ``DynamicLoggingCache``. The organization's fields override the proxy's ``s3_callback_params``
+    base (object layout, encryption, endpoint, base credentials). The synchronous boto3 put runs in
+    an executor so a high-volume organization never blocks the event loop.
+    """
+
+    def __init__(self, logger: S3Logger) -> None:
+        super().__init__()
+        self.logger: Final = logger
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: object
+    ) -> None:
+        loop: Final = asyncio.get_running_loop()
+        await loop.run_in_executor(
+            None, self.logger.log_event, kwargs, response_obj, start_time, end_time, print_verbose
+        )
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: object
+    ) -> object:
+        return self.logger.log_event(kwargs, response_obj, start_time, end_time, print_verbose)
+
+
+def _resolved_secret(value: object) -> object:
+    return litellm.get_secret(value) if isinstance(value, str) and value.startswith("os.environ/") else value
+
+
+def _org_s3_client(destination: Mapping[str, str], merged: Mapping[str, object]) -> S3PutObjectClient:
+    """Build a boto3 S3 client that signs with the organization's assumed-role credentials.
+
+    ``BaseAWSLLM.get_credentials`` returns refreshable credentials for an STS role, so a client cached
+    for the destination keeps signing after the role session would have expired.
+    """
+    import boto3
+    import botocore.session
+
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    region: Final = destination.get("s3_region_name")
+    credentials: Final = BaseAWSLLM().get_credentials(
+        aws_role_name=destination.get("s3_aws_role_name"),
+        aws_session_name=destination.get("s3_aws_session_name"),
+        aws_region_name=region,
+    )
+    session: Final = botocore.session.get_session()
+    session._credentials = credentials
+    return boto3.Session(botocore_session=session).client(
+        "s3", region_name=region, endpoint_url=_resolved_secret(merged.get("s3_endpoint_url"))
+    )
+
+
+def _org_s3_logger(destination: Mapping[str, str]) -> S3Logger:
+    merged: Final[dict[str, object]] = {**(litellm.s3_callback_params or {}), **destination}
+    client: Final = _org_s3_client(destination, merged) if destination.get("s3_aws_role_name") else None
+    return S3Logger(s3_callback_params_override=merged, s3_client=client)
+
+
+def get_org_s3_logger_for_request(
+    custom_logger_init_args: Mapping[str, object],
+    in_memory_dynamic_logger_cache: "DynamicLoggingCache",
+) -> "OrgS3Logger | None":
+    """Return the per-organization boto3 ``OrgS3Logger`` for this request's S3 destination, or ``None``.
+
+    With no stamped destination bucket this returns ``None`` so the caller keeps the proxy-wide
+    ``s3_v2`` logger. Mirrors ``DataDogHandler.get_datadog_logger_for_request``.
+    """
+    destination: Final = {
+        name: str(value)
+        for name, value in custom_logger_init_args.items()
+        if name in S3_DESTINATION_CALLBACK_VARS and value is not None
+    }
+    if not destination.get("s3_bucket_name"):
+        return None
+    cached: Final = in_memory_dynamic_logger_cache.get_cache(credentials=destination, service_name=_ORG_S3_SERVICE)
+    if isinstance(cached, OrgS3Logger):
+        return cached
+    logger: Final = OrgS3Logger(_org_s3_logger(destination))
+    in_memory_dynamic_logger_cache.set_cache(credentials=destination, service_name=_ORG_S3_SERVICE, logging_obj=logger)
+    return logger
