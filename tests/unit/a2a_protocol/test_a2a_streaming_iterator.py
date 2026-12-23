@@ -359,3 +359,104 @@ async def test_stream_success_log_survives_garbage_collection_while_its_callback
         await drain_logging_tasks()
 
         assert (yielded, survived, logger.parks, logger.finished.is_set()) == (1, True, 1, True)
+
+
+class _OutcomeRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.successes: list[object] = []
+        self.failures: list[object] = []
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.successes.append(response_obj)
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.failures.append(kwargs.get("exception"))
+
+
+@pytest.mark.parametrize("state", ("failed", "rejected", "canceled"))
+@pytest.mark.asyncio
+async def test_failed_terminal_status_dispatches_failure_handlers(state: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+
+    recorder: Final = _OutcomeRecorder()
+    logging_obj: Final = LitellmLogging(
+        model="a2a/test-agent",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="a2a_send_message_streaming",
+        start_time=datetime(2026, 12, 23, 12, 0, 0),
+        litellm_call_id=f"a2a-{state}",
+        function_id=f"a2a-{state}",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+
+    async def _stream() -> AsyncIterator[Mapping[str, object]]:
+        yield _status_event("working", "Starting")
+        yield _status_event(state, f"Agent {state}: upstream error")
+
+    iterator: Final = A2AStreamingIterator(
+        stream=_stream(),
+        request=SimpleNamespace(
+            params=SimpleNamespace(message={"role": "user", "parts": [{"kind": "text", "text": "hi"}]})
+        ),
+        logging_obj=logging_obj,
+        agent_name="test-agent",
+    )
+
+    _ = [chunk async for chunk in iterator]
+    await drain_logging_tasks()
+
+    assert recorder.successes == []
+    assert len(recorder.failures) == 1
+    assert str(recorder.failures[0]) == f"Agent {state}: upstream error"
+    assert logging_obj.model_call_details["response_cost"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_jsonrpc_error_chunk_dispatches_failure_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+
+    recorder: Final = _OutcomeRecorder()
+    logging_obj: Final = LitellmLogging(
+        model="a2a/test-agent",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="a2a_send_message_streaming",
+        start_time=datetime(2026, 12, 23, 12, 0, 0),
+        litellm_call_id="a2a-rpc-error",
+        function_id="a2a-rpc-error",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+
+    async def _stream() -> AsyncIterator[Mapping[str, object]]:
+        yield {"jsonrpc": "2.0", "id": "1", "error": {"code": -32000, "message": "Backend unavailable"}}
+
+    iterator: Final = A2AStreamingIterator(
+        stream=_stream(),
+        request=SimpleNamespace(
+            params=SimpleNamespace(message={"role": "user", "parts": [{"kind": "text", "text": "hi"}]})
+        ),
+        logging_obj=logging_obj,
+        agent_name="test-agent",
+    )
+
+    _ = [chunk async for chunk in iterator]
+    await drain_logging_tasks()
+
+    assert recorder.successes == []
+    assert len(recorder.failures) == 1
+    assert str(recorder.failures[0]) == "Backend unavailable"
+    assert logging_obj.model_call_details["response_cost"] == 0.0

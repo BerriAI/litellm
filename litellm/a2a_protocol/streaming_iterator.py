@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from a2a.compat.v0_3.types import SendStreamingMessageRequest, SendStreamingMessageResponse
 
 _OPAQUE_PAYLOAD: Final = TypeAdapter(object)
+_FAILED_STATES: Final = frozenset({"failed", "rejected", "canceled"})
 
 
 def _chunk_payload(chunk: "SendStreamingMessageResponse | Mapping[str, object]") -> Mapping[str, object]:
@@ -68,6 +69,9 @@ class A2AStreamingIterator:
         self.latest_message_text = ""
         self.artifact_texts: Mapping[str, str] = {}
         self.saw_error = False
+        self.rpc_error_message: str | None = None
+        self.final_status_state: str | None = None
+        self.final_status_message: str = ""
         self.final_chunk: SendStreamingMessageResponse | Mapping[str, object] | None = None
 
     def __aiter__(self):
@@ -82,7 +86,7 @@ class A2AStreamingIterator:
             # Store chunk
             self.chunks.append(chunk)
             payload: Final = _chunk_payload(chunk)
-            self.saw_error = self.saw_error or payload.get("error") is not None
+            self._record_chunk_status(payload)
 
             # Extract text from chunk for token counting
             self._collect_text_from_chunk(payload)
@@ -125,6 +129,29 @@ class A2AStreamingIterator:
         artifact_text: Final = " ".join(text for text in self.artifact_texts.values() if text)
         return artifact_text or self.latest_message_text
 
+    def _record_chunk_status(self, payload: Mapping[str, object]) -> None:
+        error: Final = payload.get("error")
+        if error is not None:
+            self.saw_error = True
+            error_map: Final = as_str_mapping(error)
+            error_msg: Final = error_map.get("message") if error_map is not None else None
+            self.rpc_error_message = error_msg if isinstance(error_msg, str) and error_msg else str(error)
+
+        result: Final = as_str_mapping(payload.get("result"))
+        status: Final = as_str_mapping(result.get("status")) if result is not None else None
+        if status is not None:
+            state: Final = status.get("state")
+            if isinstance(state, str):
+                self.final_status_state = state
+                self.final_status_message = A2ARequestUtils.extract_text_from_message(status.get("message")).strip()
+
+    def _failure_message(self) -> str | None:
+        if self.saw_error:
+            return self.rpc_error_message or "A2A stream returned an error"
+        if self.final_status_state in _FAILED_STATES:
+            return self.final_status_message or f"A2A stream ended with status '{self.final_status_state}'"
+        return None
+
     def _is_completed_chunk(self, payload: Mapping[str, object]) -> bool:
         """Check if chunk indicates stream completion."""
         try:
@@ -165,25 +192,40 @@ class A2AStreamingIterator:
             # Mark stream flag for downstream callbacks
             self.logging_obj.model_call_details["stream"] = False
 
+            failure_message: Final = self._failure_message()
+
             # Calculate cost using A2ACostCalculator
-            response_cost: Final = 0.0 if self.saw_error else A2ACostCalculator.calculate_a2a_cost(self.logging_obj)
+            response_cost: Final = (
+                0.0 if failure_message is not None else A2ACostCalculator.calculate_a2a_cost(self.logging_obj)
+            )
             self.logging_obj.model_call_details["response_cost"] = response_cost
 
-            # Build result for logging
-            result: Final = self._build_logging_result(usage)
+            if failure_message is not None:
+                spawn_logging_task(
+                    asyncio.get_running_loop(),
+                    self.logging_obj.dispatch_failure_handlers(
+                        RuntimeError(failure_message),
+                        "",
+                        prefer_async_handlers=True,
+                    ),
+                    task_name="A2A stream failure log",
+                )
+            else:
+                # Build result for logging
+                result: Final = self._build_logging_result(usage)
 
-            # Call success handlers - they will build standard_logging_object
-            spawn_logging_task(
-                asyncio.get_running_loop(),
-                self.logging_obj.dispatch_success_handlers(
-                    result,
-                    start_time=self.start_time,
-                    end_time=end_time,
-                    cache_hit=None,
-                    prefer_async_handlers=True,
-                ),
-                task_name="A2A stream success log",
-            )
+                # Call success handlers - they will build standard_logging_object
+                spawn_logging_task(
+                    asyncio.get_running_loop(),
+                    self.logging_obj.dispatch_success_handlers(
+                        result,
+                        start_time=self.start_time,
+                        end_time=end_time,
+                        cache_hit=None,
+                        prefer_async_handlers=True,
+                    ),
+                    task_name="A2A stream success log",
+                )
 
             verbose_logger.info(
                 "A2A streaming completed: prompt_tokens=%s, completion_tokens=%s, total_tokens=%s, response_cost=%s",
