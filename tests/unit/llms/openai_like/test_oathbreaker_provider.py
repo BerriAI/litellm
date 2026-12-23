@@ -309,3 +309,30 @@ async def test_a_callers_thinking_and_effort_reach_oathbreaker_messages_unchange
     body: Final = json.loads(route.calls.last.request.content)
     assert {key: body.get(key) for key in thinking_params} == thinking_params
     assert ("output_config" in body) == ("output_config" in thinking_params)
+
+
+def test_a_model_the_map_has_not_listed_keeps_its_tools_and_stays_unpriced(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+) -> None:
+    monkeypatch.setenv("OATHBREAKER_API_KEY", "fake-environment-key")
+    model: Final = "oathbreaker-model-the-map-has-not-listed"
+    tool: Final = {
+        "type": "function",
+        "function": {"name": "get_number", "parameters": {"type": "object", "properties": {}}},
+    }
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://oathbreaker.ai/v1/chat/completions").respond(
+            200, json=_plain_chat_completion(model)
+        )
+        response: Final = litellm.completion(
+            model=f"oathbreaker/{model}",
+            messages=[{"role": "user", "content": "Get a number"}],
+            max_tokens=64,
+            tools=[tool],
+            tool_choice="auto",
+        )
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["tools"] == [tool]
+    assert body["tool_choice"] == "auto"
+    with pytest.raises(litellm.ModelNotMappedError):
+        litellm.completion_cost(completion_response=response)

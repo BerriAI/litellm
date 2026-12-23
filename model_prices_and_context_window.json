@@ -74378,17 +74378,6 @@
                 }
             },
             {
-                "name": "oathbreaker-thinking-baseline",
-                "pattern": "^oathbreaker/",
-                "description": "Any Oathbreaker model id under the oathbreaker/ namespace. Oathbreaker's /v1/messages takes both adaptive thinking with output_config.effort and the legacy thinking budget on every model, so an id the map has not described yet forwards the caller's thinking and effort unchanged, like the mapped ones. Rules lose to exact entries. Carries no mode and no pricing, so cost stays on the standard unpriced behavior.",
-                "model_info": {
-                    "supports_reasoning": true,
-                    "supports_adaptive_thinking": true,
-                    "supports_legacy_thinking": true,
-                    "supports_output_config": true
-                }
-            },
-            {
                 "name": "openai-reasoning-family-baseline",
                 "pattern": "^(?!.*search-api)(?:[a-z0-9_.-]+/)*(?:ft:)?(?:o[1-9]\\d*(?![a-z0-9])|gpt-[5-9](?:\\.\\d+)?(?![0-9.])|(?:gpt-\\d+(?:\\.\\d+)?(?:-[a-z0-9]+)*-)?(?:codex|deep-research|chat-latest)(?![a-z0-9]))",
                 "fill_missing_for_providers": ["azure", "azure_ai", "openai"],
