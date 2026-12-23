@@ -1,12 +1,20 @@
 from __future__ import annotations
 
-import os
+import sys
+from collections.abc import Mapping
 from typing import Final
 
-from litellm.secret_managers.main import str_to_bool
+from pydantic import TypeAdapter, ValidationError
+
+_ENABLED: Final = TypeAdapter(bool)
+_SETTINGS: Final = TypeAdapter(Mapping[str, object])
 
 
 def change_requests_enabled() -> bool:
-    """Change requests ship in parts, so they stay hidden unless this is on."""
-    value: Final = os.getenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS")
-    return str_to_bool(value) is True
+    """Whether this proxy has the `enable_change_requests` general setting on. Without a proxy it is off."""
+    # Looked up, never imported: the alerting code that asks this also runs in the SDK, where FastAPI may be missing.
+    settings: Final = getattr(sys.modules.get("litellm.proxy.proxy_server"), "general_settings", None)
+    try:
+        return _ENABLED.validate_python(_SETTINGS.validate_python(settings).get("enable_change_requests", False))
+    except ValidationError:
+        return False

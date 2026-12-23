@@ -901,7 +901,9 @@
         "filteredTitle": "没有匹配的智能体",
         "title": "暂无智能体",
         "filteredDescription": "调整搜索条件以查看更多智能体。",
-        "description": "添加智能体后，组织成员即可使用。"
+        "description": "添加智能体后，组织成员即可使用。",
+        "memberTitle": "此处未列出智能体",
+        "memberDescription": "要查看您的团队可以修改的智能体，请选择“提议修改”。"
       },
       "loading": "正在加载智能体…",
       "searchPlaceholder": "按名称、ID 或说明搜索智能体…",

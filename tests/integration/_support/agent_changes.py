@@ -38,18 +38,17 @@ Site: TypeAlias = Literal[
 Row: TypeAlias = Mapping[str, JsonValue]
 _ROW: Final = TypeAdapter(dict[str, JsonValue])
 
-_SWITCH: Final = "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS"
-_SWITCHES: Final[Mapping[Site, str]] = MappingProxyType(
+_SWITCHES: Final[Mapping[Site, bool | str]] = MappingProxyType(
     {
-        "on": "true",
-        "deny": "true",
-        "strict": "true",
-        "off": "false",
+        "on": True,
+        "deny": True,
+        "strict": True,
+        "off": False,
         "unreadable": "unreadable",
-        "keyless": "true",
-        "alerting": "true",
-        "decisions_only": "true",
-        "unreachable": "true",
+        "keyless": True,
+        "alerting": True,
+        "decisions_only": True,
+        "unreachable": True,
     }
 )
 _ALERTING: Final[Mapping[Site, Mapping[str, JsonValue]]] = MappingProxyType(
@@ -142,6 +141,7 @@ class Fleet:
                     "general_settings": {
                         **object_value(source["general_settings"]),
                         **({"agent_access_default_deny": True} if site == "deny" else {}),
+                        **({"enable_change_requests": _SWITCHES[site]} if site in _SWITCHES else {}),
                         **_ALERTING.get(site, {}),
                     },
                     "litellm_settings": {
@@ -158,11 +158,10 @@ class Fleet:
                 **self.cache,
                 "DATABASE_URL": self.relayed if site == "on" else self.database,
                 "LITELLM_SALT_KEY": _SALTS.get(site, SALT),
-                **({_SWITCH: _SWITCHES[site]} if site in _SWITCHES else {}),
                 **({"WEBHOOK_URL": f"{self.alerts.url}/{site}"} if site in _ALERTING else {}),
             },
             config=config,
-            remove_environment=("DATABASE_URL_READ_REPLICA", "DIRECT_URL", _SWITCH),
+            remove_environment=("DATABASE_URL_READ_REPLICA", "DIRECT_URL"),
             database_setup=MIGRATE_DEPLOY,
         )
 

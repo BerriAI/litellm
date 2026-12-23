@@ -21529,6 +21529,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "disable_auto_add_proxy_admin_to_teams": "Boolean",
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
+        "enable_change_requests": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",
     }
@@ -23379,7 +23380,7 @@ async def get_routes():
 
     routes: Final = []
     for route in app.routes:
-        if isinstance(route, SwitchedRoute):
+        if isinstance(route, SwitchedRoute) and not route.listed:
             continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:

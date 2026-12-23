@@ -3496,6 +3496,7 @@ def test_org_admin_of_multiple_orgs_can_operate_on_both():
 from litellm.proxy.auth.auth_checks_organization import (
     add_team_org_context_to_request_body,
 )
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 
 @pytest.mark.asyncio
@@ -5756,7 +5757,7 @@ def test_internal_users_can_discover_plugins_for_add_model_but_viewers_cannot() 
 def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
     monkeypatch: pytest.MonkeyPatch, action: str, switch: str
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", switch)
+    switch_change_requests(monkeypatch, switch)
     with pytest.raises((HTTPException, ProxyException)) as refused:
         RouteChecks._check_proxy_admin_viewer_access(
             route=f"/v1/change_requests/any-id/{action}",
@@ -5781,7 +5782,7 @@ def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
 def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
     monkeypatch: pytest.MonkeyPatch, route: str, switch: str
 ) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", switch)
+    switch_change_requests(monkeypatch, switch)
 
     def check() -> None:
         RouteChecks.non_proxy_admin_allowed_routes_check(

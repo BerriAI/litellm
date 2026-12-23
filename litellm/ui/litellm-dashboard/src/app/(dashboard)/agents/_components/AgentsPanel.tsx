@@ -28,13 +28,14 @@ interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
   teams?: Team[] | null;
+  actions?: (agents: Agent[], onDeployed: (agentId: string) => void) => React.ReactNode;
 }
 
 interface AgentsResponse {
   agents: Agent[];
 }
 
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams }) => {
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams, actions }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[]>([]);
@@ -45,6 +46,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
   const [agentToDelete, setAgentToDelete] = useState<{ id: string; name: string } | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
+  const [savesInFlight, setSavesInFlight] = useState(0);
 
   const isAdmin = userRole ? isAdminRole(userRole) : false;
 
@@ -116,6 +118,12 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
     refetchAgents(healthCheckEnabled);
   };
 
+  const handleDeployed = (agentId: string) => {
+    // Its open page still holds the settings from before, and could save them again.
+    setSelectedAgentId((open) => (open === agentId ? null : open));
+    refetchAgents(healthCheckEnabled);
+  };
+
   const handleDeleteClick = (agentId: string, agentName: string) => {
     setAgentToDelete({ id: agentId, name: agentName });
   };
@@ -157,12 +165,20 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         <AlertDescription>{t("agents.panel.authAlert.description")}</AlertDescription>
       </Alert>
 
-      {isAdmin && (
-        <div>
-          <Button onClick={handleAddAgent} disabled={!accessToken}>
-            <Plus />
-            {t("agents.panel.addAgent")}
-          </Button>
+      {(isAdmin || actions) && (
+        <div className="flex flex-wrap gap-2">
+          {isAdmin && (
+            <Button onClick={handleAddAgent} disabled={!accessToken}>
+              <Plus />
+              {t("agents.panel.addAgent")}
+            </Button>
+          )}
+          {actions && (
+            // A change that deploys while a save is on its way would be overwritten by the older form.
+            <fieldset disabled={savesInFlight > 0} className="contents">
+              {actions(agentsList, handleDeployed)}
+            </fieldset>
+          )}
         </div>
       )}
 
@@ -170,6 +186,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
         <AgentInfoView
           agentId={selectedAgentId}
           onClose={() => setSelectedAgentId(null)}
+          onSaving={(saving) => setSavesInFlight((count) => count + (saving ? 1 : -1))}
           accessToken={accessToken}
           isAdmin={isAdmin}
         />
@@ -178,6 +195,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams 
           agents={agentsList}
           isLoading={isLoading}
           isAdmin={isAdmin}
+          canPropose={!isAdmin && Boolean(actions)}
           healthCheckEnabled={healthCheckEnabled}
           isHealthCheckLoading={isHealthCheckLoading}
           onHealthCheckToggle={handleHealthCheckToggle}

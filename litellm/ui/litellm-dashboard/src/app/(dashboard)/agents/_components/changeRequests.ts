@@ -6,41 +6,13 @@ import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import type { Team } from "@/components/key_team_helpers/key_list";
 import { apiClient, teamListCall } from "@/components/networking";
 import { ApiError } from "@/lib/http/client";
+import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 import type { EditableAgent, Proposal } from "./proposalDraft";
 
-// Written by hand while the routes are hidden from the generated API schema.
-export type ChangeStatus = "proposed" | "rejected" | "withdrawn" | "deployed";
-type ChangeKind =
-  | "baseline"
-  | "admin_create"
-  | "admin_edit"
-  | "delete"
-  | "rollback"
-  | "proposal_create"
-  | "proposal_edit";
-
-export interface ChangeSummary {
-  id: string;
-  resource_id: string;
-  team_id: string | null;
-  kind: ChangeKind;
-  made_from: number | null;
-  version: number | null;
-  restored_from: number | null;
-  status: ChangeStatus;
-  created_by: string;
-  created_at: string;
-  decided_by: string | null;
-}
-
-/** A list row also carries the agent's name: null for an agent not approved yet, or a deleted one. */
-type ListedChange = ChangeSummary & { agent_name: string | null };
-
-interface ChangePage {
-  items: ListedChange[];
-  next_cursor: string | null;
-}
+export type ChangeSummary = Omit<components["schemas"]["ListedAgentChange"], "agent_name">;
+export type ChangeStatus = ChangeSummary["status"];
+type ChangePage = components["schemas"]["AgentChangePage"];
 
 export type AgentName = { agent_id: string; agent_name: string };
 export type TeamName = { team_id: string; team_alias?: string | null };
@@ -141,14 +113,7 @@ export function useChanges(filters: { status?: ChangeStatus; resourceId?: string
   });
 }
 
-export interface ChangeDetail extends ChangeSummary {
-  note: string | null;
-  config: Record<string, unknown> | null;
-  diff: Record<string, unknown> | null;
-  suggested_change: Record<string, unknown> | null;
-  current_version: number | null;
-  actions: ("deploy" | "reject" | "withdraw")[];
-}
+export type ChangeDetail = components["schemas"]["AgentChangeDetail"];
 
 const changeKey = (id: string) => [...agentReads, "one", id] as const;
 
