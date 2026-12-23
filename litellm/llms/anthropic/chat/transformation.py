@@ -176,6 +176,7 @@ from ..common_utils import (
     validated_object_list,
     validated_object_mapping,
     with_mcp_toolsets,
+    with_resolved_native_advisor_models,
     without_stale_tool_search_results,
 )
 
@@ -3151,8 +3152,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             )
             or []
         )
-        tools: Final = self.add_code_execution_tool(messages=anthropic_messages, tools=_tools)
-        if len(tools) > 1:
+        tools: Final = with_resolved_native_advisor_models(
+            self.add_code_execution_tool(messages=anthropic_messages, tools=_tools), litellm_params
+        )
+        if tools:
             optional_params["tools"] = tools
 
         ## Load Config
