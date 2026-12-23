@@ -20761,3 +20761,17 @@ async def test_org_throughput_check_counts_the_updated_team_once(
 
     with nullcontext() if should_allow else pytest.raises(HTTPException, match="greater than organization TPM limit"):
         await _check_org_team_limits(org_table=org_table, data=request_data, prisma_client=prisma_client)
+
+
+@pytest.mark.parametrize("name", ["s3_bucket_name", "s3_region_name", "s3_path", "s3_aws_role_name", "s3_aws_session_name"])
+@pytest.mark.parametrize("field", ["logging", "callback_settings"])
+def test_team_metadata_refuses_s3_destination_fields(field: str, name: str) -> None:
+    callback_vars = {"langfuse_host": "https://langfuse.example.com", name: "value"}
+    metadata = {
+        "logging": {"logging": [{"callback_name": "langfuse", "callback_vars": callback_vars}]},
+        "callback_settings": {"callback_settings": {"success_callback": ["s3_v2"], "callback_vars": callback_vars}},
+    }[field]
+    with pytest.raises(HTTPException) as error:
+        raise_on_invalid_team_logging_shape(metadata)
+    assert error.value.status_code == 400
+    assert name in str(error.value.detail)
