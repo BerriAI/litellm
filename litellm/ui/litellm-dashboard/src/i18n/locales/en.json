@@ -2716,6 +2716,7 @@
       "removeFile": "Remove file",
       "labels": {
         "source": "Skill source",
+        "visibility": "Visibility",
         "archive": "Skill ZIP file",
         "sourceUrl": "Source URL",
         "subPath": "Subfolder path (Optional)",

@@ -2430,6 +2430,7 @@
       "removeFile": "移除文件",
       "labels": {
         "source": "技能来源",
+        "visibility": "可见范围",
         "archive": "技能 ZIP 文件",
         "sourceUrl": "来源 URL",
         "subPath": "子目录路径（可选）",
