@@ -848,6 +848,9 @@ def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
     return item_type in (None, "message") and input_item.get("role") != "assistant"
 
 
+_HOSTED_WEB_SEARCH_TEXT_PREFIX: Final = "Hosted web search: "
+
+
 def _hosted_search_sent(call: ChatCompletionAssistantToolCall) -> Mapping[str, object] | None:
     function: Final = call.get("function") or {}
     tool_name: Final = function.get("name")
@@ -1960,6 +1963,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_names: SentToolNames | None = None,
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
+        use_tool_call_cache: bool = True,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2001,6 +2005,12 @@ class LiteLLMCompletionResponsesConfig:
         that builds an Anthropic request: a Claude ``tool_search_call`` and its
         ``tool_search_output`` then go back as the search Claude ran. Everyone
         else drops both items.
+
+        ``use_tool_call_cache`` off keeps a tool output from gaining the
+        assistant tool call this process cached for it. Guardrail write-back
+        turns it off to convert one output alone when an earlier input item
+        already carries that call, so the output reads as it does in the whole
+        request.
         """
         messages: list[
             AllMessageValues
@@ -2041,6 +2051,7 @@ class LiteLLMCompletionResponsesConfig:
             member_chat_names=names.member_chat_names,
             member_name=member_name,
             keep_tool_references=keep_tool_references,
+            use_tool_call_cache=use_tool_call_cache,
         )
         try:
             converted: Final = (
@@ -2279,6 +2290,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        use_tool_call_cache: bool = True,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2313,6 +2325,7 @@ class LiteLLMCompletionResponsesConfig:
                         member_chat_names=member_chat_names,
                         member_name=member_name,
                         keep_tool_references=keep_tool_references,
+                        use_tool_call_cache=use_tool_call_cache,
                     )
                 )
 
@@ -2451,7 +2464,11 @@ class LiteLLMCompletionResponsesConfig:
         immediately following assistant message.
 
         Signed ``thinking_blocks`` decoded from ``encrypted_content`` travel the
-        same way, but each assistant message keeps only the newest one, including
+        same way. A message that only calls client tools, with or without plain
+        text, keeps every block in order, since Claude binds each block to the
+        one before it and rejects a replay with a block missing from the middle
+        of the run. Any other assistant
+        message keeps only the newest one, including
         a reasoning message that hosted search text was merged onto. A reasoning item does not
         record where each block sat between the turn's server tool steps and
         text, and Claude rejects a latest assistant message whose thinking
@@ -2505,6 +2522,26 @@ class LiteLLMCompletionResponsesConfig:
                 for tool_call in parts_of(_tool_calls(msg))
             )
 
+        def _calls_only_client_tools(msg: object) -> bool:
+            call_ids: Final = tuple(
+                str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg))
+            )
+            content: Final = _content(msg)
+            texts: Final = (
+                (content,)
+                if isinstance(content, (str, type(None)))
+                else tuple(
+                    message_field(part, "text") if message_field(part, "type") == "text" else None
+                    for part in parts_of(content)
+                )
+            )
+            return (
+                bool(call_ids)
+                and not any(call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) for call_id in call_ids)
+                and (content is None or all(isinstance(text, str) for text in texts))
+                and not any(isinstance(text, str) and text.startswith(_HOSTED_WEB_SEARCH_TEXT_PREFIX) for text in texts)
+            )
+
         def _apply_pending(
             msg: object,
             pending_items: Sequence[
@@ -2518,7 +2555,7 @@ class LiteLLMCompletionResponsesConfig:
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             own_blocks: Final = _thinking_blocks(msg) or ()
             blocks: Final = pending_blocks + own_blocks
-            keeps_every_block: Final = len(blocks) <= _server_tool_steps(msg) + 1
+            keeps_every_block: Final = _calls_only_client_tools(msg) or len(blocks) <= _server_tool_steps(msg) + 1
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))
@@ -2958,6 +2995,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        use_tool_call_cache: bool = True,
         late_hosted_tool_results: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
@@ -2988,10 +3026,10 @@ class LiteLLMCompletionResponsesConfig:
                 return [
                     GenericChatCompletionMessage(
                         role="assistant",
-                        content="Hosted web search: " + replay.model_dump_json(exclude_none=True),
+                        content=_HOSTED_WEB_SEARCH_TEXT_PREFIX + replay.model_dump_json(exclude_none=True),
                     )
                 ]
-            hosted_search_text: Final = "Hosted web search: " + search.model_dump_json(exclude_none=True)
+            hosted_search_text: Final = _HOSTED_WEB_SEARCH_TEXT_PREFIX + search.model_dump_json(exclude_none=True)
             pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
             late_result: Final = late_hosted_tool_results.get(search.id)
             if pending_server_tool_call is None and late_result is not None:
@@ -3015,7 +3053,9 @@ class LiteLLMCompletionResponsesConfig:
             # handle executed tool call results
             return (
                 LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
-                    tool_call_output=input_item, keep_tool_references=keep_tool_references
+                    tool_call_output=input_item,
+                    keep_tool_references=keep_tool_references,
+                    use_tool_call_cache=use_tool_call_cache,
                 )
             )
         elif LiteLLMCompletionResponsesConfig._is_input_item_function_call(input_item):
@@ -3225,7 +3265,7 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _transform_responses_api_tool_call_output_to_chat_completion_message(
-        tool_call_output: Mapping[str, object], *, keep_tool_references: bool = False
+        tool_call_output: Mapping[str, object], *, keep_tool_references: bool = False, use_tool_call_cache: bool = True
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         ChatCompletionToolMessage is used to indicate the output from a tool call
@@ -3243,7 +3283,7 @@ class LiteLLMCompletionResponsesConfig:
                 role="tool", content=tool_content, tool_call_id=call_id, cache_control=output_cache_control
             )
         )
-        if not call_id:
+        if not call_id or not use_tool_call_cache:
             return [tool_output_message]
 
         _tool_use_definition: Final = TOOL_CALLS_CACHE.get_cache(key=sent_call_id)

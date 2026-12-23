@@ -908,6 +908,8 @@ class TestAutoRouterBenchmarks:
                 "spend": 3.0,
                 "saved_spend": 9.0,
                 "savings_estimated_turns": 10,
+                "savings_estimated_actual_spend": 3.0,
+                "savings_estimated_saved_spend": 9.0,
                 "classifier_cost": 0.1,
                 "classifier_cost_recorded_turns": 10,
             }
@@ -922,6 +924,33 @@ class TestAutoRouterBenchmarks:
         assert (totals.saved_spend, totals.baseline_spend, totals.saved_pct) == (39.0, 52.0, 75.0)
         assert (totals.savings_estimated_turns, totals.savings_estimated_actual_spend) == (50, 13.0)
         assert totals.savings_estimated_classifier_cost == pytest.approx(0.5)
+
+    @pytest.mark.asyncio
+    async def test_a_switchyard_router_compares_only_the_turns_that_recorded_a_baseline(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        switchyard: Final = self.ROW.model_copy(
+            update={
+                "router_name": "switchyard-auto",
+                "router_type": "switchyard",
+                "turns": 10,
+                "spend": 7.0,
+                "saved_spend": 9.0,
+                "savings_estimated_turns": 2,
+                "savings_estimated_actual_spend": 3.0,
+                "savings_estimated_saved_spend": 9.0,
+                "classifier_cost": 0.1,
+                "classifier_cost_recorded_turns": 10,
+            }
+        )
+        response: Final = await self._benchmarks(
+            monkeypatch, rows=[switchyard.model_dump()], model_list=[], recorded=9.0
+        )
+        group: Final = response.groups[0]
+        assert (group.turns, group.spend, group.savings_estimated_turns) == (10, 7.0, 2)
+        assert (group.saved_spend, group.baseline_spend, group.saved_pct) == (9.0, 12.0, 75.0)
+        assert (group.savings_estimated_actual_spend, group.savings_estimated_classifier_cost) == (3.0, None)
+        assert group.model_dump(exclude={"router_name", "router_type", "tier_turns"}) == response.totals.model_dump()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("recorded, unattributed", [(30.0, None), (33.0, 3.0), (27.0, -3.0)])
@@ -1001,14 +1030,6 @@ class TestAutoRouterBenchmarks:
         assert totals.savings_estimated_classifier_cost == 0.4
         unknown_cost = other.model_copy(update={"savings_estimated_classifier_cost": None})
         assert _benchmark_totals(_summed_agg_row([self.ROW, unknown_cost])).savings_estimated_classifier_cost is None
-
-    def test_tier_names_stay_scoped_to_the_router_type_that_recorded_them(self):
-        quality = self.ROW.model_copy(
-            update={"router_name": "quality-auto", "router_type": "quality", "tier_turns": {"2": 7}}
-        )
-        complexity = self.ROW.model_copy(update={"tier_turns": {"medium": 7}})
-        assert complexity.tier_turns == {"medium": 7}
-        assert quality.tier_turns == {"2": 7}
 
     def test_summed_totals_carry_no_tier_map_because_names_are_router_scoped(self):
         from litellm.proxy.management_endpoints.auto_router_endpoints import _summed_agg_row
