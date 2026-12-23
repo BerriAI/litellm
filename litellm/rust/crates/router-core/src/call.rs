@@ -65,6 +65,14 @@ struct Failed {
     routed: Option<String>,
     /// The group the host stamped that attempt as served for ([`Candidates::served_as`]).
     served_as: Option<String>,
+    /// The pick raised it, so the host never ran this attempt on a deployment.
+    raised_while_picking: bool,
+}
+
+impl Failed {
+    fn reached_a_deployment(&self) -> bool {
+        !self.raised_while_picking && matches!(*self.error, Error::Attempt { .. })
+    }
 }
 
 impl From<Error> for Failed {
@@ -74,6 +82,7 @@ impl From<Error> for Failed {
             deployment_id: None,
             routed: None,
             served_as: None,
+            raised_while_picking: false,
         }
     }
 }
@@ -94,6 +103,7 @@ struct FallbackChain {
     attempted: Vec<Tried>,
     scopes: u32,
     provider_refused_window: bool,
+    reached_a_deployment: bool,
 }
 
 /// What one level of the chain serves: a group, or the same group at a later `order`, with the
@@ -402,6 +412,7 @@ fn context_window_refusal(failed: &Failed) -> Option<Failed> {
                 deployment_id: failed.deployment_id.clone(),
                 routed: failed.routed.clone(),
                 served_as: failed.served_as.clone(),
+                raised_while_picking: failed.raised_while_picking,
             })
         }
         _ => None,
@@ -504,8 +515,10 @@ impl<H: RouterHost> Call<'_, H> {
 
     /// The level after its own failure: the no-fallback checks, weighted failover, then the
     /// fallback targets. A level that fails raises its own error, whatever its fallbacks raised,
-    /// except an order chain's failure on any error but a context window or content policy one,
-    /// which raises what the chain's last hop raised ([`RouterEvent::OrderChainFailed`]).
+    /// except an order chain's failure, which raises what the chain's last hop raised
+    /// ([`RouterEvent::OrderChainFailed`]) unless the level's error is a context window or content
+    /// policy one, or a refusal with its own status that the host raised while picking, when no
+    /// tier reached a deployment and the last one had none to try.
     /// A stream that fails before content re-enters here (`fallback_stream`), so the group's
     /// retry loop does not run again.
     async fn fall_back(
@@ -513,11 +526,13 @@ impl<H: RouterHost> Call<'_, H> {
         mut level: Level<'_>,
         failed: Failed,
     ) -> Result<RouterResponse<H::Response>, Error> {
+        level.chain.reached_a_deployment |= failed.reached_a_deployment();
         let Failed {
             error,
             deployment_id: failed_id,
             routed,
             served_as,
+            raised_while_picking,
         } = failed;
         let error = *error;
         let last_resort = matches!(
@@ -626,12 +641,20 @@ impl<H: RouterHost> Call<'_, H> {
             });
             return Err(last_hop_error.filter(may_have_created).unwrap_or(error));
         }
-        // The order path's `raise`, outside the `try` that re-raises the original error: only a
-        // context window or content policy error stays the one the caller sees.
-        let keeps_original = retried_failure(&error).is_some_and(|failure| {
-            failure.is_a("ContextWindowExceededError")
-                || failure.is_a("ContentPolicyViolationError")
-        });
+        // The order path's `raise`, outside the `try` that re-raises the original error: a context
+        // window or content policy error stays the one the caller sees, and so does a refusal with
+        // its own status that the host raised while picking (a routing filter's, with its headers)
+        // when no tier of the chain reached a deployment and the last one had none to try.
+        let refused_before_any_attempt = raised_while_picking
+            && !level.chain.reached_a_deployment
+            && matches!(&error, Error::Attempt { failure, .. } if failure.status.is_some());
+        let last_tier_was_empty =
+            matches!(last_hop_error, Some(Error::NoHealthyDeployments { .. }));
+        let keeps_original = (refused_before_any_attempt && last_tier_was_empty)
+            || retried_failure(&error).is_some_and(|failure| {
+                failure.is_a("ContextWindowExceededError")
+                    || failure.is_a("ContentPolicyViolationError")
+            });
         let raised = last_hop_error.filter(|_| !keeps_original);
         self.host.observe(&RouterEvent::OrderChainFailed {
             level: at.level,
@@ -1115,6 +1138,7 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(response) => return Ok(response),
             Err(failed) => failed,
         };
+        level.chain.reached_a_deployment |= failed.reached_a_deployment();
         level.chain.provider_refused_window |= refused_by_provider(&failed.error);
         self.pick_failed(level, &failed.error);
         // A guardrail's block, a failure no retry can clear and a create the provider may already
@@ -1275,7 +1299,11 @@ impl<H: RouterHost> Call<'_, H> {
                 retry: retry + 1,
                 delay,
             });
-            match self.attempt(level, &inputs, (retry + 1, num_retries)).await {
+            let attempted = self.attempt(level, &inputs, (retry + 1, num_retries)).await;
+            if let Err(next) = &attempted {
+                level.chain.reached_a_deployment |= next.reached_a_deployment();
+            }
+            match attempted {
                 Ok(mut response) => {
                     response.max_retries = Some(num_retries);
                     return Ok(response);
@@ -1469,11 +1497,20 @@ impl<H: RouterHost> Call<'_, H> {
         let pick_started = self.health().now_time();
         let (deployment, candidates) = match self.pick_for_attempt(level, inputs, retry).await {
             Ok(picked) => picked,
-            Err(failed) if request.passthrough_on_no_deployment => {
+            Err(failed)
+                if request.passthrough_on_no_deployment
+                    && !(request.keep_callback_filter_refusal
+                        && failed.error.is_callback_filter_refusal()) =>
+            {
                 self.pick_failed(level, &failed.error);
                 return self.unrouted_attempt(level, (retry, max_retries)).await;
             }
-            Err(failed) => return Err(failed),
+            Err(failed) => {
+                return Err(Failed {
+                    raised_while_picking: true,
+                    ..failed
+                });
+            }
         };
         self.host.observe(&RouterEvent::Selected {
             model_group: candidates.model_group.clone(),
@@ -1621,6 +1658,7 @@ impl<H: RouterHost> Call<'_, H> {
                         deployment_id: Some(deployment.id.clone()),
                         routed: routed_name(target, &candidates),
                         served_as: candidates.served_as.clone(),
+                        raised_while_picking: false,
                     });
                 }
                 Ok(RouterResponse {
@@ -1657,7 +1695,7 @@ impl<H: RouterHost> Call<'_, H> {
                                     failure.num_retries = Some(0);
                                 }
                             }
-                            RaisedBy::Host(_) | RaisedBy::Core
+                            RaisedBy::Host(_) | RaisedBy::Core | RaisedBy::CallbackFilter
                                 if !failure.recorded && !failure.queue_rejected() =>
                             {
                                 self.record_failure(
@@ -1669,7 +1707,7 @@ impl<H: RouterHost> Call<'_, H> {
                                 )
                                 .await;
                             }
-                            RaisedBy::Host(_) | RaisedBy::Core => {}
+                            RaisedBy::Host(_) | RaisedBy::Core | RaisedBy::CallbackFilter => {}
                         }
                         Some(deployment.id.clone())
                     }
@@ -1680,6 +1718,7 @@ impl<H: RouterHost> Call<'_, H> {
                     deployment_id: failed_deployment,
                     routed: routed_name(target, &candidates),
                     served_as: candidates.served_as.clone(),
+                    raised_while_picking: false,
                 })
             }
         }

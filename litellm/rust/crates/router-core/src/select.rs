@@ -13,7 +13,7 @@ use litellm_router_types::RoutingStrategy;
 use crate::{
     Call, RouterStateSnapshot,
     config::Op,
-    error::Error,
+    error::{Error, RaisedBy},
     health_routing::WhenAllUnhealthy,
     host::{RouterHost, RouterRequest, RoutingContext, SelectStage},
     precall::PreCallFacts,
@@ -563,7 +563,11 @@ impl<H: RouterHost> Call<'_, H> {
             let filtered = self
                 .host
                 .filter_deployments_by_callbacks(&ctx, healthy)
-                .await?;
+                .await
+                .map_err(|failure| Error::Attempt {
+                    failure: Box::new(failure),
+                    raised_by: RaisedBy::CallbackFilter,
+                })?;
             healthy = filtered.kept;
             filtered.preferred
         } else {

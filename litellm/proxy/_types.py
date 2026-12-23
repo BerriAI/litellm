@@ -39,6 +39,7 @@ from typing_extensions import (
 
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
+from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     OTEL_DESTINATION_VALIDATORS,
     validate_arize_otlp_protocol_value,
@@ -46,7 +47,7 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_span_scope_value,
     validate_no_callback_env_reference,
 )
-from litellm.litellm_core_utils.routing_common_utils import carries_fallback_failure
+from litellm.litellm_core_utils.routing_common_utils import extract_fallback_failure_detail
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
 from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
@@ -64,7 +65,8 @@ from litellm.types.integrations.compression_interception import (
 from litellm.types.integrations.otel_span_attributes import (
     SpanAttributes as SpanAttributes,  # noqa: PLC0414  # public re-export
 )
-from litellm.types.integrations.slack_alerting import AlertType
+from litellm.types.integrations.slack_alerting import AlertType as AlertType  # noqa: PLC0414  # re-exported
+from litellm.types.integrations.slack_alerting import ConfigurableAlertType
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -231,6 +233,8 @@ class LitellmTableNames(str, enum.Enum):
     UI_SETTINGS_TABLE_NAME = "LiteLLM_UISettings"
     AGENT_TABLE_NAME = "LiteLLM_AgentsTable"
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
+    MCP_SERVER_TABLE_NAME = "LiteLLM_MCPServerTable"
+    MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
 
 
 from litellm.types.integrations.slack_alerting import (
@@ -546,6 +550,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/mcp/server",
         "/v1/mcp/server/{path:path}",
         "/v1/mcp/sessions",
+        "/v1/mcp/logs",
     ]
 
     # Backwards-compat union — virtual keys may be configured with
@@ -575,9 +580,16 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
     )
 
+    agent_change_routes = (
+        "/v1/change_requests",
+        "/v1/change_requests/{change_id}",
+        "/v1/change_requests/{change_id}/withdraw",
+        "/v1/change_requests/{change_id}/decide",
+    )
+
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
-    agent_routes = agent_inference_routes + agent_management_routes
+    agent_routes = agent_inference_routes + agent_management_routes + agent_change_routes
 
     google_routes = [
         "/antigravity/code-assist/v1internal:{method}",
@@ -585,16 +597,22 @@ class LiteLLMRoutes(enum.Enum):
         "/v1beta/models/{model_name:path}:countTokens",
         "/v1beta/models/{model_name:path}:generateContent",
         "/v1beta/models/{model_name:path}:streamGenerateContent",
+        "/v1/models/{model_name:path}:countTokens",
+        "/v1/models/{model_name:path}:generateContent",
+        "/v1/models/{model_name:path}:streamGenerateContent",
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
         # Google Interactions API
         "/interactions",
         "/v1beta/interactions",
+        "/v1/interactions",
         "/interactions/{interaction_id}",
         "/v1beta/interactions/{interaction_id}",
+        "/v1/interactions/{interaction_id}",
         "/interactions/{interaction_id}/cancel",
         "/v1beta/interactions/{interaction_id}/cancel",
+        "/v1/interactions/{interaction_id}/cancel",
         # Google Managed Agents API
         "/v1beta/agents",
         "/v1beta/agents/{name}",
@@ -637,6 +655,7 @@ class LiteLLMRoutes(enum.Enum):
         "/user/info",
         "/v2/user/info",
         "/management/v1/users/me",
+        "/management/v1/users/me/permissions",
         "/model/info",
         "/v1/model/info",
         "/v2/model/info",
@@ -691,6 +710,7 @@ class LiteLLMRoutes(enum.Enum):
     team_service_account_key_routes = (
         KeyManagementRoutes.KEY_GENERATE.value,
         KeyManagementRoutes.KEY_UPDATE.value,
+        KeyManagementRoutes.KEY_DELETE.value,
     )
 
     management_routes = (
@@ -773,6 +793,7 @@ class LiteLLMRoutes(enum.Enum):
         + key_management_routes
         + mcp_management_routes
         + list(agent_management_routes)
+        + list(agent_change_routes)
         + list(skill_hub_routes)
     )
 
@@ -903,6 +924,7 @@ class LiteLLMRoutes(enum.Enum):
             # Create/update/delete and test_connection stay admin-only.
             "/search_tools/list",
             "/search_tools/ui/available_providers",
+            "/model/provider_plugins",
         ]
         + spend_tracking_routes
         + key_management_routes
@@ -943,6 +965,8 @@ class LiteLLMRoutes(enum.Enum):
         # sharing or deleting needs the owner or a proxy admin.
         "/artifact/list",
         "/artifact/{artifact_id}",
+        "/artifact/{artifact_id}/comments",
+        "/artifact/{artifact_id}/comments/{comment_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",
@@ -1036,6 +1060,7 @@ class LiteLLMRoutes(enum.Enum):
         # Agent registry - reads are role-scoped and writes are proxy-admin-gated
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
+        *agent_change_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 
@@ -1390,6 +1415,8 @@ class KeyRequest(LiteLLMPydanticObjectBase):
     @model_validator(mode="before")
     @classmethod
     def validate_at_least_one(cls, values):
+        if isinstance(values, bytes):
+            return values
         if not values.get("keys") and not values.get("key_aliases"):
             raise ValueError("At least one of 'keys' or 'key_aliases' must be provided.")
         return values
@@ -2007,6 +2034,8 @@ class NewCustomerRequest(BudgetNewRequest):
     @model_validator(mode="before")
     @classmethod
     def check_user_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if values.get("max_budget") is not None and values.get("budget_id") is not None:
             raise ValueError("Set either 'max_budget' or 'budget_id', not both.")
 
@@ -2266,12 +2295,16 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
     @model_validator(mode="before")
     @classmethod
     def validate_callback_vars(cls, values, info: ValidationInfo):
+        if isinstance(values, bytes):
+            return values
         is_stored_entry: Final = bool(info.context and info.context.get(STORED_CALLBACK_ENTRY))
         callback_vars: Final = values.get("callback_vars", {})
         for key, value in callback_vars.items():
             if key not in CALLBACK_VAR_NAMES:
                 raise ValueError(f"Invalid callback variable: {key}. Must be one of {set(CALLBACK_VAR_NAMES)}")
             if key in OTEL_DESTINATION_VARS and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string, got {type(value).__name__}")
+            if key == "arize_project_name" and value is not None and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string, got {type(value).__name__}")
             if value is None and not is_stored_entry:
                 continue
@@ -3044,7 +3077,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="List of alerting integrations - e.g. `alerting: ['slack', 'webhook', 'email']`. 'slack' posts Slack-format messages to any Slack-compatible webhook (Slack, Rocket.Chat, Mattermost); 'webhook' posts structured JSON budget alerts to WEBHOOK_URL",
     )
-    alert_types: list[AlertType] | None = Field(
+    alert_types: list[ConfigurableAlertType] | None = Field(
         None,
         description="List of alerting types. By default it is all alerts",
     )
@@ -3353,9 +3386,23 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         default=False,
         description="Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.",
     )
+    mcp_remove_single_server_prefix: bool = Field(
+        default=False,
+        description="When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.",
+    )
     require_key_mcp_access_defined: bool | None = Field(
         None,
         description="When true, a virtual key that grants no MCP servers of its own inherits none from its team, so the team acts as a ceiling rather than a default and the key reaches no MCP servers until it grants some explicitly or through an access group. Keyless subjects admitted through a gateway or the dashboard are unaffected, since team membership is their only access path. Default false: such a key inherits every MCP server its team holds.",
+    )
+    safeguards_classifier_model: str | None = Field(
+        None,
+        description="Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means no review.",
+    )
+    safeguards_classifier_threshold: float | None = Field(
+        None,
+        gt=0,
+        le=1,
+        description="Probability, above 0 and up to 1, from which a decision model set as safeguards_classifier_model flags a tool call. Lower catches more and raises more false alarms. Chat models ignore it. Unset means 0.7.",
     )
     mcp_client_id_header: str | None = Field(
         None,
@@ -3741,6 +3788,8 @@ class NewProjectRequest(LiteLLM_BudgetTable):
     @model_validator(mode="before")
     @classmethod
     def set_model_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if "tags" in values and values["tags"] is not None:
             if not isinstance(values["tags"], list):
                 raise ValueError(f"tags must be a list of strings, got {type(values['tags']).__name__}")
@@ -3777,6 +3826,8 @@ class UpdateProjectRequest(LiteLLM_BudgetTable):
     @model_validator(mode="before")
     @classmethod
     def set_model_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if "tags" in values and values["tags"] is not None:
             if not isinstance(values["tags"], list):
                 raise ValueError(f"tags must be a list of strings, got {type(values['tags']).__name__}")
@@ -3929,6 +3980,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     response_format: JsonValue = None
     web_search_options: JsonValue = None
     instructions: JsonValue = None
+    extra_body: JsonValue = None
     system_instruction: JsonValue = Field(
         default=None,
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),
@@ -4304,16 +4356,29 @@ class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):
     end_time: datetime | None = None
 
 
+# Litellm router.py returns "No healthy deployment available" when there are no deployments available
+# Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
+_NO_DEPLOYMENT_MESSAGES: Final = ("No healthy deployment available", "No deployments available")
+_RATE_LIMIT_ERROR_PREFIX: Final = "litellm.RateLimitError: "
+
+
+def _is_router_no_deployment_error(detail: str) -> bool:
+    return detail.removeprefix(_RATE_LIMIT_ERROR_PREFIX).startswith(_NO_DEPLOYMENT_MESSAGES)
+
+
 def proxy_exception_status_code(message: str, code: str) -> str:
-    if carries_fallback_failure(message):
-        return code
-    # Litellm router.py returns "No healthy deployment available" when there are no deployments available
-    # Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
-    if "No healthy deployment available" in message or "No deployments available" in message:
+    fallback_failure: Final = extract_fallback_failure_detail(message)
+    if fallback_failure is not None:
+        return "429" if _is_router_no_deployment_error(fallback_failure) else code
+    if any(no_deployment in message for no_deployment in _NO_DEPLOYMENT_MESSAGES):
         return "429"
     if RouterErrors.no_deployments_with_tag_routing.value in message:
         return "401"
     return code
+
+
+def openai_error_body_code(carried_code: object, status_code: str) -> str:
+    return CONTEXT_LENGTH_EXCEEDED_CODE if carried_code == CONTEXT_LENGTH_EXCEEDED_CODE else status_code
 
 
 class ProxyException(Exception):
@@ -4353,7 +4418,7 @@ class ProxyException(Exception):
             "message": self.message,
             "type": self.type,
             "param": self.param,
-            "code": self.code,
+            "code": openai_error_body_code(self.openai_code, self.code),
         }
         if self.provider_specific_fields:
             error_dict["provider_specific_fields"] = self.provider_specific_fields
@@ -5267,6 +5332,15 @@ class UnregisteredJWTClientBehavior(str, enum.Enum):
     LINK_ONLY = "link_only"
 
 
+def _refuse_null(value: object) -> object:
+    if value is None:
+        raise ValueError(
+            "must not be null. An os.environ/ reference to an unset variable resolves to null, "
+            "so set that variable or remove the key"
+        )
+    return value
+
+
 class JWTIssuerConfig(LiteLLMBaseModel):
     """
     Issuer-bound JWT validation configuration.
@@ -5321,11 +5395,11 @@ class JWTIssuerConfig(LiteLLMBaseModel):
     customer_team_id_jwt_field: str | None = None
     virtual_key_claim_field: str | None = Field(
         default=None,
-        description="Issuer-specific claim path used for the virtual key mapping lookup. Falls back to the global field.",
+        description="Issuer-specific claim path used for the virtual key mapping lookup. Falls back to the global field, or to sub when spiffe_trust_domain is set.",
     )
     unregistered_jwt_client_behavior: UnregisteredJWTClientBehavior | None = Field(
         default=None,
-        description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy.",
+        description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy, or to reject when spiffe_trust_domain is set.",
     )
     agent_identity_provider: Literal["okta"] | None = Field(
         default=None,
@@ -5335,8 +5409,32 @@ class JWTIssuerConfig(LiteLLMBaseModel):
         default=None,
         description="The Okta org this issuer belongs to. Required with agent_identity_provider: okta.",
     )
+    spiffe_trust_domain: str | None = Field(
+        default=None,
+        description=(
+            "The SPIFFE trust domain this issuer signs for, such as example.org. When set, every token from the issuer "
+            "must be a JWT-SVID whose sub is a SPIFFE ID in this trust domain."
+        ),
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("spiffe_trust_domain", mode="before")
+    @classmethod
+    def refuse_a_null_spiffe_trust_domain(cls, value: object) -> object:
+        return _refuse_null(value)
+
+    @model_validator(mode="after")
+    def validate_spiffe_issuer(self) -> "JWTIssuerConfig":
+        if self.spiffe_trust_domain is None:
+            return self
+        if not re.fullmatch(r"[a-z0-9._-]{1,255}", self.spiffe_trust_domain):
+            raise ValueError(
+                f"spiffe_trust_domain must be a lowercase SPIFFE trust domain name, got {self.spiffe_trust_domain!r}"
+            )
+        if self.disable_audience_validation:
+            raise ValueError("spiffe_trust_domain needs audience validation")
+        return self
 
     @model_validator(mode="after")
     def validate_okta_agent_issuer(self) -> "JWTIssuerConfig":
@@ -5367,6 +5465,19 @@ class JWTIssuerConfig(LiteLLMBaseModel):
                 f"JWT issuer {self.issuer} cannot set audience and disable_audience_validation=True together"
             )
         return self
+
+    @property
+    def own_virtual_key_claim_field(self) -> str | None:
+        """A SPIFFE issuer never inherits the global field or policy, whose defaults admit every workload."""
+        if self.virtual_key_claim_field is None and self.spiffe_trust_domain is not None:
+            return "sub"
+        return self.virtual_key_claim_field
+
+    @property
+    def own_unregistered_jwt_client_behavior(self) -> UnregisteredJWTClientBehavior | None:
+        if self.unregistered_jwt_client_behavior is None and self.spiffe_trust_domain is not None:
+            return UnregisteredJWTClientBehavior.REJECT
+        return self.unregistered_jwt_client_behavior
 
 
 DEFAULT_JWKS_STALE_TTL: Final = 3600
@@ -5583,8 +5694,10 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
             "If True, when a configured team_id_jwt_field / team_ids_jwt_field "
             "claim is present but does not resolve to any known team, defer to "
             "the single-team DB fallback (caller's only team membership) "
-            "instead of raising. Default False preserves strict claim-based "
-            "authorization."
+            "instead of raising. With team_id_upsert on, a caller without exactly "
+            "one team membership gets a 401 when the claimed team, or the "
+            "team_id_default team when the token has no claim, cannot be created. "
+            "Default False preserves strict claim-based authorization."
         ),
     )
     fallback_to_db_teams: bool = Field(
@@ -5664,11 +5777,24 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     @field_validator("public_key_url", "audience", mode="before")
     @classmethod
     def refuse_a_null_global_jwks_url_or_audience(cls, value: object) -> object:
-        if value is None:
-            raise ValueError(
-                "must not be null. An os.environ/ reference to an unset variable resolves to null, "
-                "so set that variable or remove the key"
-            )
+        return _refuse_null(value)
+
+    @field_validator("issuers", mode="after")
+    @classmethod
+    def refuse_a_spiffe_issuer_listed_twice(
+        cls, value: Sequence[JWTIssuerConfig] | None
+    ) -> Sequence[JWTIssuerConfig] | None:
+        issuers: Final = tuple(config.issuer for config in value or ())
+        repeated: Final = next(
+            (
+                config.issuer
+                for config in value or ()
+                if config.spiffe_trust_domain is not None and issuers.count(config.issuer) > 1
+            ),
+            None,
+        )
+        if repeated is not None:
+            raise ValueError(f"JWT issuer {repeated} sets spiffe_trust_domain and is listed more than once")
         return value
 
     def get_issuer_config(self, issuer: str | None) -> JWTIssuerConfig | None:
@@ -5679,12 +5805,12 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     def is_virtual_key_mapping_configured(self) -> bool:
         if self.virtual_key_claim_field is not None:
             return True
-        return any(config.virtual_key_claim_field is not None for config in self.issuers or ())
+        return any(config.own_virtual_key_claim_field is not None for config in self.issuers or ())
 
     def get_virtual_key_claim_field(self, issuer: str | None) -> str | None:
         issuer_config: Final = self.get_issuer_config(issuer)
-        if issuer_config is not None and issuer_config.virtual_key_claim_field is not None:
-            return issuer_config.virtual_key_claim_field
+        if issuer_config is not None and issuer_config.own_virtual_key_claim_field is not None:
+            return issuer_config.own_virtual_key_claim_field
         return self.virtual_key_claim_field
 
     def is_user_identity_claim(self, claim_field: str, issuer: str | None) -> bool:
@@ -5698,8 +5824,8 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
 
     def get_unregistered_jwt_client_behavior(self, issuer: str | None) -> UnregisteredJWTClientBehavior:
         issuer_config: Final = self.get_issuer_config(issuer)
-        if issuer_config is not None and issuer_config.unregistered_jwt_client_behavior is not None:
-            return issuer_config.unregistered_jwt_client_behavior
+        if issuer_config is not None and issuer_config.own_unregistered_jwt_client_behavior is not None:
+            return issuer_config.own_unregistered_jwt_client_behavior
         return self.unregistered_jwt_client_behavior
 
 
@@ -5749,6 +5875,12 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
     max_parallel_requests: int | None = Field(
         default=None, ge=0, le=2_147_483_647, description="Default maximum parallel requests for new users"
     )
+    tpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default tokens per minute limit for new users"
+    )
+    rpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default requests per minute limit for new users"
+    )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 
     teams: list[str] | list[NewUserRequestTeam] | None = Field(
@@ -5761,7 +5893,7 @@ class StoredDefaultInternalUserParams(DefaultInternalUserParams):
     __doc__ = DefaultInternalUserParams.__doc__
     model_config = ConfigDict(frozen=True)
 
-    _read_parallel_limit = field_validator("max_parallel_requests", mode="wrap")(_none_when_invalid)
+    _read_limits = field_validator("max_parallel_requests", "tpm_limit", "rpm_limit", mode="wrap")(_none_when_invalid)
 
 
 class BaseDailySpendTransaction(TypedDict):

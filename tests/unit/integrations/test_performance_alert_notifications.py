@@ -115,8 +115,9 @@ async def test_opted_in_summary_reaches_slack_from_the_notification_job(monkeypa
     client: Final = MagicMock()
     client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
     client.writer_db.query_raw = AsyncMock(return_value=[{"param_name": "receipt"}])
+    client.writer_db.tx.return_value.__aenter__.return_value.execute_raw = AsyncMock(return_value=0)
     client.writer_db.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
-        side_effect=((), ({"id": 1},), (), (alert.model_dump(mode="json"),))
+        side_effect=(({"id": 1},), (alert.model_dump(mode="json"),))
     )
     posted: Final = MagicMock(return_value=httpx.Response(200, text="ok"))
     handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(posted))
@@ -146,8 +147,9 @@ async def test_unavailable_webhook_does_not_block_other_destinations(
     client: Final = MagicMock()
     client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
     client.writer_db.query_raw = AsyncMock(return_value=[{"param_name": "receipt"}])
+    client.writer_db.tx.return_value.__aenter__.return_value.execute_raw = AsyncMock(return_value=0)
     client.writer_db.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
-        side_effect=((), ({"id": 1},), (), (alert.model_dump(mode="json"),)) * 2
+        side_effect=(({"id": 1},), (alert.model_dump(mode="json"),)) * 2
     )
     posted: Final = MagicMock(side_effect=(failure, httpx.Response(200)))
     handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(posted))
@@ -184,21 +186,15 @@ async def test_opted_in_email_reaches_recipients_across_pages(monkeypatch: pytes
         side_effect=(MagicMock(param_value={"email_settings": {"Performance Alerts": True}}), None, None)
     )
     client.writer_db.query_raw = AsyncMock(return_value=[{"param_name": "receipt"}])
+    client.writer_db.tx.return_value.__aenter__.return_value.execute_raw = AsyncMock(return_value=0)
     client.writer_db.tx.return_value.__aenter__.return_value.query_raw = AsyncMock(
         side_effect=(
-            (),
             ({"user_id": "a", "email": "first@example.com"},),
-            (),
             ({"id": 1},),
-            (),
             (alert.model_dump(mode="json"),),
-            (),
             ({"user_id": "b", "email": "second@example.com"},),
-            (),
             ({"id": 1},),
-            (),
             (alert.model_dump(mode="json"),),
-            (),
             (),
         )
     )
@@ -260,7 +256,8 @@ async def test_service_summary_reads_only_service_alerts_and_keeps_its_own_curso
     client.writer_db.litellm_config.find_unique = AsyncMock(return_value=None)
     client.writer_db.query_raw = AsyncMock(return_value=[{"param_name": "receipt"}])
     transaction: Final = client.writer_db.tx.return_value.__aenter__.return_value
-    transaction.query_raw = AsyncMock(side_effect=((), ({"id": 1},), (), (alert.model_dump(mode="json"),)))
+    transaction.query_raw = AsyncMock(side_effect=(({"id": 1},), (alert.model_dump(mode="json"),)))
+    transaction.execute_raw = AsyncMock(return_value=0)
     posted: Final = MagicMock(return_value=httpx.Response(200, text="ok"))
     handler: Final = AsyncHTTPHandler(transport=httpx.MockTransport(posted))
     try:
