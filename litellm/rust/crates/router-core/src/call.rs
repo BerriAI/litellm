@@ -689,22 +689,29 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// Whether a deployment of the order tier is only out for now, cooling down or marked
-    /// unhealthy by the background health checks, so a later try of the same request can find it.
+    /// unhealthy by the background health checks, so a later try of the same request can find
+    /// it. It reads the pool a pick's cooldown and health-check filters read.
     async fn is_out_for_now(&self, level: &Level<'_>, (group, order): &(String, i64)) -> bool {
-        let listing_team = level.request.listing_team_id.as_deref();
-        let members: Vec<_> = group_members(level.snapshot, group, listing_team)
-            .into_iter()
-            .filter(|d| d.listed_for_team(listing_team))
+        let Ok(candidates) = self
+            .select_candidates(level.snapshot, level.op, level.request, group, &counting())
+            .await
+        else {
+            return false;
+        };
+        let unpaused: Vec<_> = candidates
+            .all
+            .iter()
+            .filter(|d| !d.model_info.blocked)
+            .cloned()
             .collect();
-        let skip_batch_only = skips_batch_only(level.request, &members);
-        let ids: Vec<String> = members
+        let ids: Vec<String> = unpaused
             .iter()
             .filter(|d| d.order() == Some(*order))
             .map(|d| d.id.clone())
             .collect();
         if self
             .health()
-            .cooling(&ids, !skip_batch_only)
+            .cooling(&ids, !candidates.skips_batch_only)
             .await
             .is_ok_and(|cooling| !cooling.is_empty())
         {
@@ -715,16 +722,11 @@ impl<H: RouterHost> Call<'_, H> {
         } else {
             WhenAllUnhealthy::KeepAll
         };
-        let unpaused: Vec<_> = members
-            .into_iter()
-            .filter(|d| !d.model_info.blocked)
-            .collect();
-        let unpaused_of_tier = unpaused.iter().filter(|d| ids.contains(&d.id)).count();
         let checked = self
             .health()
             .health_check_filter(&level.snapshot.settings, unpaused, when_all_unhealthy)
             .await;
-        checked.iter().filter(|d| ids.contains(&d.id)).count() < unpaused_of_tier
+        checked.iter().filter(|d| ids.contains(&d.id)).count() < ids.len()
     }
 
     /// `run_async_fallback` over one chain: the depth is checked once on entry, then every
