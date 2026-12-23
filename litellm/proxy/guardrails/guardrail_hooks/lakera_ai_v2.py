@@ -491,7 +491,7 @@ class LakeraAIGuardrail(CustomGuardrail):
             raise BaseLLMException(
                 status_code=lakera_status if lakera_status == 429 or lakera_status >= 500 else 400,
                 message=f"Guardrail '{self.guardrail_name}' failed: Lakera returned an error",
-            ) from e
+            ) from None
         finally:
             ####################################################
             # Create Guardrail Trace for logging on Langfuse, Datadog, etc.
