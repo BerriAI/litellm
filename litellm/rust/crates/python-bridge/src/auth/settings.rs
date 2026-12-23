@@ -35,16 +35,19 @@ fn role_permissions(general: &Bound<'_, PyAny>) -> PyResult<Option<Box<[RolePerm
         .map(|permissions| Some(permissions.into()))
 }
 
-/// `model_dump` spells every unset field as null, and the core refuses a null trust domain. Python has already refused
-/// one the operator wrote, so any null left here is an issuer that never set the key.
-fn omit_unset_trust_domains(dumped: &Bound<'_, PyAny>) -> PyResult<()> {
+/// `model_dump` spells every unset field as null, and the core refuses null trust domains and
+/// `aws_org_id` values. Python has already refused any explicit null the operator wrote, so any
+/// null left here is an issuer that never set the key.
+fn omit_unset_issuer_guards(dumped: &Bound<'_, PyAny>) -> PyResult<()> {
     let Some(issuers) = get(dumped, "issuers")? else {
         return Ok(());
     };
     issuers.try_iter()?.try_for_each(|issuer| {
         let issuer = issuer?;
-        if get(&issuer, "spiffe_trust_domain")?.is_none() {
-            issuer.call_method1("pop", ("spiffe_trust_domain", issuer.py().None()))?;
+        for key in ["spiffe_trust_domain", "aws_org_id"] {
+            if get(&issuer, key)?.is_none() {
+                issuer.call_method1("pop", (key, issuer.py().None()))?;
+            }
         }
         Ok(())
     })
@@ -61,7 +64,7 @@ pub(crate) fn jwt_auth(litellm_jwtauth: &Bound<'_, PyAny>) -> PyResult<JwtAuthSe
         PySet::new(py, [PyString::new(py, "custom_validate")])?,
     )?;
     let dumped = litellm_jwtauth.call_method("model_dump", (), Some(&kwargs))?;
-    omit_unset_trust_domains(&dumped)?;
+    omit_unset_issuer_guards(&dumped)?;
     let custom_validate = litellm_jwtauth.getattr("custom_validate")?;
     Ok(JwtAuthSettings {
         custom_validate: (!custom_validate.is_none())

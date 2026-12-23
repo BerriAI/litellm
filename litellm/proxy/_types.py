@@ -5418,13 +5418,38 @@ class JWTIssuerConfig(LiteLLMBaseModel):
             "must be a JWT-SVID whose sub is a SPIFFE ID in this trust domain."
         ),
     )
+    aws_org_id: str | None = Field(
+        default=None,
+        description=(
+            "AWS Organization ID (e.g. o-abc1234567) required in claims['https://sts.amazonaws.com/']['org_id'] "
+            "after signature and audience verification. Required when issuer is https://*.tokens.sts.global.api.aws."
+        ),
+    )
 
     model_config = ConfigDict(extra="forbid")
 
-    @field_validator("spiffe_trust_domain", mode="before")
+    @field_validator("spiffe_trust_domain", "aws_org_id", mode="before")
     @classmethod
-    def refuse_a_null_spiffe_trust_domain(cls, value: object) -> object:
+    def refuse_a_null_issuer_guard(cls, value: object) -> object:
         return _refuse_null(value)
+
+    @model_validator(mode="after")
+    def validate_aws_sts_issuer(self) -> "JWTIssuerConfig":
+        wildcard: Final = "https://*.tokens.sts.global.api.aws"
+        if "*" in self.issuer and self.issuer != wildcard:
+            raise ValueError(f"Wildcard JWT issuer patterns are only supported for {wildcard}, got {self.issuer!r}")
+        if self.aws_org_id is not None and not re.fullmatch(r"o-[a-z0-9]{10,32}", self.aws_org_id):
+            raise ValueError(
+                f"aws_org_id must be an AWS Organization ID matching ^o-[a-z0-9]{{10,32}}$, got {self.aws_org_id!r}"
+            )
+        if self.issuer == wildcard:
+            if self.aws_org_id is None:
+                raise ValueError(f"Wildcard JWT issuer {wildcard} requires aws_org_id")
+            if self.jwks_url:
+                raise ValueError(f"Wildcard JWT issuer {wildcard} cannot set a static jwks_url")
+        if (self.issuer == wildcard or self.aws_org_id is not None) and self.disable_audience_validation:
+            raise ValueError("aws_org_id needs audience validation")
+        return self
 
     @model_validator(mode="after")
     def validate_spiffe_issuer(self) -> "JWTIssuerConfig":
@@ -5787,22 +5812,27 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
         cls, value: Sequence[JWTIssuerConfig] | None
     ) -> Sequence[JWTIssuerConfig] | None:
         issuers: Final = tuple(config.issuer for config in value or ())
-        repeated: Final = next(
-            (
-                config.issuer
-                for config in value or ()
-                if config.spiffe_trust_domain is not None and issuers.count(config.issuer) > 1
-            ),
-            None,
-        )
-        if repeated is not None:
-            raise ValueError(f"JWT issuer {repeated} sets spiffe_trust_domain and is listed more than once")
+        for config in value or ():
+            if issuers.count(config.issuer) <= 1:
+                continue
+            if config.spiffe_trust_domain is not None:
+                raise ValueError(f"JWT issuer {config.issuer} sets spiffe_trust_domain and is listed more than once")
+            if config.aws_org_id is not None or config.issuer == "https://*.tokens.sts.global.api.aws":
+                raise ValueError(f"JWT issuer {config.issuer} sets aws_org_id and is listed more than once")
         return value
 
     def get_issuer_config(self, issuer: str | None) -> JWTIssuerConfig | None:
         if issuer is None or self.issuers is None:
             return None
-        return next((config for config in self.issuers if config.issuer == issuer), None)
+        exact: Final = next((config for config in self.issuers if config.issuer == issuer), None)
+        if exact is not None:
+            return exact
+        if re.fullmatch(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.tokens\.sts\.global\.api\.aws", issuer):
+            return next(
+                (config for config in self.issuers if config.issuer == "https://*.tokens.sts.global.api.aws"),
+                None,
+            )
+        return None
 
     def is_virtual_key_mapping_configured(self) -> bool:
         if self.virtual_key_claim_field is not None:

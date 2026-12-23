@@ -324,13 +324,16 @@ def test_management_requests_leave_omitted_rate_limits_unset(
     assert request.model_dump(include={"rpm_limit", "tpm_limit"}, exclude_unset=True) == {}
 
 
-@pytest.mark.parametrize(("response_model", "identifiers"), (
-    (GenerateKeyResponse, {"key": "sk-test"}),
-    (NewUserResponse, {"key": "sk-test"}),
-    (LiteLLM_TeamTable, {"team_id": "team-test"}),
-    (LiteLLM_UserTable, {"user_id": "user-test"}),
-    (LiteLLM_BudgetTable, {"budget_id": "budget-test"}),
-))
+@pytest.mark.parametrize(
+    ("response_model", "identifiers"),
+    (
+        (GenerateKeyResponse, {"key": "sk-test"}),
+        (NewUserResponse, {"key": "sk-test"}),
+        (LiteLLM_TeamTable, {"team_id": "team-test"}),
+        (LiteLLM_UserTable, {"user_id": "user-test"}),
+        (LiteLLM_BudgetTable, {"budget_id": "budget-test"}),
+    ),
+)
 def test_existing_negative_rate_limits_remain_readable(
     response_model: type[BaseModel], identifiers: dict[str, str]
 ) -> None:
@@ -340,10 +343,13 @@ def test_existing_negative_rate_limits_remain_readable(
 
 
 def test_existing_customer_negative_rate_limits_remain_readable() -> None:
-    customer: Final = LiteLLM_EndUserTable.model_validate({
-        "user_id": "customer-test", "blocked": False,
-        "litellm_budget_table": {"rpm_limit": -1, "tpm_limit": -100},
-    })
+    customer: Final = LiteLLM_EndUserTable.model_validate(
+        {
+            "user_id": "customer-test",
+            "blocked": False,
+            "litellm_budget_table": {"rpm_limit": -1, "tpm_limit": -100},
+        }
+    )
     assert customer.litellm_budget_table is not None
     assert customer.litellm_budget_table.rpm_limit == -1
     assert customer.litellm_budget_table.tpm_limit == -100
@@ -601,6 +607,99 @@ def test_ordinary_issuers_listed_twice_still_load_beside_a_spiffe_issuer() -> No
     assert [config.issuer for config in jwt_auth.issuers or ()] == [plain["issuer"]] * 2 + [_SPIFFE_ISSUER["issuer"]]
 
 
+_AWS_WILDCARD_ISSUER: Final = {
+    "issuer": "https://*.tokens.sts.global.api.aws",
+    "audience": "https://litellm.example.com",
+    "aws_org_id": "o-abc1234567",
+}
+
+
+def test_aws_sts_wildcard_issuer_loads_and_matches_single_label_accounts() -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    jwt_auth: Final = LiteLLM_JWTAuth(
+        issuers=[
+            dict(_AWS_WILDCARD_ISSUER),
+            {
+                "issuer": "https://prod-1.tokens.sts.global.api.aws",
+                "audience": "https://litellm-prod.example.com",
+                "aws_org_id": "o-abc1234567",
+            },
+        ]
+    )
+
+    exact = jwt_auth.get_issuer_config("https://prod-1.tokens.sts.global.api.aws")
+    assert exact is not None
+    assert exact.issuer == "https://prod-1.tokens.sts.global.api.aws"
+
+    wildcard_match = jwt_auth.get_issuer_config("https://dev-2.tokens.sts.global.api.aws")
+    assert wildcard_match is not None
+    assert wildcard_match.issuer == "https://*.tokens.sts.global.api.aws"
+
+    assert jwt_auth.get_issuer_config("https://a.b.tokens.sts.global.api.aws") is None
+    assert jwt_auth.get_issuer_config("https://evil.com@.tokens.sts.global.api.aws") is None
+    assert jwt_auth.get_issuer_config("http://dev-2.tokens.sts.global.api.aws") is None
+    assert jwt_auth.get_issuer_config("https://dev-2.tokens.sts.global.api.aws/extra") is None
+
+
+@pytest.mark.parametrize(
+    ("entry", "match"),
+    (
+        pytest.param(
+            {"issuer": "https://*.example.com", "audience": "litellm", "aws_org_id": "o-abc1234567"},
+            "only supported for",
+            id="arbitrary_wildcard",
+        ),
+        pytest.param(
+            {"issuer": "https://*.tokens.sts.global.api.aws", "audience": "litellm"},
+            "requires aws_org_id",
+            id="missing_aws_org_id",
+        ),
+        pytest.param(
+            {**_AWS_WILDCARD_ISSUER, "aws_org_id": None},
+            "must not be null",
+            id="null_aws_org_id",
+        ),
+        pytest.param(
+            {**_AWS_WILDCARD_ISSUER, "aws_org_id": "not-an-org"},
+            "AWS Organization ID",
+            id="invalid_aws_org_id",
+        ),
+        pytest.param(
+            {**_AWS_WILDCARD_ISSUER, "jwks_url": "https://evil.example/jwks"},
+            "static jwks_url",
+            id="static_jwks_url",
+        ),
+        pytest.param(
+            {
+                "issuer": "https://*.tokens.sts.global.api.aws",
+                "disable_audience_validation": True,
+                "aws_org_id": "o-abc1234567",
+            },
+            "audience validation",
+            id="disable_audience_validation",
+        ),
+    ),
+)
+def test_aws_sts_wildcard_issuer_rejects_unsafe_configs(entry: Mapping[str, object], match: str) -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    with pytest.raises(ValidationError, match=match):
+        _ = LiteLLM_JWTAuth(issuers=[dict(entry)])
+
+
+def test_duplicate_aws_sts_wildcard_issuer_fails_to_load() -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    with pytest.raises(ValidationError, match="listed more than once"):
+        _ = LiteLLM_JWTAuth(
+            issuers=[
+                dict(_AWS_WILDCARD_ISSUER),
+                {**_AWS_WILDCARD_ISSUER, "aws_org_id": "o-def1234567"},
+            ]
+        )
+
+
 @pytest.mark.parametrize("value", ["", None], ids=["empty", "null"])
 @pytest.mark.parametrize("field", ["audience", "public_key_url"])
 def test_litellm_jwtauth_refuses_an_empty_or_null_global_audience_or_jwks_url(field: str, value: str | None) -> None:
@@ -666,6 +765,8 @@ def test_change_password_request_passwords_hidden_from_repr():
     for rendered in (repr(request), str(request)):
         assert "hunter2hunter2" not in rendered
         assert "NewP@ssw0rd-2026" not in rendered
+
+
 @pytest.mark.parametrize("versions", [[], ["2099-01-01"]])
 def test_mcp_advertised_versions_reject_unavailable_revisions(versions):
     from pydantic import ValidationError
@@ -680,7 +781,12 @@ def test_mcp_advertised_versions_reject_unavailable_revisions(versions):
 def test_mcp_metadata_rejects_unavailable_upstream_protocol(revision):
     from litellm.proxy._types import NewMCPServerRequest, UpdateMCPServerRequest
 
-    payload = {"server_id": "test", "transport": "http", "url": "https://example.com/mcp", "mcp_info": {"protocol_version": revision}}
+    payload = {
+        "server_id": "test",
+        "transport": "http",
+        "url": "https://example.com/mcp",
+        "mcp_info": {"protocol_version": revision},
+    }
     for model in (NewMCPServerRequest, UpdateMCPServerRequest):
         with pytest.raises(ValidationError):
             model.model_validate(payload)
@@ -802,7 +908,10 @@ def test_an_enabled_stdio_mcp_server_still_needs_a_command_and_args(monkeypatch,
 def test_an_http_mcp_server_is_unaffected_by_the_stdio_flag(monkeypatch, request_model):
     monkeypatch.delenv("LITELLM_ENABLE_MCP_STDIO", raising=False)
 
-    assert request_model(server_id="http-1", transport="http", url="https://mcp.example.com").url == "https://mcp.example.com"
+    assert (
+        request_model(server_id="http-1", transport="http", url="https://mcp.example.com").url
+        == "https://mcp.example.com"
+    )
     with pytest.raises(ValidationError, match="url or spec_path is required"):
         request_model(server_id="http-1", transport="http")
 
@@ -815,10 +924,14 @@ def test_a_non_mapping_mcp_server_payload_gets_a_validation_error(request_model)
 
 @pytest.mark.parametrize("request_model", MCP_SERVER_REQUESTS)
 def test_modern_http_upstream_protocol_is_available(request_model):
-    parsed = request_model.model_validate({
-        "server_id": "modern", "transport": "http", "url": "https://example.com/mcp",
-        "mcp_info": {"protocol_version": "2026-07-28"},
-    })
+    parsed = request_model.model_validate(
+        {
+            "server_id": "modern",
+            "transport": "http",
+            "url": "https://example.com/mcp",
+            "mcp_info": {"protocol_version": "2026-07-28"},
+        }
+    )
     assert parsed.mcp_info["protocol_version"] == "2026-07-28"
     assert parsed.transport == "http"
 
