@@ -15,7 +15,10 @@ use crate::{
     config::Op,
     error::{AttemptError, Error, FailureKind, RaisedBy},
     fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
-    health::{GroupShape, should_retry_status, team_model_has_alternatives},
+    health::{
+        CooldownRule, GroupShape, Health, cooldown_rule, should_retry_status,
+        team_model_has_alternatives,
+    },
     host::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
         UncountedRetries,
@@ -1973,14 +1976,13 @@ impl<H: RouterHost> Call<'_, H> {
             .fallback_targets(&[candidates.model_group.as_str()])
             .is_some();
         let batch_call = !candidates.skips_batch_only;
+        let own_group = snapshot
+            .registry
+            .group(&deployment.model_name)
+            .unwrap_or_else(|| candidates.all.clone());
         let shape = GroupShape::of_failure(batch_call, has_fallback_group, |batch_call| {
             // The deployment's own group decides, also when the call named the deployment by id.
-            snapshot
-                .registry
-                .group(&deployment.model_name)
-                .map_or(deployment.peers_in(&candidates.all, batch_call) == 1, |group| {
-                    deployment.peers_in(&group, batch_call) == 1
-                })
+            deployment.peers_in(&own_group, batch_call) == 1
                 // A routing group call with alternatives cools its member down so selection
                 // moves on (`routing_group_alternatives`).
                 && !(candidates.kind == ResolveKind::RoutingGroup
@@ -1989,9 +1991,36 @@ impl<H: RouterHost> Call<'_, H> {
                 // (`team_model_alternatives`).
                 && !team_model_has_alternatives(&snapshot.registry, deployment, batch_call)
         });
+        let health = self.health();
+        let cooldown = Health::<H::Cache>::cooldown_for_call(
+            &snapshot.settings,
+            deployment,
+            request.cooldown_time,
+            failure,
+        );
+        let shape = GroupShape {
+            last_available_deployment: !failure.outside_deployment
+                && !shape.single_deployment
+                && should_retry_status(failure.cooldown_status())
+                && matches!(
+                    cooldown_rule(&snapshot.settings, deployment, shape, failure, cooldown),
+                    CooldownRule::Ratio { .. }
+                )
+                && health
+                    .last_available_deployment(
+                        &snapshot.registry,
+                        deployment,
+                        &own_group,
+                        Some(&candidates.model_group),
+                        request.team_id.as_deref(),
+                        batch_call,
+                    )
+                    .await
+                    .unwrap_or(false),
+            ..shape
+        };
         self.count_failed_request(deployment, failure).await;
-        match self
-            .health()
+        match health
             .record_failure(
                 &snapshot.settings,
                 deployment,

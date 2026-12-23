@@ -32,15 +32,18 @@ from litellm.exceptions import (
     UnresolvablePreviousResponseError,
     is_stream_ttft_expiry,
 )
+from litellm.litellm_core_utils.batch_utils import is_batch_api_call_type, is_batch_create_routing
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
+from litellm.litellm_core_utils.routing_common_utils import get_request_team_id, team_may_use_deployment
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.router_deprecated import renamed_router_param
 from litellm.router_utils.cooldown_cache import CooldownCacheValue
 from litellm.router_utils.cooldown_callbacks import router_cooldown_event_callback
+from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.llms.anthropic import MESSAGE_THREAD_NOT_FOUND_ERROR_CODE
 from litellm.types.router import Deployment
 from litellm.types.utils import (
@@ -562,12 +565,80 @@ def _has_fallback_group(ctx: "RoutingContext", requested_model_group: str | None
     return bool(fallback_group)
 
 
+def _serves_only_batches(deployment: Deployment) -> bool:
+    params: Final = deployment.litellm_params
+    provider: Final = params.custom_llm_provider or params.model.partition("/")[0]
+    mode: Final[object] = getattr(deployment.model_info, "mode", None)
+    return provider in ("azure", "azure_ai") and mode == "batch"
+
+
+def _has_no_available_cooldown_peers(
+    ctx: "RoutingContext",
+    deployment: str,
+    requested_model_group: str | None,
+    request_kwargs: Mapping[str, object] | None,
+) -> bool:
+    registry: Final = ctx.registry()
+    selected: Final = registry.deployment(deployment)
+    if selected is None:
+        return False
+    own_ids: Final = frozenset(registry.names(selected.model_name, kind="ids"))
+    requested: Final = (
+        registry.resolve(requested_model_group, kind="alias") or requested_model_group
+        if requested_model_group is not None
+        else None
+    )
+    routing_ids: Final[frozenset[str]] = (
+        registry.names(requested, kind="route_candidates")
+        if requested is not None and registry.routing_group(requested) is not None
+        else frozenset()
+    )
+    info: Final = selected.model_info
+    team_id: Final = get_request_team_id(request_kwargs) or info.team_id
+    team_rows: Final = (
+        registry.deployments(info.team_public_model_name, source="all", team_id=team_id)
+        if team_id is not None and info.team_public_model_name is not None
+        else ()
+    )
+    team_ids: Final = frozenset(
+        peer_id
+        for raw in team_rows
+        if (row := as_str_mapping(raw)) is not None
+        and (member_info := as_str_mapping(row.get("model_info"))) is not None
+        and isinstance(peer_id := member_info.get("id"), str)
+        and member_info.get("team_id") == team_id
+        and member_info.get("team_public_model_name") == info.team_public_model_name
+    )
+    batch_call: Final = is_batch_create_routing() or is_batch_api_call_type(
+        request_kwargs.get("call_type") if request_kwargs is not None else None
+    )
+    selected_batch_only: Final = _serves_only_batches(selected)
+    peer_ids: Final = tuple(
+        peer_id
+        for peer_id in own_ids | routing_ids | team_ids
+        if peer_id != deployment
+        and (peer := registry.deployment(peer_id)) is not None
+        and peer.model_info.blocked is not True
+        and team_may_use_deployment(peer.model_info.team_id, team_id)
+        and (batch_call or selected_batch_only or not _serves_only_batches(peer))
+    )
+    cooldown_ids: Final = peer_ids + tuple(f"{peer_id}:batch-calls" for peer_id in peer_ids) if batch_call else peer_ids
+    try:
+        cooling: Final = frozenset(
+            model_id for model_id, _ in ctx.health().cooldowns.get_active_cooldowns(cooldown_ids, None)
+        )
+    except RedisStoreError:
+        return False
+    return all(peer_id in cooling or (batch_call and f"{peer_id}:batch-calls" in cooling) for peer_id in peer_ids)
+
+
 def _should_cooldown_deployment(
     ctx: "RoutingContext",
     deployment: str,
     exception_status: str | int,
     original_exception: Exception,
     requested_model_group: str | None = None,
+    request_kwargs: Mapping[str, object] | None = None,
 ) -> bool:
     """
     Helper that decides if a deployment should be put in cooldown
@@ -636,22 +707,18 @@ def _should_cooldown_deployment(
             num_fails_this_minute,
         )
 
-        if exception_status_int == 429 and not is_single_deployment_model_group:
-            return True
-        elif percent_fails == 1.0 and total_requests_this_minute >= SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD:
+        if percent_fails == 1.0 and total_requests_this_minute >= SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD:
             # Cooldown if all requests failed and we have reasonable traffic
             return True
-        elif (
+        if litellm.should_retry(status_code=exception_status_int) is False:
+            return True
+        if exception_status_int == 429 or (
             percent_fails > DEFAULT_FAILURE_THRESHOLD_PERCENT
             and total_requests_this_minute >= DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
-            and not is_single_deployment_model_group  # by default we should avoid cooldowns on single deployment model groups
         ):
-            # Only apply error rate cooldown when we have enough requests to make the percentage meaningful
-            return True
-
-        elif litellm.should_retry(status_code=exception_status_int) is False:
-            return True
-
+            return not is_single_deployment_model_group and not _has_no_available_cooldown_peers(
+                ctx, deployment, requested_model_group, request_kwargs
+            )
         return False
     else:
         if is_lone_deployment and ctx.settings().allowed_fails_for(original_exception) is None:
@@ -710,6 +777,7 @@ def set_cooldown_deployments(
         exception_status=exception_status,
         original_exception=original_exception,
         requested_model_group=requested_model_group,
+        request_kwargs=request_kwargs,
     ):
         ctx.health().cooldowns.add_deployment_to_cooldown(
             model_id=deployment,
