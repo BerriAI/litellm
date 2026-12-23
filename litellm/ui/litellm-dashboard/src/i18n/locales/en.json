@@ -15617,6 +15617,27 @@
         "callAgain": "Call Again",
         "call": "Call Tool"
       }
+    },
+    "catalogInstall": {
+      "adding": "Installing...",
+      "requestFailed": "Could not confirm installation of {{servers}}. Check the server list and proxy logs before trying again.",
+      "addedServer": "{{server}} installed"
+    },
+    "catalog": {
+      "ready": "One-click install",
+      "readyDescription": "Nothing to set up. Most ask people to sign in with their own account the first time they use the server.",
+      "needsSetup": "Needs setup first",
+      "needsSetupDescription": "Each of these needs something from you before anyone can use it.",
+      "add": "Install",
+      "setUp": "Set up",
+      "added": "Installed",
+      "needs": {
+        "client": "Needs a client ID",
+        "url": "Needs your server's URL",
+        "keys": "Needs keys or connection details",
+        "command": "Runs a command on your gateway",
+        "localhost": "Sign-in works only on a localhost gateway"
+      }
     }
   },
   "mcpTools": {
