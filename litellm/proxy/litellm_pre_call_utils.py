@@ -149,6 +149,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     DecodedJson,
     JsonNestedTooDeep,
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    decode_encodable_json_within_nesting_limit,
     decode_json_within_nesting_limit,
     detach_request_parsed_body,
     safe_get_request_headers,
@@ -874,8 +875,12 @@ def _caller_metadata_json(field: str, text: str) -> object:
 
 
 def _caller_spend_logs_metadata(headers: Mapping[str, str]) -> object:
+    """A header the database cannot store, such as one holding a lone surrogate, is ignored like one that is not JSON."""
     header: Final = headers.get(_SPEND_LOGS_METADATA_HEADER)
-    return None if header is None else _caller_metadata_json(_SPEND_LOGS_METADATA_HEADER, header)
+    decoded: Final = None if header is None else decode_encodable_json_within_nesting_limit(header)
+    if isinstance(decoded, JsonNestedTooDeep):
+        raise _nested_too_deep_error(field=_SPEND_LOGS_METADATA_HEADER, reason=decoded.reason)
+    return decoded.value if isinstance(decoded, DecodedJson) else None
 
 
 def _serves_through_db_outage() -> bool:
@@ -2558,9 +2563,10 @@ class LiteLLMProxyRequestSetup:
         Get the `spend_logs_metadata` from the request headers.
         """
         spend_logs_metadata_header: Final = headers.get("x-litellm-spend-logs-metadata", None)
-        if spend_logs_metadata_header is not None:
-            return _metadata_json(spend_logs_metadata_header)
-        return None
+        if spend_logs_metadata_header is None:
+            return None
+        decoded: Final = decode_encodable_json_within_nesting_limit(spend_logs_metadata_header)
+        return decoded.value if isinstance(decoded, DecodedJson) else None
 
     @staticmethod
     def _get_forwardable_headers(

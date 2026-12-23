@@ -941,6 +941,33 @@ def test_unusable_spend_logs_metadata_header_is_ignored(value):
     assert LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers) is None
 
 
+_SPEND_LOGS_METADATA_HEADERS_HOLDING_A_LONE_SURROGATE = ['"\\ud800"', '["x\\udfff"]', '{"cost_centre": "\\ud800"}']
+
+
+@pytest.mark.parametrize("value", _SPEND_LOGS_METADATA_HEADERS_HOLDING_A_LONE_SURROGATE)
+def test_spend_logs_metadata_header_holding_a_lone_surrogate_is_ignored_on_router_passthrough(value):
+    headers = {"x-litellm-spend-logs-metadata": value}
+
+    assert LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers) is None
+
+
+@pytest.mark.parametrize("value", _SPEND_LOGS_METADATA_HEADERS_HOLDING_A_LONE_SURROGATE)
+def test_spend_logs_metadata_header_holding_a_lone_surrogate_is_left_out_of_the_request(value):
+    data: dict[str, object] = {"metadata": {}}
+
+    LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+        headers={"x-litellm-spend-logs-metadata": value}, data=data, _metadata_variable_name="metadata"
+    )
+
+    assert data == {"metadata": {}}
+
+
+def test_spend_logs_metadata_header_holding_a_surrogate_pair_is_kept():
+    headers = {"x-litellm-spend-logs-metadata": '{"cost_centre": "\\ud83d\\ude00"}'}
+
+    assert LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers) == {"cost_centre": "\U0001f600"}
+
+
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_parses_json_object_string_litellm_metadata():
     data = {"input_file_id": "file-abc", "litellm_metadata": json.dumps({"cost_centre": "research"})}

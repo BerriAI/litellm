@@ -1939,3 +1939,30 @@ def test_router_model_passthrough_metadata_keeps_non_object_spend_logs_metadata_
     )
 
     assert get_passthrough_router_request_metadata(caller, request)["spend_logs_metadata"] == expected
+
+
+@pytest.mark.parametrize("header", [b'"\\ud800"', b'["x\\udfff"]', b'{"from_request": "\\ud800"}'])
+def test_router_model_passthrough_metadata_keeps_key_and_team_defaults_when_header_holds_a_lone_surrogate(
+    header: bytes,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    caller: Final = UserAPIKeyAuth(
+        api_key="qa-key",
+        metadata={"spend_logs_metadata": {"from_key": "key"}},
+        team_metadata={"spend_logs_metadata": {"from_team": "team"}},
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/vllm/v1/completions",
+            "headers": [(b"x-litellm-spend-logs-metadata", header)],
+        }
+    )
+
+    assert get_passthrough_router_request_metadata(caller, request)["spend_logs_metadata"] == {
+        "from_team": "team",
+        "from_key": "key",
+    }

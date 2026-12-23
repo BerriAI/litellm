@@ -467,7 +467,7 @@ def decode_json_within_nesting_limit(text: str | bytes) -> DecodedJson | Undecod
     return DecodedJson(decoded)
 
 
-def _decode_encodable_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
+def decode_encodable_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
     """``json.loads`` accepts lone surrogate escapes that no provider or database can encode, so those are refused."""
     decoded: Final = decode_json_within_nesting_limit(text)
     if not isinstance(decoded, DecodedJson):
@@ -687,7 +687,7 @@ def parse_form_metadata(raw_metadata: str) -> object:
     """The JSON body path rejects a lone surrogate escape (``"\\ud800"``) with a
     400 because no provider or database can encode it. ``json.loads`` accepts
     the escape, so the multipart ``metadata`` field gets the same check."""
-    match _decode_encodable_json_within_nesting_limit(raw_metadata):
+    match decode_encodable_json_within_nesting_limit(raw_metadata):
         case DecodedJson(value=parsed):
             return parsed
         case UndecodableJson(reason=reason) | JsonNestedTooDeep(reason=reason):
@@ -749,7 +749,7 @@ _FORM_PAYLOAD_FAILURE_SCOPE_KEY: Final = "litellm_form_payload_failure"
 
 
 def _decode_surrogate_repaired_json(body_str: str, primary_error: Exception) -> Mapping[str, object]:
-    match _decode_encodable_json_within_nesting_limit(body_str):
+    match decode_encodable_json_within_nesting_limit(body_str):
         case DecodedJson(value=decoded):
             return _JSON_REQUEST_BODY.validate_python(decoded)
         case JsonNestedTooDeep(reason=reason):
