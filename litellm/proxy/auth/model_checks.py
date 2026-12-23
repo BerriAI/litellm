@@ -111,19 +111,7 @@ _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
 
 
 _CREDENTIAL_LITELLM_PARAM_FIELDS = set(CredentialLiteLLMParams.model_fields)
-_OWN_CREDENTIAL_FIELDS: Final = frozenset(
-    (
-        "api_base",
-        "aws_profile_name",
-        "aws_role_name",
-        "litellm_credential_name",
-        *(
-            field
-            for field in CredentialLiteLLMParams.model_fields
-            if any(word in field for word in ("key", "secret", "token", "password", "credential"))
-        ),
-    )
-)
+_SHARED_CREDENTIAL_FIELDS: Final = ("api_key", "api_base", "litellm_credential_name")
 _HEADER_FIELDS: Final = ("headers", "extra_headers")
 
 _MODEL_LISTING_POOL: Final = ThreadPoolExecutor(thread_name_prefix="litellm-model-listing")
@@ -169,7 +157,7 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     Returns the list of known models by provider
     """
     if provider == "*":
-        return get_valid_models(litellm_params=_env_credentials_listing_params(litellm_params))
+        return get_valid_models(litellm_params=_without_shared_credentials(litellm_params))
 
     if provider not in litellm.models_by_provider and _provider_model_info(provider) is None:
         return None
@@ -180,17 +168,25 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     )
 
 
-def _carries_own_credentials(litellm_params: LiteLLM_Params) -> bool:
+def _credential_header_names(headers: object) -> frozenset[str]:
+    return frozenset(str(name).lower() for name in as_str_mapping(headers) or {}) & CREDENTIAL_HEADER_NAMES
+
+
+def _is_shared_credential(field: str, value: object) -> bool:
+    return bool(_credential_header_names(value)) if field in _HEADER_FIELDS else bool(value)
+
+
+def _shared_credential_fields(litellm_params: LiteLLM_Params) -> tuple[str, ...]:
     values: Final = as_str_mapping(litellm_params.model_dump(exclude_none=True)) or {}
-    header_names: Final = frozenset(
-        str(name).lower()
-        for name in itertools.chain.from_iterable(as_str_mapping(values.get(field)) or {} for field in _HEADER_FIELDS)
+    return tuple(
+        field
+        for field in (*_SHARED_CREDENTIAL_FIELDS, *_HEADER_FIELDS)
+        if _is_shared_credential(field, values.get(field))
     )
-    return any(values.get(field) for field in _OWN_CREDENTIAL_FIELDS) or bool(header_names & CREDENTIAL_HEADER_NAMES)
 
 
 def _catch_all_listing_provider(name_pattern: str, litellm_params: LiteLLM_Params) -> str | None:
-    if not (_carries_own_credentials(litellm_params) and resolve_check_provider_endpoint(None, litellm_params)):
+    if not (_shared_credential_fields(litellm_params) and resolve_check_provider_endpoint(None, litellm_params)):
         return "*"
     if litellm_params.custom_llm_provider:
         return litellm_params.custom_llm_provider
@@ -206,10 +202,10 @@ def _listing_provider(name_pattern: str, name_provider: str, litellm_params: Lit
     return _catch_all_listing_provider(name_pattern, litellm_params)
 
 
-def _env_credentials_listing_params(litellm_params: LiteLLM_Params | None) -> LiteLLM_Params | None:
+def _without_shared_credentials(litellm_params: LiteLLM_Params | None) -> LiteLLM_Params | None:
     if litellm_params is None:
         return None
-    return LiteLLM_Params(model=litellm_params.model, check_provider_endpoint=litellm_params.check_provider_endpoint)
+    return litellm_params.model_copy(update=dict.fromkeys(_shared_credential_fields(litellm_params)))
 
 
 def _lists_served_model_ids(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
