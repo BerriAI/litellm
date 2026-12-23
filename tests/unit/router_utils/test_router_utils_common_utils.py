@@ -672,14 +672,18 @@ def test_skipped_fallback_note_survives_a_truncated_fallback_traceback_in_the_cl
     )
     note: Final = format_fallback_outcome_message(
         "primary",
-        ("restricted-model", "dead-allowed"),
+        ("restricted-model", "chat-only", "dead-allowed"),
         fallback_detail,
-        skipped=(SkippedFallbackTarget("restricted-model", FallbackSkipReason.NOT_AUTHORIZED),),
+        skipped=(
+            SkippedFallbackTarget("restricted-model", FallbackSkipReason.NOT_AUTHORIZED),
+            SkippedFallbackTarget("chat-only", FallbackSkipReason.MODE_INCOMPATIBLE),
+        ),
     )
 
     client_message: Final = redact_internal_details(f"upstream failed{note}")
 
     assert "Fallback to restricted-model was skipped because the caller is not authorized to call it." in client_message
+    assert "Fallback to chat-only was skipped because it cannot serve this call type." in client_message
     assert client_message.endswith("Fallback to dead-allowed also failed: ValueError: boom")
     assert "Traceback" not in client_message
     assert "/srv/app" not in client_message
@@ -697,6 +701,23 @@ def test_format_fallback_outcome_uses_plural_for_multiple_over_budget_skips() ->
     )
 
     assert "Fallback to paid-one, paid-two was skipped because the caller is over budget for them." in message
+
+
+def test_format_fallback_outcome_names_every_group_skipped_for_its_configured_mode() -> None:
+    message: Final = format_fallback_outcome_message(
+        "document-ocr",
+        ("chat-one", "chat-two", "reachable"),
+        "boom",
+        skipped=(
+            SkippedFallbackTarget("chat-one", FallbackSkipReason.MODE_INCOMPATIBLE),
+            SkippedFallbackTarget("chat-two", FallbackSkipReason.MODE_INCOMPATIBLE),
+        ),
+    )
+
+    assert message.endswith(
+        "Fallback to chat-one, chat-two was skipped because they cannot serve this call type. "
+        "Fallback to reachable also failed: boom"
+    )
 
 
 def test_format_fallback_outcome_preserves_attempted_failure_wording_without_skips() -> None:

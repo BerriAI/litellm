@@ -30,10 +30,16 @@ from tests.integration._support.agent_changes import (
     World,
     card,
     delta,
+    differing,
     fleet,
     world,
 )
-from tests.integration._support.client import JSON_OBJECT, gateway_from_environment, object_value, string_value
+from tests.integration._support.client import (
+    JSON_OBJECT,
+    gateway_from_environment,
+    object_value,
+    string_value,
+)
 from tests.integration._support.database_relay import StatementFault
 from tests.integration._support.process import graceful_stop_seconds
 
@@ -61,6 +67,7 @@ class Case:
 class Seen:
     before: State
     response: httpx.Response
+    note: str | None = None
 
 
 CASES: Final = tuple(
@@ -285,20 +292,120 @@ def _unlink(world: World) -> None:
     world.execute('UPDATE "LiteLLM_TeamTable" SET object_permission_id=NULL WHERE team_id=%s', world.team)
 
 
+def _state_of_proposal(world: World, state: str) -> str:
+    if state == "missing":
+        return str(uuid.uuid4())
+    proposal: Final = string_value(world.propose("owner", {"agent_card_params": {"description": "proposed"}})["id"])
+    action: Final[Mapping[str, tuple[str, str, dict[str, JsonValue]]]] = {
+        "rejected": ("reviewer", "decide", {"deploy": False, "note": "Please revise"}),
+        "withdrawn": ("owner", "withdraw", {}),
+    }
+    if state in action:
+        actor, verb, body = action[state]
+        moved: Final = world.send(actor, "POST", f"{ROOT}/{proposal}/{verb}", body)
+        assert moved.status_code == 200, moved.text
+    elif state == "deployed":
+        # No request can approve a proposal yet, so the row is moved to where an approval would leave it.
+        assert world.execute(
+            "UPDATE \"LiteLLM_AgentRevision\" SET status='deployed', version=4, decided_by=%s, decided_at=NOW() "
+            "WHERE id=%s",
+            world.people["reviewer"].user_id,
+            proposal,
+        )
+    return proposal
+
+
+def _identity(world: World, case: Case) -> tuple[str, Mapping[str, str]]:
+    """Who sends a request about one change, and with which extra headers."""
+    actor: Final = case.text("actor") or "owner"
+    match case.text("caller"):
+        case None:
+            return actor, {}
+        case "agent_key":
+            user: Final = world.people[actor].user_id
+            key: Final = world.fleet.at("on").post(
+                "/key/generate", {"user_id": user, "team_id": world.team, "agent_id": world.agent}
+            )["key"]
+            world.people["agents_own"] = Person(user, string_value(key))
+            return "agents_own", {}
+        case "impersonating":
+            world.people["gateway"] = Person("", world.fleet.shared.key)
+            return "gateway", {"X-LiteLLM-Impersonate-User": world.people[actor].user_id}
+        case other:
+            raise AssertionError(f"Unknown caller {other}")
+
+
+def _read_one(world: World, case: Case) -> Seen:
+    proposal: Final = _state_of_proposal(world, case.text("state") or "proposed")
+    actor, headers = _identity(world, case)
+    before: Final = world.state()
+    return Seen(before, world.send(actor, "GET", f"{ROOT}/{proposal}", headers=headers))
+
+
+def _withdraw(world: World, case: Case) -> Seen:
+    path: Final = f"{ROOT}/{_state_of_proposal(world, case.text('state') or 'proposed')}/withdraw"
+    actor, headers = _identity(world, case)
+    site: Final[Site] = "keyless" if case.text("site") == "keyless" else "on"
+    before: Final = world.state()
+    raw: Final[Mapping[str | None, tuple[bytes, str]]] = {
+        None: (b"{}", "application/json"),
+        "object": (b"{}", "application/json"),
+        "empty": (b"", "application/json"),
+        "empty_form": (b"", "application/x-www-form-urlencoded"),
+        "null": (b"null", "application/json"),
+        "array": (b"[]", "application/json"),
+        "extra": (b'{"note":"done"}', "application/json"),
+        "malformed": (b"{", "application/json"),
+    }
+    return Seen(before, world.raw(actor, path, *raw[case.text("body")], site, headers=headers))
+
+
+def _decide(world: World, case: Case) -> Seen:
+    codepoints: Final = case.fixture.get("note_codepoints")
+    note: Final = "\U00010348" * codepoints if isinstance(codepoints, int) else "Please revise"
+    proposal: Final = _state_of_proposal(world, case.text("state") or "proposed")
+    sender, headers = _identity(world, case) if case.text("caller") else (case.text("actor") or "reviewer", {})
+    before: Final = world.state()
+    path: Final = f"{ROOT}/{proposal}/decide"
+    body: Final[dict[str, JsonValue]] = {"deploy": False, "note": note}
+    return Seen(before, world.send(sender, "POST", path, body, headers=headers), note)
+
+
 def _gated(world: World, case: Case) -> Seen:
     mode: Final = case.text("gate") or ""
     site: Final[Site] = "unreadable" if mode == "unreadable" else "off"
-    target: Final[dict[str, JsonValue]] = (
-        {"change": {"agent_name": "unseen-" + world.name}}
-        if case.operation == "propose_create"
-        else {"resource_id": world.agent, "made_from": 3, "change": {"agent_card_params": {"description": "unseen"}}}
-    )
-    content: Final = json.dumps({"resource_type": "agent", "team_id": world.team, **target}).encode()
+    proposal: Final = _state_of_proposal(world, "proposed")
+    edit: Final[dict[str, JsonValue]] = {
+        "resource_id": world.agent,
+        "made_from": 3,
+        "change": {"agent_card_params": {"description": "unseen"}},
+    }
+    create: Final[dict[str, JsonValue]] = {"change": {"agent_name": "unseen-" + world.name}}
+    posts: Final[Mapping[str, tuple[str, dict[str, JsonValue]]]] = {
+        "propose_edit": (ROOT, {"resource_type": "agent", "team_id": world.team, **edit}),
+        "propose_create": (ROOT, {"resource_type": "agent", "team_id": world.team, **create}),
+        "withdraw": (f"{ROOT}/{proposal}/withdraw", {}),
+        "reject": (f"{ROOT}/{proposal}/decide", {"deploy": False, "note": "Please revise"}),
+    }
     before: Final = world.state()
-    response: Final = world.raw("owner", ROOT, b"{" if mode == "off_bad_input" else content, "application/json", site)
-    unknown: Final = world.raw("owner", "/v1/unheard_of", b"{}", "application/json", site)
+    response, unknown = _beside_an_unknown_route(
+        world, posts.get(case.operation), f"{ROOT}/{proposal}", mode == "off_bad_input", site
+    )
     assert (response.status_code, response.json()) == (unknown.status_code, unknown.json())
     return Seen(before, response)
+
+
+def _beside_an_unknown_route(
+    world: World, posted: tuple[str, dict[str, JsonValue]] | None, change: str, bad_input: bool, site: Site
+) -> tuple[httpx.Response, httpx.Response]:
+    """What a gated request answers, and what the same request to a route that does not exist answers."""
+    if posted is None:
+        return world.send("owner", "GET", change, site=site), world.send("owner", "GET", "/v1/unheard_of", site=site)
+    content: Final = b"{" if bad_input else json.dumps(posted[1]).encode()
+    return (
+        world.raw("owner", posted[0], content, "application/json", site),
+        world.raw("owner", "/v1/unheard_of", b"{}", "application/json", site),
+    )
 
 
 def _effect(world: World, case: Case, seen: Seen) -> str:
@@ -307,16 +414,33 @@ def _effect(world: World, case: Case, seen: Seen) -> str:
         delta(seen.before, after, table) for table in ("agents", "revisions", "teams", "permissions", "groups")
     )
     assert (agents.shape, teams.shape, permissions.shape, groups.shape) == ((0, 0, 0),) * 4, seen.response.text
-    assert (revisions.removed, revisions.changed) == ((), ())
+    assert revisions.removed == ()
+    if revisions.changed:
+        assert revisions.added == () and len(revisions.changed) == 1
+        return _closed(world, seen, *revisions.changed[0])
     proposals: Final = tuple(row for row in revisions.added if row["status"] == "proposed")
     # An agent whose history is behind gets what it is recorded first, whatever the request is then answered.
     for recorded in revisions.added:
         if recorded["status"] == "deployed":
             assert (recorded["kind"], recorded["version"], recorded["resource_id"]) == ("baseline", 0, world.agent)
+    if case.operation in ("get", "withdraw"):
+        assert revisions.added == ()
+        return f"read_{_fields(seen.response)['status']}" if seen.response.is_success else "none"
     if not proposals:
         return "none"
     (proposal,) = proposals
     return _proposed(world, case, proposal, _fields(seen.response))
+
+
+def _closed(world: World, seen: Seen, old: Row, new: Row) -> str:
+    status: Final = string_value(new["status"])
+    withdrawn: Final = status == "withdrawn"
+    assert old["status"] == "proposed" and status in ("withdrawn", "rejected")
+    assert differing(old, new) == {"status", "decided_by", "decided_at"} | (set() if withdrawn else {"note"})
+    assert new["decided_by"] == world.people["owner" if withdrawn else "reviewer"].user_id
+    assert new["note"] == seen.note
+    assert _fields(seen.response)["status"] == status
+    return status
 
 
 def _fields(response: httpx.Response) -> Mapping[str, JsonValue]:
@@ -351,11 +475,20 @@ def _is_change_route(reply: httpx.Response) -> bool:
     return path.startswith(ROOT)
 
 
+OPERATIONS: Final[Mapping[str, Callable[[World, Case], Seen]]] = {
+    "propose_create": _propose,
+    "propose_edit": _propose,
+    "get": _read_one,
+    "withdraw": _withdraw,
+    "reject": _decide,
+}
+
+
 @pytest.mark.parametrize("case", [pytest.param(case, id=case.id) for case in CASES if case.id not in UNREACHABLE])
 def test_each_request_has_its_agreed_status_code_and_stored_effect(booted: Fleet, case: Case) -> None:
     as_admin: Final = case.text("actor") == "owner_admin" or case.text("variation") == "admin_member"
     with world(booted, owner_is_admin=as_admin) as people:
-        perform: Final = _gated if case.text("gate") else _propose
+        perform: Final = _gated if case.text("gate") else OPERATIONS[case.operation]
         seen: Final = perform(people, case)
         observed: Final = (seen.response.status_code, _code(seen.response), _effect(people, case, seen))
         assert observed == (case.http, case.code, case.effect), seen.response.text

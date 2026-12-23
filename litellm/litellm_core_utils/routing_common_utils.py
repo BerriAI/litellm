@@ -299,10 +299,16 @@ def format_fallback_outcome_message(
     rate_limited_targets: Final = tuple(
         dict.fromkeys(target.target for target in skipped if target.reason is FallbackSkipReason.RATE_LIMITED)
     )
+    mode_incompatible_targets: Final = tuple(
+        dict.fromkeys(target.target for target in skipped if target.reason is FallbackSkipReason.MODE_INCOMPATIBLE)
+    )
     attempted_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in attempted_targets)
     not_authorized_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in not_authorized_targets)
     over_budget_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in over_budget_targets)
     rate_limited_text: Final = ", ".join(str(mask_sensitive_structure(target)) for target in rate_limited_targets)
+    mode_incompatible_text: Final = ", ".join(
+        str(mask_sensitive_structure(target)) for target in mode_incompatible_targets
+    )
     attempted_failure: Final = (
         (f"Fallback to {attempted_text}{FALLBACK_ALSO_FAILED}{fallback_failure_detail}",)
         if fallback_failure_detail and attempted_targets
@@ -332,7 +338,21 @@ def format_fallback_outcome_message(
         if rate_limited_targets
         else ()
     )
-    sentences: Final = not_authorized_sentence + over_budget_sentence + rate_limited_sentence + attempted_failure
+    mode_incompatible_sentence: Final = (
+        (
+            f"Fallback to {mode_incompatible_text} was skipped because "
+            f"{'it' if len(mode_incompatible_targets) == 1 else 'they'} cannot serve this call type.",
+        )
+        if mode_incompatible_targets
+        else ()
+    )
+    sentences: Final = (
+        not_authorized_sentence
+        + over_budget_sentence
+        + rate_limited_sentence
+        + mode_incompatible_sentence
+        + attempted_failure
+    )
     if sentences:
         return f"{lead} {' '.join(sentences)}"
 

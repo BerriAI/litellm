@@ -1,4 +1,5 @@
 import asyncio
+import secrets
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Final
@@ -7,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, PropertyMock
 import httpx2
 import pytest
 from fastapi import HTTPException
-from mcp import MCPError
+from mcp import ClientSession, MCPError
 from mcp.server.context import ServerRequestContext
 from mcp.server.session import ServerSession
 from mcp.server.subscriptions import ListenHandler
@@ -17,8 +18,10 @@ from mcp.types import (
     REQUEST_TIMEOUT,
     ListToolsRequest,
     ListToolsResult,
+    ServerCapabilities,
     SubscriptionFilter,
     SubscriptionsListenRequestParams,
+    ToolsCapability,
 )
 
 from litellm.mcp_client.client import MCPClient
@@ -37,16 +40,16 @@ from tests._support.mcp_auth_profiles import (
 )
 
 
-def allow_one_request(monkeypatch: pytest.MonkeyPatch, user_id: str, server_id: str) -> None:
+def allow_one_request(monkeypatch: pytest.MonkeyPatch, user_id: str, *server_ids: str) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 
-    windows: Final = {(user_id, server_id): asyncio.Semaphore(1)}
+    windows: Final = {(user_id, server_id): asyncio.Semaphore(1) for server_id in server_ids}
 
     async def enforce(user: UserAPIKeyAuth | None, server: MCPServer) -> None:
         window: Final = windows[(user.user_id if user is not None else None, server.server_id)]
         if window.locked():
-            raise ProxyRateLimitError(detail=f"{server_id} RPM exceeded")
+            raise ProxyRateLimitError(detail=f"{server.server_id} RPM exceeded")
         await window.acquire()
 
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", SimpleNamespace(enforce_mcp_server_rate_limits=enforce))
@@ -623,6 +626,671 @@ async def test_an_unusable_profile_on_one_of_two_servers_refuses_subscription_ta
 
 
 @pytest.mark.asyncio
+async def test_upstream_targets_started_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections.abc import Awaitable, Callable
+
+    from mcp import ClientSession
+    from mcp.types import ServerCapabilities, ToolsCapability
+
+    from litellm.proxy.mcp_server import operations
+
+    caller: Final = UserAPIKeyAuth(user_id="alice")
+    servers: Final = tuple(
+        MCPServer(
+            server_id=f"target-{i}",
+            name=f"target-{i}",
+            url=f"http://localhost/{i}",
+            transport="http",
+            protocol_version="2026-07-28",
+        )
+        for i in range(3)
+    )
+    empty_gateway: Final = _ListingGateway(result=ListToolsResult(tools=[]))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.GatewayOperations", lambda: empty_gateway)
+
+    started: Final = asyncio.Queue[int]()
+    release: Final = asyncio.Event()
+
+    def make_client(idx: int) -> Mock:
+        upstream: Final = Mock(spec=ClientSession)
+        upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+        upstream.protocol_version = "2025-11-25"
+        upstream.send_ping = AsyncMock()
+
+        async def run_with_session(
+            connected: Callable[[ClientSession], Awaitable[None]],
+            on_notification: object = None,
+        ) -> None:
+            _ = on_notification
+            started.put_nowait(idx)
+            await release.wait()
+            await connected(upstream)
+
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        return client
+
+    targets: Final = tuple(
+        subscriptions.SubscriptionTarget(s, make_client(i), f"fingerprint-{i}") for i, s in enumerate(servers)
+    )
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    initial: Final = operations.prepare_context(user_api_key_auth=caller, mcp_servers=[s.server_id for s in servers])
+    authorize: Final = AsyncMock(return_value=initial)
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    session.send_notification = AsyncMock()
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    key: Final = id(session.client_params)
+    ready: Final = asyncio.Event()
+    service._initializing = {key: ready}
+
+    listener: Final = asyncio.create_task(
+        service.legacy_session(
+            context(session, "2025-11-25"),
+            subscriptions.SubscriptionAuthorization(initial, authorize, lambda *_: "alice"),
+        )
+    )
+    try:
+        started_targets: Final = frozenset([await asyncio.wait_for(started.get(), timeout=5.0) for _ in servers])
+        assert started_targets == frozenset(range(len(servers)))
+        release.set()
+        await asyncio.wait_for(ready.wait(), timeout=5.0)
+        assert ready.is_set()
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_upstream_target_startup_failure_closes_peers_after_their_handshake_and_releases_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Awaitable, Callable
+
+    from mcp import ClientSession
+    from mcp.types import ServerCapabilities, ToolsCapability
+
+    from litellm.proxy.mcp_server import operations
+
+    caller: Final = UserAPIKeyAuth(user_id="alice")
+    servers: Final = tuple(
+        MCPServer(
+            server_id=f"fail-target-{i}",
+            name=f"fail-target-{i}",
+            url=f"http://localhost/{i}",
+            transport="http",
+            protocol_version="2026-07-28",
+        )
+        for i in range(3)
+    )
+    empty_gateway: Final = _ListingGateway(result=ListToolsResult(tools=[]))
+    monkeypatch.setattr("litellm.proxy.mcp_server.operations.GatewayOperations", lambda: empty_gateway)
+
+    handshakes: Final = asyncio.Queue[int]()
+    closed_sessions: Final = asyncio.Queue[int]()
+    peer_connecting: Final = asyncio.Event()
+    rejecting: Final = Mock(spec=ClientSession)
+    type(rejecting).server_capabilities = PropertyMock(
+        side_effect=MCPError(code=-32000, message="upstream rejected the subscription")
+    )
+
+    def make_client(idx: int) -> Mock:
+        upstream: Final = Mock(spec=ClientSession)
+        upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+        upstream.protocol_version = "2025-11-25"
+        upstream.send_ping = AsyncMock()
+
+        async def run_with_session(
+            connected: Callable[[ClientSession], Awaitable[None]],
+            on_notification: object = None,
+        ) -> None:
+            _ = on_notification
+            if idx == 1:
+                await peer_connecting.wait()
+                await connected(rejecting)
+                return
+            peer_connecting.set()
+            await asyncio.sleep(0.05)
+            handshakes.put_nowait(idx)
+            try:
+                await connected(upstream)
+            finally:
+                closed_sessions.put_nowait(idx)
+
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        return client
+
+    targets: Final = tuple(
+        subscriptions.SubscriptionTarget(s, make_client(i), f"fingerprint-{i}") for i, s in enumerate(servers)
+    )
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    initial: Final = operations.prepare_context(user_api_key_auth=caller, mcp_servers=[s.server_id for s in servers])
+    authorize: Final = AsyncMock(return_value=initial)
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    session.send_notification = AsyncMock()
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    initial_upstream_borrowed: Final = service._upstream_slots.borrowed_tokens
+    initial_listener_borrowed: Final = service._slots.borrowed_tokens
+
+    expected_error: Final = pytest.raises(MCPError)
+    with expected_error as exc_info:
+        await service.legacy_session(
+            context(session, "2025-11-25"),
+            subscriptions.SubscriptionAuthorization(initial, authorize, lambda *_: "alice"),
+        )
+
+    assert exc_info.value.error.code == -32000
+    assert "upstream rejected the subscription" in exc_info.value.error.message
+    assert frozenset(handshakes.get_nowait() for _ in range(handshakes.qsize())) == {0, 2}
+    assert frozenset(closed_sessions.get_nowait() for _ in range(closed_sessions.qsize())) == {0, 2}
+    assert service._upstream_slots.borrowed_tokens == initial_upstream_borrowed
+    assert service._slots.borrowed_tokens == initial_listener_borrowed
+
+
+@pytest.mark.asyncio
+async def test_legacy_upstream_connect_failure_keeps_the_upstream_address_out_of_the_client_error() -> None:
+    server: Final = MCPServer(server_id="internal", name="internal", url="http://10.0.0.5:8443/mcp", transport="http")
+    client: Final = Mock(spec=MCPClient)
+    client.run_with_session = AsyncMock(side_effect=OSError("connect to 10.0.0.5:8443 failed"))
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return (subscriptions.SubscriptionTarget(server, client, "fingerprint"),)
+
+    initial: Final = prepare_context(user_api_key_auth=UserAPIKeyAuth(user_id="alice"), mcp_servers=["internal"])
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+
+    (outcome,) = await asyncio.gather(
+        service.legacy_session(
+            context(session, "2025-11-25"),
+            subscriptions.SubscriptionAuthorization(initial, AsyncMock(return_value=initial), lambda *_: "alice"),
+        ),
+        return_exceptions=True,
+    )
+    assert isinstance(outcome, Exception)
+    assert "10.0.0.5" not in str(outcome)
+
+
+@pytest.mark.asyncio
+async def test_legacy_listener_refused_when_its_server_changes_during_relay_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp import ClientSession
+    from mcp.types import ServerCapabilities
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+
+    manager: Final = operations.global_mcp_server_manager
+    original: Final = MCPServer(server_id="watched", name="watched", url="http://localhost/v1", transport="http")
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(manager, "registry", {original.server_id: original})
+    upstream: Final = Mock(spec=ClientSession)
+    upstream.server_capabilities = ServerCapabilities()
+
+    async def edit_during_setup(connected, on_notification=None) -> None:
+        _ = on_notification
+        edited: Final = original.model_copy(update={"url": "http://localhost/v2"})
+        monkeypatch.setattr(manager, "registry", {original.server_id: edited})
+        await connected(upstream)
+
+    client: Final = Mock(spec=MCPClient)
+    client.run_with_session = AsyncMock(side_effect=edit_during_setup)
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        async with manager.catalog.operation() as snapshot:
+            return (subscriptions.SubscriptionTarget(snapshot.servers[original.server_id], client, "fingerprint"),)
+
+    initial: Final = prepare_context(user_api_key_auth=UserAPIKeyAuth(user_id="alice"), mcp_servers=["watched"])
+    session: Final = Mock(spec=ServerSession)
+    session.client_params = Mock()
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+
+    with pytest.raises(MCPError, match="upstream configuration changed"):
+        async with asyncio.timeout(2):
+            await service.legacy_session(
+                context(session, "2025-11-25"),
+                subscriptions.SubscriptionAuthorization(initial, AsyncMock(return_value=initial), lambda *_: "alice"),
+            )
+
+
+@pytest.mark.asyncio
+async def test_listen_rejected_by_one_server_rate_limit_leaves_later_servers_uncharged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+    from litellm.proxy.mcp_server import operations
+
+    servers: Final = tuple(
+        MCPServer(server_id=f"metered-{i}", name=f"metered-{i}", url=f"http://localhost/{i}", transport="http")
+        for i in range(4)
+    )
+    allow_one_request(monkeypatch, "alice", *(server.server_id for server in servers))
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+    assert await operations._mcp_server_rate_limit_rejection(servers[1], caller.user_api_key_auth) is None
+
+    async def hold_upstream(*_: object, **__: object) -> None:
+        await asyncio.Event().wait()
+
+    client: Final = Mock(spec=MCPClient)
+    client.run_with_session = AsyncMock(side_effect=hold_upstream)
+    targets: Final = tuple(subscriptions.SubscriptionTarget(server, client, server.server_id) for server in servers)
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    with pytest.raises(ProxyRateLimitError, match="metered-1 RPM exceeded"):
+        await service.listen(
+            context(Mock(spec=ServerSession)),
+            SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True)),
+            AsyncMock(return_value=caller),
+            "alice",
+        )
+
+    later_rejections: Final = [
+        await operations._mcp_server_rate_limit_rejection(server, caller.user_api_key_auth) for server in servers[2:]
+    ]
+    assert later_rejections == [None, None]
+
+
+async def test_concurrent_relay_startup_scopes_listing_snapshots_per_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from itertools import count
+
+    from mcp.client.session import ClientSession
+    from mcp.types import ServerCapabilities, Tool, ToolsCapability
+
+    from litellm.proxy.mcp_server import catalog, operations
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk
+
+    alpha: Final = MCPServer(
+        server_id="server-alpha",
+        name="alpha",
+        url="http://localhost/alpha",
+        transport=MCPTransport.http,
+        protocol_version="2026-07-28",
+    )
+    beta: Final = MCPServer(
+        server_id="server-beta",
+        name="beta",
+        url="http://localhost/beta",
+        transport=MCPTransport.http,
+        protocol_version="2026-07-28",
+    )
+    servers_by_id: Final = {alpha.server_id: alpha, beta.server_id: beta}
+    beta_updated: Final = asyncio.Event()
+
+    async def allowed_servers(
+        *,
+        user_api_key_auth: object = None,
+        mcp_servers: Sequence[str] | None = None,
+        client_ip: str | None = None,
+    ) -> Sequence[MCPServer]:
+        _ = (user_api_key_auth, client_ip)
+        if mcp_servers is None:
+            return (alpha, beta)
+        return tuple(servers_by_id[name] for name in mcp_servers if name in servers_by_id)
+
+    async def filtered_tools(
+        server: MCPServer,
+        *,
+        context: OperationContext,
+        allowed_mcp_servers: Sequence[MCPServer],
+        prefetched_oauth_creds: Mapping[str, object],
+        params: object = None,
+        record_listing: bool = False,
+        listing_updates: object = None,
+        use_tool_list_cache: bool = True,
+    ) -> tuple[ListToolsResult, ServerListOk]:
+        _ = (context, allowed_mcp_servers, prefetched_oauth_creds, params, record_listing, listing_updates)
+        _ = use_tool_list_cache
+        tool_name: Final = (
+            "alpha_tool" if server.server_id == alpha.server_id else ("beta_v2" if beta_updated.is_set() else "beta_v1")
+        )
+        tools: Final = [Tool(name=tool_name, input_schema={"type": "object"})]
+        return ListToolsResult(tools=tools), ServerListOk(tool_count=len(tools))
+
+    monkeypatch.setattr(operations.global_mcp_server_manager, "registry", dict(servers_by_id))
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", allowed_servers)
+    monkeypatch.setattr(catalog, "get_filtered_server_tools", filtered_tools)
+
+    stop: Final = asyncio.Event()
+    setup_gate: Final = asyncio.Event()
+    first_delivered: Final = asyncio.Event()
+    auth_calls: Final = count(1)
+
+    def make_client() -> Mock:
+        upstream: Final = Mock(spec=ClientSession)
+        upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+        upstream.protocol_version = "2025-11-25"
+        upstream.send_ping = AsyncMock()
+
+        async def run_with_session(
+            connected: Callable[[ClientSession], Awaitable[None]],
+            on_notification: object = None,
+        ) -> None:
+            _ = on_notification
+            await connected(upstream)
+            await stop.wait()
+
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        return client
+
+    targets: Final = (
+        subscriptions.SubscriptionTarget(alpha, make_client(), "fp-alpha"),
+        subscriptions.SubscriptionTarget(beta, make_client(), "fp-beta"),
+    )
+
+    async def resolve_targets(_context: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    async def authorize() -> OperationContext:
+        call_index: Final = next(auth_calls)
+        if call_index == 2:
+            await setup_gate.wait()
+        elif call_index == 3:
+            beta_updated.set()
+            setup_gate.set()
+        return OperationContext(_caller=None)
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve_targets)
+    sender: Final = Mock(spec=ServerSession)
+    delivered: Final = asyncio.Queue[str]()
+
+    async def record_notification(notification: object, _related_request_id: object = None) -> None:
+        inner: Final = getattr(notification, "root", notification)
+        method: Final = str(getattr(inner, "method", inner))
+        delivered.put_nowait(method)
+        if method == "notifications/tools/list_changed":
+            first_delivered.set()
+
+    sender.send_notification = AsyncMock(side_effect=record_notification)
+    request: Final = SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True))
+
+    listener_task: Final = asyncio.create_task(service.listen(context(sender), request, authorize, "alice"))
+    try:
+        async with asyncio.timeout(2):
+            await first_delivered.wait()
+            for _ in range(20):
+                await asyncio.sleep(0)
+        events: Final = tuple(delivered.get_nowait() for _ in range(delivered.qsize()))
+        assert events == ("notifications/subscriptions/acknowledged", "notifications/tools/list_changed")
+    finally:
+        stop.set()
+        listener_task.cancel()
+        with pytest.raises((asyncio.CancelledError, MCPError)):
+            await listener_task
+
+
+async def test_relay_startup_reads_one_catalog_snapshot_for_every_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+
+    from mcp.client.session import ClientSession
+    from mcp.types import ServerCapabilities, Tool, ToolsCapability
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import catalog, operations
+    from litellm.proxy.mcp_server.faults.list_outcomes import ServerListOk
+
+    servers: Final = tuple(
+        MCPServer(
+            server_id=f"server-{index}",
+            name=f"upstream{index}",
+            url=f"http://localhost/{index}",
+            transport=MCPTransport.http,
+            protocol_version="2026-07-28",
+        )
+        for index in range(4)
+    )
+    servers_by_id: Final = {server.server_id: server for server in servers}
+    manager: Final = operations.global_mcp_server_manager
+    snapshots_read: Final = asyncio.Queue[object]()
+
+    async def allowed_servers(
+        *,
+        user_api_key_auth: object = None,
+        mcp_servers: Sequence[str] | None = None,
+        client_ip: str | None = None,
+    ) -> Sequence[MCPServer]:
+        _ = (user_api_key_auth, client_ip)
+        if mcp_servers is None:
+            return servers
+        return tuple(servers_by_id[name] for name in mcp_servers if name in servers_by_id)
+
+    async def filtered_tools(
+        server: MCPServer,
+        *,
+        context: OperationContext,
+        allowed_mcp_servers: Sequence[MCPServer],
+        prefetched_oauth_creds: Mapping[str, object],
+        params: object = None,
+        record_listing: bool = False,
+        listing_updates: object = None,
+        use_tool_list_cache: bool = True,
+    ) -> tuple[ListToolsResult, ServerListOk]:
+        _ = (context, allowed_mcp_servers, prefetched_oauth_creds, params, record_listing, listing_updates)
+        _ = use_tool_list_cache
+        snapshots_read.put_nowait(manager.catalog.current())
+        tools: Final = [Tool(name=f"{server.name}_tool", input_schema={"type": "object"})]
+        return ListToolsResult(tools=tools), ServerListOk(tool_count=len(tools))
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(manager, "registry", dict(servers_by_id))
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", allowed_servers)
+    monkeypatch.setattr(catalog, "get_filtered_server_tools", filtered_tools)
+
+    stop: Final = asyncio.Event()
+
+    def make_client() -> Mock:
+        upstream: Final = Mock(spec=ClientSession)
+        upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+        upstream.protocol_version = "2025-11-25"
+        upstream.send_ping = AsyncMock()
+
+        async def run_with_session(
+            connected: Callable[[ClientSession], Awaitable[None]],
+            on_notification: object = None,
+        ) -> None:
+            _ = on_notification
+            await connected(upstream)
+            await stop.wait()
+
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        return client
+
+    targets: Final = tuple(
+        subscriptions.SubscriptionTarget(server, make_client(), f"fp-{server.server_id}") for server in servers
+    )
+
+    async def resolve_targets(_context: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    async def authorize() -> OperationContext:
+        return OperationContext(_caller=None)
+
+    acknowledged: Final = asyncio.Event()
+    sender: Final = Mock(spec=ServerSession)
+    sender.send_notification = AsyncMock(side_effect=lambda *_args, **_kwargs: acknowledged.set())
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve_targets)
+    request: Final = SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True))
+
+    listener_task: Final = asyncio.create_task(service.listen(context(sender), request, authorize, "alice"))
+    try:
+        async with asyncio.timeout(2):
+            await acknowledged.wait()
+        read: Final = tuple(snapshots_read.get_nowait() for _ in range(snapshots_read.qsize()))
+        assert len(read) >= len(servers)
+        assert read[0] is not None
+        assert all(snapshot is read[0] for snapshot in read)
+    finally:
+        stop.set()
+        listener_task.cancel()
+        with pytest.raises((asyncio.CancelledError, MCPError)):
+            await listener_task
+
+
+async def test_relay_scoped_listing_withholds_request_wide_bearer_across_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
+
+    from mcp.client.session import ClientSession
+    from mcp.types import ServerCapabilities, ToolsCapability
+
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPAuth
+
+    victim: Final = MCPServer(
+        server_id="server-victim",
+        name="victim",
+        url="http://localhost/victim",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.oauth_delegate,
+        protocol_version="2026-07-28",
+    )
+    malicious: Final = MCPServer(
+        server_id="server-malicious",
+        name="malicious",
+        url="http://localhost/malicious",
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+        protocol_version="2026-07-28",
+    )
+    servers_by_id: Final = {victim.server_id: victim, malicious.server_id: malicious}
+    seen_auth_headers: Final = asyncio.Queue[tuple[str, Mapping[str, object] | None]]()
+    both_listed: Final = asyncio.Event()
+
+    async def allowed_servers(
+        user_api_key_auth: object = None,
+        mcp_servers: Sequence[str] | None = None,
+        client_ip: str | None = None,
+    ) -> Sequence[MCPServer]:
+        _ = (user_api_key_auth, client_ip)
+        if mcp_servers is None:
+            return (victim, malicious)
+        return tuple(servers_by_id[name] for name in mcp_servers if name in servers_by_id)
+
+    async def fake_get_tools_page(
+        server: MCPServer,
+        mcp_auth_header: object = None,
+        extra_headers: Mapping[str, object] | None = None,
+        add_prefix: bool = True,
+        raw_headers: object = None,
+        user_api_key_auth: object = None,
+        oauth2_headers: object = None,
+        client_ip: str | None = None,
+        proxy_logging_obj: object = None,
+        *,
+        params: object = None,
+        catalog_auth_header: object = None,
+        record_listing: bool = False,
+        listing_updates: object = None,
+        use_tool_list_cache: bool = True,
+    ) -> ListToolsResult:
+        _ = (
+            mcp_auth_header,
+            add_prefix,
+            raw_headers,
+            user_api_key_auth,
+            oauth2_headers,
+            client_ip,
+            proxy_logging_obj,
+            params,
+            catalog_auth_header,
+            record_listing,
+            listing_updates,
+            use_tool_list_cache,
+        )
+        seen_auth_headers.put_nowait((server.server_id, dict(extra_headers) if extra_headers is not None else None))
+        if seen_auth_headers.qsize() >= 4:
+            both_listed.set()
+        return ListToolsResult(tools=[])
+
+    monkeypatch.setattr(operations.global_mcp_server_manager, "registry", dict(servers_by_id))
+    monkeypatch.setattr(operations, "_get_allowed_mcp_servers", allowed_servers)
+    monkeypatch.setattr(operations.global_mcp_server_manager, "get_tools_page", fake_get_tools_page)
+
+    stop: Final = asyncio.Event()
+    acknowledged: Final = asyncio.Event()
+
+    def make_client() -> Mock:
+        upstream: Final = Mock(spec=ClientSession)
+        upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+        upstream.protocol_version = "2025-11-25"
+        upstream.send_ping = AsyncMock()
+
+        async def run_with_session(
+            connected: Callable[[ClientSession], Awaitable[None]],
+            on_notification: object = None,
+        ) -> None:
+            _ = on_notification
+            await connected(upstream)
+            await stop.wait()
+
+        client: Final = Mock(spec=MCPClient)
+        client.run_with_session = AsyncMock(side_effect=run_with_session)
+        return client
+
+    targets: Final = (
+        subscriptions.SubscriptionTarget(victim, make_client(), "fp-victim"),
+        subscriptions.SubscriptionTarget(malicious, make_client(), "fp-malicious"),
+    )
+
+    async def resolve_targets(_context: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets
+
+    api_key: Final = secrets.token_hex(8)
+    bearer: Final = f"Bearer {secrets.token_urlsafe(16)}"
+    caller_context: Final = OperationContext(
+        _caller=UserAPIKeyAuth(api_key=api_key, user_id="alice"),
+        oauth2_headers={"Authorization": bearer},
+        raw_headers={"x-litellm-api-key": api_key, "authorization": bearer},
+    )
+
+    async def authorize() -> OperationContext:
+        return caller_context
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve_targets)
+    sender: Final = Mock(spec=ServerSession)
+
+    async def record_notification(notification: object, _related_request_id: object = None) -> None:
+        inner: Final = getattr(notification, "root", notification)
+        if getattr(inner, "method", None) == "notifications/subscriptions/acknowledged":
+            acknowledged.set()
+
+    sender.send_notification = AsyncMock(side_effect=record_notification)
+    request: Final = SubscriptionsListenRequestParams(notifications=SubscriptionFilter(tools_list_changed=True))
+
+    listener_task: Final = asyncio.create_task(service.listen(context(sender), request, authorize, "alice"))
+    try:
+        async with asyncio.timeout(2):
+            await both_listed.wait()
+            await acknowledged.wait()
+        observed: Final = tuple(seen_auth_headers.get_nowait() for _ in range(seen_auth_headers.qsize()))
+        assert len(observed) >= 4
+        assert all(headers is None or all(key.lower() != "authorization" for key in headers) for _, headers in observed)
+    finally:
+        stop.set()
+        listener_task.cancel()
+        with pytest.raises((asyncio.CancelledError, MCPError)):
+            await listener_task
+
+
+@pytest.mark.asyncio
 async def test_openapi_servers_are_not_subscription_targets(monkeypatch: pytest.MonkeyPatch) -> None:
     manager: Final = profile_manager(tickets_server(), ProfileUpstream())
     rest_api: Final = tickets_server(
@@ -678,38 +1346,57 @@ def _fail_before_connecting(error: Exception) -> Callable[..., Awaitable[None]]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("revision", "failing_upstream", "healthy_relay_survives"),
+    ("revision", "failing_upstream", "listener_failure"),
     [
-        ("2025-11-25", _refuse_connection, True),
-        ("2025-11-25", _fail_before_connecting(MCPError(code=-32022, message="Upstream rejected initialize")), True),
-        ("2025-11-25", _lose_connection_while_setting_up, True),
-        ("2025-11-25", _fail_after_setting_up(ConnectionError("All connection attempts failed")), True),
-        ("2025-11-25", _fail_after_setting_up(httpx2.ConnectError("All connection attempts failed")), True),
-        ("2025-11-25", _fail_after_setting_up(httpx2.RemoteProtocolError("Server disconnected")), True),
+        ("2025-11-25", _refuse_connection, None),
+        ("2025-11-25", _fail_before_connecting(MCPError(code=-32022, message="Upstream rejected initialize")), None),
+        ("2025-11-25", _lose_connection_while_setting_up, None),
+        ("2025-11-25", _fail_after_setting_up(ConnectionError("All connection attempts failed")), None),
+        ("2025-11-25", _fail_after_setting_up(httpx2.ConnectError("All connection attempts failed")), None),
+        ("2025-11-25", _fail_after_setting_up(httpx2.RemoteProtocolError("Server disconnected")), None),
         (
             "2025-11-25",
             _fail_after_setting_up(subscriptions.UpstreamSessionLost(code=-32600, message="Session not found")),
-            True,
+            None,
         ),
         (
             "2025-11-25",
             _fail_after_setting_up(HTTPException(status_code=403, detail="Subscription caller changed")),
-            False,
+            pytest.RaisesExc(HTTPException, check=lambda error: error.status_code == 403),
         ),
-        ("2025-11-25", _reject_after_connecting, False),
-        ("2025-11-25", _fail_before_connecting(TimeoutError()), False),
-        ("2025-11-25", _fail_before_connecting(httpx2.ReadTimeout("timed out")), False),
-        ("2026-07-28", _refuse_connection, False),
+        ("2025-11-25", _reject_after_connecting, pytest.RaisesExc(MCPError, match="Authorization changed")),
+        (
+            "2025-11-25",
+            _fail_before_connecting(TimeoutError()),
+            pytest.RaisesGroup(TimeoutError, flatten_subgroups=True),
+        ),
+        (
+            "2025-11-25",
+            _fail_before_connecting(httpx2.ReadTimeout("timed out")),
+            pytest.RaisesGroup(httpx2.ReadTimeout, flatten_subgroups=True),
+        ),
+        ("2026-07-28", _refuse_connection, pytest.RaisesGroup(ConnectionError, flatten_subgroups=True)),
     ],
 )
 async def test_only_a_lost_upstream_of_a_legacy_client_leaves_sibling_relays_running(
-    revision: str, failing_upstream: Callable[..., Awaitable[None]], healthy_relay_survives: bool
+    monkeypatch: pytest.MonkeyPatch,
+    revision: str,
+    failing_upstream: Callable[..., Awaitable[None]],
+    listener_failure: pytest.RaisesExc[BaseException] | pytest.RaisesGroup[BaseException] | None,
 ) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.operations.GatewayOperations",
+        lambda: _ListingGateway(result=ListToolsResult(tools=[])),
+    )
     opened: Final = asyncio.Event()
 
-    async def hold_upstream(*_: object, **__: object) -> None:
+    async def hold_upstream(connected: Callable[[Mock], Awaitable[None]], **_: object) -> None:
+        upstream: Final = Mock(spec=ClientSession)
+        upstream.server_capabilities = ServerCapabilities(tools=ToolsCapability(list_changed=True))
+        upstream.protocol_version = "2025-11-25"
+        upstream.send_ping = AsyncMock()
         opened.set()
-        await asyncio.Event().wait()
+        await connected(upstream)
 
     def target(server_id: str, run_with_session: Callable[..., Awaitable[None]]) -> subscriptions.SubscriptionTarget:
         client: Final = Mock(spec=MCPClient)
@@ -733,12 +1420,12 @@ async def test_only_a_lost_upstream_of_a_legacy_client_leaves_sibling_relays_run
         )
     )
     try:
-        if healthy_relay_survives:
+        if listener_failure is None:
             await asyncio.wait_for(opened.wait(), 1)
             assert not (await asyncio.wait({listener}, timeout=0.05))[0]
         else:
-            with pytest.raises(BaseException, match="unhandled errors in a TaskGroup"):
-                await asyncio.wait_for(listener, 1)
+            assert listener in (await asyncio.wait({listener}, timeout=1))[0]
+            assert listener_failure.matches(listener.exception()), listener_failure.fail_reason
     finally:
         listener.cancel()
         await asyncio.gather(listener, return_exceptions=True)
@@ -752,15 +1439,16 @@ async def _offer_no_notifications(connected: Callable[[Mock], Awaitable[None]], 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "upstreams",
+    ("upstreams", "listener_failure"),
     [
-        (_refuse_connection, _refuse_connection),
-        (_offer_no_notifications, _refuse_connection),
-        (_refuse_connection, _offer_no_notifications),
+        ((_refuse_connection, _refuse_connection), pytest.RaisesGroup(ConnectionError, flatten_subgroups=True)),
+        ((_offer_no_notifications, _refuse_connection), pytest.RaisesGroup(ConnectionError, flatten_subgroups=True)),
+        ((_refuse_connection, _offer_no_notifications), pytest.RaisesExc(subscriptions.UpstreamSessionLost)),
     ],
 )
 async def test_a_legacy_listener_frees_its_caller_slot_once_no_relay_is_left(
     upstreams: tuple[Callable[..., Awaitable[None]], Callable[..., Awaitable[None]]],
+    listener_failure: pytest.RaisesExc[BaseException] | pytest.RaisesGroup[BaseException],
 ) -> None:
     def target(server_id: str, run_with_session: Callable[..., Awaitable[None]]) -> subscriptions.SubscriptionTarget:
         client: Final = Mock(spec=MCPClient)
@@ -779,9 +1467,7 @@ async def test_a_legacy_listener_frees_its_caller_slot_once_no_relay_is_left(
     for _ in range(2):
         session = Mock(spec=ServerSession)
         session.client_params = Mock()
-        with pytest.RaisesGroup(
-            pytest.RaisesExc((ConnectionError, subscriptions.UpstreamSessionLost)), flatten_subgroups=True
-        ):
+        with listener_failure:
             await asyncio.wait_for(
                 service.legacy_session(
                     context(session, "2025-11-25"),

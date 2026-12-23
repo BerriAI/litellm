@@ -36,7 +36,12 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
-from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, ROUTER_OUTCOME_LEAD, SEMANTIC_CACHE_POLICY_KEY
+from litellm.constants import (
+    DEFAULT_COOLDOWN_TIME_SECONDS,
+    DEFAULT_MAX_RECURSE_DEPTH,
+    ROUTER_OUTCOME_LEAD,
+    SEMANTIC_CACHE_POLICY_KEY,
+)
 from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
@@ -4415,6 +4420,86 @@ _IO_TOKEN_USAGE: Final = TypeAdapter(tuple[int | None, int | None])
 
 # The plans whose kwargs carry `original_generic_function`, which the fallback cooldown reads.
 _GENERIC_API_KINDS: Final = frozenset(("generic", "search"))
+_OCR_HANDLERS: Final = frozenset(("aocr", "ocr"))
+
+
+def _may_serve_ocr(deployment: Mapping[str, object]) -> bool:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    configured_mode: Final = _known_mode(model_info.get("mode"))
+    if configured_mode is not None:
+        return configured_mode == "ocr"
+    catalog_modes: Final = _catalog_modes(model_info, as_str_mapping(deployment.get("litellm_params")) or {})
+    return not catalog_modes or "ocr" in catalog_modes
+
+
+def _catalog_modes(model_info: Mapping[str, object], litellm_params: Mapping[str, object]) -> frozenset[str]:
+    provider: Final = litellm_params.get("custom_llm_provider")
+    models: Final = (model_info.get("base_model"), litellm_params.get("base_model"), litellm_params.get("model"))
+    return frozenset(
+        mode
+        for model in models
+        if isinstance(model, str)
+        and (mode := _known_mode(_catalog_mode(model, provider if isinstance(provider, str) else None)))
+    )
+
+
+def _known_mode(mode: object) -> str | None:
+    if not isinstance(mode, str):
+        return None
+    return mode.strip().lower() or None
+
+
+def _catalog_mode(model: str, custom_llm_provider: str | None) -> object:
+    from litellm.utils import ModelInfoLookupMiss, catalog_with_runtime_registrations, lookup_catalog_model_info
+
+    info: Final = lookup_catalog_model_info(model, custom_llm_provider)
+    key: Final = None if isinstance(info, ModelInfoLookupMiss) else info.get("key")
+    row: Final = catalog_with_runtime_registrations().get(key) if isinstance(key, str) else None
+    return None if row is None else row.get("mode")
+
+
+def _fallback_target_deployments(
+    registry: RouterRegistry, target: str, team_id: str | None
+) -> tuple[Mapping[str, object], ...]:
+    resolved: Final = registry.resolve(target, kind="alias") or target
+    routing_group: Final = registry.routing_group(resolved)
+    names: Final = (resolved,) if routing_group is None else tuple(routing_group.models)
+    return tuple(
+        itertools.chain.from_iterable(
+            registry.deployments(name, source="group", team_id=team_id) or () for name in names
+        )
+    )
+
+
+def _no_deployment_serves_ocr(deployments: Sequence[Mapping[str, object]] | None) -> bool:
+    if not deployments:
+        return False
+    return not any(_may_serve_ocr(deployment) for deployment in deployments)
+
+
+def _fallback_chain_names(fallbacks: object, lookup: tuple[str, ...]) -> tuple[str, ...]:
+    from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets, fallback_target_name
+
+    names: Final = map(fallback_target_name, continuation_fallback_targets(fallbacks, lookup))
+    return tuple(name for name in names if name is not None)
+
+
+def _groups_reached_through(
+    registry: RouterRegistry,
+    fallbacks: object,
+    primary_lookup: tuple[str, ...],
+    frontier: tuple[str, ...],
+    seen: frozenset[str],
+    depth: int = 0,
+) -> frozenset[str]:
+    chains: Final = (
+        _fallback_chain_names(fallbacks, (group, registry.resolve(group, kind="alias") or group, *primary_lookup))
+        for group in frontier
+    )
+    reached: Final = tuple(dict.fromkeys(name for name in itertools.chain.from_iterable(chains) if name not in seen))
+    if not reached or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return seen | frozenset(reached)
+    return _groups_reached_through(registry, fallbacks, primary_lookup, reached, seen | frozenset(reached), depth + 1)
 
 
 class _NotSynchronous(TypeError):
@@ -6251,7 +6336,10 @@ class _Driver:
             return self._pick_raised(error, logged=False)
 
     async def allow_fallback(self, target: str) -> object:
-        """`_is_fallback_target_authorized`, then `_is_fallback_target_within_budget`. A check that raises
+        """`_is_fallback_target_authorized`, an OCR call's skip of a group whose every deployment the
+        caller's team reaches through it, its alias or its routing group has a ``model_info.mode``,
+        else a cost map mode, of another kind and whose own fallbacks reach no group that may, then
+        `_is_fallback_target_within_budget`. A check that raises
         ends the chain outside any hop's ``try``, as a chain's own failure: the level raises what it
         would have (``async_function_with_fallbacks_common_utils`` catches it), and its note or an
         order path reads the error as the next level's."""
@@ -6270,6 +6358,9 @@ class _Driver:
             ):
                 self._walk.targets().record_skip(target, FallbackSkipReason.NOT_AUTHORIZED)
                 return False
+            if self._plan.handler in _OCR_HANDLERS and self._cannot_reach_ocr(target, request):
+                self._walk.targets().record_skip(target, FallbackSkipReason.MODE_INCOMPATIBLE)
+                return False
             if not await ctx.fallback_budget_allowed(model=target, request_kwargs=request):
                 self._walk.targets().record_skip(target, FallbackSkipReason.OVER_BUDGET)
                 return False
@@ -6282,6 +6373,24 @@ class _Driver:
             self._level_errors[self._level + 1] = error
             return {**attempt_failure(error), "raised": True}
         return True
+
+    def _cannot_reach_ocr(self, target: str, request: Mapping[str, object]) -> bool:
+        """A group the walk would try only to reach its own fallbacks is skipped only when neither it
+        nor a group those fallbacks reach, outside the primary's own chain, may serve OCR."""
+        from litellm.router_utils.fallback_event_handlers import fallback_lookup_groups
+
+        registry: Final = self._core.registry()
+        team_id: Final = get_request_team_id(request)
+        if not _no_deployment_serves_ocr(_fallback_target_deployments(registry, target, team_id)):
+            return False
+        walked: Final = self._core._walked_fallbacks  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        fallbacks: Final = request.get("fallbacks", walked["fallbacks"])
+        primary_lookup: Final = fallback_lookup_groups(request, str(request.get("model")))
+        tried: Final = frozenset((*primary_lookup, *_fallback_chain_names(fallbacks, primary_lookup), target))
+        reached: Final = _groups_reached_through(registry, fallbacks, primary_lookup, (target,), tried) - tried
+        return all(
+            _no_deployment_serves_ocr(_fallback_target_deployments(registry, group, team_id)) for group in reached
+        )
 
     def refuse_fallbacks(self, step: Mapping[str, object]) -> bool:
         """``run_async_fallback``'s check of a chain's dict targets: a refused chain ends the walk

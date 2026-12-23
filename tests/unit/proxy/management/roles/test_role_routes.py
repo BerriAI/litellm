@@ -1,6 +1,8 @@
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from itertools import product
 from typing import Final
 
 import pytest
@@ -35,12 +37,19 @@ class FakeDatabase:
     def writer_db(self) -> "FakeDatabase":
         return self
 
-    async def query_raw(self, query: str, user_id: str) -> Sequence[Mapping[str, object]]:
-        self.reads.append(user_id)
+    @asynccontextmanager
+    async def tx(self, **limits: object) -> AsyncIterator["FakeDatabase"]:
+        yield self
+
+    async def execute_raw(self, query: str) -> int:
+        return 0
+
+    async def query_raw(self, query: str, user_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        self.reads.extend(user_ids)
         await asyncio.sleep(0)
         if self.failure is not None:
             raise self.failure
-        return self.rows
+        return [{**row, "user_id": user_id} for user_id, row in product(user_ids, self.rows)]
 
 
 @pytest.fixture
@@ -93,13 +102,20 @@ def _rule(answer: object = "main's answer", failure: Exception | None = None) ->
     return answer
 
 
-def test_the_two_guardrail_test_endpoints_are_the_marked_ones() -> None:
+def test_only_the_guardrail_test_and_read_endpoints_are_marked() -> None:
     marked: Final = {
         name: sorted(permission.value for permission in endpoint.litellm_opened_by.permissions)
         for name, endpoint in vars(guardrail_endpoints).items()
         if hasattr(endpoint, "litellm_opened_by")
     }
-    assert marked == {"apply_guardrail": ["guardrail.test"], "test_custom_code_guardrail": ["guardrail.test"]}
+    assert marked == {
+        "apply_guardrail": ["guardrail.test"],
+        "test_custom_code_guardrail": ["guardrail.test"],
+        "get_guardrail_info": ["guardrail.read"],
+        "get_guardrail_submission": ["guardrail.read"],
+        "list_guardrail_submissions": ["guardrail.read"],
+        "list_guardrails_v2": ["guardrail.read"],
+    }
 
 
 @pytest.mark.parametrize("wrapper", [management_endpoint_wrapper, catalog_operation(lambda: None)])

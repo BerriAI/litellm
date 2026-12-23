@@ -5749,3 +5749,50 @@ def test_internal_users_can_discover_plugins_for_add_model_but_viewers_cannot() 
     discover(LitellmUserRoles.INTERNAL_USER)
     with pytest.raises(ProxyException, match="Only proxy admin"):
         discover(LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
+
+
+@pytest.mark.parametrize("action", ["decide", "withdraw"])
+@pytest.mark.parametrize("switch", ["true", "false"])
+def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
+    monkeypatch: pytest.MonkeyPatch, action: str, switch: str
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", switch)
+    with pytest.raises((HTTPException, ProxyException)) as refused:
+        RouteChecks._check_proxy_admin_viewer_access(
+            route=f"/v1/change_requests/any-id/{action}",
+            _user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY.value,
+            request_data={},
+            request=Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
+        )
+    if switch == "true":
+        assert isinstance(refused.value, ProxyException)
+        assert (refused.value.code, refused.value.param) == ("404", "change_request")
+    else:  # as for any other write a viewer may not make
+        assert isinstance(refused.value, HTTPException)
+        assert refused.value.status_code == 403
+
+
+@pytest.mark.parametrize("action", ["decide", "withdraw"])
+@pytest.mark.parametrize("switch", ["true", "false"])
+def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
+    monkeypatch: pytest.MonkeyPatch, action: str, switch: str
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", switch)
+    route: Final = f"/v1/change_requests/any-id/{action}"
+
+    def check() -> None:
+        RouteChecks.non_proxy_admin_allowed_routes_check(
+            user_obj=None,
+            _user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+            route=route,
+            request=Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}),
+            valid_token=UserAPIKeyAuth(user_id="viewer", user_role=LitellmUserRoles.INTERNAL_USER_VIEW_ONLY),
+            request_data={},
+        )
+
+    if switch == "false":
+        check()
+        return
+    with pytest.raises(ProxyException) as refused:
+        check()
+    assert (refused.value.code, refused.value.param) == ("404", "change_request")
