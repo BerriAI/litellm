@@ -5899,9 +5899,5 @@ async def initialize_pass_through_endpoints_in_db() -> tuple[PassThroughRouteFai
     """
     Gets all pass-through endpoints from db and initializes them in the proxy server.
     """
-    try:
-        pass_through_endpoints: Final = await _get_pass_through_endpoints_from_db(raise_on_read_error=True)
-    except Exception:  # noqa: BLE001  # a failed read keeps the routes from the last good read until the next pass
-        verbose_proxy_logger.exception("Could not read pass-through endpoints from the DB, keeping the current routes")
-        return ()
+    pass_through_endpoints: Final = await _get_pass_through_endpoints_from_db(raise_on_read_error=True)
     return await initialize_pass_through_endpoints(pass_through_endpoints=pass_through_endpoints)

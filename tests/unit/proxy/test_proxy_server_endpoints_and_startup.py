@@ -1522,7 +1522,7 @@ async def test_add_deployment_hydrates_non_llm_objects_when_model_reconcile_fail
         async def _update_llm_router(self, new_models, proxy_logging_obj):
             raise RuntimeError("router update failed")
 
-        async def _init_non_llm_objects_in_db(self, prisma_client, *, skip_unchanged_mcp_catalog: bool = False):
+        async def _init_non_llm_objects_in_db(self, prisma_client, **kwargs):
             self.non_llm_hydrations += 1
 
     proxy_config = FailingReconcileProxyConfig()
@@ -1561,7 +1561,7 @@ async def test_add_deployment_survives_a_non_llm_hydration_failure():
             self.reconcile_ran = True
             return frozenset()
 
-        async def _init_non_llm_objects_in_db(self, prisma_client, *, skip_unchanged_mcp_catalog: bool = False):
+        async def _init_non_llm_objects_in_db(self, prisma_client, **kwargs):
             self.hydration_attempted = True
             raise RuntimeError("guardrail table unavailable")
 

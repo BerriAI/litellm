@@ -10162,6 +10162,7 @@ class ProxyConfig:
         global llm_router, llm_model_list, master_key, general_settings
 
         still_desired_ids: frozenset[str] | None = None
+        refresh_pass_through_endpoints = False  # rebind-ok: set once the stored settings load
 
         try:
             # warm the config cache so the per-param reads below all hit
@@ -10194,11 +10195,9 @@ class ProxyConfig:
                     db_general_settings=db_general_settings.param_value,
                 )
 
-            if _general_settings_row_is_readable(db_general_settings) and self._should_load_db_object(
-                object_type="pass_through_endpoints"
-            ):
-                with _applying_db_setting("pass_through_endpoints"):
-                    await self._init_pass_through_endpoints_in_db()
+            refresh_pass_through_endpoints = _general_settings_row_is_readable(  # rebind-ok: settings are loaded now
+                db_general_settings
+            )
 
         except Exception as e:
             verbose_proxy_logger.exception("litellm.proxy.proxy_server.py::ProxyConfig:add_deployment - %s", e)
@@ -10207,6 +10206,7 @@ class ProxyConfig:
             # initialize vector stores, guardrails, etc. table in db
             await self._init_non_llm_objects_in_db(
                 prisma_client=prisma_client,
+                refresh_pass_through_endpoints=refresh_pass_through_endpoints,
                 skip_unchanged_mcp_catalog=skip_unchanged_mcp_catalog,
             )
         except Exception as e:  # noqa: BLE001  # log and carry on, like the reconcile handler above
@@ -10293,6 +10293,7 @@ class ProxyConfig:
         self,
         prisma_client: PrismaClient,
         *,
+        refresh_pass_through_endpoints: bool = True,
         skip_unchanged_mcp_catalog: bool = False,
     ):
         """
@@ -10317,6 +10318,10 @@ class ProxyConfig:
 
         if self._should_load_db_object(object_type="agents"):
             await self._init_agents_in_db(prisma_client=prisma_client)
+
+        if refresh_pass_through_endpoints and self._should_load_db_object(object_type="pass_through_endpoints"):
+            with _applying_db_setting("pass_through_endpoints"):
+                await self._init_pass_through_endpoints_in_db()
 
         if self._should_load_db_object(object_type="prompts"):
             await self._init_prompts_in_db(prisma_client=prisma_client)
