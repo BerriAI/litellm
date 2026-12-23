@@ -70,10 +70,15 @@ ingress:
   #   alb    AWS Load Balancer Controller (default): Exact and Prefix paths plus
   #          the /*.txt wildcard that routes the UI's RSC payloads.
   #   appgw  Azure Application Gateway Ingress Controller (AGIC): serves a
-  #          Prefix path as the string pattern <path>*, so the chart renders a
-  #          deduplicated stem per gateway prefix family to stay under Azure's
-  #          100 path rules per URL map, and skips the alb-only grouping
-  #          annotations and the /*.txt wildcard, which AGIC cannot express.
+  #          Prefix path as the string pattern <path>*, so the chart renders
+  #          <prefix>/ for most gateway prefixes and shares one stem between
+  #          the rest to stay under Azure's 100 path rules per URL map. It
+  #          skips the alb-only grouping annotations and the /*.txt wildcard,
+  #          which AGIC cannot express. An MCP server whose name starts with
+  #          batches, comprehendmedical, containers, health, interactions,
+  #          messages, metrics, models, realtime, responses, search,
+  #          transcribe, ui, vector_stores, or videos is not reachable at
+  #          /<name>/mcp here, so connect to it at /mcp/<name> instead.
   #   nginx  ingress-nginx: its admission webhook rejects a dot in an Exact or
   #          Prefix path (strict-validate-path-type, on by default from v1.12.0
   #          until v1.12.6 / v1.13.2 allowed dots again), so /favicon.ico and
