@@ -6584,8 +6584,10 @@ class TestHostedWebSearchReplay:
                 "input[1].action.sources[0].url",
                 "input[1].action.sources[0].url: Input should be a valid string",
             ),
+            ({"action": {"type": "invalid"}}, "input[1].action.type", "input[1].action.type: Input tag 'invalid'"),
+            ({"action": {}}, "input[1].action.type", "input[1].action.type: Unable to extract tag"),
         ),
-        ids=("id", "nested-action-field", "source-in-a-list"),
+        ids=("id", "nested-action-field", "source-in-a-list", "unknown-action-type", "action-without-type"),
     )
     def test_names_the_invalid_search_field_in_the_error(
         self, search: Mapping[str, object], param: str, message: str

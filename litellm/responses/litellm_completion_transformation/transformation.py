@@ -30,7 +30,7 @@ from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomPara
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
 from pydantic import TypeAdapter, ValidationError
-from pydantic_core import PydanticSerializationError, to_jsonable_python
+from pydantic_core import ErrorDetails, PydanticSerializationError, to_jsonable_python
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -729,8 +729,13 @@ def _validate_replayed_web_search_call(item: object) -> None:
         REPLAYED_WEB_SEARCH_CALL.validate_python(item)
 
 
-def _request_path(item_path: str, loc: tuple[int | str, ...]) -> str:
-    request_loc: Final = loc[:1] + loc[2:] if loc[:1] == ("action",) and len(loc) > 1 else loc
+_UNION_TAG_ERRORS: Final = frozenset({"union_tag_invalid", "union_tag_not_found"})
+
+
+def _request_path(item_path: str, error: ErrorDetails) -> str:
+    loc: Final = error["loc"]
+    member_loc: Final = loc[:1] + loc[2:] if loc[:1] == ("action",) and len(loc) > 1 else loc
+    request_loc: Final = (*member_loc, "type") if error["type"] in _UNION_TAG_ERRORS else member_loc
     segments: Final = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in request_loc)
     return (item_path + segments).lstrip(".")
 
@@ -740,7 +745,7 @@ def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSe
         _validate_replayed_web_search_call(item)
     except ValidationError as exc:
         errors: Final = exc.errors(include_url=False, include_input=False)
-        paths: Final = [_request_path(item_path, error["loc"]) for error in errors]
+        paths: Final = [_request_path(item_path, error) for error in errors]
         fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
         return _InvalidWebSearchCall(
             message=f"Invalid web_search_call input item. {'; '.join(fields)}",
