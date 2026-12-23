@@ -73,10 +73,8 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
     get_team_object,
-    key_model_aliases_for_auth_check,
     requests_guardrail_modification,
     require_guardrail_modification_permission,
-    team_model_aliases_for_auth_check,
 )
 from litellm.proxy.auth.auth_utils import carries_client_side_overrides
 from litellm.proxy.auth.user_api_key_auth import (
@@ -142,6 +140,7 @@ from litellm.responses.streaming_iterator import (
     GuardedResponsesWsFrame,
     ResponsesWsFrameGuard,
     ResponsesWsFrameRejection,
+    ResponsesWsModelCheck,
     is_warmup_response_create,
     responses_ws_error_frame,
     responses_ws_error_type,
@@ -2348,6 +2347,8 @@ async def _enforce_responses_ws_first_frame_model_auth(
     model: str,
     user_api_key_dict: UserAPIKeyAuth,
     llm_router: "Router | None",
+    *,
+    sub_call: bool = False,
 ) -> None:
     from litellm.proxy.auth.user_api_key_auth import (
         enforce_key_and_fallback_model_access,
@@ -2383,6 +2384,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
         request=request,
         request_data=request_data,
         route=route,
+        sub_call=sub_call,
     )
 
 
@@ -2631,13 +2633,35 @@ def _served_group(
     return resolve_model_group_alias(router_aliases, served) or served
 
 
-def _same_group_names(
+async def _turn_model_is_authorized(
+    websocket: WebSocket,
+    model: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    caller_group_alias: Mapping[str, object],
+    llm_router: Router | None,
+) -> bool:
+    routed: Final = resolve_model_group_alias(caller_group_alias, model) or model
+    try:
+        await _enforce_responses_ws_first_frame_model_auth(
+            request=_ws_pre_call_request(websocket, routed),
+            model=routed,
+            user_api_key_dict=user_api_key_dict.model_copy(),
+            llm_router=llm_router,
+            sub_call=True,
+        )
+    except Exception:  # noqa: BLE001  # the shared auth checks refuse with plain Exception too, and any refusal keeps the name off the socket
+        return False
+    return True
+
+
+def _socket_model_check(
+    websocket: WebSocket,
     opened_as: str,
     routed_as: object,
     user_api_key_dict: UserAPIKeyAuth,
     caller_group_alias: Mapping[str, object],
     llm_router: Router | None,
-) -> tuple[str, ...]:
+) -> ResponsesWsModelCheck:
     router_aliases: Final[Mapping[str, object]] = (
         llm_router.registry().aliases() if llm_router is not None else MappingProxyType({})
     )
@@ -2646,56 +2670,18 @@ def _same_group_names(
         if isinstance(routed_as, str)
         else _served_group(opened_as, user_api_key_dict, caller_group_alias, router_aliases, llm_router)
     )
-    if group is None:
-        return ()
-    candidates: Final[tuple[object, ...]] = (
-        group,
-        routed_as,
-        *(key_model_aliases_for_auth_check(user_api_key_dict) or ()),
-        *(team_model_aliases_for_auth_check(user_api_key_dict) or ()),
-        *caller_group_alias,
-        *router_aliases,
-        *litellm.model_alias_map,
-    )
-    same_group: Final = frozenset(
-        name
-        for name in candidates
-        if isinstance(name, str)
-        and name
-        and name != opened_as
-        and _served_group(name, user_api_key_dict, caller_group_alias, router_aliases, llm_router) == group
-    )
-    return tuple(sorted(same_group))
 
+    async def is_socket_model(name: str) -> bool:
+        if name == opened_as:
+            return True
+        if (
+            group is None
+            or _served_group(name, user_api_key_dict, caller_group_alias, router_aliases, llm_router) != group
+        ):
+            return False
+        return await _turn_model_is_authorized(websocket, name, user_api_key_dict, caller_group_alias, llm_router)
 
-async def _turn_model_is_authorized(
-    websocket: WebSocket, model: str, user_api_key_dict: UserAPIKeyAuth, llm_router: Router | None
-) -> bool:
-    try:
-        await _enforce_responses_ws_first_frame_model_auth(
-            request=_ws_pre_call_request(websocket, model),
-            model=model,
-            user_api_key_dict=user_api_key_dict,
-            llm_router=llm_router,
-        )
-    except Exception:  # noqa: BLE001  # the shared auth checks refuse with plain Exception too, and any refusal keeps the name off the socket
-        return False
-    return True
-
-
-async def _socket_model_names(
-    websocket: WebSocket,
-    opened_as: str,
-    routed_as: object,
-    user_api_key_dict: UserAPIKeyAuth,
-    caller_group_alias: Mapping[str, object],
-    llm_router: Router | None,
-) -> tuple[str, ...]:
-    same_group: Final = _same_group_names(opened_as, routed_as, user_api_key_dict, caller_group_alias, llm_router)
-    authorized: Final = [
-        name for name in same_group if await _turn_model_is_authorized(websocket, name, user_api_key_dict, llm_router)
-    ]
-    return (opened_as, *authorized)
+    return is_socket_model
 
 
 def _socket_trace_id(socket: Mapping[str, object]) -> Mapping[str, str]:
@@ -3076,7 +3062,7 @@ async def _responses_websocket_session(
         router_settings: Final = await proxy_config.get_hierarchical_router_settings(
             user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
         )
-        socket_model_names: Final = await _socket_model_names(
+        socket_model_check: Final = _socket_model_check(
             websocket,
             resolved_model,
             data.get("model"),
@@ -3116,7 +3102,7 @@ async def _responses_websocket_session(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
-        responses_ws_socket_model_names=socket_model_names,
+        responses_ws_socket_model_check=socket_model_check,
         **_routing_hints_from_first_ws_frame(first_message),
     )
 

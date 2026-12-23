@@ -3088,6 +3088,7 @@ class GuardedResponsesWsFrame:
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
+ResponsesWsModelCheck: TypeAlias = Callable[[str], Awaitable[bool]]
 ResponsesWsTurnUsageRecorder: TypeAlias = Callable[[Mapping[str, object], int], Awaitable[None]]
 
 
@@ -4003,7 +4004,7 @@ class ManagedResponsesWebSocketHandler:
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
-        socket_model_names: tuple[str, ...] = (),
+        socket_model_check: ResponsesWsModelCheck | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -4016,9 +4017,7 @@ class ManagedResponsesWebSocketHandler:
         self.user_api_key_dict = user_api_key_dict
         self.litellm_metadata: Mapping[str, object] = litellm_metadata or {}
         self.model_group: str | None = _connection_model_group(self.litellm_metadata)
-        self._connection_aliases: frozenset[str] = frozenset(
-            name for name in (self.model_group, *socket_model_names) if name
-        )
+        self.socket_model_check: ResponsesWsModelCheck | None = socket_model_check
         self.api_key = api_key
         self.api_base = api_base
         self.timeout = timeout
@@ -4366,6 +4365,9 @@ class ManagedResponsesWebSocketHandler:
             # cross-connection multi-turn when spend logs are committed)
             call_kwargs["previous_response_id"] = previous_response_id
 
+    async def _is_socket_model(self, name: str) -> bool:
+        return name == self.model_group or (self.socket_model_check is not None and await self.socket_model_check(name))
+
     @staticmethod
     def _resolve_provider(model: str | None) -> str | None:
         """Resolve the LLM provider for a model string, or None if unresolvable."""
@@ -4598,7 +4600,7 @@ class ManagedResponsesWebSocketHandler:
 
         requested_model: Final[str | None] = _optional_str(call_kwargs.pop("model", None))
         model: Final[str] = (
-            self.model if requested_model is None or requested_model in self._connection_aliases else requested_model
+            self.model if requested_model is None or await self._is_socket_model(requested_model) else requested_model
         )
 
         previous_response_id: Final[str | None] = _optional_str(call_kwargs.pop("previous_response_id", None))

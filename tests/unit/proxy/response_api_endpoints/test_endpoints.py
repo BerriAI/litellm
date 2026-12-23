@@ -3469,6 +3469,72 @@ class TestResponsesWSFirstFrameModelAuth:
         assert first_turn == "response.completed"
         assert sent_models == [socket_model]
 
+    def test_managed_websocket_later_turn_naming_a_restricted_keys_router_settings_alias_of_the_group_is_answered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(
+                api_key="hashed-fixture-key",
+                models=["managed-group"],
+                router_settings={"model_group_alias": {"fast": "managed-group"}},
+            ),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                turn_endings: Final = (
+                    _turn_ending(websocket, "managed-group", "one"),
+                    _turn_ending(websocket, "fast", "two"),
+                )
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert turn_endings == ("response.completed", "response.completed")
+        assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
+
+    def test_managed_websocket_alias_turns_hold_no_budget_beyond_the_sockets_own(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        caller: Final = UserAPIKeyAuth(api_key="hashed-fixture-key", max_budget=5.0, aliases={"fast": "managed-group"})
+        _serve_managed_fallback(
+            monkeypatch,
+            caller,
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+        holds: Final = [{"reserved_cost": 0.05, "entries": [], "hold": hold} for hold in range(10)]
+
+        with (
+            respx.mock(assert_all_called=False) as transport,
+            patch(  # test-quality-ok: a budget hold is a Redis write, and how many the socket places is under test
+                "litellm.proxy.spend_tracking.budget_reservation.reserve_budget_for_request",
+                new_callable=AsyncMock,
+                side_effect=holds,
+            ) as reserve,
+        ):
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                turn_endings: Final = tuple(
+                    _turn_ending(websocket, model, word)
+                    for model, word in (("managed-group", "one"), ("fast", "two"), ("router-alias", "three"))
+                )
+                socket_hold: Final = caller.budget_reservation
+
+        assert turn_endings == ("response.completed", "response.completed", "response.completed")
+        assert reserve.await_count == 1
+        assert socket_hold == holds[0]
+
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
         from litellm.proxy.response_api_endpoints.endpoints import (
@@ -6009,6 +6075,7 @@ class TestResponsesWSFirstFrameModelAuth:
             request=request,
             request_data={"model": "gpt-4o-mini"},
             route="/v1/responses",
+            sub_call=False,
         )
 
     @pytest.mark.asyncio
