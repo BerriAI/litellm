@@ -2629,6 +2629,29 @@ async fn a_retry_that_fails_after_a_context_window_error_falls_back_on_that_erro
 
 #[rstest]
 #[tokio::test]
+async fn thinking_bound_to_another_conversation_on_a_retry_after_a_context_window_error_is_raised(
+    config: RouterConfig,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![context_window(), thinking_bound_to_another_conversation()],
+    ));
+    let router = router(
+        pre_call_checked(config),
+        json!({"num_retries": 2, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let refused = router
+        .call(Op::from("aanthropic_messages"), request())
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Attempt { failure, .. }) if failure.invalid_as_sent() && failure.status == Some(400))
+    );
+    assert_eq!(host.selected().len(), 2);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_guardrail_block_on_a_retry_after_a_context_window_error_ends_the_call(
     config: RouterConfig,
 ) {

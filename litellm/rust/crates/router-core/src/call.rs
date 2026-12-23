@@ -1304,7 +1304,12 @@ impl<H: RouterHost> Call<'_, H> {
 
     fn refused_or(&self, level: u32, refusal: Option<Failed>, failed: Failed) -> Failed {
         match refusal {
-            Some(refusal) if !ends_call(&failed.error) && !blocked_by_guardrail(&failed.error) => {
+            Some(refusal)
+                if !ends_call(&failed.error)
+                    && !retried_failure(&failed.error)
+                        .is_some_and(|failure| failure.invalid_as_sent())
+                    && !blocked_by_guardrail(&failed.error) =>
+            {
                 if !raised_by_the_same_attempt(&refusal, &failed) {
                     self.host.observe(&RouterEvent::ContextWindowRaised {
                         level,
