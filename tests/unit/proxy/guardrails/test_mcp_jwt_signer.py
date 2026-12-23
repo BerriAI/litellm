@@ -2698,8 +2698,8 @@ def test_initialize_guardrail_reads_a_string_claim_list_as_one_claim(monkeypatch
         ({"aud": _A2A_IDP_AUDIENCE, "iss": "https://other-idp.example.com"}, False),
         ({"iss": _A2A_IDP_ISSUER}, False),
         ({"aud": _A2A_IDP_AUDIENCE}, False),
-        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": int(time.time()) - 60}, True),
-        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": int(time.time()) + 86400}, False),
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": _A2A_FIXED_NOW - 1}, True),
+        ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": _A2A_FIXED_NOW + 1}, False),
         ({"aud": _A2A_IDP_AUDIENCE, "iss": _A2A_IDP_ISSUER, "nbf": "soon"}, False),
     ],
 )
@@ -2713,6 +2713,7 @@ async def test_a2a_opaque_token_must_match_verify_audience_issuer_and_nbf(
 
     from litellm.proxy._types import UserAPIKeyAuth
 
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     introspect_url: Final = f"{_A2A_IDP_ISSUER}/introspect"
     signer: Final = _make_a2a_signer(
         monkeypatch, access_token_discovery_uri=None, token_introspection_endpoint=introspect_url
