@@ -11,6 +11,10 @@ from pydantic import ConfigDict, TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import (
+    RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.model_cost_table import FailedLookup
 from litellm.litellm_core_utils.url_utils import join_api_base
@@ -29,6 +33,9 @@ _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_
 _JSON_OBJECTS: Final = TypeAdapter(Iterable[Mapping[str, object]], config=ConfigDict(hide_input_in_errors=True))
 _STR: Final = TypeAdapter(str)
 _OPAQUE_VALUE: Final = TypeAdapter(object)
+_MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
+)
 
 
 class _JsonResponse(Protocol):
@@ -208,6 +215,7 @@ class LemonadeChatConfig(OpenAILikeChatConfig):
             response: Final = litellm.module_level_client.get(
                 url=join_api_base(server_api_base, f"models/{encoded_model}"),
                 headers=self._get_auth_headers(api_key),
+                timeout=_MODEL_INFO_LOOKUP_TIMEOUT,
             )
             response.raise_for_status()
             model_info: Final = _json_body(response)

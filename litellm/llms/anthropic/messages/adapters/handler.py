@@ -1054,9 +1054,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 else set()
             )
         )
-        # NOTE: extra_kwargs was already coerced from None to {} at the top of
-        # this method (line ~220). It is guaranteed to be a dict here.
-        for key, value in extra_kwargs.items():
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            without_dropped_background_for_chat,
+        )
+
+        forwarded_kwargs: Final = without_dropped_background_for_chat(extra_kwargs)
+        for key, value in forwarded_kwargs.items():
             if key == "litellm_logging_obj" and value is not None and isinstance(value, LiteLLMLoggingObject):
                 from litellm.types.utils import CallTypes
 
@@ -1211,8 +1214,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         litellm_router: Final[Router | None] = _router_or_proxy_fallback(kwargs.pop("litellm_router", None))
 
         proxy_litellm_metadata, user_api_key_auth = _extract_proxy_litellm_metadata(kwargs)
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            reject_background_on_messages,
+        )
+
         request_kwargs: Final = _REQUEST_KWARGS.validate_python(kwargs)
         reject_malformed_text(messages, model, request_kwargs)
+        reject_background_on_messages(model, request_kwargs)
         drop_invalid_edits: Final = drops_unsupported_params(request_kwargs.get("drop_params"))
         sub_call_logging_kwargs: Final = proxy_sub_call_logging_kwargs(request_kwargs)
         sub_call_trace_id: Final = proxy_sub_call_trace_id(request_kwargs)
@@ -1336,8 +1344,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 **kwargs,
             )
 
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            reject_background_on_messages,
+        )
+
         sync_request_kwargs: Final = _REQUEST_KWARGS.validate_python(kwargs)
         reject_malformed_text(messages, model, sync_request_kwargs)
+        reject_background_on_messages(model, sync_request_kwargs)
 
         # Run the context_management polyfill on the sync path too so that
         # ``litellm.messages.create()`` callers don't silently lose edits like
