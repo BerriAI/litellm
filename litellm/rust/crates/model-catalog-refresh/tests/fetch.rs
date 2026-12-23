@@ -872,6 +872,54 @@ fn a_file_read_that_never_returns_fails_at_the_fetch_timeout_without_holding_up_
     );
 }
 
+#[cfg(unix)]
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_an_earlier_read_is_still_stuck_on_fails_at_once_until_that_read_returns() {
+    let directory = tempfile::tempdir().unwrap();
+    let fifo = directory.path().join("cost.json");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let url = file_url(&fifo);
+    let policy = RetryPolicy {
+        timeout: Duration::from_millis(200),
+        ..POLICY
+    };
+    fetched(&url, policy).await.unwrap_err();
+    let failed = fetched(&url, policy).await.unwrap_err();
+    assert_eq!(
+        failed.reason,
+        format!("error fetching {url}: an earlier read of the cost map file has not returned")
+    );
+    assert!(!failed.retryable);
+    drop(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap(),
+    );
+    std::fs::remove_file(&fifo).unwrap();
+    std::fs::write(&fifo, b"{}").unwrap();
+    let read_again = async {
+        loop {
+            if let Ok(fetched) = fetched(&url, policy).await {
+                return fetched;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let fetched = tokio::time::timeout(Duration::from_secs(5), read_again)
+        .await
+        .expect("the file stayed refused after the stuck read returned");
+    assert_eq!(fetched.body, b"{}");
+}
+
 fn file_of(length: u64) -> tempfile::NamedTempFile {
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(length).unwrap();
@@ -894,7 +942,7 @@ async fn a_file_over_100_mib_fails_without_a_retry() {
     assert!(
         failed
             .reason
-            .contains("response body is over the 104857600 byte limit"),
+            .contains("the cost map file is over the 104857600 byte limit"),
         "{}",
         failed.reason
     );

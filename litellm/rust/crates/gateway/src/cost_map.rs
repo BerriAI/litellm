@@ -1,11 +1,13 @@
 //! The cost map the Rust app reads. It boots on the bundled map, as Python's import does, and
-//! installs the remote one once a background refresh reads it.
+//! installs the remote one once a background refresh reads it. A local file needs no network, so
+//! it is installed before the Rust app serves.
 
 use litellm_config::{Config, Environment};
 use litellm_http::ClientVariant;
 use litellm_model_catalog::IntegrityLimits;
 use litellm_model_catalog_refresh::{
-    Access, DEFAULT_REGISTRY_URL, GcsAccess, Remote, RemoteSource, RetryPolicy, S3Access, refresh,
+    Access, DEFAULT_REGISTRY_URL, GcsAccess, Remote, RemoteSource, RetryPolicy, S3Access,
+    names_a_local_file, refresh,
 };
 use litellm_secret_value::SecretValue;
 
@@ -16,6 +18,7 @@ pub struct CostMapRefresh {
     url: SecretValue,
     source: RemoteSource,
     limits: IntegrityLimits,
+    local_file: bool,
 }
 
 impl CostMapRefresh {
@@ -52,6 +55,7 @@ impl CostMapRefresh {
         };
         let source = RemoteSource::new(url.expose(), client, access, RetryPolicy::DEFAULT);
         Ok(Some(Self {
+            local_file: names_a_local_file(url.expose()),
             url,
             source,
             limits,
@@ -70,6 +74,17 @@ fn limits(environment: &Environment) -> Result<IntegrityLimits, Error> {
 }
 
 impl CostMapRefresh {
+    /// Installs a local file before returning, within the fetch timeout, and leaves any other
+    /// source to a background refresh.
+    pub async fn start(self, state: AppState) {
+        match self.local_file {
+            true => self.run(state).await,
+            false => {
+                litellm_call_scope::spawn_detached(self.run(state));
+            }
+        }
+    }
+
     /// Fetches the remote map once and installs it, or keeps the one the Rust app reads.
     pub async fn run(self, state: AppState) {
         match refresh(&self.source, self.limits)

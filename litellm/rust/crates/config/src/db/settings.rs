@@ -20,9 +20,9 @@
 //!   block that names none is dropped
 //! - `general_settings.pass_through_endpoints` is the stored endpoints followed by each file
 //!   endpoint whose `path` no stored endpoint has
-//! - `environment_variables` drops `LITELLM_ENABLE_MCP_STDIO` in any case, and a
-//!   `LITELLM_MODEL_COST_MAP_URL` in any case naming a `file:` URL, and adds each stored name
-//!   upper-cased beside the name as stored, as the proxy exports both
+//! - `environment_variables` drops `LITELLM_ENABLE_MCP_STDIO` and `LITELLM_MODEL_COST_MAP_URL` in
+//!   any case, and adds each stored name upper-cased beside the name as stored, as the proxy
+//!   exports both
 
 mod keys;
 
@@ -34,11 +34,10 @@ use serde_yaml_ng::Mapping;
 
 use crate::{Object, Value};
 
-/// A variable the proxy never takes from the database, only from its own environment:
-/// `MCP_STDIO_ENABLED_ENV_VAR` in `litellm/proxy/mcp_server/stdio_gate.py`.
-const MCP_STDIO_ENABLED: &str = "LITELLM_ENABLE_MCP_STDIO";
-/// Only the operator's config file or environment may point the cost map at a local file.
-const COST_MAP_URL: &str = "LITELLM_MODEL_COST_MAP_URL";
+/// Variables the proxy never takes from the database, only from its own environment:
+/// `MCP_STDIO_ENABLED_ENV_VAR` in `litellm/proxy/mcp_server/stdio_gate.py`, and
+/// `model_cost_map_url` in `litellm/__init__.py`, which is read once at import.
+const ENVIRONMENT_ONLY: [&str; 2] = ["LITELLM_ENABLE_MCP_STDIO", "LITELLM_MODEL_COST_MAP_URL"];
 const PASS_THROUGH_ENDPOINTS: &str = "pass_through_endpoints";
 const COORDINATION_REDIS: &str = "coordination_redis";
 /// `CoordinationRedisParams.has_connection_target` in `litellm/proxy/_types.py`.
@@ -205,7 +204,7 @@ impl SettingsRows {
         let stored = self
             .environment_variables
             .iter()
-            .filter(|(name, value)| taken_from_the_database(name, value));
+            .filter(|(name, _)| !ENVIRONMENT_ONLY.contains(&name.to_uppercase().as_str()));
         let upper = stored
             .clone()
             .map(|(name, value)| (name.to_uppercase(), value));
@@ -219,14 +218,6 @@ impl SettingsRows {
                 )
             })
             .collect()
-    }
-}
-
-fn taken_from_the_database(name: &str, value: &SecretValue) -> bool {
-    match name.to_uppercase().as_str() {
-        MCP_STDIO_ENABLED => false,
-        COST_MAP_URL => !url::Url::parse(value.expose()).is_ok_and(|url| url.scheme() == "file"),
-        _ => true,
     }
 }
 
@@ -523,28 +514,16 @@ mod tests {
         "environment_variables: {lower_name: v, LOWER_NAME: v}",
         &[]
     )]
-    #[case::a_stored_cost_map_url_naming_a_local_file_is_dropped(
+    #[case::a_stored_cost_map_url_is_dropped_in_any_case_whatever_it_names(
         "environment_variables: {}",
-        r#"{"environment_variables": {"litellm_model_cost_map_url": "file:///etc/prices.json", "OTHER": "v"}}"#,
+        r#"{"environment_variables": {"litellm_model_cost_map_url": "file:///etc/prices.json", "LITELLM_MODEL_COST_MAP_URL": "https://prices.example.com/cost.json", "OTHER": "v"}}"#,
         "environment_variables: {OTHER: v}",
         &[]
     )]
-    #[case::a_stored_upper_case_cost_map_url_naming_a_local_file_is_dropped(
-        "environment_variables: {}",
-        r#"{"environment_variables": {"LITELLM_MODEL_COST_MAP_URL": " FILE:/etc/prices.json"}}"#,
-        "environment_variables: {}",
-        &[]
-    )]
-    #[case::a_stored_https_cost_map_url_is_kept(
-        "environment_variables: {}",
-        r#"{"environment_variables": {"LITELLM_MODEL_COST_MAP_URL": "https://prices.example.com/cost.json"}}"#,
-        "environment_variables: {LITELLM_MODEL_COST_MAP_URL: https://prices.example.com/cost.json}",
-        &[]
-    )]
-    #[case::a_stored_cost_map_url_reference_is_kept(
+    #[case::a_stored_cost_map_url_reference_is_dropped(
         "environment_variables: {}",
         r#"{"environment_variables": {"LITELLM_MODEL_COST_MAP_URL": "os.environ/PRICES_URL"}}"#,
-        "environment_variables: {LITELLM_MODEL_COST_MAP_URL: os.environ/PRICES_URL}",
+        "environment_variables: {}",
         &[]
     )]
     #[case::file_variable_wins_over_a_stored_one(

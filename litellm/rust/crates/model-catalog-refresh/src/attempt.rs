@@ -1,5 +1,8 @@
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -201,23 +204,52 @@ pub(crate) async fn gcs(
     .await
 }
 
-/// A missing or unreadable file stays that way, so no failure is retried
+static STUCK_READS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+fn stuck_reads() -> MutexGuard<'static, HashSet<PathBuf>> {
+    STUCK_READS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A missing or unreadable file stays that way, so no failure is retried. A read the OS has not
+/// returned after `timeout` keeps its thread until it does, so until then another read of the same
+/// file fails at once instead of parking one more thread
 pub(crate) async fn file(path: &Path, timeout: Duration) -> Result<Fetched, Rejected> {
-    let body = tokio::time::timeout(timeout, read_off_the_runtime(path.to_owned()))
-        .await
-        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-        .map_err(|error| Rejected::fatal(Error::file_read(error)))?;
+    if stuck_reads().contains(path) {
+        return Err(Rejected::fatal(Error::file_read_stuck()));
+    }
+    let returned = Arc::new(AtomicBool::new(false));
+    let body = tokio::time::timeout(
+        timeout,
+        read_off_the_runtime(path.to_owned(), returned.clone()),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        let mut stuck = stuck_reads();
+        if !returned.load(Ordering::SeqCst) {
+            stuck.insert(path.to_owned());
+        }
+        Err(std::io::ErrorKind::TimedOut.into())
+    })
+    .map_err(|error| Rejected::fatal(Error::file_read(error)))?;
     if body.len() as u64 > MAX_BODY_BYTES {
-        return Err(Rejected::fatal(Error::body_too_large(MAX_BODY_BYTES)));
+        return Err(Rejected::fatal(Error::file_too_large(MAX_BODY_BYTES)));
     }
     Ok(Fetched { body, etag: None })
 }
 
-async fn read_off_the_runtime(path: PathBuf) -> std::io::Result<Vec<u8>> {
+async fn read_off_the_runtime(
+    path: PathBuf,
+    returned: Arc<AtomicBool>,
+) -> std::io::Result<Vec<u8>> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("cost-map-file".into())
-        .spawn(move || sender.send(read_capped(&path)))?;
+        .spawn(move || {
+            let read = read_capped(&path);
+            returned.store(true, Ordering::SeqCst);
+            stuck_reads().remove(&path);
+            sender.send(read)
+        })?;
     receiver.await.map_err(std::io::Error::other)?
 }
 

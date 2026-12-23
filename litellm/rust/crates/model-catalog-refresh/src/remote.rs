@@ -9,12 +9,15 @@ pub enum Remote {
     At(SecretValue),
 }
 
+/// Whether `url` names a local file, which needs no network
+pub fn names_a_local_file(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "file")
+}
+
 impl Remote {
-    /// The local override turns the remote document off. Offline mode does too, unless the URL names a local file,
-    /// which needs no network
+    /// The local override turns the remote document off. Offline mode does too, unless the URL names a local file
     pub fn new(url: SecretValue, local_only: bool, offline: bool) -> Self {
-        let local_file = Url::parse(url.expose()).is_ok_and(|parsed| parsed.scheme() == "file");
-        match local_only || (offline && !local_file) {
+        match local_only || (offline && !names_a_local_file(url.expose())) {
             true => Self::Off,
             false => Self::At(url),
         }

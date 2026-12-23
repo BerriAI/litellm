@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     get_model_cost_map_source_info,
     git_blob_id,
     install_model_cost_map,
+    load_model_cost_map_for_import,
     refetch_model_cost_map,
     registration_rows,
 )
@@ -778,6 +779,18 @@ def test_a_file_url_loads_the_file_and_reports_its_revision(
         None,
         git_blob_id(body),
     )
+
+
+@pytest.mark.usefixtures("cost_map_url_honored")
+def test_the_import_returns_a_file_url_map_without_waiting_for_a_background_refresh(tmp_path: Path):
+    body: Final = _document_with(**{"lit-at-import": {"litellm_provider": "openai", "mode": "chat"}})
+    path: Final = tmp_path / "map.json"
+    path.write_bytes(body)
+
+    rows: Final = load_model_cost_map_for_import(path.as_uri())
+
+    assert "lit-at-import" in rows
+    assert get_model_cost_map_source_info()["source"] == "remote"
 
 
 @pytest.mark.usefixtures("cost_map_url_honored")

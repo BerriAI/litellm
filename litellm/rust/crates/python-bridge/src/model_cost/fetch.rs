@@ -3,7 +3,7 @@ use std::time::Duration;
 use litellm_http::{ClientVariant, HttpClientConfig};
 use litellm_model_catalog_refresh::{
     Access, Failed, Fetched, GcsAccess, Remote, RemoteSource, RetryPolicy, S3Access, Source,
-    redact_url,
+    names_a_local_file, redact_url,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -85,6 +85,12 @@ impl CostMapSource {
     #[getter]
     fn shown_url(&self) -> String {
         redact_url(&self.0.url).into_owned()
+    }
+
+    /// Whether the URL names a local file, which needs no network
+    #[getter]
+    fn reads_a_local_file(&self) -> bool {
+        names_a_local_file(&self.0.url)
     }
 
     /// Fetches on a throwaway runtime with a client of its own

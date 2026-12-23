@@ -522,9 +522,10 @@ def get_model_cost_map(
 
 def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_cost
     """``litellm.model_cost`` at import: the bundled map, while a background thread fetches ``url`` and installs it.
-    uWSGI forks its workers without that thread, so there the import waits for one attempt instead."""
+    uWSGI forks its workers without that thread, and a local file needs no network, so there the import waits for one
+    attempt instead."""
     source: Final = None if _is_cli_process() or _is_uwsgi_process() else _remote(url, use_http_settings=False)
-    if source is None:
+    if source is None or source.reads_a_local_file:
         return get_model_cost_map(url, max_attempts=1)
     started: Final = datetime.now(timezone.utc)
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)

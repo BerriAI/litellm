@@ -29,6 +29,10 @@ enum Repr {
     FileUrl,
     #[error("could not read the cost map file")]
     FileRead(#[source] std::io::Error),
+    #[error("an earlier read of the cost map file has not returned")]
+    FileReadStuck,
+    #[error("the cost map file is over the {limit} byte limit")]
+    FileTooLarge { limit: u64 },
     #[error("invalid GCS URL")]
     GcsUri,
     #[error("Google access token unavailable")]
@@ -50,6 +54,14 @@ impl Error {
 
     pub(crate) fn file_read(cause: std::io::Error) -> Self {
         Self(Box::new(Repr::FileRead(cause)))
+    }
+
+    pub(crate) fn file_read_stuck() -> Self {
+        Self(Box::new(Repr::FileReadStuck))
+    }
+
+    pub(crate) fn file_too_large(limit: u64) -> Self {
+        Self(Box::new(Repr::FileTooLarge { limit }))
     }
 
     pub(crate) fn invalid_gcs_url() -> Self {
