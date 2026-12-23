@@ -1,0 +1,45 @@
+ARG BASE=litellm-main:base
+FROM ${BASE} AS allocs
+USER root
+RUN apk add --no-cache jemalloc tcmalloc-minimal mimalloc && ls -la /usr/lib/libjemalloc.so.2 /usr/lib/libtcmalloc_minimal.so.4 /usr/lib*/libmimalloc*
+USER 65532:65532
+
+FROM ${BASE} AS pyc-unchecked
+USER root
+RUN PYTHONDONTWRITEBYTECODE= python -m compileall -q -f -j0 --invalidation-mode unchecked-hash "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+USER 65532:65532
+
+FROM ${BASE} AS pyc-opt1
+USER root
+RUN P="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && PYTHONDONTWRITEBYTECODE= python -m compileall -q -f -j0 -o 1 --invalidation-mode checked-hash "$P" /usr/lib/python3.13
+ENV PYTHONOPTIMIZE=1
+USER 65532:65532
+
+FROM ${BASE} AS pyc-opt2
+USER root
+RUN P="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && PYTHONDONTWRITEBYTECODE= python -m compileall -q -f -j0 -o 2 --invalidation-mode checked-hash "$P" /usr/lib/python3.13
+ENV PYTHONOPTIMIZE=2
+USER 65532:65532
+
+FROM ${BASE} AS pyc-nodebugranges
+USER root
+RUN P="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && PYTHONDONTWRITEBYTECODE= python -X no_debug_ranges -m compileall -q -f -j0 --invalidation-mode checked-hash "$P" /usr/lib/python3.13
+ENV PYTHONNODEBUGRANGES=1
+USER 65532:65532
+
+FROM ${BASE} AS pbs
+USER root
+COPY pbs /opt/python
+RUN ln -sf /opt/python/bin/python3.13 /app/.venv/bin/python && sed -i 's#^home = .*#home = /opt/python/bin#' /app/.venv/pyvenv.cfg && python -c "import sys,sysconfig,litellm; print(sys.version, sysconfig.get_config_var('CONFIG_ARGS'))"
+USER 65532:65532
+
+FROM ${BASE} AS nopyc
+USER root
+RUN find /app/.venv -name __pycache__ -type d -prune -exec rm -rf {} +
+USER 65532:65532
+
+FROM ${BASE} AS py314-jit
+USER root
+RUN apk add --no-cache python-3.14-jit
+ENV PYTHON_JIT=1
+USER 65532:65532
