@@ -15688,7 +15688,7 @@
     },
     "catalog": {
       "ready": "One-click install",
-      "readyDescription": "Nothing to set up. Most ask people to sign in with their own account the first time they use the server.",
+      "readyDescription": "Uses recommended settings: we fill in the server's address and how people sign in, usually with their own account. To change them first, click a server's name.",
       "needsSetup": "Needs setup first",
       "needsSetupDescription": "Each of these needs something from you first. They start as admins only. Open one to more people in its settings.",
       "add": "Install",
