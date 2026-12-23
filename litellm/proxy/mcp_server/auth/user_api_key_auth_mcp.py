@@ -432,6 +432,12 @@ def _intersect_tool_ceiling(own: Sequence[str] | None, ceiling: Sequence[str] | 
     return tuple(set(own) & set(ceiling))
 
 
+def _user_permissions_are_additive() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("mcp_user_permissions_mode") == "additive"
+
+
 def is_mcp_admitted_user_subject(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
     """True when this auth is a keyless subject admitted by the gateway session / bridge user
     path, as opposed to a JWT or other keyless auth that merely lacks a ``team_id``.
@@ -2326,7 +2332,9 @@ class MCPRequestHandler:
             # Calculate key/team allowed servers using inheritance and intersection logic
             #########################################################
             key_set: Final = set(allowed_mcp_servers_for_key)
-            team_set: Final = set(allowed_mcp_servers_for_team)
+            team_set: Final = set(allowed_mcp_servers_for_team) | await MCPRequestHandler._additive_user_servers(
+                user_api_key_auth, keyless_source=keyless_source
+            )
             grants_set: Final = set(key_access_group_grants)
 
             # A DECLARED toolset restricts even when it resolves to no servers: the org
@@ -2933,17 +2941,26 @@ class MCPRequestHandler:
         source: a keyless admitted subject (its own grants plus its teams') and, under
         ``personal_key_model_access_from_teams``, a personal key (its owner's teams). None for every
         other caller, which the single-source rules then resolve."""
-        from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
-
         if user_api_key_auth is None:
             return None
         if is_mcp_admitted_user_subject(user_api_key_auth):
             return MCPServerAccess(
                 server_ids=tuple(await MCPRequestHandler.resolve_admitted_subject_servers(user_api_key_auth)),
             )
-        if personal_key_inherits_team_grants(user_api_key_auth):
+        if await MCPRequestHandler._personal_key_resolves_per_team(user_api_key_auth):
             return await MCPRequestHandler.resolve_personal_key_team_servers(user_api_key_auth)
         return None
+
+    @staticmethod
+    async def _personal_key_resolves_per_team(auth: UserAPIKeyAuth) -> bool:
+        """Whether a personal key resolves as the union over its owner's teams. Under
+        ``mcp_user_permissions_mode: additive`` an owner with no team source falls through to the
+        single-source rules, where the owner's own grants still reach the key."""
+        from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
+
+        if not personal_key_inherits_team_grants(auth):
+            return False
+        return not _user_permissions_are_additive() or bool(await MCPRequestHandler.personal_key_team_sources(auth))
 
     @staticmethod
     def is_personal_key_inheriting_team_grants(auth: UserAPIKeyAuth) -> bool:
@@ -3511,8 +3528,6 @@ class MCPRequestHandler:
 
             return await managed_agent_tools(server_id, user_api_key_auth)
 
-        from litellm.proxy.auth.auth_checks import personal_key_inherits_team_grants
-
         try:
             # FIRST statement, mirroring get_allowed_mcp_servers: a keyless admitted subject resolves per
             # source and shares nothing with the single-credential prelude below. Ordering is the invariant:
@@ -3520,7 +3535,7 @@ class MCPRequestHandler:
             if is_mcp_admitted_user_subject(user_api_key_auth):
                 return await MCPRequestHandler.resolve_admitted_subject_tools(server_id, user_api_key_auth)
 
-            if personal_key_inherits_team_grants(user_api_key_auth):
+            if await MCPRequestHandler._personal_key_resolves_per_team(user_api_key_auth):
                 return _as_list(await MCPRequestHandler.resolve_personal_key_team_tools(server_id, user_api_key_auth))
 
             return await MCPRequestHandler._single_credential_tools(
@@ -3627,8 +3642,11 @@ class MCPRequestHandler:
         team_toolset_tools: Final = await MCPRequestHandler._toolset_tools_for_server(
             team_obj_perm, server_id, requires_fresh_policy=user_api_key_auth.requires_fresh_policy
         )
-        team_tools: Final = MCPRequestHandler._union_tool_grants(
-            team_direct_tools, team_toolset_tools, team_group_tools
+        team_tools: Final = await MCPRequestHandler._with_additive_user_tools(
+            MCPRequestHandler._union_tool_grants(team_direct_tools, team_toolset_tools, team_group_tools),
+            server_id,
+            user_api_key_auth,
+            keyless_source=keyless_source,
         )
 
         # Apply same inheritance logic as get_allowed_mcp_servers. ``is not None`` so an explicit
@@ -4513,7 +4531,7 @@ class MCPRequestHandler:
         into deny-all. That is the point of the level: dropping a ceiling we know exists is exactly the
         silent widening it is there to prevent.
         """
-        if keyless_source:
+        if keyless_source or _user_permissions_are_additive():
             return tuple(allowed_mcp_servers), False
         entitled: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_user(user_api_key_auth)
         if entitled is None:
@@ -4528,6 +4546,46 @@ class MCPRequestHandler:
         return capped, True
 
     @staticmethod
+    async def _additive_user_servers(
+        user_api_key_auth: UserAPIKeyAuth | None, *, keyless_source: bool = False
+    ) -> frozenset[str]:
+        """The servers the internal user's own grants add to their team's under
+        ``mcp_user_permissions_mode: additive``, empty in restrictive mode and for a keyless source,
+        whose user grants are already a source of their own. Raises when the grants cannot be read,
+        so the resolver denies exactly as it does for an unreadable ceiling."""
+        if keyless_source or not _user_permissions_are_additive():
+            return frozenset()
+        granted: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_user(user_api_key_auth)
+        if granted is None:
+            raise ValueError(
+                f"MCP user grants unresolvable for user_id={user_api_key_auth.user_id if user_api_key_auth else None!r}"
+            )
+        return frozenset(granted) - {SpecialMCPServerNames.no_mcp_servers.value}
+
+    @staticmethod
+    async def _with_additive_user_tools(
+        team_tools: Sequence[str] | None,
+        server_id: str,
+        user_api_key_auth: UserAPIKeyAuth,
+        *,
+        keyless_source: bool = False,
+    ) -> Sequence[str] | None:
+        """The team-level tool allowlist on ``server_id`` once the internal user's own grants are
+        unioned in under ``mcp_user_permissions_mode: additive``. Only a source that grants the server
+        contributes, and one granting it without naming tools allows every tool, as in
+        ``resolve_admitted_subject_tools``."""
+        if server_id not in await MCPRequestHandler._additive_user_servers(
+            user_api_key_auth, keyless_source=keyless_source
+        ):
+            return team_tools
+        user_tools: Final = await MCPRequestHandler._user_tools_for_server(server_id, user_api_key_auth)
+        if user_tools is None:
+            return None
+        if server_id not in await MCPRequestHandler._get_allowed_mcp_servers_for_team(user_api_key_auth):
+            return user_tools
+        return None if team_tools is None else tuple({*team_tools, *user_tools})
+
+    @staticmethod
     async def apply_agent_caller_ceiling(
         allowed_mcp_servers: Sequence[str],
         user_api_key_auth: UserAPIKeyAuth | None = None,
@@ -4539,7 +4597,9 @@ class MCPRequestHandler:
         caller_auth: Final = agent_caller_auth(user_api_key_auth) if user_api_key_auth else None
         if caller_auth is None:
             return tuple(allowed_mcp_servers), False
-        team_servers: Final = frozenset(await MCPRequestHandler._get_allowed_mcp_servers_for_team(caller_auth))
+        team_servers: Final = frozenset(
+            await MCPRequestHandler._get_allowed_mcp_servers_for_team(caller_auth)
+        ) | await MCPRequestHandler._additive_user_servers(caller_auth)
         team_capped: Final = (
             tuple(server for server in allowed_mcp_servers if server in team_servers)
             if team_servers
@@ -4557,6 +4617,8 @@ class MCPRequestHandler:
         UNRESOLVED — a caller uses this to decide whether it may skip the resolver, and skipping it on
         a transient fault would widen access.
         """
+        if _user_permissions_are_additive():
+            return False
         entitled_servers: Final = await MCPRequestHandler._get_allowed_mcp_servers_for_user(user_api_key_auth)
         return entitled_servers is None or len(entitled_servers) > 0
 
@@ -4605,22 +4667,31 @@ class MCPRequestHandler:
         restriction. Returns ``[]`` (deny every tool on this server) when the entitlement cannot be
         resolved, because the caller's own except-handler treats a raise as allow-all for key auth.
         """
-        from litellm.proxy.mcp_server.mcp_server_manager import (
-            global_mcp_server_manager,
-        )
-
-        if keyless_source:
+        if keyless_source or _user_permissions_are_additive():
             return allowed_tools
 
         try:
-            object_permissions: Final = await MCPRequestHandler._get_user_object_permission(user_api_key_auth)
+            user_tools: Final = await MCPRequestHandler._user_tools_for_server(server_id, user_api_key_auth)
         except Exception as e:  # noqa: BLE001  # an unresolved human entitlement must deny, not widen
             verbose_logger.warning("MCP user tool ceiling unresolvable, denying tools on %r: %s", server_id, e)
             return []
 
-        if object_permissions is None:
+        if user_tools is None:
             return allowed_tools
+        if allowed_tools is None:
+            return list(user_tools)
+        return list(set(allowed_tools) & set(user_tools))
 
+    @staticmethod
+    async def _user_tools_for_server(server_id: str, user_api_key_auth: UserAPIKeyAuth | None) -> Sequence[str] | None:
+        """Tools the internal user's own grants name on ``server_id``, ``None`` when they name none."""
+        from litellm.proxy.mcp_server.mcp_server_manager import (
+            global_mcp_server_manager,
+        )
+
+        object_permissions: Final = await MCPRequestHandler._get_user_object_permission(user_api_key_auth)
+        if object_permissions is None:
+            return None
         user_direct_tools: Final = global_mcp_server_manager.expand_tool_permissions(
             object_permissions.mcp_tool_permissions
         ).get(server_id)
@@ -4629,12 +4700,7 @@ class MCPRequestHandler:
             server_id,
             requires_fresh_policy=bool(user_api_key_auth and user_api_key_auth.requires_fresh_policy),
         )
-        user_tools: Final = MCPRequestHandler._union_tool_grants(user_direct_tools, user_toolset_tools)
-        if user_tools is None:
-            return allowed_tools
-        if allowed_tools is None:
-            return list(user_tools)
-        return list(set(allowed_tools) & set(user_tools))
+        return MCPRequestHandler._union_tool_grants(user_direct_tools, user_toolset_tools)
 
     @staticmethod
     async def apply_agent_caller_tool_ceiling(
@@ -4663,19 +4729,21 @@ class MCPRequestHandler:
             team_group_tools: Final = await MCPRequestHandler._team_access_group_tools_for_server(
                 caller_auth, server_id
             )
+            team_direct_tools: Final = (
+                global_mcp_server_manager.expand_tool_permissions(team_obj_perm.mcp_tool_permissions).get(server_id)
+                if team_obj_perm
+                else None
+            )
+            team_tools: Final = await MCPRequestHandler._with_additive_user_tools(
+                MCPRequestHandler._union_tool_grants(team_direct_tools, team_toolset_tools, team_group_tools),
+                server_id,
+                caller_auth,
+            )
         except Exception as e:  # noqa: BLE001  # an unresolved caller team must deny, not widen
             verbose_logger.warning(
                 "MCP agent caller team tool ceiling unresolvable, denying tools on %r: %s", server_id, e
             )
             return ()
-        team_direct_tools: Final = (
-            global_mcp_server_manager.expand_tool_permissions(team_obj_perm.mcp_tool_permissions).get(server_id)
-            if team_obj_perm
-            else None
-        )
-        team_tools: Final = MCPRequestHandler._union_tool_grants(
-            team_direct_tools, team_toolset_tools, team_group_tools
-        )
         team_capped: Final = (
             allowed_tools
             if team_tools is None

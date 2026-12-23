@@ -5654,6 +5654,31 @@ class TestAgentMCPPermissions:
         ):
             assert await MCPRequestHandler.get_allowed_mcp_servers(user_api_key_auth=agent_key) == []
 
+    @pytest.mark.parametrize(("mode", "expected"), [("restrictive", set()), ("additive", {"server_1", "server_2"})])
+    async def test_agent_key_caller_ceiling_follows_the_user_permissions_mode(self, mode: str, expected: set[str]):
+        """The invoking team grants server_2 and the invoking user server_1. Restrictive mode caps the
+        agent at what both grant, additive mode at what either grants."""
+        agent_key = self._agent_key_acting_for(user_id="alice", team_id="callers")
+
+        with (
+            patch.dict("litellm.proxy.proxy_server.general_settings", {"mcp_user_permissions_mode": mode}),
+            patch.object(  # test-quality-ok: the level resolvers read proxy_server globals with no injection seam
+                MCPRequestHandler,
+                "_get_allowed_mcp_servers_for_key",
+                AsyncMock(return_value=["server_1", "server_2", "server_3"]),
+            ),
+            patch.object(  # test-quality-ok: same seam, keyed by which team is being asked about
+                MCPRequestHandler, "_get_allowed_mcp_servers_for_team", self._team_servers({"callers": ["server_2"]})
+            ),
+            patch.object(  # test-quality-ok: agent object_permission lookup hits the DB, not under test here
+                MCPRequestHandler, "get_allowed_mcp_servers_for_agent", AsyncMock(return_value=[])
+            ),
+            patch.object(  # test-quality-ok: same seam, keyed by which user is being asked about
+                MCPRequestHandler, "_get_allowed_mcp_servers_for_user", self._user_servers({"alice": ["server_1"]})
+            ),
+        ):
+            assert set(await MCPRequestHandler.get_allowed_mcp_servers(user_api_key_auth=agent_key)) == expected
+
     @staticmethod
     def _tool_grants(grants: dict[str, dict[str, list[str]]], keyed_by: Literal["team_id", "user_id"]) -> AsyncMock:
         """Object permissions keyed by the ``team_id`` or ``user_id`` being asked about; anyone else has none."""
@@ -11326,6 +11351,155 @@ class TestUserMCPEntitlement:
         with self._entitled(None):
             assert await MCPRequestHandler._user_places_mcp_ceiling(self._auth()) is False
 
+    @contextlib.contextmanager
+    def _user_permissions_mode(self, mode: str):
+        with patch.dict("litellm.proxy.proxy_server.general_settings", {"mcp_user_permissions_mode": mode}):
+            yield
+
+    @pytest.mark.parametrize(
+        ("team_servers", "user_servers", "restrictive", "additive"),
+        [
+            pytest.param(
+                ["srv-a", "srv-b"], ["srv-a"], {"srv-a"}, {"srv-a", "srv-b"}, id="user_grant_repeats_a_team_server"
+            ),
+            pytest.param(["srv-a"], ["srv-c"], set(), {"srv-a", "srv-c"}, id="user_grant_outside_the_team"),
+            pytest.param([], ["srv-c"], set(), {"srv-c"}, id="user_grant_without_a_team_grant"),
+        ],
+    )
+    async def test_user_permissions_mode_decides_whether_user_grants_cap_or_extend_the_team(
+        self, team_servers: list[str], user_servers: list[str], restrictive: set[str], additive: set[str]
+    ):
+        """Granting a server on a user removes the team's other servers in restrictive mode and adds
+        to them in additive mode, for a key that declares no MCP scope of its own."""
+        resolved: Final[dict[str, set[str]]] = {}
+        for mode in ("restrictive", "additive"):
+            with (
+                self._user_permissions_mode(mode),
+                self._key_and_team_servers([], team_servers),
+                self._entitled(self._perm(servers=user_servers)),
+            ):
+                resolved[mode] = set(await MCPRequestHandler.get_allowed_mcp_servers(self._auth(team_id="team-1")))
+        assert resolved == {"restrictive": restrictive, "additive": additive}
+
+    async def test_additive_user_grants_never_widen_a_key_that_declares_its_own_servers(self):
+        with (
+            self._user_permissions_mode("additive"),
+            self._key_and_team_servers(["srv-a"], ["srv-a", "srv-b"]),
+            self._entitled(self._perm(servers=["srv-c"])),
+        ):
+            result = await MCPRequestHandler.get_allowed_mcp_servers(self._auth(team_id="team-1"))
+        assert result == ["srv-a"]
+
+    async def test_additive_mode_denies_every_server_when_the_user_grants_are_unreadable(self):
+        with (
+            self._user_permissions_mode("additive"),
+            self._key_and_team_servers([], ["srv-a", "srv-b"]),
+            self._entitled(ValueError("permission row unreadable")),
+        ):
+            result = await MCPRequestHandler.get_allowed_mcp_servers(self._auth(team_id="team-1"))
+        assert result == []
+
+    async def test_additive_user_grants_do_not_count_as_a_ceiling_on_the_admin_view(self):
+        with self._entitled(self._perm(servers=["srv-a"])):
+            assert await MCPRequestHandler._user_places_mcp_ceiling(self._auth()) is True
+            with self._user_permissions_mode("additive"):
+                assert await MCPRequestHandler._user_places_mcp_ceiling(self._auth()) is False
+
+    @contextlib.contextmanager
+    def _tool_levels(self, *, key=None, team=None, team_servers=()):
+        with (
+            patch.object(  # test-quality-ok: the level loaders read proxy_server globals with no injection seam
+                MCPRequestHandler, "_get_key_object_permission", return_value=key
+            ),
+            patch.object(  # test-quality-ok: same seam
+                MCPRequestHandler, "_get_team_object_permission", new_callable=AsyncMock, return_value=team
+            ),
+            patch.object(  # test-quality-ok: same seam, the team's server grants load the team row
+                MCPRequestHandler,
+                "_get_allowed_mcp_servers_for_team",
+                new_callable=AsyncMock,
+                return_value=list(team_servers),
+            ),
+            patch.object(  # test-quality-ok: legacy access-group tags resolve through the DB
+                MCPRequestHandler, "get_mcp_servers_from_access_groups", new_callable=AsyncMock, return_value=[]
+            ),
+        ):
+            yield
+
+    @pytest.mark.parametrize(
+        ("team_tools", "team_servers", "user_perm", "restrictive", "additive"),
+        [
+            pytest.param(
+                ["read"],
+                ["srv-a"],
+                {"tool_permissions": {"srv-a": ["write"]}},
+                [],
+                ["read", "write"],
+                id="both_name_tools",
+            ),
+            pytest.param(["read"], ["srv-a"], {"servers": ["srv-a"]}, ["read"], None, id="user_grants_every_tool"),
+            pytest.param(
+                None,
+                ["srv-a"],
+                {"tool_permissions": {"srv-a": ["write"]}},
+                ["write"],
+                None,
+                id="team_grants_every_tool",
+            ),
+            pytest.param(
+                None, [], {"tool_permissions": {"srv-a": ["write"]}}, ["write"], ["write"], id="only_the_user_grants"
+            ),
+            pytest.param(
+                ["read"],
+                ["srv-a"],
+                {"tool_permissions": {"srv-b": ["write"]}},
+                ["read"],
+                ["read"],
+                id="user_grants_another_server",
+            ),
+        ],
+    )
+    async def test_user_permissions_mode_decides_whether_user_tools_cap_or_extend_the_team(
+        self,
+        team_tools: list[str] | None,
+        team_servers: list[str],
+        user_perm: dict[str, object],
+        restrictive: list[str] | None,
+        additive: list[str] | None,
+    ):
+        """On srv-a the user's tool grants intersect the team's in restrictive mode. In additive mode
+        each level that grants the server adds its tools, and one granting it with no tool list
+        allows every tool."""
+        team: Final = self._perm(tool_permissions={"srv-a": team_tools}) if team_tools is not None else None
+        resolved: Final[dict[str, list[str] | None]] = {}
+        for mode in ("restrictive", "additive"):
+            with (
+                self._user_permissions_mode(mode),
+                self._tool_levels(team=team, team_servers=team_servers),
+                self._entitled(self._perm(**user_perm)),
+            ):
+                tools = await MCPRequestHandler.get_allowed_tools_for_server("srv-a", self._auth(team_id="team-1"))
+            resolved[mode] = tools if tools is None else sorted(tools)
+        assert resolved == {"restrictive": restrictive, "additive": additive}
+
+    async def test_additive_user_tools_never_widen_a_key_that_names_its_own_tools(self):
+        with (
+            self._user_permissions_mode("additive"),
+            self._tool_levels(key=self._perm(tool_permissions={"srv-a": ["read"]})),
+            self._entitled(self._perm(tool_permissions={"srv-a": ["read", "write"]})),
+        ):
+            result = await MCPRequestHandler.get_allowed_tools_for_server("srv-a", self._auth())
+        assert result == ["read"]
+
+    async def test_additive_mode_denies_every_tool_when_the_user_grants_are_unreadable(self):
+        with (
+            self._user_permissions_mode("additive"),
+            self._tool_levels(team_servers=["srv-a"]),
+            self._entitled(ValueError("permission row unreadable")),
+        ):
+            result = await MCPRequestHandler.get_allowed_tools_for_server("srv-a", self._auth(team_id="team-1"))
+        assert result == []
+
 
 @pytest.mark.asyncio
 class TestGetUserObjectPermission:
@@ -12810,6 +12984,32 @@ async def test_personal_key_mcp_servers_are_the_union_of_its_owner_team_grants(
     personal_key_owner_teams: UserAPIKeyAuth, expected_servers: set[str]
 ) -> None:
     assert set(await MCPRequestHandler.get_allowed_mcp_servers(personal_key_owner_teams)) == expected_servers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "personal_key_owner_teams, expected_servers",
+    [(("team-a", "team-b"), {"srv-a", "srv-b", "srv-c"}), ((), {"srv-c"})],
+    indirect=["personal_key_owner_teams"],
+)
+async def test_personal_key_adds_its_owner_grants_to_the_team_union_in_additive_mode(
+    monkeypatch: pytest.MonkeyPatch, personal_key_owner_teams: UserAPIKeyAuth, expected_servers: set[str]
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_user_permissions_mode", "additive")
+    monkeypatch.setattr(
+        MCPRequestHandler,
+        "_get_user_object_permission",
+        AsyncMock(
+            return_value=LiteLLM_ObjectPermissionTable(
+                object_permission_id="perm-alice", mcp_servers=["srv-c"], mcp_tool_permissions={"srv-c": ["add"]}
+            )
+        ),
+    )
+
+    assert set(await MCPRequestHandler.get_allowed_mcp_servers(personal_key_owner_teams)) == expected_servers
+    assert await MCPRequestHandler.get_allowed_tools_for_server("srv-c", personal_key_owner_teams) == ["add"]
 
 
 @pytest.mark.asyncio

@@ -3396,6 +3396,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="When true, a virtual key that grants no MCP servers of its own inherits none from its team, so the team acts as a ceiling rather than a default and the key reaches no MCP servers until it grants some explicitly or through an access group. Keyless subjects admitted through a gateway or the dashboard are unaffected, since team membership is their only access path. Default false: such a key inherits every MCP server its team holds.",
     )
+    mcp_user_permissions_mode: Literal["additive", "restrictive"] = Field(
+        default="restrictive",
+        description="How the MCP servers and tools granted on an internal user combine with the grants of the user's team for that user's virtual keys. restrictive, the default, treats the user's grants as a ceiling, so a key reaches only what the user and the key or team both grant. additive unions the user's grants with the team's, so granting a server on a user never removes a server the team grants. In both modes a key's own MCP scope, the end user, the agent, and the organization still narrow the result.",
+    )
     safeguards_classifier_model: str | None = Field(
         None,
         description="Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means no review.",
