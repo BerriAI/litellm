@@ -22,7 +22,7 @@ import threading
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -180,6 +180,37 @@ def test_reload_puts_back_an_unchanged_row_the_router_no_longer_serves(
 
     assert config._add_deployment(db_models=[_reread(row)]) == 1
     assert reloading_router.registry().deployment("m").litellm_params.api_key == "stored"
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "served"),
+    [
+        ("model_name", "renamed", lambda d: d.model_name),
+        ("model_info", {"id": "m", "mode": "embedding"}, lambda d: d.model_info.mode),
+        ("created_by", "someone-else", lambda d: d.model_info.created_by),
+        ("updated_by", "someone-else", lambda d: d.model_info.updated_by),
+        ("created_at", datetime(2026, 1, 2, tzinfo=timezone.utc), lambda d: d.model_info.created_at),
+        ("updated_at", datetime(2026, 1, 2, tzinfo=timezone.utc), lambda d: d.model_info.updated_at),
+    ],
+)
+def test_reload_serves_a_row_that_only_changed_one_column(
+    reloading_router: litellm.Router,
+    monkeypatch: pytest.MonkeyPatch,
+    column: str,
+    value: object,
+    served: Callable[[Deployment], object],
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    row: Final = _db_row("m")
+    config: Final = ProxyConfig()
+    assert config._add_deployment(db_models=[_reread(row)]) == 1
+    changed: Final = _reread(row)
+    setattr(changed, column, value)
+
+    config._add_deployment(db_models=[changed])
+
+    expected: Final = value["mode"] if isinstance(value, dict) else value
+    assert served(reloading_router.registry().deployment("m")) == expected
 
 
 def test_reload_blocks_a_model_whose_row_only_changed_its_blocked_flag(reloading_router: litellm.Router) -> None:
