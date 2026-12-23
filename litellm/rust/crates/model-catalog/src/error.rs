@@ -112,6 +112,9 @@ pub(crate) enum Repr {
     #[error("must list at least one entry")]
     #[strum_discriminants(strum(serialize = "empty_list"))]
     EmptyList,
+    #[error("changes no price")]
+    #[strum_discriminants(strum(serialize = "no_scheduled_prices"))]
+    NoScheduledPrices,
     #[error("expected a calendar date YYYY-MM-DD")]
     #[strum_discriminants(strum(serialize = "invalid_date"))]
     InvalidDate {
@@ -169,6 +172,7 @@ impl Error {
             | Repr::NoOffPeakPrices
             | Repr::NoOffPeakHours
             | Repr::EmptyList
+            | Repr::NoScheduledPrices
             | Repr::InvalidDate { .. } => Rejects::Row,
             Repr::MissingProvider
             | Repr::UnreadField
@@ -205,6 +209,7 @@ impl Error {
             | Repr::NoOffPeakPrices
             | Repr::NoOffPeakHours
             | Repr::EmptyList
+            | Repr::NoScheduledPrices
             | Repr::InvalidDate { .. }
             | Repr::MissingProvider
             | Repr::UnreadField
@@ -241,6 +246,7 @@ impl Error {
             | Repr::NoOffPeakPrices
             | Repr::NoOffPeakHours
             | Repr::EmptyList
+            | Repr::NoScheduledPrices
             | Repr::InvalidDate { .. }
             | Repr::MissingProvider
             | Repr::UnreadField
@@ -312,11 +318,15 @@ impl Error {
     }
 
     pub(crate) fn prepend(self, key: &str) -> Self {
+        self.under(&pointer_for_key(key))
+    }
+
+    pub(crate) fn under(self, pointer: &str) -> Self {
         let (path, cause) = match *self.0 {
             Context::Bare(cause) => (String::new(), cause),
             Context::At { path, cause } => (path, cause),
         };
-        Self::new(format!("/{}{path}", escape_pointer_segment(key)), cause)
+        Self::new(format!("{pointer}{path}"), cause)
     }
 }
 
@@ -433,6 +443,7 @@ mod tests {
     #[case::no_off_peak_prices(Repr::NoOffPeakPrices, Rejects::Row)]
     #[case::no_off_peak_hours(Repr::NoOffPeakHours, Rejects::Row)]
     #[case::empty_list(Repr::EmptyList, Rejects::Row)]
+    #[case::no_scheduled_prices(Repr::NoScheduledPrices, Rejects::Row)]
     #[case::invalid_date(Repr::InvalidDate { cause: None }, Rejects::Row)]
     #[case::unread_field(Repr::UnreadField, Rejects::Nothing)]
     #[case::unbilled_price(Repr::UnbilledPrice { provider: "anthropic".into() }, Rejects::Nothing)]

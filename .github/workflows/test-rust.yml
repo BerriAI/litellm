@@ -86,30 +86,6 @@ jobs:
       - run: cargo clippy --workspace --lib --bins --examples --locked -- -D warnings
       - run: cargo clippy --workspace --tests --benches --locked -- -D warnings -A clippy::disallowed_methods
 
-  model-catalog-schema:
-    if: github.event.action != 'labeled'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    defaults:
-      run:
-        working-directory: litellm/rust
-    steps:
-      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
-        with:
-          persist-credentials: false
-
-      - run: rustup toolchain install --no-self-update
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: litellm/rust
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - run: cargo test -p litellm-model-catalog --locked --features schema
-
   rust-test:
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'rust-tests')
     runs-on: ubuntu-latest

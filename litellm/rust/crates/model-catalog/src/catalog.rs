@@ -544,7 +544,8 @@ struct RowRead {
 }
 
 fn read_row(fields: &Fields) -> RowRead {
-    let wire = EntryWire::read(fields);
+    let mut wire = EntryWire::read(fields);
+    let scheduled_problems = std::mem::take(&mut wire.scheduled_problems);
     if let Some(target) = wire.attributes.alias_of.clone() {
         let other_fields = fields
             .keys()
@@ -553,7 +554,12 @@ fn read_row(fields: &Fields) -> RowRead {
         return RowRead {
             aliases: None,
             alias_of: Some(target),
-            problems: wire.problems.into_iter().chain(other_fields).collect(),
+            problems: wire
+                .problems
+                .into_iter()
+                .chain(scheduled_problems)
+                .chain(other_fields)
+                .collect(),
         };
     }
     let aliases = wire.attributes.aliases.clone();
@@ -562,6 +568,7 @@ fn read_row(fields: &Fields) -> RowRead {
         .err()
         .unwrap_or_default()
         .into_iter()
+        .chain(scheduled_problems)
         .chain(timezone_error)
         .collect();
     RowRead {
@@ -727,6 +734,18 @@ mod tests {
         format!(r#"{{{RULES},"m":{{"litellm_provider":"test","scheduled_pricing":[{{"effective_at":"2026-12-01","input_cost_per_token":1e-6}}]}}}}"#),
         vec![("/m/scheduled_pricing/0", "invalid")]
     )]
+    #[case::scheduled_tier_gap(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","scheduled_pricing":[{{"effective_at":"2026-12-01T00:00:00Z","tiered_pricing":[{{"range":[0,1000],"input_cost_per_token":1e-6}},{{"range":[5000,10000],"input_cost_per_token":2e-6}}]}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0/tiered_pricing/1", "tier_gap")]
+    )]
+    #[case::scheduled_off_peak_rates(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","scheduled_pricing":[{{"effective_at":"2026-12-01T00:00:00Z","off_peak_pricing":{{"hours_utc":"16:30-00:30","input_cost_per_token":1e-6}}}}]}}}}"#),
+        vec![]
+    )]
+    #[case::scheduled_date_alone(
+        format!(r#"{{{RULES},"m":{{"litellm_provider":"test","scheduled_pricing":[{{"effective_at":"2026-12-01T00:00:00Z","source":"https://example.com"}}]}}}}"#),
+        vec![("/m/scheduled_pricing/0", "no_scheduled_prices")]
+    )]
     #[case::web_search_tool_price_on_an_openai_row(
         format!(r#"{{{RULES},"m":{{"litellm_provider":"openai","web_search_tool_cost_per_query":{{"search_context_size_medium":0.01}}}}}}"#),
         vec![]
@@ -760,6 +779,42 @@ mod tests {
             .map(|(path, kind)| (path.to_owned(), kind))
             .collect();
         assert_eq!(problems, expected);
+    }
+
+    #[rstest]
+    fn a_bad_scheduled_price_leaves_the_row_priced_as_it_is_now() {
+        let row = |schedule: Value| {
+            let Value::Object(fields) = serde_json::json!({
+                "litellm_provider": "test",
+                "input_cost_per_token": 1e-6,
+                "cache_creation_input_token_cost": 2e-6,
+                "scheduled_pricing": schedule
+            }) else {
+                unreachable!("a row is an object")
+            };
+            fields
+        };
+        let bad =
+            row(serde_json::json!([{"effective_at": "2026-12-01", "input_cost_per_tokne": -1}]));
+
+        let priced_now = Model::from_fields(&row(Value::Array(Vec::new())))
+            .expect("a row with no schedule loads")
+            .prices;
+
+        assert_eq!(
+            Model::from_fields(&bad).map(|model| model.prices).ok(),
+            Some(priced_now)
+        );
+        assert_eq!(
+            Catalog::row_errors("m", &bad)
+                .iter()
+                .map(|problem| problem.path().to_owned())
+                .collect::<Vec<_>>(),
+            [
+                "/m/scheduled_pricing/0",
+                "/m/scheduled_pricing/0/input_cost_per_tokne"
+            ]
+        );
     }
 
     #[rstest]

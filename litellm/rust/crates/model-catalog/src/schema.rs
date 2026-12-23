@@ -6,7 +6,8 @@ use serde_json::{Map, Value, json};
 
 use crate::fallback::FallbackGeneralizations;
 use crate::wire::{
-    Attributes, EFFECTIVE_AT_PATTERN, OffPeakWindow, SearchContextCostPerQuery, UtcHours,
+    Attributes, DATING_KEYS, EFFECTIVE_AT_PATTERN, OffPeakWindow, SearchContextCostPerQuery,
+    UtcHours,
 };
 
 #[derive(JsonSchema)]
@@ -16,6 +17,8 @@ struct ModelEntry {
     _attributes: Attributes,
     #[serde(flatten)]
     _blocks: PriceBlocks,
+    #[serde(flatten)]
+    _schedule: Schedule,
 }
 
 #[derive(JsonSchema)]
@@ -42,11 +45,16 @@ struct PriceBlocks {
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
     /// Context-length or result-count tiered rates; each tier's costs apply within its range.
     tiered_pricing: Option<Vec<TieredRate>>,
+}
+
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+struct Schedule {
     /// Price changes the provider announced for a date. Once an hour, every entry whose time has passed replaces the prices it names on the row, oldest first.
     scheduled_pricing: Option<Vec<ScheduledPriceChange>>,
 }
 
-/// The prices that replace the row's same-named prices from `effective_at` on. A null price removes the row's.
+/// The prices and price blocks that replace the row's same-named ones from `effective_at` on. A null removes the row's.
 #[derive(JsonSchema)]
 #[allow(dead_code)]
 struct ScheduledPriceChange {
@@ -54,9 +62,9 @@ struct ScheduledPriceChange {
     effective_at: String,
     /// Where the provider announced the change.
     source: Option<String>,
-    search_context_cost_per_query: Option<SearchContextCostPerQuery>,
+    #[serde(flatten)]
+    _blocks: PriceBlocks,
     web_search_tool_cost_per_query: Option<SearchContextCostPerQuery>,
-    tiered_pricing: Option<Vec<TieredRate>>,
 }
 
 /// Rates that replace the same-named base fields inside the stated UTC windows.
@@ -201,14 +209,13 @@ fn decorate_model_entry(schema: &mut Value) {
     }
     definitions["ScheduledPriceChange"]["patternProperties"] =
         json!({FLAT_KEY_PATTERN: {"type": ["number", "null"], "minimum": 0}});
-    for block in [
-        "tiered_pricing",
-        "search_context_cost_per_query",
-        "web_search_tool_cost_per_query",
-    ] {
-        let written = definitions["ScheduledPriceChange"]["properties"][block].take();
-        definitions["ScheduledPriceChange"]["properties"][block] =
-            json!({"anyOf": [written, {"type": "null"}]});
+    let scheduled_blocks = definitions["ScheduledPriceChange"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|(key, _)| !DATING_KEYS.contains(&key.as_str()));
+    for (_, block) in scheduled_blocks {
+        *block = json!({"anyOf": [block.take(), {"type": "null"}]});
     }
     definitions["ScheduledPriceChange"]["additionalProperties"] = Value::Bool(false);
     definitions["ScheduledPriceChange"]["not"] =
@@ -230,8 +237,8 @@ fn decorate_model_entry(schema: &mut Value) {
     }
 }
 
-/// The `<provider>_chat_model_config` definitions, where a key written as null leaves the behavior unset so Python
-/// reads the row's flat field, while a key left out takes the provider's default.
+/// The `<provider>_chat_model_config` definitions, where a key written as null makes Python read null, ahead of the
+/// row's flat field and the provider's default, while a key left out falls back to them.
 fn chat_model_config_definitions(entry: &Map<String, Value>) -> Vec<String> {
     entry["properties"]
         .as_object()
@@ -251,8 +258,10 @@ fn chat_model_config_definitions(entry: &Map<String, Value>) -> Vec<String> {
 mod tests {
     use rstest::rstest;
 
+    use std::collections::BTreeSet;
+
     use super::{FLAT_KEY_PATTERN, model_entry_json_schema};
-    use crate::wire::FlatKey;
+    use crate::wire::{DATING_KEYS, FlatKey, SCHEDULED_PRICE_BLOCKS};
 
     #[rstest]
     #[case::calendar_date("2026-12-01", false)]
@@ -265,6 +274,11 @@ mod tests {
     #[case::day_thirty_one_of_april("2026-04-31T00:00:00Z", false)]
     #[case::hour_twenty_five("2026-12-01T25:00:00Z", false)]
     #[case::no_seconds("2026-12-01T00:00Z", false)]
+    #[case::latest_offset("2026-12-01T00:00:00+23:59", true)]
+    #[case::offset_of_a_whole_day("2026-12-01T00:00:00+24:00", false)]
+    #[case::offset_minute_sixty("2026-12-01T00:00:00+05:60", false)]
+    #[case::year_one("0001-12-01T00:00:00Z", true)]
+    #[case::year_zero("0000-12-01T00:00:00Z", false)]
     #[case::words("next tuesday", false)]
     #[case::us_order("12/01/2026", false)]
     fn the_schema_checks_how_effective_at_is_written(#[case] written: &str, #[case] valid: bool) {
@@ -305,6 +319,33 @@ mod tests {
         }),
         false
     )]
+    #[case::other_price_blocks(
+        serde_json::json!({
+            "effective_at": "2026-12-01T00:00:00Z",
+            "off_peak_pricing": {"hours_utc": "16:30-00:30", "input_cost_per_token": 1e-6},
+            "guardrail_cost_per_unit": {"contentPolicyUnits": 0.01},
+            "output_cost_per_video_clip": {"5s": {"720p": 0.15}},
+            "regional_processing_uplift_multiplier_eu": 1.1,
+            "background_completion_window_discount_multiplier_8h": 0.5
+        }),
+        true
+    )]
+    #[case::a_removed_off_peak_block(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "off_peak_pricing": null}),
+        true
+    )]
+    #[case::off_peak_rates_without_hours(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "off_peak_pricing": {"input_cost_per_token": 1e-6}}),
+        false
+    )]
+    #[case::a_price_only_the_dashboard_shows(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "input_dbu_cost_per_token": 1e-6}),
+        false
+    )]
+    #[case::a_null_source(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "source": null, "input_cost_per_token": 1e-6}),
+        false
+    )]
     #[case::no_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z"}), false)]
     #[case::a_source_and_no_price(
         serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "source": "https://example.com"}),
@@ -318,6 +359,25 @@ mod tests {
         let row = serde_json::json!({"litellm_provider": "openai", "scheduled_pricing": [entry]});
 
         assert_eq!(validator.is_valid(&row), valid);
+    }
+
+    #[rstest]
+    fn the_schema_takes_the_scheduled_blocks_the_guard_reads() {
+        let schema = model_entry_json_schema();
+        let properties = schema.as_value()["$defs"]["ScheduledPriceChange"]["properties"]
+            .as_object()
+            .unwrap();
+
+        assert_eq!(
+            properties
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            DATING_KEYS
+                .into_iter()
+                .chain(SCHEDULED_PRICE_BLOCKS)
+                .collect::<BTreeSet<_>>()
+        );
     }
 
     #[rstest]

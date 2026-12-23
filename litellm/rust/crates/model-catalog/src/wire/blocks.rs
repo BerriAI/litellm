@@ -69,26 +69,15 @@ pub struct SearchContextCostPerQuery {
     pub search_context_size_high: Option<UnitPrice>,
 }
 
-/// One `scheduled_pricing` entry as written, which the Python host applies to the row once its time has passed.
-/// A key written as null removes that price from the row.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ScheduledChange {
-    pub effective_at: String,
-    pub source: Option<String>,
-    pub prices: Vec<FlatPrice>,
-    pub tier_rows: Option<Vec<TierRow>>,
-    pub search_context: Option<SearchContextCostPerQuery>,
-    pub web_search_tool: Option<SearchContextCostPerQuery>,
-}
-
 /// A leap day in a year that has none still matches, so the reader also parses the time.
 pub(crate) const EFFECTIVE_AT_PATTERN: &str = concat!(
-    r"^\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|[12]\d))",
-    r"T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(Z|[+-]\d{2}:\d{2})$",
+    r"^(000[1-9]|00[1-9]\d|0[1-9]\d\d|[1-9]\d{3})",
+    r"-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|[12]\d))",
+    r"T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$",
 );
 
 #[derive(Clone, Debug, PartialEq)]
-struct EffectiveAt(String);
+pub(crate) struct EffectiveAt(pub(crate) String);
 
 impl<'de> Deserialize<'de> for EffectiveAt {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -109,9 +98,16 @@ impl<'de> Deserialize<'de> for EffectiveAt {
 }
 
 #[derive(Deserialize)]
-struct Dated {
-    effective_at: EffectiveAt,
-    source: Option<String>,
+pub(crate) struct Dated {
+    pub(crate) effective_at: EffectiveAt,
+    #[serde(default, deserialize_with = "written_text")]
+    pub(crate) source: Option<String>,
+}
+
+fn written_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 impl UtcHours {
@@ -150,7 +146,11 @@ impl Reader<'_> {
         })
     }
 
-    fn object<'v>(&mut self, path: &str, value: &'v Value) -> Option<&'v Map<String, Value>> {
+    pub(crate) fn object<'v>(
+        &mut self,
+        path: &str,
+        value: &'v Value,
+    ) -> Option<&'v Map<String, Value>> {
         match value {
             Value::Object(fields) => Some(fields),
             other => self
@@ -171,64 +171,6 @@ impl Reader<'_> {
             return None;
         };
         self.price(key, path, flat, value)
-    }
-
-    pub(crate) fn scheduled(
-        &mut self,
-        path: String,
-        value: &Value,
-    ) -> Option<Vec<ScheduledChange>> {
-        let entries: Vec<Value> = self.value(path.clone(), value)?;
-        Some(
-            entries
-                .iter()
-                .enumerate()
-                .filter_map(|(index, entry)| self.scheduled_change(&path, index, entry))
-                .collect(),
-        )
-    }
-
-    /// Every key is checked even when the date is bad, so one read lists all of an entry's problems
-    fn scheduled_change(
-        &mut self,
-        parent: &str,
-        index: usize,
-        value: &Value,
-    ) -> Option<ScheduledChange> {
-        let path = format!("{parent}/{index}");
-        let fields = self.object(&path, value)?;
-        let dated: Option<Dated> = self.value(path.clone(), value);
-        let mut change = ScheduledChange::default();
-        for (name, value) in fields {
-            let child_path = pointer_child(&path, name);
-            match name.as_str() {
-                "effective_at" | "source" => (),
-                "tiered_pricing" if value.is_null() => (),
-                "tiered_pricing" => change.tier_rows = self.tier_rows(child_path, value),
-                "search_context_cost_per_query" => {
-                    change.search_context = self.value::<Option<_>>(child_path, value).flatten();
-                }
-                "web_search_tool_cost_per_query" => {
-                    change.web_search_tool = self.value::<Option<_>>(child_path, value).flatten();
-                }
-                _ if value.is_null() && FlatKey::parse(name).is_some() => (),
-                _ => change.prices.extend(self.block_price(
-                    name,
-                    format!("scheduled_pricing[{index}].{name}"),
-                    child_path,
-                    value,
-                )),
-            }
-        }
-        let Dated {
-            effective_at,
-            source,
-        } = dated?;
-        Some(ScheduledChange {
-            effective_at: effective_at.0,
-            source,
-            ..change
-        })
     }
 
     pub(crate) fn tier_rows(&mut self, path: String, value: &Value) -> Option<Vec<TierRow>> {

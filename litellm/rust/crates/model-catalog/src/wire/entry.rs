@@ -1,16 +1,43 @@
 use std::collections::BTreeMap;
 
 use litellm_cost::money::{DiscountMultiplier, Multiplier, UnitPrice};
+use litellm_cost::price::Prices;
 use serde_json::{Map, Value};
 
-use crate::error::{Error, Repr, pointer_for_key};
+use crate::error::{Error, Repr, pointer_child, pointer_for_key};
 use crate::wire::attributes::Attributes;
 use crate::wire::blocks::{
-    FlatPrice, OffPeakBlock, Reader, ScheduledChange, SearchContextCostPerQuery, TierRow,
+    Dated, FlatPrice, OffPeakBlock, Reader, SearchContextCostPerQuery, TierRow,
 };
 use crate::wire::flat_key::FlatKey;
 
 pub type Fields = Map<String, Value>;
+
+pub(crate) const DATING_KEYS: [&str; 2] = ["effective_at", "source"];
+
+pub(crate) const SCHEDULED_PRICE_BLOCKS: [&str; 12] = [
+    "tiered_pricing",
+    "off_peak_pricing",
+    "search_context_cost_per_query",
+    "web_search_tool_cost_per_query",
+    "guardrail_cost_per_unit",
+    "output_cost_per_video_clip",
+    "regional_endpoint_uplift_multiplier",
+    "regional_processing_uplift_multiplier_eu",
+    "regional_processing_uplift_multiplier_us",
+    "fedramp_uplift_multiplier",
+    "background_completion_window_discount_multiplier_2h",
+    "background_completion_window_discount_multiplier_8h",
+];
+
+/// One `scheduled_pricing` entry as written, which the Python host applies to the row once its time has passed.
+/// A key written as null removes that price from the row.
+#[derive(Debug)]
+pub struct ScheduledChange {
+    pub effective_at: String,
+    pub source: Option<String>,
+    pub prices: EntryWire,
+}
 
 /// One catalog entry as written. Every non-null key lands in exactly one field, and a known key
 /// with a bad value is kept out and listed in `problems`.
@@ -33,6 +60,8 @@ pub struct EntryWire {
     pub scheduled: Option<Vec<ScheduledChange>>,
     pub unknown: Fields,
     pub problems: Vec<Error>,
+    /// Kept apart from `problems` so a bad future price never changes how the row reads now
+    pub scheduled_problems: Vec<Error>,
 }
 
 impl EntryWire {
@@ -74,9 +103,39 @@ impl EntryWire {
             "background_completion_window_discount_multiplier_8h" => {
                 self.completion_window_discount_8h = reader.value(path(), value)
             }
-            "scheduled_pricing" => self.scheduled = reader.scheduled(path(), value),
+            "scheduled_pricing" => {
+                self.scheduled = read_schedule(
+                    &mut Reader {
+                        problems: &mut self.scheduled_problems,
+                    },
+                    path(),
+                    value,
+                )
+            }
             _ => self.read_open_key(reader, key, value),
         }
+    }
+
+    fn read_scheduled_prices(fields: &Fields) -> (Self, Vec<Error>) {
+        let mut problems = Vec::new();
+        let mut change = Self::default();
+        let mut reader = Reader {
+            problems: &mut problems,
+        };
+        for (key, value) in fields
+            .iter()
+            .filter(|(key, _)| !DATING_KEYS.contains(&key.as_str()))
+        {
+            if !is_scheduled_price(key) {
+                reader
+                    .problems
+                    .push(Error::from_key(key, Repr::UnknownBlockKey));
+            } else if !value.is_null() {
+                change.read_key(&mut reader, key, value);
+            }
+        }
+        let lowered = Prices::try_from(&change).err().unwrap_or_default();
+        (change, problems.into_iter().chain(lowered).collect())
     }
 
     fn read_open_key(&mut self, reader: &mut Reader<'_>, key: &str, value: &Value) {
@@ -101,6 +160,55 @@ impl EntryWire {
         }
         self.unknown.insert(key.to_owned(), value.clone());
     }
+}
+
+fn is_scheduled_price(key: &str) -> bool {
+    SCHEDULED_PRICE_BLOCKS.contains(&key) || FlatKey::parse(key).is_some()
+}
+
+fn read_schedule(
+    reader: &mut Reader<'_>,
+    path: String,
+    value: &Value,
+) -> Option<Vec<ScheduledChange>> {
+    let entries: Vec<Value> = reader.value(path.clone(), value)?;
+    Some(
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                read_scheduled_change(reader, pointer_child(&path, &index.to_string()), entry)
+            })
+            .collect(),
+    )
+}
+
+/// Every key is checked even when the date is bad, so one read lists all of an entry's problems
+fn read_scheduled_change(
+    reader: &mut Reader<'_>,
+    path: String,
+    value: &Value,
+) -> Option<ScheduledChange> {
+    let fields = reader.object(&path, value)?;
+    let dated: Option<Dated> = reader.value(path.clone(), value);
+    let (prices, problems) = EntryWire::read_scheduled_prices(fields);
+    reader
+        .problems
+        .extend(problems.into_iter().map(|problem| problem.under(&path)));
+    if fields.keys().all(|key| DATING_KEYS.contains(&key.as_str())) {
+        reader
+            .problems
+            .push(Error::new(path.clone(), Repr::NoScheduledPrices));
+    }
+    let Dated {
+        effective_at,
+        source,
+    } = dated?;
+    Some(ScheduledChange {
+        effective_at: effective_at.0,
+        source,
+        prices,
+    })
 }
 
 #[cfg(test)]
@@ -140,8 +248,9 @@ mod tests {
     #[case::an_offset(json!([{"effective_at": "2026-12-01T00:00:00-08:00", "input_cost_per_token": "0.000002"}]), &[])]
     #[case::removed_prices_and_blocks(
         json!([{
-            "effective_at": "2026-12-01T00:00:00Z", "source": null, "input_cost_per_token": null, "tiered_pricing": null,
-            "search_context_cost_per_query": null, "web_search_tool_cost_per_query": null
+            "effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": null, "tiered_pricing": null,
+            "search_context_cost_per_query": null, "web_search_tool_cost_per_query": null, "off_peak_pricing": null,
+            "guardrail_cost_per_unit": null, "fedramp_uplift_multiplier": null
         }]),
         &[]
     )]
@@ -151,6 +260,17 @@ mod tests {
             "tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 1e-6}],
             "search_context_cost_per_query": {"search_context_size_low": 0.01},
             "web_search_tool_cost_per_query": {"search_context_size_medium": 0.01}
+        }]),
+        &[]
+    )]
+    #[case::other_price_blocks(
+        json!([{
+            "effective_at": "2026-12-01T00:00:00Z",
+            "off_peak_pricing": {"hours_utc": "16:30-00:30", "input_cost_per_token": 1e-6},
+            "guardrail_cost_per_unit": {"contentPolicyUnits": 0.01},
+            "output_cost_per_video_clip": {"5s": {"720p": 0.15}},
+            "regional_processing_uplift_multiplier_eu": 1.1,
+            "background_completion_window_discount_multiplier_8h": 0.5
         }]),
         &[]
     )]
@@ -200,6 +320,54 @@ mod tests {
         json!([{"effective_at": "2026-12-01T00:00:00Z", "web_search_tool_cost_per_query": {"search_context_size_huge": 1}}]),
         &["/scheduled_pricing/0/web_search_tool_cost_per_query"]
     )]
+    #[case::a_date_alone(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "source": "https://example.com"}]),
+        &["/scheduled_pricing/0"]
+    )]
+    #[case::a_null_source(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "source": null, "input_cost_per_token": 2e-6}]),
+        &["/scheduled_pricing/0"]
+    )]
+    #[case::an_offset_of_a_whole_day(
+        json!([{"effective_at": "2026-12-01T00:00:00+24:00", "input_cost_per_token": 2e-6}]),
+        &["/scheduled_pricing/0"]
+    )]
+    #[case::year_zero(json!([{"effective_at": "0000-12-01T00:00:00Z", "input_cost_per_token": 2e-6}]), &["/scheduled_pricing/0"])]
+    #[case::a_price_only_the_dashboard_shows(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "input_dbu_cost_per_token": 2e-6}]),
+        &["/scheduled_pricing/0/input_dbu_cost_per_token"]
+    )]
+    #[case::a_tier_without_a_range(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": [{"input_cost_per_token": 1e-6}]}]),
+        &["/scheduled_pricing/0/tiered_pricing/0"]
+    )]
+    #[case::a_reversed_tier(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": [{"range": [1000, 0], "input_cost_per_token": 1e-6}]}]),
+        &["/scheduled_pricing/0/tiered_pricing/0", "/scheduled_pricing/0/tiered_pricing/0"]
+    )]
+    #[case::a_gap_between_tiers(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": [
+            {"range": [0, 1000], "input_cost_per_token": 1e-6},
+            {"range": [5000, 10000], "input_cost_per_token": 2e-6}
+        ]}]),
+        &["/scheduled_pricing/0/tiered_pricing/1"]
+    )]
+    #[case::a_suffixed_price_in_a_tier(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": [{"range": [0, 1000], "input_cost_per_token_priority": 1e-6}]}]),
+        &["/scheduled_pricing/0/tiered_pricing/0/input_cost_per_token_priority"]
+    )]
+    #[case::a_results_tier_that_prices_tokens(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "tiered_pricing": [{"max_results_range": [0, 10], "input_cost_per_token": 1e-6}]}]),
+        &["/scheduled_pricing/0/tiered_pricing/0/input_cost_per_token"]
+    )]
+    #[case::off_peak_rates_without_hours(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "off_peak_pricing": {"input_cost_per_token": 1e-6}}]),
+        &["/scheduled_pricing/0/off_peak_pricing"]
+    )]
+    #[case::a_discount_uplift(
+        json!([{"effective_at": "2026-12-01T00:00:00Z", "regional_endpoint_uplift_multiplier": 0.5}]),
+        &["/scheduled_pricing/0/regional_endpoint_uplift_multiplier"]
+    )]
     #[case::every_problem_in_every_entry(
         json!([
             {"effective_at": "2026-12-01T00:00:00Z", "input_cost_per_token": 2e-6},
@@ -214,7 +382,14 @@ mod tests {
         let wire = read(json!({"scheduled_pricing": scheduled}));
 
         assert!(wire.unknown.is_empty());
-        assert_eq!(problem_keys(&wire), problems);
+        assert!(wire.problems.is_empty());
+        assert_eq!(
+            wire.scheduled_problems
+                .iter()
+                .map(Error::path)
+                .collect::<Vec<_>>(),
+            problems
+        );
     }
 
     #[rstest]
