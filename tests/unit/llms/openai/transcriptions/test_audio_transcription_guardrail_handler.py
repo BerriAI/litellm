@@ -5254,7 +5254,7 @@ class _PatternMask(CustomGuardrail):
         self.scans = (*self.scans, texts)
         masked: Final = tuple(
             re.sub(
-                r"\b\d{3}-\d{3}\b|\b\d{3}, \d{3}\b|\b\d{6}\b|one two three four five six",
+                r"\b\d{3}-\d{3}\b|\b\d{3}, \d{3}\b|\b\d{6}\b|\b\d{3} \d{3} \d{4}\b|one two three four five six",
                 "[NUMBER]",
                 re.sub("[Dd]ana", "[PERSON]", text),
             )
@@ -5356,8 +5356,22 @@ class TestCopiesTheGuardrailReturnedNothingFor:
                     "segments": [" Hello, [PERSON]. My code is [NUMBER]."],
                     "words": "hello [PERSON] my code is [NUMBER]".split(),
                 },
-                1,
-                id="same_words_are_not_scanned_twice",
+                2,
+                id="copy_that_only_drops_marks_keeps_its_carried_masks",
+            ),
+            pytest.param(
+                "first",
+                "My number is 415. 555. 1212. Thanks.",
+                None,
+                " My number is 415. 555. 1212. Thanks.",
+                "My number is 415 555 1212 Thanks",
+                {
+                    "text": "My number is 415. 555. 1212. Thanks.",
+                    "segments": [" My number is 415. 555. 1212. Thanks."],
+                    "words": ["My", "number", "is", "[NUMBER]", "", "", "Thanks"],
+                },
+                2,
+                id="value_that_only_matches_once_the_copy_drops_its_marks",
             ),
         ],
     )

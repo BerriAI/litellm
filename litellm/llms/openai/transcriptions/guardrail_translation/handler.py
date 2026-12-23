@@ -1637,21 +1637,39 @@ def _says_the_same(copy: str, scanned: str) -> bool:
     return len(copied) == len(worded) and all(map(_drops_only, copied, worded))
 
 
+def _masked_words(sent: str, returned: str) -> tuple[str, ...]:
+    originals: Final = _tokens(sent)
+    changes: Final = _aligned_texts(originals, _tokens(returned), keep_added=False)
+    return tuple(
+        filter(
+            None, (_letters_and_digits((word,)) for word, change in zip(originals, changes) if _changed(word, change))
+        )
+    )
+
+
+def _masks_nothing_new(sent: str, own: str, sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]) -> bool:
+    """True when every word the guardrail masked in this copy it also masked in the text it returned"""
+    scanned: Final = sent_texts[_source_index(sent_texts, returned_texts)]
+    return not Counter(_masked_words(sent, own)) - Counter(_masked_words(scanned, returned_texts[0]))
+
+
 def _carried_texts(
     response: "TranscriptionResponse", sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
-) -> tuple[tuple[str, ...], frozenset[int]]:
-    """The text for each copy, and the indexes of copies the guardrail returned nothing for and never saw as worded"""
+) -> tuple[tuple[str, ...], frozenset[int], frozenset[int]]:
+    """The text for each copy, the copies the guardrail never saw as worded, and those it saw only in another form"""
     source: Final = _source_index(sent_texts, returned_texts)
     word_list: Final = len(sent_texts) - 1 if _field_texts(response, "words", "word") else None
     applied: Final = _applied_texts(sent_texts, returned_texts, source, word_list)
     if not 0 < len(returned_texts) < sum(map(bool, sent_texts)):
-        return applied, frozenset()
+        return applied, frozenset(), frozenset()
     written: Final = _written_indexes(returned_texts, source)
-    return applied, frozenset(
+    omitted: Final = frozenset(
         index
         for index, (sent, text) in enumerate(zip(sent_texts, applied))
-        if index not in written and _holds_letters(text) and not _says_the_same(sent, sent_texts[source])
+        if index not in written and _holds_letters(text) and sent.strip() != sent_texts[source].strip()
     )
+    reworded: Final = frozenset(index for index in omitted if not _says_the_same(sent_texts[index], sent_texts[source]))
+    return applied, reworded, omitted - reworded
 
 
 def _guardrailed_response_fields(
@@ -1774,9 +1792,26 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                 return replies[0] if len(replies) == 1 else ""
 
             returned_texts: Final = await scan(sent_texts)
-            carried, unscanned = await asyncio.to_thread(_carried_texts, response, sent_texts, returned_texts)
+
+            async def confirmed(index: int, carried_text: str) -> str:
+                replies: Final = await scan((sent_texts[index],))
+                if len(replies) != 1:
+                    return "" if replies else carried_text
+                same: Final = await asyncio.to_thread(
+                    _masks_nothing_new, sent_texts[index], replies[0], sent_texts, returned_texts
+                )
+                return carried_text if same else replies[0]
+
+            carried, unscanned, reformed = await asyncio.to_thread(_carried_texts, response, sent_texts, returned_texts)
             applied: Final = tuple(
-                [await rescanned(text) if index in unscanned else text for index, text in enumerate(carried)]
+                [
+                    await rescanned(text)
+                    if index in unscanned
+                    else await confirmed(index, text)
+                    if index in reformed
+                    else text
+                    for index, text in enumerate(carried)
+                ]
             )
             fields: Final = await asyncio.to_thread(
                 _guardrailed_response_fields, response, sent_texts, returned_texts, applied
