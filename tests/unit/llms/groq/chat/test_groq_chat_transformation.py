@@ -25,8 +25,8 @@ WEB_SEARCH_MODELS = (
 
 COMPOUND_MODELS = ("compound", "compound-mini", "groq/compound", "groq/compound-mini")
 
-# Groq answers 400 "property '<name>' is unsupported" for each of these on every chat model
-# (checked 2026-12-23 on openai/gpt-oss-120b, openai/gpt-oss-20b and qwen/qwen3.8-27b)
+# Groq answers 400 for each of these at any value on every chat model it serves
+# (checked 2026-12-23 on openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b and allam-2-7b)
 PARAMS_GROQ_REJECTS: Final = (
     ("prompt_cache_key", "session-abc"),
     ("prompt_cache_retention", "24h"),
