@@ -177,38 +177,8 @@ _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
-_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,6}")
-_CLAUDE_CODE_ENTRYPOINTS: Final = (
-    "unknown",
-    "local_projects",
-    "cli",
-    "mcp",
-    "sdk-cli",
-    "sdk-ts",
-    "sdk-py",
-    "bench",
-    "claude-vscode",
-    "claude-code-github-action",
-    "local-agent",
-    "local_agent",
-    "claude-desktop",
-    "claude-desktop-3p",
-    "remote",
-    "remote_baku",
-    "remote_cowork",
-    "remote_trigger",
-    "remote_cowork_trigger",
-    "remote_desktop",
-    "remote_mobile",
-    "remote_projects",
-    "claude_in_slack",
-    "claude-in-slack",
-    "claude-in-teams",
-    "claude-security",
-    "ssh-remote",
-    "claude-coworker",
-    "claude-coworker-terminal",
-)
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,8}")
+_CLAUDE_CODE_TAG_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 _CLAUDE_CODE_TURN_ORIGINS: Final = (
     "human",
     "sdk",
@@ -223,7 +193,6 @@ _CLAUDE_CODE_TURN_ORIGINS: Final = (
 _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
     {
         "cc_version": re.compile(r"\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?"),
-        "cc_entrypoint": re.compile("|".join(map(re.escape, _CLAUDE_CODE_ENTRYPOINTS))),
         "cch": re.compile(r"[0-9a-f]{5}"),
         "cc_is_subagent": re.compile(r"true"),
         "cc_prompt_id": re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
@@ -663,8 +632,12 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
 
 
 def _is_claude_code_billing_field(key: str, value: str) -> bool:
-    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key)
-    return value_pattern is not None and value_pattern.fullmatch(value) is not None
+    """A known field must hold its own shape. Any other `cc_` field may hold one short tag, never prose."""
+    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key, _CLAUDE_CODE_TAG_RE)
+    is_known_or_tag_key: Final = key in _CLAUDE_CODE_BILLING_FIELD_VALUES or (
+        key.startswith("cc_") and _CLAUDE_CODE_TAG_RE.fullmatch(key) is not None
+    )
+    return is_known_or_tag_key and value_pattern.fullmatch(value) is not None
 
 
 def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool = False) -> bool:
@@ -2238,13 +2211,41 @@ def _deployments_for_request(
         return ()
 
 
+def _shared_deployments(
+    registry: "RouterRegistry", advisor_model: str, *, exact_name: bool = False
+) -> Sequence[Mapping[str, object]]:
+    """The deployments every team may use under ``advisor_model``, which a team's own model of that name hides.
+
+    ``exact_name`` leaves out the ones an alias or a wildcard route of that name leads to.
+    """
+    from litellm.router_api import deployment_usable_by_team
+
+    found: Final = (
+        registry.deployments(advisor_model, source="all") if exact_name else registry.deployments(advisor_model)
+    )
+    return [deployment for deployment in found or () if deployment_usable_by_team(deployment, None)]
+
+
+def _named_group_deployments(
+    registry: "RouterRegistry", advisor_model: str, request: Mapping[str, object] | None
+) -> Sequence[Mapping[str, object]]:
+    """The model group named exactly ``advisor_model``, never the target of an alias of that name."""
+    named: Final = registry.deployments(advisor_model, source="all", team_id=get_request_team_id(request))
+    if named or registry.deployments(advisor_model, source="alias"):
+        return named
+    return _deployments_for_request(registry, advisor_model, request)
+
+
 def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, object] | None = None) -> str:
     """The upstream model a proxy model group or wildcard route names for a native advisor tool.
 
     Anthropic runs the advisor itself, so it needs its own model id where the caller wrote a proxy model name.
     The name is looked up for the caller of ``request`` the way its ``model`` is, so a team's own deployments win
-    and another team's are never used. Names the proxy router doesn't serve from an Anthropic deployment are
-    returned as written.
+    and another team's are never used. A lookup whose matches Anthropic can't run is passed over for the next one,
+    down to the deployments every team shares, and a routing group is read before the wildcard routes its name
+    matches. Names the proxy router doesn't serve from an Anthropic deployment are returned as written, and so is
+    one of Anthropic's own model ids unless a model group has exactly that name: an alias or a wildcard route never
+    replaces it.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2255,12 +2256,21 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
         return advisor_model
     registry: Final = llm_router.registry()
     team_id: Final = get_request_team_id(request)
-    deployments: Final = (
-        _deployments_for_request(registry, advisor_model, request)
-        or registry.deployments(advisor_model, source="wildcard", team_id=team_id)
-        or registry.deployments(advisor_model, team_id=team_id)
-        or ()
+    lookups: Final = (
+        (
+            lambda: _named_group_deployments(registry, advisor_model, request),
+            lambda: _shared_deployments(registry, advisor_model, exact_name=True) if team_id is not None else (),
+        )
+        if _native_advisor_upstream(advisor_model, None) == advisor_model
+        else (
+            lambda: _deployments_for_request(registry, advisor_model, request),
+            lambda: registry.deployments(advisor_model, source="routing_groups"),
+            lambda: registry.deployments(advisor_model, source="wildcard", team_id=team_id),
+            lambda: registry.deployments(advisor_model, team_id=team_id) or (),
+            lambda: _shared_deployments(registry, advisor_model) if team_id is not None else (),
+        )
     )
+    deployments: Final = chain.from_iterable(lookup() for lookup in lookups)
     params: Final = (as_str_mapping(deployment.get("litellm_params")) or {} for deployment in deployments)
     native: Final = (_native_advisor_upstream(entry.get("model"), entry.get("custom_llm_provider")) for entry in params)
     return next((model for model in native if model is not None), advisor_model)

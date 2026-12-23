@@ -683,6 +683,36 @@ async def test_aresponses_sends_tool_choice_and_parallel_tool_calls_to_perplexit
     assert sent["parallel_tool_calls"] is False
 
 
+@pytest.mark.asyncio
+async def test_aresponses_keeps_the_openai_storage_routing_key_from_perplexity_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/responses").mock(
+        return_value=httpx.Response(200, json=_SUCCESS_RESPONSE)
+    )
+
+    await litellm.aresponses(
+        model="perplexity/openai/gpt-5.2",
+        api_base="https://api.perplexity.ai",
+        api_key="fake-api-key",
+        input="hi",
+        max_output_tokens=16,
+        store=True,
+        storage_routing={"routing_key": "tenant-a"},
+        drop_params=True,
+    )
+
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "openai/gpt-5.2",
+        "input": "hi",
+        "max_output_tokens": 16,
+        "store": True,
+    }
+
+
 def test_reply_that_fails_validation_reaches_the_client_as_sent_while_chat_translation_reads_it_typed() -> None:
     sent: Final = {
         "background": False,
