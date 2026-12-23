@@ -365,12 +365,10 @@ def _sent_fields(data: object) -> Mapping[str, object]:
     return dict(chain.from_iterable(layer.items() for layer in _request_layers(data)))
 
 
-def _carries_skills(data: object) -> bool:
-    return bool(_request_list(_sent_fields(data).get("container"), "skills"))
-
-
-def _leaves_skills_without_code_execution(data: object, denied_targets: Iterable[_ToolTarget]) -> bool:
-    return _carries_skills(data) and any(_is_code_execution_type(tool_type) for _, tool_type in denied_targets)
+def _container_denial(data: object, denied: Sequence[tuple[_ToolTarget, str]]) -> str | None:
+    if not _sent_fields(data).get("container"):
+        return None
+    return next((message for (_, tool_type), message in denied if _is_code_execution_type(tool_type)), None)
 
 
 def _is_generate_content_stream_route(route: str | None) -> bool:
@@ -1691,15 +1689,15 @@ class ToolPermissionGuardrail(CustomGuardrail):
         )
         for _, message in denied:
             verbose_proxy_logger.info("Tool Permission Guardrail: %s", message)
-        if denied and (
-            self.on_disallowed_action == "block"
-            or _leaves_skills_without_code_execution(data, (target for target, _ in denied))
-        ):
+        detection_message: Final = (
+            denied[0][1] if denied and self.on_disallowed_action == "block" else _container_denial(data, denied)
+        )
+        if detection_message is not None:
             raise HTTPException(
                 status_code=400,
                 detail={
                     "error": "Violated guardrail policy",
-                    "detection_message": denied[0][1],
+                    "detection_message": detection_message,
                 },
             )
 

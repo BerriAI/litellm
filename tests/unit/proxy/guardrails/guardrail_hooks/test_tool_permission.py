@@ -2597,17 +2597,42 @@ class TestToolPermissionGuardrailAnthropicMessages:
         }
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "container",
+        [{"skills": [{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}]}, "container_011CUeEVDd8DfEoKRoK"],
+        ids=["skills", "reused_id"],
+    )
     @pytest.mark.parametrize("tool_name", [r"^bash_code_execution$", r"^code_execution$"], ids=["call", "declared"])
-    async def test_pre_call_rewrite_rejects_skills_that_would_lose_their_code_execution_tool(
-        self, tool_name: str
+    async def test_pre_call_rewrite_rejects_a_container_that_would_lose_its_code_execution_tool(
+        self, tool_name: str, container: object
     ) -> None:
         guardrail = self._pre_call([{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}], "rewrite")
+        request = {**self._code_execution_request("code_execution_20250825"), "container": container}
 
         with pytest.raises(HTTPException) as excinfo:
-            await self._run_pre_call(guardrail, self._skills_request(), "anthropic_messages")
+            await self._run_pre_call(guardrail, request, "anthropic_messages")
 
         assert excinfo.value.status_code == 400
         assert "'deny_code'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    async def test_pre_call_rewrite_names_the_code_execution_rule_when_another_tool_is_also_denied(self) -> None:
+        guardrail = self._pre_call(
+            [
+                {"id": "deny_weather", "tool_name": r"^get_weather$", "decision": "deny"},
+                {"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"},
+            ],
+            "rewrite",
+        )
+        request = {
+            **self._skills_request(),
+            "tools": [self._weather_tool(), {"type": "code_execution_20250825", "name": "code_execution"}],
+        }
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_pre_call(guardrail, request, "anthropic_messages")
+
+        assert excinfo.value.detail["detection_message"] == "Tool 'bash_code_execution' denied by rule 'deny_bash'"
 
     @pytest.mark.asyncio
     async def test_pre_call_rewrite_keeps_skills_when_only_another_tool_is_denied(self) -> None:
