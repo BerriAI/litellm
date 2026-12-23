@@ -81,7 +81,8 @@ async def registrations(db: Connection) -> Targets | None:
     return {**configured, **{str(row["agent_name"]): _database_target(row) for row in rows}}
 
 
-def _foundry_scope(source: DiscoverySource, endpoint: object) -> bool | None:
+def _plain_https(endpoint: object) -> httpx.URL | None:
+    """The URL, if it is https to a bare host and its path reads the same before and after parsing."""
     if not isinstance(endpoint, str):
         return None
     try:
@@ -93,11 +94,18 @@ def _foundry_scope(source: DiscoverySource, endpoint: object) -> bool | None:
         return None
     if base.scheme != "https" or raw.netloc.lower() != host or "#" in endpoint:
         return None
-    account: Final = re.fullmatch(r"([\w-]+)\.services\.ai\.azure\.com", host)
+    return base if (raw.path or "/") == base.path else None
+
+
+def _foundry_scope(source: DiscoverySource, endpoint: object) -> bool | None:
+    base: Final = _plain_https(endpoint)
+    if base is None:
+        return None
+    account: Final = re.fullmatch(r"([\w-]+)\.services\.ai\.azure\.com", base.host)
     root: Final = foundry_project_root(base)
     if not account or len(root) != 3:
         return None
-    if raw.path != base.path or not FOUNDRY_ROUTE_SUFFIX.fullmatch(raw.path.removesuffix("/")):
+    if not FOUNDRY_ROUTE_SUFFIX.fullmatch(base.path.removesuffix("/")):
         return None
     try:
         target: Final = DiscoverySource.model_validate(
@@ -117,11 +125,46 @@ _MODEL_PREFIX: Final = {
 }
 
 
-def _url_may_match(source: DiscoverySource, external_id: str, endpoint: object) -> bool:
+def _calls_something_else(
+    source: DiscoverySource, external_id: str, params: Mapping[str, object], endpoint: object
+) -> bool:
+    """Whether a URL on the source's Azure account certainly does not reach this Foundry agent."""
+    url: Final = _plain_https(endpoint)
+    if url is None:
+        return False
+    segments: Final = tuple(url.path.removesuffix("/").split("/")[1:])
+    if any(not re.fullmatch(r"[\w.-]+", segment) or segment in (".", "..") for segment in segments):
+        return False
+    named: Final = frozenset({"projects", "agents", "applications"})
+    if url.host == f"{source.account}.services.ai.azure.com":
+        match segments:
+            case ("api", "projects", project, "agents", agent, "endpoint", "protocols", _, *rest) if not (
+                named & {segment.lower() for segment in rest}
+            ):
+                # Names that differ only in case may be one name.
+                name: Final = external_id.removeprefix(source.scope + "/")
+                return (project.lower(), agent.lower()) != (str(source.project).lower(), name.lower())
+            case _:
+                return False
+    # An Azure OpenAI resource has no project agents, unless the request itself names one.
+    names_an_agent: Final = "agents/" in str(params.get("model")) or any(
+        params.get(key) is not None for key in ("agent", "agent_reference", "extra_body")
+    )
+    return (
+        url.host == f"{source.account}.openai.azure.com"
+        and not names_an_agent
+        and segments[:1] in ((), ("openai",))
+        and not named & {segment.lower() for segment in segments}
+    )
+
+
+def _url_may_match(source: DiscoverySource, external_id: str, params: Mapping[str, object], endpoint: object) -> bool:
     url: Final = unquote(str(endpoint or ""))
     if source.provider == "azure_foundry":
         host: Final = rf"(?<![\w.-]){source.account}\.(?:[\w-]+\.)*azure\.com"
-        return re.search(host, url, re.IGNORECASE) is not None
+        if re.search(host, url, re.IGNORECASE) is None:
+            return False
+        return not _calls_something_else(source, external_id, params, endpoint)
     parts: Final = 2 if source.provider == "vertex_ai" else 1
     return "/".join(external_id.split("/")[-parts:]) in url
 
@@ -141,7 +184,7 @@ def _match(source: DiscoverySource, external_id: str, target: Target) -> bool | 
         return None
     # LiteLLM ignores the model and calls the card URL when no provider is set. A URL proves no match, but can hide one.
     urls: Final = (target.card_url, params.get("api_base"), params.get("base_url"))
-    return None if any(_url_may_match(source, external_id, url) for url in urls) else False
+    return None if any(_url_may_match(source, external_id, params, url) for url in urls) else False
 
 
 def _model_match(source: DiscoverySource, external_id: str, model: str, registered: Target) -> bool | None:
