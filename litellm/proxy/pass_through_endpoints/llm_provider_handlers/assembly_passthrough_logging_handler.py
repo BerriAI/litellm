@@ -114,7 +114,7 @@ class AssemblyAIPassthroughLoggingHandler:
         transcript_response: Final = self._poll_assembly_for_transcript_response(
             transcript_id=transcript_id,
             url_route=url_route,
-            request_authorization=self._get_assembly_authorization(httpx_response.request),
+            request_authorization=self._get_assembly_eu_authorization(httpx_response.request),
         )
         verbose_proxy_logger.debug(
             "finished polling assembly for transcript response- got transcript response %s",
@@ -165,11 +165,11 @@ class AssemblyAIPassthroughLoggingHandler:
         )
 
     @staticmethod
-    def _get_assembly_authorization(request: httpx.Request) -> str | None:
+    def _get_assembly_eu_authorization(request: httpx.Request) -> str | None:
         """
-        Authorization a request sent to AssemblyAI, None when it went to another host whose credentials AssemblyAI must not get
+        Authorization a request sent to AssemblyAI's EU API, where the route and the client's host can each pick a different key
         """
-        if request.url.host not in ("api.assemblyai.com", "api.eu.assemblyai.com"):
+        if request.url.host != "api.eu.assemblyai.com":
             return None
         return request.headers.get("authorization")
 
