@@ -457,8 +457,8 @@ async def get_fleet_status(
     fetch_by_hash: Final[Mapping[str, object]] = {str(getattr(row, "key_hash", "")): row for row in fetch_rows}
 
     async def _build_item(tok: object) -> FleetItemStatus:
-        key_hash: Final = fetch_state_key_hash(str(getattr(tok, "token", "") or ""))
-        state: Final = fetch_by_hash.get(key_hash)
+        token_id: Final = str(getattr(tok, "token", "") or "")
+        state: Final = fetch_by_hash.get(fetch_state_key_hash(token_id))
         tok_org: Final = getattr(tok, "organization_id", None)
         tok_team: Final = getattr(tok, "team_id", None)
         tok_user: Final = getattr(tok, "user_id", None)
@@ -475,7 +475,7 @@ async def get_fleet_status(
         layers: Final = _STR_TUPLE_ADAPTER.validate_python(raw_layers or ())
         status: Final = _classify_item(fetched_checksum, expected)
         return FleetItemStatus(
-            key_hash=key_hash,
+            key_hash=token_id,
             key_alias=getattr(tok, "key_alias", None) or (getattr(state, "key_alias", None) if state else None),
             user_id=str(tok_user) if tok_user else None,
             team_id=str(tok_team) if tok_team else None,
