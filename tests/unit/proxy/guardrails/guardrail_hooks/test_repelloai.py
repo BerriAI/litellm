@@ -749,13 +749,16 @@ class TestRepelloAIPostCall:
         self, monkeypatch: pytest.MonkeyPatch, tool_call: dict[str, str]
     ) -> None:
         guardrail: Final = _guardrail(event_hook="post_call")
-        message: Final = {
-            "type": "message",
-            "id": "msg_1",
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "Running it.", "annotations": []}],
-        }
+        before, after = (
+            {
+                "type": "message",
+                "id": f"msg_{text}",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+            for text in ("Running", " it.")
+        )
         call: Final = {"id": "call_item", "call_id": "call_1", "name": "exec", "status": "completed", **tool_call}
         post: Final = AsyncMock(return_value=_verdict_response("passed", "https://argus.test/analyze/response"))
         monkeypatch.setattr(guardrail.async_handler, "post", post)
@@ -763,7 +766,7 @@ class TestRepelloAIPostCall:
         await guardrail.async_post_call_success_hook(
             data={"input": "q"},
             user_api_key_dict=UserAPIKeyAuth(),
-            response=ResponsesAPIResponse(id="resp_1", created_at=0, output=[message, call]),
+            response=ResponsesAPIResponse(id="resp_1", created_at=0, output=[before, call, after]),
         )
 
         assert post.call_args.kwargs["json"]["scan_data"] == {"response": "Running it.\nblocked tool text"}

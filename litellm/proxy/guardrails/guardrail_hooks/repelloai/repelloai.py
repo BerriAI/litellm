@@ -543,13 +543,7 @@ class RepelloAIGuardrail(CustomGuardrail):
         for output_item in output:
             if not _is_object_dict(output_item):
                 continue
-            item_type = output_item.get("type")
-            if item_type in ("function_call", "custom_tool_call"):
-                arguments = output_item.get("arguments" if item_type == "function_call" else "input")
-                if isinstance(arguments, str) and arguments:
-                    texts.append(f"\n{arguments}\n")
-                continue
-            if item_type != "message":
+            if output_item.get("type") != "message":
                 continue
             content = output_item.get("content")
             if not _is_object_list(content):
@@ -562,7 +556,18 @@ class RepelloAIGuardrail(CustomGuardrail):
                 text = content_item.get("text")
                 if isinstance(text, str) and text:
                     texts.append(text)
-        return "".join(texts).strip("\n") or None
+        tool_texts: Final = tuple(map(RepelloAIGuardrail._responses_tool_call_text, output))
+        return "\n".join(filter(None, ("".join(texts), *tool_texts))) or None
+
+    @staticmethod
+    def _responses_tool_call_text(output_item: object) -> str:
+        if not _is_object_dict(output_item):
+            return ""
+        item_type: Final = output_item.get("type")
+        if item_type not in ("function_call", "custom_tool_call"):
+            return ""
+        text: Final = output_item.get("arguments" if item_type == "function_call" else "input")
+        return text if isinstance(text, str) else ""
 
     @staticmethod
     def get_config_model() -> type[GuardrailConfigModel[BaseModel]] | None:
