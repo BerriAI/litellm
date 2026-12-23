@@ -1,11 +1,15 @@
+import json
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import Final
 
 import pytest
+from pydantic import BaseModel
 
 import litellm
-from litellm.cost.row_configs import read_row_configs, with_row_configs
+from litellm.cost.row_configs import ROW_CONFIG_TYPES, read_row_configs, with_row_configs
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.utils import mapped_model_fill_missing
 
 MODEL: Final = "anthropic/row-configs-test-model"
 
@@ -108,10 +112,20 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
             "bedrock_provider_config", "output_config_effort_ceiling", "high", "bedrock_output_config_effort_ceiling"
         ),
         pytest.param("bedrock_provider_config", "supports_compaction", True, "supports_anthropic_compaction"),
+        pytest.param(
+            "bedrock_provider_config", "supports_tool_call_streaming", False, "bedrock_supports_tool_call_streaming"
+        ),
+        pytest.param(
+            "vertex_ai_provider_config",
+            "supports_speaker_labels_with_custom_vocabulary",
+            True,
+            "vertex_ai_supports_speaker_labels_with_custom_vocabulary",
+        ),
         pytest.param("anthropic_provider_config", "supports_fast_mode", True, "supports_fast_mode"),
         pytest.param("anthropic_provider_config", "supports_compaction", True, "supports_anthropic_compaction"),
         pytest.param("gemini_realtime_model_config", "native_audio", True, "gemini_native_audio"),
         pytest.param("gemini_chat_model_config", "supports_image_size", True, "supports_image_size"),
+        pytest.param("gemini_chat_model_config", "max_image_size", "8K", "gemini_max_image_size"),
         pytest.param("vertex_ai_provider_config", "audio_api", "lyria_predict", "vertex_ai_audio_api"),
         pytest.param("openai_chat_model_config", "reasoning_modes", ["standard", "pro"], "reasoning_modes"),
         pytest.param(
@@ -217,3 +231,67 @@ def test_get_model_info_reads_a_flat_field_register_model_wrote_over_the_rows_co
     read: Final = litellm.get_model_info(catalog_model)
 
     assert (read["supports_output_config"], read["supports_anthropic_compaction"]) == (False, False)
+
+
+def _bundled_rows() -> dict[str, dict[str, object]]:
+    document: Final = json.loads(
+        Path(litellm.__file__).with_name("model_prices_and_context_window_backup.json").read_text()
+    )
+    return {
+        key: row
+        for key, row in document.items()
+        if isinstance(row, dict) and any(row_key in row for row_key in ROW_CONFIG_TYPES)
+    }
+
+
+def _what_the_row_reads_without_its_objects(key: str, row: Mapping[str, object]) -> Mapping[str, object]:
+    return {**(mapped_model_fill_missing(key, row) or {}), **row}
+
+
+def test_every_config_object_on_a_bundled_row_parses() -> None:
+    unread: Final = [
+        (key, row_key)
+        for key, row in _bundled_rows().items()
+        for row_key in ROW_CONFIG_TYPES
+        if row_key in row and row_key not in read_row_configs(row)
+    ]
+
+    assert unread == []
+
+
+def test_every_value_a_bundled_rows_config_object_writes_is_what_the_row_reads_without_the_object() -> None:
+    differing: Final = [
+        (key, row_key, name, value, flat.get(ROW_CONFIG_TYPES[row_key].flat_name(name)))
+        for key, row in _bundled_rows().items()
+        for flat in (_what_the_row_reads_without_its_objects(key, row),)
+        for row_key, config in read_row_configs(row).items()
+        for name, value in config.model_dump(mode="json", exclude_unset=True, exclude_none=False).items()
+        if _as_the_row_writes(config, name, value) != flat.get(ROW_CONFIG_TYPES[row_key].flat_name(name))
+    ]
+
+    assert differing == []
+
+
+def _as_the_row_writes(config: BaseModel, name: str, value: object) -> object:
+    nested: Final = getattr(config, name)
+    return nested.model_dump(mode="json", exclude_none=True) if isinstance(nested, BaseModel) else value
+
+
+def test_no_bundled_row_leaves_a_defaulted_key_to_its_config_types_default() -> None:
+    defaulted: Final = [
+        (key, row_key, name)
+        for key, row in _bundled_rows().items()
+        for row_key, config in read_row_configs(row).items()
+        for name, field in type(config).model_fields.items()
+        if field.default is not None and name not in config.model_fields_set
+    ]
+
+    assert defaulted == []
+
+
+def test_no_bundled_row_carries_an_empty_config_object() -> None:
+    empty: Final = [
+        (key, row_key) for key, row in _bundled_rows().items() for row_key in ROW_CONFIG_TYPES if row.get(row_key) == {}
+    ]
+
+    assert empty == []

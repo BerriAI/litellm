@@ -342,6 +342,52 @@ def test_drop_params_drops_the_mcp_toolset_tools_of_dropped_mcp_servers(
     assert ("tool_choice" in completion_kwargs) == bool(kept_tool_names)
 
 
+@pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "get_weather"}])
+def test_a_malformed_tool_choice_is_a_400_that_names_the_target_model_and_provider(
+    tool_choice: dict[str, object],
+) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+        _call_prepare(
+            extra_kwargs={"custom_llm_provider": "mistral"},
+            model="mistral-small-latest",
+            tools=[_WEATHER_TOOL],
+            tool_choice=tool_choice,
+        )
+
+    assert raised.value.status_code == 400
+    assert (raised.value.model, raised.value.llm_provider) == ("mistral-small-latest", "mistral")
+    assert raised.value.body == {"type": "invalid_request_error", "param": "tool_choice"}
+
+
+@pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "get_weather"}])
+def test_the_count_tokens_probe_builds_the_chat_request_without_a_malformed_tool_choice(
+    tool_choice: dict[str, object],
+) -> None:
+    chat_kwargs: Final = LiteLLMMessagesToCompletionTransformationHandler.chat_completion_kwargs(
+        {"model": "mistral-small-latest", "custom_llm_provider": "mistral"},
+        [_WEATHER_TOOL],
+        {"tool_choice": tool_choice},
+        None,
+    )
+
+    assert chat_kwargs is not None
+    assert "tool_choice" not in chat_kwargs
+    assert [tool["function"]["name"] for tool in chat_kwargs["tools"]] == ["get_weather"]
+
+
+@pytest.mark.parametrize("tool_choice", [{}, {"type": "web_search"}, {"name": "get_weather"}])
+def test_additional_drop_params_leaves_out_a_listed_malformed_tool_choice(tool_choice: dict[str, object]) -> None:
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"custom_llm_provider": "mistral", "additional_drop_params": ["tool_choice"]},
+        model="mistral-small-latest",
+        tools=[_WEATHER_TOOL],
+        tool_choice=tool_choice,
+    )
+
+    assert "tool_choice" not in completion_kwargs
+    assert [tool["function"]["name"] for tool in completion_kwargs["tools"]] == ["get_weather"]
+
+
 _DROP_FORMS: Final[Mapping[str, Mapping[str, object]]] = {
     "request": {"drop_params": True},
     "global": {},

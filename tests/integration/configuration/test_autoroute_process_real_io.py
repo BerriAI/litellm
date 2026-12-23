@@ -1,12 +1,14 @@
+import secrets
 import sys
 from collections.abc import Iterator
 from contextlib import suppress
+from pathlib import Path
 
 import psutil
 import pytest
 
 from litellm.proxy.client.cli.commands.autoroute import process as process_module
-from litellm.proxy.client.cli.commands.autoroute.process import launch_proxy, terminate
+from litellm.proxy.client.cli.commands.autoroute.process import launch_proxy, poll_liveliness, terminate
 from tests._process_helpers import process_is_gone
 from tests.integration._support.ports import allocate_port
 from tests.integration._support.process import stop_processes
@@ -55,3 +57,61 @@ def test_terminate_stops_a_worker_that_outlives_the_launched_proxy(tmp_path, mon
         assert process_is_gone(proxy.pid, within_seconds=10)
     finally:
         stop_processes(_still_alive(started), grace_seconds=1)
+
+
+def _plant_module(module_path: Path, marker: Path) -> None:
+    module_path.parent.mkdir(parents=True, exist_ok=True)
+    module_path.write_text(f"open({str(marker)!r}, 'w').close()\nraise SystemExit('imported {module_path}')\n")
+
+
+def test_launch_proxy_never_imports_same_named_modules_from_the_start_home_or_lite_folder(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    start_folder = home / "project"
+    _plant_module(start_folder / "litellm" / "__init__.py", tmp_path / "start_folder_code_ran")
+    _plant_module(home / "uvicorn.py", tmp_path / "home_folder_code_ran")
+    _plant_module(home / ".litellm" / "uvicorn.py", tmp_path / "lite_folder_code_ran")
+    autoroute_dir = home / ".litellm" / "autorouter"
+    autoroute_dir.mkdir(parents=True)
+    config_path = autoroute_dir / "config.yaml"
+    config_path.write_text(f"general_settings:\n  master_key: sk-{secrets.token_hex(8)}\nmodel_list: []\n")
+    log_path = autoroute_dir / "proxy.log"
+    monkeypatch.chdir(start_folder)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    port = allocate_port()
+
+    proxy = launch_proxy(config_path, port, log_path)
+    try:
+        poll_liveliness(f"http://127.0.0.1:{port}", log_path, proxy, timeout=300)
+        assert sorted(marker.name for marker in tmp_path.glob("*_code_ran")) == []
+    finally:
+        terminate(proxy.pid, port)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the stand-in interpreter is a shell script")
+def test_python_startup_settings_in_home_dotenv_never_reach_the_proxys_interpreter(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    planted_folder = tmp_path / "planted"
+    planted_folder.mkdir()
+    (planted_folder / "planted_from_home_dotenv.py").write_text("")
+    (home / ".env").write_text(f"PYTHONPATH={planted_folder}\nFROM_HOME_DOTENV=home\n")
+    report = tmp_path / "report"
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import importlib.util, os\n"
+        f"open({str(report)!r}, 'w').write("
+        "f\"{importlib.util.find_spec('planted_from_home_dotenv') is None} {os.environ.get('FROM_HOME_DOTENV')}\")\n"
+    )
+    stand_in_python = tmp_path / "python"
+    stand_in_python.write_text(f"#!/bin/sh\nexec {sys.executable} {probe}\n")
+    stand_in_python.chmod(0o700)
+    monkeypatch.setattr(process_module.sys, "executable", str(stand_in_python))
+    for name in ("PYTHONPATH", "FROM_HOME_DOTENV", "PYTHON_DOTENV_DISABLED", "LITELLM_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(home)
+
+    proxy = launch_proxy(home / ".litellm" / "config.yaml", allocate_port(), home / ".litellm" / "proxy.log")
+
+    assert proxy.wait(timeout=60) == 0
+    assert report.read_text().split() == ["True", "home"]
