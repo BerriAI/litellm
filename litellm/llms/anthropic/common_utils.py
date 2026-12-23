@@ -238,6 +238,7 @@ OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _SERVER_TOOL_CALLS_ADAPTER: Final = TypeAdapter(tuple[ChatCompletionAssistantToolCall, ...])
 _SERVER_TOOL_CALL_ADAPTER: Final = TypeAdapter(ChatCompletionAssistantToolCall)
 _SERVER_CALL_FIELD_KEYS: Final = ("server_tool_calls", "web_search_calls")
+_SERVER_STATE_FIELD_KEYS: Final = ("server_tool_calls", "tool_results", "container")
 _WEB_SEARCH_CALL_ADAPTER: Final = TypeAdapter(ResponseFunctionWebSearch)
 _TOOL_CALL_FIELDS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _MCP_TOOL_NAMES_ADAPTER: Final = TypeAdapter(tuple[str, ...])
@@ -3247,6 +3248,11 @@ def tool_calls_with_server_tool_calls(
         if (call := _client_message_tool_call(tool_call)) is not None
     )
     return (*anthropic_server_tool_calls(message), *client_tool_calls)
+
+
+def carries_anthropic_server_state(holder: object) -> bool:
+    fields: Final = validated_object_mapping(message_field(holder, "provider_specific_fields")) or {}
+    return any(fields.get(key) for key in _SERVER_STATE_FIELD_KEYS)
 
 
 def anthropic_server_call_fields(holder: object) -> Mapping[str, object]:
