@@ -182,7 +182,9 @@ async def get_cache_activity(
         groups=groups,
         totals=compute_totals(groups),
         filter_options=CacheActivityFilterOptions(
-            key_aliases=[row.key_alias for row in rows if row.grouping_id == _KEY_ALIAS_SET and row.key_alias is not None],
+            key_aliases=[
+                row.key_alias for row in rows if row.grouping_id == _KEY_ALIAS_SET and row.key_alias is not None
+            ],
             models=[row.model for row in rows if row.grouping_id == _MODEL_SET and row.model],
         ),
         error_breakdown=tuple(
