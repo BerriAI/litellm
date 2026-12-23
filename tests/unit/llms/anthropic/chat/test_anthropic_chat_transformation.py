@@ -2677,30 +2677,47 @@ def test_anthropic_chat_request_on_a_model_the_loaded_cost_map_lists_ignores_the
     assert result.get("output_config") == {"effort": effort}
 
 
-def test_anthropic_chat_request_on_a_prices_only_registered_name_matching_a_capability_rule_follows_base_model(
-    monkeypatch: pytest.MonkeyPatch,
+_PRICES_ONLY_ROW: Final = {
+    "input_cost_per_token": 1e-06,
+    "output_cost_per_token": 2e-06,
+    "litellm_provider": "anthropic",
+    "mode": "chat",
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "row"),
+    [
+        pytest.param(
+            "claude-house-flagged",
+            {**_PRICES_ONLY_ROW, "supports_output_config": True, "supports_xhigh_reasoning_effort": True},
+            id="own_row_flags",
+        ),
+        pytest.param("claude-qa-5", _PRICES_ONLY_ROW, id="built_in_name_rule"),
+    ],
+)
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param({"base_model": "claude-sonnet-4-6"}, id="no_drop_params"),
+        pytest.param({"drop_params": True, "base_model": "claude-sonnet-4-6"}, id="drop_params"),
+    ],
+)
+def test_anthropic_chat_request_keeps_an_effort_level_the_name_supports_over_a_narrower_base_model(
+    model: str, row: dict[str, object], litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    litellm.register_model(
-        {
-            "claude-qa-5": {
-                "input_cost_per_token": 1e-06,
-                "output_cost_per_token": 2e-06,
-                "litellm_provider": "anthropic",
-                "mode": "chat",
-            }
-        }
-    )
+    litellm.register_model({model: row})
 
     result: Final = AnthropicConfig().transform_request(
-        model="claude-qa-5",
+        model=model,
         messages=[{"role": "user", "content": "Hello"}],
-        optional_params={"output_config": {"effort": "low"}},
-        litellm_params={"drop_params": True, "base_model": "claude-haiku-4-5"},
+        optional_params={"output_config": {"effort": "xhigh"}},
+        litellm_params=litellm_params,
         headers={},
     )
 
-    assert result.get("output_config") is None
+    assert result.get("output_config") == {"effort": "xhigh"}
 
 
 def test_anthropic_drop_params_strips_output_config_for_pre_4_5_models():

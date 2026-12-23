@@ -3313,7 +3313,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         data["output_config"] = sent  # rebind-ok: out-param store
 
     def _effort_capability_model(self, model: str, litellm_params: Mapping[str, object]) -> str | None:
-        if AnthropicModelInfo.is_catalog_model(model, self._resolved_provider):
+        if AnthropicModelInfo.is_catalog_model(model, self._resolved_provider) or self._model_supports_effort_param(
+            model, self._resolved_provider
+        ):
             return model
         base_model: Final = litellm_params.get("base_model")
         declared: Final = base_model.rpartition("/")[2] if isinstance(base_model, str) else None
