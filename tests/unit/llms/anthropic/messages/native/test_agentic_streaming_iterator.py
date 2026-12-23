@@ -1325,6 +1325,29 @@ class TestAgenticStreamingIteratorHoldBack:
             "Section 1 says hi."
         ]
 
+    @_on_virtual_clock
+    async def test_a_follow_up_that_stalls_after_opening_its_dropped_thinking_still_misses_the_first_output_deadline(
+        self,
+    ):
+        tool_use_first: Final = _text_then_tool_use_stream()
+        follow_up: Final = _follow_up_stream_thinking_first(_thinking_block(0, "Follow-up thinking."))
+        message_start_and_thinking_start: Final = 2
+        iterator: Final = _build_hold_back_iterator(
+            MockAsyncStream([tool_use_first[0], *tool_use_first[LIVE_TEXT_FRAMES:]]),
+            _hooks_returning(
+                _paced_stream(
+                    (0.0, follow_up[:message_start_and_thinking_start]),
+                    (10.0, follow_up[message_start_and_thinking_start:]),
+                )
+            ),
+        )
+        items: Final = _until_first_output(
+            iterator, anyio.current_time() + 5.0, anthropic_first_output_detector(), _first_output_expired
+        )
+
+        with pytest.raises(MidStreamFallbackError):
+            _ = [chunk async for chunk in items]
+
     @pytest.mark.asyncio
     async def test_a_follow_up_after_a_leading_tool_use_passes_through_unchanged_without_its_message_start(self):
         tool_use_first = _text_then_tool_use_stream()
