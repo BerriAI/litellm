@@ -580,8 +580,9 @@ def _decision_payload(call_type: str, answers: object) -> dict[str, Any]:
         (OPENAI_ANSWERS, {"severity": 0.8, "urgency": 0.7}),
         ((_choice("1", 0.9), _choice(None, 0.4)), {"0": 0.9, "1": 0.4}),
         ((_choice("severity", 0.9), _choice("severity", 0.4)), {"0": 0.9, "1": 0.4}),
+        ((_choice("", 0.9), _choice("severity", 0.4)), {"": 0.9, "severity": 0.4}),
     ),
-    ids=("system-one", "openai", "unnamed-question", "repeated-name"),
+    ids=("system-one", "openai", "unnamed-question", "repeated-name", "empty-name"),
 )
 def test_decision_answers_and_confidence_reach_the_span(
     logger: DataDogLLMObsLogger, call_type: str, answers: object, confidence: dict[str, float]

@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
 import httpx
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -82,7 +82,6 @@ _MAX_PARSED_TOOL_ARGUMENT_CHARS: Final = 256 * 1024
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
 _DECODED_RESPONSE: Final = TypeAdapter(object)
 _DecisionAnswers: TypeAlias = dict[str, dict[str, object]] | tuple[dict[str, object], ...]
-_DECISION_ANSWERS: Final = TypeAdapter[_DecisionAnswers](_DecisionAnswers)
 _SAFE_REDACTED_MESSAGE_ROLES: Final = frozenset(
     {"agent", "assistant", "developer", "function", "model", "system", "tool", "user"}
 )
@@ -141,12 +140,17 @@ def _router_span_fields(
     )
 
 
+class _DecidedResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    answers: _DecisionAnswers
+
+
 def _decision_answers(standard_logging_payload: StandardLoggingPayload) -> _DecisionAnswers:
-    response: Final = as_str_mapping(standard_logging_payload.get("response"))
-    if response is None or standard_logging_payload.get("call_type") not in DECISIONS_CALL_TYPES:
+    if standard_logging_payload.get("call_type") not in DECISIONS_CALL_TYPES:
         return ()
     try:
-        return _DECISION_ANSWERS.validate_python(response.get("answers"))
+        return _DecidedResponse.model_validate(standard_logging_payload.get("response")).answers
     except ValidationError:
         return ()
 
@@ -154,9 +158,9 @@ def _decision_answers(standard_logging_payload: StandardLoggingPayload) -> _Deci
 def _answers_by_question(answers: _DecisionAnswers) -> Mapping[str, Mapping[str, object]]:
     if not isinstance(answers, tuple):
         return answers
-    names: Final = tuple(_text_field(answer, "name") for answer in answers)
-    named: Final = all(names) and len(frozenset(names)) == len(names)
-    return dict(zip(names if named else (str(position) for position in range(len(names))), answers, strict=True))
+    names: Final = tuple(name for answer in answers if isinstance(name := answer.get("name"), str))
+    positions: Final = tuple(str(position) for position in range(len(answers)))
+    return dict(zip(names if len(frozenset(names)) == len(answers) else positions, answers, strict=True))
 
 
 def _decision_confidence(standard_logging_payload: StandardLoggingPayload) -> Mapping[str, float]:
