@@ -131,7 +131,7 @@ def test_azure_flex_request_is_charged_the_flex_rate_of_its_deployment_row(
     )
 
 
-AZURE_GPT_6_FLEX_ROWS = [
+AZURE_GPT_6_FLEX_ROWS: Final = [
     "azure/gpt-6-astra",
     "azure/gpt-6.2-astra",
     "azure/gpt-6.2-sol",
@@ -144,10 +144,10 @@ AZURE_GPT_6_FLEX_ROWS = [
 @pytest.mark.parametrize("model", AZURE_GPT_6_FLEX_ROWS)
 @pytest.mark.parametrize("prompt_tokens", [1_000, 300_000])
 def test_flex_request_on_azure_gpt_6_row_costs_less_than_standard(model: str, prompt_tokens: int):
-    usage = Usage(prompt_tokens=prompt_tokens, completion_tokens=100, total_tokens=prompt_tokens + 100)
+    usage: Final = Usage(prompt_tokens=prompt_tokens, completion_tokens=100, total_tokens=prompt_tokens + 100)
 
-    standard = litellm.cost_per_token(model=model, usage_object=usage)
-    flex = litellm.cost_per_token(model=model, usage_object=usage, service_tier="flex")
+    standard: Final = litellm.cost_per_token(model=model, usage_object=usage)
+    flex: Final = litellm.cost_per_token(model=model, usage_object=usage, service_tier="flex")
 
     assert flex[0] < standard[0], f"{model} bills Flex input at the Standard rate"
     assert flex[1] < standard[1], f"{model} bills Flex output at the Standard rate"
@@ -160,7 +160,7 @@ def test_12_hour_cache_write_on_azure_gpt_6_row_costs_more_than_default_ttl_writ
     model: str, prompt_tokens: int, service_tier: str | None
 ):
     def prompt_cost(write_details: CacheCreationTokenDetails) -> float:
-        usage = Usage(
+        usage: Final = Usage(
             prompt_tokens=prompt_tokens,
             completion_tokens=0,
             total_tokens=prompt_tokens,
@@ -170,8 +170,8 @@ def test_12_hour_cache_write_on_azure_gpt_6_row_costs_more_than_default_ttl_writ
         )
         return litellm.cost_per_token(model=model, usage_object=usage, service_tier=service_tier)[0]
 
-    default_ttl = prompt_cost(CacheCreationTokenDetails(ephemeral_30m_input_tokens=5_000))
-    twelve_hour = prompt_cost(CacheCreationTokenDetails(ephemeral_12h_input_tokens=5_000))
+    default_ttl: Final = prompt_cost(CacheCreationTokenDetails(ephemeral_30m_input_tokens=5_000))
+    twelve_hour: Final = prompt_cost(CacheCreationTokenDetails(ephemeral_12h_input_tokens=5_000))
 
     assert twelve_hour > default_ttl, (
         f"{model} bills a 12 hour cache write at the default TTL write rate on tier {service_tier}"
