@@ -1,6 +1,7 @@
 import logging
 import sys
 import traceback
+from collections.abc import Callable
 
 import pytest
 
@@ -64,7 +65,7 @@ def _exception_group(message: str) -> None:
         _provider_failure(message)
     except ValueError as error:
         if sys.version_info >= (3, 11):
-            raise ExceptionGroup("group", [error])  # noqa: F821
+            raise ExceptionGroup("group", [error])  # noqa: F821  # builtin from Python 3.11, guarded by the version check
         raise
 
 
@@ -80,7 +81,7 @@ _RAISERS = (
 )
 
 
-def _raised(raiser, message: str) -> BaseException:
+def _raised(raiser: Callable[..., None], message: object) -> BaseException:
     try:
         raiser(message)
     except BaseException as error:
@@ -136,3 +137,35 @@ def test_format_exc_info_formats_the_traceback_it_is_given_when_it_is_not_the_ex
 
     assert format_exc_info(exc_info) == logging.Formatter().formatException(exc_info)
     assert format_exc_info((None, None, None)) == logging.Formatter().formatException((None, None, None))
+
+
+def test_format_exception_keeps_identical_code_from_two_files_apart(tmp_path):
+    source = "def fails(message):\n    raise ValueError(message)\n"
+
+    def loaded_from(name: str) -> Callable[..., None]:
+        path = tmp_path / name
+        path.write_text(source)
+        namespace: dict[str, Callable[..., None]] = {}
+        exec(compile(source, str(path), "exec"), namespace)
+        return namespace["fails"]
+
+    first = _raised(loaded_from("first_hook.py"), "request 1")
+    second = _raised(loaded_from("second_hook.py"), "request 2")
+
+    assert "first_hook.py" in format_exception(first)
+    assert format_exception(second) == "".join(traceback.format_exception(second))
+
+
+@pytest.mark.parametrize("tracebacklimit", [0, 1, -1])
+def test_a_host_set_tracebacklimit_applies_to_stacks_formatted_before_it_was_set(monkeypatch, tracebacklimit: int):
+    error = _raised(_raised_while_handling, "request")
+    tb = error.__traceback__
+    assert tb is not None
+    format_exception(error)
+    explicit_limit = traceback.format_tb(tb, 1)
+
+    monkeypatch.setattr(sys, "tracebacklimit", tracebacklimit, raising=False)
+
+    assert format_exception(error) == "".join(traceback.format_exception(error))
+    assert format_stack_of(tb) == "".join(traceback.format_tb(tb))
+    assert format_stack_of(tb, 1) == "".join(explicit_limit)

@@ -9,6 +9,7 @@ carry the per-request message, are formatted each time.
 
 import builtins
 import logging
+import sys
 import traceback
 from collections.abc import Iterator, Sequence
 from types import CodeType, TracebackType
@@ -22,7 +23,7 @@ _EXCEPTION_GROUP: Final[tuple[type[BaseException], ...]] = (
     (builtins.BaseExceptionGroup,) if hasattr(builtins, "BaseExceptionGroup") else ()
 )
 
-_StackKey: TypeAlias = tuple[tuple[CodeType, int], ...]
+_StackKey: TypeAlias = tuple[tuple[CodeType, str, int], ...]
 _ExcInfo: TypeAlias = tuple[type[BaseException], BaseException, TracebackType | None] | tuple[None, None, None]
 _stack_frames: Final[dict[_StackKey, tuple[str, ...]]] = {}  # mutable-ok: process-wide memo, cleared when full
 
@@ -36,7 +37,11 @@ def _tracebacks(tb: TracebackType) -> Iterator[TracebackType]:
 
 def format_stack_of(tb: TracebackType, limit: int | None = None) -> str:
     """The first ``limit`` frames of ``tb`` as ``traceback.format_tb`` renders them, joined."""
-    key: Final = tuple((entry.tb_frame.f_code, entry.tb_lasti) for entry in _tracebacks(tb))
+    if hasattr(sys, "tracebacklimit"):
+        return "".join(traceback.format_tb(tb, limit))
+    key: Final = tuple(
+        (entry.tb_frame.f_code, entry.tb_frame.f_code.co_filename, entry.tb_lasti) for entry in _tracebacks(tb)
+    )
     cached: Final = _stack_frames.get(key)
     if cached is not None:
         return "".join(cached[:limit])
@@ -91,7 +96,7 @@ def _rendered(links: Sequence[tuple[BaseException, str | None]]) -> Iterator[str
 def format_exception(error: BaseException) -> str:
     """``"".join(traceback.format_exception(error))``, with each stack's text formatted once per process."""
     links: Final = tuple(_chain(error))
-    if any(isinstance(link_error, _EXCEPTION_GROUP) for link_error, _ in links):
+    if hasattr(sys, "tracebacklimit") or any(isinstance(link_error, _EXCEPTION_GROUP) for link_error, _ in links):
         return "".join(traceback.format_exception(error))
     return "".join(_rendered(links))
 
