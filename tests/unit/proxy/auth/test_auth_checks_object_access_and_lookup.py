@@ -1223,7 +1223,7 @@ async def _stalled_jwt_key_mapping_read() -> object:
 @pytest.mark.parametrize(
     ("read", "function_name"),
     [
-        pytest.param(_stalled_key_read, "get_data", id="key"),
+        pytest.param(_stalled_key_read, "get_key_object", id="key"),
         pytest.param(_stalled_key_read_behind_get_key_object, "get_key_object", id="key-behind-get_key_object"),
         pytest.param(_stalled_team_read, "_get_team_db_check", id="team"),
         pytest.param(_stalled_user_read, "get_user_object", id="user"),

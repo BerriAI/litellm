@@ -225,4 +225,6 @@ async def _handle_logging_db_exception(
         )
     except Exception as hook_error:
         verbose_proxy_logger.debug("log_db_metrics: failure hook raised for %s: %s", func.__name__, hook_error)
+    if isinstance(e, DBLookupDeadlineExceeded):
+        e.mark_counted_as_db_failure()
     return True

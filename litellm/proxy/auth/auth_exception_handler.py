@@ -33,6 +33,7 @@ from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPExceptio
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.rust_bridge._rust import auth_database_unavailable_caller
 from litellm.types.services import ServiceTypes
@@ -229,12 +230,13 @@ class UserAPIKeyAuthExceptionHandler:
             and PrismaDBExceptionHandler.is_database_connection_error(e)
         ):
             # log this as a DB failure on prometheus
-            proxy_logging_obj.service_logging_obj.service_failure_hook(
-                service=ServiceTypes.DB,
-                call_type="get_key_object",
-                error=e,
-                duration=0.0,
-            )
+            if not (isinstance(e, DBLookupDeadlineExceeded) and e.counted_as_db_failure):
+                proxy_logging_obj.service_logging_obj.service_failure_hook(
+                    service=ServiceTypes.DB,
+                    call_type="get_key_object",
+                    error=e,
+                    duration=0.0,
+                )
 
             # Non-admin restricted token so a DB outage cannot escalate
             # an anonymous caller to proxy-admin privileges.

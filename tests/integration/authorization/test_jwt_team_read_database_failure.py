@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, LiteralString
@@ -230,10 +231,10 @@ def test_a_team_read_that_loses_its_connection_once_is_retried_and_served(gatewa
 def _timed_out_reads(proxy: OwnedProxy, function_name: str) -> float:
     scrape: Final = proxy.gateway.request("GET", "/metrics/")
     assert scrape.status_code == 200, scrape.text
+    samples: Final = chain.from_iterable(family.samples for family in text_string_to_metric_families(scrape.text))
     return sum(
         sample.value
-        for family in text_string_to_metric_families(scrape.text)
-        for sample in family.samples
+        for sample in samples
         if sample.name == "litellm_postgres_failed_requests_total"
         and sample.labels.get("function_name") == function_name
         and sample.labels.get("error_class") == "DBLookupDeadlineExceeded"
@@ -281,7 +282,7 @@ def test_team_and_key_reads_that_pass_the_lookup_deadline_are_counted_as_failed_
         with _locked(database_url, "LiteLLM_VerificationToken"):
             slow_key_read: Final = proxy.gateway.request("GET", "/v1/models", key=f"sk-{uuid.uuid4().hex}")
         assert slow_key_read.status_code == 503, slow_key_read.text
-        assert _timed_out_reads(proxy, "get_data") == 1
+        assert _timed_out_reads(proxy, "get_key_object") == 1
         assert _timed_out_reads(proxy, "_get_team_db_check") == 1
 
         _assert_served(_chat(proxy, private_key, model, slow_team))

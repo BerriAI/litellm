@@ -4569,7 +4569,7 @@ async def load_key_object(
     ``DBLookupDeadlineExceeded`` instead of parking it. ``check_db_only`` reads the writer and leaves the cache
     as it is.
     """
-    async with db_span("get_data", "combined_view"):
+    async with db_span("get_key_object", "LiteLLM_VerificationToken"):
         found: Final = await bounded_db_lookup(
             _fetch_key(
                 hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()
