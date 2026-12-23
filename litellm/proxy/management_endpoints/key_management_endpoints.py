@@ -309,6 +309,7 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
 _RepositoryModelT = TypeVar("_RepositoryModelT", bound=BaseModel)
+_KeyRowT = TypeVar("_KeyRowT")
 
 
 class _UserRowLike(Protocol):
@@ -8753,6 +8754,31 @@ def _validate_sort_params(
     ]
 
 
+async def _find_keys_owned_first(
+    table: TableActions[_KeyRowT],
+    *,
+    where: Mapping[str, object],
+    skip: int,
+    take: int,
+    order: Mapping[str, object] | Sequence[Mapping[str, object]] | None,
+    include: Mapping[str, object] | None = None,
+) -> Sequence[_KeyRowT]:
+    """Page keys sorted by owner, with NULL and empty ``user_id`` both counted as ownerless and placed last."""
+    owned_where: Final = {"AND": [where, {"user_id": {"not": ""}}]}  # SQL `<> ''` also drops NULL
+    owned: Final = await table.find_many(where=owned_where, skip=skip, take=take, order=order, include=include)
+    if len(owned) == take:
+        return owned
+    owned_count: Final = await table.count(where=owned_where)
+    ownerless: Final = await table.find_many(
+        where={"AND": [where, {"OR": [{"user_id": None}, {"user_id": ""}]}]},
+        skip=max(skip - owned_count, 0),
+        take=take - len(owned),
+        order={"token": "asc"},
+        include=include,
+    )
+    return (*owned, *ownerless)
+
+
 def _build_expires_where_clause(expires_filter: str, now: datetime) -> dict[str, object]:
     if expires_filter == "expired":
         return {"AND": [{"expires": {"not": None}}, {"expires": {"lt": now}}]}
@@ -9000,7 +9026,22 @@ async def list_key_helper(
     use_deleted_table: Final = status == "deleted"
 
     # Fetch keys with pagination
-    if use_deleted_table:
+    if sort_by == "user_id":
+        keys = (
+            await _find_keys_owned_first(
+                _deleted_verification_token_table(prisma_client), where=where, skip=skip, take=size, order=order_by
+            )
+            if use_deleted_table
+            else await _find_keys_owned_first(
+                VerificationTokenRepository(prisma_client).table,
+                where=where,
+                skip=skip,
+                take=size,
+                order=order_by,
+                include={"object_permission": True, "litellm_budget_table": True},
+            )
+        )
+    elif use_deleted_table:
         keys = await DeletedVerificationTokenRepository(prisma_client).table.find_many(
             where=where,
             skip=skip,
