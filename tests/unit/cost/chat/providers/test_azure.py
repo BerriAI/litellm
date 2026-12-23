@@ -2,6 +2,8 @@
 Test Azure OpenAI cost calculator — service_tier pricing.
 """
 
+from typing import Final
+
 import pytest
 
 import litellm
@@ -116,12 +118,12 @@ def _azure_flex_request_cost(deployment: str, served_model: str, call_type: str,
 def test_azure_flex_request_is_charged_the_flex_rate_of_its_deployment_row(
     deployment: str, served_model: str, call_type: str, prompt_tokens: int
 ):
-    row = litellm.model_cost[f"azure/{deployment}"]
-    long_context = "_above_272k_tokens" if prompt_tokens > 272000 else ""
-    input_rate = row[f"input_cost_per_token{long_context}_flex"]
-    output_rate = row[f"output_cost_per_token{long_context}_flex"]
+    row: Final = litellm.model_cost[f"azure/{deployment}"]
+    long_context: Final = "_above_272k_tokens" if prompt_tokens > 272000 else ""
+    input_rate: Final = row[f"input_cost_per_token{long_context}_flex"]
+    output_rate: Final = row[f"output_cost_per_token{long_context}_flex"]
 
-    cost = _azure_flex_request_cost(deployment, served_model, call_type, prompt_tokens)
+    cost: Final = _azure_flex_request_cost(deployment, served_model, call_type, prompt_tokens)
 
     assert input_rate < row[f"input_cost_per_token{long_context}"], f"{deployment} flex input rate is not a discount"
     assert cost == pytest.approx(prompt_tokens * input_rate + 100 * output_rate), (
