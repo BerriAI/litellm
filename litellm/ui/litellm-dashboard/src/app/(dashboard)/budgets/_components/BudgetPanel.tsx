@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import { toast } from "@/lib/toast";
 import { useBudgetList, useDeleteBudget, budgetItem } from "@/app/(dashboard)/hooks/budgets/useBudgets";
+import AppliedBudgetsMigrationCard from "./AppliedBudgetsMigrationCard";
 import BudgetModal from "./BudgetModal";
 import BudgetTable from "./BudgetTable";
 import EditBudgetModal from "./EditBudgetModal";
@@ -106,6 +107,9 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
           >
             <PageTabsTrigger value="budgets">{t("budgets.panel.tabs.budgets")}</PageTabsTrigger>
             <PageTabsTrigger value="examples">{t("budgets.panel.tabs.examples")}</PageTabsTrigger>
+            {canModify && (
+              <PageTabsTrigger value="applied-migration">{t("budgets.panel.tabs.appliedMigration")}</PageTabsTrigger>
+            )}
           </PageTabsBar>
         </PageHeaderControls>
       </PageHeader>
@@ -143,6 +147,11 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
           />
         </div>
       </TabsContent>
+      {canModify && (
+        <TabsContent value="applied-migration" className="min-h-0 flex-1 overflow-y-auto">
+          <AppliedBudgetsMigrationCard />
+        </TabsContent>
+      )}
       <TabsContent value="examples" className="min-h-0 flex-1 overflow-y-auto" keepMounted>
         <div className="pt-6">
           <p className="text-base text-muted-foreground">{t("budgets.panel.examples.intro")}</p>

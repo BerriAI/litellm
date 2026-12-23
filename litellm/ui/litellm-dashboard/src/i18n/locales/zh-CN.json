@@ -4253,7 +4253,8 @@
       "createButton": "创建预算",
       "tabs": {
         "budgets": "预算",
-        "examples": "示例"
+        "examples": "示例",
+        "appliedMigration": "应用预算"
       },
       "toast": {
         "deleted": "预算已删除。",
@@ -4401,6 +4402,54 @@
         "pending": "正在调用 API",
         "updated": "预算已更新",
         "error": "更新预算时出错：{{error}}"
+      }
+    },
+    "appliedMigration": {
+      "title": "应用预算",
+      "description": "应用预算把每个预算的限额保存在一条可复用的规则中，并把每个实体在该规则下的支出集中保存，适用于密钥、用户、团队以及其他所有带预算的实体。开启后会先复制限额，然后在后台迁移支出。整个过程中请求始终会被检查。",
+      "loading": "正在加载迁移状态...",
+      "loadFailed": "无法加载迁移状态。",
+      "modeLabel": "应用预算当前为",
+      "phaseLabel": "后台任务",
+      "mode": {
+        "off": "关闭",
+        "on": "开启",
+        "rolled_back": "已回滚"
+      },
+      "phase": {
+        "copying_limits": "正在复制限额",
+        "moving_spend": "正在迁移支出",
+        "copying_back": "正在把预算复制回去",
+        "done": "已完成"
+      },
+      "workersCaughtUp": "全部 {{live}} 个在线工作进程都已跟随此状态。",
+      "workersBehind": "{{live}} 个在线工作进程中有 {{behind}} 个尚未跟上。任务会等待它们后再进行下一步。",
+      "rollbackRunning": "回滚仍在把预算复制回去。完成后才能再次切换。",
+      "action": {
+        "on": "开启",
+        "rolled_back": "回滚",
+        "off": "关闭"
+      },
+      "confirm": {
+        "cancel": "取消",
+        "on": {
+          "title": "开启应用预算？",
+          "message": "代理会先复制所有限额，然后开始从应用预算读取和计费，并分小批迁移已有支出。你可以随时回滚。"
+        },
+        "rolled_back": {
+          "title": "回滚应用预算？",
+          "message": "代理会立即改回使用各实体上的预算列，并在后台把限额和支出复制回去。"
+        },
+        "off": {
+          "title": "关闭应用预算？",
+          "message": "回滚已完成。关闭后，代理将停止跟踪应用预算，直到你再次开启。"
+        }
+      },
+      "toast": {
+        "on": "应用预算正在开启。",
+        "rolled_back": "应用预算正在回滚。",
+        "off": "应用预算已关闭。",
+        "failed": "无法更改应用预算。"
       }
     }
   },

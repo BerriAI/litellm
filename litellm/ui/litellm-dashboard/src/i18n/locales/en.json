@@ -4551,7 +4551,8 @@
       "createButton": "Create Budget",
       "tabs": {
         "budgets": "Budgets",
-        "examples": "Examples"
+        "examples": "Examples",
+        "appliedMigration": "Applied budgets"
       },
       "toast": {
         "deleted": "Budget deleted.",
@@ -4699,6 +4700,54 @@
         "pending": "Making API Call",
         "updated": "Budget Updated",
         "error": "Error updating the budget: {{error}}"
+      }
+    },
+    "appliedMigration": {
+      "title": "Applied budgets",
+      "description": "Applied budgets keep each budget's limits in one reusable rule and each entity's spend against it in one place, for keys, users, teams, and every other budgeted entity. Turning them on copies limits first and then moves spend in the background. Requests keep being checked the whole time.",
+      "loading": "Loading the migration state...",
+      "loadFailed": "Could not load the migration state.",
+      "modeLabel": "Applied budgets are",
+      "phaseLabel": "Background job",
+      "mode": {
+        "off": "Off",
+        "on": "On",
+        "rolled_back": "Rolled back"
+      },
+      "phase": {
+        "copying_limits": "Copying limits",
+        "moving_spend": "Moving spend",
+        "copying_back": "Copying budgets back",
+        "done": "Done"
+      },
+      "workersCaughtUp": "All {{live}} live workers follow this state.",
+      "workersBehind": "{{behind}} of {{live}} live workers have not caught up yet. The job waits for them before its next step.",
+      "rollbackRunning": "The rollback is still copying budgets back. You can switch again once it is done.",
+      "action": {
+        "on": "Turn on",
+        "rolled_back": "Roll back",
+        "off": "Turn off"
+      },
+      "confirm": {
+        "cancel": "Cancel",
+        "on": {
+          "title": "Turn on applied budgets?",
+          "message": "The proxy copies every limit, then starts reading and charging applied budgets, and moves existing spend in small batches. You can roll back at any time."
+        },
+        "rolled_back": {
+          "title": "Roll back applied budgets?",
+          "message": "The proxy goes back to the budget columns on each entity at once, and copies limits and spend back in the background."
+        },
+        "off": {
+          "title": "Turn off applied budgets?",
+          "message": "The rollback is finished. Turning off stops the proxy from tracking applied budgets until you turn them on again."
+        }
+      },
+      "toast": {
+        "on": "Applied budgets are turning on.",
+        "rolled_back": "Applied budgets are rolling back.",
+        "off": "Applied budgets are off.",
+        "failed": "Could not change applied budgets."
       }
     }
   },
