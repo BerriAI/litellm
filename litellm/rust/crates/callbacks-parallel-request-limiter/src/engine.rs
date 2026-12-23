@@ -219,6 +219,15 @@ fn atomic_status(meta: &AtomicMeta, code: Code, limit: i64, count: i64) -> Statu
     }
 }
 
+/// What the parallel gauges learned in their Redis round trip, before any of it is logged or applied locally.
+enum GaugeTrip {
+    Over(Response),
+    LocalCount,
+    LocalAcquire,
+    Counted(Result<Vec<i64>, Failure>),
+    Acquired(Result<AcquireReply, Failure>),
+}
+
 impl Engine {
     pub fn new(store: Arc<RateLimits>, settings: Settings, now: Now) -> Self {
         Self {
@@ -462,7 +471,7 @@ impl Engine {
                 let (states, gauge) = if checks_gauges {
                     let (states, gauge) = join(
                         self.read_without_incrementing(&counters, ctx),
-                        self.check_gauges(&gauges, &slot_id, true, ctx),
+                        self.gauge_trip(&gauges, &slot_id, true),
                     )
                     .await;
                     (states, Some(gauge))
@@ -475,7 +484,7 @@ impl Engine {
                 let states = if checks_gauges {
                     let (states, gauge) = join(
                         self.sliding_window_redis(&counters, now_int, ctx),
-                        self.check_gauges(&gauges, &slot_id, false, ctx),
+                        self.gauge_trip(&gauges, &slot_id, false),
                     )
                     .await;
                     same_trip_gauge = Some(gauge);
@@ -486,7 +495,7 @@ impl Engine {
                 let states = match states {
                     Ok(states) => states,
                     Err(unverifiable) => {
-                        self.release_same_trip_slot(same_trip_gauge.as_ref(), &gauges, &slot_id)
+                        self.release_same_trip_slot(same_trip_gauge, &gauges, &slot_id)
                             .await;
                         return Err(unverifiable);
                     }
@@ -516,7 +525,7 @@ impl Engine {
             windowed = Self::over_limit_list(&counters, &states, &metas, read_only);
             if windowed.is_over() {
                 if !read_only {
-                    self.release_same_trip_slot(same_trip_gauge.as_ref(), &gauges, &slot_id)
+                    self.release_same_trip_slot(same_trip_gauge, &gauges, &slot_id)
                         .await;
                 }
                 return Ok(windowed);
@@ -526,7 +535,7 @@ impl Engine {
             return Ok(windowed);
         }
         let gauge = match same_trip_gauge {
-            Some(gauge) => gauge?,
+            Some(trip) => self.settle_gauges(&gauges, &slot_id, trip, ctx)?,
             None => self.check_gauges(&gauges, &slot_id, read_only, ctx).await?,
         };
         let mut statuses = windowed.statuses;
@@ -540,13 +549,11 @@ impl Engine {
 
     async fn release_same_trip_slot(
         &self,
-        gauge: Option<&Result<Response, Unverifiable>>,
+        trip: Option<GaugeTrip>,
         gauges: &[GaugeSpec],
         slot_id: &str,
     ) {
-        if let Some(Ok(acquired)) = gauge
-            && !acquired.is_over()
-        {
+        if let Some(GaugeTrip::Acquired(Ok(AcquireReply::Acquired(_)))) = trip {
             self.release_slots(&SlotAcquisition {
                 slot_id: slot_id.to_owned(),
                 gauges: gauges.iter().map(|gauge| gauge.scope.clone()).collect(),
@@ -833,68 +840,48 @@ impl Engine {
         read_only: bool,
         ctx: Ctx<'_>,
     ) -> Result<Response, Unverifiable> {
+        let trip = self.gauge_trip(gauges, slot_id, read_only).await;
+        self.settle_gauges(gauges, slot_id, trip, ctx)
+    }
+
+    async fn gauge_trip(&self, gauges: &[GaugeSpec], slot_id: &str, read_only: bool) -> GaugeTrip {
         let scopes: Vec<Scope> = gauges.iter().map(|gauge| gauge.scope.clone()).collect();
         let slot_ttl = Duration::from_secs(SLOT_TTL_SECONDS as u64);
         if read_only {
-            let counts = if self.store.has_redis() {
-                let reply = match self.store.parallel_count(RedisSend::Now, &scopes, slot_ttl) {
+            if !self.store.has_redis() {
+                return GaugeTrip::LocalCount;
+            }
+            return GaugeTrip::Counted(
+                match self.store.parallel_count(RedisSend::Now, &scopes, slot_ttl) {
                     Some(pending) => self
                         .run_with_call_tag("parallel_count_script", pending)
                         .await
                         .map_err(Failure::from),
                     None => Err(Failure::no_redis()),
-                };
-                match reply {
-                    Ok(values) => values.into_iter().map(|value| value.max(0)).collect(),
-                    Err(error) => {
-                        self.unverifiable(ctx.policy, "parallel_count_script", &error)?;
-                        tracing::warn!("parallel_count_script failed, using local mirror: {error}");
-                        self.local_gauge_counts(&scopes)
-                    }
-                }
-            } else {
-                self.local_gauge_counts(&scopes)
-            };
-            let mut overall = Code::Ok;
-            let statuses = gauges
-                .iter()
-                .zip(counts)
-                .map(|(gauge, in_flight)| {
-                    let code = if in_flight >= gauge.limit {
-                        Code::OverLimit
-                    } else {
-                        Code::Ok
-                    };
-                    if code == Code::OverLimit {
-                        overall = Code::OverLimit;
-                    }
-                    gauge_status(gauge, in_flight, code)
-                })
-                .collect();
-            return Ok(Response {
-                overall,
-                statuses,
-                windows: None,
-            });
+                },
+            );
         }
         for (gauge, in_flight) in gauges.iter().zip(self.local_gauge_counts(&scopes)) {
             if in_flight >= gauge.limit {
-                return Ok(Response::over(gauge_status(
+                return GaugeTrip::Over(Response::over(gauge_status(
                     gauge,
                     in_flight,
                     Code::OverLimit,
                 )));
             }
         }
-        if self.store.has_redis() {
-            let specs: Vec<Gauge> = gauges
-                .iter()
-                .map(|gauge| Gauge {
-                    scope: gauge.scope.clone(),
-                    limit: gauge.limit,
-                })
-                .collect();
-            let reply = match self
+        if !self.store.has_redis() {
+            return GaugeTrip::LocalAcquire;
+        }
+        let specs: Vec<Gauge> = gauges
+            .iter()
+            .map(|gauge| Gauge {
+                scope: gauge.scope.clone(),
+                limit: gauge.limit,
+            })
+            .collect();
+        GaugeTrip::Acquired(
+            match self
                 .store
                 .parallel_acquire(RedisSend::Now, &specs, slot_ttl, slot_id)
             {
@@ -903,44 +890,93 @@ impl Engine {
                     .await
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
-            };
-            return match reply {
-                Err(error) => {
-                    self.unverifiable(ctx.policy, "parallel_acquire_script", &error)?;
-                    tracing::warn!(
-                        "parallel_acquire_script failed, falling back to in-memory gauge: {error}"
-                    );
-                    let now = self.now();
-                    let _guard = self.store.memory_guard();
-                    Ok(self.acquire_in_memory(gauges, slot_id, now))
-                }
-                Ok(AcquireReply::OverLimit {
-                    index, in_flight, ..
-                }) => Ok(Response::over(gauge_status(
+            },
+        )
+    }
+
+    fn settle_gauges(
+        &self,
+        gauges: &[GaugeSpec],
+        slot_id: &str,
+        trip: GaugeTrip,
+        ctx: Ctx<'_>,
+    ) -> Result<Response, Unverifiable> {
+        let slot_ttl = Duration::from_secs(SLOT_TTL_SECONDS as u64);
+        let local_counts = || {
+            let scopes: Vec<Scope> = gauges.iter().map(|gauge| gauge.scope.clone()).collect();
+            self.local_gauge_counts(&scopes)
+        };
+        let counts = match trip {
+            GaugeTrip::Over(over) => return Ok(over),
+            GaugeTrip::LocalAcquire => {
+                let now = self.now();
+                let _guard = self.store.memory_guard();
+                return Ok(self.acquire_in_memory(gauges, slot_id, now));
+            }
+            GaugeTrip::Acquired(Err(error)) => {
+                self.unverifiable(ctx.policy, "parallel_acquire_script", &error)?;
+                tracing::warn!(
+                    "parallel_acquire_script failed, falling back to in-memory gauge: {error}"
+                );
+                let now = self.now();
+                let _guard = self.store.memory_guard();
+                return Ok(self.acquire_in_memory(gauges, slot_id, now));
+            }
+            GaugeTrip::Acquired(Ok(AcquireReply::OverLimit {
+                index, in_flight, ..
+            })) => {
+                return Ok(Response::over(gauge_status(
                     &gauges[index],
                     in_flight,
                     Code::OverLimit,
-                ))),
-                Ok(AcquireReply::Acquired(counts)) => {
-                    let statuses = gauges
-                        .iter()
-                        .zip(counts)
-                        .map(|(gauge, in_flight)| {
-                            self.set_local(
-                                Entry::Gauge(gauge.scope.clone()),
-                                Local::Number(Number::Int(in_flight)),
-                                Some(slot_ttl),
-                            );
-                            gauge_status(gauge, in_flight, Code::Ok)
-                        })
-                        .collect();
-                    Ok(Response::ok(statuses))
+                )));
+            }
+            GaugeTrip::Acquired(Ok(AcquireReply::Acquired(counts))) => {
+                let statuses = gauges
+                    .iter()
+                    .zip(counts)
+                    .map(|(gauge, in_flight)| {
+                        self.set_local(
+                            Entry::Gauge(gauge.scope.clone()),
+                            Local::Number(Number::Int(in_flight)),
+                            Some(slot_ttl),
+                        );
+                        gauge_status(gauge, in_flight, Code::Ok)
+                    })
+                    .collect();
+                return Ok(Response::ok(statuses));
+            }
+            GaugeTrip::LocalCount => local_counts(),
+            GaugeTrip::Counted(Ok(values)) => {
+                values.into_iter().map(|value| value.max(0)).collect()
+            }
+            GaugeTrip::Counted(Err(error)) => {
+                self.unverifiable(ctx.policy, "parallel_count_script", &error)?;
+                tracing::warn!("parallel_count_script failed, using local mirror: {error}");
+                local_counts()
+            }
+        };
+        let mut overall = Code::Ok;
+        let statuses = gauges
+            .iter()
+            .zip(counts)
+            .map(|(gauge, in_flight)| {
+                let code = if in_flight >= gauge.limit {
+                    Code::OverLimit
+                } else {
+                    Code::Ok
+                };
+                if code == Code::OverLimit {
+                    overall = Code::OverLimit;
                 }
-            };
-        }
-        let now = self.now();
-        let _guard = self.store.memory_guard();
-        Ok(self.acquire_in_memory(gauges, slot_id, now))
+                gauge_status(gauge, in_flight, code)
+            })
+            .collect();
+        Ok(Response {
+            overall,
+            statuses,
+            windows: None,
+        })
     }
 
     fn acquire_in_memory(&self, gauges: &[GaugeSpec], slot_id: &str, now: f64) -> Response {
