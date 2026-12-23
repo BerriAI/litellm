@@ -40,7 +40,7 @@ from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import (
     GenericGuardrailAPI,
 )
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api.generic_guardrail_api import (
-    _HEADER_PRESENT_PLACEHOLDER,
+    HEADER_PRESENT_PLACEHOLDER,
     _sanitize_inbound_headers,  # pyright: ignore[reportPrivateUsage]  # the sanitizer is the unit under test
 )
 from litellm.litellm_core_utils.prompt_templates.factory import _bedrock_converse_messages_pt
@@ -309,7 +309,7 @@ class TestExtraHeadersForwarding:
         assert request_headers.get("x-my-header") == "my-value"
         assert request_headers.get("x-request-id") == "req-123"
         # Headers not in allowlist are sent as placeholder
-        assert request_headers.get("x-private") == _HEADER_PRESENT_PLACEHOLDER
+        assert request_headers.get("x-private") == HEADER_PRESENT_PLACEHOLDER
 
     @pytest.mark.asyncio
     async def test_without_extra_headers_custom_header_value_not_forwarded(self):
@@ -344,7 +344,7 @@ class TestExtraHeadersForwarding:
         request_headers = json_payload.get("request_headers") or {}
 
         # x-custom-auth is not in default allowlist nor extra_headers, so value is not forwarded
-        assert request_headers.get("x-custom-auth") == _HEADER_PRESENT_PLACEHOLDER
+        assert request_headers.get("x-custom-auth") == HEADER_PRESENT_PLACEHOLDER
 
 
 class TestMetadataExtraction:
@@ -547,9 +547,9 @@ class TestMetadataExtraction:
             assert req_headers.get("User-Agent") == "OpenAI/Python 2.17.0"
 
             # Not on allowlist: key present, value is placeholder only
-            assert req_headers.get("Authorization") == _HEADER_PRESENT_PLACEHOLDER
-            assert req_headers.get("Cookie") == _HEADER_PRESENT_PLACEHOLDER
-            assert req_headers.get("X-Request-Id") == _HEADER_PRESENT_PLACEHOLDER
+            assert req_headers.get("Authorization") == HEADER_PRESENT_PLACEHOLDER
+            assert req_headers.get("Cookie") == HEADER_PRESENT_PLACEHOLDER
+            assert req_headers.get("X-Request-Id") == HEADER_PRESENT_PLACEHOLDER
 
     def test_inbound_hop_by_hop_headers_are_not_forwarded(self):
         sanitized: Final = _sanitize_inbound_headers(
@@ -566,7 +566,7 @@ class TestMetadataExtraction:
             }
         )
 
-        assert sanitized == {"User-Agent": "OpenAI/Python 2.17.0", "X-Request-Id": _HEADER_PRESENT_PLACEHOLDER}
+        assert sanitized == {"User-Agent": "OpenAI/Python 2.17.0", "X-Request-Id": HEADER_PRESENT_PLACEHOLDER}
 
     def test_connection_cannot_drop_the_headers_the_gateway_always_forwards(self):
         sanitized: Final = _sanitize_inbound_headers(
@@ -583,8 +583,8 @@ class TestMetadataExtraction:
         assert sanitized == {
             "Content-Type": "application/json",
             "Host": "proxy.example",
-            "X-Forwarded-For": _HEADER_PRESENT_PLACEHOLDER,
-            "Cookie": _HEADER_PRESENT_PLACEHOLDER,
+            "X-Forwarded-For": HEADER_PRESENT_PLACEHOLDER,
+            "Cookie": HEADER_PRESENT_PLACEHOLDER,
         }
 
 
