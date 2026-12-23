@@ -300,7 +300,7 @@ async def test_async_empty_content_yields_the_role_then_a_separate_finish_frame(
 
 @pytest.mark.asyncio
 async def test_async_tool_calls_arrive_once_after_the_last_content_slice():
-    payload = _async_payload(content="I'll look that up for you")
+    payload = _async_payload(content="I'll look that up for you now, give me one second please")
     payload["choices"][0]["message"]["tool_calls"] = [
         {
             "id": "call_1",
@@ -461,7 +461,7 @@ def test_sync_annotations_arrive_once_with_the_last_content_slice():
                 "index": 0,
                 "message": {
                     "role": "assistant",
-                    "content": "cached content slices here",
+                    "content": "cached content slices here span more than one replayed frame now",
                     "annotations": annotations,
                 },
                 "finish_reason": "stop",

@@ -204,12 +204,12 @@ def convert_tool_call_to_json_mode(
 # Each match is any leading whitespace plus a non-whitespace run plus any
 # trailing whitespace, so concatenating the matches losslessly reconstructs
 # the original string (including content that starts with whitespace).
-_REPLAY_CONTENT_SLICE_RE: Final = re.compile(r"\s*\S+\s*", re.UNICODE)
+_REPLAY_CONTENT_SLICE_RE: Final = re.compile(r"(?:\s*\S+\s*){1,8}", re.UNICODE)
 
 
 def _split_assembled_content_for_replay(content: str | None) -> list[str]:
     """
-    Slice an assembled cached completion's ``content`` into word-shaped pieces
+    Slice an assembled cached completion's ``content`` into pieces of up to eight words
     for cadence-preserving streaming replay. The split is lossless:
     ``"".join(_split_assembled_content_for_replay(s)) == s`` for every
     non-empty ``s``. Returns ``[]`` for ``None`` / empty / all-whitespace
