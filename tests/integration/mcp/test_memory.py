@@ -154,6 +154,8 @@ def signed_gateway(
             ],
             "user_id_jwt_field": "sub",
             "team_id_jwt_field": "team",
+            "user_id_upsert": True,
+            "fallback_to_db_teams": True,
             "agent_id_jwt_field": "agent",
             "team_allowed_routes": ["mcp_routes", "/v1/memory", "/v1/memory/*"],
         }
