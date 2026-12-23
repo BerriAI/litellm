@@ -37,6 +37,7 @@ EXCLUDED_ROLLOUT_FLAGS = {
     "LITELLM_DISABLE_DESTRUCTIVE_MIGRATIONS",
     "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS",
     "LITELLM_ENABLE_ROLES",
+    "LITELLM_FORK_UVICORN_WORKERS",
 }
 
 # Internal infrastructure tuning parameters for streaming/queue management
