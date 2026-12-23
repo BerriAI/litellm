@@ -10,7 +10,7 @@ import litellm
 from litellm.cost.chat.providers.azure import cost_per_token
 from litellm.cost.entry import response_cost_calculator
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
-from litellm.types.utils import ModelResponse, Usage
+from litellm.types.utils import CacheCreationTokenDetails, ModelResponse, PromptTokensDetailsWrapper, Usage
 
 
 # Register a test model with tier-specific pricing
@@ -128,4 +128,51 @@ def test_azure_flex_request_is_charged_the_flex_rate_of_its_deployment_row(
     assert input_rate < row[f"input_cost_per_token{long_context}"], f"{deployment} flex input rate is not a discount"
     assert cost == pytest.approx(prompt_tokens * input_rate + 100 * output_rate), (
         f"{deployment} {call_type} flex request with {prompt_tokens} prompt tokens was not charged the flex rate"
+    )
+
+
+AZURE_GPT_6_FLEX_ROWS = [
+    "azure/gpt-6-astra",
+    "azure/gpt-6.2-astra",
+    "azure/gpt-6.2-sol",
+    "azure_ai/gpt-6-astra",
+    "azure_ai/gpt-6.2-astra",
+    "azure_ai/gpt-6.2-sol",
+]
+
+
+@pytest.mark.parametrize("model", AZURE_GPT_6_FLEX_ROWS)
+@pytest.mark.parametrize("prompt_tokens", [1_000, 300_000])
+def test_flex_request_on_azure_gpt_6_row_costs_less_than_standard(model: str, prompt_tokens: int):
+    usage = Usage(prompt_tokens=prompt_tokens, completion_tokens=100, total_tokens=prompt_tokens + 100)
+
+    standard = litellm.cost_per_token(model=model, usage_object=usage)
+    flex = litellm.cost_per_token(model=model, usage_object=usage, service_tier="flex")
+
+    assert flex[0] < standard[0], f"{model} bills Flex input at the Standard rate"
+    assert flex[1] < standard[1], f"{model} bills Flex output at the Standard rate"
+
+
+@pytest.mark.parametrize("model", AZURE_GPT_6_FLEX_ROWS)
+@pytest.mark.parametrize("prompt_tokens", [10_000, 300_000])
+@pytest.mark.parametrize("service_tier", [None, "flex"])
+def test_12_hour_cache_write_on_azure_gpt_6_row_costs_more_than_default_ttl_write(
+    model: str, prompt_tokens: int, service_tier: str | None
+):
+    def prompt_cost(write_details: CacheCreationTokenDetails) -> float:
+        usage = Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            total_tokens=prompt_tokens,
+            prompt_tokens_details=PromptTokensDetailsWrapper(
+                cache_creation_tokens=5_000, cache_creation_token_details=write_details
+            ),
+        )
+        return litellm.cost_per_token(model=model, usage_object=usage, service_tier=service_tier)[0]
+
+    default_ttl = prompt_cost(CacheCreationTokenDetails(ephemeral_30m_input_tokens=5_000))
+    twelve_hour = prompt_cost(CacheCreationTokenDetails(ephemeral_12h_input_tokens=5_000))
+
+    assert twelve_hour > default_ttl, (
+        f"{model} bills a 12 hour cache write at the default TTL write rate on tier {service_tier}"
     )
