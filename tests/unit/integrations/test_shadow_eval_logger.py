@@ -477,6 +477,20 @@ class TestSurfaceNormalization:
         assert "stream" not in shadow_call
         assert shadow_call["metadata"][INTERNAL_CALL_ORIGIN_METADATA_KEY] == SHADOW_EVAL_ROUTER_CALL_ORIGIN
 
+    @pytest.mark.parametrize("service_tier", ["auto", "standard_only"])
+    async def test_anthropic_arm_does_not_replay_client_service_tier_to_shadow_model(self, service_tier: str):
+        hook_kwargs = _success_kwargs(call_type="anthropic_messages")
+        hook_kwargs["messages"] = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+        hook_kwargs["litellm_params"]["proxy_server_request"] = {
+            "body": {"model": "claude-x", "messages": [], "max_tokens": 100, "service_tier": service_tier}
+        }
+
+        _, router = await self._drive(hook_kwargs, RESPONSE)
+
+        shadow_call = router.acompletion.call_args_list[0].kwargs
+        assert "service_tier" not in shadow_call, shadow_call
+        assert shadow_call["max_tokens"] == 100
+
     @pytest.mark.parametrize(
         ("thinking", "forwards_effort"),
         [

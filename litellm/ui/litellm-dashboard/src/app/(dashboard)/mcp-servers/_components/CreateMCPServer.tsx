@@ -31,6 +31,7 @@ import {
   CLEARED_ON_INVALIDATION,
   isHeldOAuthTokenStale,
   preservedAdminCredentials,
+  preservedFormCredentials,
   preservedDeclaredAppCredentials,
 } from "@/components/mcp_tools/types";
 import {
@@ -102,6 +103,16 @@ const payloadErrorMessage = (result: Exclude<BuildCreatePayloadResult, { kind: "
     case "invalid_token_validation_json":
       return t("mcpServers.createMcpServer.payloadErrors.invalidTokenValidationJson");
   }
+};
+
+/** What the catalog entry says the vendor needs stored, the same as adding the server by name stores. */
+const storedForVendor = ({ oauth_client: client, upstream_resource }: DiscoverableMCPServer) => {
+  const settings = {
+    token_endpoint_auth_method: client?.token_endpoint_auth_method,
+    upstream_resource,
+    scopes: client?.scopes,
+  };
+  return Object.values(settings).some((value) => value?.length) ? settings : undefined;
 };
 
 const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
@@ -271,7 +282,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
 
       const current = (allFieldsValue(form).credentials as Record<string, unknown> | undefined) ?? {};
       const nextCredentials = {
-        ...(preservedAdminCredentials(current) ?? {}),
+        ...(preservedFormCredentials(current) ?? {}),
         ...(current.scopes !== undefined && { scopes: current.scopes }),
         access_token: token.access_token,
         ...(token.refresh_token && { refresh_token: token.refresh_token }),
@@ -306,7 +317,7 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     // Capture the admin-typed app before resetFields destroys it, then re-apply it: the app is
     // upstream-scoped config, not minted material, so it survives every invalidation (the token is
     // what gets discarded). Token-shaped keys are excluded by the helper's key filter.
-    const keptAdminCredentials = preservedAdminCredentials(allFieldsValue(form).credentials);
+    const keptAdminCredentials = preservedFormCredentials(allFieldsValue(form).credentials);
     resetFields(form, [...CLEARED_ON_INVALIDATION]);
     if (keptAdminCredentials) {
       setFieldsValue(form, { credentials: keptAdminCredentials });
@@ -409,6 +420,8 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     } else {
       if (prefillData.url) prefillValues.url = prefillData.url;
       prefillValues.auth_type = prefillData.auth_type || null;
+      const vendorSettings = storedForVendor(prefillData);
+      if (vendorSettings) prefillValues.credentials = vendorSettings;
     }
 
     setFieldsValue(form, prefillValues);
