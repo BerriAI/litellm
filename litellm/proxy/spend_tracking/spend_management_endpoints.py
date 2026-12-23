@@ -433,7 +433,7 @@ ORDER BY 1
 def _sum_spend_by(
     rows: Sequence[Mapping[str, object]], column: Literal["api_key", "user", "model"]
 ) -> Mapping[object, float]:
-    spends: Final[dict[object, list[float]]] = {}
+    spends: Final[dict[object, list[float]]] = {}  # mutable-ok: built and summed here, never handed out
     for row in rows:
         spends.setdefault(row[column], []).append(float_of(row["spend"]))
     return {key: sum(values) for key, values in spends.items()}
