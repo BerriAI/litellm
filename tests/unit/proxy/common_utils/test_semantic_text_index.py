@@ -1,13 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import pytest
 
 import litellm
-from litellm.proxy.common_utils.semantic_text_index import EmbeddingFailed, SemanticTextIndex, Vector
+from litellm.caching.caching import DualCache
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.semantic_text_index import (
+    EmbeddingFailed,
+    SemanticTextIndex,
+    Vector,
+    router_embedder,
+)
+from litellm.proxy.utils import ProxyLogging
+from litellm.router import Router
 
 QUERY: Final = "weather query"
 TEXTS: Final = (
@@ -208,3 +219,101 @@ class TestSemanticTextIndex:
         assert scores[1] is None
         assert (QUERY, "cached text", "OVERSIZED text") in embedder.calls
         assert ("OVERSIZED text",) in embedder.calls
+
+
+class RequestTagRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.request_tags: list[Sequence[str]] = []  # mutable-ok: test spy recording logged tags
+
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, Mapping[str, Sequence[str]]],
+        response_obj: object,
+        start_time: object,
+        end_time: object,
+    ) -> None:
+        self.request_tags.append(kwargs["standard_logging_object"]["request_tags"])
+
+
+def embedding_router(
+    deployments: Mapping[str, tuple[float, Sequence[str]]],
+    *,
+    tag_routing_prefix: str = "",
+    allow_fail_open: bool = False,
+) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "placeholder",
+                    "mock_response": [value],
+                    "tags": list(tags),
+                },
+                "model_info": {"id": name, "allow_fail_open": allow_fail_open},
+            }
+            for name, (value, tags) in deployments.items()
+        ],
+        enable_tag_filtering=True,
+        tag_routing_prefix=tag_routing_prefix,
+        num_retries=0,
+    )
+
+
+async def embed_note(router: Router, caller: UserAPIKeyAuth) -> Sequence[Vector]:
+    return await router_embedder(router, "embed", caller, ProxyLogging(user_api_key_cache=DualCache()))(("note",))
+
+
+@pytest.mark.parametrize("owner", ("metadata", "team_metadata", "project_metadata"))
+@pytest.mark.asyncio
+async def test_plain_policy_tags_are_logged_without_blocking_internal_embeddings(
+    monkeypatch: pytest.MonkeyPatch, owner: str
+) -> None:
+    recorder: Final = RequestTagRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    router: Final = embedding_router({"internal": (0.5, ("internal",))})
+
+    vectors: Final = await embed_note(router, UserAPIKeyAuth.model_validate({owner: {"tags": ["prod"]}}))
+    await asyncio.sleep(0)
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert vectors == ((0.5,),)
+    assert len(recorder.request_tags) == 1
+    assert "prod" in recorder.request_tags[0]
+
+
+@pytest.mark.parametrize("owner", ("metadata", "team_metadata", "project_metadata"))
+@pytest.mark.parametrize(
+    ("policy_tags", "prefix"),
+    (
+        (("&region:eu",), ""),
+        (("!region:us",), ""),
+        (("prod", "&region:eu"), ""),
+        (("&region:eu",), "route:"),
+        (("route:&region:eu",), "route:"),
+    ),
+)
+@pytest.mark.asyncio
+async def test_mandatory_policy_tags_pick_the_internal_embedding_deployment(
+    owner: str, policy_tags: Sequence[str], prefix: str
+) -> None:
+    router: Final = embedding_router(
+        {"us": (0.1, ("default", "region:us")), "eu": (0.2, ("default", "region:eu"))}, tag_routing_prefix=prefix
+    )
+    caller: Final = UserAPIKeyAuth.model_validate({owner: {"tags": list(policy_tags)}})
+
+    assert {await embed_note(router, caller) for _ in range(12)} == {((0.2,),)}
+
+
+@pytest.mark.parametrize("allow_fail_open", (False, True))
+@pytest.mark.parametrize("policy_tag", ("&region:eu", "!region:us"))
+@pytest.mark.asyncio
+async def test_internal_embeddings_refuse_when_no_deployment_meets_a_mandatory_policy_tag(
+    policy_tag: str, allow_fail_open: bool
+) -> None:
+    router: Final = embedding_router({"us": (0.1, ("default", "region:us"))}, allow_fail_open=allow_fail_open)
+
+    with pytest.raises(ValueError, match="tags configuration"):
+        await embed_note(router, UserAPIKeyAuth(metadata={"tags": [policy_tag]}))

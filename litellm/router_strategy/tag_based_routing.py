@@ -761,6 +761,11 @@ def _tags_in_metadata(metadata: object, key: str = "tags") -> list[str]:
     return [tag for tag in typed_tags if isinstance(tag, str)]
 
 
+def mandatory_routing_tags(metadata: Mapping[str, object], routing_prefix: str) -> tuple[str, ...]:
+    """The request's "&tag" and "!tag" constraints, without the plain tags that only express a preference."""
+    return tuple(tag for tag in _tags_in_metadata(metadata) if tag.removeprefix(routing_prefix).startswith(("&", "!")))
+
+
 def get_tags_from_request_kwargs(
     request_kwargs: Mapping[str, object] | None = None,
     metadata_variable_name: str | None = None,
