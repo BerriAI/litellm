@@ -339,6 +339,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         && is_anthropic_missing_leading_thinking_error(error_text))
         || (final_retry
             && rejected_thinking
+            && thinking_stripped_by_an_earlier_retry
             && raw_final_turn_opens_with_claude_thinking(request_body.get("messages")));
     let mut body = if turns_thinking_off {
         reasons.push(RetryReason::ThinkingSignature);
@@ -350,7 +351,7 @@ pub fn transform_anthropic_messages_request_on_http_error(
         strip_invalid_thinking_blocks_from_anthropic_messages_request(
             request_body,
             error_text,
-            final_retry || thinking_stripped_by_an_earlier_retry,
+            thinking_stripped_by_an_earlier_retry,
         )
     } else {
         request_body
@@ -2635,10 +2636,6 @@ mod tests {
                 let expected = if stripped {
                     let body = if error_text.contains("must start with a thinking block") {
                         table["fully_stripped_request"].clone()
-                    } else if final_retry {
-                        let mut stripped = table["fully_stripped_request"].clone();
-                        stripped["thinking"] = case["thinking"].clone();
-                        stripped
                     } else {
                         let mut stripped = table["stripped_request"].clone();
                         stripped["thinking"] = case["thinking"].clone();
@@ -2775,15 +2772,16 @@ mod tests {
         assert_eq!(mismatched, Vec::<&str>::new());
     }
 
-    fn thinking_then_tool_turn(thinking: bool) -> Value {
-        let opened = |signature: &str, rest: Value| -> Value {
-            let opener = thinking
+    fn thinking_then_tool_turn(first: bool, second: bool) -> Value {
+        let opened = |signature: &str, kept: bool, rest: Value| -> Value {
+            let opener = kept
                 .then(|| json!({"type": "thinking", "thinking": "plan", "signature": signature}));
             Value::Array(opener.into_iter().chain([rest]).collect())
         };
-        let greeting = opened("first", json!({"type": "text", "text": "Hi!"}));
+        let greeting = opened("first", first, json!({"type": "text", "text": "Hi!"}));
         let tool_call = opened(
             "second",
+            second,
             json!({"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}),
         );
         json!([
@@ -2796,16 +2794,23 @@ mod tests {
     }
 
     #[rstest]
-    #[case::the_final_retry_turns_thinking_off(true, false, None)]
-    #[case::a_later_retry_keeps_it(false, true, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
-    fn a_retry_that_clears_the_thinking_opening_the_tool_turn_turns_thinking_off_only_when_it_is_the_last(
+    #[case::the_final_retry_after_a_strip_turns_thinking_off(true, true, false, None)]
+    #[case::an_earlier_retry_keeps_it(false, true, false, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
+    #[case::the_first_strip_stays_targeted_on_the_final_retry(
+        true,
+        false,
+        true,
+        Some(json!({"type": "enabled", "budget_tokens": 2048}))
+    )]
+    fn only_a_second_thinking_retry_clears_every_block_and_only_the_final_one_turns_thinking_off(
         #[case] final_retry: bool,
         #[case] thinking_stripped_by_an_earlier_retry: bool,
+        #[case] kept_second: bool,
         #[case] thinking_after: Option<Value>,
     ) {
         let body = json!({
             "thinking": {"type": "enabled", "budget_tokens": 2048},
-            "messages": thinking_then_tool_turn(true),
+            "messages": thinking_then_tool_turn(true, true),
         });
 
         let retried = transform_anthropic_messages_request_on_http_error(
@@ -2821,7 +2826,7 @@ mod tests {
                 retried.body["messages"].clone(),
                 retried.body.get("thinking").cloned()
             ),
-            (thinking_then_tool_turn(false), thinking_after)
+            (thinking_then_tool_turn(false, kept_second), thinking_after)
         );
     }
 }

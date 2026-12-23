@@ -9789,3 +9789,78 @@ def test_snapshot_original_request_before_retry_survives_uncopyable_messages() -
 
     assert mixed_logging_obj.model_call_details["messages"] == [{"role": "user", "content": "hi"}]
     assert mixed_logging_obj.model_call_details["additional_args"]["complete_input_dict"] is mixed_body
+
+
+@pytest.mark.asyncio
+async def test_a_binding_mismatch_retry_after_a_strip_is_recorded_as_a_thinking_strip() -> None:
+    from datetime import datetime as _datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+
+    def answered(signature: str) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": f"Question {signature}"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": signature},
+                    {"type": "text", "text": "answer"},
+                ],
+            },
+        ]
+
+    body: Final[dict[str, object]] = {
+        "model": "claude-fable-5-2",
+        "max_tokens": 1024,
+        "thinking": {"type": "adaptive"},
+        "messages": [*answered("a"), *answered("b"), {"role": "user", "content": "continue"}],
+    }
+    logging_obj: Final = Logging(
+        model="claude-fable-5-2",
+        messages=body["messages"],
+        stream=False,
+        call_type="anthropic_messages",
+        start_time=_datetime(2026, 1, 1),
+        litellm_call_id="binding-retry-test",
+        function_id="binding-retry-test",
+    )
+    logging_obj.model_call_details.update(body)
+    url: Final = "https://api.anthropic.com/v1/messages"
+    req: Final = httpx.Request("POST", url)
+
+    def rejection(message: str) -> httpx.Response:
+        return httpx.Response(
+            400, request=req, json={"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+        )
+
+    http_client: Final = Mock()
+    http_client.post = AsyncMock(
+        side_effect=[
+            rejection("messages.1.content.0: Invalid `signature` in `thinking` block"),
+            rejection(
+                "messages.3.content.0: Invalid `signature` in `thinking` block. "
+                "The block is bound to a different conversation."
+            ),
+            httpx.Response(200, request=req, json={"id": "msg_1", "type": "message", "content": []}),
+        ]
+    )
+
+    await BaseLLMHTTPHandler()._async_post_anthropic_messages_with_http_error_retry(
+        async_httpx_client=http_client,
+        request_url=url,
+        headers={"x-api-key": "<API_KEY>"},
+        signed_json_body=None,
+        request_body=body,
+        stream=False,
+        logging_obj=logging_obj,
+        provider_config=AnthropicMessagesConfig(),
+        litellm_params=GenericLiteLLMParams(),
+        api_key="<API_KEY>",
+        model="claude-fable-5-2",
+    )
+
+    assert [record["trigger"] for record in logging_obj.model_call_details["recovered_provider_errors"]] == [
+        "thinking_strip",
+        "thinking_strip",
+    ]

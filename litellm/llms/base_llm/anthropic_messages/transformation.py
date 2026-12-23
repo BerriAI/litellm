@@ -287,9 +287,10 @@ class BaseAnthropicMessagesConfig(ABC):
     ) -> dict[str, object]:
         """
         Mutates request_data in place when retrying after a recoverable HTTP error. The first rejected thinking block
-        goes with the blocks before it, and a thinking error after that, or on the final retry, removes every thinking
-        block, as a single retry used to. The final retry also turns thinking off when that removes the thinking the
-        final turn opens with, since no retry is left for a provider that requires it.
+        goes with the blocks before it on any attempt, since that retry stays out of the budget, and a thinking error
+        after that removes every thinking block, as a single retry used to. When that lands on the final retry and
+        removes the thinking the final turn opens with, thinking goes off too, since no retry is left for a provider
+        that requires it.
         """
         from litellm.llms.anthropic.common_utils import (
             drop_clear_thinking_edits,
@@ -314,9 +315,15 @@ class BaseAnthropicMessagesConfig(ABC):
         rejected_thinking: Final = unbound_by_the_strip or (
             e.response.status_code == 400 and is_anthropic_thinking_strip_error(e.response.text)
         )
+        clears_every_block: Final = stripped_thinking_after(earlier_texts)
         turns_thinking_off: Final = (
             e.response.status_code == 400 and is_anthropic_missing_leading_thinking_error(e.response.text)
-        ) or (final_retry and rejected_thinking and final_turn_opens_with_thinking(request_data.get("messages")))
+        ) or (
+            final_retry
+            and rejected_thinking
+            and clears_every_block
+            and final_turn_opens_with_thinking(request_data.get("messages"))
+        )
         if turns_thinking_off:
             drop_clear_thinking_edits(request_data)
             strip_thinking_blocks_from_anthropic_messages_request_dict(request_data)
@@ -324,7 +331,7 @@ class BaseAnthropicMessagesConfig(ABC):
             messages_without_invalid_thinking_blocks(
                 request_data.get("messages"),
                 e.response.text,
-                every_block=final_retry or stripped_thinking_after(earlier_texts),
+                every_block=clears_every_block,
             )
             if rejected_thinking and not turns_thinking_off
             else None

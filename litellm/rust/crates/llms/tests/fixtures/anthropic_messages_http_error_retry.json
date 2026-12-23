@@ -203,7 +203,7 @@
         "stripped": true
       },
       {
-        "name": "invalid_signature_on_the_final_retry",
+        "name": "the_first_invalid_signature_on_the_final_retry_stays_targeted",
         "status": 400,
         "error_text": "messages.1.content.0: Invalid `signature` in `thinking` block",
         "thinking": {

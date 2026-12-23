@@ -52,11 +52,7 @@ fn every_messages_provider_retries_like_the_python_base_config(
             let final_retry = case["final_retry"].as_bool().unwrap_or(false);
             let expected = case["retried"].as_bool().unwrap().then(|| {
                 if case["stripped"].as_bool().unwrap() {
-                    let mut stripped = if final_retry {
-                        table["fully_stripped_request"].clone()
-                    } else {
-                        table["stripped_request"].clone()
-                    };
+                    let mut stripped = table["stripped_request"].clone();
                     stripped["thinking"] = case["thinking"].clone();
                     RetriedRequest {
                         reasons: vec![RetryReason::ThinkingSignature],
