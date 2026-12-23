@@ -2410,7 +2410,7 @@ def _complete_text_completion_openai(
 
     api_key = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
 
-    headers = with_canonical_authorization(custom_llm_provider, headers or litellm.headers)
+    headers = with_canonical_authorization(custom_llm_provider, api_key, headers or litellm.headers)
     if (
         no_text_completion_key_error := missing_openai_compatible_provider_key_error(
             custom_llm_provider, model, api_key, client is not None, _FORWARDED_HEADERS_ADAPTER.validate_python(headers)
@@ -2641,7 +2641,8 @@ def _complete_custom_openai(
     )
     custom_llm_provider: Final = ctx.custom_llm_provider
     custom_prompt_dict: Final = ctx.custom_prompt_dict
-    configured_extra_headers: Final = with_canonical_authorization(custom_llm_provider, ctx.extra_headers)
+    own_api_key: Final = api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
+    configured_extra_headers: Final = with_canonical_authorization(custom_llm_provider, own_api_key, ctx.extra_headers)
     extra_headers = (
         oauth_credential_free_headers(_FORWARDED_HEADERS_ADAPTER.validate_python(configured_extra_headers))
         if oauth_token is not None
@@ -2681,14 +2682,11 @@ def _complete_custom_openai(
     )
     openai.organization = organization
     # set API KEY
-    api_key = (
-        oauth_token
-        or api_key
-        or litellm.api_key  # for deepinfra/perplexity/anyscale/friendliai we check in get_llm_provider and pass in the api key from there
-        or _openai_key_fallback(custom_llm_provider)
-    )
+    api_key = oauth_token or own_api_key
 
-    configured_headers: Final = with_canonical_authorization(custom_llm_provider, ctx.headers or litellm.headers)
+    configured_headers: Final = with_canonical_authorization(
+        custom_llm_provider, own_api_key, ctx.headers or litellm.headers
+    )
     headers = oauth_credential_free_headers(configured_headers) if oauth_token is not None else configured_headers
 
     # Add GitHub Copilot headers (same as /responses endpoint does)
@@ -6335,7 +6333,7 @@ def embedding(
                 raise no_embedding_key_error
 
             if headers:
-                optional_params["extra_headers"] = with_canonical_authorization(custom_llm_provider, headers)
+                optional_params["extra_headers"] = with_canonical_authorization(custom_llm_provider, api_key, headers)
 
             requested_encoding_format: Final = (
                 encoding_format

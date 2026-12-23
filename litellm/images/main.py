@@ -709,7 +709,7 @@ def image_generation(
                 raise no_image_key_error
             if extra_headers is not None and chatgpt_params is None:
                 optional_params["extra_headers"] = with_canonical_authorization(
-                    custom_llm_provider, require_attributes(extra_headers, dict[str, object], "items")
+                    custom_llm_provider, image_api_key, require_attributes(extra_headers, dict[str, object], "items")
                 )
             # Forward OpenAI organization if present (set by proxy pre-call utils)
             organization: Final = str_param(kwargs, "organization")
@@ -741,7 +741,7 @@ def image_generation(
                         )
                     )
                     if chatgpt_params is not None
-                    else with_canonical_authorization(custom_llm_provider, headers)
+                    else with_canonical_authorization(custom_llm_provider, image_api_key, headers)
                 ),
                 litellm_params=litellm_params_dict,
             )

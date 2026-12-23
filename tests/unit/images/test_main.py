@@ -1096,6 +1096,25 @@ def test_image_generation_sends_the_xinference_key_or_stub_only_to_the_xinferenc
     ]
 
 
+def test_image_generation_keeps_sending_the_provider_key_next_to_a_lowercase_caller_authorization_header(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _only_the_openai_key_is_configured(monkeypatch)
+    monkeypatch.setenv("GROQ_API_KEY", "groq-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=httpx.Response(200, json=_IMAGE_BODY))
+
+    litellm.image_generation(
+        model="groq/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ["Bearer caller-value", "Bearer groq-only-value"]
+    ]
+
+
 @pytest.mark.parametrize("header_name", ["Authorization", "authorization"])
 def test_image_generation_sends_only_the_caller_authorization_header_to_another_provider(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, header_name: str

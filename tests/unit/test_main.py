@@ -17543,6 +17543,38 @@ def test_caller_authorization_header_replaces_the_openai_key_for_another_provide
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
 
 
+def test_text_completion_keeps_sending_the_provider_key_next_to_a_lowercase_caller_authorization_header(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("TOGETHERAI_API_KEY", "together-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.text_completion(
+        model="together_ai/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ["Bearer caller-value", "Bearer together-only-value"]
+    ]
+
+
 @pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
 def test_caller_authorization_header_replaces_the_openai_key_for_another_provider_text_completion(
     header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
