@@ -21,6 +21,7 @@ from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     MaskedHTTPStatusError,
     get_async_httpx_client,
+    get_httpx_client,
 )
 from litellm.types.llms.vertex_ai import (
     VERTEX_CREDENTIALS_TYPES,
@@ -281,7 +282,7 @@ class GoogleBatchEmbeddings(VertexLLM):
             else:
                 _params["timeout"] = httpx.Timeout(timeout=600.0, connect=5.0)
 
-            sync_handler: HTTPHandler = HTTPHandler(**_params)
+            sync_handler: HTTPHandler = get_httpx_client(params=_params)
         else:
             sync_handler = client
 

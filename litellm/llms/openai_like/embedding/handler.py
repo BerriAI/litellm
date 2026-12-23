@@ -20,6 +20,7 @@ from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
     get_async_httpx_client,
+    get_httpx_client,
 )
 from litellm.types.utils import EmbeddingResponse
 
@@ -217,7 +218,7 @@ class OpenAILikeEmbeddingHandler(OpenAILikeBase):
                 headers=request_headers,
             )
         if client is None or isinstance(client, AsyncHTTPHandler):
-            self.client = HTTPHandler(timeout=timeout)
+            self.client = get_httpx_client(params={"timeout": timeout})
         else:
             self.client = client
 

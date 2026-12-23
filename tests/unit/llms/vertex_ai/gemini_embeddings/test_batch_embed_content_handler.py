@@ -619,3 +619,20 @@ async def test_vertex_chunks_answered_before_a_failed_chunk_are_billed_on_the_fa
             break
         await asyncio.sleep(0.05)
     assert spend.billed[0] == (250, pytest.approx(250 * 0.001))
+
+
+def test_sync_gemini_embedding_reuses_one_http_client_across_calls(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    respx_mock.post(GEMINI_BATCH_EMBEDDINGS_URL).mock(
+        return_value=httpx.Response(200, json={"embeddings": [{"values": [0.1, 0.2]}]})
+    )
+
+    for _ in range(2):
+        litellm.embedding(model="gemini/gemini-embedding-001", input=["hi"], api_key="unit-test")
+
+    handlers: Final = [
+        value for value in litellm.in_memory_llm_clients_cache.cache_dict.values() if isinstance(value, HTTPHandler)
+    ]
+    assert len(handlers) == 1
