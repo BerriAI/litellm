@@ -45,7 +45,7 @@ class _AbsentRows:
     """Wire keys the database had no row for, so the next requests do not ask it again until ``_ABSENT_ROW_TTL``."""
 
     clock: Callable[[], float] = time.monotonic
-    expires_at: dict[str, float] = field(default_factory=dict)  # mutable-ok: a per-worker expiry table, written on every absent read
+    expires_at: dict[str, float] = field(default_factory=dict)  # mutable-ok: per-worker expiry table
 
     def remember(self, key: str) -> None:
         if len(self.expires_at) >= _ABSENT_ROWS_MAX:
