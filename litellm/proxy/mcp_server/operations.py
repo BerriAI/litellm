@@ -610,6 +610,7 @@ async def _dispatch_virtual_mcp_tool(
                     user_api_key_auth,
                     tool_name=proxy_target_tool.name,
                     mcp_servers=mcp_servers,
+                    client_ip=client_ip,
                 )
                 if proxy_target_tool is not None
                 else user_api_key_auth
@@ -736,6 +737,7 @@ async def _dispatch_virtual_mcp_tool(
             user_api_key_auth,
             tool_name=tool_request.name,
             mcp_servers=mcp_servers,
+            client_ip=client_ip,
         )
         virtual_logging_obj: Final = await _build_virtual_call_logging_obj(
             name=tool_request.name,
@@ -3448,7 +3450,7 @@ async def fire_mcp_tool_call_failure_logging(
     )
 
 
-def _single_scoped_server(
+def single_scoped_server(
     mcp_servers: Sequence[str] | None, allowed_mcp_servers: Sequence[MCPServer]
 ) -> MCPServer | None:
     """The one server a ``/{server_name}/mcp`` path or ``x-mcp-servers`` header scoped this call to.
@@ -3460,14 +3462,6 @@ def _single_scoped_server(
     if mcp_servers is None or len(mcp_servers) != 1 or len(allowed_mcp_servers) != 1:
         return None
     return allowed_mcp_servers[0]
-
-
-async def resolve_scoped_mcp_server(
-    user_api_key_auth: UserAPIKeyAuth,
-    mcp_servers: Sequence[str],
-) -> MCPServer | None:
-    allowed_mcp_servers: Final = await _get_allowed_mcp_servers(user_api_key_auth, mcp_servers)
-    return _single_scoped_server(mcp_servers, allowed_mcp_servers)
 
 
 class _CallMcpToolOptions(TypedDict, total=False, extra_items=object):
@@ -3507,22 +3501,8 @@ async def call_mcp_tool(
             raise HTTPException(status_code=400, detail="Request arguments are required")
 
         ## CHECK IF USER IS ALLOWED TO CALL THIS TOOL
-        allowed_mcp_server_ids: Final = await global_mcp_server_manager.get_allowed_mcp_servers(
-            user_api_key_auth=user_api_key_auth,
-        )
-
-        allowed_mcp_servers: list[MCPServer] = []
-        for allowed_mcp_server_id in allowed_mcp_server_ids:
-            allowed_server = global_mcp_server_manager.get_mcp_server_by_id(allowed_mcp_server_id)
-            if allowed_server is not None:
-                # Same request-time oauth2_flow backstop the listing path applies,
-                # so a null-flow M2M-shape row is treated as M2M on tool calls too.
-                allowed_server = MCPServerManager.resolve_oauth2_flow_for_request(allowed_server)
-                allowed_mcp_servers.append(allowed_server)
-
-        allowed_mcp_servers = await _get_allowed_mcp_servers_from_mcp_server_names(
-            mcp_servers=mcp_servers,
-            allowed_mcp_servers=allowed_mcp_servers,
+        allowed_mcp_servers: Final = await _get_allowed_mcp_servers(
+            user_api_key_auth=user_api_key_auth, mcp_servers=mcp_servers, client_ip=client_ip
         )
         if mcp_servers and not allowed_mcp_servers:
             await raise_denied_scoped_mcp_access(
@@ -3536,7 +3516,7 @@ async def call_mcp_tool(
                 detail="User not allowed to call this tool.",
             )
 
-        scoped_server: Final = _single_scoped_server(mcp_servers, allowed_mcp_servers)
+        scoped_server: Final = single_scoped_server(mcp_servers, allowed_mcp_servers)
         # Delegate to execute_mcp_tool for execution
         response = await execute_mcp_tool(
             name=name,
@@ -4149,6 +4129,7 @@ async def _execute_mcp_server_tool_call(
                 user_api_key_auth,
                 tool_name=params.name,
                 mcp_servers=mcp_servers,
+                client_ip=_client_ip,
             )
             if user_api_key_auth is not None
             else None
