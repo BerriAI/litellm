@@ -15,7 +15,7 @@ The price vocabulary (meter, band, channel, `When`, `Billing`) is explained in [
 
 `fixtures/*.json` were captured once from main's Python with `LITELLM_LOCAL_MODEL_COST_MAP=True`. Each case holds its inputs (the row fields it read, the billed usage, the config) and main's outputs, and the `parity` test module of each kind asserts Rust equals them to the last bit. Never replay Python from a test. When a fixture must change, recapture it from main and say why in the commit
 
-`fixtures/units_parity.json` holds the kinds billed by counted units (OCR, search, rerank, speech, transcription, video, image, guardrail, vector store search, A2A, MCP), and the `parity` module in `engine.rs` prices every case through `price`. A total Python adds with `sum()`, as the guardrail total is, uses `Usd::python_sum`, since CPython compensates for rounding as it adds
+`fixtures/units_parity.json` holds the kinds billed by counted units (OCR, search, rerank, speech, transcription, video, image, guardrail, vector store search, A2A, MCP) and the decisions, batch line, and realtime session kinds, and the `parity` module in `engine.rs` prices every case through `price`. A total Python adds with `sum()`, as the guardrail total is, uses `Usd::python_sum`, since CPython compensates for rounding as it adds
 
 ## Copied from main, fix later
 

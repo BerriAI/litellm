@@ -1910,6 +1910,50 @@
     "completion": 0.00036080000000000004,
     "total": 0.000711911
    }
+  },
+  {
+   "kind": "session",
+   "name": "closed_live_voice_session",
+   "row_key": "capture/live-voice",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_second": 0.00037
+   },
+   "provider": "openai",
+   "voice_seconds": 12.5,
+   "expected": {
+    "total": 0.004625
+   }
+  },
+  {
+   "kind": "session",
+   "name": "reported_seconds_of_an_open_session",
+   "row_key": "capture/live-voice",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_second": 0.00037
+   },
+   "provider": "openai",
+   "voice_seconds": 7.3,
+   "expected": {
+    "total": 0.002701
+   }
+  },
+  {
+   "kind": "session",
+   "name": "no_live_events",
+   "row_key": "capture/live-voice",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "input_cost_per_second": 0.00037
+   },
+   "provider": "openai",
+   "expected": {
+    "total": 0.0
+   }
   }
  ]
 }

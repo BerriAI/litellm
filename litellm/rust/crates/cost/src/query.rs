@@ -33,7 +33,7 @@ pub enum PriceQuery {
     VectorStoreSearch(Box<crate::vector_store::VectorStoreSearchQuery>),
     Video(Box<crate::video::VideoQuery>),
     /// Realtime, Live and Responses websocket sessions
-    Session(Header),
+    Session(Box<crate::session::SessionQuery>),
     BatchLine(Box<TokensQuery>),
     Guardrail(Box<crate::guardrail::GuardrailQuery>),
     A2a(Box<crate::tools::A2aQuery>),

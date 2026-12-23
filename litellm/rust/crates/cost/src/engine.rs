@@ -2,11 +2,11 @@
 //! module. A kind without a handler answers `NotPorted`, so its caller keeps pricing it the old way until it moves
 
 use crate::query::PriceQuery;
-use crate::receipt::{PriceOutcome, Unpriced};
+use crate::receipt::PriceOutcome;
 use crate::row::RowSource;
 use crate::{
-    batch, decisions, guardrail, image, ocr, rerank, search, speech, tokens, tools, transcription,
-    vector_store, video,
+    batch, decisions, guardrail, image, ocr, rerank, search, session, speech, tokens, tools,
+    transcription, vector_store, video,
 };
 
 pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
@@ -25,7 +25,7 @@ pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
         PriceQuery::Mcp(mcp) => tools::price_mcp(source, mcp),
         PriceQuery::VectorStoreSearch(search) => vector_store::price(source, search),
         PriceQuery::BatchLine(tokens) => batch::price(source, tokens),
-        PriceQuery::Session(_) => Unpriced::NotPorted(query.kind()).into(),
+        PriceQuery::Session(session) => session::price(source, session),
     }
 }
 
@@ -34,18 +34,8 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::query::{Kind, Provider};
+    use crate::query::Provider;
     use crate::testing::{TestSource, text_row, tokens_query, usage};
-
-    #[rstest]
-    fn a_kind_without_a_handler_is_not_ported() {
-        let header = tokens_query(Provider::Anthropic, "claude", usage(1, 1)).header;
-        let source = TestSource::with_row("claude", text_row(1.0, 1.0));
-        assert_eq!(
-            price(&source, &PriceQuery::Session(header)),
-            Unpriced::NotPorted(Kind::Session).into()
-        );
-    }
 
     #[rstest]
     fn the_tokens_kind_is_priced() {
@@ -216,6 +206,15 @@ mod parity {
                     requested_model: None,
                 }))
             }
+            "session" => PriceQuery::Session(Box::new(crate::session::SessionQuery {
+                header,
+                voice: std::time::Duration::from_secs_f64(
+                    case["voice_seconds"].as_f64().unwrap_or(0.0),
+                ),
+                audio: std::time::Duration::ZERO,
+                text_messages: 0,
+                characters: 0,
+            })),
             "decisions" => PriceQuery::Decisions(Box::new(crate::query::TokensQuery {
                 header,
                 usage: crate::testing::usage(
@@ -323,6 +322,12 @@ mod parity {
     #[case::batch_set_batch_input_price("batch", "set_batch_input_price")]
     #[case::batch_no_cache_prices("batch", "no_cache_prices")]
     #[case::batch_own_batch_cache_prices("batch", "own_batch_cache_prices")]
+    #[case::session_closed_live_voice_session("session", "closed_live_voice_session")]
+    #[case::session_reported_seconds_of_an_open_session(
+        "session",
+        "reported_seconds_of_an_open_session"
+    )]
+    #[case::session_no_live_events("session", "no_live_events")]
     #[case::decisions_rates_replace_online("decisions", "decisions_rates_replace_online")]
     #[case::decisions_request_only("decisions", "request_only")]
     #[case::decisions_request_price_over_token_rates("decisions", "request_price_over_token_rates")]

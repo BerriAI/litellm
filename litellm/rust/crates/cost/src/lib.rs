@@ -24,6 +24,7 @@ pub mod route;
 pub mod row;
 pub mod schedule;
 pub mod search;
+pub mod session;
 pub mod speech;
 #[cfg(test)]
 mod testing;
