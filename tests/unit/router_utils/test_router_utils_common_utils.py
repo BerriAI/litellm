@@ -1294,3 +1294,27 @@ def test_router_serves_a_bedrock_ttl_flag_set_under_litellm_params_without_it_an
     assert "bedrock_supports_prompt_cache_ttl" not in served_params
     assert len(capability_warnings) == 1, capability_warnings
     assert "bedrock_supports_prompt_cache_ttl" in capability_warnings[0]
+
+
+@pytest.mark.parametrize("flagged_first", [True, False], ids=["flagged-first", "flagged-last"])
+def test_router_warns_about_each_bedrock_deployments_own_ttl_setup_whatever_its_siblings_set(
+    caplog: pytest.LogCaptureFixture,
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    flagged_first: bool,
+) -> None:
+    map_bedrock_rows({f"us.{BEDROCK_TTL_PROBE}": {}})
+    flagged: Final = {
+        "model_name": "flag-without-price",
+        "litellm_params": {"model": f"bedrock/invoke/us.{BEDROCK_TTL_PROBE}"},
+        "model_info": _TTL_FLAG_ON,
+    }
+    priced: Final = {
+        "model_name": "price-without-flag",
+        "litellm_params": {"model": f"bedrock/converse/us.{BEDROCK_TTL_PROBE}"},
+        "model_info": dict(ONE_HOUR_CACHE_WRITE_PRICE),
+    }
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(model_list=[flagged, priced] if flagged_first else [priced, flagged])
+
+    assert [warning.split("'")[1] for warning in _unpriced_ttl_warnings(caplog)] == ["flag-without-price"]
+    assert [warning.split("'")[1] for warning in _unflagged_ttl_price_warnings(caplog)] == ["price-without-flag"]

@@ -138,8 +138,11 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
         model: str,
         litellm_params: Mapping[str, object],
     ) -> Mapping[str, object]:
-        return AnthropicConfig.transform_extra_body(
-            self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+        return self._with_cache_ttl_opt_out(
+            AnthropicConfig.transform_extra_body(
+                self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+            ),
+            litellm_params,
         )
 
     @staticmethod

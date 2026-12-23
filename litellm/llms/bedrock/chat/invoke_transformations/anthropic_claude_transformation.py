@@ -321,7 +321,20 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             provider="bedrock_invoke",
             supports_per_turn_effort=bedrock_supports_per_turn_effort(model, litellm_params),
         )
-        return {key: stripped[key] for key in unguarded if key in stripped}
+        return self._with_cache_ttl_opt_out(
+            {key: stripped[key] for key in unguarded if key in stripped}, litellm_params
+        )
+
+    @staticmethod
+    def _with_cache_ttl_opt_out(
+        fields: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if (
+            "cache_control" not in fields
+            or declared_bedrock_prompt_cache_ttl(deployment_model_info(litellm_params)) is not False
+        ):
+            return fields
+        return {**fields, "cache_control": _without_ttl(fields["cache_control"])}
 
     @property
     def uses_async_transform_request(self) -> bool:
@@ -435,6 +448,8 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         if declared_bedrock_prompt_cache_ttl(model_info) is False:
             for block in bedrock_cache_control_blocks(anthropic_request):
                 block["cache_control"] = _without_ttl(block["cache_control"])
+            if "cache_control" in anthropic_request:
+                anthropic_request["cache_control"] = _without_ttl(anthropic_request["cache_control"])
         return anthropic_request
 
     def _compute_bedrock_invoke_beta_headers(

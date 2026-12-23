@@ -34,6 +34,7 @@ import time_machine
 import litellm
 from litellm import Router
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap, model_cost_inputs
 from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.litellm_core_utils.ptu_pricing import ptu_config_error
@@ -41,6 +42,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.openai_like.model_info import MODEL_INFO_REFRESH_SECONDS
 from litellm.proxy.utils import _estimated_input_cost, create_model_info_response
 from litellm.router_api import ChangeSet
+from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import _honors_one_hour_cache_ttl
 from litellm.types.router import (
     Deployment,
     DeploymentModelListingInfo,
@@ -53,6 +55,7 @@ from litellm.utils import (
     get_model_cost_key,
     reapply_runtime_model_cost_registrations,
 )
+from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE
 
 _COPILOT_TOKEN_EXPIRES_AT: Final = 4_102_444_800
 
@@ -1300,6 +1303,140 @@ def test_pdf_opt_out_on_one_deployment_does_not_block_its_sibling(respx_mock: re
         assert json.loads(route.calls[0].request.content)["messages"] == pdf_messages
     finally:
         _restore_model_cost_entries(model_keys)
+
+
+_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
+_FAKE_AWS: Final = MappingProxyType(
+    {"aws_access_key_id": "AKIAEXAMPLE", "aws_secret_access_key": "fake-secret", "aws_region_name": "us-east-1"}
+)
+_BEDROCK_REPLIES: Final = MappingProxyType(
+    {
+        "converse": {
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "metrics": {"latencyMs": 1},
+        },
+        "invoke": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": BEDROCK_TTL_PROBE,
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    }
+)
+
+
+class _SuccessEvents(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()  # pyright: ignore[reportUnknownMemberType]  # CustomLogger's untyped init
+        self.events: Final[list[Mapping[str, object]]] = []  # mutable-ok: success callbacks append each event
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):  # pyright: ignore[reportMissingParameterType]  # CustomLogger's untyped hook
+        self.events.append(kwargs)
+
+
+@pytest.mark.parametrize(
+    ("sibling_flag", "base_row", "map_keeps_ttl"),
+    [
+        pytest.param(False, ONE_HOUR_CACHE_WRITE_PRICE, True, id="opt-out-beside-a-model-the-map-gives-a-ttl"),
+        pytest.param(True, {}, False, id="opt-in-beside-a-model-the-map-gives-no-ttl"),
+    ],
+)
+@pytest.mark.parametrize("flagged_first", [True, False], ids=["flagged-first", "flagged-last"])
+@pytest.mark.asyncio
+async def test_a_bedrock_prompt_cache_ttl_flag_stays_on_the_deployment_that_set_it(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    sibling_flag: bool,
+    base_row: Mapping[str, object],
+    map_keeps_ttl: bool,
+    flagged_first: bool,
+) -> None:
+    from litellm.proxy.proxy_server import _get_proxy_model_info
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    map_bedrock_rows(
+        {
+            BEDROCK_TTL_PROBE: {**base_row, "supports_prompt_caching": True},
+            f"us.{BEDROCK_TTL_PROBE}": {"supports_prompt_caching": True},
+        }
+    )
+    sent: Final[dict[str, Mapping[str, object]]] = {}  # mutable-ok: the mock transport records each route's body
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        route: Final = request.url.path.rsplit("/", 1)[-1]
+        sent[route] = json.loads(request.content)
+        return httpx.Response(200, json=_BEDROCK_REPLIES[route])
+
+    respx_mock.post(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.*").mock(side_effect=reply)
+    events: Final = _SuccessEvents()
+    monkeypatch.setattr(litellm, "callbacks", [events])
+    unflagged: Final = {
+        "model_name": "converse-unflagged",
+        "litellm_params": {"model": f"bedrock/converse/us.{BEDROCK_TTL_PROBE}", **_FAKE_AWS},
+        "model_info": {"id": "converse-unflagged"},
+    }
+    flagged: Final = {
+        "model_name": "invoke-flagged",
+        "litellm_params": {"model": f"bedrock/invoke/us.{BEDROCK_TTL_PROBE}", **_FAKE_AWS},
+        "model_info": {"id": "invoke-flagged", _TTL_FLAG: sibling_flag},
+    }
+    saved_entries: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key))
+        for key in (
+            "converse-unflagged",
+            "invoke-flagged",
+            f"bedrock/converse/us.{BEDROCK_TTL_PROBE}",
+            f"bedrock/invoke/us.{BEDROCK_TTL_PROBE}",
+        )
+    }
+    try:
+        router: Final = Router(model_list=[flagged, unflagged] if flagged_first else [unflagged, flagged])
+        for name in ("converse-unflagged", "invoke-flagged"):
+            await router.acompletion(
+                model=name,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": [
+                            {"type": "text", "text": "You are terse.", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                        ],
+                    },
+                    {"role": "user", "content": "hi"},
+                ],
+                max_tokens=8,
+            )
+        for _ in range(200):
+            if len(events.events) == 2:
+                break
+            await asyncio.sleep(0.05)
+        pin_verdicts: Final = {
+            event["standard_logging_object"]["model_id"]: _honors_one_hour_cache_ttl(
+                event["standard_logging_object"], event["litellm_params"]
+            )
+            for event in events.events
+        }
+        listed_flags: Final = {
+            deployment["model_name"]: _get_proxy_model_info(model=copy.deepcopy(deployment))["model_info"].get(_TTL_FLAG)
+            for deployment in router.get_model_list() or []
+        }
+    finally:
+        _restore_model_cost_entries(saved_entries)
+
+    assert sent["converse"]["system"][-1]["cachePoint"] == (
+        {"type": "default", "ttl": "1h"} if map_keeps_ttl else {"type": "default"}
+    )
+    assert sent["invoke"]["system"][0]["cache_control"] == (
+        {"type": "ephemeral", "ttl": "1h"} if sibling_flag else {"type": "ephemeral"}
+    )
+    assert pin_verdicts == {"converse-unflagged": map_keeps_ttl, "invoke-flagged": sibling_flag}
+    assert listed_flags == {"converse-unflagged": None, "invoke-flagged": sibling_flag}
 
 
 @pytest.mark.parametrize(

@@ -4475,6 +4475,7 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_bedrock_native_structured_output_by_default",
         "supports_per_turn_control",
         "supports_per_turn_effort",
+        "bedrock_supports_prompt_cache_ttl",
         "supports_logprobs",
         "supports_server_side_fallback",
         "supports_pdf_input",

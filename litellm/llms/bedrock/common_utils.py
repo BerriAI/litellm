@@ -2227,10 +2227,17 @@ BEDROCK_PROMPT_CACHE_TTL_PROVIDERS: Final = frozenset({"bedrock", "bedrock_mantl
 def bedrock_route_keeps_prompt_cache_ttl(
     custom_llm_provider: str, model: str, base_model: object, model_info: Mapping[str, object] | None
 ) -> bool:
-    """Whether a call to ``model``, as ``get_llm_provider`` resolves it, keeps a cache ``ttl``. Bedrock Mantle's
-    transform drops a ``mantle/`` segment from the model id it sends, so the decision reads that id."""
-    sent_model: Final = model.replace("mantle/", "", 1) if custom_llm_provider == "bedrock_mantle" else model
+    """Whether a call to ``model`` keeps a cache ``ttl``. On Bedrock Mantle the decision reads the model id the
+    Mantle wire sends, whether ``model`` still carries the ``bedrock_mantle/`` and region prefixes or not."""
+    sent_model: Final = _mantle_sent_model_id(model) if custom_llm_provider == "bedrock_mantle" else model
     return bedrock_cache_point_ttl_supported(bedrock_capability_model(sent_model, base_model), sent_model, model_info)
+
+
+def _mantle_sent_model_id(model: str) -> str:
+    from litellm.llms.bedrock_mantle.common_utils import split_mantle_region_prefix
+
+    resolved: Final = split_mantle_region_prefix(model.removeprefix("bedrock_mantle/"))[1]
+    return resolved.replace("mantle/", "", 1)
 
 
 def bedrock_cache_control_blocks(

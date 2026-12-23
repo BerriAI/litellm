@@ -217,29 +217,31 @@ _MANTLE_TTL_PROBE_ROW: Final = f"bedrock_mantle/{BEDROCK_TTL_PROBE}"
 @pytest.mark.parametrize(
     "configured_model", [f"bedrock_mantle/{BEDROCK_TTL_PROBE}", f"bedrock_mantle/us-east-1/{BEDROCK_TTL_PROBE}"]
 )
+@pytest.mark.parametrize("logged_as", ["configured", "resolved"])
 def test_bedrock_mantle_one_hour_pin_lasts_an_hour_exactly_when_the_mantle_wire_keeps_the_ttl(
     map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
     model_info: Mapping[str, object] | None,
     map_rows: Mapping[str, Mapping[str, object]],
     honored: bool,
     configured_model: str,
+    logged_as: str,
 ) -> None:
     from litellm.llms.bedrock_mantle.messages.transformation import BedrockMantleAnthropicMessagesConfig
     from litellm.types.router import GenericLiteLLMParams
 
     map_bedrock_rows(map_rows)
-    logged_model, custom_llm_provider, _, _ = litellm.get_llm_provider(configured_model)
+    resolved_model, custom_llm_provider, _, _ = litellm.get_llm_provider(configured_model)
     standard_logging_object: Final = cast(
         StandardLoggingPayload,
         {
             "custom_llm_provider": custom_llm_provider,
-            "model": logged_model,
+            "model": configured_model if logged_as == "configured" else resolved_model,
             "model_map_information": {"model_map_value": {**ONE_HOUR_CACHE_WRITE_PRICE}},
         },
     )
     deployment_info: Final = None if model_info is None else dict(model_info)
     sent: Final = BedrockMantleAnthropicMessagesConfig().transform_anthropic_messages_request(
-        model=logged_model,
+        model=resolved_model,
         messages=[{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}],
         anthropic_messages_optional_request_params={"max_tokens": 8},
         litellm_params=GenericLiteLLMParams(model_info=deployment_info),

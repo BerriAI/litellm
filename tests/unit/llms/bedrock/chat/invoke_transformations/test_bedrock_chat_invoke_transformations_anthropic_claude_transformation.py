@@ -2712,3 +2712,29 @@ def test_bedrock_claude_responses_bridged_to_chat_drops_cache_ttls_only_where_th
     )
 
     assert body["messages"][0]["content"][0]["cache_control"] == (_HOUR_CACHE if ttls_kept else _UNTIMED_CACHE)
+
+
+@pytest.mark.parametrize("model", _CLAUDE_CHAT_ROUTES)
+@pytest.mark.parametrize(("model_info", "ttls_kept"), _CHAT_TTL_FLAG_CASES)
+@pytest.mark.parametrize("sent_in", ["request", "extra_body"])
+def test_bedrock_claude_chat_drops_a_top_level_cache_ttl_only_where_the_deployment_opts_out(
+    model: str, model_info: Mapping[str, object] | None, ttls_kept: bool, sent_in: str
+) -> None:
+    cache_control: Final = {"cache_control": dict(_HOUR_CACHE)}
+    request: Final = cache_control if sent_in == "request" else {"extra_body": cache_control}
+    as_sent: Final = copy.deepcopy(request)
+
+    [body] = _sent_claude_bodies(
+        lambda client: litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Hello"}],
+            client=client,
+            max_tokens=8,
+            **request,
+            **_FAKE_AWS_AND_MANTLE_CREDENTIALS,
+            **({} if model_info is None else {"model_info": dict(model_info)}),
+        )
+    )
+
+    assert body["cache_control"] == (_HOUR_CACHE if ttls_kept else _UNTIMED_CACHE)
+    assert request == as_sent
