@@ -26,7 +26,7 @@ impl HashicorpVault {
     ) -> Result<Value, Error> {
         let location: SecretLocation =
             self.secret_location_with_context(secret_name, &context.operation)?;
-        let data = write_data(value, context)?;
+        let data = write_data(value, context, &self.config.data_key)?;
         let metadata = with_timeout(&context.operation, async {
             let client = self.client_for_location(&location).await?;
             match kv2::set(client.as_ref(), &location.mount, &location.path, &data).await {
@@ -140,10 +140,10 @@ impl SecretRotator for HashicorpVault {
         context: &Self::Context,
     ) -> Result<Option<SecretValue>, Error> {
         let location = self.secret_location_with_context(name, context)?;
-        let data_key = data_key(context);
+        let data_key = data_key(context, &self.config.data_key);
         let key = CacheKey {
             location: location.clone(),
-            data_key: data_key.clone(),
+            data_key: Some(data_key.clone()),
         };
         with_timeout(
             context,
@@ -173,8 +173,9 @@ impl SecretRotator for HashicorpVault {
 pub(super) fn write_data(
     value: &SecretValue,
     context: &SecretWriteContext<HashicorpOperationContext>,
+    default_data_key: &str,
 ) -> Result<Value, Error> {
-    let data_key = data_key(&context.operation);
+    let data_key = data_key(&context.operation, default_data_key);
     if context.description.is_some() && data_key == "description" {
         return Err(Error::DataKeyConflictsWithDescription);
     }

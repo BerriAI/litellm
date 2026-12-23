@@ -60,7 +60,7 @@ from mcp.types import (
     ResourceTemplate,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, SecretStr, StrictStr, TypeAdapter, ValidationError
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, JsonValue, SecretStr, StrictStr, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Self, assert_never
 
 import litellm
@@ -118,6 +118,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
+from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles, profile_credentials_error
 from litellm.proxy.mcp_server.catalog import (
     _configuration_identity,
     _DiscoveryCache,
@@ -278,6 +279,7 @@ from litellm.types.mcp import (
     MCPUpstreamProtocol,
     without_header,
 )
+from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, MCPAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import (
     MAX_TOOLS_LIST_CACHE_TTL_SECONDS,
     BuiltinToolServer,
@@ -464,6 +466,7 @@ class MCPServerConfig(TypedDict, total=False):
     whatever the admin wrote, and each read applies its own default."""
 
     server_id: ReadOnly[str]
+    additional_auth: ReadOnly[Sequence[Mapping[str, JsonValue]]]
     protocol_version: ReadOnly[MCPUpstreamProtocol]
     alias: str
     description: str
@@ -733,6 +736,51 @@ def _validate_config_server_names(mcp_servers_config: Mapping[str, MCPServerConf
     """
     for server_name in mcp_servers_config:
         validate_mcp_server_name(server_name)
+
+
+def _config_auth_profiles(name: str, config: MCPServerConfig) -> tuple[MCPAuthProfile, ...]:
+    profiles: Final = parse_auth_profiles(name, config.get("additional_auth"))
+    if isinstance(profiles, InvalidAuthProfiles):
+        raise _invalid_profile_config(name, profiles.message)
+    if not profiles:
+        return ()
+    if _pinned_config_server_id(config.get("server_id"), name) is None:
+        raise _invalid_profile_config(name, "additional_auth requires a pinned server_id")
+    proxy_managed: Final = config.get("auth_type") == MCPAuth.oauth2 and not config.get("delegate_auth_to_upstream")
+    remote_mcp: Final = config.get("transport", MCPTransport.http) in (
+        MCPTransport.http,
+        MCPTransport.sse,
+    ) and not config.get("spec_path")
+    if not proxy_managed or not remote_mcp or _mapping_value(config, "is_byok", False):
+        raise _invalid_profile_config(name, "additional_auth requires proxy-managed OAuth over HTTP or SSE")
+    error: Final = profile_credentials_error(name, profiles)
+    if error is not None:
+        raise _invalid_profile_config(name, error.message)
+    for profile in profiles:
+        if not isinstance(profile, ClientCredentialsAuthProfile):
+            raise _invalid_profile_config(name, "additional_auth requires client_credentials profiles")
+        if not _valid_profile_token_url(profile.token_url):
+            raise _invalid_profile_config(name, f"Profile '{profile.id}' has an invalid token_url")
+    return profiles
+
+
+def _invalid_profile_config(name: str, reason: str) -> ValueError:
+    return ValueError(f"Invalid config for MCP server '{name}': {reason}")
+
+
+def _valid_profile_token_url(value: str | None) -> bool:
+    if not value or any(ch.isspace() or ch in "#\\" for ch in value):
+        return False
+    try:
+        url: Final = httpx.URL(value)
+    except (httpx.InvalidURL, ValueError):
+        return False
+    return (
+        url.scheme in ("http", "https")
+        and bool(url.host)
+        and not url.userinfo
+        and (url.port is None or 0 < url.port <= 65535)
+    )
 
 
 def _config_identifier_owners(
@@ -1826,6 +1874,7 @@ def _consumes_caller_authorization(server: MCPServer) -> bool:
 
 _REGISTRY_DUMP_SECRET_FIELDS: Final = frozenset(
     {
+        "additional_auth",
         "authentication_token",
         "client_secret",
         "client_private_key",
@@ -3135,6 +3184,12 @@ class MCPServerManager:
             mcp_servers_config: Dictionary of MCP server configurations
             mcp_aliases: Optional dictionary mapping aliases to server names from litellm_settings
         """
+        _validate_config_server_names(mcp_servers_config)
+        profiles: Final = {
+            name: _config_auth_profiles(name, config)
+            for name, config in mcp_servers_config.items()
+            if config.get("additional_auth") is not None
+        }
         verbose_logger.debug("Loading MCP Servers from config-----")
         self._upstream_initialize_instructions_by_server_id.clear()
         self._upstream_initialize_instructions_probed_at.clear()
@@ -3144,7 +3199,6 @@ class MCPServerManager:
         # server_id -> the config server_name that claimed it, so a pinned id cannot silently
         # overwrite another server's entry in self.config_mcp_servers.
         assigned_server_ids: MutableMapping[str, str] = {}  # mutable-ok: per-load collision index
-        _validate_config_server_names(mcp_servers_config)
         identifier_owners: Final = _config_identifier_owners(mcp_servers_config, mcp_aliases)
 
         for server_name, raw_server_config in mcp_servers_config.items():
@@ -3438,7 +3492,7 @@ class MCPServerManager:
                     "subject_token_type",
                     DEFAULT_SUBJECT_TOKEN_TYPE,
                 ),
-                upstream_resource=server_config.get("upstream_resource", None),
+                upstream_resource=server_config.get("upstream_resource"),
                 upstream_token_header=server_config.get("upstream_token_header", None),
                 # ID-JAG fields
                 id_jag_resource_token_endpoint=server_config.get("id_jag_resource_token_endpoint", None),
@@ -3458,6 +3512,7 @@ class MCPServerManager:
                 rpm=server_config.get("rpm", None),
                 token_validation=server_config.get("token_validation", None),
                 oauth_identity_binding=server_config.get("oauth_identity_binding", None),
+                additional_auth=profiles.get(server_name) or None,
             )
             self.assign_unique_short_prefix(new_server)
             _warn_overlapping_tool_policies(new_server)
@@ -5139,6 +5194,7 @@ class MCPServerManager:
         catalog_auth_header: str | dict[str, str] | None | EllipsisType = ...,
         record_listing: bool = False,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> list[MCPTool]:
         result: Final = await self.get_tools_page(
             server=server,
@@ -5153,6 +5209,7 @@ class MCPServerManager:
             catalog_auth_header=catalog_auth_header,
             record_listing=record_listing,
             use_tool_list_cache=use_tool_list_cache,
+            register_tool_names=register_tool_names,
         )
         return result.tools
 
@@ -5164,6 +5221,7 @@ class MCPServerManager:
         user_api_key_auth: UserAPIKeyAuth | None,
         params: PaginatedRequestParams | None,
         add_prefix: bool,
+        register_tool_names: bool,
     ) -> ListToolsResult | None:
         if isinstance(server, BuiltinToolServer):
             if params is not None and params.cursor is not None:
@@ -5171,10 +5229,13 @@ class MCPServerManager:
             if isinstance(server, BuiltinMemoryServer):
                 memory_tools: Final = await memory_tools_for_caller(user_api_key_auth, server)
                 return ListToolsResult(
-                    tools=self._create_prefixed_tools(memory_tools, server, add_prefix, register_bare_names=False)
+                    tools=self._create_prefixed_tools(
+                        memory_tools, server, add_prefix, register_bare_names=False, register=register_tool_names
+                    )
                 )
             tools: Final = await builtin_artifact_tools_for_caller(user_api_key_auth)
-            self._register_tool_spellings(tools, server, register_bare_names=False)
+            if register_tool_names:
+                self._register_tool_spellings(tools, server, register_bare_names=False)
             return ListToolsResult(tools=list(tools))
         if self._skip_blocked_stdio_listing(server, "tool"):
             if params is not None and params.cursor is not None:
@@ -5199,12 +5260,15 @@ class MCPServerManager:
         record_listing: bool = False,
         listing_updates: ExitStack | None = None,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> ListToolsResult:
         from litellm.proxy.mcp_server.tool_registry import (
             global_mcp_tool_registry,
         )
 
-        local_page: Final = await self._local_tools_page(server, user_api_key_auth, params, add_prefix)
+        local_page: Final = await self._local_tools_page(
+            server, user_api_key_auth, params, add_prefix, register_tool_names
+        )
         if local_page is not None:
             return local_page
 
@@ -5358,6 +5422,7 @@ class MCPServerManager:
                 add_prefix=add_prefix,
                 register_bare_names=params is None or (params.cursor is None and not page.next_cursor),
                 listing_updates=listing_updates,
+                register=register_tool_names,
             )
             self.record_listed_tools(
                 server, guarded_tools, listed_caller, listed_generation, record_listing=record_listing
@@ -6745,9 +6810,10 @@ class MCPServerManager:
         *,
         register_bare_names: bool = True,
         listing_updates: ExitStack | None = None,
+        register: bool = True,
     ) -> list[MCPTool]:
         """
-        Create prefixed tools and update tool mapping.
+        Create prefixed tools and update tool mapping, unless ``register`` is False.
 
         Args:
             tools: List of original tools from server
@@ -6757,10 +6823,13 @@ class MCPServerManager:
             List of tools with prefixed names
         """
         prefix: Final = get_server_prefix(server)
-        defer_bare_names: Final = register_bare_names and listing_updates is not None
+        defer_bare_names: Final = register and register_bare_names and listing_updates is not None
         if defer_bare_names and listing_updates is not None:
             listing_updates.callback(self._register_tool_spellings, tools, server, register_bare_names=True)
-        self._register_tool_spellings(tools, server, register_bare_names=register_bare_names and not defer_bare_names)
+        if register:
+            self._register_tool_spellings(
+                tools, server, register_bare_names=register_bare_names and not defer_bare_names
+            )
         prefixed_tools: Final = [
             to_gateway_tool(tool, add_server_prefix_to_name(tool.name, prefix) if add_prefix else tool.name)
             for tool in tools
@@ -7795,6 +7864,7 @@ class MCPServerManager:
                             status_code=401,
                             www_authenticate=www_authenticate,
                             server_name=server_label,
+                            client_reauth=True,
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
@@ -8213,6 +8283,7 @@ class MCPServerManager:
                 and mcp_server.transport in (MCPTransport.http, MCPTransport.sse)
             )
             or checks_forwarded_token(mcp_server)
+            or scope_response.awaits_forwarded_token
         ):
             scope_response.allow()
 
@@ -8247,7 +8318,7 @@ class MCPServerManager:
                 forwarded_headers=openapi_forwarded_headers,
                 authorization=auth_header_value,
             )
-            if scope_response is not None:
+            if scope_response is not None and not scope_response.awaits_forwarded_token:
                 scope_response.allow()
 
             async def _call_openapi_via_handler():

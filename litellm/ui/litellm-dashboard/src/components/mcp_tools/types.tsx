@@ -203,6 +203,18 @@ export const preservedAdminCredentials = (
   return { ...(strings ?? {}), scopes };
 };
 
+// What the form keeps when a token arrives or is discarded. Client-forwarded modes send
+// preservedAdminCredentials instead: they can run with no client, and this method requires one.
+export const preservedFormCredentials = (
+  credentials: Record<string, unknown> | null | undefined,
+): Record<string, string | string[]> | undefined => {
+  const kept = {
+    ...preservedAdminCredentials(credentials),
+    ...pickStringCredentials(credentials, ["token_endpoint_auth_method"]),
+  };
+  return Object.keys(kept).length > 0 ? kept : undefined;
+};
+
 // Drop minted token keys, keeping everything else (the declared app plus any non-token config).
 export const withoutMintedTokenCredentials = (
   credentials: Record<string, unknown> | null | undefined,
@@ -576,12 +588,22 @@ export interface DiscoverableMCPServer {
   transport: string;
   url?: string | null;
   auth_type?: string | null;
+  upstream_resource?: string;
+  self_hosted?: boolean;
+  one_click?: boolean;
+  oauth_client?: {
+    vendor?: string;
+    setup_url: string;
+    scopes: string[];
+    token_endpoint_auth_method?: string;
+  };
   command?: string | null;
   args?: string[] | null;
   env_vars?: Array<{ name: string; description?: string; secret?: boolean }> | null;
 }
 
 export interface DiscoverMCPServersResponse {
+  proxy_base_url_configured?: boolean;
   servers: DiscoverableMCPServer[];
   categories: string[];
 }

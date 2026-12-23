@@ -519,14 +519,18 @@ def _answers_by_alias(
 
 @dataclass
 class FakeTeamStore:
-    """Team rows by id, shaped through ``LiteLLM_TeamTable``."""
+    """Team rows by id, shaped through ``LiteLLM_TeamTable``. ``during_writer_read`` runs inside every writer
+    read before it answers, standing in for a request the event loop runs while that read is in flight."""
 
     rows: dict[str, Mapping[str, object] | BaseModel | Exception] = field(default_factory=dict)
     writer: dict[str, Mapping[str, object] | BaseModel | Exception] | None = None
     lookups: list[tuple[str, bool]] = field(default_factory=list)
+    during_writer_read: Callable[[], Awaitable[None]] | None = None
 
     async def find_with_model_aliases(self, team_id: str, *, use_writer: bool = False) -> str | None:
         self.lookups.append((team_id, use_writer))
+        if use_writer and self.during_writer_read is not None:
+            await self.during_writer_read()
         source = self.writer if use_writer and self.writer is not None else self.rows
         return _answer(source.get(team_id), LiteLLM_TeamTable)
 

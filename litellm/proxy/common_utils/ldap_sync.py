@@ -9,6 +9,7 @@ from fastapi import Request
 from pydantic import BaseModel, ConfigDict
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import APSCHEDULER_MISFIRE_GRACE_TIME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.common_utils.ldap_directory import DirectoryError, DirectoryGroup, LDAPConnection, read_directory
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -24,24 +25,40 @@ from litellm.proxy.management_helpers.team_roster_sync import (
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
-from litellm.types.proxy.ldap_sync import LDAPSyncSettings
+from litellm.types.proxy.ldap_sync import CronScheduleTrigger, LDAPSyncSettings, ldap_cron_trigger
 
 LDAP_SYNC_JOB_ID: Final = "ldap_team_sync"
+LOCK_EXTEND_TTL_SECONDS: Final = 60
+LOCK_EXTEND_INTERVAL_SECONDS: Final = 30.0
 
 
 class LDAPScheduler(Protocol):
     def add_job(
         self,
         func: Callable[[], Awaitable[None]],
-        trigger: str,
+        trigger: CronScheduleTrigger,
         *,
-        minutes: float,
-        next_run_time: datetime,
         id: str,
         replace_existing: bool,
         max_instances: int,
         coalesce: bool,
+        misfire_grace_time: int,
     ) -> object: ...
+
+
+def _lease_seconds(trigger: CronScheduleTrigger, now: datetime, fallback_seconds: int) -> int:
+    next_fire: Final = trigger.get_next_fire_time(None, now + timedelta(microseconds=1))
+    if next_fire is None:
+        return max(1, fallback_seconds)
+    return max(0, math.floor((next_fire - now).total_seconds()) - 1)
+
+
+async def _wait_for_stop(stop: asyncio.Event, timeout: float) -> bool:
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        return False
+    return True
 
 
 async def resolve_user_ids(
@@ -90,11 +107,12 @@ class LDAPSync:
         proxy_logging_obj: ProxyLogging | None,
         *,
         directory_connection: LDAPConnection | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self.directory_connection = directory_connection
         self.settings = settings
-        self.lease_seconds = math.ceil(settings.interval_minutes * 60) - 1
-        self.time_budget_seconds = min(600, self.lease_seconds / 2)
+        self.trigger = ldap_cron_trigger(settings.schedule)
+        self.clock = clock
         self.prisma_client = prisma_client
         self.pod_lock_manager = pod_lock_manager
         self.user_api_key_cache = user_api_key_cache
@@ -134,7 +152,8 @@ class LDAPSync:
         # Like spend log cleanup, issue no write once the run budget is spent; the lock outlives the budget.
         if asyncio.get_running_loop().time() >= deadline:
             verbose_proxy_logger.warning(
-                "LDAP sync reached its time budget before updating team_id=%s; retrying next interval", group.team_id
+                "LDAP sync reached its time budget before updating team_id=%s; retrying next scheduled run",
+                group.team_id,
             )
             return
         actor: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -168,12 +187,12 @@ class LDAPSync:
             "user disappeared before membership update" if isinstance(outcome, MembersMissing) else "team disappeared",
         )
 
-    async def _sync(self) -> None:
+    async def _sync(self, *, lease_seconds: int, time_budget_seconds: float) -> None:
         loop: Final = asyncio.get_running_loop()
-        deadline: Final = loop.time() + self.time_budget_seconds
+        deadline: Final = loop.time() + time_budget_seconds
         cancellation: Final = Event()
         directory_settings: Final = self.settings.model_copy(
-            update={"timeout_seconds": min(self.settings.timeout_seconds, max(1, self.lease_seconds // 4))}
+            update={"timeout_seconds": min(self.settings.timeout_seconds, max(1, lease_seconds // 4))}
         )
         try:
             # Only the read is cancelled on timeout; it performs no writes.
@@ -181,10 +200,10 @@ class LDAPSync:
                 asyncio.to_thread(
                     read_directory, directory_settings, connection=self.directory_connection, stop=cancellation
                 ),
-                timeout=self.time_budget_seconds,
+                timeout=time_budget_seconds,
             )
         except asyncio.TimeoutError:
-            verbose_proxy_logger.warning("LDAP sync timed out reading the directory; retrying next interval")
+            verbose_proxy_logger.warning("LDAP sync timed out reading the directory; retrying next scheduled run")
             return
         finally:
             cancellation.set()
@@ -194,7 +213,9 @@ class LDAPSync:
         for group in snapshot:
             # Stop between teams rather than cancelling a team's write midway.
             if loop.time() >= deadline:
-                verbose_proxy_logger.warning("LDAP sync reached its time budget; remaining groups retry next interval")
+                verbose_proxy_logger.warning(
+                    "LDAP sync reached its time budget; remaining groups retry next scheduled run"
+                )
                 return
             if isinstance(group, DirectoryError):
                 verbose_proxy_logger.warning("LDAP sync skipped group_dn=%s: %s", group.group_dn, group.reason)
@@ -203,21 +224,59 @@ class LDAPSync:
                 await self.sync_group(group, deadline)
             except Exception as exc:  # noqa: BLE001  # isolate failed groups so later groups can still synchronize
                 verbose_proxy_logger.warning(
-                    "LDAP sync failed team_id=%s (%s); retrying next interval", group.team_id, type(exc).__name__
+                    "LDAP sync failed team_id=%s (%s); retrying next scheduled run", group.team_id, type(exc).__name__
                 )
 
+    async def _renew_lock(
+        self, initial_wait: float, original_expiry: float, stop: asyncio.Event, extended: asyncio.Event
+    ) -> None:
+        if await _wait_for_stop(stop, initial_wait):
+            return
+        loop: Final = asyncio.get_running_loop()
+        while not stop.is_set():
+            if not await self.pod_lock_manager.extend_lock(
+                LDAP_SYNC_JOB_ID,
+                ttl=max(LOCK_EXTEND_TTL_SECONDS, math.ceil(original_expiry - loop.time())),
+            ):
+                return
+            extended.set()
+            if await _wait_for_stop(stop, LOCK_EXTEND_INTERVAL_SECONDS):
+                return
+
     async def run(self) -> None:
+        lease_seconds: Final = _lease_seconds(self.trigger, self.clock(), self.settings.max_run_seconds * 2)
+        if lease_seconds <= 0:
+            return
         if (
             await self.pod_lock_manager.acquire_lock(
                 cronjob_id=LDAP_SYNC_JOB_ID,
-                ttl=self.lease_seconds,
+                ttl=lease_seconds,
                 allow_reentrant=False,
             )
             is not True
         ):
             return
-        # The lock is left to expire, so one replica syncs per interval; others firing within it skip.
-        await self._sync()
+        # The lock is left to expire before the next cron tick, so one replica syncs per occurrence,
+        # while a renewal task keeps it alive if an in-flight write outlives a short lease.
+        loop: Final = asyncio.get_running_loop()
+        original_expiry: Final = loop.time() + lease_seconds
+        time_budget_seconds: Final = min(self.settings.max_run_seconds, lease_seconds / 2)
+        stop_renewal: Final = asyncio.Event()
+        extended: Final = asyncio.Event()
+        renewer: Final = asyncio.create_task(
+            self._renew_lock(lease_seconds / 2, original_expiry, stop_renewal, extended)
+        )
+        try:
+            await self._sync(lease_seconds=lease_seconds, time_budget_seconds=time_budget_seconds)
+        finally:
+            stop_renewal.set()
+            await renewer
+            if extended.is_set():
+                remaining: Final = math.floor(original_expiry - loop.time())
+                if remaining > 0:
+                    await self.pod_lock_manager.extend_lock(LDAP_SYNC_JOB_ID, ttl=remaining)
+                else:
+                    await self.pod_lock_manager.release_lock(LDAP_SYNC_JOB_ID)
 
 
 class _EnabledFlag(BaseModel):
@@ -244,14 +303,14 @@ def initialize_ldap_sync(
 ) -> None:
     if pod_lock_manager.redis_cache is None:
         raise ValueError("ldap_sync requires shared Redis for cross-worker coordination")
+    trigger: Final = ldap_cron_trigger(settings.schedule)
     job: Final = LDAPSync(settings, prisma_client, pod_lock_manager, user_api_key_cache, proxy_logging_obj)
     scheduler.add_job(
         job.run,
-        "interval",
-        minutes=settings.interval_minutes,
-        next_run_time=datetime.now(timezone.utc) + timedelta(seconds=1),
+        trigger,
         id=LDAP_SYNC_JOB_ID,
         replace_existing=True,
         max_instances=1,
         coalesce=True,
+        misfire_grace_time=APSCHEDULER_MISFIRE_GRACE_TIME,
     )

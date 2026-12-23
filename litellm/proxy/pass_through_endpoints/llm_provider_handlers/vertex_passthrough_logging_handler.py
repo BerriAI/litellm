@@ -14,6 +14,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import VERTEX_BATCH_PREDICTION_JOBS_ROUTE
 from litellm.cost.rerank.calculator import rerank_cost
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation
+from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.core_helpers import (
     SupportsGet,
     as_object_list,
@@ -56,6 +57,7 @@ from litellm.types.utils import (
     SpecialEnums,
     StandardPassThroughResponseObject,
     TextCompletionResponse,
+    Usage,
 )
 
 vertex_search_api_config: Final = VertexSearchAPIVectorStoreConfig()
@@ -85,6 +87,7 @@ DISCOVERY_RANK_URL: Final = re.compile(
     r"rankingConfigs/[^/?#]+:rank(?:[?#]|$)"
 )
 _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/interactions/?$")
+_VERTEX_DECISIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/decisions/?$")
 _INTERACTION_ITEM_PATH: Final = re.compile(r"/interactions/([^/]+)/?$")
 _PENDING_INTERACTION_STATUSES: Final = frozenset({"queued", "in_progress"})
 _INTERACTIONS_RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
@@ -222,6 +225,10 @@ class VertexPassthroughLoggingHandler:
     @staticmethod
     def is_vertex_interactions_route(url_route: str) -> bool:
         return _VERTEX_INTERACTIONS_PATH.search(urlparse(url_route).path) is not None
+
+    @staticmethod
+    def is_vertex_decisions_route(url_route: str) -> bool:
+        return _VERTEX_DECISIONS_PATH.search(urlparse(url_route).path) is not None
 
     @staticmethod
     def interactions_provider(url_route: str, custom_llm_provider: str | None) -> Literal["vertex_ai", "gemini"] | None:
@@ -389,15 +396,7 @@ class VertexPassthroughLoggingHandler:
     ) -> PassThroughEndpointLoggingTypedDict:
         vertex_location: Final = _record_vertex_location(logging_obj, url_route)
         if DISCOVERY_RANK_URL.match(url_route):
-            if request_body is None:
-                return {"result": None, "kwargs": kwargs}
-            rank_model: Final = request_body.get("model") or VertexAIRerankConfig.DEFAULT_MODEL
-            if not isinstance(rank_model, str):
-                return {"result": None, "kwargs": kwargs}
-            cost: Final = sum(rerank_cost(rank_model, "vertex_ai", VertexAIRerankConfig.billed_units(request_body)))
-            billing: Final = {"response_cost": cost, "custom_llm_provider": "vertex_ai", "model": rank_model}
-            logging_obj.model_call_details.update(billing)
-            return {"result": None, "kwargs": {**kwargs, **billing}}
+            return VertexPassthroughLoggingHandler._handle_discovery_rank_response(logging_obj, kwargs, request_body)
         if VertexPassthroughLoggingHandler.is_interactions_route(url_route):
             return VertexPassthroughLoggingHandler.interactions_passthrough_handler(
                 httpx_response=httpx_response,
@@ -407,6 +406,14 @@ class VertexPassthroughLoggingHandler:
                 start_time=start_time,
                 end_time=end_time,
                 custom_llm_provider="vertex_ai",
+                vertex_location=vertex_location,
+            )
+        if VertexPassthroughLoggingHandler.is_vertex_decisions_route(url_route):
+            return VertexPassthroughLoggingHandler._handle_decisions_response(
+                httpx_response=httpx_response,
+                logging_obj=logging_obj,
+                kwargs=kwargs,
+                request_body=request_body,
                 vertex_location=vertex_location,
             )
         if "predictLongRunning" in url_route:
@@ -763,6 +770,71 @@ class VertexPassthroughLoggingHandler:
         else:
             parts: Final = require_get(request_body.get("content", {})).get("parts", [])
             return joined(" ", (require_get(part).get("text", "") for part in iter_items(parts)))
+
+    @staticmethod
+    def _handle_discovery_rank_response(
+        logging_obj: LiteLLMLoggingObj,
+        kwargs: dict[str, object],  # mutable-ok: PassThroughEndpointLoggingTypedDict carries a dict
+        request_body: Mapping[str, object] | None,
+    ) -> PassThroughEndpointLoggingTypedDict:
+        if request_body is None:
+            return {"result": None, "kwargs": kwargs}
+        rank_model: Final = request_body.get("model") or VertexAIRerankConfig.DEFAULT_MODEL
+        if not isinstance(rank_model, str):
+            return {"result": None, "kwargs": kwargs}
+        cost: Final = sum(rerank_cost(rank_model, "vertex_ai", VertexAIRerankConfig.billed_units(request_body)))
+        billing: Final = {"response_cost": cost, "custom_llm_provider": "vertex_ai", "model": rank_model}
+        logging_obj.model_call_details.update(billing)
+        return {"result": None, "kwargs": {**kwargs, **billing}}
+
+    @staticmethod
+    def _handle_decisions_response(
+        httpx_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+        kwargs: dict[str, object],  # mutable-ok: PassThroughEndpointLoggingTypedDict carries a dict
+        request_body: Mapping[str, object] | None,
+        vertex_location: str | None,
+    ) -> PassThroughEndpointLoggingTypedDict:
+        model: Final = (request_body or {}).get("model")
+        usage: Final = as_str_mapping((loads_json_object(httpx_response.text) or {}).get("usage")) or {}
+        input_tokens: Final = usage.get("total_input_tokens")
+        output_tokens: Final = usage.get("total_output_tokens", 0)
+        if not (isinstance(model, str) and model and isinstance(input_tokens, int) and isinstance(output_tokens, int)):
+            return {"result": None, "kwargs": kwargs}
+        usage_object: Final = Usage(
+            prompt_tokens=input_tokens,
+            completion_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+        )
+        usage_response: Final = ModelResponse(model=model, usage=usage_object)
+        billing: Final = {
+            "custom_llm_provider": "vertex_ai",
+            "model": model,
+            **VertexPassthroughLoggingHandler._decisions_response_cost(usage_response, model, vertex_location),
+        }
+        logged: Final = {**billing, "combined_usage_object": usage_object}
+        logging_obj.model_call_details.update(logged)
+        return {
+            "result": StandardPassThroughResponseObject(response=httpx_response.text),
+            "kwargs": {**kwargs, **logged},
+        }
+
+    @staticmethod
+    def _decisions_response_cost(
+        response: ModelResponse, model: str, vertex_location: str | None
+    ) -> Mapping[str, float]:
+        try:
+            return {
+                "response_cost": litellm.completion_cost(
+                    completion_response=response,
+                    model=model,
+                    custom_llm_provider="vertex_ai",
+                    call_type="decisions",
+                    vertex_location=vertex_location,
+                )
+            }
+        except ModelNotMappedError:
+            return {}
 
     @staticmethod
     def _handle_embed_content_response(
