@@ -56,7 +56,7 @@ def _served(result: object) -> tuple[httpx.Response, httpx.Response]:
 
 
 class _Price(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)  # pyright: ignore[reportUnannotatedClassAttribute]  # pydantic config
+    model_config = ConfigDict(populate_by_name=True, frozen=True)  # pyright: ignore[reportUnannotatedClassAttribute]  # pydantic config
     cost: Decimal = Field(alias="response_cost")
     created: datetime
     note: str | None = None
