@@ -2563,6 +2563,10 @@ class RedisCache(BaseCache):
                     pipe.lpop(key)
             flat_results: Final = await pipe.execute()
 
+            for r in flat_results:
+                if isinstance(r, Exception):
+                    raise r
+
             # Re-group the flat results back into per-key lists
             raw_results = []
             offset = 0
@@ -2581,14 +2585,19 @@ class RedisCache(BaseCache):
         for r in raw_results:
             if r is None:
                 decoded_results.append(None)
-            elif isinstance(r, list):
+            elif isinstance(r, (list, bytes, str)):
+                items = r if isinstance(r, list) else [r]
                 try:
                     decoded_results.append(
-                        [item.decode("utf-8") if isinstance(item, bytes) else item for item in r if item is not None]
+                        [
+                            item.decode("utf-8") if isinstance(item, bytes) else item
+                            for item in items
+                            if item is not None
+                        ]
                         or None
                     )
                 except Exception:
-                    decoded_results.append(r)
+                    decoded_results.append(items)
             else:
                 decoded_results.append(None)
         return decoded_results
