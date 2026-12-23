@@ -100,6 +100,7 @@ from litellm.litellm_core_utils.tool_fields import (
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     anthropic_server_tool_calls,
+    carries_anthropic_server_state,
     supports_anthropic_cache_control,
     validated_object_mapping,
 )
@@ -2544,13 +2545,21 @@ class LiteLLMCompletionResponsesConfig:
                 and _has_only_plain_text(msg)
             )
 
+        def _answers_in_plain_text(msg: object) -> bool:
+            return (
+                _role(msg) == "assistant"
+                and not _call_ids(msg)
+                and _has_only_plain_text(msg)
+                and not carries_anthropic_server_state(msg)
+            )
+
         def _kept_blocks(
             msg: object,
             blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
         ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
             if _calls_only_client_tools(msg) or len(blocks) <= _server_tool_steps(msg) + 1:
                 return blocks
-            if not _call_ids(msg) and _has_only_plain_text(msg):
+            if _answers_in_plain_text(msg):
                 return ()
             return blocks[-1:]
 
@@ -2625,13 +2634,13 @@ class LiteLLMCompletionResponsesConfig:
             elif pending:
                 # Not followed by an assistant message — keep the reasoning
                 # standalone instead of dropping it.
-                merged.append(_standalone(pending, follows_answer=bool(merged) and _role(merged[-1]) == "assistant"))
+                merged.append(_standalone(pending, follows_answer=bool(merged) and _answers_in_plain_text(merged[-1])))
                 pending = []
 
             merged.append(msg)
 
         if pending:
-            merged.append(_standalone(pending, follows_answer=bool(merged) and _role(merged[-1]) == "assistant"))
+            merged.append(_standalone(pending, follows_answer=bool(merged) and _answers_in_plain_text(merged[-1])))
 
         return merged
 

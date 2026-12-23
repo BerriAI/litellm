@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.tool_fields import (
     with_renamed_tool_calls,
     with_tool_calls_named_as_declared,
 )
+from litellm.llms.anthropic.common_utils import carries_anthropic_server_state
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.litellm_completion_transformation.client_tool_search import (
     bridge_client_tool_search,
@@ -97,12 +98,14 @@ def _normalize_redacted_function_arguments(tool_call: object, custom_tool_names:
 
 def _without_unplaceable_thinking(message: Message) -> Message:
     """
-    A stored answer with plain text, no tool calls, and more than one signed
-    thinking block replays without them, since its text parts were joined and
+    A stored answer with plain text, no tool calls or Claude server tool state,
+    and more than one signed thinking block replays without them, since its text parts were joined and
     Claude rejects a block put back after text it was not written after.
     """
+    if getattr(message, "tool_calls", None) or carries_anthropic_server_state(message):
+        return message
     thinking_blocks: Final = getattr(message, "thinking_blocks", None) or ()
-    if getattr(message, "tool_calls", None) or not isinstance(message.content, str) or len(thinking_blocks) < 2:
+    if not isinstance(message.content, str) or len(thinking_blocks) < 2:
         return message
     return message.model_copy(update={"thinking_blocks": None})
 

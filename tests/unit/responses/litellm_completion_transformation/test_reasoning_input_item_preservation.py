@@ -287,6 +287,41 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == step_blocks
         assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
+    @pytest.mark.parametrize("reasoning_after_answer", [False, True], ids=["reasoning_first", "reasoning_after"])
+    def test_merge_keeps_the_newest_block_on_an_answer_carrying_claude_server_tool_state(
+        self, reasoning_after_answer: bool
+    ) -> None:
+        answer: Final = {
+            "role": "assistant",
+            "content": "Ran it.",
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_1",
+                        "type": "function",
+                        "function": {"name": "bash_code_execution", "arguments": '{"command": "ls"}'},
+                    }
+                ]
+            },
+        }
+        reasoning: Final = {
+            "role": "assistant",
+            "content": None,
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": "older", "signature": "a"},
+                {"type": "thinking", "thinking": "newer", "signature": "b"},
+            ],
+        }
+        messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
+            [answer, reasoning, {"role": "user", "content": "and?"}]
+            if reasoning_after_answer
+            else [reasoning, answer]
+        )
+        kept: Final = [
+            block["thinking"] for message in messages for block in (message.get("thinking_blocks") or [])
+        ]
+        assert kept == (["older"] if reasoning_after_answer else ["newer"])
+
     def test_merge_drops_every_block_on_a_multi_block_text_answer(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [

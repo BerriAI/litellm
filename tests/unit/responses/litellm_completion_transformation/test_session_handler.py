@@ -842,18 +842,35 @@ def test_stored_custom_tool_call_without_input_is_replayed_with_its_content_wrap
 
 
 @pytest.mark.parametrize(
-    ("tool_calls", "replays_thinking"),
+    ("tool_calls", "provider_specific_fields", "replays_thinking"),
     [
-        pytest.param(None, False, id="text_answer"),
+        pytest.param(None, None, False, id="text_answer"),
         pytest.param(
             [{"id": "toolu_1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}],
+            None,
             True,
             id="client_tool_call",
+        ),
+        pytest.param(
+            None,
+            {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_1",
+                        "type": "function",
+                        "function": {"name": "bash_code_execution", "arguments": '{"command": "ls"}'},
+                    }
+                ]
+            },
+            True,
+            id="server_tool_call",
         ),
     ],
 )
 def test_stored_multi_block_answer_replays_thinking_only_where_it_can_be_placed(
-    tool_calls: list[dict[str, object]] | None, replays_thinking: bool
+    tool_calls: list[dict[str, object]] | None,
+    provider_specific_fields: dict[str, object] | None,
+    replays_thinking: bool,
 ) -> None:
     blocks: Final = [{"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(2)]
     history: Final = []
@@ -871,6 +888,7 @@ def test_stored_multi_block_answer_replays_thinking_only_where_it_can_be_placed(
                             "content": "Part 1: no. Part 2: 97 x 103.",
                             "thinking_blocks": blocks,
                             "tool_calls": tool_calls,
+                            "provider_specific_fields": provider_specific_fields,
                         },
                     }
                 ],
