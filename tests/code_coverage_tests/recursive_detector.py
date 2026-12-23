@@ -14,6 +14,7 @@ IGNORE_FUNCTIONS = [
     "_with_setting",  # depth is len(path), a literal tuple of at most four keys in zoom_ai's _ZOOM_SETTINGS.
     "check_opaque_inference_controls",  # DEFAULT_MAX_RECURSE_DEPTH bound, rejects unchecked nesting with HTTP 403.
     "_json_cost",  # bounded at depth 32 and consumed under byte/node limits.
+    "_carries_model_access_denial",  # DEFAULT_MAX_RECURSE_DEPTH relay hops, each a strictly shorter string.
     "_without_path",  # depth is len(loc) of a ResponseAPIUsage validation error, at most its three nesting levels.
     "_usage_keeping_valid_fields",  # each call drops at least one key the usage mapping holds, so it ends once valid.
     "_ids_to_walk",  # cache key walker, bounded at _REPR_WALK_MAX_DEPTH (32) with a cycle guard.
@@ -137,6 +138,7 @@ IGNORE_FUNCTIONS = [
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
     "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
+    "_groups_reached_through",  # OCR fallback reach: max depth set (DEFAULT_MAX_RECURSE_DEPTH); each call adds unseen group names, so a finite config ends sooner.
     "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
 ]
 

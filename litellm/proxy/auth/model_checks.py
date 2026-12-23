@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.litellm_logging import use_custom_pricing_for_mo
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import configured_api_base, deployment_server
 from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter, PatternUtils
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
+from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 from litellm.llms.fireworks_ai.common_utils import FIREROUTER
 from litellm.llms.ollama.common_utils import server_reported_model_info
 from litellm.proxy._types import SpecialModelNames, UserAPIKeyAuth
@@ -42,6 +43,8 @@ from litellm.utils import (
     get_valid_models,
     looks_up_model_info_at_runtime,
     potential_model_names_in_lookup_order,
+    provider_lists_served_model_ids,
+    resolve_check_provider_endpoint,
 )
 
 LLM_PROVIDER_PREFIXES: Final = frozenset(llm_provider.value for llm_provider in LlmProviders)
@@ -142,21 +145,38 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     if provider == "*":
         return get_valid_models(litellm_params=litellm_params)
 
-    if provider in litellm.models_by_provider:
-        provider_models: Final = get_valid_models(custom_llm_provider=provider, litellm_params=litellm_params)
-        return provider_models
+    if provider not in litellm.models_by_provider and _provider_model_info(provider) is None:
+        return None
+    return get_valid_models(
+        check_provider_endpoint=True if provider == LlmProviders.LITELLM_PROXY.value else None,
+        custom_llm_provider=provider,
+        litellm_params=litellm_params,
+    )
 
+
+def _lists_served_model_ids(provider: str, litellm_params: LiteLLM_Params | None) -> bool:
+    return resolve_check_provider_endpoint(None, litellm_params) and provider_lists_served_model_ids(provider)
+
+
+def _routable_served_ids(
+    provider: str, litellm_params: LiteLLM_Params | None, provider_models: Sequence[str]
+) -> Sequence[str]:
+    if not _lists_served_model_ids(provider, litellm_params):
+        return provider_models
+    provider_id_prefix: Final = f"{provider}/"
+    if litellm_params is not None and litellm_params.custom_llm_provider not in (None, provider):
+        return tuple(
+            served_model_id for served_model_id in provider_models if served_model_id.startswith(provider_id_prefix)
+        )
+    return tuple(f"{provider_id_prefix}{served_model_id}" for served_model_id in provider_models)
+
+
+def _provider_model_info(provider: str) -> BaseLLMModelInfo | None:
     try:
         llm_provider: Final = LlmProviders(provider)
     except ValueError:
         return None
-    if ProviderConfigManager.get_provider_model_info(model=None, provider=llm_provider) is None:
-        return None
-    return get_valid_models(
-        check_provider_endpoint=True if llm_provider == LlmProviders.LITELLM_PROXY else None,
-        custom_llm_provider=provider,
-        litellm_params=litellm_params,
-    )
+    return ProviderConfigManager.get_provider_model_info(model=None, provider=llm_provider)
 
 
 def _get_models_from_access_groups(
@@ -638,7 +658,24 @@ def _ids_routing_through_catch_all(
 
 def _catch_all_catalog(litellm_params: LiteLLM_Params | None) -> Sequence[str]:
     pinned_provider: Final = litellm_params.custom_llm_provider if litellm_params is not None else None
-    return get_provider_models(provider=pinned_provider or "*", litellm_params=litellm_params) or ()
+    catalog_ids: Final = get_provider_models(provider=pinned_provider or "*", litellm_params=litellm_params) or ()
+    if pinned_provider is None or not _lists_served_model_ids(pinned_provider, litellm_params):
+        return catalog_ids
+    provider_id_prefix: Final = f"{pinned_provider}/"
+    return tuple(
+        f"{provider_id_prefix}{served_model_id}" if served_model_id.startswith(provider_id_prefix) else served_model_id
+        for served_model_id in catalog_ids
+    )
+
+
+def _pins_a_catch_all_to_a_live_listing(wildcard_model: str, litellm_params: LiteLLM_Params | None) -> bool:
+    return (
+        wildcard_model != "*"
+        and litellm_params is not None
+        and litellm_params.model == "*"
+        and litellm_params.custom_llm_provider is not None
+        and _lists_served_model_ids(litellm_params.custom_llm_provider, litellm_params)
+    )
 
 
 def _catalog_ids_a_wider_name_matches(
@@ -797,6 +834,7 @@ def _custom_llm_provider_prefix(wildcard_model: str, litellm_params: LiteLLM_Par
         or not litellm_params.custom_llm_provider
         or "/" in wildcard_model
         or wildcard_model == "*"
+        or _pins_a_catch_all_to_a_live_listing(wildcard_model, litellm_params)
         or "/" in litellm_params.model
         or not _check_wildcard_routing(litellm_params.model)
     ):
@@ -828,7 +866,8 @@ def _known_models_from_wildcard(
         else _deployment_pattern_naming_listed_ids(wildcard_model, litellm_params)
     )
     wildcard_provider_prefix, has_provider_prefix, wildcard_suffix = wildcard_model_to_expand.partition("/")
-    if not has_provider_prefix and deployment_pattern_naming_listed_ids is None:
+    pins_a_catch_all: Final = _pins_a_catch_all_to_a_live_listing(wildcard_model, litellm_params)
+    if not has_provider_prefix and deployment_pattern_naming_listed_ids is None and not pins_a_catch_all:
         return ()
 
     # Use provider from litellm_params when available, otherwise from wildcard prefix
@@ -848,15 +887,16 @@ def _known_models_from_wildcard(
         if litellm_params is not None and litellm_params.model == "*"
         else None
     )
-    if routes_through_catch_all is not None and not _names_whole_models(wildcard_model):
+    if routes_through_catch_all is not None and (pins_a_catch_all or not _names_whole_models(wildcard_model)):
         return _ids_routing_through_catch_all(
             wildcard_model, _catch_all_catalog(litellm_params), routes_through_catch_all
         )
 
-    wildcard_models = get_provider_models(provider=provider, litellm_params=litellm_params)
+    provider_models: Final = get_provider_models(provider=provider, litellm_params=litellm_params)
 
-    if wildcard_models is None:
+    if provider_models is None:
         return ()
+    wildcard_models = _routable_served_ids(provider, litellm_params, provider_models)
     if deployment_pattern_naming_listed_ids is not None:
         return _ids_routing_to_catalog_models(
             name_pattern=wildcard_model,
@@ -874,7 +914,7 @@ def _known_models_from_wildcard(
             for wc_model in wildcard_models
             if wc_model.removeprefix(provider_id_prefix).startswith(model_prefix)
         ]
-        if filtered_wildcard_models:
+        if filtered_wildcard_models or _lists_served_model_ids(provider, litellm_params):
             wildcard_models = filtered_wildcard_models
         else:
             # add model prefix to wildcard models

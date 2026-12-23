@@ -759,28 +759,11 @@ def _config_auth_profiles(name: str, config: MCPServerConfig) -> tuple[MCPAuthPr
     for profile in profiles:
         if not isinstance(profile, ClientCredentialsAuthProfile):
             raise _invalid_profile_config(name, "additional_auth requires client_credentials profiles")
-        if not _valid_profile_token_url(profile.token_url):
-            raise _invalid_profile_config(name, f"Profile '{profile.id}' has an invalid token_url")
     return profiles
 
 
 def _invalid_profile_config(name: str, reason: str) -> ValueError:
     return ValueError(f"Invalid config for MCP server '{name}': {reason}")
-
-
-def _valid_profile_token_url(value: str | None) -> bool:
-    if not value or any(ch.isspace() or ch in "#\\" for ch in value):
-        return False
-    try:
-        url: Final = httpx.URL(value)
-    except (httpx.InvalidURL, ValueError):
-        return False
-    return (
-        url.scheme in ("http", "https")
-        and bool(url.host)
-        and not url.userinfo
-        and (url.port is None or 0 < url.port <= 65535)
-    )
 
 
 def _config_identifier_owners(
@@ -1939,6 +1922,16 @@ def _extract_upstream_auth_failure(
 def _upstream_failure_suffix(exc: BaseException) -> str:
     detail: Final = describe_upstream_http_failure(exc)
     return f"\n  upstream exchange: {detail}" if detail else ""
+
+
+def _challenge_rejected_forwarded_read(server: MCPServer, error: BaseException) -> None:
+    """Ask the client to sign in again when the upstream answered a read with 401 to its own token."""
+    if not server.is_client_forwarded_token or server.spec_path:
+        return
+    response: Final = get_scope_response()
+    failure: Final = _extract_upstream_auth_failure(error)
+    if response is not None and failure is not None and failure[0] == 401:
+        response.deny(MCPUpstreamAuthError(401, None, server.name, client_reauth=True))
 
 
 async def _note_scope_refusal(
@@ -6031,6 +6024,7 @@ class MCPServerManager:
                 allow_input_required=allow_input_required,
             )
         except Exception as error:
+            _challenge_rejected_forwarded_read(server, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
             raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result
@@ -6084,6 +6078,7 @@ class MCPServerManager:
                 get_prompt_request_params, allow_input_required=allow_input_required
             )
         except Exception as error:
+            _challenge_rejected_forwarded_read(server, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
             raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result

@@ -27,10 +27,10 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm.llms.bedrock.application_inference_profile import FIRST_LOOKUP_WAIT_SECONDS
+from litellm.llms.bedrock.chat import inference_profile_pricing
 from litellm.llms.bedrock.chat.inference_profile_pricing import (
     INFERENCE_PROFILE_CALL_WAIT_SECONDS,
-    INFERENCE_PROFILE_LOOKUP_TIMEOUT,
-    INFERENCE_PROFILE_MODELS,
     application_profile_pricing,
 )
 from litellm.llms.bedrock.chat.invoke_handler import (
@@ -4032,7 +4032,7 @@ _HANG_GUARD_SECONDS: Final = 60.0
 
 @pytest.fixture
 def _long_profile_lookup_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(INFERENCE_PROFILE_MODELS, "_wait_seconds", _LONG_LOOKUP_WAIT_SECONDS)
+    monkeypatch.setattr(inference_profile_pricing, "INFERENCE_PROFILE_CALL_WAIT_SECONDS", _LONG_LOOKUP_WAIT_SECONDS)
 
 
 def _never_answered(request: httpx.Request) -> httpx.ReadTimeout:
@@ -4079,7 +4079,7 @@ def _bedrock_answering_once_its_profile_lookup_settles(
     released: Final = threading.Event()
     control_plane, lookups = _bedrock_with_control_plane(arn, _hangs_until(released), aws)
     runtime: Final = _bedrock_runtime(arn)
-    pricing: Final = application_profile_pricing(f"bedrock/converse/{arn}", {}, {}, None, None)
+    pricing: Final = application_profile_pricing(f"bedrock/converse/{arn}", {}, {}, None, None, None)
     assert pricing is not None
 
     def route(request: httpx.Request) -> httpx.Response:
@@ -4185,11 +4185,11 @@ def test_a_profile_lookup_slower_than_a_sync_streamed_calls_first_output_deadlin
     _, lookups = _bedrock_with_control_plane(arn, slow_upstream_answer(profile.encode()), respx_mock)
     respx_mock.post(path__startswith="/model/").mock(side_effect=_bedrock_runtime(arn))
     router: Final = _router_with_a_first_output_deadline(f"bedrock/converse/{arn}")
-    pricing: Final = application_profile_pricing(f"bedrock/converse/{arn}", {}, {}, None, None)
+    pricing: Final = application_profile_pricing(f"bedrock/converse/{arn}", {}, {}, None, None, None)
     assert pricing is not None
 
     _streamed_cost(router)
-    settle_by: Final = time.monotonic() + INFERENCE_PROFILE_LOOKUP_TIMEOUT
+    settle_by: Final = time.monotonic() + FIRST_LOOKUP_WAIT_SECONDS
     while pricing.settled_model_id() is None and time.monotonic() < settle_by:
         time.sleep(0.01)
     next_cost: Final = _streamed_cost(router)
@@ -4286,7 +4286,7 @@ def _profile_readable_only_with(access_key_id: str) -> Callable[[httpx.Request],
 
 @pytest.mark.usefixtures("_aws_test_credentials", "local_model_cost_map")
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
-def test_a_profile_lookup_denied_to_one_aws_identity_still_prices_calls_from_an_identity_that_can_read_it(
+def test_a_profile_lookup_denied_to_one_aws_identity_prices_every_identity_once_another_identity_reads_it(
     is_async: bool, respx_mock: respx.MockRouter
 ) -> None:
     arn: Final = _fresh_application_profile_arn()
@@ -4304,5 +4304,5 @@ def test_a_profile_lookup_denied_to_one_aws_identity_still_prices_calls_from_an_
     costs: Final = (cost_as("denied-key-id"), cost_as("allowed-key-id"), cost_as("denied-key-id"))
 
     assert isinstance(model_id_cost, float) and model_id_cost > 0
-    assert costs == (None, pytest.approx(model_id_cost), None)
+    assert costs == (None, pytest.approx(model_id_cost), pytest.approx(model_id_cost))
     assert len(lookups) == 2

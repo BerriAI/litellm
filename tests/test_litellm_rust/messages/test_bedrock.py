@@ -17,6 +17,7 @@ from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped Messages entries to their call shape
 from urllib.parse import quote
 
+import httpx
 import pytest
 from botocore.exceptions import NoCredentialsError, PartialCredentialsError, ProfileNotFound
 from pydantic import TypeAdapter
@@ -26,11 +27,9 @@ from litellm.anthropic_beta_headers_manager import reload_beta_headers_config
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import model_cost_table
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError
-from litellm.llms.bedrock.chat import inference_profile_pricing
-from litellm.llms.bedrock.chat.inference_profile_pricing import (
-    INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT,
-    request_profile_pricing,
-)
+from litellm.llms.bedrock import application_inference_profile
+from litellm.llms.bedrock.application_inference_profile import PROFILE_LOOKUP_WORKERS
+from litellm.llms.bedrock.chat.inference_profile_pricing import request_profile_pricing
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.bedrock_mantle.common_utils import BedrockMantleAuthError
 from litellm.types.utils import CredentialItem
@@ -470,7 +469,7 @@ class _Billing(CustomLogger):
 
 
 def _lookups_wait_for_their_release() -> AbstractContextManager[None]:
-    return rebound(inference_profile_pricing, "INFERENCE_PROFILE_LOOKUP_TIMEOUT", _HANG_GUARD_SECONDS)
+    return rebound(application_inference_profile, "PROFILE_LOOKUP_TIMEOUTS", httpx.Timeout(_HANG_GUARD_SECONDS))
 
 
 def _fresh_profile_arn() -> str:
@@ -971,24 +970,22 @@ async def test_bedrock_invoke_profile_lookups_for_many_aws_sessions_never_run_mo
     server.expected_requests = None
     stalled: Final = threading.Event()
     model: Final = f"bedrock/invoke/anthropic/{_fresh_profile_arn()}"
-    tokens: Final = tuple(f"session-{index}" for index in range(2 * INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT + 1))
+    tokens: Final = tuple(f"session-{index}" for index in range(PROFILE_LOOKUP_WORKERS + 1))
 
     with recording_service() as control_plane, _lookups_wait_for_their_release():
-        control_plane.expected_requests = INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT + 1
+        control_plane.expected_requests = len(tokens) + 1
         control_plane.default_response = replace(
             _profile_running(_PROFILE_MODEL), hold=Hold(stalled, _HANG_GUARD_SECONDS)
         )
         sessions: Final = tuple(_as_session(model, control_plane, token) for token in tokens)
         await asyncio.gather(*(_answer(server, False, **session) for session in sessions))
-        await _until(lambda: len(control_plane.requests) >= INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT)
+        await _until(lambda: len(control_plane.requests) >= PROFILE_LOOKUP_WORKERS)
         stalled_lookups: Final = len(control_plane.requests)
         stalled.set()
-        await _until(
-            lambda: sum(_settled(model, session) for session in sessions) == INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT
-        )
+        await _until(lambda: all(_settled(model, session) for session in sessions))
         await _answer(server, False, **_as_session(model, control_plane, "session-after-the-stall"))
 
-    assert stalled_lookups == INFERENCE_PROFILE_LOOKUPS_IN_FLIGHT
+    assert stalled_lookups == PROFILE_LOOKUP_WORKERS
     assert_served_natively(server, count=len(tokens) + 1)
 
 
