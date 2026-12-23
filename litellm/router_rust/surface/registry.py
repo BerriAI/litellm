@@ -200,7 +200,12 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost_above_200k_tokens",
 )
 _FLAT_CACHE_RATE_FIELDS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
-_TIER_CACHE_RATE_FIELDS: Final = (*_FLAT_CACHE_RATE_FIELDS, "explicit_cache_read_input_token_cost")
+_TIER_CACHE_RATE_FIELDS: Final = (
+    *_FLAT_CACHE_RATE_FIELDS,
+    "explicit_cache_read_input_token_cost",
+    "cache_creation_input_token_cost_above_1hr",
+    "cache_creation_input_token_cost_above_12hr",
+)
 _TOKEN_THRESHOLD: Final = re.compile(r"_above_\d+k?_tokens")
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"

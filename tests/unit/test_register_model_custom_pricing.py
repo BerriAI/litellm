@@ -2017,6 +2017,55 @@ def test_tiered_deployment_cache_read_price_leaves_explicit_cache_reads_at_the_t
         del router
 
 
+@pytest.mark.parametrize("prompt_tokens", [pytest.param(101000, id="first-tier"), pytest.param(301000, id="second-tier")])
+def test_tiered_deployment_bills_12_hour_cache_writes_at_its_12_hour_write_rate(prompt_tokens: int) -> None:
+    from litellm import Router
+    from litellm.types.utils import CacheCreationTokenDetails, ModelResponse, PromptTokensDetailsWrapper, Usage
+
+    deployment_id: Final = "tiered-12-hour-write-price"
+    twelve_hour_write_rate: Final = 9e-9
+    written_tokens: Final = prompt_tokens - 1000
+    original_entries: Final = _snapshot_model_cost_entries(["gpt-6-luna", "opencode_go/gpt-6-luna", deployment_id])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "tiered-12-hour-write-price",
+                "litellm_params": {"model": "opencode_go/gpt-6-luna", "api_key": "unused"},
+                "model_info": {
+                    "id": deployment_id,
+                    "input_cost_per_token": _CUSTOM_INPUT_RATE,
+                    "cache_creation_input_token_cost_above_12hr": twelve_hour_write_rate,
+                },
+            }
+        ]
+    )
+    try:
+        cost: Final = litellm.completion_cost(
+            completion_response=ModelResponse(
+                model="gpt-6-luna",
+                usage=Usage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=0,
+                    total_tokens=prompt_tokens,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(
+                        cache_creation_tokens=written_tokens,
+                        cache_creation_token_details=CacheCreationTokenDetails(
+                            ephemeral_12h_input_tokens=written_tokens
+                        ),
+                    ),
+                ),
+            ),
+            model="opencode_go/gpt-6-luna",
+            custom_llm_provider="opencode_go",
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+        assert cost == pytest.approx(1000 * _CUSTOM_INPUT_RATE + written_tokens * twelve_hour_write_rate)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
 _REAL_TIME_CACHE_RATE_ONLY: Final = {"cache_read_input_token_cost": 1e-5}
 _FREE_REAL_TIME_CACHE_RATE_ONLY: Final = {"cache_read_input_token_cost": 0}
 _BATCH_CACHE_RATE: Final = {"cache_read_input_token_cost": 1e-5, "cache_read_input_token_cost_batches": 3e-6}
