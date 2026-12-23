@@ -81,7 +81,15 @@ def test_without_a_database_the_store_is_unavailable(app: FastAPI) -> None:
     )
 
 
-@pytest.mark.parametrize(("method", "path"), [("POST", _PATH), ("GET", f"{_PATH}/x"), ("POST", f"{_PATH}/x/withdraw")])
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", _PATH),
+        ("GET", f"{_PATH}/x"),
+        ("POST", f"{_PATH}/x/withdraw"),
+        ("POST", f"{_PATH}/x/decide"),
+    ],
+)
 def test_a_member_without_the_agent_features_is_refused(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch, method: str, path: str
 ) -> None:
@@ -110,7 +118,7 @@ def test_the_route_is_in_no_api_schema_while_on(app: FastAPI) -> None:
     assert _PATH not in app.openapi()["paths"]
 
 
-@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/withdraw")])
+@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/withdraw"), ("POST", "/decide")])
 def test_the_routes_for_one_change_do_not_exist_while_off(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch, method: str, suffix: str
 ) -> None:
@@ -119,9 +127,9 @@ def test_the_routes_for_one_change_do_not_exist_while_off(
     assert (answer.status_code, answer.json()) == (404, {"detail": "Not Found"})
 
 
-@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/withdraw")])
+@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/withdraw"), ("POST", "/decide")])
 def test_without_a_database_one_change_is_unavailable(app: FastAPI, method: str, suffix: str) -> None:
-    answer: Final = TestClient(app).request(method, f"{_PATH}/x{suffix}")
+    answer: Final = TestClient(app).request(method, f"{_PATH}/x{suffix}", content=b'{"deploy":true}' if suffix else b"")
     assert (answer.status_code, answer.json()["detail"]["code"]) == (503, "store_unavailable")
 
 
@@ -155,7 +163,7 @@ def test_a_withdrawal_that_cannot_be_right_is_refused_before_anything_is_read(
 
 @pytest.mark.parametrize("machine", [{"agent_id": "own"}, {"impersonated_by": "service"}])
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN])
-@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/withdraw")])
+@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/withdraw"), ("POST", "/decide")])
 def test_one_change_is_refused_to_a_caller_that_is_not_a_person(
     app: FastAPI,
     monkeypatch: pytest.MonkeyPatch,
@@ -171,3 +179,24 @@ def test_one_change_is_refused_to_a_caller_that_is_not_a_person(
     )
     answer: Final = TestClient(app).request(method, f"{_PATH}/x{suffix}")
     assert (answer.status_code, answer.json()["detail"]["code"]) == (403, "forbidden")
+
+
+def test_a_route_that_hides_a_change_from_a_viewer_answers_like_a_missing_one(app: FastAPI) -> None:
+    def hidden() -> UserAPIKeyAuth:
+        raise ProxyException(message="Not Found", type="auth_error", param="change_request", code=404)
+
+    app.dependency_overrides[user_api_key_auth] = hidden
+    answer: Final = TestClient(app).post(f"{_PATH}/x/decide", json={"deploy": True})
+    assert (answer.status_code, answer.json()) == (404, {"detail": "Not Found"})
+
+
+@pytest.mark.parametrize(
+    ("content", "code"),
+    [(b"", "invalid_field"), (b"{}", "invalid_field"), (b'{"deploy":false}', "invalid_note")],
+)
+def test_a_decision_that_cannot_be_right_is_refused_before_anything_is_read(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, content: bytes, code: str
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    answer: Final = TestClient(app).post(f"{_PATH}/x/decide", content=content)
+    assert (answer.status_code, answer.json()["detail"]["code"]) == (400, code)

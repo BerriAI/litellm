@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Final
 
-from pydantic import AliasChoices, ConfigDict, Field, ValidationError
+from pydantic import AliasChoices, ConfigDict, Field, ValidationError, field_validator
 
 from litellm.proxy._types import MCPApprovalStatus, NewMCPServerRequest
 from litellm.proxy.mcp_server.mcp_catalog import CatalogPreset, mcp_url_key, one_click_refusal
@@ -49,6 +49,11 @@ class MCPCatalogInstallRequest(LiteLLMBaseModel):
     servers: tuple[str, ...] = Field(min_length=1, max_length=200)
     access_groups: tuple[str, ...] = ()
     allow_all_keys: bool = False
+
+    @field_validator("access_groups")
+    @classmethod
+    def _each_name_once(cls, groups: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(name for group in groups if (name := group.strip())))
 
 
 @dataclass(frozen=True, slots=True)

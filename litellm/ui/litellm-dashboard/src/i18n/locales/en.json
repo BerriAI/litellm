@@ -12713,6 +12713,9 @@
         },
         "crowdstrikeAidr": {
           "description": "CrowdStrike AIDR scans prompts and responses for AI security risks and applies the policies configured in CrowdStrike."
+        },
+        "realmlabs": {
+          "description": "RealmGuard checks every prompt and reply against your Realm Labs policies, and blocks or redacts what they don't allow."
         }
       },
       "subcategories": {
@@ -14897,7 +14900,8 @@
         "cloud": "Cloud",
         "system": "System",
         "finance": "Finance",
-        "eCommerce": "E-Commerce"
+        "eCommerce": "E-Commerce",
+        "googleWorkspace": "Google Workspace"
       },
       "searchPlaceholder": "Search servers...",
       "errors": {
@@ -15308,6 +15312,11 @@
         "connected": "Connected",
         "update": "Update",
         "connect": "Connect"
+      },
+      "oauthClient": {
+        "missing": "Client ID needed",
+        "configHint": "Set client_id for this server in config.yaml",
+        "add": "Add client ID"
       }
     },
     "userEnvVarsModal": {
@@ -15621,23 +15630,84 @@
     "catalogInstall": {
       "adding": "Installing...",
       "requestFailed": "Could not confirm installation of {{servers}}. Check the server list and proxy logs before trying again.",
-      "addedServer": "{{server}} installed"
+      "addedServer": "{{server}} installed",
+      "access": {
+        "label": "Install for",
+        "admins": "Admins only",
+        "everyone": "Everyone",
+        "groups": "MCP access groups",
+        "groupsPlaceholder": "Choose or type MCP access groups"
+      },
+      "proxyUrlWarning": "PROXY_BASE_URL is not set on this proxy, so users may have to sign in again and again, and some vendors refuse sign-in. Set it to the HTTPS URL your users open.",
+      "changing": "Changing...",
+      "changed": "Changed who can use {{server}}",
+      "changeUnconfirmed": "Could not confirm the change for {{server}}. This list shows who has it now."
+    },
+    "vendorClient": {
+      "title": "Add a client ID for {{vendor}}",
+      "appliesTo": "Used by: {{servers}}",
+      "nothingMissing": "No {{vendor}} server is missing a client ID any more.",
+      "useNewApp": "To use this one instead, copy it into the server's settings.",
+      "callbackUrl": "Callback URL",
+      "copyCallback": "Copy callback URL",
+      "setupGuide": "Open the setup guide",
+      "setupGuideFor": "Open the setup guide for {{servers}}",
+      "scopes": "Scopes to allow on it: {{scopes}}",
+      "httpsNeeded": "{{vendor}} accepts only an HTTPS callback URL. Set PROXY_BASE_URL to the HTTPS URL your users open first.",
+      "clientId": "Client ID",
+      "clientSecret": "Client secret",
+      "cancel": "Cancel",
+      "save": "Save",
+      "saving": "Saving...",
+      "saved": "The {{vendor}} servers now have a client ID",
+      "saveFailed": "Not saved for: {{servers}}. Save again to retry.",
+      "onlyCopy": "GitHub gives this client secret only once, and it is not saved yet.",
+      "discard": "Close without saving",
+      "keptExisting": "Someone else already added a client for {{servers}}. It was kept.",
+      "github": {
+        "description": "Create a GitHub App from here. Enter the organization that owns your repositories. Only its members can sign in, and without an organization only you can. The app can read and write code, issues, and pull requests. Add other permissions in its settings on GitHub. GitHub asks you to confirm, then brings you back with the client ID filled in.",
+        "organization": "Organization (optional)",
+        "create": "Create GitHub App",
+        "nameOnly": "Enter only the organization's name, not its address.",
+        "stateMismatch": "This GitHub App was not started from this tab. Create it again from Add client ID.",
+        "exchangeFailed": "GitHub did not return the client ID. Create the app again, or paste its client ID and secret.",
+        "installDescription": "Last step: install the app on the account that owns it, so it can reach the repositories there. If another admin added a GitHub client ID before you, install their app instead. You can also do this later from the app's settings on GitHub, under Install App.",
+        "install": "Install on GitHub"
+      },
+      "slack": {
+        "description": "Opens Slack with the app already filled in. Create it, then paste its client ID and secret here.",
+        "create": "Create Slack app"
+      },
+      "microsoft": {
+        "description": "Run this in Azure Cloud Shell (Bash) as a tenant administrator. It creates one app and prints the tenant ID, client ID, and secret to paste here. Then open the link it prints to approve the permissions. The page you land on may say a code is missing, which you can ignore.",
+        "tenantId": "Tenant ID",
+        "tenantFormat": "Only the ID or domain, such as contoso.onmicrosoft.com",
+        "copy": "Copy script"
+      }
     },
     "catalog": {
       "ready": "One-click install",
       "readyDescription": "Nothing to set up. Most ask people to sign in with their own account the first time they use the server.",
       "needsSetup": "Needs setup first",
-      "needsSetupDescription": "Each of these needs something from you before anyone can use it.",
+      "needsSetupDescription": "Each of these needs something from you first. They start as admins only. Open one to more people in its settings.",
       "add": "Install",
       "setUp": "Set up",
       "added": "Installed",
       "needs": {
-        "client": "Needs a client ID",
+        "client": "Needs a client ID from {{vendor}}",
         "url": "Needs your server's URL",
         "keys": "Needs keys or connection details",
         "command": "Runs a command on your gateway",
         "localhost": "Sign-in works only on a localhost gateway"
-      }
+      },
+      "addedForEveryone": "Installed for everyone",
+      "addedForAdmins": "Installed for admins",
+      "addedForGroups_one": "Installed for {{count}} group",
+      "addedForGroups_other": "Installed for {{count}} groups",
+      "changeToAdmins": "Change to admins",
+      "changeToEveryone": "Change to everyone",
+      "changeToGroups_one": "Change to {{count}} group",
+      "changeToGroups_other": "Change to {{count}} groups"
     }
   },
   "mcpTools": {

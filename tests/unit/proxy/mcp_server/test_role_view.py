@@ -63,7 +63,9 @@ _SEEN_WITH_CONFIG_READ: Final = frozenset(
     audience subject_token_type token_exchange_profile static_headers env_vars""".split()
 )
 _SEEN_IN_OUR_FORM: Final = frozenset({"mcp_info", "health_check_error"})
-_NEVER_SEEN: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
+_NEVER_SEEN: Final = frozenset(
+    {"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding", "needs_oauth_client"}
+)
 
 
 def test_every_field_of_a_server_is_placed_in_one_group() -> None:
@@ -76,6 +78,7 @@ def test_every_field_of_a_server_is_placed_in_one_group() -> None:
 _FILLED: Final = {
     "server_id": "server",
     "is_config": True,
+    "needs_oauth_client": "github",
     "server_name": "srv",
     "alias": "al",
     "description": "d",
@@ -280,6 +283,14 @@ def test_an_address_saved_as_a_name_is_never_shown(address: str, held: frozenset
 
     assert info_for_role(server) == {"server_name": "weather"}
     assert server_shown(server, held).mcp_info == {"server_name": "weather"}
+
+
+def test_an_address_stored_without_a_scheme_is_not_shown_as_a_name() -> None:
+    address: Final = "mcp.example.com/mcp/zq-path-secret"
+
+    assert info_for_role(_server(url=address, server_name="weather", mcp_info={"server_name": address})) == {
+        "server_name": "weather"
+    }
 
 
 @pytest.mark.parametrize("name", ["weather", "Weather tools", "weather.v2", "monday.com", "CI/CD", "docs_search"])

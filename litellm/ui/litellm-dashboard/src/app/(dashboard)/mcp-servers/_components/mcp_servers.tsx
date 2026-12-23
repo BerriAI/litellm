@@ -43,6 +43,7 @@ import type {
   Team,
 } from "@/components/mcp_tools/types";
 import MCPDiscovery from "./mcp_discovery";
+import { useVendorClientSetup } from "./VendorClient/VendorClientSetup";
 import { ByokCredentialModal } from "@/components/mcp_tools/ByokCredentialModal";
 import { uiHref } from "@/utils/uiHref";
 import { cn } from "@/lib/cva.config";
@@ -164,6 +165,9 @@ const roleAccess = (role: string | null) => ({
 // The routes that add or change servers refuse everyone else, so nobody else is offered their controls
 const canWriteServers = (userRole: string | null, isViewOnly: boolean) =>
   isProxyAdminRole(userRole ?? "") && !isViewOnly;
+
+const canEditHere = (userRole: string | null, isViewOnly: boolean, controlPlane: object | null) =>
+  canWriteServers(userRole, isViewOnly) && controlPlane === null;
 
 const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, isViewOnly = false }) => {
   const { t } = useTranslation();
@@ -375,6 +379,14 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
     refetch();
   }, [closeServer, refetch]);
 
+  const vendorClientOptions = {
+    accessToken,
+    servers: mcpServers,
+    canEdit: canEditHere(userRole, isViewOnly, controlPlane),
+    onSaved: refetch,
+  };
+  const vendorClient = useVendorClientSetup(vendorClientOptions);
+
   if (!accessToken || !userRole || !userID) {
     return <div className="p-6 text-center text-muted-foreground">{t("mcpServers.servers.missingAuth")}</div>;
   }
@@ -541,6 +553,11 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           onInstalled={refetch}
           canInstall={canWriteServers(userRole, isViewOnly)}
           existing={mcpServers ?? []}
+          accessGroups={uniqueMcpAccessGroups}
+          onAddClient={(client) => {
+            setDiscoveryVisible(false);
+            vendorClient.open(client);
+          }}
         />
         <Tabs
           value={controlPlane && tab !== "toolsets" ? "servers" : tab}
@@ -705,6 +722,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                               ? () => handleDelete(server.server_id)
                               : undefined
                           }
+                          onAddOAuthClient={vendorClient.addClientFor(server)}
                           stdioEnabled={stdioEnabled}
                         />
                       ))}
@@ -735,6 +753,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           />
         )}
 
+        {vendorClient.dialog}
         {/* Per-user env-var fill modal — backed by /v1/mcp/server/{id}/user-env-vars */}
         <UserEnvVarsModal
           server={activeEnvVarsServer}
