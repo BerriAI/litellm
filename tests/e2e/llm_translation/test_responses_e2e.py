@@ -191,6 +191,11 @@ def _signed_thinking_block_count(response: Response) -> int:
     )
 
 
+def _reasoning_follows_a_message(response: Response) -> bool:
+    types: Final = tuple(item.type for item in response.output)
+    return "message" in types and "reasoning" in types[types.index("message") :]
+
+
 def _think_twice_response(
     client: openai.OpenAI, model: str, request_input: str | ResponseInputParam, *, stream: bool
 ) -> Response:
@@ -240,7 +245,7 @@ def _assert_tool_output_continues_after_two_thinking_blocks(client: openai.OpenA
         first = _think_twice_response(client, model, THINK_TWICE_PROMPT, stream=stream)
         calls = _function_calls(first)
         block_counts.append(_signed_thinking_block_count(first))
-        if block_counts[-1] < 2 or not calls:
+        if block_counts[-1] < 2 or not calls or not _reasoning_follows_a_message(first):
             continue
         history: ResponseInputParam = [
             {"role": "user", "content": THINK_TWICE_PROMPT},
@@ -258,7 +263,7 @@ def _assert_tool_output_continues_after_two_thinking_blocks(client: openai.OpenA
         return
 
     pytest.fail(
-        f"Claude never wrote two thinking blocks before a function call in {THINK_TWICE_ATTEMPTS} attempts "
+        f"Claude never wrote thinking after text before a function call in {THINK_TWICE_ATTEMPTS} attempts "
         f"(blocks per attempt: {block_counts}), so the replay was never tested"
     )
 
@@ -800,7 +805,7 @@ class TestResponses:
             )
             thinking_blocks = _THINKING_BLOCKS.validate_python((first.model_extra or {}).get("thinking_blocks") or [])
             block_counts.append(len(thinking_blocks))
-            if block_counts[-1] < 2 or not first.tool_calls:
+            if not any(block.get("text_offset") for block in thinking_blocks) or not first.tool_calls:
                 continue
             second = client.chat.completions.create(
                 model=model,
@@ -826,7 +831,7 @@ class TestResponses:
             return
 
         pytest.fail(
-            f"Claude never wrote two thinking blocks before a function call in {THINK_TWICE_ATTEMPTS} attempts "
+            f"Claude never wrote thinking after text before a function call in {THINK_TWICE_ATTEMPTS} attempts "
             f"(blocks per attempt: {block_counts}), so the replay was never tested"
         )
 

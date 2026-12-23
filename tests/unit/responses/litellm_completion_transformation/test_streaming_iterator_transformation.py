@@ -2925,3 +2925,28 @@ async def test_a_refusal_after_thinking_written_after_text_completes_with_the_it
     assert [(item.id, item.type) for item in completed] == [(item.id, item.type) for item in done_items]
     assert [item.type for item in completed] == ["reasoning", "message", "reasoning", "message"]
     assert [part.type for part in completed[3].content] == ["output_text", "refusal"]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_right_after_thinking_written_after_text_completes_as_its_own_message() -> None:
+    plan: Final = "I will check Linz first. "
+    iterator: Final = _build_iterator(
+        [
+            _thinking_chunk("Which warehouse first?", "sig-over-nothing", None),
+            _chunk(plan),
+            _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(plan)),
+            _refusal_chunk("I can't help."),
+            _chunk("", finish_reason="stop"),
+        ]
+    )
+
+    events: Final = [event async for event in iterator]
+
+    done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [(item.id, item.type) for item in completed] == [(item.id, item.type) for item in done_items]
+    assert [item.type for item in completed] == ["reasoning", "message", "reasoning", "message"]
+    assert [[part.type for part in item.content] for item in completed if item.type == "message"] == [
+        ["output_text"],
+        ["refusal"],
+    ]

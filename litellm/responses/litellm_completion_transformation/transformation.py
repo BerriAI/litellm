@@ -4532,6 +4532,7 @@ class LiteLLMCompletionResponsesConfig:
             for texts_before in range(len(texts) + 1)
         )
         first_run: Final = next(index for index, run in enumerate(runs) if run)
+        parts_after_last_thinking: Final = bool(other_parts) and not written[-1][0]
         late_results: Final = decode_late_hosted_tool_results(getattr(reasoning, "encrypted_content", None))
         reasoning_by_run: Final = tuple(
             reasoning.model_copy(
@@ -4557,17 +4558,22 @@ class LiteLLMCompletionResponsesConfig:
                             text=text,
                             annotations=output_text.annotations if index == len(texts) - 1 else [],
                         ),
-                        *(other_parts if index == len(texts) - 1 else ()),
+                        *(other_parts if index == len(texts) - 1 and not parts_after_last_thinking else ()),
                     ],
                 }
             )
             for index, text in enumerate(texts)
         )
-        return tuple(
-            chain.from_iterable(
+        return (
+            *chain.from_iterable(
                 (*messages[max(index - 1, 0) : index], *((reasoning_by_run[index],) if run else ()))
                 for index, run in enumerate(runs)
-            )
+            ),
+            *(
+                (message.model_copy(update={"id": f"msg_{uuid.uuid4()}", "content": [*other_parts]}),)
+                if parts_after_last_thinking
+                else ()
+            ),
         )
 
     @staticmethod
