@@ -205,6 +205,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             "reasoning_effort",
             "safeguards",
             "thread",
+            "resumption",
+            "server_timeout_minutes",
             # TODO: Add Anthropic `metadata` support
             # "metadata",
         ]
@@ -1074,6 +1076,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         - output_format: adds 'structured-outputs-2025-11-13'
         - speed: adds 'fast-mode-2026-02-01'
         - a message carrying output_config: adds 'per-turn-control-2026-07-01'
+        - resumption or server_timeout_minutes: adds 'resumption-2026-10-08'
 
         Args:
             headers: Request headers dict
@@ -1123,6 +1126,14 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             beta_map_provider or custom_llm_provider,
         ):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
+
+        if (
+            optional_params.get("resumption") is not None or optional_params.get("server_timeout_minutes") is not None
+        ) and is_beta_header_supported_by_bundled_config(
+            ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value,
+            beta_map_provider or custom_llm_provider,
+        ):
+            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value)
 
         if messages_carry_output_config(scanned_messages):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value)
