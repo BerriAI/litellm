@@ -18437,9 +18437,10 @@ async def test_get_team_spend_by_user_counts_every_failure_of_a_shared_key_also_
         user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
     )
 
-    assert {row.user_id: row.failed_requests for row in response.results if row.failed_requests} == {"alice": 1}
-    assert sum(row.successful_requests for row in response.results) == 2
-    assert sum(row.api_requests for row in response.results) == 3
+    counted = {row.user_id: (row.api_requests, row.successful_requests, row.failed_requests) for row in response.results}
+    assert all(requests == succeeded + failed for requests, succeeded, failed in counted.values())
+    assert tuple(sum(counts) for counts in zip(*counted.values(), strict=True)) == (3, 2, 1)
+    assert counted == {"alice": (1, 0, 1), "bob": (2, 2, 0)}
 
 
 @pytest.mark.asyncio

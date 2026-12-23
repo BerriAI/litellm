@@ -7944,13 +7944,18 @@ def _has_usage(spend: _SpendCounters) -> bool:
     return {**spend, "spend": round(spend["spend"], 9)} != _NO_SPEND
 
 
+def _spend_within_team(user_row: _SpendCounters, outside: _SpendCounters) -> _SpendCounters:
+    within: Final = _spend_beyond(outside, (user_row,))
+    return {**within, "api_requests": within["successful_requests"] + within["failed_requests"]}
+
+
 def _split_by_user(team_row: _KeySpendDbRow, user_rows: Sequence[_KeySpendDbRow], owner: str) -> tuple[_UserSpend, ...]:
     """Each user gets the spend that is surely this team's, the key's owner gets the rest of the team's total.
     Spend the user rollup holds beyond that total is an unknown user's from outside the team, so every user loses it."""
     team: Final = team_row["entity_id"]
     outside: Final = _spend_beyond(team_row, user_rows)
     named: Final = tuple(
-        _UserSpend(team, row["entity_id"], _spend_beyond(outside, (row,))) for row in user_rows if row["entity_id"]
+        _UserSpend(team, row["entity_id"], _spend_within_team(row, outside)) for row in user_rows if row["entity_id"]
     )
     rest: Final = _spend_beyond(_spend_beyond(_NO_SPEND, tuple(user.counters for user in named)), (team_row,))
     return tuple(user for user in (*named, _UserSpend(team, owner, rest)) if _has_usage(user.counters))
