@@ -40,6 +40,7 @@ vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({
 }));
 
 import type { Organization } from "@/components/networking";
+import { toast } from "@/lib/toast";
 
 import { OrgSettingsForm } from "./OrgSettingsForm";
 
@@ -210,8 +211,9 @@ describe("OrgSettingsForm", () => {
     expect(patchOrganization).not.toHaveBeenCalled();
   });
 
-  it("keeps the view open when the patch fails", async () => {
+  it("shows the error and keeps the view open when the patch fails", async () => {
     const user = userEvent.setup();
+    const fromError = vi.spyOn(toast, "fromError");
     const onSaved = vi.fn();
     const { patchOrganization } = renderForm({
       patchOrganization: vi.fn().mockRejectedValue(new Error("boom")),
@@ -223,6 +225,7 @@ describe("OrgSettingsForm", () => {
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
 
     await waitFor(() => expect(patchOrganization).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(fromError).toHaveBeenCalledWith("boom"));
     expect(onSaved).not.toHaveBeenCalled();
   });
 
