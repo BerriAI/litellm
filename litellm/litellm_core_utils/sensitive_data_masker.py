@@ -209,6 +209,10 @@ def mask_credentials_in_payload(
     return _PayloadWalker(masker).walk(data, key_is_sensitive=False, depth=depth)
 
 
+def is_past_masking_depth(depth: int) -> bool:
+    return depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER
+
+
 @dataclass(frozen=True, slots=True)
 class _PayloadWalker:
     masker: SensitiveDataMasker = _default_masker
@@ -219,7 +223,7 @@ class _PayloadWalker:
     def walk(self, node: object, key_is_sensitive: bool, depth: int) -> object:
         if not isinstance(node, (Mapping, list, tuple, BaseModel)):
             return self.masker.mask_value(node) if key_is_sensitive and isinstance(node, str) and node else node
-        if depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER:
+        if is_past_masking_depth(depth):
             return REDACTED
         memo_key: Final = (id(node), key_is_sensitive and not isinstance(node, Mapping))
         cached: Final = self._memo.get(memo_key)

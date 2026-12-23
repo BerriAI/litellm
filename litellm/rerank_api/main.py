@@ -16,7 +16,11 @@ from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_o
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, require_attributes, str_param, unpackable_mapping
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
-from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, mask_credentials_in_payload
+from litellm.litellm_core_utils.sensitive_data_masker import (
+    SensitiveDataMasker,
+    is_past_masking_depth,
+    mask_credentials_in_payload,
+)
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
 from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
@@ -155,7 +159,7 @@ def _request_body_safe_to_log(request: Mapping[str, object], unmasked: frozenset
 
 def _proxy_record_safe_to_log(name: str, value: object, record: _ProxyRecord, depth: int) -> object:
     fields: Final = as_str_mapping(value.model_dump()) if isinstance(value, BaseModel) else as_str_mapping(value)
-    if fields is None:
+    if fields is None or is_past_masking_depth(depth):
         return _field_safe_to_log(name, value, depth)
     special: Final = frozenset((*record.readable, *record.records, *record.record_lists))
     other_fields: Final = _fields_safe_to_log(
@@ -174,6 +178,8 @@ def _proxy_record_safe_to_log(name: str, value: object, record: _ProxyRecord, de
 
 
 def _proxy_record_list_safe_to_log(name: str, value: object, record: _ProxyRecord, depth: int) -> object:
+    if is_past_masking_depth(depth):
+        return _field_safe_to_log(name, value, depth)
     try:
         items: Final = _RECORD_LIST.validate_python(value, strict=True)
     except ValidationError:

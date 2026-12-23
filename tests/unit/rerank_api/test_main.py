@@ -19,6 +19,7 @@ from litellm.caching.caching import Cache
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.secret_redaction import REDACTED
+from litellm.litellm_core_utils import sensitive_data_masker
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
@@ -1132,6 +1133,46 @@ def test_nvidia_nim_rerank_callbacks_redact_metadata_nested_past_the_masking_dep
     )
 
     expected: Final = _nested_under(path, _wrapped_in_next(levels_below_path, REDACTED))
+    assert logged["metadata"] == expected, logged
+    assert logged["proxy_server_request"]["body"]["metadata"] == expected, logged
+
+
+_KEY_RECORD_WITH_CUSTOMER_SCOPES: Final = {
+    "user_api_key_auth": {
+        "key_alias": "search-team-key",
+        "customer_hierarchy": {"scopes": [{"key": "customer_org", "scope_type": "org"}]},
+    }
+}
+
+
+@pytest.mark.parametrize(
+    ("masking_depth_limit", "expected"),
+    [
+        (1, {"user_api_key_auth": REDACTED}),
+        (2, {"user_api_key_auth": {"key_alias": "search-team-key", "customer_hierarchy": REDACTED}}),
+        (3, {"user_api_key_auth": {"key_alias": "search-team-key", "customer_hierarchy": {"scopes": REDACTED}}}),
+        (
+            4,
+            {"user_api_key_auth": {"key_alias": "search-team-key", "customer_hierarchy": {"scopes": [REDACTED]}}},
+        ),
+    ],
+    ids=["key_record_at_limit", "customer_hierarchy_at_limit", "customer_scopes_at_limit", "customer_scope_at_limit"],
+)
+def test_nvidia_nim_rerank_callbacks_redact_proxy_records_at_a_lowered_masking_depth_limit(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, masking_depth_limit: int, expected: object
+) -> None:
+    monkeypatch.setattr(sensitive_data_masker, "DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER", masking_depth_limit)
+
+    logged: Final = _logged_nvidia_nim_rerank_params(
+        respx_mock,
+        monkeypatch,
+        metadata=_KEY_RECORD_WITH_CUSTOMER_SCOPES,
+        proxy_server_request={
+            "method": "POST",
+            "body": {"model": "rerank", "metadata": _KEY_RECORD_WITH_CUSTOMER_SCOPES},
+        },
+    )
+
     assert logged["metadata"] == expected, logged
     assert logged["proxy_server_request"]["body"]["metadata"] == expected, logged
 
