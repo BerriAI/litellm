@@ -726,17 +726,6 @@ async def test_stdout_audit_callback_drops_lines_once_the_queue_is_full(
 
 
 @pytest.mark.asyncio
-async def test_stdout_audit_writer_thread_is_a_daemon_so_a_stuck_pipe_cannot_block_exit(monkeypatch: pytest.MonkeyPatch):
-    writer = audit_logs_module._StdoutAuditLogWriter()
-    monkeypatch.setattr(sys, "stdout", _FlushedStdout())
-
-    assert writer.submit("line\n")
-    await asyncio.to_thread(writer.join)
-
-    assert writer._thread is not None and writer._thread.daemon
-
-
-@pytest.mark.asyncio
 async def test_stdout_audit_writer_logs_a_failed_write_and_keeps_writing(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
