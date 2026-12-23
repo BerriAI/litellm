@@ -245,6 +245,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         # Store lightweight dict snapshots for stream_chunk_builder to reduce
         # repeated Pydantic attribute access in end-of-stream assembly.
         self.collected_chat_completion_chunks: list[dict[str, object]] = []
+        self._reordered_a_chunk = False
         self.finished: bool = False
         self.litellm_logging_obj = litellm_custom_stream_wrapper.logging_obj
         self.sent_response_created_event: bool = False
@@ -890,6 +891,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self, chunk: ModelResponseStream
     ) -> tuple[ModelResponseStream, ModelResponseStream]:
         received: Final = self._ordered_chunk(chunk)
+        if received is not chunk:
+            self._reordered_a_chunk = True
         return received, received if self._compaction_summary is None else self._compaction_summary.take(received)
 
     def _with_encoded_response_id(self, response: ResponsesAPIResponse) -> ResponsesAPIResponse:
@@ -1068,8 +1071,37 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         for key, val in src.items():
             self._accumulated_provider_specific_fields[key] = val
 
+    def _response_the_wrapper_built(self) -> ModelResponse | None:
+        wrapper: Final[object] = self.litellm_custom_stream_wrapper
+        if self._reordered_a_chunk or not isinstance(wrapper, litellm.CustomStreamWrapper):
+            return None
+        built: Final = wrapper.complete_response_built_from_every_chunk()
+        relayed: Final = self.collected_chat_completion_chunks
+        if built is None or not relayed:
+            return None
+        first_model: Final = relayed[0].get("model")
+        if built.model != next((m for chunk in relayed if (m := chunk.get("model")) and m != first_model), first_model):
+            return None
+        first_hidden_params: Final = relayed[0].get("_hidden_params")
+        relayed_hidden_params: Final[dict[str, object]] = (
+            first_hidden_params if isinstance(first_hidden_params, dict) else {}
+        )
+        response: Final = built.model_copy(deep=True)
+        set_hidden_params(
+            response,
+            {
+                **relayed_hidden_params,
+                **{
+                    key: value
+                    for key, value in (get_hidden_params(built) or {}).items()
+                    if value is not None and relayed_hidden_params.get(key) is None
+                },
+            },
+        )
+        return response
+
     def create_litellm_model_response(self) -> ModelResponse | None:
-        response: Final = cast(
+        response: Final = self._response_the_wrapper_built() or cast(
             ModelResponse | None,
             stream_chunk_builder(
                 chunks=self.collected_chat_completion_chunks,

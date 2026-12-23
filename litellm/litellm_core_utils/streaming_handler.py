@@ -2991,6 +2991,12 @@ class CustomStreamWrapper:
         self._built_complete_streaming_response = (len(self.chunks), response)
         return response
 
+    def complete_response_built_from_every_chunk(self) -> ModelResponse | None:
+        built: Final = self._built_complete_streaming_response
+        if built is None or built[0] != len(self.chunks) or not isinstance(built[1], ModelResponse):
+            return None
+        return built[1]
+
     def _set_final_chunk_usage(self, chunk: ModelResponseStream) -> None:
         reported_usage: Final = _reported_total_usage(chunks=self.chunks)
         set_hidden_param(

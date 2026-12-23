@@ -14,6 +14,7 @@ import litellm
 from litellm import CustomLLM
 from litellm.constants import REDACTED_BY_LITELLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.responses.litellm_completion_transformation import streaming_iterator
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
@@ -583,6 +584,60 @@ def test_streamed_responses_over_anthropic_emit_the_responses_event_sequence(res
     assert deltas == "Argentina won."
     assert completed.response.status == "completed"
     assert completed.response.output[0].content[0].text == "Argentina won."
+
+
+def test_streamed_responses_over_anthropic_assemble_the_complete_response_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_anthropic_sse(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_responses_stream",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-5",
+                        "content": [],
+                        "usage": {"input_tokens": 9, "output_tokens": 1},
+                    },
+                },
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Argentina "}},
+                {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "won."}},
+                {"type": "content_block_stop", "index": 0},
+                {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4}},
+                {"type": "message_stop"},
+            ),
+        )
+    )
+    assembled: Final[list[object]] = []
+    real_builder: Final = litellm.stream_chunk_builder
+
+    def recording_builder(*args: object, **kwargs: object) -> object:
+        assembled.append(real_builder(*args, **kwargs))
+        return assembled[-1]
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", recording_builder)
+    monkeypatch.setattr(streaming_iterator, "stream_chunk_builder", recording_builder)
+
+    completed: Final = tuple(
+        litellm.responses(
+            model="anthropic/claude-sonnet-4-5",
+            input="Who won the World Cup in 2022?",
+            max_output_tokens=100,
+            stream=True,
+            api_key="mock_api_key",
+        )
+    )[-1]
+
+    assert len(assembled) == 1, "the bridge assembled the chunks its chat stream had already assembled"
+    assert completed.response.output[0].content[0].text == "Argentina won."
+    assert (completed.response.usage.input_tokens, completed.response.usage.output_tokens) == (9, 4)
+    assert completed.response.model == "claude-sonnet-4-5"
 
 
 @pytest.mark.parametrize(
