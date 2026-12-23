@@ -19,7 +19,7 @@ pub use self::keys::{NotASpendCounter, SpendCounter};
 pub use self::types::{LostSeed, Reading};
 use crate::{
     Error, Number, Pending, RequestRedis, Send,
-    dual_cache::{DualCache, MemorySettings},
+    dual_cache::{DualCache, MemorySettings, STATE_ENTRIES},
     memory::{Clock, system_clock},
     remote::{Remote, RemoteSlot},
 };
@@ -80,7 +80,10 @@ impl SpendCounters {
         Self {
             cache: DualCache::new(
                 Arc::new(RemoteSlot::new(remote)),
-                MemorySettings::default(),
+                MemorySettings {
+                    entries: Some(STATE_ENTRIES),
+                    ttl: None,
+                },
                 now,
             ),
             committed_ttl_millis: AtomicU64::new(0),
@@ -520,6 +523,7 @@ fn seed_stripe(counter: &SpendCounter) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{SpendCounter, SpendCounters};
+    use crate::Number;
     use rstest::rstest;
     use std::time::Duration;
 
@@ -537,5 +541,18 @@ mod tests {
             store.ttl(&counter, Duration::from_secs(1)),
             Duration::from_secs(120)
         );
+    }
+
+    #[test]
+    fn every_counter_of_a_large_deployment_keeps_its_spend_without_redis() {
+        let store = SpendCounters::new(None);
+        let keys = 500;
+        for key in 0..keys {
+            store
+                .increment_local(&SpendCounter::App(format!("app-{key}")), Number::Float(1.0))
+                .unwrap();
+        }
+
+        assert_eq!(store.snapshot().unwrap().len(), keys);
     }
 }

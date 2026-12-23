@@ -17,6 +17,9 @@ use crate::{
     remote::RemoteSlot,
 };
 
+/// Without Redis memory is the only copy of a cooldown, a usage count, a spend total, or a pin.
+pub(crate) const STATE_ENTRIES: usize = 100_000;
+
 /// The memory tier's `InMemoryCache` size and the `default_in_memory_ttl` a write or a Redis
 /// backfill takes when it names no TTL. `None` keeps `InMemoryCache`'s own default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

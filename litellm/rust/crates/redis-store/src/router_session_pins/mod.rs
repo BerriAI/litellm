@@ -13,7 +13,7 @@ use litellm_redis_client::{Script, commands};
 
 use crate::{
     DecodeError, Error, Pending, Send, codec,
-    dual_cache::{DualCache, MemorySettings},
+    dual_cache::{DualCache, MemorySettings, STATE_ENTRIES},
     memory::{Clock, system_clock},
     remote::{Remote, RemoteSlot},
     request::ready,
@@ -43,7 +43,7 @@ impl RouterSessionPins {
             pins: DualCache::new(
                 Arc::new(RemoteSlot::new(remote)),
                 MemorySettings {
-                    entries: None,
+                    entries: Some(STATE_ENTRIES),
                     ttl: default_in_memory_ttl,
                 },
                 now,

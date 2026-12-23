@@ -268,4 +268,23 @@ mod tests {
             Some(Duration::from_secs(START + 61))
         );
     }
+
+    #[tokio::test]
+    async fn every_deployment_of_a_large_router_stays_cooling_without_redis() {
+        let (now, _) = clock();
+        let store = RouterCooldowns::with_clock(None, POLICY, now);
+        let deployments = 500;
+        for deployment in 0..deployments {
+            store
+                .put(
+                    &format!("dep-{deployment}"),
+                    &cooldown(START, 60),
+                    Duration::from_secs(60),
+                )
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(store.snapshot().unwrap().len(), deployments);
+    }
 }

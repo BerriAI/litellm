@@ -8,7 +8,7 @@ use litellm_redis_client::{Ttl, commands};
 use crate::{
     DecodeError, Error,
     codec::python_value,
-    dual_cache::{DualCache, MemorySettings},
+    dual_cache::{DualCache, MemorySettings, STATE_ENTRIES},
     memory::{Clock, system_clock},
     remote::{Remote, RemoteSlot},
     value::text,
@@ -29,7 +29,10 @@ impl SensitiveRoutePins {
         Self {
             pins: DualCache::new(
                 Arc::new(RemoteSlot::new(remote)),
-                MemorySettings::default(),
+                MemorySettings {
+                    entries: Some(STATE_ENTRIES),
+                    ttl: None,
+                },
                 now,
             ),
         }

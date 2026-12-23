@@ -6,7 +6,7 @@ use std::{
 use litellm_redis_client::{Declared, Error as RedisError, RedisBatch, commands};
 use parking_lot::Mutex;
 
-use super::{DualCache, MemorySettings};
+use super::{DualCache, MemorySettings, STATE_ENTRIES};
 use crate::{Error, FromValue, Send, codec, request::Misses};
 
 /// A batch-reading family's `DualCache` settings, as the host reads them from `litellm` globals.
@@ -23,7 +23,7 @@ pub struct TierPolicy {
 impl TierPolicy {
     pub(crate) fn memory(&self) -> MemorySettings {
         MemorySettings {
-            entries: None,
+            entries: Some(STATE_ENTRIES),
             ttl: self.default_in_memory_ttl,
         }
     }
