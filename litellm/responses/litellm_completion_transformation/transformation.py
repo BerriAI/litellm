@@ -2457,8 +2457,11 @@ class LiteLLMCompletionResponsesConfig:
         same way. A message that only calls client tools, with or without plain
         text, keeps every block in order, since Claude binds each block to the
         one before it and rejects a replay with a block missing from the middle
-        of the run. Any other assistant
-        message keeps only the newest one, including
+        of the run. A plain text answer keeps only its first block, since the
+        answer's text parts arrive joined and every later block was written
+        after text the replay can no longer put back in front of it, while the
+        first block still follows the turns it was written after. Any other
+        assistant message keeps only the newest one, including
         a reasoning message that hosted search text was merged onto. A reasoning item does not
         record where each block sat between the turn's server tool steps and
         text, and Claude rejects a latest assistant message whose thinking
@@ -2512,10 +2515,10 @@ class LiteLLMCompletionResponsesConfig:
                 for tool_call in parts_of(_tool_calls(msg))
             )
 
-        def _calls_only_client_tools(msg: object) -> bool:
-            call_ids: Final = tuple(
-                str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg))
-            )
+        def _call_ids(msg: object) -> tuple[str, ...]:
+            return tuple(str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg)))
+
+        def _has_only_plain_text(msg: object) -> bool:
             content: Final = _content(msg)
             texts: Final = (
                 (content,)
@@ -2525,12 +2528,27 @@ class LiteLLMCompletionResponsesConfig:
                     for part in parts_of(content)
                 )
             )
+            return (content is None or all(isinstance(text, str) for text in texts)) and not any(
+                isinstance(text, str) and text.startswith(_HOSTED_WEB_SEARCH_TEXT_PREFIX) for text in texts
+            )
+
+        def _calls_only_client_tools(msg: object) -> bool:
+            call_ids: Final = _call_ids(msg)
             return (
                 bool(call_ids)
                 and not any(call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) for call_id in call_ids)
-                and (content is None or all(isinstance(text, str) for text in texts))
-                and not any(isinstance(text, str) and text.startswith(_HOSTED_WEB_SEARCH_TEXT_PREFIX) for text in texts)
+                and _has_only_plain_text(msg)
             )
+
+        def _kept_blocks(
+            msg: object,
+            blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
+        ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+            if _calls_only_client_tools(msg) or len(blocks) <= _server_tool_steps(msg) + 1:
+                return blocks
+            if not _call_ids(msg) and _has_only_plain_text(msg):
+                return blocks[:1]
+            return blocks[-1:]
 
         def _apply_pending(
             msg: object,
@@ -2544,8 +2562,7 @@ class LiteLLMCompletionResponsesConfig:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             own_blocks: Final = _thinking_blocks(msg) or ()
-            blocks: Final = pending_blocks + own_blocks
-            keeps_every_block: Final = _calls_only_client_tools(msg) or len(blocks) <= _server_tool_steps(msg) + 1
+            kept_blocks: Final = _kept_blocks(msg, pending_blocks + own_blocks)
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))
@@ -2553,8 +2570,8 @@ class LiteLLMCompletionResponsesConfig:
                     cast(dict[str, object], msg)["reasoning_content"] = combined  # cast-ok: mutable reasoning carrier
                 else:
                     setattr(msg, "reasoning_content", combined)  # noqa: B010  # attribute name is fixed, not dynamic
-            if pending_blocks or (len(own_blocks) > 1 and not keeps_every_block):
-                replayed: Final = list(blocks if keeps_every_block else blocks[-1:])
+            if pending_blocks or len(kept_blocks) < len(own_blocks):
+                replayed: Final = list(kept_blocks)
                 if isinstance(msg, dict):
                     cast(dict[str, object], msg)["thinking_blocks"] = replayed  # cast-ok: mutable reasoning carrier
                 else:

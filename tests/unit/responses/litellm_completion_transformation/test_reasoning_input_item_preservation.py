@@ -287,7 +287,7 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == step_blocks
         assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
-    def test_merge_keeps_only_the_newest_block(self) -> None:
+    def test_merge_keeps_only_the_first_block_on_a_text_answer(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [
                 {
@@ -303,7 +303,7 @@ class TestEncryptedReasoningRoundTrip:
             ]
         )
         assert len(messages) == 1
-        assert [block["thinking"] for block in messages[0]["thinking_blocks"]] == ["newer"]
+        assert [block["thinking"] for block in messages[0]["thinking_blocks"]] == ["older"]
 
     @pytest.mark.parametrize("blocks_from_reasoning_item", [False, True], ids=["own_blocks", "reasoning_item_blocks"])
     @pytest.mark.parametrize(
@@ -728,3 +728,39 @@ async def test_a_signed_dangling_reasoning_item_reaches_anthropic_as_thinking_al
     wire_messages: Final = server.request_body["messages"]
     assert isinstance(wire_messages, list)
     assert [m["content"] for m in wire_messages if m["role"] == "assistant"] == [[signed_thinking]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_count", [2, 3])
+async def test_a_follow_up_after_a_multi_block_text_answer_reaches_anthropic_with_the_first_block(
+    block_count: int,
+) -> None:
+    blocks: Final = [
+        {"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(block_count)
+    ]
+    answer: Final = "\n".join(f"Part {part}: done." for part in range(block_count))
+    server: Final = _RecordingAnthropicServer()
+
+    await litellm.aresponses(
+        model="anthropic/claude-opus-5-6",
+        api_key="sk-ant-test",
+        input=[
+            _QUESTION,
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": answer, "annotations": []}],
+            },
+            _FOLLOW_UP,
+        ],
+        reasoning={"effort": "high"},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    )
+
+    assert server.request_body is not None, "the bridged turn never reached Anthropic"
+    wire_messages: Final = server.request_body["messages"]
+    assert isinstance(wire_messages, list)
+    assert [m["role"] for m in wire_messages] == ["user", "assistant", "user"]
+    assert wire_messages[1]["content"] == [blocks[0], {"type": "text", "text": answer}]
