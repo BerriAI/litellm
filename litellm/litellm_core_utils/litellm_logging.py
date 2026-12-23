@@ -3956,7 +3956,7 @@ class Logging(LiteLLMLoggingBaseClass):
         recorded_cache_hit: Final[object] = self.model_call_details.get("cache_hit")
         deferred: Final = self.deferred_success_result
         observed_response: Final = _LITELLM_PARAMS.validate_python(
-            _extract_response_obj_and_hidden_params(deferred[0] if deferred else response, None)[0]
+            _response_obj_for_usage(deferred[0] if deferred else response)
         )
         self.model_call_details["_accounting_usage_observed"] = (
             UsageObservation.KNOWN
@@ -3989,7 +3989,7 @@ class Logging(LiteLLMLoggingBaseClass):
             else _systemone_usage(prepared[2])
         )
         usage: Final = StandardLoggingPayloadSetup.get_usage_from_response_obj(
-            _extract_response_obj_and_hidden_params(prepared[2], None)[0],
+            _response_obj_for_usage(prepared[2]),
             combined_usage_object=normalized_usage,
         ).model_copy(deep=True)
         self.prepared_cost = PreparedCost(
@@ -9978,6 +9978,12 @@ def _get_status_fields(
 def _served_from_cache_at_no_charge(result: object) -> bool:
     hidden_params: Final = get_hidden_params(result)
     return served_from_cache(result) and hidden_params is not None and hidden_params.get("response_cost") == 0
+
+
+def _response_obj_for_usage(response: object) -> Mapping[str, object]:
+    if isinstance(response, EmbeddingResponse):
+        return response.model_dump(exclude={"data"})
+    return _LITELLM_PARAMS.validate_python(_extract_response_obj_and_hidden_params(response, None)[0])
 
 
 def _extract_response_obj_and_hidden_params(

@@ -306,3 +306,11 @@ def test_a_served_anthropic_refusal_stream_fills_the_logged_content_without_addi
 
     assert isinstance(overlaid, dict)
     assert overlaid["choices"][0]["message"] == {"role": "assistant", "content": refusal, "refusal": None}
+
+
+def test_an_embedding_response_serves_no_output_text() -> None:
+    from litellm.types.utils import EmbeddingResponse
+
+    response = EmbeddingResponse(model="text-embedding-3-small", data=[{"index": 0, "embedding": [0.5]}])
+
+    assert served_output_texts(response) is None

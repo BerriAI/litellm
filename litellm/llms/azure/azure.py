@@ -13,6 +13,8 @@ from openai import (
     BadRequestError,
     OpenAI,
 )
+from openai._legacy_response import LegacyAPIResponse
+from openai.types import CreateEmbeddingResponse
 from pydantic import BaseModel
 
 import litellm
@@ -51,6 +53,7 @@ from ..openai.common_utils import (
     model_dump_provider_response,
     upstream_error_response,
 )
+from ..openai.embedding_response import embedding_response_dict
 from .common_utils import (
     AzureOpenAIError,
     BaseAzureLLM,
@@ -94,6 +97,26 @@ def check_dynamic_azure_params(
 
 
 _check_dynamic_azure_params = check_dynamic_azure_params
+
+
+def _parsed_embedding_dict(
+    raw_response: LegacyAPIResponse[CreateEmbeddingResponse],
+) -> dict[str, object]:  # mutable-ok: convert_to_model_response_object takes a dict
+    # A JSONDecodeError has no status_code, so the router would skip cooldown, and reading status_code after the
+    # failed parse lets httpx return the connection to its pool.
+    try:
+        response: Final = raw_response.parse()
+    except json.JSONDecodeError as json_error:
+        raise AzureOpenAIError(
+            status_code=raw_response.status_code or 500,
+            message=f"Failed to parse raw Azure embedding response: {json_error}",
+        ) from json_error
+    if isinstance(response, str):
+        raise AzureOpenAIError(
+            status_code=raw_response.status_code or 500,
+            message=f"Unexpected string response from Azure: {response[:500]}",
+        )
+    return response.model_dump()
 
 
 class AzureChatCompletion(BaseAzureLLM, BaseLLM):
@@ -644,7 +667,6 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         azure_ad_token_provider: Callable[..., object] | None = None,
         litellm_params: dict[str, object] | None = {},
     ) -> EmbeddingResponse:
-        response = None
         try:
             openai_aclient: Final = self.get_azure_openai_client(
                 api_version=self.opt_out_client_api_version(api_version),
@@ -673,19 +695,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             #    we trigger httpx's internal cleanup logic. Without this:
             #    - parse() fails → JSONDecodeError bubbles up → httpx never knows response was acknowledged → connection leak
             #    This completely eliminates "Unclosed connection" warnings during high load.
-            try:
-                response = raw_response.parse()
-            except json.JSONDecodeError as json_error:
-                raise AzureOpenAIError(
-                    status_code=raw_response.status_code or 500,
-                    message=f"Failed to parse raw Azure embedding response: {json_error}",
-                ) from json_error
-            if isinstance(response, str):
-                raise AzureOpenAIError(
-                    status_code=raw_response.status_code or 500,
-                    message=f"Unexpected string response from Azure: {response[:500]}",
-                )
-            stringified_response: Final = response.model_dump()
+            stringified_response: Final = embedding_response_dict(raw_response) or _parsed_embedding_dict(raw_response)
 
             ## LOGGING
             logging_obj.post_call(
@@ -786,12 +796,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             ## COMPLETION CALL
             raw_response = azure_client.embeddings.with_raw_response.create(**data, timeout=timeout)
             headers = dict(raw_response.headers)
-            response: Final = raw_response.parse()
-            if isinstance(response, str):
-                raise AzureOpenAIError(
-                    status_code=raw_response.status_code or 500,
-                    message=f"Unexpected string response from Azure: {response[:500]}",
-                )
+            response: Final = embedding_response_dict(raw_response) or _parsed_embedding_dict(raw_response)
             ## LOGGING
             logging_obj.post_call(
                 input=input,
@@ -801,7 +806,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             )
 
             return convert_to_model_response_object(
-                response_object=response.model_dump(),
+                response_object=response,
                 model_response_object=model_response,
                 response_type="embedding",
                 _response_headers=process_azure_headers(headers),
