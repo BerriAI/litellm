@@ -2457,9 +2457,18 @@ async def _anthropic_fallback_attempt(
     content_seen = False  # rebind-ok: set at the fallback's first chunk past message_start and pings
     try:
         fallback_response: Final = await attempt.fallback(trigger)
+        held: tuple[bytes, ...] = ()  # rebind-ok: the fallback's frames before content, dropped when it fails
         async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):
             content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
-            yield fallback_item
+            if content_seen or message_start_sent or _is_keepalive_frame(fallback_item):
+                for held_item in held:
+                    yield held_item
+                held = ()
+                yield fallback_item
+            else:
+                held = (*held, fallback_item)
+        for held_item in held:
+            yield held_item
     except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
         verbose_router_logger.error("Anthropic messages streaming fallback also failed: %s", fallback_error)
         _raise_stream_failure(attempt, fallback_error, not content_seen, trigger_message)
