@@ -57,7 +57,7 @@ def dropped_body_fields(additional_drop_params: object) -> frozenset[str]:
     if not isinstance(additional_drop_params, (list, tuple)):
         return frozenset()
     names: Final = _DROP_PARAM_NAMES.validate_python(additional_drop_params)
-    return frozenset(name for name in names if isinstance(name, str))
+    return frozenset(name for name in names if isinstance(name, str)) - {"text_inputs"}
 
 
 def jumpstart_extra_body_params(config: BaseEmbeddingConfig, extra_body: Mapping[str, object]) -> Mapping[str, object]:

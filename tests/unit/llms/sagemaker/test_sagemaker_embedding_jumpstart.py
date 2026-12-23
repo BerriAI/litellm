@@ -166,6 +166,18 @@ def test_additional_drop_params_removes_those_fields_from_the_body_sent(
 
 
 @pytest.mark.parametrize("call", ["sync", "async"])
+def test_additional_drop_params_never_removes_the_input_text_or_its_usage(call: str) -> None:
+    result, client = embed(
+        call, {"embedding": VECTORS[:1]}, input=["hello big world"], additional_drop_params=["text_inputs", "mode"]
+    )
+    tokens: Final = token_counter(text="hello big world")
+
+    assert sent_body(client) == {"text_inputs": ["hello big world"]}
+    assert result.usage is not None
+    assert (result.usage.prompt_tokens, result.usage.total_tokens) == (tokens, tokens)
+
+
+@pytest.mark.parametrize("call", ["sync", "async"])
 @pytest.mark.parametrize("encoding_format", [None, "float"])
 def test_float_encoding_returns_the_container_floats_without_sending_encoding_format(
     call: str, encoding_format: str | None
