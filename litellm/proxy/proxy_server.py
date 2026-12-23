@@ -10887,7 +10887,6 @@ async def async_data_generator(
     )
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
-    provider_answered = False  # rebind-ok: set once the provider's first chunk arrives
     provider_output_taken = False  # rebind-ok: set once the consumer took a provider chunk
     try:
         error_message: str | None = None
@@ -10953,10 +10952,6 @@ async def async_data_generator(
                 yield ": ping\n\n"
                 continue
             chunk = item
-            # Reading another chunk means the consumer took the one before it. A router that read the
-            # first chunk itself (stream_ttft_timeout) hands it over after the caller may have left.
-            provider_output_taken = provider_answered
-            provider_answered = True
             chunk_received_at = time.perf_counter()
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
@@ -11066,6 +11061,10 @@ async def async_data_generator(
                     return_raw_model_name=return_raw_model_name,
                 )
                 fallback_metadata_event_sent = True
+            # Getting past this chunk's yields means the consumer took it. A router that read the first
+            # chunk itself (stream_ttft_timeout) hands it over after the caller may have left, and then
+            # the stream is closed at the yield.
+            provider_output_taken = True
 
         stream_completed = True
         if not needs_iterator_wrap:

@@ -9,6 +9,7 @@ import json
 import threading
 from hashlib import sha256
 from typing import Final
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -32,14 +33,16 @@ def _text_chunk(text: str) -> bytes:
     return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
 
 
-_FOLLOW_UP_COMPLETION: Final = {
-    "id": "cmpl-follow-up",
-    "object": "text_completion",
-    "created": 1,
-    "model": "gpt-3.5-turbo-instruct",
-    "choices": [{"index": 0, "text": "done", "finish_reason": "stop"}],
-    "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
-}
+def _follow_up_completion() -> bytes:
+    payload: Final = {
+        "id": f"cmpl-follow-up-{uuid4().hex}",
+        "object": "text_completion",
+        "created": 1,
+        "model": "gpt-3.5-turbo-instruct",
+        "choices": [{"index": 0, "text": "done", "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+    }
+    return json.dumps(payload).encode()
 
 
 def _rows_for_key(key: str) -> list[dict[str, JsonValue]]:
@@ -67,7 +70,7 @@ def test_a_text_completion_stream_left_before_its_first_chunk_writes_one_failure
             return Reply(body=json.dumps({"object": "list", "data": []}).encode())
         assert request.target.endswith("/completions"), request.target
         if not json.loads(request.body).get("stream"):
-            return Reply(body=json.dumps(_FOLLOW_UP_COMPLETION).encode())
+            return Reply(body=_follow_up_completion())
         return Reply(
             content_type="text/event-stream",
             chunks=(_text_chunk("first"), _text_chunk("second"), _text_chunk("third"), b"data: [DONE]\n\n"),
