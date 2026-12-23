@@ -1136,8 +1136,8 @@ async def test_rows_of_two_keys_sending_one_session_id_get_separate_code_interpr
         assert hooked is not None
         return hooked[_SANDBOX_KEY]
 
-    key_a: Final = await sandbox_key("sk-key-a")
-    key_b: Final = await sandbox_key("sk-key-b")
+    key_a: Final = await sandbox_key("batch-key-a")
+    key_b: Final = await sandbox_key("batch-key-b")
 
     assert key_a != key_b
     assert "notebook" not in (key_a, key_b)

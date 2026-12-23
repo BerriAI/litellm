@@ -1588,7 +1588,7 @@ def _cli_login(user_id: str) -> UserAPIKeyAuth:
 async def test_two_cli_logins_of_one_user_sharing_a_session_id_get_separate_sandboxes(
     route: str, body: Mapping[str, object], call_type: CallTypes, monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-for-cli-login-tests")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "salt-for-cli-login-tests")
     logger: Final = CodeInterpreterInterceptionLogger(sandbox_config=FakeSandbox())
     session_body: Final = {**body, "metadata": {"session_id": "shared-session"}}
     first_login: Final = _cli_login("same-user")
