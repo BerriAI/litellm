@@ -3,6 +3,7 @@ Functions to create audit logs for LiteLLM Proxy
 """
 
 import asyncio
+import atexit
 import contextlib
 import functools
 import json
@@ -49,6 +50,7 @@ _AUDIT_DATABASE_CALLBACK_NAME: Final = "audit_log_database"
 _AUDIT_LOG_PRIMARY_KEY: Final = "LiteLLM_AuditLog_pkey"
 _STDOUT_AUDIT_LOG_CALLBACK: Final = "stdout"
 _STDOUT_AUDIT_LOG_QUEUE_SIZE: Final = 10_000
+_STDOUT_AUDIT_LOG_EXIT_DRAIN_SECONDS: Final = 2.0
 _STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS: Final = frozenset({"password", "secret"})
 _STDOUT_AUDIT_LOG_REDACTOR: Final = SensitiveDataMasker(sensitive_patterns=set(_STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS))
 
@@ -132,6 +134,7 @@ class _StdoutAuditLogWriter:
         self._drop_lock: Final = threading.Lock()
         self._dropped = 0
         self._last_dropped_id = ""
+        _ = atexit.register(self._drain_at_exit)
 
     def submit(self, line: str, audit_id: str) -> None:
         """Drops the line when the queue is full. The writer thread logs the drops once stdout takes a line again, since stderr often shares the stuck stdout pipe."""
@@ -145,6 +148,13 @@ class _StdoutAuditLogWriter:
 
     def join(self) -> None:
         self._lines.join()
+
+    def _drain_at_exit(self) -> None:
+        """Gives queued lines a bounded time to reach stdout at exit, so a healthy stdout loses none and a stuck one delays exit by at most _STDOUT_AUDIT_LOG_EXIT_DRAIN_SECONDS."""
+        with self._lines.all_tasks_done:
+            _ = self._lines.all_tasks_done.wait_for(
+                lambda: not self._lines.unfinished_tasks, timeout=_STDOUT_AUDIT_LOG_EXIT_DRAIN_SECONDS
+            )
 
     def _ensure_started(self) -> None:
         with self._start_lock:
@@ -170,7 +180,9 @@ class _StdoutAuditLogWriter:
         while True:
             line: str = self._lines.get()
             try:
-                _write_stdout_line("\n" + line if previous_write_failed else line)
+                if previous_write_failed:
+                    _write_stdout_line("\n")
+                _write_stdout_line(line)
                 previous_write_failed = False
                 self._log_drops()
             except Exception:  # noqa: BLE001  # the writer thread must outlive any write error

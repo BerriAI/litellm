@@ -156,3 +156,46 @@ def test_stdout_audit_callback_lets_the_process_exit_when_the_drop_warning_hits_
         os.close(unread)
 
     assert (returncode, marker.read_text()) == (0, "drops claimed")
+
+
+_PRINT_EVERY_EVENT_THEN_EXIT: Final = f"""
+import asyncio, json
+from datetime import datetime, timezone
+from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames
+from litellm.proxy.management_helpers.audit_logs import _build_audit_log_payload, _StdoutAuditLogger
+
+
+async def main():
+    logger = _StdoutAuditLogger()
+    for i in range({_EVENTS}):
+        await logger.async_log_audit_log_event(
+            _build_audit_log_payload(
+                LiteLLM_AuditLogs(
+                    id=f"audit-{{i}}",
+                    updated_at=datetime(2026, 3, 9, tzinfo=timezone.utc),
+                    changed_by="user-123",
+                    changed_by_api_key="hashed-token-1",
+                    action="updated",
+                    table_name=LitellmTableNames.KEY_TABLE_NAME,
+                    object_id="key-789",
+                    updated_values=json.dumps({{"note": "x" * 2000}}),
+                    before_value=None,
+                )
+            )
+        )
+
+
+asyncio.run(main())
+"""
+
+
+def test_stdout_audit_callback_prints_every_queued_event_before_a_normal_exit():
+    child: Final = subprocess.run(
+        [sys.executable, "-I", "-c", _PRINT_EVERY_EVENT_THEN_EXIT],
+        capture_output=True,
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+        timeout=60,
+    )
+
+    printed: Final = [json.loads(line)["id"] for line in child.stdout.decode().splitlines() if line.startswith("{")]
+    assert (child.returncode, printed) == (0, [f"audit-{i}" for i in range(_EVENTS)]), child.stderr.decode()[-2000:]

@@ -935,12 +935,14 @@ async def test_stdout_audit_writer_logs_a_failed_write_and_starts_the_next_line_
 ):
     class _FailsOnceStdout(_FlushedStdout):
         failed = False
+        writes: list[str] = []
 
         def write(self, text: str) -> int:
             if not self.failed:
                 self.failed = True
                 self.flushed += written_before_error
                 raise error
+            self.writes.append(text)
             return super().write(text)
 
     writer = audit_logs_module._StdoutAuditLogWriter()
@@ -952,4 +954,7 @@ async def test_stdout_audit_writer_logs_a_failed_write_and_starts_the_next_line_
     await asyncio.wait_for(asyncio.to_thread(writer.join), 5)
 
     assert stdout.flushed == f"{written_before_error}\nkept\n"
+    assert stdout.writes == ["\n", "kept\n"], (
+        "the separating newline must not push a 4096-byte line past one atomic pipe write"
+    )
     assert [r.getMessage() for r in caplog.records] == ["Failed to write audit log to stdout"]
