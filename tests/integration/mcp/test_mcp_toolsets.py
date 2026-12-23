@@ -636,7 +636,9 @@ def test_a_key_with_its_own_tool_limit_first_seen_while_its_permission_row_was_u
 ) -> None:
     config: Final = _config_with(tmp_path, "general_settings", {"user_api_key_cache_ttl": 600})
     with (
-        owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.PRIVATE) as private,
+        owned_proxy(
+            gateway, tmp_path, {"PROXY_DB_LOOKUP_DEADLINE_SECONDS": "10"}, config=config, state=OwnedState.PRIVATE
+        ) as private,
         mcp_peer() as peer,
         private.scenario() as scenario,
     ):

@@ -1276,14 +1276,14 @@ class TestMCPRequestHandler:
         assert tools is not None and sorted(tools) == expected_tools
 
     @pytest.mark.parametrize(
-        ("row_readable", "expected_tools"),
+        ("row_readable", "first_tools"),
         [
-            pytest.param(False, ["add", "sub"], id="unreadable-row-is-read-once-and-keeps-the-team-limit"),
+            pytest.param(False, ["add", "sub"], id="unreadable-row-keeps-the-team-limit-until-the-next-operation"),
             pytest.param(True, ["add"], id="readable-row-gives-the-key-its-own-limit"),
         ],
     )
-    async def test_one_mcp_operation_reads_a_key_permission_row_once_for_its_servers_and_its_tools(
-        self, row_readable, expected_tools
+    async def test_each_mcp_operation_reads_a_key_permission_row_once_for_its_servers_and_its_tools(
+        self, row_readable, first_tools
     ):
         from litellm.proxy.mcp_server.catalog import catalog_operation
 
@@ -1297,7 +1297,7 @@ class TestMCPRequestHandler:
                 mcp_tool_permissions={"server-a": ["add", "sub"]},
             ),
         )
-        row_read = AsyncMock(return_value=row if row_readable else None)
+        row_read = AsyncMock(side_effect=[row if row_readable else None, row])
         manager = self._real_manager_with_toolsets({})
 
         @catalog_operation(lambda: manager)
@@ -1311,11 +1311,12 @@ class TestMCPRequestHandler:
             patch("litellm.proxy.auth.auth_checks.get_object_permission", row_read),
             patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
         ):
-            servers, tools = await call_a_tool()
+            first = await call_a_tool()
+            second = await call_a_tool()
 
-        assert servers == ["server-a"]
-        assert tools is not None and sorted(tools) == expected_tools
-        assert row_read.await_count == 1, "the key row is read once per MCP operation"
+        assert (first[0], sorted(first[1] or [])) == (["server-a"], first_tools)
+        assert (second[0], sorted(second[1] or [])) == (["server-a"], ["add"])
+        assert row_read.await_count == 2, "the key row is read once per MCP operation"
 
     async def test_org_toolset_restricts_tools_on_granted_server(self):
         """An org's toolset must act as the org tool ceiling, unioned with the
