@@ -306,6 +306,13 @@ pub fn price_query<T: PricingTable + ?Sized>(
         named.extend(fetched);
     }
     match outcome? {
+        // Main fills a row that names no token rate from the row a rule points at, which the lookup here does not
+        // follow, so the host prices that call
+        PriceOutcome::Priced(receipt)
+            if matches!(query, PriceQuery::Tokens(_)) && !receipt.defaulted_to_zero.is_empty() =>
+        {
+            None
+        }
         PriceOutcome::Priced(receipt) => Some(*receipt),
         PriceOutcome::Unpriced(_) => None,
     }

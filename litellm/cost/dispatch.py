@@ -248,7 +248,8 @@ def cost_per_token(
     if per_second is not None:
         return per_second
 
-    return _provider_cost(call)
+    rust_priced: Final = _rust_provider_cost(call)
+    return rust_priced if rust_priced is not None else _provider_cost(call)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -670,6 +671,41 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
             )
         case _:
             return None
+
+
+_RUST_TOKEN_RULE_PROVIDERS: Final = frozenset(
+    {
+        "openai",
+        "azure",
+        "databricks",
+        "fireworks_ai",
+        "gemini",
+        "deepseek",
+        "tencent",
+        "lemonade",
+        "dashscope",
+        "qwencloud",
+        "qwen_ai_platform",
+        "groq",
+        "together_ai",
+        "amazon_nova",
+    }
+)
+
+
+def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
+    """The token rule Rust ports for the call's provider. None leaves the call to the provider's Python rule."""
+    if call.custom_llm_provider not in _RUST_TOKEN_RULE_PROVIDERS or call.completion_window is not None:
+        return None
+    return rust_token_kind_cost(
+        "tokens",
+        call.model,
+        call.custom_llm_provider,
+        call.usage,
+        call.service_tier,
+        call.data_residency,
+        call.vertex_location,
+    )
 
 
 def _provider_cost(call: _PricedCall) -> tuple[float, float]:
