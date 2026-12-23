@@ -16,6 +16,7 @@ import pytest
 import litellm
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.utils import ProxyLogging, _CallbackCapabilities
 
 
@@ -39,7 +40,7 @@ class _OverridesPerChunk(CustomLogger):
 
 
 class _PerChunkGuardrail(CustomGuardrail):
-    async def async_post_call_streaming_hook(self, user_api_key_dict: Any, response: str) -> Any:
+    async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> str:
         return response
 
 
