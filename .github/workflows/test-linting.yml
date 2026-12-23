@@ -644,6 +644,7 @@ jobs:
           python ./tests/code_coverage_tests/check_no_publicly_known_master_key.py
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_no_publicly_known_master_key.py
           pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_example_pii.py
+          pytest -q --noconftest -p no:cacheprovider -c /dev/null tests/code_coverage_tests/test_check_legacy_budget_column_writes.py
           python ./tests/code_coverage_tests/check_unbounded_in_lists.py
           python ./tests/code_coverage_tests/memory_test.py
           python ./tests/documentation_tests/test_env_keys.py
@@ -659,6 +660,15 @@ jobs:
           retry() { "$@" || { sleep 15; "$@"; } || { sleep 30; "$@"; }; }
           retry git fetch --no-tags --depth=1 origin "$BASE_SHA"
           uv run --no-sync python ./tests/code_coverage_tests/check_example_pii.py --base="$BASE_SHA"
+
+      - name: Reject new writes of legacy budget columns outside applied budgets
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          BASE_SHA=$(git cat-file -p HEAD | sed -n 's/^parent //p' | head -1)
+          test -n "$BASE_SHA"
+          retry() { "$@" || { sleep 15; "$@"; } || { sleep 30; "$@"; }; }
+          retry git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          uv run --no-sync python ./tests/code_coverage_tests/check_legacy_budget_column_writes.py --base="$BASE_SHA"
 
       - name: Run ggshield secret scan
         env:

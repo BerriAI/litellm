@@ -68,9 +68,9 @@ model LiteLLM_AppGroupTable {
   name String @unique
   description String?
   metadata Json?
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   budget LiteLLM_BudgetTable? @relation("AppGroupBudget", fields: [budget_id], references: [budget_id], onDelete: Restrict)
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   spend_reset_window String?
   apps LiteLLM_AppTable[]
   customer_organizations LiteLLM_AppGroupCustomerOrgTable[]
@@ -83,9 +83,9 @@ model LiteLLM_AppGroupTable {
 model LiteLLM_AppGroupCustomerOrgTable {
   app_group_id String
   customer_org_id String
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   budget LiteLLM_BudgetTable? @relation("AppGroupOrgBudget", fields: [budget_id], references: [budget_id], onDelete: Restrict)
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   spend_reset_window String?
   app_group LiteLLM_AppGroupTable @relation(fields: [app_group_id], references: [app_group_id], onDelete: Cascade)
   customer_org LiteLLM_CustomerOrganizationTable @relation(fields: [customer_org_id], references: [customer_org_id], onDelete: Cascade)
@@ -101,9 +101,9 @@ model LiteLLM_AppTable {
   resource_type String?
   resource_id String?
   alias String @unique
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   spend_reset_window String?
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   budget LiteLLM_BudgetTable? @relation("AppBudget", fields: [budget_id], references: [budget_id])
   default_tier_budget_id String?
   default_tier_budget LiteLLM_BudgetTable? @relation("AppDefaultTier", fields: [default_tier_budget_id], references: [budget_id])
@@ -123,13 +123,13 @@ model LiteLLM_AppTable {
 model LiteLLM_AppCustomerOrgTable {
   app_id String
   customer_org_id String
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   spend_reset_window String?
   tier_budget_id String?
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   budget LiteLLM_BudgetTable? @relation("AppOrgBudget", fields: [budget_id], references: [budget_id], onDelete: Restrict)
-  budget_override_id String?
-  budget_override_expires_at DateTime?
+  budget_override_id String? // applied-budgets-legacy
+  budget_override_expires_at DateTime? // applied-budgets-legacy
   customer_member_budget_id String?
   app LiteLLM_AppTable @relation(fields: [app_id], references: [app_id], onDelete: Cascade)
   customer_org LiteLLM_CustomerOrganizationTable @relation(fields: [customer_org_id], references: [customer_org_id], onDelete: Cascade)
@@ -142,12 +142,12 @@ model LiteLLM_AppCustomerOrgTable {
 model LiteLLM_AppCustomerMemberTable {
   app_id String
   customer_member_id String
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   spend_reset_window String?
-  budget_override_id String?
-  budget_id String?
+  budget_override_id String? // applied-budgets-legacy
+  budget_id String? // applied-budgets-legacy
   budget LiteLLM_BudgetTable? @relation("AppMemberBudget", fields: [budget_id], references: [budget_id], onDelete: Restrict)
-  budget_override_expires_at DateTime?
+  budget_override_expires_at DateTime? // applied-budgets-legacy
   app LiteLLM_AppTable @relation(fields: [app_id], references: [app_id], onDelete: Cascade)
   customer_member LiteLLM_CustomerMemberTable @relation(fields: [customer_member_id], references: [customer_member_id], onDelete: Cascade)
   budget_override LiteLLM_BudgetTable? @relation("AppMemberOverride", fields: [budget_override_id], references: [budget_id])
@@ -157,9 +157,9 @@ model LiteLLM_AppCustomerMemberTable {
 model LiteLLM_CustomerOrganizationTable {
   app_groups LiteLLM_AppGroupCustomerOrgTable[]
   apps LiteLLM_AppCustomerOrgTable[]
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   budget_template_ids String[] @default([])
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   budget LiteLLM_BudgetTable? @relation("CustomerOrganizationBudget", fields: [budget_id], references: [budget_id])
   customer_org_id String @id @default(uuid())
   alias String?
@@ -175,17 +175,17 @@ model LiteLLM_CustomerOrganizationTable {
 }
 
 model LiteLLM_CustomerTeamTable {
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   spend_reset_window String?
   customer_team_id String @id @default(uuid())
   alias String?
   parent_org_id String
   parent_org LiteLLM_CustomerOrganizationTable @relation(fields: [parent_org_id], references: [customer_org_id])
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   budget LiteLLM_BudgetTable? @relation("CustomerTeamBudget", fields: [budget_id], references: [budget_id])
-  budget_override_id String?
+  budget_override_id String? // applied-budgets-legacy
   budget_override LiteLLM_BudgetTable? @relation("CustomerTeamBudgetOverride", fields: [budget_override_id], references: [budget_id], onDelete: Restrict)
-  budget_override_expires_at DateTime?
+  budget_override_expires_at DateTime? // applied-budgets-legacy
   created_at DateTime @default(now())
   created_by String
   updated_at DateTime @default(now()) @updatedAt
@@ -198,18 +198,18 @@ model LiteLLM_CustomerTeamTable {
 
 model LiteLLM_CustomerMemberTable {
   apps LiteLLM_AppCustomerMemberTable[]
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   spend_reset_window String?
   customer_member_id String @id @default(uuid())
   alias String?
   parent_org_id String
   parent_org LiteLLM_CustomerOrganizationTable @relation(fields: [parent_org_id], references: [customer_org_id])
   parent_team_ids String[] @default([])
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   budget LiteLLM_BudgetTable? @relation("CustomerMemberBudget", fields: [budget_id], references: [budget_id], onDelete: Restrict)
-  budget_override_id String?
+  budget_override_id String? // applied-budgets-legacy
   budget_override LiteLLM_BudgetTable? @relation("CustomerMemberBudgetOverride", fields: [budget_override_id], references: [budget_id], onDelete: Restrict)
-  budget_override_expires_at DateTime?
+  budget_override_expires_at DateTime? // applied-budgets-legacy
   budget_increase_requests LiteLLM_CustomerBudgetIncreaseRequest[]
   created_at DateTime @default(now())
   created_by String
@@ -286,8 +286,8 @@ model LiteLLM_AgentsTable {
   execution_mode String @default("autonomous")
   identity LiteLLM_AgentIdentity?
   retired_identities LiteLLM_RetiredAgentIdentity[]
-  tpm_limit  Int?
-  rpm_limit  Int?
+  tpm_limit  Int? // applied-budgets-legacy
+  rpm_limit  Int? // applied-budgets-legacy
   session_tpm_limit Int?
   session_rpm_limit Int?
   created_at    DateTime               @default(now()) @map("created_at")
@@ -378,10 +378,10 @@ model LiteLLM_OrganizationTable {
     threshold_emails LiteLLM_OrganizationBudgetEmail[]
 		organization_id String @id @default(uuid())
     organization_alias  String
-    budget_id String
+    budget_id String // applied-budgets-legacy
     metadata  Json  @default("{}")
     models     String[]
-    spend      Float    @default(0.0)
+    spend      Float    @default(0.0) // applied-budgets-legacy
     total_spend Float   @default(0.0)
     model_spend      Json @default("{}")
     object_permission_id String?
@@ -419,28 +419,28 @@ model LiteLLM_TeamTable {
     members String[]
     members_with_roles Json @default("{}")
     metadata  Json  @default("{}")
-    max_budget Float?
-    soft_budget Float?
-    spend      Float    @default(0.0)
+    max_budget Float? // applied-budgets-legacy
+    soft_budget Float? // applied-budgets-legacy
+    spend      Float    @default(0.0) // applied-budgets-legacy
     total_spend Float   @default(0.0)
     models     String[]
-    max_parallel_requests Int?
-    tpm_limit     BigInt?
-    rpm_limit     BigInt?
-    tpd_limit     BigInt?
-    budget_duration String? 
-    budget_reset_at DateTime?
+    max_parallel_requests Int? // applied-budgets-legacy
+    tpm_limit     BigInt? // applied-budgets-legacy
+    rpm_limit     BigInt? // applied-budgets-legacy
+    tpd_limit     BigInt? // applied-budgets-legacy
+    budget_duration String? // applied-budgets-legacy
+    budget_reset_at DateTime? // applied-budgets-legacy
     blocked Boolean @default(false)
     created_at    DateTime               @default(now()) @map("created_at")
     updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
     model_spend      Json @default("{}")
-    model_max_budget Json @default("{}")
+    model_max_budget Json @default("{}") // applied-budgets-legacy
     router_settings  Json? @default("{}")
     team_member_permissions String[] @default([])
     access_group_ids String[] @default([])
     policies         String[] @default([])
     default_team_member_models String[] @default([]) // default allowed_models for newly added team members; empty = no per-member restriction
-    budget_limits Json? // per-model budget limits for the team
+    budget_limits Json? // per-model budget limits for the team // applied-budgets-legacy
     model_id Int? @unique // id for LiteLLM_ModelTable -> stores team-level model aliases
     allow_team_guardrail_config Boolean @default(false) // if true, team admin can configure guardrails for this team
     litellm_organization_table LiteLLM_OrganizationTable?   @relation(fields: [organization_id], references: [organization_id])
@@ -460,10 +460,10 @@ model LiteLLM_ProjectTable {
   project_alias        String?
   description          String?
   team_id              String?
-  budget_id            String?
+  budget_id            String? // applied-budgets-legacy
   metadata             Json     @default("{}")
   models               String[]
-  spend                Float    @default(0.0)
+  spend                Float    @default(0.0) // applied-budgets-legacy
   total_spend          Float    @default(0.0)
   model_spend          Json     @default("{}")
   model_rpm_limit      Json     @default("{}")
@@ -534,9 +534,9 @@ model LiteLLM_DeletedTeamTable {
 model LiteLLM_UserTable {
     lens_self_opted_out Boolean @default(false) @ignore
     lens_admin_excluded Boolean @default(false) @ignore
-    rollover_max_budget Float?
-    rollover_credit Float?
-    budget_limits Json?
+    rollover_max_budget Float? // applied-budgets-legacy
+    rollover_credit Float? // applied-budgets-legacy
+    budget_limits Json? // applied-budgets-legacy
     verified_subjects LiteLLM_VerifiedSubject[]
 		user_id    String @id
     user_alias String? 
@@ -549,21 +549,21 @@ model LiteLLM_UserTable {
     last_breach_check_at DateTime?
     teams    String[] @default([])
     user_role  String?
-		max_budget Float?
-    spend      Float    @default(0.0)
+		max_budget Float? // applied-budgets-legacy
+    spend      Float    @default(0.0) // applied-budgets-legacy
     total_spend Float   @default(0.0)
     user_email    String?
     models     String[]
     metadata  Json  @default("{}")
-    max_parallel_requests Int?
-    tpm_limit     BigInt?
-    rpm_limit     BigInt?
-    budget_duration String? 
-    budget_reset_at DateTime?
+    max_parallel_requests Int? // applied-budgets-legacy
+    tpm_limit     BigInt? // applied-budgets-legacy
+    rpm_limit     BigInt? // applied-budgets-legacy
+    budget_duration String? // applied-budgets-legacy
+    budget_reset_at DateTime? // applied-budgets-legacy
     allowed_cache_controls String[] @default([])
     policies         String[] @default([])
     model_spend      Json @default("{}")
-    model_max_budget Json @default("{}")
+    model_max_budget Json @default("{}") // applied-budgets-legacy
     created_at      DateTime?               @default(now()) @map("created_at")
     updated_at      DateTime?               @default(now()) @updatedAt @map("updated_at")
 
@@ -782,8 +782,8 @@ model LiteLLM_VerificationToken {
     token      String   @id
     key_name   String?
     key_alias   String?
-    soft_budget_cooldown Boolean @default(false) // key-level state on if budget alerts need to be cooled down
-    spend      Float    @default(0.0)
+    soft_budget_cooldown Boolean @default(false) // key-level state on if budget alerts need to be cooled down // applied-budgets-legacy
+    spend      Float    @default(0.0) // applied-budgets-legacy
     total_spend Float   @default(0.0)
     expires    DateTime?
     models     String[]
@@ -795,15 +795,15 @@ model LiteLLM_VerificationToken {
     agent_id   String?
     project_id String?
     permissions Json @default("{}")
-    max_parallel_requests Int?
+    max_parallel_requests Int? // applied-budgets-legacy
     metadata   Json  @default("{}")
     blocked Boolean?
-    tpm_limit     BigInt?
-    rpm_limit     BigInt?
-    tpd_limit     BigInt?
-    max_budget Float?    
-    budget_duration String? 
-    budget_reset_at DateTime?
+    tpm_limit     BigInt? // applied-budgets-legacy
+    rpm_limit     BigInt? // applied-budgets-legacy
+    tpd_limit     BigInt? // applied-budgets-legacy
+    max_budget Float? // applied-budgets-legacy
+    budget_duration String? // applied-budgets-legacy
+    budget_reset_at DateTime? // applied-budgets-legacy
     allowed_cache_controls String[] @default([])
     allowed_routes   String[] @default([])
     allowed_ips      String[] @default([])
@@ -811,9 +811,9 @@ model LiteLLM_VerificationToken {
     policies         String[] @default([])
     access_group_ids String[] @default([])
     model_spend      Json @default("{}")
-    model_max_budget Json @default("{}")
-    budget_fallbacks Json @default("{}")
-    budget_id String?
+    model_max_budget Json @default("{}") // applied-budgets-legacy
+    budget_fallbacks Json @default("{}") // applied-budgets-legacy
+    budget_id String? // applied-budgets-legacy
     organization_id String?
     object_permission_id String?
     created_at      DateTime?               @default(now()) @map("created_at")
@@ -827,7 +827,7 @@ model LiteLLM_VerificationToken {
     rotation_interval String?   // How often to rotate (e.g., "30d", "90d")
     last_rotation_at DateTime?  // When this key was last rotated
     key_rotation_at  DateTime?  // When this key should next be rotated
-    budget_limits Json? // per-model budget limits for the key
+    budget_limits Json? // per-model budget limits for the key // applied-budgets-legacy
     litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
     litellm_organization_table LiteLLM_OrganizationTable?   @relation(fields: [organization_id], references: [organization_id])
     litellm_project_table LiteLLM_ProjectTable?   @relation(fields: [project_id], references: [project_id])
@@ -954,13 +954,13 @@ model LiteLLM_DeletedVerificationToken {
 model LiteLLM_EndUserTable {
   user_id String @id
   alias    String? // admin-facing alias
-  spend      Float    @default(0.0)
+  spend      Float    @default(0.0) // applied-budgets-legacy
   total_spend Float   @default(0.0)
   spend_reset_window String?
   allowed_model_region String? // require all user requests to use models in this specific region
   default_model String? // use along with 'allowed_model_region'. if no available model in region, default to this model.
   models String[] @default([])
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   object_permission_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
   object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
@@ -972,9 +972,9 @@ model LiteLLM_EndUserTable {
 // exists only once someone gives that group a budget.
 model LiteLLM_ModelAccessGroupBudgetTable {
   access_group_name String @id
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   total_spend Float @default(0.0)
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   litellm_budget_table LiteLLM_BudgetTable? @relation(fields: [budget_id], references: [budget_id])
   created_at DateTime @default(now()) @map("created_at")
   created_by String?
@@ -988,9 +988,9 @@ model LiteLLM_TagTable {
   description String?
   models String[]
   model_info Json? // maps model_id to model_name
-  spend Float @default(0.0)
+  spend Float @default(0.0) // applied-budgets-legacy
   total_spend Float @default(0.0)
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   litellm_budget_table LiteLLM_BudgetTable? @relation(fields: [budget_id], references: [budget_id])
   created_at DateTime @default(now()) @map("created_at")
   created_by String?
@@ -1122,9 +1122,9 @@ model LiteLLM_TeamMembership {
   // Use this table to track the Internal User's Spend within a Team + Set Budgets, rpm limits for the user within the team
   user_id    String
   team_id    String
-  spend      Float    @default(0.0)
+  spend      Float    @default(0.0) // applied-budgets-legacy
   total_spend Float @default(0.0)
-  budget_id String?
+  budget_id String? // applied-budgets-legacy
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
   @@id([user_id, team_id])
 }
@@ -1134,9 +1134,9 @@ model LiteLLM_OrganizationMembership {
   user_id         String
   organization_id String
   user_role       String?
-  spend           Float?    @default(0.0)
+  spend           Float?    @default(0.0) // applied-budgets-legacy
   total_spend     Float     @default(0.0)
-  budget_id       String?
+  budget_id       String? // applied-budgets-legacy
   created_at      DateTime?               @default(now()) @map("created_at")
   updated_at      DateTime?               @default(now()) @updatedAt @map("updated_at")
 
