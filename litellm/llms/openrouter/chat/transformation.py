@@ -76,7 +76,9 @@ def openrouter_model_supports_cache_control(model: str) -> bool:
     return any(supported_model.value in model_lower for supported_model in CacheControlSupportedModels)
 
 
-def _lower_max_openrouter_cannot_take(params: Mapping[str, object]) -> Mapping[str, object]:
+def _lower_max_openrouter_cannot_take(
+    params: dict[str, object],  # mutable-ok: returned as is when nothing changes, since logging holds this dict
+) -> dict[str, object]:  # mutable-ok: the http handler pops extra_body off the returned dict
     # With a fallback list OpenRouter answers from the next model instead of returning the rejection of "max",
     # and it refuses a "reasoning_effort" that differs from "reasoning.effort"
     if params.get("reasoning_effort") != "max":
@@ -357,10 +359,10 @@ class OpenrouterConfig(OpenAIGPTConfig):
                 "X-Title": get_secret_str("OR_APP_NAME") or "liteLLM",
                 **(target.headers or litellm.headers or {}),
             },
-            optional_params=with_class_defaults(
-                {**_lower_max_openrouter_cannot_take(target.optional_params)},
-                type(self).get_config(),
-                merged_keys=frozenset({"extra_body"}),
+            optional_params=_lower_max_openrouter_cannot_take(
+                with_class_defaults(
+                    target.optional_params, type(self).get_config(), merged_keys=frozenset({"extra_body"})
+                )
             ),
         )
 

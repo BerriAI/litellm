@@ -756,6 +756,19 @@ async def test_openrouter_matches_max_to_the_reasoning_object_that_is_sent(in_ex
     assert await _efforts_sent_to_openrouter("max", **request) == [sent]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("class_extra_body", [{"reasoning": {"effort": "xhigh"}}, {"models": ["openai/gpt-5-nano"]}])
+@pytest.mark.parametrize("request_has_extra_body", [False, True])
+async def test_openrouter_lowers_max_for_class_level_extra_body(
+    class_extra_body: dict[str, object], request_has_extra_body: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(OpenrouterConfig, "extra_body", class_extra_body, raising=False)
+
+    request: Final = {"extra_body": {"transforms": ["middle-out"]}} if request_has_extra_body else {}
+
+    assert await _efforts_sent_to_openrouter("max", **request) == ["xhigh"]
+
+
 def test_openrouter_reasoning_effort_max_does_not_mutate_caller_dict():
     """
     map_openai_params must not mutate the caller-supplied non_default_params dict.
