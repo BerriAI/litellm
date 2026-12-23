@@ -233,6 +233,8 @@ pub struct TokenUsage {
     /// Completion tokens, reasoning excluded
     pub output: Modalities,
     pub reasoning: u64,
+    /// Perplexity citation tokens
+    pub citation: u64,
     pub input_characters: u64,
     pub input_images: u64,
     pub input_audio_seconds: f64,
@@ -371,7 +373,7 @@ impl TokenUsage {
                 .collect(),
                 output: nonzero(self.output.by_kind()),
                 reasoning: self.reasoning,
-                citation: 0,
+                citation: self.citation,
             },
             characters: Characters {
                 prompt: self.input_characters,

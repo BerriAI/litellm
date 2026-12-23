@@ -247,6 +247,13 @@ mod parity {
                             ..Default::default()
                         },
                         reasoning: tokens("reasoning"),
+                        citation: tokens("citation"),
+                        web_search: std::num::NonZeroU64::new(tokens("searches")).map(|_| {
+                            crate::query::WebSearchUse {
+                                requests: tokens("searches"),
+                                context: None,
+                            }
+                        }),
                         ..Default::default()
                     },
                     requested_model: None,
@@ -455,6 +462,15 @@ mod parity {
     #[case::chat_groq_plain("chat", "groq_plain")]
     #[case::chat_groq_cached_prompt("chat", "groq_cached_prompt")]
     #[case::chat_lemonade_is_free("chat", "lemonade_is_free")]
+    #[case::chat_perplexity_plain("chat", "perplexity_plain")]
+    #[case::chat_perplexity_cached_prompt("chat", "perplexity_cached_prompt")]
+    #[case::chat_perplexity_searches("chat", "perplexity_searches")]
+    #[case::chat_perplexity_deep_research("chat", "perplexity_deep_research")]
+    #[case::chat_perplexity_reasoning_without_its_own_price(
+        "chat",
+        "perplexity_reasoning_without_its_own_price"
+    )]
+    #[case::chat_perplexity_ignores_prompt_bands("chat", "perplexity_ignores_prompt_bands")]
     #[case::chat_deepseek_plain("chat", "deepseek_plain")]
     #[case::chat_deepseek_cached_prompt("chat", "deepseek_cached_prompt")]
     #[case::chat_tencent_cached_prompt("chat", "tencent_cached_prompt")]

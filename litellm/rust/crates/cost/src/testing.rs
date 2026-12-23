@@ -366,6 +366,17 @@ pub(crate) fn fixture_row(row: &serde_json::Value) -> TestRow {
         .chain(volcengine_tiers)
         .chain(written_tiers.into_iter().flatten().filter_map(result_tiers))
         .chain(guardrail_units)
+        .chain(
+            fields
+                .get("search_context_cost_per_query")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| {
+                    let (meter, tier, band) = fixture_price(key)?;
+                    Some((meter, tier, band, value.as_f64()?))
+                }),
+        )
         .collect();
     let tiers = written_tiers
         .filter(|tiers| tiers.iter().all(|tier| tier.get("range").is_some()))
@@ -508,6 +519,8 @@ fn fixture_price(key: &str) -> Option<(Meter, ServiceTier, Band)> {
         "cache_creation_input_token_cost_above_1hr" => CACHE_WRITE_HOUR,
         "input_cost_per_image" => Meter::Input(InputUnit::Image),
         "output_cost_per_image" => Meter::Output(OutputUnit::Image(None)),
+        "citation_cost_per_token" => Meter::Feature(crate::price::Feature::CitationToken),
+        "search_context_size_low" => Meter::WebSearch(crate::price::SearchContextSize::Low),
         "search_context_size_medium" => Meter::WebSearch(crate::price::SearchContextSize::Medium),
         "search_context_size_high" => Meter::WebSearch(crate::price::SearchContextSize::High),
         _ => return None,

@@ -41,6 +41,9 @@ pub(super) enum Rule {
     /// `chat/providers/dashscope.py`: every prompt token that is not a cache read or write bills as text, and
     /// every completion token that is not reasoning bills as output text
     Dashscope,
+    /// `chat/providers/perplexity.py`: base rates whatever the prompt size, text cache reads, citation tokens, and
+    /// each search at the low context price, which Python adds to the completion cost
+    Perplexity,
     /// `chat/providers/lemonade.py`: a local model bills nothing
     Lemonade,
     /// `chat/providers/xai.py` token math: the completion details are dropped, so reasoning and every output
@@ -120,6 +123,9 @@ impl Rule {
                 Ok(Self::Generic)
             }
             Provider::Other(name) if name == "lemonade" => Ok(Self::Lemonade),
+            Provider::Other(name) if name == "perplexity" && query.header.reported.is_none() => {
+                Ok(Self::Perplexity)
+            }
             Provider::Other(name)
                 if name == "azure"
                     && !web_search
@@ -171,6 +177,26 @@ impl Rule {
                 ..usage.clone()
             },
             Self::Lemonade => TokenUsage::default(),
+            Self::Perplexity => {
+                let cached = usage.cache_read.text.min(usage.prompt_tokens);
+                TokenUsage {
+                    prompt_tokens: 0,
+                    input: Modalities {
+                        text: usage.prompt_tokens - cached,
+                        ..Modalities::default()
+                    },
+                    cache_read: crate::query::CacheReads {
+                        text: cached,
+                        ..Default::default()
+                    },
+                    cache_write: Default::default(),
+                    output: Modalities {
+                        text: usage.output.total(),
+                        ..Modalities::default()
+                    },
+                    ..usage.clone()
+                }
+            }
             Self::Xai => TokenUsage {
                 output: Modalities {
                     text: usage.completion_total(),
@@ -229,6 +255,7 @@ impl Rule {
             | Self::Generic
             | Self::Dashscope
             | Self::Lemonade
+            | Self::Perplexity
             | Self::Xai => Some(base),
             Self::GenericWithResidency => Some(CallContext {
                 residency: basis.residency(),
@@ -256,11 +283,16 @@ impl Rule {
                 .rate(&Meter::WebSearch(size))
                 .map(|rate| rate.unit_price)
         };
+        if self == Self::Perplexity {
+            return Ok(rate(SearchContextSize::Low)
+                .map_or(Usd::ZERO, |rate| rate * Quantity::Count(used.requests)));
+        }
         match self {
             Self::Generic
             | Self::GenericWithResidency
             | Self::Dashscope
             | Self::Lemonade
+            | Self::Perplexity
             | Self::Xai => Err(Kind::Tokens),
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
@@ -473,7 +505,9 @@ mod tests {
     #[case::openai_web_search_is_priced_elsewhere("openai", search(1, None), Err(Kind::Tokens))]
     #[case::azure("azure", TokenUsage::default(), Ok(Rule::Generic))]
     #[case::azure_web_search_is_priced_elsewhere("azure", search(1, None), Err(Kind::Tokens))]
-    #[case::a_provider_with_its_own_rules("perplexity", TokenUsage::default(), Err(Kind::Tokens))]
+    #[case::perplexity("perplexity", TokenUsage::default(), Ok(Rule::Perplexity))]
+    #[case::perplexity_web_search("perplexity", search(1, None), Ok(Rule::Perplexity))]
+    #[case::a_provider_with_its_own_rules("replicate", TokenUsage::default(), Err(Kind::Tokens))]
     fn a_provider_priced_by_the_row_alone(
         #[case] provider: &str,
         #[case] usage: TokenUsage,

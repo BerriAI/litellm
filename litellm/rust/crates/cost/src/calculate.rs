@@ -99,6 +99,10 @@ fn prompt_charges(quote: &Quote<'_>, usage: &Usage) -> Vec<Vec<Charge>> {
             unit(InputUnit::Query { over_results: None }),
             Quantity::Count(usage.search.queries),
         )],
+        vec![(
+            Meter::Feature(crate::price::Feature::CitationToken),
+            Quantity::Count(usage.tokens.citation),
+        )],
     ]
 }
 

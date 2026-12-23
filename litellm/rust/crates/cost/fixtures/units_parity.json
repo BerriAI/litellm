@@ -2555,6 +2555,177 @@
   },
   {
    "kind": "chat",
+   "name": "perplexity_plain",
+   "row_key": "perplexity/sonar",
+   "row": {
+    "input_cost_per_token": 1e-06,
+    "litellm_provider": "perplexity",
+    "max_input_tokens": 128000,
+    "max_output_tokens": 128000,
+    "mode": "chat",
+    "output_cost_per_token": 1e-06,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.012,
+     "search_context_size_low": 0.005,
+     "search_context_size_medium": 0.008
+    }
+   },
+   "provider": "perplexity",
+   "usage": {
+    "text": 1234,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.0012339999999999999,
+    "completion": 0.000567,
+    "total": 0.0018009999999999999
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "perplexity_cached_prompt",
+   "row_key": "perplexity/openai/gpt-5-mini",
+   "row": {
+    "litellm_provider": "perplexity",
+    "mode": "responses",
+    "input_cost_per_token": 2.5e-07,
+    "output_cost_per_token": 2e-06,
+    "cache_read_input_token_cost": 2.5e-08,
+    "source": "https://docs.perplexity.ai/docs/agent-api/models"
+   },
+   "provider": "perplexity",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.00032792499999999996,
+    "completion": 0.001134,
+    "total": 0.001461925
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "perplexity_searches",
+   "row_key": "perplexity/sonar-pro",
+   "row": {
+    "input_cost_per_token": 3e-06,
+    "litellm_provider": "perplexity",
+    "max_input_tokens": 200000,
+    "max_output_tokens": 8000,
+    "mode": "chat",
+    "output_cost_per_token": 1.5e-05,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.014,
+     "search_context_size_low": 0.006,
+     "search_context_size_medium": 0.01
+    }
+   },
+   "provider": "perplexity",
+   "usage": {
+    "text": 1234,
+    "output_text": 567,
+    "searches": 3
+   },
+   "expected": {
+    "prompt": 0.003702,
+    "completion": 0.026505,
+    "total": 0.030207
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "perplexity_deep_research",
+   "row_key": "perplexity/sonar-deep-research",
+   "row": {
+    "citation_cost_per_token": 2e-06,
+    "input_cost_per_token": 2e-06,
+    "litellm_provider": "perplexity",
+    "max_input_tokens": 128000,
+    "max_output_tokens": 128000,
+    "mode": "chat",
+    "output_cost_per_reasoning_token": 3e-06,
+    "output_cost_per_token": 8e-06,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.005,
+     "search_context_size_low": 0.005,
+     "search_context_size_medium": 0.005
+    }
+   },
+   "provider": "perplexity",
+   "usage": {
+    "text": 1234,
+    "output_text": 567,
+    "reasoning": 4321,
+    "citation": 987,
+    "searches": 7
+   },
+   "expected": {
+    "prompt": 0.004442,
+    "completion": 0.052499000000000004,
+    "total": 0.056941000000000005
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "perplexity_reasoning_without_its_own_price",
+   "row_key": "perplexity/sonar-reasoning",
+   "row": {
+    "input_cost_per_token": 1e-06,
+    "litellm_provider": "perplexity",
+    "max_input_tokens": 128000,
+    "max_output_tokens": 128000,
+    "mode": "chat",
+    "output_cost_per_token": 5e-06,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.014,
+     "search_context_size_low": 0.005,
+     "search_context_size_medium": 0.008
+    }
+   },
+   "provider": "perplexity",
+   "usage": {
+    "text": 1234,
+    "output_text": 567,
+    "reasoning": 4321,
+    "citation": 987
+   },
+   "expected": {
+    "prompt": 0.0012339999999999999,
+    "completion": 0.024440000000000003,
+    "total": 0.025674000000000002
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "perplexity_ignores_prompt_bands",
+   "row_key": "perplexity/openai/gpt-5.5",
+   "row": {
+    "litellm_provider": "perplexity",
+    "mode": "responses",
+    "input_cost_per_token": 5e-06,
+    "output_cost_per_token": 3e-05,
+    "cache_read_input_token_cost": 5e-07,
+    "input_cost_per_token_above_272k_tokens": 1e-05,
+    "output_cost_per_token_above_272k_tokens": 4.5e-05,
+    "cache_read_input_token_cost_above_272k_tokens": 1e-06,
+    "source": "https://docs.perplexity.ai/docs/agent-api/models"
+   },
+   "provider": "perplexity",
+   "usage": {
+    "text": 300000,
+    "cache_read": 5000,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 1.5025000000000002,
+    "completion": 0.01701,
+    "total": 1.5195100000000001
+   }
+  },
+  {
+   "kind": "chat",
    "name": "xai_reasoning_inside_completion",
    "row_key": "xai/grok-4.5",
    "row": {

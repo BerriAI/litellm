@@ -124,6 +124,10 @@ fn attempt<S: RowSource>(
         Some(Ok(fee)) => fee,
         None => Usd::ZERO,
     };
+    let (completion, tools) = match rule {
+        Rule::Perplexity => (completion + tools, Usd::ZERO),
+        _ => (completion, tools),
+    };
     let breakdown_row = match lookup {
         Lookup::Given {
             breakdown_by_name: true,
@@ -633,7 +637,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::other_provider(Provider::Other("perplexity".to_owned()), "gpt-5")]
+    #[case::other_provider(Provider::Other("replicate".to_owned()), "gpt-5")]
     #[case::vertex_gemini(Provider::VertexAi, "gemini-3-pro")]
     #[case::azure_model_router(Provider::AzureAi, "model-router")]
     fn a_provider_or_model_not_ported_yet_is_left_to_python(
