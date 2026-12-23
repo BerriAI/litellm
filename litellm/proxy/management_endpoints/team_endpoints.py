@@ -2524,16 +2524,14 @@ async def _enforce_strict_org_membership_for_team_add(
     may_create: Final = scope is None or organization_id in scope
 
     member_user_ids: Final = frozenset(member.user_id for member in addable if member.user_id is not None)
-    already_members: Final = (
-        member_user_ids
-        & frozenset(
-            row.user_id
-            for row in await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_many(
-                where={"organization_id": organization_id, "user_id": {"in": sorted(member_user_ids)}}
-            )
+    already_members: Final = member_user_ids & frozenset(
+        row.user_id
+        for row in await find_many_in(
+            OrganizationMembershipRepository(prisma_client, use_writer=True).table,
+            "user_id",
+            sorted(member_user_ids),
+            where={"organization_id": organization_id},
         )
-        if member_user_ids
-        else member_user_ids
     )
 
     for member in addable:

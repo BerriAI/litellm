@@ -155,6 +155,7 @@ pub(super) const MANAGED_GENERAL_SETTINGS: &[&str] = &[
     "spend_logs_prompt_storage",
     "store_model_in_db",
     "store_prompts_in_spend_logs",
+    "strict_organization_membership",
     "supported_db_objects",
     "team_guardrails_apply_to_all_teams",
     "team_guardrails_resolve_os_environ",
