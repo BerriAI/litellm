@@ -14122,3 +14122,25 @@ def test_remove_strict_from_schema_keeps_a_schema_named_strict_and_drops_the_key
         name_map: {"strict": {"type": "object"}, "query": {"type": "string"}},
         "required": ["strict", "query"],
     }
+
+
+class TestValidateEnvironmentMorphKey:
+    def test_morph_reports_key_present(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {"MORPH_API_KEY": "test-key"}, clear=True):
+            result = litellm.validate_environment(model="morph/test-model")
+        assert result["keys_in_environment"] is True
+        assert "MORPH_API_KEY" not in result["missing_keys"]
+
+    def test_morph_reports_key_missing(self):
+        import os
+        from unittest.mock import patch
+        import litellm
+
+        with patch.dict(os.environ, {}, clear=True):
+            result = litellm.validate_environment(model="morph/test-model")
+        assert result["keys_in_environment"] is False
+        assert "MORPH_API_KEY" in result["missing_keys"]
