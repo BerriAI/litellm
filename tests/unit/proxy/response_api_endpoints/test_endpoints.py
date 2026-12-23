@@ -2981,6 +2981,10 @@ class TestResponsesWSFirstFrameValidation:
         ws.close.assert_awaited_once_with(code=1011, reason="Internal server error")
 
 
+async def _relay_that_records(released_while_open: list[object], released: Sequence[object]) -> None:
+    released_while_open.extend(released)
+
+
 def _spend_log_row(write: Mapping[str, object]) -> Mapping[str, object]:
     from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
@@ -4867,6 +4871,71 @@ class TestResponsesWSFirstFrameModelAuth:
             return
         assert [write["completion_response"] for write in close_writes] == [crash]
         assert _spend_log_row(close_writes[0])["spend"] == 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_frame", "released_while_open"),
+        [
+            ({"type": "content_part_buffer.create", "buffer_id": "buf_1"}, True),
+            ({"type": "content_part_buffer.append", "buffer_id": "buf_1", "data": "UklGRg=="}, True),
+            ({"type": "content_part_buffer.delete", "buffer_id": "buf_1"}, True),
+            ({"type": "response.create", "input": []}, False),
+        ],
+    )
+    async def test_a_socket_opened_with_a_buffer_event_gives_its_budget_hold_back_while_it_is_open(
+        self, first_frame: Mapping[str, object], released_while_open: bool
+    ):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": []}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(return_value=json.dumps(first_frame))
+        ws.close = AsyncMock()
+        budget_reservation = {"reserved_cost": 0.5, "entries": []}
+        user_api_key_dict = UserAPIKeyAuth(
+            api_key="sk-socket", request_route="/v1/responses", budget_reservation=budget_reservation
+        )
+        held_at_admission = []
+        released_before_relay = []
+
+        async def admit(user_api_key_dict, **kwargs):
+            held_at_admission.append(user_api_key_dict.budget_reservation)
+            return {"model": "gpt-audio-group", "litellm_metadata": {}}, MagicMock()
+
+        processor = MagicMock()
+        processor.common_processing_pre_call_logic = AsyncMock(side_effect=admit)
+        proxy_logging_obj = MagicMock()
+        proxy_logging_obj.arelease_responses_websocket_slot = AsyncMock(return_value=None)
+
+        with (
+            patch(  # test-quality-ok: settling the reservation is a Redis write; when the socket asks for it is under test
+                "litellm.proxy.spend_tracking.budget_reservation.release_budget_reservation", new_callable=AsyncMock
+            ) as release,
+            patch(  # test-quality-ok: the pre-call processor needs a live proxy; the hold it is handed is under test
+                "litellm.proxy.response_api_endpoints.endpoints.ProxyBaseLLMRequestProcessing",
+                return_value=processor,
+            ),
+            patch(  # test-quality-ok: routing is the seam where the socket is open with its upstream relay running
+                "litellm.proxy.route_llm_request.route_request",
+                new_callable=AsyncMock,
+                side_effect=lambda **kwargs: _relay_that_records(
+                    released_before_relay, [call.kwargs["budget_reservation"] for call in release.await_args_list]
+                ),
+            ),
+            patch(  # test-quality-ok: the release hook needs the proxy's rate limiter, which has its own tests
+                "litellm.proxy.proxy_server.proxy_logging_obj",
+                proxy_logging_obj,
+            ),
+        ):
+            await responses_websocket_endpoint(websocket=ws, model="gpt-audio-group", user_api_key_dict=user_api_key_dict)
+
+        assert released_before_relay == ([budget_reservation] if released_while_open else [])
+        assert held_at_admission == [None if released_while_open else budget_reservation]
 
     @pytest.mark.asyncio
     async def test_a_refused_turn_row_shares_the_session_id_of_the_turns_the_router_relays(self):
