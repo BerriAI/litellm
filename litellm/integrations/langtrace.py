@@ -2,6 +2,7 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.types.integrations.otel_span_attributes import SpanAttributes
 
@@ -57,7 +58,7 @@ class LangtraceAttributes:
             SpanAttributes.LLM_PRESENCE_PENALTY.value: kwargs.get("presence_penalty"),
         }
 
-        prompts: Final = kwargs.get("messages")
+        prompts: Final = logged_request_messages(kwargs.get("messages"))
 
         if prompts:
             span.add_event(

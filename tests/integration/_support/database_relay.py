@@ -3,7 +3,7 @@ import threading
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Final
+from typing import Final, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from tests.integration._support.async_server import LoopbackServer, close_writer
@@ -203,6 +203,10 @@ class TriggerScanner:
         return self._trigger in window
 
 
+class ChunkScanner(Protocol):
+    def feed(self, chunk: bytes) -> bool: ...
+
+
 class DroppedConnectionRelay:
     def __init__(self, upstream_host: str, upstream_port: int, trigger: bytes) -> None:
         self.port: Final = allocate_port()
@@ -232,11 +236,14 @@ class DroppedConnectionRelay:
     def stop(self) -> None:
         self._server.stop()
 
+    def _scanner(self, from_client: bool) -> ChunkScanner:
+        return TriggerScanner(self._trigger)
+
     async def _serve(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
         server_reader, server_writer = await asyncio.open_connection(self._upstream_host, self._upstream_port)
 
         async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, inspect: bool) -> None:
-            scanner: Final = TriggerScanner(self._trigger)
+            scanner: Final = self._scanner(inspect)
             try:
                 while chunk := await reader.read(65536):
                     matched: Final = scanner.feed(chunk)
@@ -409,3 +416,42 @@ def statement_counting_relay(database_url: str) -> Generator[tuple[StatementCoun
         yield relay, plaintext_database_url(_relayed_url(database_url, relay.port))
     finally:
         relay.stop()
+
+
+class NthStatementDropRelay(DroppedConnectionRelay):
+    """Drops the connection in place of forwarding the Nth statement a client sends after ``arm_at``."""
+
+    def __init__(self, upstream_host: str, upstream_port: int) -> None:
+        super().__init__(upstream_host, upstream_port, b"")
+        self._left = 0
+
+    def arm_at(self, statement: int) -> None:
+        self._left = statement  # rebind-ok: the countdown restarts at every arming
+        self.dropped.clear()
+        self.arm_once()
+
+    def _scanner(self, from_client: bool) -> ChunkScanner:
+        return _Countdown(self) if from_client else _NEVER
+
+    def count(self, statements: int) -> bool:
+        if not self._armed.is_set() or not statements:
+            return False
+        self._left -= statements  # rebind-ok: statements still to let through
+        return self._left <= 0
+
+
+class _Countdown:
+    def __init__(self, relay: NthStatementDropRelay) -> None:
+        self._relay: Final = relay
+        self._statements: Final = FrontendStatementScanner()
+
+    def feed(self, chunk: bytes) -> bool:
+        return self._relay.count(self._statements.feed(chunk))
+
+
+class _Never:
+    def feed(self, chunk: bytes) -> bool:
+        return False
+
+
+_NEVER: Final = _Never()
