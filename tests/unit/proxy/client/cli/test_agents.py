@@ -758,6 +758,13 @@ class TestOpencodeModelSync:
             "provider": {**inherited.get("provider", {}), "litellm": generated},
         }
 
+    def test_non_ascii_file_reference_reaches_opencode_unescaped(self):
+        reference = "{file:/home/zoë/clé.txt}"
+        inherited = json.dumps({"model": reference}, ensure_ascii=False)
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": inherited})
+        assert reference in env["OPENCODE_CONFIG_CONTENT"]
+
     @pytest.mark.parametrize("blank", ["", "  "])
     def test_blank_config_content_counts_as_unset(self, blank):
         listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})

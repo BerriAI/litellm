@@ -918,7 +918,7 @@ def opencode_provider_config(
         **(inherited_providers if isinstance(inherited_providers, dict) else {}),
         OPENCODE_PROVIDER_ID: provider.model_dump(mode="json", exclude_none=True),
     }
-    return json.dumps({**inherited, "provider": providers}, separators=(",", ":"))
+    return json.dumps({**inherited, "provider": providers}, separators=(",", ":"), ensure_ascii=False)
 
 
 def opencode_model_sync_env(
