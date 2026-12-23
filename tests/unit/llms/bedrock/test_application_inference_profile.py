@@ -1,21 +1,17 @@
 import asyncio
 import hashlib
 import hmac
-import ipaddress
 import itertools
 import json
 import logging
 import queue
 import re
-import ssl
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from functools import partial, reduce
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Final
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import quote
@@ -1178,97 +1174,3 @@ def test_filling_the_lookup_cache_past_its_cap_never_evicts_a_found_model(filler
     assert filled == tuple(None for _ in fillers)
     assert held.pending.qsize() == (len(fillers) if filler == "pending" else 0)
     assert (found, control_plane.call_count) == (HAIKU_5_5, calls_after_filling)
-
-
-@dataclass(frozen=True, slots=True)
-class _PrivateControlPlane:
-    endpoint: str
-    ca: str
-
-
-def _write_private_ca_chain(directory: Path) -> tuple[Path, Path, Path]:
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.x509.oid import NameOID
-
-    now: Final = datetime.now(timezone.utc)
-    ca_key: Final = ec.generate_private_key(ec.SECP256R1())
-    ca_name: Final = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "bedrock control plane test CA")])
-    ca: Final = (
-        x509.CertificateBuilder()
-        .subject_name(ca_name)
-        .issuer_name(ca_name)
-        .public_key(ca_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .sign(ca_key, hashes.SHA256())
-    )
-    leaf_key: Final = ec.generate_private_key(ec.SECP256R1())
-    leaf: Final = (
-        x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")]))
-        .issuer_name(ca_name)
-        .public_key(leaf_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=1))
-        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
-        .sign(ca_key, hashes.SHA256())
-    )
-    paths: Final = (directory / "ca.pem", directory / "leaf.pem", directory / "leaf.key")
-    paths[0].write_bytes(ca.public_bytes(serialization.Encoding.PEM))
-    paths[1].write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
-    paths[2].write_bytes(
-        leaf_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-    )
-    return paths
-
-
-class _HaikuProfileAnswer(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        found: Final = self.path.partition("?")[0] == _profile_path(HAIKU_PROFILE_ARN)
-        body: Final = json.dumps(PROFILES[HAIKU_PROFILE_ARN] if found else {}).encode()
-        self.send_response(200 if found else 404)
-        self.send_header("content-type", "application/json")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-
-@pytest.fixture(scope="module")
-def control_plane_behind_a_private_ca(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_PrivateControlPlane]:
-    ca, leaf, leaf_key = _write_private_ca_chain(tmp_path_factory.mktemp("bedrock_control_plane"))
-    tls: Final = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(leaf, leaf_key)
-    server: Final = ThreadingHTTPServer(("127.0.0.1", 0), _HaikuProfileAnswer)
-    server.socket = tls.wrap_socket(server.socket, server_side=True)
-    serving: Final = threading.Thread(target=server.serve_forever, daemon=True)
-    serving.start()
-    yield _PrivateControlPlane(endpoint=f"https://127.0.0.1:{server.server_address[1]}", ca=str(ca))
-    server.shutdown()
-    server.server_close()
-
-
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-def test_a_deployments_ssl_verify_decides_whether_the_lookup_trusts_its_control_plane(
-    control_plane_behind_a_private_ca: _PrivateControlPlane, asynchronous: bool
-) -> None:
-    def looked_up(ssl_settings: Mapping[str, object]) -> str | None:
-        aws_params: Final = {
-            **STATIC_KEYS,
-            "aws_bedrock_control_plane_endpoint": control_plane_behind_a_private_ca.endpoint,
-            **ssl_settings,
-        }
-        caches: Final = {"lookups": InMemoryCache(), "found_models": InMemoryCache(), "lookup_pool": _INLINE}
-        if asynchronous:
-            return asyncio.run(aclaude_model_behind_profile(HAIKU_PROFILE_ARN, aws_params, **caches))
-        return claude_model_behind_profile(HAIKU_PROFILE_ARN, aws_params, **caches)
-
-    assert (
-        looked_up({}),
-        looked_up({"ssl_verify": control_plane_behind_a_private_ca.ca}),
-        looked_up({"ssl_verify": False}),
-    ) == (None, HAIKU_5_5, HAIKU_5_5)

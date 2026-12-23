@@ -1368,6 +1368,26 @@ def bedrock_capability_model(model: str, base_model: object) -> str:
     return model
 
 
+def _provider_written_before_invoke_arn(model: str) -> str | None:
+    routed: Final = model.removeprefix("bedrock/")
+    if not routed.startswith("invoke/"):
+        return None
+    provider, _, arn = split_bedrock_region_path(routed)[1].partition("/")
+    return provider if arn.startswith("arn:") else None
+
+
+def invoke_body_model(model: str, base_model: object) -> str:
+    """The model id an invoke call's body and response format are picked by: ``bedrock_capability_model``,
+    unless a provider written before the ARN differs from the one ``base_model`` names, since the written one wins."""
+    from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+
+    capability_model: Final = bedrock_capability_model(model, base_model)
+    written_provider: Final = _provider_written_before_invoke_arn(model)
+    if written_provider is None or BaseAWSLLM.get_bedrock_invoke_provider(capability_model) == written_provider:
+        return capability_model
+    return model
+
+
 def invoke_arn_runs_claude(model: str, base_model: object) -> bool:
     routed: Final = model.removeprefix("bedrock/")
     if not routed.startswith("invoke/"):
@@ -2921,7 +2941,7 @@ def get_bedrock_chat_config(model: str, deployment_base_model: str | None = None
 
         return AmazonMantleConfig()
 
-    if invoke_takes_openai_chat_body(bedrock_capability_model(routed_model, deployment_base_model)):
+    if invoke_takes_openai_chat_body(invoke_body_model(routed_model, deployment_base_model)):
         from litellm.llms.bedrock.chat.invoke_transformations.amazon_invoke_openai_chat_transformation import (
             AmazonInvokeOpenAIChatConfig,
         )

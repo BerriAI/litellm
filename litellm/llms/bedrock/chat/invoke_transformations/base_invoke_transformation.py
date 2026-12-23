@@ -28,8 +28,8 @@ from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_SERVICE_TIER_HEADER,
     BedrockError,
-    bedrock_capability_model,
     bedrock_error_in_success_body,
+    invoke_body_model,
 )
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
@@ -261,7 +261,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         hf_model_name: Final = prompt_params.get("hf_model_name")
         prompt_model: Final = hf_model_name if isinstance(hf_model_name, str) and hf_model_name else model
         deployment_base_model: Final = prompt_params.get("base_model")
-        capability_model: Final = bedrock_capability_model(model, deployment_base_model)
+        capability_model: Final = invoke_body_model(model, deployment_base_model)
 
         provider: Final = self.get_bedrock_invoke_provider(model)
 
@@ -271,9 +271,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             if provider == "mistral"
             and litellm.AmazonMistralConfig.sends_messages(capability_model, messages, has_custom_prompt)
             else self.convert_messages_to_prompt(
-                model=prompt_model
-                if has_custom_prompt
-                else bedrock_capability_model(prompt_model, deployment_base_model),
+                model=prompt_model if has_custom_prompt else invoke_body_model(prompt_model, deployment_base_model),
                 messages=messages,
                 provider=provider,
                 custom_prompt_dict=custom_prompt_dict,
@@ -580,7 +578,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=chunk_size,
             timeout=timeout,
-            capability_model=bedrock_capability_model(model, litellm_params.get("base_model")),
+            capability_model=invoke_body_model(model, litellm_params.get("base_model")),
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,
@@ -626,7 +624,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
             json_mode=json_mode,
             stream_chunk_size=chunk_size,
             timeout=timeout,
-            capability_model=bedrock_capability_model(model, litellm_params.get("base_model")),
+            capability_model=invoke_body_model(model, litellm_params.get("base_model")),
         )
         streaming_response: Final = CustomStreamWrapper(
             completion_stream=completion_stream,

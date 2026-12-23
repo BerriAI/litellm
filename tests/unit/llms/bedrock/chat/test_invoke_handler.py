@@ -3488,7 +3488,14 @@ def test_a_converse_arn_that_names_no_model_sends_the_same_body_with_or_without_
 
 @pytest.mark.parametrize(
     ("spec", "base_model"),
-    [("openai", "bedrock/meta.llama3-70b-instruct-v1:0"), ("nova", "bedrock/us.anthropic.claude-haiku-5-5")],
+    [
+        ("openai", "bedrock/meta.llama3-70b-instruct-v1:0"),
+        ("nova", "bedrock/us.anthropic.claude-haiku-5-5"),
+        ("anthropic", "bedrock/qwen.qwen3-coder-next"),
+        ("anthropic", "bedrock/mistral.mistral-large-3-675b-instruct"),
+        ("qwen2", "bedrock/qwen.qwen3-coder-next"),
+        ("mistral", "bedrock/qwen.qwen3-coder-next"),
+    ],
 )
 def test_a_provider_written_before_an_arn_wins_over_base_model(
     _aws_test_credentials: None, spec: str, base_model: str
@@ -3498,6 +3505,21 @@ def test_a_provider_written_before_an_arn_wins_over_base_model(
     with_base_model: Final = _sent_body_before_a_refusal(model, {"base_model": base_model}, {})
 
     assert with_base_model == _sent_body_before_a_refusal(model, {}, {})
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize(
+    ("spec", "base_model"),
+    [("mistral", "bedrock/mistral.mistral-large-3-675b-instruct"), ("qwen3", "bedrock/qwen.qwen3-coder-next")],
+)
+def test_a_provider_written_before_an_arn_that_base_model_agrees_with_sends_the_base_models_body(
+    _aws_test_credentials: None, spec: str, base_model: str
+) -> None:
+    model: Final = f"bedrock/invoke/{spec}/{_ARN_ACCOUNT}:imported-model/abc123"
+
+    with_base_model: Final = _sent_body_before_a_refusal(model, {"base_model": base_model}, {})
+
+    assert with_base_model == _sent_body_before_a_refusal(f"bedrock/invoke/{base_model.removeprefix('bedrock/')}", {}, {})
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
