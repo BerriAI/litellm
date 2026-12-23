@@ -7,8 +7,6 @@ from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
 
 class ChangeRequestGatedRoute(SwitchedRoute):
-    """A route that does not exist while change requests are off. The API docs list it either way."""
-
     listed = True
 
     @property

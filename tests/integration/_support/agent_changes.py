@@ -38,19 +38,7 @@ Site: TypeAlias = Literal[
 Row: TypeAlias = Mapping[str, JsonValue]
 _ROW: Final = TypeAdapter(dict[str, JsonValue])
 
-_SWITCHES: Final[Mapping[Site, bool | str]] = MappingProxyType(
-    {
-        "on": True,
-        "deny": True,
-        "strict": True,
-        "off": False,
-        "unreadable": "unreadable",
-        "keyless": True,
-        "alerting": True,
-        "decisions_only": True,
-        "unreachable": True,
-    }
-)
+_SWITCHES: Final[Mapping[Site, bool | str]] = MappingProxyType({"off": False, "unreadable": "unreadable"})
 _ALERTING: Final[Mapping[Site, Mapping[str, JsonValue]]] = MappingProxyType(
     {
         "alerting": {"alerting": ["webhook"]},
@@ -141,7 +129,7 @@ class Fleet:
                     "general_settings": {
                         **object_value(source["general_settings"]),
                         **({"agent_access_default_deny": True} if site == "deny" else {}),
-                        **({"enable_change_requests": _SWITCHES[site]} if site in _SWITCHES else {}),
+                        **({} if site == "absent" else {"enable_change_requests": _SWITCHES.get(site, True)}),
                         **_ALERTING.get(site, {}),
                     },
                     "litellm_settings": {

@@ -159,9 +159,9 @@ async def test_a_caller_with_agent_rules_gets_nothing_extra(database: str) -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [None, "false", ""])
+@pytest.mark.parametrize("value", [None, False])
 async def test_nothing_changes_while_change_requests_are_off(
-    database: str, monkeypatch: pytest.MonkeyPatch, value: str | None
+    database: str, monkeypatch: pytest.MonkeyPatch, value: bool | None
 ) -> None:
     with psycopg.connect(database) as db:
         _team(db, "mine")

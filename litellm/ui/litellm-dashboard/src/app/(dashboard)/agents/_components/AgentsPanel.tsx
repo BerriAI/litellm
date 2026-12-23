@@ -6,7 +6,8 @@ import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
-import { isAdminRole } from "@/utils/roles";
+import AgentChanges from "./AgentChanges";
+import { isAdminRole, isProxyAdminRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
 import AgentsTable from "./AgentsTable";
 import { toast } from "@/lib/toast";
@@ -28,14 +29,15 @@ interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
   teams?: Team[] | null;
-  actions?: (agents: Agent[], onDeployed: (agentId: string) => void) => React.ReactNode;
+  /** The signed-in user, when they may propose changes. */
+  proposerId?: string | null;
 }
 
 interface AgentsResponse {
   agents: Agent[];
 }
 
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams, actions }) => {
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams, proposerId }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[]>([]);
@@ -46,7 +48,6 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
   const [agentToDelete, setAgentToDelete] = useState<{ id: string; name: string } | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
-  const [savesInFlight, setSavesInFlight] = useState(0);
 
   const isAdmin = userRole ? isAdminRole(userRole) : false;
 
@@ -165,7 +166,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
         <AlertDescription>{t("agents.panel.authAlert.description")}</AlertDescription>
       </Alert>
 
-      {(isAdmin || actions) && (
+      {(isAdmin || proposerId) && (
         <div className="flex flex-wrap gap-2">
           {isAdmin && (
             <Button onClick={handleAddAgent} disabled={!accessToken}>
@@ -173,11 +174,14 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
               {t("agents.panel.addAgent")}
             </Button>
           )}
-          {actions && (
-            // A change that deploys while a save is on its way would be overwritten by the older form.
-            <fieldset disabled={savesInFlight > 0} className="contents">
-              {actions(agentsList, handleDeployed)}
-            </fieldset>
+          {proposerId && (
+            <AgentChanges
+              admin={isProxyAdminRole(userRole ?? "")}
+              userId={proposerId}
+              agents={agentsList}
+              teams={teams ?? []}
+              onDeployed={handleDeployed}
+            />
           )}
         </div>
       )}
@@ -186,7 +190,6 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
         <AgentInfoView
           agentId={selectedAgentId}
           onClose={() => setSelectedAgentId(null)}
-          onSaving={(saving) => setSavesInFlight((count) => count + (saving ? 1 : -1))}
           accessToken={accessToken}
           isAdmin={isAdmin}
         />
@@ -195,7 +198,7 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
           agents={agentsList}
           isLoading={isLoading}
           isAdmin={isAdmin}
-          canPropose={!isAdmin && Boolean(actions)}
+          canPropose={Boolean(proposerId)}
           healthCheckEnabled={healthCheckEnabled}
           isHealthCheckLoading={isHealthCheckLoading}
           onHealthCheckToggle={handleHealthCheckToggle}

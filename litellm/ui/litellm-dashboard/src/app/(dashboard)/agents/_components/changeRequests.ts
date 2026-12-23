@@ -10,15 +10,15 @@ import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 import type { EditableAgent, Proposal } from "./proposalDraft";
 
-export type ChangeSummary = Omit<components["schemas"]["ListedAgentChange"], "agent_name">;
-export type ChangeStatus = ChangeSummary["status"];
+type ListedChange = components["schemas"]["ListedAgentChange"];
+export type ChangeStatus = ListedChange["status"];
 type ChangePage = components["schemas"]["AgentChangePage"];
 
 export type AgentName = { agent_id: string; agent_name: string };
 export type TeamName = { team_id: string; team_alias?: string | null };
 
 /** Which words say where a change stands. `newest` is the agent's current version, left out where that is not known. */
-export function stateKey(row: Pick<ChangeSummary, "status" | "kind" | "version">, newest?: number | null) {
+export function stateKey(row: Pick<ListedChange, "status" | "kind" | "version">, newest?: number | null) {
   if (row.status !== "deployed") return `state.${row.status}` as const;
   if (newest === undefined || row.kind === "delete") return "state.deployed";
   return row.version === newest ? "state.live" : "state.wasLive";

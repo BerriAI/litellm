@@ -58,8 +58,6 @@ interface AgentInfoViewProps {
   onClose: () => void;
   accessToken: string | null;
   isAdmin: boolean;
-  /** A save keeps running after this page closes, so the list is told when each one starts and ends. */
-  onSaving?: (saving: boolean) => void;
 }
 
 const DetailList: React.FC<{ children: React.ReactNode; className?: string }> = ({ children, className }) => (
@@ -82,7 +80,7 @@ const DetailItem: React.FC<{ label: React.ReactNode; children: React.ReactNode }
   </>
 );
 
-const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessToken, isAdmin, onSaving }) => {
+const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessToken, isAdmin }) => {
   const { t, i18n: locale } = useTranslation();
   const resetDetailState = useResetDetailState();
   const [agent, setAgent] = useState<Agent | null>(null);
@@ -234,7 +232,6 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
     if (!accessToken || !agent) return;
 
     setIsSaving(true);
-    onSaving?.(true);
     try {
       const editOptions = {
         dynamicInfo: usesDynamicFields ? selectedAgentTypeInfo : undefined,
@@ -256,7 +253,6 @@ const AgentInfoView: React.FC<AgentInfoViewProps> = ({ agentId, onClose, accessT
       toast.error(t("agents.info.toasts.updateFailed"));
     } finally {
       setIsSaving(false);
-      onSaving?.(false);
     }
   };
 

@@ -41,7 +41,7 @@ _SWITCHED: Final = (
     (ChangeRequestGatedRoute, switch_change_requests),
     (RolesGatedRoute, _env_switch("LITELLM_ENABLE_ROLES")),
 )
-_UNLISTED: Final = tuple(pair for pair in _SWITCHED if pair[0] is not ChangeRequestGatedRoute)
+_UNLISTED: Final = tuple((route, turn) for route, turn in _SWITCHED if not route.listed)
 
 
 def _hidden() -> str:

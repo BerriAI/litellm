@@ -3545,7 +3545,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     enable_change_requests: bool = Field(
         default=False,
-        description="Let people propose changes to their team's agents for a proxy admin to approve, reject or restore. Turn it on only after every server runs a version that has it.",
+        description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
     )
     agent_access_default_deny: bool = Field(
         False,

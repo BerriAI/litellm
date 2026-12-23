@@ -55,10 +55,11 @@ describe("Agents page", () => {
   });
 
   it.each([
-    { who: "a member", userRole: "Internal User", title: "No agents listed here" },
-    { who: "an admin", userRole: "Admin", title: "No agents yet" },
-  ])("tells $who what an empty list means once the setting is on", async ({ userRole, title }) => {
-    show(userRole, { enable_change_requests: true });
+    { who: "a member who can propose", userRole: "Internal User", on: true, title: "No agents listed here" },
+    { who: "a member without change requests", userRole: "Internal User", on: false, title: "No agents yet" },
+    { who: "an admin who can propose", userRole: "Admin", on: true, title: "No agents yet" },
+  ])("tells $who what an empty list means", async ({ userRole, on, title }) => {
+    show(userRole, { enable_change_requests: on });
 
     expect(await screen.findByText(title)).toBeInTheDocument();
   });

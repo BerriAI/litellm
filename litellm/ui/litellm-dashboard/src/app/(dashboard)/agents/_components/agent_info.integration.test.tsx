@@ -124,11 +124,11 @@ const bedrockAgentcoreInfo: AgentCreateInfo = {
 
 const setup = () => userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
 
-const renderView = (onSaving = vi.fn()) => {
+const renderView = () => {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={queryClient}>
-      <AgentInfoView agentId="agent-1" onClose={vi.fn()} accessToken="tok" isAdmin={true} onSaving={onSaving} />
+      <AgentInfoView agentId="agent-1" onClose={vi.fn()} accessToken="tok" isAdmin={true} />
     </QueryClientProvider>,
   );
 };
@@ -155,26 +155,6 @@ describe("AgentInfoView update payload", () => {
     vi.mocked(networking.patchAgentCall)
       .mockReset()
       .mockResolvedValue({} as never);
-  });
-
-  it.each([
-    ["succeeds", () => Promise.resolve({} as never)],
-    ["fails", () => Promise.reject(new Error("lost"))],
-  ])("reports a save from its start until it %s", async (_, answer) => {
-    const user = setup();
-    const onSaving = vi.fn();
-    let finish = () => {};
-    vi.mocked(networking.patchAgentCall).mockReturnValue(
-      new Promise<void>((resolve) => (finish = resolve)).then(answer) as never,
-    );
-    renderView(onSaving);
-    await openEditor(user);
-
-    await save(user);
-    expect(onSaving.mock.calls).toEqual([[true]]);
-
-    finish();
-    await waitFor(() => expect(onSaving.mock.calls).toEqual([[true], [false]]));
   });
 
   it("keeps an Okta binding when the agent is renamed", async () => {

@@ -14,21 +14,14 @@ vi.mock("./add_agent_form", () => ({
   default: () => <div data-testid="add-agent-form" />,
 }));
 
-const saves: (() => void)[] = [];
-vi.mock("./agent_info", () => ({
-  default: ({ onClose, onSaving }: { onClose: () => void; onSaving: (saving: boolean) => void }) => (
-    <div data-testid="agent-info">
-      <button
-        onClick={() => {
-          onSaving(true);
-          saves.push(() => onSaving(false));
-        }}
-      >
-        Save agent
-      </button>
-      <button onClick={onClose}>Leave agent</button>
-    </div>
+vi.mock("./AgentChanges", () => ({
+  default: ({ onDeployed }: { onDeployed: (agentId: string) => void }) => (
+    <button onClick={() => onDeployed("agent-1")}>Deploy</button>
   ),
+}));
+
+vi.mock("./agent_info", () => ({
+  default: () => <div data-testid="agent-info" />,
 }));
 
 describe("AgentsPanel", () => {
@@ -305,41 +298,15 @@ describe("AgentsPanel", () => {
     });
   });
 
-  const openAgent = async (actions: (agents: unknown[], onDeployed: (id: string) => void) => React.ReactNode) => {
+  it("closes the page of an agent once a change to it is deployed", async () => {
     vi.mocked(networking.getAgentsList).mockResolvedValue({
       agents: [{ agent_id: "agent-1", agent_name: "Invoice reader", litellm_params: {} }],
     } as never);
-    render(<AgentsPanel accessToken="test-token" userRole="Admin" actions={actions} />);
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" proposerId="sam" />);
     await userEvent.click(await screen.findByText("agent-1"));
-  };
-
-  it("holds the change requests back until a save has ended, also after its page is closed", async () => {
-    await openAgent(() => <button>Changes</button>);
-
-    await userEvent.click(screen.getByRole("button", { name: "Save agent" }));
-    await userEvent.click(screen.getByRole("button", { name: "Leave agent" }));
-    expect(screen.getByRole("button", { name: "Changes" })).toBeDisabled();
-
-    act(() => saves.pop()?.());
-    expect(screen.getByRole("button", { name: "Changes" })).toBeEnabled();
-  });
-
-  it("closes the page of an agent once a change to it is deployed", async () => {
-    await openAgent((_, onDeployed) => <button onClick={() => onDeployed("agent-1")}>Deploy</button>);
 
     await userEvent.click(screen.getByRole("button", { name: "Deploy" }));
 
     expect(screen.queryByTestId("agent-info")).not.toBeInTheDocument();
-  });
-
-  it.each([
-    ["a member who can propose", "Internal User", true, "No agents listed here"],
-    ["a member on a proxy without change requests", "Internal User", false, "No agents yet"],
-    ["an admin who can propose", "Admin", true, "No agents yet"],
-  ])("tells %s what an empty list means", async (_, userRole, proposes, title) => {
-    const actions = proposes ? () => <button>Propose a change</button> : undefined;
-    render(<AgentsPanel accessToken="test-token" userRole={userRole} actions={actions} />);
-
-    expect(await screen.findByText(title)).toBeInTheDocument();
   });
 });

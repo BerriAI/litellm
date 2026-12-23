@@ -22316,7 +22316,7 @@ export interface paths {
         put?: never;
         /**
          * Propose Agent Change
-         * @description Propose a change to an agent, for an admin to review.
+         * @description Propose a change to an agent, for an admin to review. Answers 404 unless `enable_change_requests` is on.
          */
         post: operations["propose_agent_change_v1_change_requests_post"];
         delete?: never;
@@ -34700,7 +34700,7 @@ export interface components {
             disable_spend_logs: boolean;
             /**
              * Enable Change Requests
-             * @description Let people propose changes to their team's agents for a proxy admin to approve, reject or restore. Turn it on only after every server runs a version that has it.
+             * @description Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.
              * @default false
              */
             enable_change_requests: boolean;

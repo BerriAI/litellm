@@ -29,9 +29,9 @@ interface AgentsTableProps {
 
 const DEFAULT_SORTING: SortingState = [{ id: "created_at", desc: true }];
 
-function EmptyState({ isFiltered, canPropose }: { isFiltered: boolean; canPropose: boolean }) {
+function EmptyState({ isFiltered, pointToProposals }: { isFiltered: boolean; pointToProposals: boolean }) {
   const { t } = useTranslation();
-  const none = canPropose
+  const none = pointToProposals
     ? { title: t("agents.table.empty.memberTitle"), description: t("agents.table.empty.memberDescription") }
     : { title: t("agents.table.empty.title"), description: t("agents.table.empty.description") };
   return (
@@ -89,7 +89,7 @@ const AgentsTable: React.FC<AgentsTableProps> = ({
       onSortingChange={setSorting}
       isLoading={isLoading}
       loadingMessage={t("agents.table.loading")}
-      noDataMessage={<EmptyState isFiltered={agents.length > 0} canPropose={canPropose} />}
+      noDataMessage={<EmptyState isFiltered={agents.length > 0} pointToProposals={canPropose && !isAdmin} />}
       size="compact"
       toolbar={() => (
         <div className="flex flex-wrap items-center justify-between gap-2">

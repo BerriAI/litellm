@@ -580,9 +580,9 @@ class TestAgentRequestHandler:
             )
         } == {"alpha", "beta"}
 
-    @pytest.mark.parametrize("value", [None, "false"])
+    @pytest.mark.parametrize("value", [None, False])
     async def test_accessible_agents_leaves_the_history_alone_while_change_requests_are_off(
-        self, monkeypatch: pytest.MonkeyPatch, value: str | None
+        self, monkeypatch: pytest.MonkeyPatch, value: bool | None
     ) -> None:
         switch_change_requests(monkeypatch, value)
         registry: Final = _registry_with("alpha", "beta")

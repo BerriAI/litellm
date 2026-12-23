@@ -100,10 +100,10 @@ def test_a_member_without_the_agent_features_is_refused(
     assert TestClient(app).request(method, path).status_code == 403
 
 
-@pytest.mark.parametrize("value", ["false", "unreadable", None])
+@pytest.mark.parametrize("value", [False, "unreadable", None])
 @pytest.mark.parametrize("content", [b"{", b"{}"])
 def test_the_route_does_not_exist_while_off(
-    app: FastAPI, monkeypatch: pytest.MonkeyPatch, value: str | None, content: bytes
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, value: bool | str | None, content: bytes
 ) -> None:
     switch_change_requests(monkeypatch, value)
     client: Final = TestClient(app)

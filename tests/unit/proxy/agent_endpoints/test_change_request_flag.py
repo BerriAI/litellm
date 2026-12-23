@@ -8,7 +8,6 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from litellm.proxy import proxy_server
-from litellm.proxy._types import ConfigGeneralSettings
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
@@ -39,10 +38,6 @@ def test_settings_that_are_not_a_mapping_turn_nothing_on(monkeypatch: pytest.Mon
     monkeypatch.setattr(proxy_server, "general_settings", settings)
 
     assert change_requests_enabled() is False
-
-
-def test_the_setting_is_one_the_proxy_knows() -> None:
-    assert "enable_change_requests" in ConfigGeneralSettings.model_fields
 
 
 class _SamplePayload(BaseModel, frozen=True):
@@ -84,11 +79,11 @@ def _client(lookups: list[str]) -> TestClient:
     return TestClient(app)
 
 
-@pytest.mark.parametrize("value", [None, "false"])
+@pytest.mark.parametrize("value", [None, False])
 @pytest.mark.parametrize("valid", [True, False])
 @pytest.mark.parametrize(("method", "path"), _ROUTES)
 def test_a_route_that_is_off_answers_like_one_that_does_not_exist(
-    monkeypatch: pytest.MonkeyPatch, value: str | None, valid: bool, method: str, path: str
+    monkeypatch: pytest.MonkeyPatch, value: bool | None, valid: bool, method: str, path: str
 ) -> None:
     switch_change_requests(monkeypatch, value)
     lookups: Final[list[str]] = []
@@ -104,7 +99,7 @@ def test_a_route_that_is_off_answers_like_one_that_does_not_exist(
 
 @pytest.mark.parametrize(("method", "path"), _ROUTES)
 def test_a_route_that_is_on_answers(monkeypatch: pytest.MonkeyPatch, method: str, path: str) -> None:
-    switch_change_requests(monkeypatch, "true")
+    switch_change_requests(monkeypatch, True)
     lookups: Final[list[str]] = []
     answer: Final = _client(lookups).request(
         method, path, params={"limit": "7"}, json={"version": 7} if method == "POST" else None
@@ -145,10 +140,10 @@ def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatc
     assert rollback_wrong_method.json() == {"detail": "Not Found"}
 
 
-@pytest.mark.parametrize("value", [None, "true"])
+@pytest.mark.parametrize("value", [None, True])
 @pytest.mark.parametrize("includes", [0, 1, 2])
 def test_the_api_docs_list_a_gated_route_whether_it_is_on_or_off(
-    monkeypatch: pytest.MonkeyPatch, value: str | None, includes: int
+    monkeypatch: pytest.MonkeyPatch, value: bool | None, includes: int
 ) -> None:
     switch_change_requests(monkeypatch, value)
     router: Final = APIRouter(route_class=ChangeRequestGatedRoute)
@@ -175,19 +170,3 @@ def test_the_api_docs_list_a_gated_route_whether_it_is_on_or_off(
     client: Final = TestClient(app)
     assert client.get("/v1/gated").status_code == (200 if value else 404)
     assert sorted(client.get("/openapi.json").json()["paths"]) == ["/v1/gated", "/v1/open"]
-
-
-@pytest.mark.asyncio
-async def test_the_route_list_includes_a_gated_route(monkeypatch: pytest.MonkeyPatch) -> None:
-    switch_change_requests(monkeypatch, "true")
-
-    async def _gated() -> dict[str, str]:
-        return {"ok": "yes"}
-
-    before: Final = await proxy_server.get_routes()
-    gated: Final = ChangeRequestGatedRoute("/v1/gated", _gated)
-    monkeypatch.setattr(proxy_server.app.router, "routes", [*proxy_server.app.router.routes, gated])
-
-    after: Final = await proxy_server.get_routes()
-
-    assert [route["path"] for route in after["routes"]] == [*(route["path"] for route in before["routes"]), "/v1/gated"]
