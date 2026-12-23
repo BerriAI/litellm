@@ -4220,7 +4220,7 @@ class TestWebSocketTurnAdmission:
         assert settled == [("turn:first", 2, 2), ("turn:large", 90, 90)]
 
     @pytest.mark.asyncio
-    async def test_a_turn_rejected_while_another_runs_keeps_its_estimate_and_never_takes_a_later_turns_usage(
+    async def test_a_turn_rejected_while_another_runs_keeps_its_estimate_and_the_next_turn_settles_on_its_own_usage(
         self,
     ) -> None:
         settled: Final = await self._settled_turns(
