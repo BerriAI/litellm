@@ -4,6 +4,7 @@ import hashlib
 import importlib.metadata
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
@@ -29,6 +30,7 @@ from .config import auto_update_enabled
 CHECK_INTERVAL_SECONDS: Final = 24 * 60 * 60
 PYPI_URL: Final = "https://pypi.org/pypi/litellm/json"
 UPGRADE_TIMEOUT_SECONDS: Final = 600
+COMPILE_TIMEOUT_SECONDS: Final = 600
 TIMED_OUT_RETURNCODE: Final = 124
 BACKGROUND_MODULE: Final = "litellm.proxy.client.cli.commands.update"
 UPGRADE_LOCK_NAME: Final = "upgrade.lock"
@@ -274,21 +276,27 @@ def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
 
 
 def run_quietly(
-    command: tuple[str, ...], env: Mapping[str, str], cwd: Path | None = None, timeout: float = UPGRADE_TIMEOUT_SECONDS
+    command: tuple[str, ...], env: Mapping[str, str], cwd: Path | None = None, timeout: float | None = None
 ) -> int:
+    """Runs the command in its own process group, so stopping it also stops the workers it started, such as the ones
+    `compileall -j 0` leaves running when only its main process is killed"""
+    process: Final = subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
     try:
-        return subprocess.run(
-            command,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-        ).returncode
+        return process.wait(timeout)
     except subprocess.TimeoutExpired:
         return TIMED_OUT_RETURNCODE
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
 
 
 def compile_command(prefix: Path, environ: Mapping[str, str]) -> tuple[str, ...] | None:
@@ -406,12 +414,14 @@ def background_update(
     environ: Mapping[str, str] = os.environ,
     installed: str = litellm_version,
     fetch_latest: Callable[[], str | None] = _fetch_latest_version,
-    run: Callable[[tuple[str, ...], Mapping[str, str], Path], int] = run_quietly,
+    run: Callable[[tuple[str, ...], Mapping[str, str], Path, float | None], int] = run_quietly,
     which: Callable[[str], str | None] = shutil.which,
+    compile_timeout: float = COMPILE_TIMEOUT_SECONDS,
 ) -> None:
     """Record the latest release, then upgrade an unpinned uv tool install when one is newer and no `lite autoroute`
     proxy runs from its files. When pypi.org cannot be reached, uv decides, since it may install from a mirror the
-    machine is configured for"""
+    machine is configured for. uv runs without a time limit, since stopping it while it swaps files leaves an install
+    with no `lite` that uv itself cannot repair"""
     latest: Final = fetch_latest()
     if latest is not None:
         write_state(state_path, read_state(state_path).model_copy(update={"latest_version": latest}))
@@ -422,12 +432,12 @@ def background_update(
     with upgrade_lock(state_dir):
         if proxy_running() or folder_the_user_cannot_change(prefix) is not None:
             return
-        if run(command, package_manager_env(environ, prefix), state_dir) != 0:
+        if run(command, package_manager_env(environ, prefix), state_dir, None) != 0:
             return
         compile_files: Final = compile_command(prefix, environ)
         if compile_files is not None:
             ensure_private_dir(state_dir)
-            run(compile_files, _without_proxy_credentials(environ), state_dir)
+            run(compile_files, _without_proxy_credentials(environ), state_dir, compile_timeout)
 
 
 @click.command()
@@ -455,7 +465,9 @@ def update() -> None:
         compile_files: Final = compile_command(prefix, os.environ) if returncode == 0 else None
         if compile_files is not None:
             ensure_private_dir(state_dir)
-            run_quietly(compile_files, _without_proxy_credentials(os.environ), cwd=state_dir)
+            run_quietly(
+                compile_files, _without_proxy_credentials(os.environ), cwd=state_dir, timeout=COMPILE_TIMEOUT_SECONDS
+            )
     finally:
         lock.release()
     sys.exit(returncode)

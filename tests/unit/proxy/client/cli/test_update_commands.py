@@ -102,7 +102,7 @@ def _background(
     ran: Final[list[tuple[str, ...]]] = []
     state_path: Final = tmp_path / "state" / "update_check.json"
 
-    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path) -> int:
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path, timeout: float | None) -> int:
         ran.append(command)
         return returncode
 
@@ -188,6 +188,48 @@ def test_an_upgrade_step_that_outlives_its_time_limit_is_stopped_and_counts_as_f
     assert time.monotonic() - started < 30
 
 
+STEP_WITH_A_WORKER: Final = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
+time.sleep(60)
+"""
+WORKER_HEARTBEAT: Final = """
+import pathlib, sys, time
+for beat in range(600):
+    pathlib.Path(sys.argv[1]).write_text(str(beat))
+    time.sleep(0.05)
+"""
+
+
+def test_a_step_stopped_at_its_time_limit_leaves_none_of_its_workers_running(tmp_path: Path):
+    heartbeat: Final = tmp_path / "heartbeat"
+    command: Final = (sys.executable, "-c", STEP_WITH_A_WORKER, WORKER_HEARTBEAT, str(heartbeat))
+    assert run_quietly(command, os.environ, timeout=3) != 0
+    time.sleep(0.3)
+    last_beat: Final = heartbeat.read_text()
+    time.sleep(0.5)
+    assert heartbeat.read_text() == last_beat
+
+
+def test_the_background_upgrade_lets_uv_finish_however_long_it_takes(tmp_path: Path):
+    finished: Final = tmp_path / "uv-finished"
+    slow_uv: Final = tmp_path / "uv"
+    slow_uv.write_text(f"#!/bin/sh\nsleep 2\ntouch '{finished}'\n", encoding="utf-8")
+    slow_uv.chmod(0o755)
+    background_update(
+        state_path=tmp_path / "state" / "update_check.json",
+        prefix=_tool_env(tmp_path, UNPINNED),
+        auto_update=True,
+        proxy_running=lambda: False,
+        environ={**NO_BYTECODE, "PATH": os.environ["PATH"]},
+        installed="1.110.0",
+        fetch_latest=lambda: "1.111.0",
+        which=lambda name: str(slow_uv) if name == "uv" else None,
+        compile_timeout=0.5,
+    )
+    assert finished.exists()
+
+
 @pytest.mark.parametrize("latest", ["1.110.0", "1.109.5", "not-a-version"])
 def test_background_update_leaves_the_install_alone_without_a_newer_release(tmp_path: Path, latest: str):
     assert _background(tmp_path, latest=latest)[0] == []
@@ -205,7 +247,7 @@ def test_lite_waits_on_the_lock_the_background_upgrade_holds_while_uv_runs_and_t
     home_lock: Final = tmp_path / UPGRADE_LOCK
     held_while_running: Final[list[bool]] = []
 
-    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path) -> int:
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path, timeout: float | None) -> int:
         try:
             with FileLock(str(home_lock), timeout=0):
                 held_while_running.append(False)
@@ -564,7 +606,7 @@ def test_background_update_upgrades_the_install_lite_runs_from_without_the_proxy
     (tool_dir / "litellm").mkdir(parents=True)
     envs: Final[list[Mapping[str, str]]] = []
 
-    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path) -> int:
+    def run(command: tuple[str, ...], env: Mapping[str, str], cwd: Path, timeout: float | None) -> int:
         envs.append(env)
         return 0
 
