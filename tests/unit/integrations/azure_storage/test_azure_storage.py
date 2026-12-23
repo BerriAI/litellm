@@ -1389,6 +1389,33 @@ def test_request_arriving_after_a_sign_in_ran_past_the_wait_still_waits_for_it_a
     assert _run_on_a_skippable_clock(entra, follow_up_arriving_late_in_a_slow_sign_in) == _STORED_LOG
 
 
+def test_a_read_after_a_sign_in_succeeds_gets_the_whole_sign_in_wait_again(workload_identity_env_vars, monkeypatch):
+    _store_holding_the_log(monkeypatch)
+    entra: Final = _ScriptedEntra()
+    first_sign_in_fails_after: Final = _COLD_STORAGE_SIGN_IN_WAIT_SECONDS - 10
+    third_sign_in_answers_after: Final = _COLD_STORAGE_SIGN_IN_WAIT_SECONDS - 5
+
+    async def follow_up_whose_token_expires_between_reads(loop: _SkippableClockLoop) -> object:
+        logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: entra)
+        earlier_turns: Final = asyncio.create_task(_read_one_after_another(logger, 3))
+        await entra.next_ask()
+        loop.skip(first_sign_in_fails_after)
+        entra.answer("refusal")
+        await entra.next_ask()
+        entra.answer("token")
+        await entra.next_ask()
+        loop.skip(third_sign_in_answers_after)
+        _ = await asyncio.wait({earlier_turns}, timeout=0.1)
+        entra.answer("token")
+        return await asyncio.wait_for(earlier_turns, _DEADLOCK_GUARD_SECONDS)
+
+    assert _run_on_a_skippable_clock(entra, follow_up_whose_token_expires_between_reads) == [
+        None,
+        _STORED_LOG,
+        _STORED_LOG,
+    ]
+
+
 @pytest.mark.parametrize("first_turn_opens_the_socket", [True, False])
 def test_a_responses_websocket_turn_after_one_that_used_up_the_sign_in_wait_gets_its_own_wait(
     first_turn_opens_the_socket, workload_identity_env_vars, monkeypatch
