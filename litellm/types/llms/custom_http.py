@@ -39,6 +39,7 @@ class httpxSpecialProvider(str, Enum):
     PasswordBreachCheck = "password_breach_check"
     ASGI = "asgi"
     AgentHarness = "agent_harness"
+    LensPrLinks = "lens_pr_links"
 
 
 VerifyTypes = str | bool | ssl.SSLContext

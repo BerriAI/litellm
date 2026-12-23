@@ -16,6 +16,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     parse_canonical_date_range,
     raise_public,
 )
+from litellm.proxy.spend_tracking.lens_pr_links import Credits, LensSessionRow, credit_merged_prs
 from litellm.proxy.spend_tracking.spend_management_endpoints import is_admin_view_safe
 from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
 
@@ -61,6 +62,20 @@ JOIN "LiteLLM_VerificationToken" k ON k.token = d.api_key
 LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = k.user_id
 WHERE d.date >= $1 AND d.date <= $2 AND k.team_id = $3 AND d.tag LIKE 'lens:task:%'
 GROUP BY 1, 2, 3"""
+
+
+_LENS_SESSIONS_SQL: Final = """
+SELECT s.date, s.session_id, s.root_session_id, s.team_id, s.user_id, s.spend, s.prs
+FROM "LiteLLM_DailyLensSession" s
+LEFT JOIN "LiteLLM_TeamTable" t ON t.team_id = s.team_id
+WHERE s.date >= $1 AND s.date <= $2
+  AND ($3::text IS NULL OR t.organization_id = $3)"""
+
+_TEAM_ALIASES_SQL: Final = """
+SELECT team_id, team_alias FROM "LiteLLM_TeamTable" WHERE team_id = ANY($1::text[])"""
+
+_USER_EMAILS_SQL: Final = """
+SELECT user_id, user_email FROM "LiteLLM_UserTable" WHERE user_id = ANY($1::text[])"""
 
 
 class _Frozen(BaseModel):
@@ -356,6 +371,87 @@ def build_insights(
     )
 
 
+def _count(values: Iterable[_K]) -> Mapping[_K, int]:
+    totals: Final = _sum_by((value, 1.0) for value in values)
+    return MappingProxyType({key: int(total) for key, total in totals.items()})
+
+
+def _merged_month(credits: Credits, key: tuple[str, int], fallback: str) -> str:
+    merged_at: Final = credits.merged[key].merged_at
+    return merged_at[:7] if merged_at else fallback
+
+
+def with_merged_prs(
+    insights: SpendInsights,
+    sessions: Sequence[LensSessionRow],
+    aliases: Mapping[str, str | None],
+    fallback_month: str,
+) -> SpendInsights:
+    """Fill merged_prs per team and month from session to PR links. Teams and months that
+    only show up through credited PRs are added with their Lens session spend. Left as
+    None when no session in range was tracked, so the UI still says "not linked"."""
+    if not sessions:
+        return insights
+    credits: Final = credit_merged_prs(sessions)
+    per_team: Final = _count(team for team, _user in credits.owner.values())
+    per_month: Final = _count(_merged_month(credits, key, fallback_month) for key in credits.owner)
+    session_spend: Final = _sum_by((row.team_id, row.spend) for row in sessions)
+    listed_teams: Final = frozenset(team.team_id for team in insights.by_team)
+    listed_months: Final = frozenset(month.month for month in insights.by_month)
+    extra_teams: Final = tuple(
+        TeamSpend(team_id=team, team_alias=aliases.get(team or ""), spend=session_spend.get(team, 0.0), by_task={})
+        for team in sorted(per_team, key=repr)
+        if team not in listed_teams
+    )
+    extra_months: Final = tuple(MonthSpend(month=month, spend=0.0) for month in per_month if month not in listed_months)
+    return insights.model_copy(
+        update={
+            "by_team": sorted(
+                (
+                    team.model_copy(update={"merged_prs": per_team.get(team.team_id, 0)})
+                    for team in (*insights.by_team, *extra_teams)
+                ),
+                key=lambda item: item.spend,
+                reverse=True,
+            ),
+            "by_month": sorted(
+                (
+                    month.model_copy(update={"merged_prs": per_month.get(month.month, 0)})
+                    for month in (*insights.by_month, *extra_months)
+                ),
+                key=lambda item: item.month,
+            ),
+        }
+    )
+
+
+def people_with_merged_prs(
+    people: Sequence[PersonSpend],
+    sessions: Sequence[LensSessionRow],
+    team_id: str,
+    emails: Mapping[str, str | None],
+) -> Sequence[PersonSpend]:
+    """Fill merged_prs per person on one team, adding people whose only link is a credited PR."""
+    if not sessions:
+        return tuple(people)
+    credits: Final = credit_merged_prs(sessions)
+    per_user: Final = _count(user for team, user in credits.owner.values() if team == team_id)
+    session_spend: Final = _sum_by((row.user_id, row.spend) for row in sessions if row.team_id == team_id)
+    listed: Final = frozenset(person.user_id for person in people)
+    extra: Final = tuple(
+        PersonSpend(user_id=user, user_email=emails.get(user or ""), spend=session_spend.get(user, 0.0), by_task={})
+        for user in sorted(per_user, key=repr)
+        if user not in listed
+    )
+    return tuple(
+        sorted(
+            (person.model_copy(update={"merged_prs": per_user.get(person.user_id, 0)}) for person in (*people, *extra)),
+            key=lambda person: person.spend,
+            reverse=True,
+        )
+    )
+
+
 def _require_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
     if not is_admin_view_safe(user_api_key_dict=user_api_key_dict):
         raise HTTPException(
@@ -402,7 +498,12 @@ async def lens_spend_insights(
     rows: Final = TypeAdapter(tuple[LensRow, ...]).validate_python(await read(_LENS_ROWS_SQL))
     totals: Final = TypeAdapter(tuple[_TotalsRow, ...]).validate_python(await read(_TOTALS_SQL))
     sessions: Final = TypeAdapter(tuple[_SessionsRow, ...]).validate_python(await read(_SESSIONS_SQL))
-    return build_insights(rows, totals, sessions[0].sessions if sessions else 0, (end - start).days + 1)
+    lens_sessions: Final = TypeAdapter(tuple[LensSessionRow, ...]).validate_python(await read(_LENS_SESSIONS_SQL))
+    insights: Final = build_insights(rows, totals, sessions[0].sessions if sessions else 0, (end - start).days + 1)
+    aliases: Final = await _lookup(
+        prisma_client, _TEAM_ALIASES_SQL, "team_id", "team_alias", {row.team_id or "" for row in lens_sessions}
+    )
+    return with_merged_prs(insights, lens_sessions, aliases, end.isoformat()[:7])
 
 
 @router.get(
@@ -425,8 +526,28 @@ async def lens_team_people(
     )
     rows: Final = TypeAdapter(tuple[_PersonRow, ...]).validate_python(raw)
     people: Final = sorted({(row.user_id, row.user_email) for row in rows}, key=repr)
-    return sorted(
-        (_person(user_id, email, rows) for user_id, email in people), key=lambda person: person.spend, reverse=True
+    labeled: Final = tuple(_person(user_id, email, rows) for user_id, email in people)
+    prisma_client: Final = _prisma()
+    lens_sessions: Final = TypeAdapter(tuple[LensSessionRow, ...]).validate_python(
+        await query_raw_within_statement_timeout(
+            prisma_client, _LENS_SESSIONS_SQL, start.isoformat(), end.isoformat(), None, what="Lens spend insights"
+        )
+    )
+    emails: Final = await _lookup(
+        prisma_client, _USER_EMAILS_SQL, "user_id", "user_email", {row.user_id or "" for row in lens_sessions}
+    )
+    return list(people_with_merged_prs(labeled, lens_sessions, team_id, emails))
+
+
+async def _lookup(
+    prisma_client: PrismaClient, sql: str, id_col: str, name_col: str, ids: Iterable[str]
+) -> Mapping[str, str | None]:
+    wanted: Final = sorted(i for i in ids if i)
+    if not wanted:
+        return MappingProxyType({})
+    found: Final = await query_raw_within_statement_timeout(prisma_client, sql, wanted, what="Lens spend insights")
+    return MappingProxyType(
+        {str(row[id_col]): (str(row[name_col]) if row.get(name_col) is not None else None) for row in found}
     )
 
 
