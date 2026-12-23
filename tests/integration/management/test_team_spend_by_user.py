@@ -746,14 +746,18 @@ def test_requests_of_no_user_go_to_the_owner_when_both_rollups_agree(gateway: Ga
     ]
 
 
-def test_a_key_also_used_outside_every_team_stays_with_its_owner(gateway: Gateway, scenario: Scenario) -> None:
+@pytest.mark.parametrize("in_another_team", [True, False], ids=["another_team", "no_team"])
+def test_a_key_also_used_elsewhere_stays_with_its_owner_when_its_users_add_up_to_the_team(
+    gateway: Gateway, scenario: Scenario, in_another_team: bool
+) -> None:
     team, _ = _team_with_rollup_rows(scenario, 0)
+    another_team, _ = _team_with_rollup_rows(scenario, 0)
     owner: Final = _member(scenario, team)
     user: Final = _member(scenario, team)
     rows_of_key: Final = (
         *_requests_of_teams(owner.stored_key, {team: 3}),
-        _requests_of_key(TEAM_SPEND, "team_id", None, owner.stored_key, 1),
-        *_requests_of_users(owner.stored_key, {user.user: 4}),
+        _requests_of_key(TEAM_SPEND, "team_id", another_team if in_another_team else None, owner.stored_key, 1),
+        *_requests_of_users(owner.stored_key, {user.user: 3}),
     )
     with daily_rows(rows_of_key):
         rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
