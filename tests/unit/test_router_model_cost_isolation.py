@@ -4428,12 +4428,12 @@ def test_a_served_id_deployments_window_stays_off_the_wildcard_request_for_that_
         model_list=[
             {
                 "model_name": "openai/*",
-                "litellm_params": {"model": "openai/*", "api_key": "sk-test"},
+                "litellm_params": {"model": "openai/*", "api_key": "<API_KEY>"},
                 "model_info": {"id": "wildcard-id"},
             },
             {
                 "model_name": "small-window",
-                "litellm_params": {"model": served_id, "api_key": "sk-test"},
+                "litellm_params": {"model": served_id, "api_key": "<API_KEY>"},
                 "model_info": {"id": "small-window-id", "max_input_tokens": 10},
             },
         ]
