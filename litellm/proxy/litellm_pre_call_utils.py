@@ -1211,6 +1211,52 @@ def _strip_router_reserved_metadata(
             )
 
 
+_METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
+
+
+def _is_proxy_or_router_owned_metadata_key(key: str) -> bool:
+    return _is_proxy_owned_metadata_key(key) or key in ROUTER_RESERVED_METADATA_FIELDS
+
+
+def _caller_settable_metadata(metadata: object) -> object:
+    fields: Final = as_str_mapping(metadata)
+    if fields is None:
+        return metadata
+    return {key: value for key, value in fields.items() if not _is_proxy_or_router_owned_metadata_key(key)}
+
+
+def _litellm_params_without_proxy_owned_metadata(litellm_params: object) -> object:
+    params: Final = as_str_mapping(litellm_params)
+    if params is None:
+        return litellm_params
+    return {key: _caller_settable_metadata(value) if key in _METADATA_SLOTS else value for key, value in params.items()}
+
+
+def _deployment_without_proxy_owned_metadata(deployment: object) -> object:
+    fields: Final = as_str_mapping(deployment)
+    if fields is None or "litellm_params" not in fields:
+        return deployment
+    return {**fields, "litellm_params": _litellm_params_without_proxy_owned_metadata(fields["litellm_params"])}
+
+
+def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> object:
+    if key == "default_litellm_params":
+        return _litellm_params_without_proxy_owned_metadata(value)
+    deployments: Final = as_object_list(value) if key == "model_list" else None
+    if deployments is None:
+        return value
+    return [_deployment_without_proxy_owned_metadata(deployment) for deployment in deployments]
+
+
+def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
+    """The router fills request metadata from a client ``user_config``'s defaults and deployments after the
+    request's own metadata strip, so the same proxy- and router-owned names are dropped from those slots too."""
+    fields: Final = as_str_mapping(user_config)
+    if fields is None:
+        return None
+    return {key: _user_config_entry_without_proxy_owned_metadata(key, value) for key, value in fields.items()}
+
+
 def get_metadata_variable_name(request: Request, data: Mapping[str, object] | None = None) -> str:
     """
     Helper to return what the "metadata" field should be called in the request data
@@ -3973,6 +4019,11 @@ async def add_litellm_data_to_request(
             data[field] = price  # rebind-ok: data is an out-param
     strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
+    sanitized_user_config: Final = _user_config_without_proxy_owned_metadata(
+        _DECODED_JSON.validate_python(data["user_config"]) if "user_config" in data else None
+    )
+    if sanitized_user_config is not None:
+        data["user_config"] = sanitized_user_config  # rebind-ok: data is an out-param
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
