@@ -111,6 +111,7 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception
+from litellm.litellm_core_utils.gateway_tool_search import acompletion_with_tool_search, has_litellm_tool_search
 from litellm.litellm_core_utils.get_litellm_params import (
     AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
     AGENTIC_LOOP_TOOL_CHOICE_KEY,
@@ -4975,6 +4976,15 @@ def completion(
             shared_session=shared_session,
             enable_json_schema_validation=enable_json_schema_validation,
             **kwargs,
+        )
+    if not kwargs.pop("_skip_tool_search", False) and tools and has_litellm_tool_search(tools):  # pyright: ignore[reportUnknownArgumentType]  # untyped tools list
+        return acompletion_with_tool_search(  # pyright: ignore[reportReturnType]  # a coroutine acompletion() awaits, like the MCP path above
+            MappingProxyType(
+                {
+                    **{name: value for name, value in args.items() if name != "kwargs"},
+                    **{name: value for name, value in kwargs.items() if name != "acompletion"},
+                }
+            )
         )
     api_base = cast(str | None, kwargs.get("api_base", None))  # cast-ok: read from untyped kwargs
     mock_response: Final = cast(  # cast-ok: untyped kwargs  # pyright: ignore[reportUnknownVariableType]  # bare dict
