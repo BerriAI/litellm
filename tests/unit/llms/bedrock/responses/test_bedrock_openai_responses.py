@@ -973,6 +973,7 @@ def test_drop_params_keeps_top_p_kimi_k3_rejects_off_a_pinned_responses_deployme
     "model, inference_config",
     [
         ("us.moonshotai.kimi-k3.1", {"maxTokens": 64}),
+        ("us-gov-west-1/moonshotai.kimi-k3", {"maxTokens": 64}),
         ("us.amazon.nova-lite-v1:0", {"maxTokens": 64, "topP": 0.95}),
     ],
 )
@@ -985,7 +986,7 @@ def test_responses_call_that_ends_on_converse_sends_only_the_sampling_params_the
     drop_params: bool,
 ) -> None:
     converse: Final = respx_mock.post(
-        url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse"
+        url__regex=r"https://bedrock-runtime\.us-(east|gov-west)-1\.amazonaws\.com/.*/converse"
     ).respond(
         json={
             "output": {"message": {"role": "assistant", "content": [{"text": "Hi"}]}},
