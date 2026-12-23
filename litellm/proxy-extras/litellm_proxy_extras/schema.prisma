@@ -1040,6 +1040,7 @@ model LiteLLM_SpendLogs {
   @@index([end_user])
   @@index([session_id])
   @@index([litellm_call_id])
+  @@index([model, startTime])
   @@index([api_key, startTime])
 }
 
