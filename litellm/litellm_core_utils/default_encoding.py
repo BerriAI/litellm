@@ -1,8 +1,11 @@
+import os
 from typing import Final
 
-from litellm.litellm_core_utils.tiktoken_cache_dir import use_litellm_tiktoken_cache_dir
+from litellm.litellm_core_utils.tiktoken_cache_dir import BUNDLED_TOKENIZERS_DIR, use_litellm_tiktoken_cache_dir
 
-use_litellm_tiktoken_cache_dir()
+filename: Final = BUNDLED_TOKENIZERS_DIR
+custom_cache_dir: Final = os.getenv("CUSTOM_TIKTOKEN_CACHE_DIR")
+cache_dir: Final = use_litellm_tiktoken_cache_dir()
 
 import random
 import time
