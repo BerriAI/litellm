@@ -646,21 +646,39 @@ def test_a_response_schema_whose_defs_inline_past_the_budget_gets_a_context_wind
         )
 
 
-def _defs_doubling_at_every_level(depth: int) -> dict[str, object]:
+def _defs_doubling_at_every_level(depth: int, defs_key: str = "$defs") -> dict[str, object]:
     levels: Final = {
         f"Level{index}": {
             "type": "object",
             "properties": {
-                "left": {"$ref": f"#/$defs/Level{index + 1}"},
-                "right": {"$ref": f"#/$defs/Level{index + 1}"},
+                "left": {"$ref": f"#/{defs_key}/Level{index + 1}"},
+                "right": {"$ref": f"#/{defs_key}/Level{index + 1}"},
             },
         }
         for index in range(depth)
     }
     return {
         "type": "object",
-        "properties": {"root": {"$ref": "#/$defs/Level0"}},
-        "$defs": {**levels, f"Level{depth}": {"type": "string"}},
+        "properties": {"root": {"$ref": f"#/{defs_key}/Level0"}},
+        defs_key: {**levels, f"Level{depth}": {"type": "string"}},
+    }
+
+
+def _types_pointing_at_their_neighbours(count: int, defs_key: str) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {"root": {"$ref": f"#/{defs_key}/Type0"}},
+        defs_key: {
+            f"Type{index}": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "next": {"$ref": f"#/{defs_key}/Type{(index + 1) % count}"},
+                    "previous": {"$ref": f"#/{defs_key}/Type{(index - 1) % count}"},
+                },
+            }
+            for index in range(count)
+        },
     }
 
 
@@ -749,17 +767,36 @@ def test_a_tool_whose_fields_reach_one_def_through_a_long_alias_chain_maps_under
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_recursive_tool_written_with_definitions_maps_like_the_same_tool_written_with_defs(
+    config: VertexGeminiConfig,
+) -> None:
+    mapped_tools: Final = tuple(
+        config.map_openai_params(
+            non_default_params={"tools": [_function_tool("walk", _types_pointing_at_their_neighbours(4, defs_key))]},
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )["tools"]
+        for defs_key in ("definitions", "$defs")
+    )
+
+    assert mapped_tools[0] == mapped_tools[1]
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
 )
+@pytest.mark.parametrize("defs_key", ["$defs", "definitions"])
 def test_a_small_tool_whose_defs_double_at_every_level_gets_a_context_window_error_without_copying_them(
-    config: VertexGeminiConfig, provider: str
+    config: VertexGeminiConfig, provider: str, defs_key: str
 ) -> None:
     tracemalloc.start()
     try:
         with pytest.raises(litellm.ContextWindowExceededError) as raised:
             config.map_openai_params(
-                non_default_params={"tools": [_function_tool("walk_tree", _defs_doubling_at_every_level(30))]},
+                non_default_params={"tools": [_function_tool("walk_tree", _defs_doubling_at_every_level(30, defs_key))]},
                 optional_params={},
                 model="gemini-2.5-flash",
                 drop_params=False,
@@ -778,8 +815,9 @@ def test_a_small_tool_whose_defs_double_at_every_level_gets_a_context_window_err
 @pytest.mark.parametrize(
     ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
 )
+@pytest.mark.parametrize("defs_key", ["$defs", "definitions"])
 def test_tools_that_each_fit_but_together_inline_past_the_limit_are_refused_before_any_is_copied(
-    config: VertexGeminiConfig, provider: str
+    config: VertexGeminiConfig, provider: str, defs_key: str
 ) -> None:
     tracemalloc.start()
     try:
@@ -787,7 +825,8 @@ def test_tools_that_each_fit_but_together_inline_past_the_limit_are_refused_befo
             config.map_openai_params(
                 non_default_params={
                     "tools": [
-                        _function_tool(name, _defs_doubling_at_every_level(15)) for name in ("first", "second", "third")
+                        _function_tool(name, _defs_doubling_at_every_level(15, defs_key))
+                        for name in ("first", "second", "third")
                     ]
                 },
                 optional_params={},

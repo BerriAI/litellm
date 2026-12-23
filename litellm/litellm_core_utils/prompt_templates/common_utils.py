@@ -1571,6 +1571,14 @@ def _definitions_shadowed_by_defs(json_schema: Mapping[str, object]) -> Mapping[
     )
 
 
+def root_defs_of(json_schema: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **_mapping_or_empty(json_schema.get("definitions")),
+        **_mapping_or_empty(json_schema.get("$defs")),
+        **_definitions_shadowed_by_defs(json_schema),
+    }
+
+
 def defs_unpacked(
     json_schema: Mapping[str, object],
     keep_ref_siblings: bool = False,
@@ -1579,13 +1587,9 @@ def defs_unpacked(
     import copy
 
     unpacked: Final = copy.deepcopy(dict(json_schema))
-    dollar_defs: Final = unpacked.pop("$defs", None)
-    definitions: Final = unpacked.pop("definitions", None)
-    defs: Final = {
-        **_mapping_or_empty(definitions),
-        **_mapping_or_empty(dollar_defs),
-        **_definitions_shadowed_by_defs(json_schema),
-    }
+    defs: Final = root_defs_of(unpacked)
+    unpacked.pop("$defs", None)
+    unpacked.pop("definitions", None)
     if defs:
         unpack_defs(
             unpacked,

@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     estimate_json_structure_bytes,
     estimate_sent_json_bytes,
     inlined_defs_bytes_at_least,
+    root_defs_of,
     unpack_defs,
 )
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
@@ -961,10 +962,10 @@ def _function_name_and_parameters(tool: JsonValue) -> tuple[str, Mapping[str, Js
 
 
 def _defs_bytes_inlined_at_least(parameters: Mapping[str, JsonValue]) -> int:
-    body: Final = {key: value for key, value in parameters.items() if key != "$defs"}
+    body: Final = {key: value for key, value in parameters.items() if key not in ("$defs", "definitions")}
     return inlined_defs_bytes_at_least(
         body,
-        defs_with_alias_chains_shortened(body, parameters.get("$defs")),
+        defs_with_alias_chains_shortened(body, root_defs_of(parameters)),
         DEFS_MAX_INLINED_BYTES + 1,
         estimate_bytes=estimate_sent_json_bytes,
     )
@@ -1378,7 +1379,9 @@ def build_vertex_schema_within(
     _drop_annotations_gemini_schemas_lack(
         cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
     )
-    defs: Final = parameters.pop("$defs", {})
+    defs: Final = root_defs_of(parameters)
+    parameters.pop("$defs", None)
+    parameters.pop("definitions", None)
     # Expand $ref references in parameters using the definitions
     # Note: We don't pre-flatten defs as that causes exponential memory growth
     # with circular references (see issue #19098). unpack_defs handles nested
