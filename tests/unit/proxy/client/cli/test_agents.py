@@ -28,6 +28,7 @@ from litellm.proxy.client.cli.commands.agents import (
     agent_profile,
     build_agent_env,
     codex_model_sync_args,
+    copilot_model_sync_env,
     opencode_model_sync_env,
     run_agent,
     verify_proxy_key,
@@ -292,6 +293,9 @@ class TestAgentProfile:
     def test_pi_is_litellm(self):
         assert agent_profile("pi") == ("pi", frozenset({"litellm"}))
 
+    def test_copilot_has_its_own_profile(self):
+        assert agent_profile("/usr/local/bin/copilot") == ("Copilot CLI", frozenset({"copilot"}))
+
     def test_unknown_command_gets_both_profiles(self):
         name, profiles = agent_profile("mytool")
         assert name == "mytool"
@@ -358,6 +362,50 @@ class TestBuildAgentEnv:
         assert "ANTHROPIC_BASE_URL" not in env
         assert "OPENAI_BASE_URL" not in env
         assert "OPENAI_API_KEY" not in env
+
+    def test_copilot_profile_points_its_provider_at_the_proxy_chat_completions_route(self):
+        env = build_agent_env({}, "http://localhost:4000/", "sk-key", frozenset({"copilot"}))
+        assert env == {
+            "COPILOT_PROVIDER_TYPE": "openai",
+            "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
+            "COPILOT_PROVIDER_API_KEY": "sk-key",
+            "COPILOT_PROVIDER_BEARER_TOKEN": "sk-key",
+        }
+
+    def test_copilot_profile_keeps_a_requested_anthropic_wire_on_the_proxy_root(self):
+        env = build_agent_env(
+            {"COPILOT_PROVIDER_TYPE": "anthropic"}, "http://localhost:4000/", "sk-key", frozenset({"copilot"})
+        )
+        assert env["COPILOT_PROVIDER_TYPE"] == "anthropic"
+        assert env["COPILOT_PROVIDER_BASE_URL"] == "http://localhost:4000"
+
+    @pytest.mark.parametrize("provider_type", ["azure", "google", ""])
+    def test_copilot_profile_replaces_a_provider_type_the_proxy_does_not_serve(self, provider_type):
+        env = build_agent_env(
+            {"COPILOT_PROVIDER_TYPE": provider_type}, "http://localhost:4000", "sk-key", frozenset({"copilot"})
+        )
+        assert env["COPILOT_PROVIDER_TYPE"] == "openai"
+        assert env["COPILOT_PROVIDER_BASE_URL"] == "http://localhost:4000/v1"
+
+    def test_copilot_profile_drops_inherited_settings_that_would_bypass_the_proxy_or_its_key(self):
+        base = {
+            "COPILOT_PROVIDER_BASE_URL": "https://elsewhere.example.com/v1",
+            "COPILOT_PROVIDER_API_KEY": "other-key",
+            "COPILOT_PROVIDER_BEARER_TOKEN": "other-token",
+            "COPILOT_PROVIDER_API_KEY_COMMAND": "print-other-key",
+            "COPILOT_PROVIDERS_CONFIG": "/home/me/providers.json",
+            "COPILOT_PROVIDER_WIRE_API": "responses",
+            "COPILOT_MODEL": "my-model",
+        }
+        env = build_agent_env(base, "http://localhost:4000", "sk-key", frozenset({"copilot"}))
+        assert env == {
+            "COPILOT_PROVIDER_TYPE": "openai",
+            "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
+            "COPILOT_PROVIDER_API_KEY": "sk-key",
+            "COPILOT_PROVIDER_BEARER_TOKEN": "sk-key",
+            "COPILOT_PROVIDER_WIRE_API": "responses",
+            "COPILOT_MODEL": "my-model",
+        }
 
     def test_preserves_unrelated_env_and_does_not_mutate_input(self):
         base = {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "real-key"}
@@ -754,6 +802,69 @@ class TestOpencodeModelSync:
     def test_default_http_client_is_requests_get(self):
         assert _default_of(agent_model_sync_env, "get") is requests.get
         assert _default_of(opencode_model_sync_env, "get") is requests.get
+
+
+class TestCopilotModelSync:
+    @staticmethod
+    def _listing(*models):
+        return {"object": "list", "data": list(models)}
+
+    def test_starts_on_the_first_chat_model_the_key_can_see(self):
+        captured = {}
+        listing = self._listing(
+            {"id": "embed", "object": "model", "mode": "embedding"},
+            {"id": "first-chat", "object": "model", "mode": "chat"},
+            {"id": "second-chat", "object": "model"},
+        )
+        env = copilot_model_sync_env({}, "http://localhost:4000/", "sk-key", get=_routed_get(captured, listing, ()))
+        assert env == {"COPILOT_MODEL": "first-chat"}
+        assert captured["urls"] == ["http://localhost:4000/v1/models"]
+        assert captured["headers"] == {"Authorization": "Bearer sk-key"}
+
+    def test_a_model_the_user_exported_is_kept_without_asking_the_proxy(self):
+        def boom(*a, **k):
+            raise AssertionError("an exported COPILOT_MODEL needs no listing")
+
+        assert copilot_model_sync_env({"COPILOT_MODEL": "mine"}, "http://localhost:4000", "sk-key", get=boom) == {}
+
+    def test_a_key_with_no_chat_model_is_reported(self):
+        listing = self._listing({"id": "embed", "object": "model", "mode": "embedding"})
+        result = copilot_model_sync_env(
+            {}, "http://localhost:4000/", "sk-key", get=lambda *a, **k: _FakeResponse(200, listing)
+        )
+        assert isinstance(result, ModelSyncSkipped)
+        assert "http://localhost:4000/v1/models lists no chat model" in result.reason
+
+    def test_unreachable_proxy_is_reported_not_raised(self):
+        def boom(*a, **k):
+            raise requests.ConnectionError("refused")
+
+        result = copilot_model_sync_env({}, "http://localhost:4000", "sk-key", get=boom)
+        assert isinstance(result, ModelSyncSkipped)
+        assert "refused" in result.reason
+
+    def test_full_path_copilot_syncs(self):
+        listing = self._listing({"id": "m", "object": "model"})
+        env = agent_model_sync_env(
+            "/opt/bin/copilot",
+            {},
+            "http://localhost:4000",
+            "sk-key",
+            False,
+            get=lambda *a, **k: _FakeResponse(200, listing),
+        )
+        assert env == {"COPILOT_MODEL": "m"}
+
+    def test_skip_verify_keeps_the_launch_offline(self):
+        def boom(*a, **k):
+            raise AssertionError("--skip-verify must not touch the proxy")
+
+        result = agent_model_sync_env("copilot", {}, "http://localhost:4000", "sk-key", True, get=boom)
+        assert isinstance(result, ModelSyncSkipped)
+        assert "--skip-verify" in result.reason
+
+    def test_default_http_client_is_requests_get(self):
+        assert _default_of(copilot_model_sync_env, "get") is requests.get
 
 
 class TestCodexModelSync:
@@ -1661,6 +1772,34 @@ class TestRunAgent:
         assert calls["env"]["OPENAI_BASE_URL"] == "http://localhost:4000/v1"
         assert calls["env"]["OPENAI_API_KEY"] == "sk-key"
         assert calls["env"]["HOME"] == "/home/me"
+
+    def test_copilot_launches_on_the_proxy_with_its_own_arguments_untouched(self):
+        calls = {}
+        listing = {"object": "list", "data": [{"id": "proxy-model", "object": "model", "mode": "chat"}]}
+        run_agent(
+            "http://localhost:4000",
+            "sk-key",
+            ["copilot", "-p", "hi"],
+            base_env={"HOME": "/home/me", "COPILOT_PROVIDERS_CONFIG": "/home/me/providers.json"},
+            sync_models=lambda binary, env, base_url, api_key, skip_verify: agent_model_sync_env(
+                binary, env, base_url, api_key, skip_verify, get=lambda *a, **k: _FakeResponse(200, listing)
+            ),
+            which=lambda name: "/usr/local/bin/copilot",
+            verify=lambda *a: None,
+            launcher=lambda p, a, e: calls.update(binary=p, args=tuple(a), env=dict(e)),
+        )
+        assert calls == {
+            "binary": "/usr/local/bin/copilot",
+            "args": ("copilot", "-p", "hi"),
+            "env": {
+                "HOME": "/home/me",
+                "COPILOT_PROVIDER_TYPE": "openai",
+                "COPILOT_PROVIDER_BASE_URL": "http://localhost:4000/v1",
+                "COPILOT_PROVIDER_API_KEY": "sk-key",
+                "COPILOT_PROVIDER_BEARER_TOKEN": "sk-key",
+                "COPILOT_MODEL": "proxy-model",
+            },
+        }
 
     def test_sync_gets_the_launch_inputs_and_runs_after_verify(self):
         order = []
@@ -2920,7 +3059,7 @@ class TestAgentCommands:
         self.runner = CliRunner()
 
     def test_one_command_per_known_agent(self):
-        assert {c.name for c in agent_commands()} == {"claude", "codex", "opencode", "pi"}
+        assert {c.name for c in agent_commands()} == {"claude", "codex", "opencode", "copilot", "pi"}
 
     @pytest.mark.parametrize("agent", [c.name for c in agent_commands()])
     def test_lite_runs_every_known_agent_command(self, agent):
@@ -2931,7 +3070,7 @@ class TestAgentCommands:
 
     def test_pi_is_hidden_from_help_but_still_registered(self):
         hidden_by_name = {c.name: c.hidden for c in agent_commands()}
-        assert hidden_by_name == {"claude": False, "codex": False, "opencode": False, "pi": True}
+        assert hidden_by_name == {"claude": False, "codex": False, "opencode": False, "copilot": False, "pi": True}
 
     def test_claude_launches_with_stored_key_and_forwards_args(self):
         captured = {}
