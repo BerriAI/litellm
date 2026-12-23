@@ -202,19 +202,24 @@ async def test_params_and_credentials_that_can_reach_a_foundry_agent(
     assert answer.status == ("unknown" if params in REACHES_AGENT_B.values() else "not_registered")
 
 
-async def test_a_credential_holding_the_project_address_registers_its_agent(
-    store: Store, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("key", "expected"), [("base_url", "registered"), ("api_base", "unknown")])
+async def test_a_credential_holding_the_project_address(
+    store: Store, monkeypatch: pytest.MonkeyPatch, key: str, expected: str
 ) -> None:
-    saved: Final = CredentialItem(
-        credential_name="foundry", credential_values={"api_base": PROJECT}, credential_info={}
-    )
+    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+
+    # The bridge always passes api_base, so a credential's api_base never reaches the call and its base_url does.
+    saved: Final = CredentialItem(credential_name="foundry", credential_values={key: PROJECT}, credential_info={})
     monkeypatch.setattr(litellm, "credential_list", [saved])
     params: Final = {"custom_llm_provider": "azure_ai", "model": AGENT_B, "litellm_credential_name": "foundry"}
+    configured: Final = {"agent_name": "config", "agent_card_params": {"name": "config"}, "litellm_params": params}
+    monkeypatch.setattr(global_agent_registry, "config_agents", (configured,))
     async with store.transaction(setup=True) as tx:
         await tx.db.execute(
             """CREATE TEMP TABLE "LiteLLM_AgentsTable" (
             agent_id text, agent_name text, litellm_params jsonb, agent_card_params jsonb)"""
         )
         await tx.db.execute("""INSERT INTO "LiteLLM_AgentsTable" VALUES ('one','a',%s,'{}')""", (Jsonb(params),))
-        targets: Final = await registrations(tx.db)
-    assert registration(FOUNDRY, FOUNDRY.scope + "/agentB", targets, True) == registered("a")
+        answer: Final = registration(FOUNDRY, FOUNDRY.scope + "/agentB", await registrations(tx.db), True)
+    assert answer.status == expected
+    assert [agent.name for agent in answer.agents] == ["a", "config"]

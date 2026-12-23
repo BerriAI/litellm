@@ -1,5 +1,5 @@
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final, Literal
 from urllib.parse import unquote, urlsplit
 
@@ -116,16 +116,22 @@ def _account_host(source: DiscoverySource) -> str:
     return rf"(?<![\w.-]){source.account}\.(?:[\w-]+\.)*azure\.com"
 
 
-def _mentions(source: DiscoverySource, external_id: str) -> re.Pattern[str]:
-    """Text that names this cloud agent: its own name or id, and for Foundry its account's host."""
-    name: Final = rf"(?<![\w-]){re.escape(external_id.split('/')[-1])}(?![\w-])"
-    host: Final = (_account_host(source),) if source.provider == "azure_foundry" else ()
-    return re.compile("|".join((name, *host)), re.IGNORECASE)
+def _mentions(source: DiscoverySource, external_id: str) -> Callable[[str], bool]:
+    """Whether lowercased text names this cloud agent: its own name or id, and for Foundry its account's host."""
+    name: Final = external_id.split("/")[-1].lower()
+    foundry: Final = source.provider == "azure_foundry"
+    needles: Final = (name, f"{source.account}.") if foundry else (name,)
+    host: Final = (_account_host(source),) if foundry else ()
+    pattern: Final = re.compile("|".join((rf"(?<![\w-]){re.escape(name)}(?![\w-])", *host)))
+    # Most agents name neither, which a substring check settles without the regex.
+    return lambda text: any(needle in text for needle in needles) and pattern.search(text) is not None
 
 
-def _may_be_sent_to(source: DiscoverySource, mentions: re.Pattern[str], target: Target) -> bool:
+def _may_be_sent_to(source: DiscoverySource, mentions: Callable[[str], bool], target: Target) -> bool:
     """Whether something other than the model and address we compared may take a call to this cloud agent."""
-    if any(mentions.search(text) for text in target.redirects):
+    # A Vertex fallback can move the call to our project or location while keeping the model's engine id.
+    moved: Final = source.provider == "vertex_ai" and bool(target.redirects)
+    if mentions(target.redirects) or (moved and mentions(str(target.params.get("model")).lower())):
         return True
     # What cannot be followed counts only for agents that call this kind of cloud.
     params: Final = target.params
@@ -139,16 +145,29 @@ def _may_be_sent_to(source: DiscoverySource, mentions: re.Pattern[str], target: 
 def _url_may_match(source: DiscoverySource, external_id: str, params: Mapping[str, object], endpoint: object) -> bool:
     url: Final = unquote(str(endpoint or ""))
     if source.provider == "azure_foundry":
-        if re.search(_account_host(source), url, re.IGNORECASE) is None:
+        # The substring check settles most addresses without the regex.
+        if (
+            str(source.account).lower() not in url.lower()
+            or re.search(_account_host(source), url, re.IGNORECASE) is None
+        ):
             return False
         return not _calls_something_else(source, external_id, params, endpoint)
     parts: Final = 2 if source.provider == "vertex_ai" else 1
     return "/".join(external_id.split("/")[-parts:]) in url
 
 
-def _match(source: DiscoverySource, external_id: str, mentions: re.Pattern[str], target: Target) -> bool | None:
+def _match(source: DiscoverySource, external_id: str, mentions: Callable[[str], bool], target: Target) -> bool | None:
     matched: Final = _direct_match(source, external_id, target)
     return None if matched is False and _may_be_sent_to(source, mentions, target) else matched
+
+
+def _calls_agent(source: DiscoverySource, external_id: str, model: str, target: Target) -> bool:
+    """Whether a model such as `responses/agents/<name>` may send this Foundry agent's name to its project."""
+    path: Final = f"/{model.lower()}/"
+    name: Final = external_id.removeprefix(source.scope + "/").lower()
+    if f"/agents/{name}/" not in path and f"/agents/{name}:" not in path:
+        return False
+    return _foundry_scope(source, target.api_base) is not False
 
 
 def _direct_match(source: DiscoverySource, external_id: str, target: Target) -> bool | None:
@@ -160,13 +179,15 @@ def _direct_match(source: DiscoverySource, external_id: str, target: Target) -> 
     model: Final = bridge_model_name(params)
     named: Final = model.startswith(_MODEL_PREFIX[source.provider])
     matched: Final = _model_match(source, external_id, model, target) if named else False
+    if not named and source.provider == "azure_foundry" and _calls_agent(source, external_id, model, target):
+        return None
     if named and provider:
         return matched
     if matched is not False:
         return None
     # LiteLLM ignores the model and calls the card URL when no provider is set. A URL proves no match, but can hide one.
     urls: Final = (target.card_url, params.get("api_base"), params.get("base_url"))
-    return None if any(_url_may_match(source, external_id, params, url) for url in urls) else False
+    return None if any(_url_may_match(source, external_id, params, url) for url in urls if url) else False
 
 
 def _model_match(source: DiscoverySource, external_id: str, model: str, registered: Target) -> bool | None:
@@ -196,7 +217,7 @@ def _model_match(source: DiscoverySource, external_id: str, model: str, register
     return location == source.region
 
 
-def _verdict(source: DiscoverySource, external_id: str, mentions: re.Pattern[str], target: Target) -> bool | None:
+def _verdict(source: DiscoverySource, external_id: str, mentions: Callable[[str], bool], target: Target) -> bool | None:
     """None means we cannot rule the agent out."""
     matched: Final = _match(source, external_id, mentions, target)
     if not target.readable:
