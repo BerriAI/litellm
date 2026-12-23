@@ -546,7 +546,7 @@ class _ResponsesToolCallItem(Protocol):
     def get(self, key: str, /) -> object: ...
 
 
-class _ReplayedToolCallChunk(ChatCompletionToolCallChunk, total=False):
+class _ReplayedAssistantToolCall(ChatCompletionAssistantToolCall, total=False):
     cache_control: ReadOnly[ChatCompletionCachedContent]
     provider_specific_fields: ReadOnly[Mapping[str, object]]
 
@@ -846,6 +846,9 @@ def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
     if item_type in TOOL_CALL_OUTPUT_ITEM_TYPES:
         return True
     return item_type in (None, "message") and input_item.get("role") != "assistant"
+
+
+_HOSTED_WEB_SEARCH_TEXT_PREFIX: Final = "Hosted web search: "
 
 
 def _hosted_search_sent(call: ChatCompletionAssistantToolCall) -> Mapping[str, object] | None:
@@ -1960,6 +1963,7 @@ class LiteLLMCompletionResponsesConfig:
         tool_names: SentToolNames | None = None,
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
+        use_tool_call_cache: bool = True,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2001,6 +2005,12 @@ class LiteLLMCompletionResponsesConfig:
         that builds an Anthropic request: a Claude ``tool_search_call`` and its
         ``tool_search_output`` then go back as the search Claude ran. Everyone
         else drops both items.
+
+        ``use_tool_call_cache`` off keeps a tool output from gaining the
+        assistant tool call this process cached for it. Guardrail write-back
+        turns it off to convert one output alone when an earlier input item
+        already carries that call, so the output reads as it does in the whole
+        request.
         """
         messages: list[
             AllMessageValues
@@ -2041,6 +2051,7 @@ class LiteLLMCompletionResponsesConfig:
             member_chat_names=names.member_chat_names,
             member_name=member_name,
             keep_tool_references=keep_tool_references,
+            use_tool_call_cache=use_tool_call_cache,
         )
         try:
             converted: Final = (
@@ -2279,6 +2290,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        use_tool_call_cache: bool = True,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2313,6 +2325,7 @@ class LiteLLMCompletionResponsesConfig:
                         member_chat_names=member_chat_names,
                         member_name=member_name,
                         keep_tool_references=keep_tool_references,
+                        use_tool_call_cache=use_tool_call_cache,
                     )
                 )
 
@@ -2451,7 +2464,11 @@ class LiteLLMCompletionResponsesConfig:
         immediately following assistant message.
 
         Signed ``thinking_blocks`` decoded from ``encrypted_content`` travel the
-        same way, but each assistant message keeps only the newest one, including
+        same way. A message that only calls client tools, with or without plain
+        text, keeps every block in order, since Claude binds each block to the
+        one before it and rejects a replay with a block missing from the middle
+        of the run. Any other assistant
+        message keeps only the newest one, including
         a reasoning message that hosted search text was merged onto. A reasoning item does not
         record where each block sat between the turn's server tool steps and
         text, and Claude rejects a latest assistant message whose thinking
@@ -2505,6 +2522,26 @@ class LiteLLMCompletionResponsesConfig:
                 for tool_call in parts_of(_tool_calls(msg))
             )
 
+        def _calls_only_client_tools(msg: object) -> bool:
+            call_ids: Final = tuple(
+                str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg))
+            )
+            content: Final = _content(msg)
+            texts: Final = (
+                (content,)
+                if isinstance(content, (str, type(None)))
+                else tuple(
+                    message_field(part, "text") if message_field(part, "type") == "text" else None
+                    for part in parts_of(content)
+                )
+            )
+            return (
+                bool(call_ids)
+                and not any(call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) for call_id in call_ids)
+                and (content is None or all(isinstance(text, str) for text in texts))
+                and not any(isinstance(text, str) and text.startswith(_HOSTED_WEB_SEARCH_TEXT_PREFIX) for text in texts)
+            )
+
         def _apply_pending(
             msg: object,
             pending_items: Sequence[
@@ -2518,7 +2555,7 @@ class LiteLLMCompletionResponsesConfig:
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             own_blocks: Final = _thinking_blocks(msg) or ()
             blocks: Final = pending_blocks + own_blocks
-            keeps_every_block: Final = len(blocks) <= _server_tool_steps(msg) + 1
+            keeps_every_block: Final = _calls_only_client_tools(msg) or len(blocks) <= _server_tool_steps(msg) + 1
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))
@@ -2771,9 +2808,9 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _create_tool_call_chunk(
-        tool_use_definition: Mapping[object, object], tool_call_id: str, index: int
-    ) -> ChatCompletionToolCallChunk:
-        """Create a ChatCompletionToolCallChunk from tool_use_definition."""
+        tool_use_definition: Mapping[object, object], tool_call_id: str
+    ) -> ChatCompletionAssistantToolCall:
+        """Create a ChatCompletionAssistantToolCall from tool_use_definition."""
         function_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(tool_use_definition, "function")
         function_name_raw: Final = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(function_raw, "name")
         function_arguments_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(function_raw, "arguments")
@@ -2785,14 +2822,13 @@ class LiteLLMCompletionResponsesConfig:
         tool_use_id: Final[str] = str(tool_use_id_raw) if tool_use_id_raw is not None else str(tool_call_id)
         tool_use_type_raw = LiteLLMCompletionResponsesConfig._get_mapping_or_attr_value(tool_use_definition, "type")
         tool_use_type: Final[str] = str(tool_use_type_raw) if tool_use_type_raw is not None else "function"
-        return ChatCompletionToolCallChunk(
+        return ChatCompletionAssistantToolCall(
             id=tool_use_id,
             type=cast(Literal["function"], tool_use_type),
             function=ChatCompletionToolCallFunctionChunk(
                 name=str(function.get("name", "")),
                 arguments=serialize_tool_call_arguments(function.get("arguments"), "{}"),
             ),
-            index=index,
         )
 
     @staticmethod
@@ -2837,7 +2873,9 @@ class LiteLLMCompletionResponsesConfig:
         return normalized_definition
 
     @staticmethod
-    def _add_tool_call_to_assistant(assistant_message: object, tool_call_chunk: ChatCompletionToolCallChunk) -> None:
+    def _add_tool_call_to_assistant(
+        assistant_message: object, tool_call_chunk: ChatCompletionAssistantToolCall | ChatCompletionToolCallChunk
+    ) -> None:
         """Add a tool_call to an assistant message."""
         if isinstance(assistant_message, dict):
             prev_assistant_dict: Final = cast(dict[str, object], assistant_message)
@@ -2942,9 +2980,7 @@ class LiteLLMCompletionResponsesConfig:
 
                     if normalized_tool_use_definition:
                         tool_call_chunk = LiteLLMCompletionResponsesConfig._create_tool_call_chunk(
-                            normalized_tool_use_definition,
-                            tool_call_id,
-                            len(tool_calls),
+                            normalized_tool_use_definition, tool_call_id
                         )
                         LiteLLMCompletionResponsesConfig._add_tool_call_to_assistant(prev_assistant, tool_call_chunk)
 
@@ -2959,6 +2995,7 @@ class LiteLLMCompletionResponsesConfig:
         member_chat_names: Mapping[str, str] = MappingProxyType({}),
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
+        use_tool_call_cache: bool = True,
         late_hosted_tool_results: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
@@ -2989,10 +3026,10 @@ class LiteLLMCompletionResponsesConfig:
                 return [
                     GenericChatCompletionMessage(
                         role="assistant",
-                        content="Hosted web search: " + replay.model_dump_json(exclude_none=True),
+                        content=_HOSTED_WEB_SEARCH_TEXT_PREFIX + replay.model_dump_json(exclude_none=True),
                     )
                 ]
-            hosted_search_text: Final = "Hosted web search: " + search.model_dump_json(exclude_none=True)
+            hosted_search_text: Final = _HOSTED_WEB_SEARCH_TEXT_PREFIX + search.model_dump_json(exclude_none=True)
             pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
             late_result: Final = late_hosted_tool_results.get(search.id)
             if pending_server_tool_call is None and late_result is not None:
@@ -3016,7 +3053,9 @@ class LiteLLMCompletionResponsesConfig:
             # handle executed tool call results
             return (
                 LiteLLMCompletionResponsesConfig._transform_responses_api_tool_call_output_to_chat_completion_message(
-                    tool_call_output=input_item, keep_tool_references=keep_tool_references
+                    tool_call_output=input_item,
+                    keep_tool_references=keep_tool_references,
+                    use_tool_call_cache=use_tool_call_cache,
                 )
             )
         elif LiteLLMCompletionResponsesConfig._is_input_item_function_call(input_item):
@@ -3226,7 +3265,7 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _transform_responses_api_tool_call_output_to_chat_completion_message(
-        tool_call_output: Mapping[str, object], *, keep_tool_references: bool = False
+        tool_call_output: Mapping[str, object], *, keep_tool_references: bool = False, use_tool_call_cache: bool = True
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         ChatCompletionToolMessage is used to indicate the output from a tool call
@@ -3244,7 +3283,7 @@ class LiteLLMCompletionResponsesConfig:
                 role="tool", content=tool_content, tool_call_id=call_id, cache_control=output_cache_control
             )
         )
-        if not call_id:
+        if not call_id or not use_tool_call_cache:
             return [tool_output_message]
 
         _tool_use_definition: Final = TOOL_CALLS_CACHE.get_cache(key=sent_call_id)
@@ -3274,7 +3313,7 @@ class LiteLLMCompletionResponsesConfig:
 
             """
             function: Final[dict] = _tool_use_definition.get("function") or {}
-            tool_call_chunk: Final = ChatCompletionToolCallChunk(
+            tool_call_chunk: Final = ChatCompletionAssistantToolCall(
                 id=_tool_use_definition.get("id") or "",
                 type=cast(Literal["function"], _tool_use_definition.get("type") or "function"),
                 function=ChatCompletionToolCallFunctionChunk(
@@ -3286,9 +3325,8 @@ class LiteLLMCompletionResponsesConfig:
                         else "{}",
                     ),
                 ),
-                index=0,
             )
-            chat_completion_response_message: Final = ChatCompletionResponseMessage(
+            chat_completion_response_message: Final = ChatCompletionAssistantMessage(
                 tool_calls=[tool_call_chunk],
                 role="assistant",
             )
@@ -3339,13 +3377,12 @@ class LiteLLMCompletionResponsesConfig:
         )
         function_call_cache_control: Final = _input_item_cache_control(function_call)
         tool_call: Final = (
-            ChatCompletionToolCallChunk(id=tool_call_id, type="function", function=tool_call_function, index=0)
+            ChatCompletionAssistantToolCall(id=tool_call_id, type="function", function=tool_call_function)
             if function_call_cache_control is None
-            else _ReplayedToolCallChunk(
+            else _ReplayedAssistantToolCall(
                 id=tool_call_id,
                 type="function",
                 function=tool_call_function,
-                index=0,
                 cache_control=function_call_cache_control,
             )
         )
@@ -3354,12 +3391,14 @@ class LiteLLMCompletionResponsesConfig:
             tool_call
             if provider_specific_fields is None
             else cast(  # cast-ok: the same tool call plus the provider_specific_fields the client sent back
-                _ReplayedToolCallChunk, {**tool_call, "provider_specific_fields": provider_specific_fields}
+                _ReplayedAssistantToolCall, {**tool_call, "provider_specific_fields": provider_specific_fields}
             )
         )
 
-        # Create an assistant message with the tool call
-        return [ChatCompletionResponseMessage(tool_calls=[replayed_tool_call], role="assistant", content=None)]
+        assistant_message: Final[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage] = (
+            ChatCompletionAssistantMessage(tool_calls=[replayed_tool_call], role="assistant", content=None)
+        )
+        return [assistant_message]
 
     @staticmethod
     def _transform_input_file_item_to_file_item(item: Mapping[str, object]) -> _ResponsesFilePart:
@@ -4562,14 +4601,16 @@ class LiteLLMCompletionResponsesConfig:
     ) -> list[GenericResponseOutputItem | OutputImageGenerationCall]:
         message_output_items: Final[list[GenericResponseOutputItem | OutputImageGenerationCall]] = []
         for choice in choices:
-            # Check if message has images (image generation)
             if hasattr(choice.message, "images") and choice.message.images:
-                # Extract image generation output
                 image_generation_items = LiteLLMCompletionResponsesConfig._extract_image_generation_output_items(
                     choice=choice,
                 )
                 message_output_items.extend(image_generation_items)
-            elif content := LiteLLMCompletionResponsesConfig._message_output_content(choice.message):
+                if not choice.message.content:
+                    continue
+                if (get_hidden_params(chat_completion_response) or {}).get("custom_llm_provider") != "databricks":
+                    continue
+            if content := LiteLLMCompletionResponsesConfig._message_output_content(choice.message):
                 message_output_items.append(
                     GenericResponseOutputItem(
                         type="message",

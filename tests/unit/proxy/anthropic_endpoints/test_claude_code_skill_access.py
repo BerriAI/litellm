@@ -18,6 +18,7 @@ from litellm.proxy._types import (
 from litellm.proxy.anthropic_endpoints.claude_code_endpoints.claude_code_skill_access import (
     PUBLIC_ONLY,
     AccessGroupSkills,
+    SkillVisibility,
     access_group_skills,
     granted_skills,
     resolve_skill_visibility,
@@ -472,6 +473,29 @@ def _dashboard_caller(role: LitellmUserRoles = LitellmUserRoles.INTERNAL_USER) -
         user_id="dashboard-member", team_id=UI_TEAM_ID, user_role=role,
         object_permission=_perm(["session-only"]),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("login_token", "user_update", "expected"),
+    [
+        (True, {}, frozenset({"team-skill", "user-only"})),
+        (False, {}, frozenset({"team-skill"})),
+        (True, {"metadata": {"scim_active": False}}, frozenset({"team-skill"})),
+        (True, {"object_permission_id": "missing-permission"}, frozenset({"team-skill"})),
+    ],
+)
+async def test_cli_login_token_adds_its_users_own_skill_grants_to_the_team_grants(
+    dashboard_db: MagicMock, rust_auth_stores: RustAuthStores, request: pytest.FixtureRequest,
+    login_token: bool, user_update: dict[str, object], expected: frozenset[str],
+) -> None:
+    _update_dashboard_user(rust_auth_stores, **user_update)
+    caller: Final = UserAPIKeyAuth(
+        user_id="dashboard-member", team_id=request.node.name, user_role=LitellmUserRoles.INTERNAL_USER,
+        team_object_permission=_perm(["team-skill"]), is_session_token=login_token,
+    )
+    visibility: Final = await resolve_skill_visibility(caller, AsyncMock(return_value=AccessGroupSkills()))
+    assert visibility == SkillVisibility(granted=expected, sees_private=False)
 
 
 @pytest.mark.asyncio

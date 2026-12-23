@@ -203,6 +203,7 @@ class ModelCostMapReloaded:
     """A reload that installed a new document as ``litellm.model_cost``."""
 
     model_count: int
+    source: Literal["local", "remote"] = "remote"
 
     @property
     def model_cost_map(self) -> dict[str, dict[str, object]]:
@@ -422,7 +423,7 @@ async def refetch_model_cost_map(
                 return _local_reload_unavailable(_packaged_file_rejected(rejected))
             case installed:
                 _mark_rows_with_rules_set("local", None, True, None, datetime.now(timezone.utc))
-                return ModelCostMapReloaded(model_count=_install(installed))
+                return ModelCostMapReloaded(model_count=_install(installed), source="local")
 
     refreshed: Final = await model_cost_inputs.refresh(source, fetch_policy(timeout, max_attempts))
     if isinstance(refreshed, CostMapKept):
