@@ -2902,6 +2902,54 @@ async def test_gateway_chained_a2a_token_rejects_every_configured_mcp_audience(
     assert exc_info.value.status_code == 401
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_clean_signer_state")
+@pytest.mark.parametrize(("shared_key", "hop_audience"), [(False, "mcp-team-tools"), (True, "mcp-team-sup")])
+async def test_gateway_chained_a2a_token_rejects_an_mcp_audience_of_any_active_signer(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, shared_key: bool, hop_audience: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
+    idp_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _mock_a2a_idp_with_keys(respx_mock, {"k1": idp_key})
+    if shared_key:
+        gateway_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        monkeypatch.setenv(
+            "MCP_JWT_SIGNING_KEY",
+            gateway_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            ).decode("utf-8"),
+        )
+    else:
+        monkeypatch.delenv("MCP_JWT_SIGNING_KEY", raising=False)
+    minting: Final = _make_a2a_signer(monkeypatch, guardrail_name="a2a-team-sup", audience="mcp-team-sup")
+    receiving: Final = _make_a2a_signer(monkeypatch, guardrail_name="a2a-team-loans", audience="mcp-team-loans")
+    _make_a2a_signer(monkeypatch, guardrail_name="a2a-team-tools", audience="mcp-team-tools")
+
+    async def chain_from(audience: str) -> "_signer_mod.A2ASignedResult":
+        hop: Final = await minting.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-sup"),
+            raw_token=_idp_token(idp_key, kid="k1"),
+            target_audience=audience,
+        )
+        return await receiving.sign_a2a_request(
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-loans", agent_id=audience),
+            raw_token=hop.token,
+            target_audience="payments_agent",
+            caller_agent_audiences=frozenset({audience}),
+        )
+
+    assert (await chain_from("loans_agent")).claims["aud"] == "payments_agent"
+    with pytest.raises(HTTPException) as exc_info:
+        await chain_from(hop_audience)
+    assert exc_info.value.status_code == 401
+
+
 @pytest.mark.usefixtures("_clean_signer_state")
 def test_a2a_claims_ignore_set_and_remove_operations_on_security_claims(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy._types import UserAPIKeyAuth

@@ -1108,7 +1108,10 @@ class MCPJWTSigner(CustomGuardrail):
         incoming_aud: Final = _non_empty_str(payload.get("aud"))
         if incoming_aud is None:
             raise jwt.InvalidAudienceError("Gateway-issued JWT requires a non-empty string 'aud'")
-        if incoming_aud in self._mcp_audiences() | verifier._mcp_audiences():
+        gateway_mcp_audiences: Final = frozenset[str]().union(
+            *(signer._mcp_audiences() for signer in (self, *get_active_mcp_jwt_signers()))
+        )
+        if incoming_aud in gateway_mcp_audiences:
             raise jwt.InvalidAudienceError("Gateway-issued MCP audience cannot be used for A2A authentication")
         if incoming_aud == target_audience:
             raise jwt.InvalidAudienceError("Direct self-replay of gateway-issued A2A JWT is not permitted")
