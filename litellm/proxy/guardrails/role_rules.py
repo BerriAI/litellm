@@ -11,14 +11,18 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.proxy.management.roles.permissions import Needs, NeedsPermissions, NeedsProxyAdmin, Permission
 from litellm.proxy.management.roles.untyped import as_fields, is_list, is_mapping
-from litellm.types.guardrails import SupportedGuardrailIntegrations
+from litellm.types.guardrails import LitellmParams, SupportedGuardrailIntegrations
 
-_HIDDEN: Final = "[hidden]"
 _SHOWN_PARAMS: Final = frozenset({"guardrail", "mode", "default_on"})
 # A reviewer judges where a submitted guardrail sends each request.
 _SHOWN_PARAMS_TO_REVIEWER: Final = _SHOWN_PARAMS | {"api_base"}
 _SHOWN_INFO: Final = frozenset({"description", "params", "team_guardrail"})
 _FLAG: Final = TypeAdapter(bool)
+# Approved without being shown: the submitter's own credential, sent only to the address the reviewer is shown.
+_APPROVED_UNSEEN: Final = frozenset({"api_key"})
+_DEFAULTS: Final[Mapping[str, object]] = MappingProxyType(
+    {name: field.get_default(call_default_factory=True) for name, field in LitellmParams.model_fields.items()}
+)
 
 
 def _flag(value: object) -> bool | None:
@@ -29,27 +33,44 @@ def _flag(value: object) -> bool | None:
         return None
 
 
-def _destination(address: object) -> str:
-    """The host and path that a reviewer judges. A user name or a query can carry a key."""
+def _destination(address: object) -> str | None:
+    """The address a reviewer judges, or None when part of it can carry a key."""
     try:
         parts: Final = urlsplit(str(address))
         named: Final = bool(parts.scheme and parts.hostname)
     except ValueError:
-        return _HIDDEN
+        return None
     # A login holding an unescaped "/", "?" or "#" ends the host early, which leaves its "@" in a later part.
-    if not named or "@" in f"{parts.path}{parts.query}{parts.fragment}":
-        return _HIDDEN
-    query: Final = f"?{_HIDDEN}" if parts.query else ""
-    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}{query}"
+    plain: Final = named and not (parts.query or parts.fragment) and "@" not in f"{parts.netloc}{parts.path}"
+    return str(address) if plain else None
 
 
 def _shown_value(name: str, value: object) -> object:
+    """``value`` as a role reads it, or None when it is left out."""
     if name == "api_base":
         return _destination(value)
     if name == "default_on":
-        flag: Final = _flag(value)
-        return _HIDDEN if flag is None else flag
+        return _flag(value)
     return value
+
+
+def _changed(sent: Mapping[str, object], stored: Mapping[str, object], shown: frozenset[str]) -> Mapping[str, object]:
+    """``sent`` without what repeats a value a role reads. A hidden one is never left out, or the answer to a guess at
+    it would confirm the guess.
+    """
+    return {
+        name: value
+        for name, value in sent.items()
+        if not (name in shown and name in stored and value in (stored[name], _shown_value(name, stored[name])))
+    }
+
+
+def changed_params(sent: Mapping[str, object], stored: Mapping[str, object]) -> Mapping[str, object]:
+    return _changed(sent, stored, _SHOWN_PARAMS)
+
+
+def changed_info(sent: Mapping[str, object], stored: Mapping[str, object]) -> Mapping[str, object]:
+    return _changed(sent, stored, _SHOWN_INFO)
 
 
 _ENVIRONMENT_REFERENCE: Final = "os.environ/"
@@ -231,6 +252,8 @@ def patch_needs(
         and status in (None, "active")
         and _is_one_of(stored.get("guardrail"), _BUILT_IN)
         and _only_behavior(sent_params, _BEHAVIOR, masks)
+        # A role is not shown the other keys, so it does not write them either.
+        and as_fields(sent_info).keys() <= _SHOWN_INFO
         and not _names_a_gateway_variable(sent_info)
     )
     return NeedsPermissions(frozenset({Permission.GUARDRAIL_UPDATE})) if allowed else NeedsProxyAdmin()
@@ -243,38 +266,42 @@ def decide_needs(
     the same person. ``caller_id`` is the caller's user ID as it is on the key, so None for a key that has no user.
     """
     own: Final = not submitted_by or not caller_id or submitted_by == caller_id or in_team
-    can_harm_the_gateway: Final = (
+    # A reviewer approves only what they were shown, so any other setting in force is an admin's to approve.
+    needs_an_admin: Final = (
         not _is_one_of(params.get("guardrail"), _BUILT_IN)
         or _names_a_gateway_variable(params)
-        or _can_stall_a_worker(params)
-        or _can_fill_memory(params, (_MASK,))
-        or _reads_a_file(params)
-        or any(bool(params.get(name)) for name in ("blocked_words_file", "custom_code", "keyword_redaction_tag"))
+        or bool(_set_unseen(params))
     )
-    if own or (approving and can_harm_the_gateway):
+    if own or (approving and needs_an_admin):
         return NeedsProxyAdmin()
     return NeedsPermissions(frozenset({Permission.GUARDRAIL_APPROVE}))
 
 
-def _params_for_role(params: Mapping[str, object], shown: frozenset[str], *, omit_hidden: bool) -> Mapping[str, object]:
-    seen: Final = {
-        name: _shown_value(name, value) if name in shown else _HIDDEN
+def _set_unseen(params: Mapping[str, object]) -> frozenset[str]:
+    """Settings away from their default that a reviewer is not shown."""
+    shown: Final = _params_for_role(params, _SHOWN_PARAMS_TO_REVIEWER).keys() | _APPROVED_UNSEEN
+    return frozenset(
+        name
         for name, value in params.items()
-        if value is not None
+        if name not in shown and value is not None and value != _DEFAULTS.get(name)
+    )
+
+
+def _params_for_role(params: Mapping[str, object], shown: frozenset[str]) -> Mapping[str, object]:
+    seen: Final = {
+        name: _shown_value(name, value) for name, value in params.items() if name in shown and value is not None
     }
-    return {name: value for name, value in seen.items() if value != _HIDDEN} if omit_hidden else seen
+    return {name: value for name, value in seen.items() if value is not None}
 
 
-def guardrail_for_role(
-    guardrail: Mapping[str, object], *, reviewing: bool = False, omit_hidden: bool = False
-) -> Mapping[str, object]:
-    """``guardrail`` without its settings. ``reviewing`` also shows where it sends requests. A hidden setting is marked
-    as such, or left out with ``omit_hidden``, for an answer whose settings are typed.
+def guardrail_for_role(guardrail: Mapping[str, object], *, reviewing: bool = False) -> Mapping[str, object]:
+    """``guardrail`` without its settings, so nothing read can be sent back in place of a stored value. ``reviewing``
+    also shows where it sends requests.
     """
     shown: Final = _SHOWN_PARAMS_TO_REVIEWER if reviewing else _SHOWN_PARAMS
     info: Final = as_fields(guardrail.get("guardrail_info"))
     return {
         **{name: guardrail.get(name) for name in ("guardrail_id", "guardrail_name", "created_at", "updated_at")},
-        "litellm_params": _params_for_role(as_fields(guardrail.get("litellm_params")), shown, omit_hidden=omit_hidden),
+        "litellm_params": _params_for_role(as_fields(guardrail.get("litellm_params")), shown),
         "guardrail_info": {name: value for name, value in info.items() if name in _SHOWN_INFO},
     }

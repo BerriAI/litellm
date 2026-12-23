@@ -10,20 +10,12 @@ import yaml
 from integration._support.client import Gateway
 from integration._support.database import read_rows
 from integration._support.mcp import ARTIFACTS_SERVER_ID, forget_mcp
-from integration._support.process import OwnedState, owned_proxy
+from integration._support.process import owned_proxy
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
 INSTALL: Final = "/v1/mcp/server/install"
 GITHUB_URL: Final = "https://api.githubcopilot.com/mcp/"
-CATALOG_ON: Final = {"LITELLM_ENABLE_MCP_CATALOG": "true"}
-
-
-@pytest.fixture(scope="module")
-def gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
-    directory: Final = tmp_path_factory.mktemp("catalog")
-    with owned_proxy(session_gateway, directory, CATALOG_ON, state=OwnedState.SHARED_WITH_WORKER) as owned:
-        yield owned
 
 
 def _install(gateway: Gateway, body: Mapping[str, object], key: str | None = None) -> httpx.Response:
@@ -233,7 +225,7 @@ def test_servers_in_the_config_file_count_as_existing(gateway: Gateway, tmp_path
             }
         )
     )
-    with owned_proxy(gateway, tmp_path, CATALOG_ON, config=path) as candidate:
+    with owned_proxy(gateway, tmp_path, {}, config=path) as candidate:
         body: Final = _install(candidate, {"servers": ["linear", "github", "sentry"]}).json()
         assert [entry["name"] for entry in body["imported"]] == ["sentry"]
         assert [entry["name"] for entry in body["skipped"]] == ["linear", "github"]

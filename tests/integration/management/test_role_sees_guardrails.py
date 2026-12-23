@@ -123,9 +123,6 @@ def test_guardrail_read_shows_another_teams_guardrail_without_its_settings(
     assert one[1]["litellm_params"] == {
         "guardrail": "generic_guardrail_api",
         "mode": "pre_call",
-        "api_base": "[hidden]",
-        "api_key": "[hidden]",
-        "headers": "[hidden]",
     }
     assert one[1]["guardrail_info"] == {"description": f"about {name}", "team_guardrail": True}
     assert details[1]["litellm_params"] == one[1]["litellm_params"]
@@ -167,8 +164,8 @@ def test_a_reviewer_who_reads_sees_the_address_until_the_submission_is_decided(
     _give(scenario, user_id, "guardrail.read", "guardrail.approve")
 
     waiting: Final = second.request("GET", f"/guardrails/submissions/{guardrail_id}", key=key).json()
-    assert waiting["litellm_params"]["api_base"] == f"https://example.com/{secret}?[hidden]"
-    assert waiting["litellm_params"]["headers"] == "[hidden]"
+    assert "api_base" not in waiting["litellm_params"]
+    assert "headers" not in waiting["litellm_params"]
     assert f"{secret}-key" not in str(waiting)
 
     decided: Final = first.request("POST", f"/guardrails/submissions/{guardrail_id}/reject")

@@ -101,7 +101,12 @@ from litellm.types.utils import (
 from litellm.types.utils import GenericStreamingChunk as GChunk
 
 from ..exceptions import OpenAIError, Timeout
-from .core_helpers import map_finish_reason, process_response_headers, upstream_non_openai_attributes
+from .core_helpers import (
+    finish_reason_cuts_generation_short,
+    map_finish_reason,
+    process_response_headers,
+    upstream_non_openai_attributes,
+)
 from .exception_mapping_utils import exception_type, with_deployment_api_base
 from .llm_response_utils.get_api_base import get_api_base
 from .rules import Rules
@@ -270,6 +275,7 @@ def _keep_single_upstream_choice_extras(
 
 
 _NO_UPSTREAM_CHOICE_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+_PROVIDER_SPECIFIC_FIELDS: Final = TypeAdapter(dict[str, object])
 _CLOSING_CHOICE_INDEX: Final = 0
 _CLOSING_ONLY_FINISH_FIELDS: Final = frozenset(STREAM_FINISH_CHOICE_FIELDS) - frozenset(VLLM_FINISH_CHOICE_FIELDS)
 _NO_CHOICE_FIELDS_BY_INDEX: Final[Mapping[int, Mapping[str, object]]] = MappingProxyType({})
@@ -421,6 +427,16 @@ def _non_null_upstream_choice_fields(upstream_chunk: object, fields: Sequence[st
     return MappingProxyType(
         {field: upstream_extras[field] for field in fields if upstream_extras.get(field) is not None}
     )
+
+
+def _provider_specific_fields_sent(choice: StreamingChoices) -> Mapping[str, object] | None:
+    sent: Final[object] = getattr(choice, "provider_specific_fields", None)
+    if not sent:
+        return {}
+    try:
+        return _PROVIDER_SPECIFIC_FIELDS.validate_python(sent)
+    except ValidationError:
+        return None
 
 
 def _apply_choice_fields(choice: StreamingChoices, fields: Mapping[str, object]) -> None:
@@ -2829,13 +2845,23 @@ class CustomStreamWrapper:
             or self.received_finish_reasons.get(model_response.choices[0].index)
             or self.intermittent_finish_reason
         )
-        model_response.choices[0].finish_reason = self._normalize_tool_call_finish_reason(
-            _finish_reason or "stop"
-            if self._is_registered_custom_provider()
-            else map_finish_reason(_finish_reason or "stop"),
-            model_response.choices[0].index,
+        sent_finish_reason: Final = _finish_reason or "stop"
+        keeps_sent_finish_reason: Final = self._is_registered_custom_provider()
+        mapped_finish_reason: Final = (
+            sent_finish_reason if keeps_sent_finish_reason else map_finish_reason(sent_finish_reason)
+        )
+        model_response.choices[0].finish_reason = (
+            mapped_finish_reason
+            if not keeps_sent_finish_reason and finish_reason_cuts_generation_short(sent_finish_reason)
+            else self._normalize_tool_call_finish_reason(mapped_finish_reason, model_response.choices[0].index)
         )
         self._apply_finish_choice_fields(model_response.choices[0])
+        sent_provider_fields: Final = _provider_specific_fields_sent(model_response.choices[0])
+        if sent_finish_reason != mapped_finish_reason and sent_provider_fields is not None:
+            _apply_choice_fields(
+                model_response.choices[0],
+                {"provider_specific_fields": {**sent_provider_fields, "native_finish_reason": sent_finish_reason}},
+            )
         close_tag: Final = self._close_open_think_block()
         if close_tag is not None:
             model_response.choices[0].delta.content = close_tag

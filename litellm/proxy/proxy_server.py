@@ -146,6 +146,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     kimi_k3_template_tokens,
     kimi_k3_tokens,
 )
+from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment
 from litellm.proxy._types import (
     UI_TEAM_ID,
     AwsErrorTypeProxyException,
@@ -547,6 +548,7 @@ from litellm.proxy.auth.model_checks import (
     OtherDeploymentsBill,
     RoutedElsewhere,
     deployment_model_info,
+    enrich_model_info_rows,
     expand_wildcard_deployments_for_model_info,
     get_all_fallbacks,
     get_complete_model_list,
@@ -11114,7 +11116,7 @@ async def async_data_generator(
 
         if error_state is not None:
             stream_completed = True
-            if isinstance(e, ModifyResponseException) and not error_state.started:
+            if isinstance(e, ModifyResponseException) and replacement is None and not error_state.started:
                 for block_chunk in OpenAIResponsesHandler().build_block_sse_chunks(e):
                     yield block_chunk.decode()
                 return
@@ -15021,7 +15023,7 @@ def _get_provider_token_counter(
 ) -> tuple[BaseTokenCounter | None, str | None, str | None]:
     """
     Auto-route to the correct provider's token counter based on model/deployment.
-    Uses the existing get_provider_model_info infrastructure with switch-case pattern.
+    Uses ProviderConfigManager.get_provider_token_counter_model_info with switch-case pattern.
     """
     if deployment is None:
         return None
@@ -15041,7 +15043,7 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using existing get_provider_model_info
+        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -15051,7 +15053,7 @@ def _get_provider_token_counter(
         if llm_provider_enum == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
             return anthropic_google_cloud_token_counter(), model, custom_llm_provider
         if llm_provider_enum not in _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO:
-            provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
+            provider_model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(
                 model=full_model, provider=llm_provider_enum
             )
             if provider_model_info is not None:
@@ -15290,6 +15292,7 @@ async def _provider_token_count(
     added_framing: int = 0,
     forwards_request_fields: bool = False,
     estimates_on_any_failure: bool = False,
+    falls_back_to_estimate: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -15322,12 +15325,16 @@ async def _provider_token_count(
         "If that region is not enabled for the AWS account, enable it or set token_count_model in model_info"
     )
     failure: Final = counted if region_hint is None else counted.with_hint(region_hint)
-    framing_can_stand_in: Final = (count_model is None or not count_model.configured) and (
+    count_model_unconfigured: Final = count_model is None or not count_model.configured
+    framing_can_stand_in: Final = count_model_unconfigured and (
         failure.cannot_count_model
         or (estimates_on_any_failure and not failure.rejected_before_provider_call)
         or (pinned_count_model is not None and failure.denied_in_region)
     )
-    if not (framing_can_stand_in and settings.frames_counts and local_estimate_allowed):
+    estimate_stands_in: Final = local_estimate_allowed and (
+        (framing_can_stand_in and settings.frames_counts) or falls_back_to_estimate
+    )
+    if not estimate_stands_in:
         raise failure.to_proxy_exception()
     if pinned_count_model is not None:
         verbose_proxy_logger.warning(
@@ -16447,6 +16454,7 @@ async def _count_request_tokens(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,
         deployment_region=partial(_deployment_aws_region, deployment_view),
+        counts_in_deployment_region=is_bedrock_mantle_deployment(deployment_view.get("litellm_params", {})),
     )
 
     # Try provider-specific token counting first - only for non-direct requests (from provider endpoints)
@@ -16662,6 +16670,7 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
+            falls_back_to_estimate=is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
     if isinstance(ladder, TokenCountResponse):
@@ -17860,9 +17869,15 @@ def _sort_models(
             input_cost: Final = model_info.get("input_cost_per_token", 0) or 0
             output_cost: Final = model_info.get("output_cost_per_token", 0) or 0
             token_cost: Final = sum_of(input_cost, output_cost)
-            per_second_cost: Final = sum_of(
-                model_info.get("input_cost_per_second", 0) or 0,
-                model_info.get("output_cost_per_second", 0) or 0,
+            output_per_second: Final = model_info.get("output_cost_per_second", 0) or 0
+            shows_only_output_rate: Final = output_per_second and model_info.get("mode") in (
+                None,
+                "audio_transcription",
+            )
+            per_second_cost: Final = (
+                output_per_second
+                if shows_only_output_rate
+                else sum_of(model_info.get("input_cost_per_second", 0) or 0, output_per_second)
             )
             # Token-priced models sort ahead of per-second-priced ones, and unpriced models stay last in both orders
             if token_cost:
@@ -18436,12 +18451,14 @@ async def model_info_v2(
 
     # Fill in model info based on config.yaml and litellm model_prices_and_context_window.json
     # This must happen before teamId filtering so that direct_access and access_via_team_ids are populated
-    for i, _model in enumerate(all_models):
-        all_models[i] = _enrich_model_info_with_litellm_data(
-            model=_model,
+    all_models = await enrich_model_info_rows(
+        all_models,
+        partial(
+            _enrich_model_info_with_litellm_data,
             debug=debug if debug is not None else False,
             llm_router=llm_router,
-        )
+        ),
+    )
 
     # Apply teamId filter if provided
     if teamId is not None and teamId.strip():
@@ -19209,11 +19226,10 @@ async def model_info_v1(
                 status_code=400,
                 detail={"error": f"Model id = {litellm_model_id} not found on litellm proxy"},
             )
-        _deployment_info_dict = _get_proxy_model_info(
-            model=deployment_info.model_dump(exclude_none=True),
-            caller_aliases=await request_caller_aliases(user_api_key_dict),
+        single_model_list: list[dict] = await enrich_model_info_rows(
+            (deployment_info.model_dump(exclude_none=True),),
+            partial(_get_proxy_model_info, caller_aliases=await request_caller_aliases(user_api_key_dict)),
         )
-        single_model_list: list[dict] = [_deployment_info_dict]
         if prisma_client is not None:
             single_model_list = await _populate_team_access_on_models(
                 user_api_key_dict=user_api_key_dict,
@@ -19290,12 +19306,7 @@ async def model_info_v1(
         all_models = _filter_models_to_user_accessible(all_models)
 
     caller_aliases: Final = await request_caller_aliases(user_api_key_dict)
-    all_models = [
-        _translate_model_name_for_response(
-            _enrich_model_info_with_litellm_data(model=model, llm_router=llm_router, caller_aliases=caller_aliases)
-        )
-        for model in all_models
-    ]
+    all_models = await enrich_model_info_rows(all_models, partial(_get_proxy_model_info, caller_aliases=caller_aliases))
 
     if teamId is not None and teamId.strip():
         all_models = await _filter_models_by_team_id(
@@ -23371,7 +23382,7 @@ async def get_routes():
 
     routes: Final = []
     for route in app.routes:
-        if isinstance(route, SwitchedRoute):
+        if isinstance(route, SwitchedRoute) and not route.listed:
             continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:

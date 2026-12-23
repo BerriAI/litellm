@@ -24,6 +24,7 @@ from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence, Set
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -224,7 +225,6 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server.audit import audit_mcp_server, audit_mcp_toolset_change
-    from litellm.proxy.mcp_server.catalog_flag import CatalogGatedRoute, mcp_catalog_enabled
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -296,6 +296,12 @@ if MCP_AVAILABLE:
         ResolvedMCPServer,
         authorize_mcp_server,
         resolve_mcp_server,
+    )
+    from litellm.proxy.mcp_server.tool_call_logs import (
+        ServerSpellings,
+        ToolCallFilters,
+        ToolCallPage,
+        read_tool_calls,
     )
     from litellm.proxy.mcp_server.ui_session_utils import (
         admitted_user_context,
@@ -2082,6 +2088,49 @@ if MCP_AVAILABLE:
         redacted: Final = _redact_mcp_credentials(server.model_copy(update=health))
         return _shown_to(redacted, caller, by_role=True, today=False)
 
+    @role_route(Permission.MCP_LOGS_READ)
+    @management_endpoint_wrapper
+    async def fetch_mcp_tool_calls(
+        filters: Annotated[ToolCallFilters, Query()],
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> ToolCallPage:
+        if _is_restricted_virtual_key_request(user_api_key_dict):
+            raise HTTPException(status_code=403, detail={"error": "Restricted keys cannot read MCP tool calls."})
+        if not (user_api_key_has_admin_view(user_api_key_dict) or may(user_api_key_dict, Permission.MCP_LOGS_READ)):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "You do not have permission to view MCP tool calls."},
+            )
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        from litellm.proxy.utils import query_raw_within_statement_timeout
+
+        asked: Final = filters.server
+        named: Final = (
+            global_mcp_server_manager.get_mcp_server_by_id(asked)
+            or global_mcp_server_manager.get_mcp_server_by_name(asked)
+            if asked
+            else None
+        )
+        return await read_tool_calls(
+            filters,
+            partial(query_raw_within_statement_timeout, prisma_client, what="Reading tool calls"),
+            ServerSpellings(named.server_id, named.name, named.server_name) if named else ServerSpellings(),
+            tuple(
+                chain.from_iterable(
+                    (server.url, server.spec_path) for server in global_mcp_server_manager.get_registry().values()
+                )
+            ),
+        )
+
+    router.add_api_route(
+        "/logs",
+        fetch_mcp_tool_calls,
+        methods=["GET"],
+        description="Everyone's MCP tool calls, newest first, without arguments or results",
+        dependencies=[Depends(user_api_key_auth)],
+        route_class_override=RolesGatedRoute,
+    )
+
     @role_route(Permission.MCP_SERVER_READ)
     @catalog_operation(lambda: global_mcp_server_manager)
     @management_endpoint_wrapper
@@ -2418,6 +2467,13 @@ if MCP_AVAILABLE:
             ),
         )
 
+    @router.post(
+        "/server/install",
+        description="Add servers from the MCP catalog by name",
+        dependencies=(Depends(user_api_key_auth),),
+        response_model=MCPConnectorImportResponse,
+        status_code=status.HTTP_200_OK,
+    )
     @management_endpoint_wrapper
     async def install_mcp_servers(
         payload: MCPCatalogInstallRequest,
@@ -2455,17 +2511,6 @@ if MCP_AVAILABLE:
             _mcp_server_names((*stored, *configured)),
             user_api_key_dict,
         )
-
-    router.add_api_route(
-        "/server/install",
-        install_mcp_servers,
-        methods=["POST"],
-        description="Add servers from the MCP catalog by name",
-        dependencies=(Depends(user_api_key_auth),),
-        response_model=MCPConnectorImportResponse,
-        status_code=status.HTTP_200_OK,
-        route_class_override=CatalogGatedRoute,
-    )
 
     @router.post(
         "/server/oauth/session",
@@ -3839,16 +3884,14 @@ if MCP_AVAILABLE:
 
         found: Final = [server for server in in_mode if matches(server)]
         return {
-            "servers": [{**server, "one_click": one_click_refusal(server) is None} for server in found]
-            if mcp_catalog_enabled()
-            else found,
+            "servers": [{**server, "one_click": one_click_refusal(server) is None} for server in found],
             "categories": sorted({server["category"] for server in in_mode}),
             **(
                 {
                     "oauth_callback_url": f"{get_request_base_url(request)}/callback",
                     "proxy_base_url_configured": configured_proxy_base_url() is not None,
                 }
-                if mcp_catalog_enabled() and user_api_key_has_admin_view(user_api_key_dict)
+                if user_api_key_has_admin_view(user_api_key_dict)
                 else {}
             ),
         }
