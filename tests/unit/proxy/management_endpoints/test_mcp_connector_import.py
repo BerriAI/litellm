@@ -326,3 +326,9 @@ class TestConvertCatalogEntries:
         assert [outcome.name for outcome in outcomes] == names
         urls: Final = {preset.get("url") for preset in self.CATALOG}
         assert {o.request.url for o in outcomes if isinstance(o, ConvertedConnector)} <= urls
+
+
+def test_install_request_keeps_each_named_access_group_once() -> None:
+    request = MCPCatalogInstallRequest(servers=("linear",), access_groups=(" eng", "eng ", "", "  ", "ops"))
+
+    assert request.access_groups == ("eng", "ops")

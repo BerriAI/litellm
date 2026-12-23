@@ -8,12 +8,14 @@ Has 4 methods:
     - async_get_cache
 """
 
+import dataclasses
 import heapq
 import json
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
 
 from pydantic import BaseModel, TypeAdapter
 
+from litellm._logging import verbose_logger
 from litellm.constants import MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
@@ -28,6 +31,69 @@ from .base_cache import BaseCache
 
 DEFAULT_MAX_SIZE_IN_MEMORY: Final = 200
 _UNTYPED_VALUE: Final = TypeAdapter(object)
+_SCALAR_BYTES: Final = 8
+_SCALAR_TYPES: Final = frozenset({bool, int, float, type(None)})
+
+
+def _as_collection(value: object) -> Collection[object] | None:
+    if isinstance(value, (list, tuple, set, frozenset, deque)):
+        return value  # pyright: ignore[reportUnknownVariableType]  # isinstance cannot name the item type
+    return None
+
+
+def _attributes(value: object) -> Mapping[str, object] | None:
+    if isinstance(value, BaseModel):
+        return {**value.__dict__, **(value.model_extra or {})}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {field.name: getattr(value, field.name) for field in dataclasses.fields(value)}
+    try:
+        return value.__dict__
+    except AttributeError:
+        return None
+
+
+def _held_values(value: object) -> Iterable[object] | None:
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return (*mapping.keys(), *mapping.values())
+    attributes: Final = _attributes(value)
+    return None if attributes is None else (*attributes.keys(), *attributes.values())
+
+
+def _leaf_bytes(value: object) -> int | None:
+    if isinstance(value, str):
+        return len(value) if value.isascii() else len(value.encode("utf-8", errors="replace"))
+    if isinstance(value, (bytes, bytearray)):
+        return len(value)
+    if isinstance(value, memoryview):
+        return value.nbytes
+    if value is None or isinstance(value, (bool, int, float)):
+        return _SCALAR_BYTES
+    return None
+
+
+def _content_bytes(value: object) -> Iterator[int]:
+    seen: Final[set[int]] = set()  # mutable-ok: ids visited in this walk, so a shared or cyclic value counts once
+    pending: Final[list[object]] = [value]  # mutable-ok: the walk's own stack, since recursion is banned in litellm
+    while pending:
+        item = pending.pop()
+        leaf_bytes = _leaf_bytes(item)
+        if leaf_bytes is not None:
+            yield leaf_bytes
+        elif id(item) not in seen:
+            seen.add(id(item))
+            collection = _as_collection(item)
+            held = _held_values(item) if collection is None else collection
+            if held is None:
+                yield sys.getsizeof(item)
+            elif collection is not None and _SCALAR_TYPES.issuperset(map(type, collection)):
+                yield _SCALAR_BYTES * len(collection)
+            else:
+                pending.extend(held)
+
+
+def content_size_kb(value: object) -> float:
+    return sum(_content_bytes(value)) / 1024
 
 
 class InMemoryCache(BaseCache):
@@ -38,6 +104,7 @@ class InMemoryCache(BaseCache):
         | None = 600,  # default ttl is 10 minutes. At maximum litellm rate limiting logic requires objects to be in memory for 1 minute
         max_size_per_item: int | None = 1024,  # 1MB = 1024KB
         clock: Callable[[], float] | None = None,
+        size_kb: Callable[[object], float] | None = None,
     ):
         """
         max_size_in_memory [int]: Maximum number of items in cache. done to prevent memory leaks. Use 200 items as a default
@@ -55,6 +122,11 @@ class InMemoryCache(BaseCache):
         self._increment_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._clock = clock if clock is not None else lambda: time.time()
+        self._size_kb = size_kb
+
+    @classmethod
+    def for_responses(cls) -> "InMemoryCache":
+        return cls(max_size_per_item=MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB, size_kb=content_size_kb)
 
     def check_value_size(self, value: object):
         """
@@ -62,6 +134,9 @@ class InMemoryCache(BaseCache):
         Returns True if value size is acceptable, False otherwise
         """
         try:
+            if self._size_kb is not None:
+                return self._size_kb(value) <= self.max_size_per_item
+
             # Fast path for common primitive types that are typically small
             if (
                 isinstance(value, (bool, int, float, str))
@@ -189,11 +264,20 @@ class InMemoryCache(BaseCache):
         with self._write_lock:
             if kwargs.get("preserve_newer_response") is True and self._has_newer_response(key, value):
                 return
+            fits: Final = self.check_value_size(_UNTYPED_VALUE.validate_python(value))
+            if not fits and self._size_kb is not None:
+                verbose_logger.debug(
+                    "InMemoryCache: not storing key=%s, its value is over the %s KB per-item limit",
+                    key,
+                    self.max_size_per_item,
+                )
+                self._remove_key(key)
+                return
             # Always prune expired/outdated heap roots before inserting.
             # This keeps expiration_heap bounded even when the live cache stays
             # below max_size_in_memory and keys are reinserted after TTL expiry.
             self.evict_cache(incoming_key=key)
-            if not self.check_value_size(_UNTYPED_VALUE.validate_python(value)):
+            if not fits:
                 return
 
             self.cache_dict[key] = value

@@ -81,6 +81,7 @@ from litellm.proxy.management_helpers.audit_logs import (
     is_audit_logging_enabled,
 )
 from litellm.proxy.mcp_server.role_view import server_shown, servers_shown
+from litellm.proxy.mcp_server.role_writes import prepare_role_edit
 from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_DESCRIPTION,
     LITELLM_MCP_SERVER_NAME,
@@ -230,6 +231,7 @@ if MCP_AVAILABLE:
         McpInvalidIdentityBinding,
         McpServerWriteFailure,
         approve_mcp_server,
+        changed_meanwhile,
         create_draft_mcp_server,
         create_mcp_server_if_identifier_free,
         credential_satisfies_binding,
@@ -282,11 +284,13 @@ if MCP_AVAILABLE:
     )
     from litellm.proxy.mcp_server.oauth_utils import (
         ADMIN_CONFIGURED_OAUTH_URL_FIELDS,
+        configured_proxy_base_url,
         stamp_admin_oauth_url_trust,
         strip_admin_oauth_url_trust,
     )
     from litellm.proxy.mcp_server.server_resolution import (
         MCPServerTargetCatalog,
+        ResolvedMCPServer,
         authorize_mcp_server,
         resolve_mcp_server,
     )
@@ -2000,6 +2004,64 @@ if MCP_AVAILABLE:
             verbose_proxy_logger.debug("Error performing health check on server %s: %s", server_id, e)
             return {"status": "unknown", "last_health_check": datetime.now(), "health_check_error": str(e)}
 
+    def _seen_by_role(server: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth) -> bool:
+        return (
+            Permission.MCP_SERVER_READ in held(caller)
+            and server.approval_status in (None, MCPApprovalStatus.active, "approved")
+            and global_mcp_server_manager.get_mcp_server_by_id(server.server_id) is not None
+        )
+
+    async def _authorize_view(
+        resolved: ResolvedMCPServer | None, caller: UserAPIKeyAuth, server_id: str
+    ) -> ResolvedMCPServer:
+        """403 or 404 unless the caller sees this server without roles."""
+        return await authorize_mcp_server(
+            resolved,
+            caller,
+            manager=global_mcp_server_manager,
+            is_admin_view=user_api_key_has_admin_view(caller),
+            not_found_detail={"error": f"MCP Server with id {server_id} not found"},
+            forbidden_detail={
+                "error": (
+                    f"User does not have permission to view mcp server with id {server_id}. "
+                    "You can only view mcp servers that you have access to."
+                )
+            },
+            non_admin_missing="not_found",
+            allow_catalog_view=(
+                _get_user_mcp_management_mode() == "view_all"
+                and not _is_restricted_virtual_key_request(caller)
+                and resolved is not None
+                and resolved.table.approval_status in (None, MCPApprovalStatus.active, "approved")
+                and global_mcp_server_manager.get_mcp_server_by_id(resolved.table.server_id) is not None
+            ),
+        )
+
+    def _shown_to(
+        redacted: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth, *, by_role: bool, today: bool
+    ) -> LiteLLM_MCPServerTable:
+        """What a GET answers a caller who is not a proxy admin. ``today``: they see the server without roles."""
+        if not today:
+            return server_shown(redacted, held(caller))
+        todays: Final = _sanitize_mcp_server_for_non_admin(redacted)
+        return server_shown(redacted, held(caller), today=todays) if by_role else todays
+
+    async def _info_read(server: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth) -> Mapping[str, object]:
+        """The ``mcp_info`` a GET of this saved server answers this caller with."""
+        # GET loads the servers this worker has not seen yet; a save has to judge the same view.
+        async with global_mcp_server_manager.catalog.operation():
+            by_role: Final = _seen_by_role(server, caller)
+            try:
+                await _authorize_view(
+                    ResolvedMCPServer(table=server, runtime=None, source="db"), caller, server.server_id
+                )
+                today = True  # rebind-ok: one outcome per branch
+            except HTTPException:
+                if not by_role:
+                    return {}
+                today = False  # rebind-ok: one outcome per branch
+            return _shown_to(_redact_mcp_credentials(server), caller, by_role=by_role, today=today).mcp_info or {}
+
     async def _server_seen_by_role(
         server: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth, include_reachability: bool
     ) -> LiteLLM_MCPServerTable:
@@ -2010,7 +2072,8 @@ if MCP_AVAILABLE:
             if Permission.MCP_SERVER_HEALTH_RUN in granted
             else {"status": "unknown", "last_health_check": None, "health_check_error": None}
         )
-        return server_shown(_redact_mcp_credentials(server.model_copy(update=health)), granted)
+        redacted: Final = _redact_mcp_credentials(server.model_copy(update=health))
+        return _shown_to(redacted, caller, by_role=True, today=False)
 
     @role_route(Permission.MCP_SERVER_READ)
     @catalog_operation(lambda: global_mcp_server_manager)
@@ -2088,7 +2151,6 @@ if MCP_AVAILABLE:
         from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 
         client_ip: Final = IPAddressUtils.get_mcp_client_ip(request)
-        is_admin_view: Final = user_api_key_has_admin_view(user_api_key_dict)
         is_restricted_virtual_key: Final = _is_restricted_virtual_key_request(user_api_key_dict)
         resolved: Final = await resolve_mcp_server(
             server_id,
@@ -2098,34 +2160,9 @@ if MCP_AVAILABLE:
             name_client_ip=client_ip,
             match_name=True,
         )
-        seen_by_role: Final = (
-            Permission.MCP_SERVER_READ in held(user_api_key_dict)
-            and resolved is not None
-            and resolved.table.approval_status in (None, MCPApprovalStatus.active, "approved")
-            and global_mcp_server_manager.get_mcp_server_by_id(resolved.table.server_id) is not None
-        )
+        seen_by_role: Final = resolved is not None and _seen_by_role(resolved.table, user_api_key_dict)
         try:
-            authorized: Final = await authorize_mcp_server(
-                resolved,
-                user_api_key_dict,
-                manager=global_mcp_server_manager,
-                is_admin_view=is_admin_view,
-                not_found_detail={"error": f"MCP Server with id {server_id} not found"},
-                forbidden_detail={
-                    "error": (
-                        f"User does not have permission to view mcp server with id {server_id}. "
-                        "You can only view mcp servers that you have access to."
-                    )
-                },
-                non_admin_missing="not_found",
-                allow_catalog_view=(
-                    _get_user_mcp_management_mode() == "view_all"
-                    and not is_restricted_virtual_key
-                    and resolved is not None
-                    and resolved.table.approval_status in (None, MCPApprovalStatus.active, "approved")
-                    and global_mcp_server_manager.get_mcp_server_by_id(resolved.table.server_id) is not None
-                ),
-            )
+            authorized: Final = await _authorize_view(resolved, user_api_key_dict, server_id)
         except HTTPException:
             if not seen_by_role or resolved is None:
                 raise
@@ -2146,8 +2183,7 @@ if MCP_AVAILABLE:
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
         # goes through the non-admin sanitizer
         if not _user_is_full_admin(user_api_key_dict):
-            todays: Final = _sanitize_mcp_server_for_non_admin(redacted)
-            return server_shown(redacted, held(user_api_key_dict), today=todays) if seen_by_role else todays
+            return _shown_to(redacted, user_api_key_dict, by_role=seen_by_role, today=True)
         return redacted
 
     @router.post(
@@ -3471,6 +3507,7 @@ if MCP_AVAILABLE:
         status_code=status.HTTP_202_ACCEPTED,
     )
     @management_endpoint_wrapper
+    @role_route(Permission.MCP_SERVER_LIMITS_UPDATE, Permission.MCP_SERVER_METADATA_UPDATE)
     async def edit_mcp_server(
         payload: UpdateMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -3501,7 +3538,14 @@ if MCP_AVAILABLE:
         validate_and_normalize_mcp_server_payload(payload)
 
         # Authz - restrict only admins to delete mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        by_role: Final = await prepare_role_edit(
+            prisma_client,
+            payload,
+            frozenset(payload_fields_set),
+            user_api_key_dict,
+            lambda server: _info_read(server, user_api_key_dict),
+        )
+        if by_role is None and LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
@@ -3510,6 +3554,9 @@ if MCP_AVAILABLE:
                     )
                 },
             )
+        if by_role is not None and not by_role.writes:
+            return _answer_after_write(by_role.stored, user_api_key_dict)
+        payload = payload if by_role is None else by_role.payload  # rebind-ok: the rest of the save sees it
 
         from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
 
@@ -3525,7 +3572,7 @@ if MCP_AVAILABLE:
         # Protocol or transport edits require this read; other edits may continue on read failure
         # while skipping the best-effort stale-token purge.
         try:
-            old_server_record = await get_mcp_server(prisma_client, payload.server_id)
+            old_server_record = by_role.stored if by_role else await get_mcp_server(prisma_client, payload.server_id)
             old_server_record_read_failed = False
         except Exception as exc:  # noqa: BLE001 - advisory read; invalidation is best-effort end-to-end
             verbose_logger.warning(
@@ -3594,13 +3641,17 @@ if MCP_AVAILABLE:
             payload,
             touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
-            stamp_oauth_urls=url_fields_updated or "mcp_info" in payload_fields_set,
+            stamp_oauth_urls=by_role is None and (url_fields_updated or "mcp_info" in payload_fields_set),
+            expected_updated_at=by_role.stored.updated_at if by_role else None,
+            check=by_role.check if by_role else None,
             audit=audit_mcp_server("updated", user_api_key_dict, litellm_changed_by),
         )
 
         if isinstance(mcp_server_record_updated, McpServerWriteFailure):
             raise_mcp_write_failure(mcp_server_record_updated)
 
+        if mcp_server_record_updated is None and by_role is not None:
+            raise changed_meanwhile()
         if mcp_server_record_updated is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -3636,7 +3687,11 @@ if MCP_AVAILABLE:
                     exc,
                 )
 
-        return _redact_mcp_credentials(mcp_server_record_updated)
+        return _answer_after_write(mcp_server_record_updated, user_api_key_dict)
+
+    def _answer_after_write(record: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth) -> LiteLLM_MCPServerTable:
+        redacted: Final = _redact_mcp_credentials(record)
+        return redacted if caller.user_role == LitellmUserRoles.PROXY_ADMIN else server_shown(redacted, held(caller))
 
     @router.post(
         "/make_public",
@@ -3722,6 +3777,7 @@ if MCP_AVAILABLE:
         dependencies=[Depends(user_api_key_auth)],
     )
     async def discover_mcp_servers(
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
         query: str | None = Query(None, description="Search filter for server names and descriptions"),
         category: str | None = Query(None, description="Filter by category"),
         deployment_mode: Literal["remote", "self_hosted"] | None = Query(
@@ -3752,6 +3808,11 @@ if MCP_AVAILABLE:
             if mcp_catalog_enabled()
             else found,
             "categories": sorted({server["category"] for server in in_mode}),
+            **(
+                {"proxy_base_url_configured": configured_proxy_base_url() is not None}
+                if mcp_catalog_enabled() and user_api_key_has_admin_view(user_api_key_dict)
+                else {}
+            ),
         }
 
     # --- OpenAPI Registry ---

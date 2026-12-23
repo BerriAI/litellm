@@ -54,6 +54,35 @@ from tests.unit.proxy.rust_auth_stores import FakeAuditLogStore, FakeUserStore, 
 OAUTH_TEST_ORIGIN: Final = "https://93.184.216.34"
 
 
+@pytest.mark.parametrize(("base_url", "configured"), [("https://gateway.example.com", True), (None, False)])
+def test_discovery_says_whether_the_proxy_knows_its_own_url(
+    monkeypatch: pytest.MonkeyPatch, base_url: str | None, configured: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
+    if base_url is None:
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("PROXY_BASE_URL", base_url)
+    assert _discover_as(LitellmUserRoles.PROXY_ADMIN)["proxy_base_url_configured"] is configured
+    assert _discover_as(LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)["proxy_base_url_configured"] is configured
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY])
+def test_discovery_keeps_the_setup_fields_from_other_users(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_CATALOG", "true")
+    assert set(_discover_as(role)) == {"servers", "categories"}
+
+
+def _discover_as(role: LitellmUserRoles) -> dict[str, object]:
+    app: Final = FastAPI()
+    app.include_router(mgmt_endpoints.router)
+    app.dependency_overrides[mgmt_endpoints.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=role)
+    with TestClient(app) as client:
+        return client.get("/v1/mcp/discover").json()
+
+
 def generate_mock_mcp_server_db_record(
     server_id: Optional[str] = None,
     alias: str = "Test DB Server",
