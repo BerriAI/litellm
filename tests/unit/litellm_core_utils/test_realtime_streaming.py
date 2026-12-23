@@ -214,6 +214,24 @@ async def test_backend_to_client_send_text_receives_str_not_bytes():
 
 
 @pytest.mark.asyncio
+async def test_backend_frames_the_relay_leaves_unchanged_reach_the_client_exactly_as_the_backend_sent_them():
+    audio_delta: Final = '{"type":"response.output_audio.delta","response_id":"resp_1","delta":"AAAA"}'
+    response_done: Final = '{"type":"response.done","response":{"id":"resp_1","usage":{"total_tokens":7}}}'
+    client_ws = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=[audio_delta, response_done, ConnectionClosed(None, None)])
+    logging_obj: Final = _mock_logging()
+    logging_obj.dispatch_success_handlers = AsyncMock()
+    streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [call.args[0] for call in client_ws.send_text.call_args_list] == [audio_delta, response_done]
+    assert [message["response"]["usage"] for message in streaming.messages] == [{"total_tokens": 7}]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("provider_config", "logged_as_error"),
     [(None, True), (ElevenLabsDialogueConfig(), False)],

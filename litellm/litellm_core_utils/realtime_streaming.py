@@ -784,10 +784,14 @@ class RealTimeStreaming:
             return
         self.messages.append(typed_obj)
 
-    def _collect_user_input_from_client_event(self, message: str | dict) -> None:
+    def _collect_user_input_from_client_event(
+        self, message: str | dict, event: Mapping[str, object] | None = None
+    ) -> None:
         """Extract user text content from client WebSocket events for spend logging."""
         try:
-            if isinstance(message, str):
+            if event is not None:
+                msg_obj = event
+            elif isinstance(message, str):
                 msg_obj = _DECODED_JSON.validate_python(json.loads(message))
             elif isinstance(message, dict):
                 msg_obj = message
@@ -920,10 +924,10 @@ class RealTimeStreaming:
         except (AttributeError, TypeError):
             pass
 
-    def store_input(self, message: str | dict):
-        """Store input message"""
+    def store_input(self, message: str | dict, event: Mapping[str, object] | None = None):
+        """Store input message. ``event`` is ``message`` already decoded, when the caller has it."""
         self.input_message = message if isinstance(message, dict) else {}
-        self._collect_user_input_from_client_event(message)
+        self._collect_user_input_from_client_event(message, event)
         if self.logging_obj:
             self.logging_obj.pre_call(input=message, api_key="")
 
@@ -2366,7 +2370,12 @@ class RealTimeStreaming:
                 await self._charge_finished_turn(event)
 
                 if not self._client_wants_beta:
-                    await self.websocket.send_text(json.dumps(self._without_refused_turn_output(event)))
+                    outgoing = self._without_refused_turn_output(event)
+                    await self.websocket.send_text(
+                        raw_response
+                        if outgoing is event and self._event_normalizer is None
+                        else json.dumps(outgoing)
+                    )
                     continue
 
                 translated = self._translate_event_to_beta(event)
@@ -2823,8 +2832,10 @@ class RealTimeStreaming:
                 guardrail_turn_detection_injected = False
                 msg_type: object = None
                 starts_response = False
+                decoded = False
                 try:
                     client_event = _decode_json_object(message)
+                    decoded = True
                     msg_type = client_event.get("type")
                     starts_response = self._client_event_starts_response(client_event)
                     if msg_type == "conversation.item.create":
@@ -2981,7 +2992,7 @@ class RealTimeStreaming:
                 # Log after any in-place modifications (GA remap, guardrail
                 # turn_detection injection) so audit logs reflect what we
                 # actually forward to the backend.
-                self.store_input(message=message)
+                self.store_input(message=message, event=client_event if decoded else None)
 
                 if self._holds_client_content(msg_type, message):
                     self._hold_client_content(message)
