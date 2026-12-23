@@ -4792,10 +4792,18 @@ async def test_list_team_v1_org_admin_own_query_keeps_memberships_in_other_orgs(
         team("unrelated_team_in_org_B", "org_B", "other_user"),
     ]
 
+    rows_read = []
+
     async def find_many(where=None, **kwargs):
-        if where is None:
-            return all_teams
-        return [t for t in all_teams if t.organization_id in where["organization_id"]["in"]]
+        filters = where or {}
+        rows = all_teams
+        if "organization_id" in filters:
+            rows = [t for t in rows if t.organization_id in filters["organization_id"]["in"]]
+        if "members_with_roles" in filters:
+            (member,) = json.loads(filters["members_with_roles"]["array_contains"])
+            rows = [t for t in rows if any(member.items() <= m.items() for m in t.members_with_roles)]
+        rows_read.append(len(rows))
+        return rows
 
     prisma_client = MagicMock()
     prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=find_many)
@@ -4813,6 +4821,8 @@ async def test_list_team_v1_org_admin_own_query_keeps_memberships_in_other_orgs(
     assert await list_teams("org_admin_user") == ["team_in_org_A", "team_in_org_B"]
     assert await list_teams(None) == ["team_in_org_A", "other_team_in_org_A"]
     assert await list_teams("other_user") == ["other_team_in_org_A"]
+    assert await list_teams("absent") == []
+    assert rows_read == [2, 2, 1, 0]
 
 
 @pytest.mark.asyncio

@@ -103,3 +103,17 @@ async def test_team_list_own_query(
     assert visible == set(expected_visible), (
         f"{actor.value}: expected {sorted(expected_visible)}, " f"got {sorted(visible)}"
     )
+
+
+async def test_team_list_filters_by_exact_roster_user_id(gateway, scenario):
+    team_id = scenario.team()
+    user_id = scenario.member(team_id)
+    scenario.member(scenario.team())
+
+    response = gateway.request("GET", "/team/list", params={"user_id": user_id})
+    assert response.status_code == 200, response.text
+    assert [team["team_id"] for team in response.json()] == [team_id]
+
+    missing = gateway.request("GET", "/team/list", params={"user_id": user_id[:-1]})
+    assert missing.status_code == 200, missing.text
+    assert missing.json() == []
