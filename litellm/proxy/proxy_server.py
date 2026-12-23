@@ -146,6 +146,7 @@ from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     kimi_k3_template_tokens,
     kimi_k3_tokens,
 )
+from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment
 from litellm.proxy._types import (
     UI_TEAM_ID,
     AwsErrorTypeProxyException,
@@ -493,6 +494,7 @@ from litellm.messages.dispatch import messages_target
 from litellm.proxy._lazy_features import attach_lazy_features, reserve_lazy_slot
 from litellm.proxy._types import *
 from litellm.proxy.agent_endpoints.auth.agent_access_groups import CeilingResolver, resolve_agent_access_group_ceiling
+from litellm.proxy.agent_endpoints.change_request_routes import router as change_request_router
 from litellm.proxy.alerting_endpoints.alerts import router as alerts_router
 from litellm.proxy.alerting_endpoints.model_deprecation_alerts import (
     router as model_deprecation_alerts_router,
@@ -15020,7 +15022,7 @@ def _get_provider_token_counter(
 ) -> tuple[BaseTokenCounter | None, str | None, str | None]:
     """
     Auto-route to the correct provider's token counter based on model/deployment.
-    Uses the existing get_provider_model_info infrastructure with switch-case pattern.
+    Uses ProviderConfigManager.get_provider_token_counter_model_info with switch-case pattern.
     """
     if deployment is None:
         return None
@@ -15040,7 +15042,7 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using existing get_provider_model_info
+        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -15050,7 +15052,7 @@ def _get_provider_token_counter(
         if llm_provider_enum == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
             return anthropic_google_cloud_token_counter(), model, custom_llm_provider
         if llm_provider_enum not in _PROVIDERS_WITH_LISTING_ONLY_MODEL_INFO:
-            provider_model_info: Final = ProviderConfigManager.get_provider_model_info(
+            provider_model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(
                 model=full_model, provider=llm_provider_enum
             )
             if provider_model_info is not None:
@@ -15289,6 +15291,7 @@ async def _provider_token_count(
     added_framing: int = 0,
     forwards_request_fields: bool = False,
     estimates_on_any_failure: bool = False,
+    falls_back_to_estimate: bool = False,
 ) -> Union["TokenCountResponse", ProviderCountFailure, None]:
     """Count with the provider, using the token_count_model in its region when one is set.
 
@@ -15321,12 +15324,16 @@ async def _provider_token_count(
         "If that region is not enabled for the AWS account, enable it or set token_count_model in model_info"
     )
     failure: Final = counted if region_hint is None else counted.with_hint(region_hint)
-    framing_can_stand_in: Final = (count_model is None or not count_model.configured) and (
+    count_model_unconfigured: Final = count_model is None or not count_model.configured
+    framing_can_stand_in: Final = count_model_unconfigured and (
         failure.cannot_count_model
         or (estimates_on_any_failure and not failure.rejected_before_provider_call)
         or (pinned_count_model is not None and failure.denied_in_region)
     )
-    if not (framing_can_stand_in and settings.frames_counts and local_estimate_allowed):
+    estimate_stands_in: Final = local_estimate_allowed and (
+        (framing_can_stand_in and settings.frames_counts) or falls_back_to_estimate
+    )
+    if not estimate_stands_in:
         raise failure.to_proxy_exception()
     if pinned_count_model is not None:
         verbose_proxy_logger.warning(
@@ -16446,6 +16453,7 @@ async def _count_request_tokens(
         configured=deployment_view.get("model_info", {}),
         default=cost_map_row,
         deployment_region=partial(_deployment_aws_region, deployment_view),
+        counts_in_deployment_region=is_bedrock_mantle_deployment(deployment_view.get("litellm_params", {})),
     )
 
     # Try provider-specific token counting first - only for non-direct requests (from provider endpoints)
@@ -16661,6 +16669,7 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
+            falls_back_to_estimate=is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
     if isinstance(ladder, TokenCountResponse):
@@ -17859,9 +17868,15 @@ def _sort_models(
             input_cost: Final = model_info.get("input_cost_per_token", 0) or 0
             output_cost: Final = model_info.get("output_cost_per_token", 0) or 0
             token_cost: Final = sum_of(input_cost, output_cost)
-            per_second_cost: Final = sum_of(
-                model_info.get("input_cost_per_second", 0) or 0,
-                model_info.get("output_cost_per_second", 0) or 0,
+            output_per_second: Final = model_info.get("output_cost_per_second", 0) or 0
+            shows_only_output_rate: Final = output_per_second and model_info.get("mode") in (
+                None,
+                "audio_transcription",
+            )
+            per_second_cost: Final = (
+                output_per_second
+                if shows_only_output_rate
+                else sum_of(model_info.get("input_cost_per_second", 0) or 0, output_per_second)
             )
             # Token-priced models sort ahead of per-second-priced ones, and unpriced models stay last in both orders
             if token_cost:
@@ -23365,13 +23380,12 @@ async def get_routes():
     """
     Get a list of available routes in the FastAPI application.
     """
-    from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
     from litellm.proxy.common_utils.get_routes import GetRoutes
-    from litellm.proxy.management.roles.feature_flag import RolesGatedRoute
+    from litellm.proxy.common_utils.switched_route import SwitchedRoute
 
     routes: Final = []
     for route in app.routes:
-        if isinstance(route, (ChangeRequestGatedRoute, RolesGatedRoute)):
+        if isinstance(route, SwitchedRoute):
             continue
         endpoint_route = attribute_or_none(route, "endpoint")
         if endpoint_route is not None:
@@ -23438,6 +23452,7 @@ include_router(app, pass_through_router, RouteCategory.DATAPLANE_LOCAL)
 include_router(app, health_router, RouteCategory.HEALTH_PROBE)
 include_router(app, deployment_warning_router, RouteCategory.HEALTH_PROBE)
 include_router(app, key_management_router, RouteCategory.MANAGEMENT)
+include_router(app, change_request_router, RouteCategory.MANAGEMENT)
 include_router(app, internal_user_router, RouteCategory.MANAGEMENT)
 include_router(app, daily_activity_router, RouteCategory.MANAGEMENT)
 include_router(app, password_management_router, RouteCategory.MANAGEMENT)

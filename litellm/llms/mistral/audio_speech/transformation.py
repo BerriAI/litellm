@@ -188,8 +188,7 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
         }
         return request_data
 
-    def _requested_content_type(self, request: httpx.Request) -> str:
-        request_body: Final = _JSON_OBJECT.validate_python(json.loads(request.content or b"{}"))
+    def _requested_content_type(self, request_body: Mapping[str, object]) -> str:
         requested_format: Final = request_body.get("response_format")
         if not isinstance(requested_format, str):
             return "audio/mpeg"
@@ -233,9 +232,10 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             for key, value in raw_response.headers.items()
             if key.lower() not in self.DROPPED_RESPONSE_HEADERS
         )
+        request_body: Final = _JSON_OBJECT.validate_python(json.loads(raw_response.request.content or b"{}"))
         response_headers: Final = retained_headers + (
             ("content-length", str(len(audio_bytes))),
-            ("content-type", self._requested_content_type(raw_response.request)),
+            ("content-type", self._requested_content_type(request_body)),
         )
         binary_response: Final = httpx.Response(
             status_code=200,
@@ -243,7 +243,11 @@ class MistralTextToSpeechConfig(BaseTextToSpeechConfig):
             content=audio_bytes,
             request=raw_response.request,
         )
-        return HttpxBinaryResponseContent(binary_response)
+        speech: Final = HttpxBinaryResponseContent(binary_response)
+        sent_text: Final = request_body.get("input")
+        if isinstance(sent_text, str):
+            speech.hidden_params = {**speech.hidden_params, "billed_characters": len(sent_text)}
+        return speech
 
     def get_error_class(
         self,
