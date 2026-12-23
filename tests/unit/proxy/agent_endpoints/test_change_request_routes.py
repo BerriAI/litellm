@@ -81,9 +81,12 @@ def test_without_a_database_the_store_is_unavailable(app: FastAPI) -> None:
     )
 
 
-def test_a_member_without_the_agent_features_is_refused(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("method", "path"), [("POST", _PATH), ("GET", f"{_PATH}/x"), ("POST", f"{_PATH}/x/withdraw")])
+def test_a_member_without_the_agent_features_is_refused(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, method: str, path: str
+) -> None:
     monkeypatch.setattr(proxy_server, "general_settings", {"disable_agents_for_internal_users": True})
-    assert TestClient(app).post(_PATH, json=_BODY).status_code == 403
+    assert TestClient(app).request(method, path).status_code == 403
 
 
 @pytest.mark.parametrize("value", ["false", "unreadable", None])
@@ -105,3 +108,66 @@ def test_the_route_does_not_exist_while_off(
 
 def test_the_route_is_in_no_api_schema_while_on(app: FastAPI) -> None:
     assert _PATH not in app.openapi()["paths"]
+
+
+@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/withdraw")])
+def test_the_routes_for_one_change_do_not_exist_while_off(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, method: str, suffix: str
+) -> None:
+    monkeypatch.delenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS")
+    answer: Final = TestClient(app).request(method, f"{_PATH}/x{suffix}")
+    assert (answer.status_code, answer.json()) == (404, {"detail": "Not Found"})
+
+
+@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/withdraw")])
+def test_without_a_database_one_change_is_unavailable(app: FastAPI, method: str, suffix: str) -> None:
+    answer: Final = TestClient(app).request(method, f"{_PATH}/x{suffix}")
+    assert (answer.status_code, answer.json()["detail"]["code"]) == (503, "store_unavailable")
+
+
+@pytest.mark.parametrize(
+    ("user", "path", "content", "status", "code"),
+    [
+        (None, "x", b"", 403, "forbidden"),
+        ("alice", "a%00b", b"", 404, None),
+        ("alice", "x", b'{"note":"done"}', 400, "invalid_body"),
+        ("alice", "x", b"[]", 400, "invalid_body"),
+    ],
+)
+def test_a_withdrawal_that_cannot_be_right_is_refused_before_anything_is_read(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    user: str | None,
+    path: str,
+    content: bytes,
+    status: int,
+    code: str | None,
+) -> None:
+    # A stand-in that holds no database: reaching for it would fail the request.
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id=user, user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    answer: Final = TestClient(app).post(f"{_PATH}/{path}/withdraw", content=content)
+    detail: Final = answer.json()["detail"]
+    assert (answer.status_code, detail if code is None else detail["code"]) == (status, code or "Not Found")
+
+
+@pytest.mark.parametrize("machine", [{"agent_id": "own"}, {"impersonated_by": "service"}])
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN])
+@pytest.mark.parametrize(("method", "suffix"), [("GET", ""), ("POST", "/withdraw")])
+def test_one_change_is_refused_to_a_caller_that_is_not_a_person(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    suffix: str,
+    role: LitellmUserRoles,
+    machine: dict[str, str],
+) -> None:
+    # A stand-in that holds no database: reaching for it would fail the request.
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="alice", user_role=role).model_copy(
+        update=machine
+    )
+    answer: Final = TestClient(app).request(method, f"{_PATH}/x{suffix}")
+    assert (answer.status_code, answer.json()["detail"]["code"]) == (403, "forbidden")

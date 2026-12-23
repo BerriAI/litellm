@@ -226,11 +226,23 @@ class World:
         self.sent.append(response)
         return response
 
-    def raw(self, actor: str, path: str, content: bytes, content_type: str, site: Site = "on") -> httpx.Response:
+    def raw(
+        self,
+        actor: str,
+        path: str,
+        content: bytes,
+        content_type: str,
+        site: Site = "on",
+        headers: Mapping[str, str] | None = None,
+    ) -> httpx.Response:
         response: Final = self.fleet.at(site).client.post(
             path,
             content=content,
-            headers={"Authorization": f"Bearer {self.people[actor].key}", "Content-Type": content_type},
+            headers={
+                "Authorization": f"Bearer {self.people[actor].key}",
+                "Content-Type": content_type,
+                **(headers or {}),
+            },
         )
         self.sent.append(response)
         return response
