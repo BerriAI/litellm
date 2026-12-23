@@ -871,6 +871,44 @@ async def test_completion_sagemaker_error_statuses_keep_their_retry_and_failover
     assert exc_info.value.llm_provider == provider
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat"])
+@pytest.mark.parametrize("container_status", [401, 404, 409])
+async def test_a_containers_own_client_error_keeps_its_only_deployment_in_rotation(
+    respx_mock: respx.MockRouter, provider: str, container_status: int
+) -> None:
+    route: Final = respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
+        return_value=_sagemaker_error_response(
+            424,
+            "ModelError",
+            {
+                "Message": f"Received client error ({container_status}) from primary",
+                "OriginalStatusCode": container_status,
+                "OriginalMessage": "the container refused this request",
+            },
+        )
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "sm",
+                "litellm_params": {"model": f"{provider}/my-endpoint", "aws_region_name": "us-east-1"},
+            }
+        ],
+        num_retries=0,
+    )
+
+    for _ in range(2):
+        with pytest.raises(litellm.BadRequestError) as exc_info:
+            await router.acompletion(model="sm", messages=[{"role": "user", "content": "hi"}])
+        assert exc_info.value.status_code == 400
+        assert "the container refused this request" in exc_info.value.message
+
+    assert route.call_count == 2
+
+
 async def _drain_stream(request: Mapping[str, object], sync_mode: bool) -> None:
     if sync_mode:
         _ = tuple(litellm.completion(**request))

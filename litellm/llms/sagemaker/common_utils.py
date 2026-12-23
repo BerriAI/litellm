@@ -240,6 +240,21 @@ def _is_http_error(status_code: int) -> bool:
     return httpx.codes.is_error(status_code) and bool(httpx.codes.get_reason_phrase(status_code))
 
 
+_CONTAINER_CLIENT_STATUSES_KEPT: Final = frozenset((400, 413, 422, 429))
+
+
+def _container_status(original_status_code: int | None) -> int:
+    match original_status_code:
+        case int() if original_status_code in _CONTAINER_CLIENT_STATUSES_KEPT:
+            return original_status_code
+        case int() if httpx.codes.is_client_error(original_status_code):
+            return 400
+        case int() if _is_http_error(original_status_code):
+            return original_status_code
+        case _:
+            return 500
+
+
 def _caller_status(
     status_code: int, error_type: str | None, error_code: str | None, original_status_code: int | None
 ) -> int:
@@ -248,10 +263,8 @@ def _caller_status(
             return 429
         case _, "NO_SUCH_ENDPOINT":
             return 404
-        case "ModelError", _ if original_status_code is not None and _is_http_error(original_status_code):
-            return original_status_code
         case "ModelError", _:
-            return 500
+            return _container_status(original_status_code)
         case _ if _is_http_error(status_code):
             return status_code
         case _:

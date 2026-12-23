@@ -871,6 +871,12 @@ def _model_error_body(original_status: int) -> Mapping[str, object]:
         (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=422), 422),
         (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=500), 500),
         (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=0), 500),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(401))), 400),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(404))), 400),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(409))), 400),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(429))), 429),
+        (_masked(_sagemaker_http_error(424, "ModelError", _model_error_body(499))), 400),
+        (_sagemaker_client_error("ModelError", 424, OriginalStatusCode=404), 400),
     ],
 )
 def test_throttles_answer_429_and_model_errors_answer_the_containers_status(error, expected_status):
