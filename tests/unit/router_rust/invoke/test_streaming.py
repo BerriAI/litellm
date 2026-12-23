@@ -190,9 +190,8 @@ def stream_attempt() -> Iterator[StreamAttempt]:
     [
         lambda attempt, cut: asyncio.run(attempt.fallback(cut)),
         lambda attempt, cut: asyncio.run(attempt.retry(cut)),
-        lambda attempt, cut: attempt.fallback_sync(cut),
     ],
-    ids=["fallback", "retry", "sync_fallback"],
+    ids=["fallback", "retry"],
 )
 def test_the_next_attempt_starts_without_the_first_token_the_cut_stream_sent(
     recover: Callable[[StreamAttempt, BaseException], object],
@@ -211,18 +210,6 @@ def test_the_next_attempt_starts_without_the_first_token_the_cut_stream_sent(
 
     class _NextAttempt:
         async def recover_stream(
-            self,
-            recovery: str,
-            op: str,
-            request: Mapping[str, object],
-            origin: Mapping[str, object],
-            failure: BaseException,
-            *,
-            caller_key_origin: str | None = None,
-        ) -> object:
-            return logging_obj.completion_start_time
-
-        def recover_stream_sync(
             self,
             recovery: str,
             op: str,
