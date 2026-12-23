@@ -34,7 +34,6 @@ from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitErro
 from litellm.proxy.common_utils.rerank_shortlist import RERANK_SHORTLIST_SIZE, RerankScore
 from litellm.proxy.common_utils.semantic_text_index import EmbeddingFailed, SemanticTextIndex, Vector
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
-from litellm.proxy.mcp_server.mcp_context import MCPProxySearchMode, mcp_proxy_search_mode
 from litellm.proxy.mcp_server.mcp_server_manager import ListedToolsCaller
 from litellm.proxy.mcp_server.tool_search import (
     AGENT_SEARCH_TOOL_NAME,
@@ -60,7 +59,7 @@ from litellm.proxy.mcp_server.tool_search import (
     search_tools,
     with_mcp_proxy_identity,
 )
-from litellm.types.mcp import MCPToolSearchSettings, MCPTransport
+from litellm.types.mcp import MCPProxySearchMode, MCPToolSearchSettings, MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
@@ -1890,9 +1889,11 @@ async def _native_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
     return await handle_mcp_tool_search(query=query, top_k=5, user_api_key_dict=caller)
 
 
-async def _proxy_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
+async def _proxy_search(
+    caller: UserAPIKeyAuth, query: str, search_mode: MCPProxySearchMode | None = None
+) -> CallToolResult:
     return await handle_mcp_proxy_tool(
-        name=MCP_PROXY_SEARCH_TOOL_NAME, arguments={"query": query}, user_api_key_dict=caller
+        name=MCP_PROXY_SEARCH_TOOL_NAME, arguments={"query": query}, user_api_key_dict=caller, search_mode=search_mode
     )
 
 
@@ -2364,21 +2365,17 @@ class TestProxySearchModes:
         monkeypatch.setattr(litellm, "mcp_tool_search", {"embedding_model": "proxy-emb"})
         router: Final = MagicMock()
         router.aembedding = AsyncMock()
-        token: Final = mcp_proxy_search_mode.set(mode)
-        try:
-            with (
-                patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
-                    "litellm.proxy.proxy_server.llm_router", router
-                ),
-                patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
-                    "litellm.proxy.mcp_server.operations._list_mcp_tools",
-                    new_callable=AsyncMock,
-                    side_effect=_catalog_for,
-                ),
-            ):
-                result: Final = await _proxy_search(_caller(), query)
-        finally:
-            mcp_proxy_search_mode.reset(token)
+        with (
+            patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
+                "litellm.proxy.proxy_server.llm_router", router
+            ),
+            patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+                "litellm.proxy.mcp_server.operations._list_mcp_tools",
+                new_callable=AsyncMock,
+                side_effect=_catalog_for,
+            ),
+        ):
+            result: Final = await _proxy_search(_caller(), query, mode)
 
         router.aembedding.assert_not_awaited()
         text: Final = result.content[0].text

@@ -73,6 +73,7 @@ from litellm.proxy.mcp_server.mcp_context import (  # noqa: F401  # legacy modul
     mcp_active_toolset_id,
     mcp_gateway_initialize_instructions,
     mcp_gateway_server_name,
+    mcp_proxy_search_mode,
 )
 from litellm.proxy.mcp_server.mcp_debug import (
     MCP_AUTH_DIAGNOSTICS_SCOPE_KEY,
@@ -1001,6 +1002,7 @@ if MCP_AVAILABLE:
                     if isinstance(request, StarletteRequest)
                     else None
                 ),
+                mcp_proxy_search_mode=mcp_proxy_search_mode.get(),
             )
 
     def _sse_message_team_id(
