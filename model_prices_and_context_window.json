@@ -106262,10 +106262,10 @@
         "output_cost_per_token": 5e-07,
         "output_cost_per_token_priority": 6.25e-07,
         "source": "https://docs.fireworks.ai/serverless/pricing.md",
-        "supports_function_calling": false,
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": false,
+        "supports_tool_choice": true,
         "supports_vision": true
     },
     "baseten/decision-models/baseten-joey-2b-latest": {
@@ -154030,10 +154030,10 @@
         "output_cost_per_token": 5e-07,
         "output_cost_per_token_priority": 6.25e-07,
         "source": "https://docs.fireworks.ai/serverless/pricing.md",
-        "supports_function_calling": false,
+        "supports_function_calling": true,
         "supports_prompt_caching": true,
         "supports_response_schema": true,
-        "supports_tool_choice": false,
+        "supports_tool_choice": true,
         "supports_vision": true
     },
     "gpt-6.3-astra-law": {
