@@ -60,6 +60,7 @@ from litellm.constants import (
     LITELLM_CLI_SOURCE_IDENTIFIER,
     LITELLM_UI_SESSION_DURATION,
     MAX_SPENDLOG_ROWS_TO_QUERY,
+    MICROSOFT_USER_ALIAS_ATTRIBUTE,
     MICROSOFT_USER_DISPLAY_NAME_ATTRIBUTE,
     MICROSOFT_USER_EMAIL_ATTRIBUTE,
     MICROSOFT_USER_FIRST_NAME_ATTRIBUTE,
@@ -144,6 +145,12 @@ from litellm.proxy.management_endpoints.types import (
     GenericOpenID,
     get_litellm_user_role,
     is_valid_litellm_user_role,
+)
+from litellm.proxy.management_helpers.user_alias import (
+    allocate_and_update_user_alias,
+    allocate_unique_user_alias,
+    is_duplicate_user_alias_error,
+    sanitize_idp_user_alias,
 )
 from litellm.proxy.mcp_server.outbound_credentials.login_assertion_exchange import (
     exchange_login_assertion_if_configured,
@@ -1479,6 +1486,7 @@ def generic_response_convertor(
 
     generic_user_first_name_attribute_name: Final = os.getenv("GENERIC_USER_FIRST_NAME_ATTRIBUTE", "first_name")
     generic_user_last_name_attribute_name: Final = os.getenv("GENERIC_USER_LAST_NAME_ATTRIBUTE", "last_name")
+    generic_user_alias_attribute_name: Final = os.getenv("GENERIC_USER_ALIAS_ATTRIBUTE", None)
 
     generic_provider_attribute_name: Final = os.getenv("GENERIC_USER_PROVIDER_ATTRIBUTE", "provider")
 
@@ -1595,6 +1603,9 @@ def generic_response_convertor(
         user_role=user_role,
         extra_fields=extra_fields,
         email_verified=read_email_verified(token.get("email_verified")),
+        user_alias=(
+            get_nested_value(response, generic_user_alias_attribute_name) if generic_user_alias_attribute_name else None
+        ),
     )
 
 
@@ -2339,21 +2350,28 @@ class _SsoUserNames(Protocol):
 
 
 def _get_sso_user_alias(result: _SsoUserNames | Mapping[str, object] | None) -> str | None:
-    """Display name the IdP sent for the user, falling back to the joined first/last name."""
+    """User alias from the configured IdP alias claim, falling back to display name or joined first/last name."""
     if result is None:
         return None
-    if isinstance(result, Mapping):
-        raw_names: tuple[object, ...] = tuple(
-            result.get(key) for key in ("id", "display_name", "first_name", "last_name")
-        )
-    else:
-        raw_names = (result.id, result.display_name, result.first_name, result.last_name)
+    raw_alias: Final[object] = (
+        result.get("user_alias") if isinstance(result, Mapping) else getattr(result, "user_alias", None)
+    )
+    raw_names: Final[tuple[object, ...]] = (
+        tuple(result.get(key) for key in ("id", "display_name", "first_name", "last_name"))
+        if isinstance(result, Mapping)
+        else (result.id, result.display_name, result.first_name, result.last_name)
+    )
+    if isinstance(raw_alias, str):
+        sanitized_alias: Final = sanitize_idp_user_alias(raw_alias)
+        if sanitized_alias is not None:
+            return sanitized_alias
     user_id, display_name, first_name, last_name = (
         name.strip() or None if isinstance(name, str) else None for name in raw_names
     )
     if display_name and display_name != user_id:
-        return display_name
-    return " ".join(part for part in (first_name, last_name) if part) or None
+        return sanitize_idp_user_alias(display_name)
+    joined: Final = " ".join(part for part in (first_name, last_name) if part) or None
+    return sanitize_idp_user_alias(joined)
 
 
 def _build_sso_user_update_data(
@@ -2361,6 +2379,7 @@ def _build_sso_user_update_data(
     user_email: str | None,
     user_id: str | None,
     existing_user_alias: str | None = None,
+    resolved_user_alias: str | None = None,
 ) -> dict[str, object]:
     """
     Build the update data dictionary for SSO user upsert.
@@ -2370,11 +2389,16 @@ def _build_sso_user_update_data(
         user_email: The user's email from SSO
         user_id: The user's ID for logging purposes
         existing_user_alias: The user's current alias in the DB; only an empty alias is filled from SSO
+        resolved_user_alias: Pre-allocated unique alias (takes precedence over raw _get_sso_user_alias)
 
     Returns:
         dict: Update data containing user_email, user_alias when newly available, and user_role if valid
     """
-    sso_user_alias: Final = None if existing_user_alias else _get_sso_user_alias(result)
+    sso_user_alias: Final = (
+        None
+        if existing_user_alias
+        else (resolved_user_alias if resolved_user_alias is not None else _get_sso_user_alias(result))
+    )
     update_data: Final[dict[str, object]] = {
         "user_email": normalize_email(user_email),
         **({"user_alias": sso_user_alias} if sso_user_alias is not None else {}),
@@ -2405,11 +2429,17 @@ async def _sync_admitted_cli_sso_user(
     user_id: Final = _require_sso_user_id(user_info.user_id)
     stored_email: Final = user_info.user_email
     email_taken: Final = await _sso_email_taken(prisma_client, user_email, user_id, stored_email)
+    resolved_alias: Final = (
+        None
+        if user_info.user_alias
+        else await allocate_unique_user_alias(_get_sso_user_alias(result), prisma_client, exclude_user_id=user_id)
+    )
     update_data: Final = _build_sso_user_update_data(
         result=result,
         user_email=stored_email if email_taken else user_email,
         user_id=user_id,
         existing_user_alias=user_info.user_alias,
+        resolved_user_alias=resolved_alias,
     )
     repository: Final = UserRepository(prisma_client, use_writer=True)
     stored_sso_id: Final = user_info.sso_user_id
@@ -3398,6 +3428,58 @@ async def cli_poll_key(
         raise HTTPException(status_code=500, detail=f"Error checking session status: {e}")
 
 
+async def _create_sso_user_with_alias_retry(
+    *,
+    raw_sso_alias: str | None,
+    auth_provider: object,
+    user_defined_values: SSOUserDefinedValues,
+    sso_prisma_client: PrismaClient | None,
+    premium_user: bool | None,
+) -> NewUserResponse:
+    resolved_user_role: Final = user_defined_values["user_role"]
+    for attempt_index in range(3):
+        allocated_user_alias = await allocate_unique_user_alias(
+            raw_sso_alias,
+            sso_prisma_client,
+        )
+        new_user_request = SSONewUserRequest(
+            user_id=user_defined_values["user_id"],
+            user_email=normalize_email(user_defined_values["user_email"]),
+            user_alias=allocated_user_alias,
+            user_role=resolved_user_role,  # pyright: ignore[reportArgumentType]  # validated against LitellmUserRoles above
+            max_budget=user_defined_values["max_budget"],
+            budget_duration=user_defined_values["budget_duration"],
+            sso_user_id=user_defined_values["user_id"],
+            auto_create_key=False,
+            metadata={"auth_provider": auth_provider} if auth_provider is not None else {},
+        )
+
+        with free_sso_user_creation(new_user_request.user_id, enabled=premium_user is not True):
+            try:
+                return await new_user(
+                    data=new_user_request,
+                    user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+                )
+            except ProxyException as error:
+                if is_duplicate_user_alias_error(error) and attempt_index < 2:
+                    continue
+                if premium_user is True:
+                    raise
+                raise _SSOUserAdmissionError(
+                    message=error.message, type=error.type, param=error.param, code=error.code
+                ) from error
+            except HTTPException as error:
+                if is_duplicate_user_alias_error(error) and attempt_index < 2:
+                    continue
+                raise
+    raise _SSOUserAdmissionError(
+        message="Unable to allocate unique user_alias for SSO user",
+        type="internal_server_error",
+        param="user_alias",
+        code="500",
+    )
+
+
 async def insert_sso_user(
     result_openid: OpenID | Mapping[str, object] | None,
     user_defined_values: SSOUserDefinedValues | None = None,
@@ -3449,32 +3531,16 @@ async def insert_sso_user(
     if user_defined_values["user_role"] is None:
         user_defined_values["user_role"] = LitellmUserRoles.INTERNAL_USER_VIEW_ONLY
 
-    new_user_request: Final = SSONewUserRequest(
-        user_id=user_defined_values["user_id"],
-        user_email=normalize_email(user_defined_values["user_email"]),
-        user_alias=_get_sso_user_alias(result_openid),
-        user_role=user_defined_values["user_role"],
-        max_budget=user_defined_values["max_budget"],
-        budget_duration=user_defined_values["budget_duration"],
-        sso_user_id=user_defined_values["user_id"],
-        auto_create_key=False,
-        metadata={"auth_provider": getattr(result_openid, "provider")} if hasattr(result_openid, "provider") else {},
+    from litellm.proxy.proxy_server import premium_user, prisma_client
+
+    sso_prisma_client: Final[PrismaClient | None] = prisma_client if isinstance(prisma_client, PrismaClient) else None
+    return await _create_sso_user_with_alias_retry(
+        raw_sso_alias=_get_sso_user_alias(result_openid),
+        auth_provider=getattr(result_openid, "provider") if hasattr(result_openid, "provider") else None,
+        user_defined_values=user_defined_values,
+        sso_prisma_client=sso_prisma_client,
+        premium_user=premium_user,
     )
-
-    from litellm.proxy.proxy_server import premium_user
-
-    with free_sso_user_creation(new_user_request.user_id, enabled=premium_user is not True):
-        try:
-            return await new_user(
-                data=new_user_request,
-                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
-            )
-        except ProxyException as error:
-            if premium_user is True:
-                raise
-            raise _SSOUserAdmissionError(
-                message=error.message, type=error.type, param=error.param, code=error.code
-            ) from error
 
 
 DefaultTeamJoin: TypeAlias = Callable[
@@ -4199,16 +4265,31 @@ class SSOAuthenticationHandler:
         try:
             if user_info is not None:
                 user_id: Final = user_info.user_id
-                update_data: Final = _build_sso_user_update_data(
+                existing_alias: Final = user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None
+                raw_alias: Final = (
+                    None
+                    if existing_alias
+                    else _get_sso_user_alias(result if isinstance(result, CustomOpenID) else as_str_mapping(result))
+                )
+                base_update_data: Final = _build_sso_user_update_data(
                     result=result,
                     user_email=user_email,
                     user_id=user_id,
-                    existing_user_alias=user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None,
+                    existing_user_alias=existing_alias,
+                    resolved_user_alias=None,
                 )
-
-                await _user_meta_db(UserRepository(prisma_client)).update_many(
-                    where={"user_id": user_id}, data=update_data
-                )
+                if raw_alias is not None and user_id is not None:
+                    await allocate_and_update_user_alias(
+                        prisma_client,
+                        raw_alias,
+                        user_id=user_id,
+                        update_data=base_update_data,
+                        use_update_many=True,
+                    )
+                else:
+                    await _user_meta_db(UserRepository(prisma_client)).update_many(
+                        where={"user_id": user_id}, data=base_update_data
+                    )
             else:
                 verbose_proxy_logger.info("user not in DB, inserting user into LiteLLM DB")
                 # user not in DB, insert User into LiteLLM DB
@@ -5329,21 +5410,30 @@ class MicrosoftSSOHandler:
 
     @staticmethod
     def openid_from_response(
-        response: dict | None,
+        response: Mapping[str, object] | None,
         team_ids: list[str],
         user_role: LitellmUserRoles | None,
     ) -> CustomOpenID:
-        response = response or {}
-        verbose_proxy_logger.debug("Microsoft SSO Callback Response: %s", response)
+        response_map: Final[Mapping[str, object]] = response or {}
+        verbose_proxy_logger.debug("Microsoft SSO Callback Response: %s", response_map)
+        raw_ms_alias: Final = (
+            response_map.get(MICROSOFT_USER_ALIAS_ATTRIBUTE) if MICROSOFT_USER_ALIAS_ATTRIBUTE else None
+        )
+        raw_email: Final = response_map.get(MICROSOFT_USER_EMAIL_ATTRIBUTE) or response_map.get("mail")
+        raw_display: Final = response_map.get(MICROSOFT_USER_DISPLAY_NAME_ATTRIBUTE)
+        raw_id: Final = response_map.get(MICROSOFT_USER_ID_ATTRIBUTE)
+        raw_first: Final = response_map.get(MICROSOFT_USER_FIRST_NAME_ATTRIBUTE)
+        raw_last: Final = response_map.get(MICROSOFT_USER_LAST_NAME_ATTRIBUTE)
         openid_response: Final = CustomOpenID(
-            email=normalize_email(response.get(MICROSOFT_USER_EMAIL_ATTRIBUTE) or response.get("mail")),
-            display_name=response.get(MICROSOFT_USER_DISPLAY_NAME_ATTRIBUTE),
+            email=normalize_email(raw_email if isinstance(raw_email, str) else None),
+            display_name=raw_display if isinstance(raw_display, str) else None,
             provider="microsoft",
-            id=response.get(MICROSOFT_USER_ID_ATTRIBUTE),
-            first_name=response.get(MICROSOFT_USER_FIRST_NAME_ATTRIBUTE),
-            last_name=response.get(MICROSOFT_USER_LAST_NAME_ATTRIBUTE),
+            id=raw_id if isinstance(raw_id, str) else None,
+            first_name=raw_first if isinstance(raw_first, str) else None,
+            last_name=raw_last if isinstance(raw_last, str) else None,
             team_ids=team_ids,
             user_role=user_role,
+            user_alias=raw_ms_alias if isinstance(raw_ms_alias, str) else None,
         )
         verbose_proxy_logger.debug("Microsoft SSO OpenID Response: %s", openid_response)
         return openid_response

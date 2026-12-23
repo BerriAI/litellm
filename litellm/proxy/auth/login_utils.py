@@ -29,6 +29,7 @@ from litellm.proxy._types import (
     UpdateUserRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_checks import escape_ilike
 from litellm.proxy.auth.auth_utils import async_is_sso_provider_fully_configured, is_sso_provider_fully_configured
 from litellm.proxy.auth.login_throttle import LoginAttempt, LoginThrottle
 from litellm.proxy.auth.password_policy import is_breach_check_enabled, is_password_breached
@@ -40,6 +41,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
 from litellm.proxy.management_endpoints.ui_sso import (
     get_disabled_non_admin_personal_key_creation,
 )
+from litellm.proxy.management_helpers.user_alias import find_user_ids_by_alias, supports_async_query_raw
 from litellm.proxy.utils import (
     PrismaClient,
     get_server_root_path,
@@ -111,12 +113,19 @@ async def screen_login_password_for_breach(
 _ONE_FIPS_LOGIN_AT_A_TIME: Final = asyncio.Lock()
 
 
-async def _password_matches(password: str, stored: str, attempt: LoginAttempt) -> bool:
+async def _password_matches(
+    password: str,
+    stored: str,
+    attempt: LoginAttempt,
+    account_attempt: LoginAttempt | None = None,
+) -> bool:
     """Checks inline, or in FIPS mode one login at a time, refusing a login whose user got blocked while it waited."""
     if not fips_mode_active():
         return verify_password(password, stored)
     async with _ONE_FIPS_LOGIN_AT_A_TIME:
         await attempt.refuse_if_blocked_while_waiting()
+        if account_attempt is not None and account_attempt is not attempt:
+            await account_attempt.refuse_if_blocked_while_waiting()
         return await run_off_loop_if_fips(verify_password, password, stored)
 
 
@@ -293,7 +302,8 @@ async def authenticate_user(
             code=500,
         )
 
-    attempt: Final = await throttle.attempt(username)
+    normalized_username: Final = username.strip()
+    attempt: Final = await throttle.attempt(normalized_username)
     # Readiness may need the remote secret manager. Count SSO rejections so a
     # blocked login is refused before it can make that request again.
     if (
@@ -311,7 +321,40 @@ async def authenticate_user(
             code=403,
         )
 
-    return await _sign_in(username, password, master_key, prisma_client, attempt, general_settings)
+    return await _sign_in(normalized_username, password, master_key, prisma_client, attempt, general_settings)
+
+
+async def _find_user_for_sign_in(
+    prisma_client: PrismaClient,
+    username: str,
+) -> LiteLLM_UserTable | None:
+    user_table: Final = UserRepository(prisma_client).table
+    by_email: Final = await user_table.find_first(where={"user_email": {"equals": username, "mode": "insensitive"}})
+    if by_email is not None or not username:
+        return cast(LiteLLM_UserTable | None, by_email)  # cast-ok: Prisma user row matches LiteLLM_UserTable
+    if supports_async_query_raw(getattr(prisma_client, "db", None)):
+        matched_ids: Final = await find_user_ids_by_alias(prisma_client, username, limit=2)
+        if len(matched_ids) == 1:
+            row: Final = await user_table.find_unique(where={"user_id": matched_ids[0]})
+            return cast(LiteLLM_UserTable | None, row)  # cast-ok: Prisma user row matches LiteLLM_UserTable
+        if len(matched_ids) > 1:
+            verbose_proxy_logger.warning(
+                "Ambiguous user_alias login rejected: multiple users match alias '%s'",
+                username,
+            )
+        return None
+    alias_matches: Final = await user_table.find_many(
+        where={"user_alias": {"equals": escape_ilike(username), "mode": "insensitive"}},
+        take=2,
+    )
+    if len(alias_matches) == 1:
+        return cast(LiteLLM_UserTable, alias_matches[0])  # cast-ok: Prisma user row matches LiteLLM_UserTable
+    if len(alias_matches) > 1:
+        verbose_proxy_logger.warning(
+            "Ambiguous user_alias login rejected: multiple users match alias '%s'",
+            username,
+        )
+    return None
 
 
 async def _sign_in(
@@ -323,8 +366,13 @@ async def _sign_in(
     general_settings: Mapping[str, object],
 ) -> LoginResult:
     admin_credentials_match: Final = _admin_credentials_match(username, password, master_key, general_settings)
-    # Check if we can find the `username` in the db. On the UI, users can enter username=their email
-    _user_row: LiteLLM_UserTable | None = None
+    # Check if we can find the `username` in the db. On the UI, users can enter their email or unique user_alias.
+    # Skip DB lookup when env admin credentials match so an unrelated user_alias cannot shadow an admin session.
+    _user_row: Final[LiteLLM_UserTable | None] = (
+        await _find_user_for_sign_in(prisma_client, username)
+        if prisma_client is not None and not admin_credentials_match
+        else None
+    )
     user_role: (
         Literal[
             LitellmUserRoles.PROXY_ADMIN,
@@ -334,14 +382,6 @@ async def _sign_in(
         ]
         | None
     ) = None
-
-    if prisma_client is not None:
-        _user_row = cast(
-            LiteLLM_UserTable | None,
-            await UserRepository(prisma_client).table.find_first(
-                where={"user_email": {"equals": username, "mode": "insensitive"}}
-            ),
-        )
 
     """
     To login to Admin UI, we support the following
@@ -445,7 +485,23 @@ async def _sign_in(
                 code=401,
             )
 
-        if await _password_matches(password, _password, attempt):
+        # Share one account-level failed-attempt counter across email and alias logins for the same user
+        # in a dedicated "account" namespace so submitted usernames cannot collide with or clear it.
+        if (
+            isinstance(getattr(attempt, "throttle", None), LoginThrottle)
+            and isinstance(user_id, str)
+            and user_id
+            and user_id != "unknown"
+        ):
+            try:
+                account_attempt = await attempt.throttle.attempt(user_id, key_namespace="account")
+            except ProxyException:
+                await attempt.failed(count_source=False)
+                raise
+        else:
+            account_attempt = attempt
+
+        if await _password_matches(password, _password, attempt, account_attempt):
             await _rehash_password_if_needed(_user_row.user_id, password, _password)
             breached_now: Final = prisma_client is not None and await screen_login_password_for_breach(
                 user_id=_user_row.user_id,
@@ -481,7 +537,9 @@ async def _sign_in(
 
             key = response["token"]
 
-            await attempt.succeeded()
+            await account_attempt.succeeded()
+            if account_attempt is not attempt:
+                await attempt.succeeded()
 
             return LoginResult(
                 user_id=user_id,
@@ -492,7 +550,9 @@ async def _sign_in(
                 password_reset_required=password_reset_required,
             )
         else:
-            await attempt.failed()
+            await account_attempt.failed()
+            if account_attempt is not attempt:
+                await attempt.failed(count_source=False)
             raise ProxyException(
                 message=_invalid_credentials_message(general_settings),
                 type=ProxyErrorTypes.auth_error,

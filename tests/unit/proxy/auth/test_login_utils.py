@@ -210,6 +210,7 @@ async def test_authenticate_user_invalid_credentials():
 
     mock_prisma_client = MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=None)
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
     with patch.dict(os.environ, {"UI_USERNAME": ui_username, "UI_PASSWORD": "correct-password"}):
         with pytest.raises(ProxyException) as exc_info:
@@ -1809,7 +1810,11 @@ class TestDisablePasswordLoginWhenSSOEnabled:
         throttle: Final = _throttle(source_limit=1, user_limit=10)
 
         with patch.dict(os.environ, {"MICROSOFT_CLIENT_ID": "ms-client", "MICROSOFT_TENANT": "ms-tenant"}, clear=True):
-            for username, expected_status in (("first", rejected_status), ("second", rejected_status), ("third", "429")):
+            for username, expected_status in (
+                ("first", rejected_status),
+                ("second", rejected_status),
+                ("third", "429"),
+            ):
                 with pytest.raises(ProxyException) as rejected:
                     await authenticate_user(
                         username=username,
@@ -2000,6 +2005,7 @@ class TestDisableEnvCredentialLogin:
 
         mock_prisma_client = MagicMock()
         mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=None)
+        mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
         with patch.dict(os.environ, {"UI_USERNAME": ui_username, "UI_PASSWORD": ui_password}):
             with pytest.raises(ProxyException) as exc_info:
@@ -2025,6 +2031,7 @@ class TestDisableEnvCredentialLogin:
 
         mock_prisma_client = MagicMock()
         mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=None)
+        mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
 
         with patch.dict(os.environ, {"UI_USERNAME": "admin"}, clear=True):
             with pytest.raises(ProxyException) as exc_info:
@@ -2567,3 +2574,177 @@ async def test_standard_login_past_the_throttle_keeps_its_answer_when_its_user_g
     result: Final = await _login_whose_user_gets_blocked_during_the_row_lookup(monkeypatch, _SCRYPT_ROW)
 
     assert result.key == "sk-ui"
+
+
+@pytest.mark.asyncio
+async def test_crafted_submitted_username_cannot_clear_another_accounts_throttle_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.auth.login_utils import authenticate_user
+    from litellm.proxy.utils import hash_password
+
+    victim_id: Final = "victim-user-1"
+    victim_row: Final = SimpleNamespace(
+        user_id=victim_id,
+        user_email="victim@example.com",
+        user_alias="victim.alias",
+        user_role="internal_user",
+        password=hash_password("VictimPass1!"),
+        last_breach_check_at=None,
+        password_reset_required=False,
+    )
+    attacker_row: Final = SimpleNamespace(
+        user_id="attacker-user-2",
+        user_email=f"user_id:{victim_id}",
+        user_alias=None,
+        user_role="internal_user",
+        password=hash_password("AttackerPass1!"),
+        last_breach_check_at=None,
+        password_reset_required=False,
+    )
+
+    async def _find_first(*, where: dict[str, object]) -> object | None:
+        email_filter = where.get("user_email")
+        target = email_filter.get("equals") if isinstance(email_filter, dict) else email_filter
+        if target == victim_row.user_email:
+            return victim_row
+        if target == attacker_row.user_email:
+            return attacker_row
+        return None
+
+    async def _find_many(*, where: dict[str, object], take: int = 2) -> list[object]:
+        return []
+
+    table = MagicMock()
+    table.find_first = AsyncMock(side_effect=_find_first)
+    table.find_many = AsyncMock(side_effect=_find_many)
+    repo_cls = MagicMock()
+    repo_cls.return_value.table = table
+
+    throttle: Final = _throttle(user_limit=2)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
+
+    with (
+        patch("litellm.proxy.auth.login_utils.UserRepository", repo_cls),
+        patch(
+            "litellm.proxy.auth.login_utils.generate_key_helper_fn",
+            new_callable=AsyncMock,
+            return_value={"token": "ui-session-token"},
+        ),
+    ):
+        # Two failed guesses against victim (at user_limit=2; next wrong guess must block)
+        for _ in range(2):
+            with pytest.raises(ProxyException) as exc:
+                await authenticate_user(
+                    username="victim@example.com",
+                    password="WrongPassword1!",
+                    master_key="test-master-key",
+                    prisma_client=MagicMock(),
+                    throttle=throttle,
+                    general_settings=_POLICY_NO_BREACH_CHECK,
+                )
+            assert exc.value.code == "401"
+
+        # Attacker logs into their own account whose email collides with the old "user_id:<victim>" key
+        attacker_result = await authenticate_user(
+            username=f"user_id:{victim_id}",
+            password="AttackerPass1!",
+            master_key="test-master-key",
+            prisma_client=MagicMock(),
+            throttle=throttle,
+            general_settings=_POLICY_NO_BREACH_CHECK,
+        )
+        assert attacker_result.user_id == attacker_row.user_id
+
+        # Next failed guess against victim must trip the account block, and a follow-up must return 429
+        with pytest.raises(ProxyException) as third_fail:
+            await authenticate_user(
+                username="victim@example.com",
+                password="WrongPassword1!",
+                master_key="test-master-key",
+                prisma_client=MagicMock(),
+                throttle=throttle,
+                general_settings=_POLICY_NO_BREACH_CHECK,
+            )
+        assert third_fail.value.code == "401"
+
+        with pytest.raises(ProxyException) as blocked:
+            await authenticate_user(
+                username="victim@example.com",
+                password="VictimPass1!",
+                master_key="test-master-key",
+                prisma_client=MagicMock(),
+                throttle=throttle,
+                general_settings=_POLICY_NO_BREACH_CHECK,
+            )
+        assert blocked.value.code == "429"
+
+
+@pytest.mark.asyncio
+async def test_db_user_with_env_admin_alias_cannot_bypass_env_admin_lockout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.auth.login_utils import authenticate_user
+    from litellm.proxy.utils import hash_password
+
+    db_row: Final = SimpleNamespace(
+        user_id="db-admin-alias-user",
+        user_email="db-user@example.com",
+        user_alias="admin",
+        user_role="internal_user",
+        password=hash_password("DbUserPass1!"),
+        last_breach_check_at=None,
+        password_reset_required=False,
+    )
+
+    async def _find_first(*, where: dict[str, object]) -> object | None:
+        return None
+
+    async def _find_many(*, where: dict[str, object], take: int = 2) -> list[object]:
+        return [db_row]
+
+    table = MagicMock()
+    table.find_first = AsyncMock(side_effect=_find_first)
+    table.find_many = AsyncMock(side_effect=_find_many)
+    repo_cls = MagicMock()
+    repo_cls.return_value.table = table
+
+    throttle: Final = _throttle(user_limit=2)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
+    monkeypatch.setenv("UI_USERNAME", "admin")
+    monkeypatch.setenv("UI_PASSWORD", "RealEnvAdminPass1!")
+
+    with (
+        patch("litellm.proxy.auth.login_utils.UserRepository", repo_cls),
+        patch(
+            "litellm.proxy.auth.login_utils.generate_key_helper_fn",
+            new_callable=AsyncMock,
+            return_value={"token": "ui-session-token"},
+        ),
+    ):
+        # 3 failed guesses with username="admin" must block the submitted "admin" key as well as the DB account
+        for _ in range(3):
+            with pytest.raises(ProxyException) as exc:
+                await authenticate_user(
+                    username="admin",
+                    password="WrongPassword1!",
+                    master_key="test-master-key",
+                    prisma_client=MagicMock(),
+                    throttle=throttle,
+                    general_settings=_POLICY_NO_BREACH_CHECK,
+                )
+            assert exc.value.code == "401"
+
+        # Even the real env-admin password must now be refused with 429 before credential comparison
+        with pytest.raises(ProxyException) as blocked:
+            await authenticate_user(
+                username="admin",
+                password="RealEnvAdminPass1!",
+                master_key="test-master-key",
+                prisma_client=MagicMock(),
+                throttle=throttle,
+                general_settings=_POLICY_NO_BREACH_CHECK,
+            )
+        assert blocked.value.code == "429"

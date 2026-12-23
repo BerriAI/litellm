@@ -34,7 +34,7 @@ import {
 import OnboardingModal, { InvitationLink } from "./onboarding_link";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { buildCreateUserPayload } from "./user-create/mapper";
-import { createUserSchema, type CreateUserFormValues } from "./user-create/schema";
+import { createUserSchema, USER_ALIAS_PATTERN, type CreateUserFormValues } from "./user-create/schema";
 
 // Helper function to generate UUID compatible across all environments
 const generateUUID = (): string => {
@@ -70,6 +70,7 @@ const EMBEDDED_DEFAULTS: CreateUserFormValues = {
   supply_user_id: false,
   user_id: "",
   user_email: undefined,
+  user_alias: undefined,
   user_role: "internal_user_viewer",
   team_id: undefined,
   metadata: undefined,
@@ -80,6 +81,7 @@ const STANDALONE_DEFAULTS: CreateUserFormValues = {
   supply_user_id: false,
   user_id: "",
   user_email: undefined,
+  user_alias: undefined,
   user_role: "internal_user_viewer",
   team_id: undefined,
   organization_ids: undefined,
@@ -213,6 +215,11 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
       form.setError("user_id", { message: t("users.createUser.fields.userIdContainsNul") }, { shouldFocus: true });
       return false;
     }
+    const trimmedAlias = formValues.user_alias?.trim();
+    if (trimmedAlias && !USER_ALIAS_PATTERN.test(trimmedAlias)) {
+      form.setError("user_alias", { message: t("users.createUser.fields.userAliasInvalid") }, { shouldFocus: true });
+      return false;
+    }
     if (hasIncompleteBudgetLimits(budgetLimits)) {
       toast.fromError(t("keyTeamHelpers.budgetWindowsEditor.incompleteError"));
       return false;
@@ -266,6 +273,24 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
   const userEmailField = (
     <FormField control={form.control} name="user_email" label={t("users.createUser.fields.userEmail")}>
       {({ ref, value, ...control }) => <Input {...control} ref={ref} value={value ?? ""} />}
+    </FormField>
+  );
+
+  const userAliasField = (
+    <FormField
+      control={form.control}
+      name="user_alias"
+      label={t("users.createUser.fields.userAlias")}
+      description={t("users.createUser.fields.userAliasDescription")}
+    >
+      {({ ref, value, ...control }) => (
+        <Input
+          {...control}
+          ref={ref}
+          value={value ?? ""}
+          placeholder={t("users.createUser.fields.userAliasPlaceholder")}
+        />
+      )}
     </FormField>
   );
 
@@ -372,6 +397,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
           {!controlPlane && <EmailInvitationsNotice />}
           <FieldGroup>
             {userEmailField}
+            {userAliasField}
             {userIdField}
             {roleField(t("users.createUser.fields.userRole"))}
             {teamField}
@@ -405,6 +431,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
             <form onSubmit={form.handleSubmit(handleCreate)}>
               <FieldGroup>
                 {userEmailField}
+                {userAliasField}
                 {userIdField}
                 {roleField(
                   labelWithHint(t("users.createUser.fields.globalRole"), t("users.createUser.fields.globalRoleHint")),

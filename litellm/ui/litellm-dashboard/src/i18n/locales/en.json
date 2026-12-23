@@ -9986,7 +9986,7 @@
       },
       "username": {
         "label": "Username",
-        "placeholder": "Enter your username"
+        "placeholder": "Enter your email or username"
       },
       "password": {
         "label": "Password",
@@ -22231,6 +22231,10 @@
         "userIdContainsNul": "User ID must not contain NUL characters",
         "userIdDescription": "A unique ID for this user. Leave the checkbox unchecked to generate one automatically.",
         "userEmail": "User Email",
+        "userAlias": "Username / Alias (Optional)",
+        "userAliasPlaceholder": "e.g. jane.doe",
+        "userAliasDescription": "Optional unique login alias. Letters, numbers, and dots only.",
+        "userAliasInvalid": "User alias may only contain letters, numbers, and dots.",
         "userRole": "User Role",
         "globalRole": "Global Proxy Role",
         "globalRoleHint": "This role is independent of any team/org specific roles. Configure Team / Organization Admins in the Settings",
@@ -22564,7 +22568,8 @@
       "errors": {
         "maxParallelRequests": "Enter 2147483647 or less",
         "rateLimit": "Enter a non-negative whole number, or leave empty for unlimited",
-        "budgetRequired": "Please enter a budget or select Unlimited Budget"
+        "budgetRequired": "Please enter a budget or select Unlimited Budget",
+        "userAliasInvalid": "User alias may only contain letters, numbers, and dots."
       },
       "modelOptions": {
         "allProxyModels": "All Proxy Models",
@@ -22574,6 +22579,7 @@
         "userId": "User ID",
         "email": "Email",
         "userAlias": "User Alias",
+        "userAliasDescription": "Optional unique login alias. Letters, numbers, and dots only.",
         "globalProxyRole": "Global Proxy Role",
         "globalProxyRoleHint": "This is the role that the user will globally on the proxy. This role is independent of any team/org specific roles.",
         "personalModels": "Personal Models",

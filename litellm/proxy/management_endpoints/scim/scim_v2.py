@@ -101,6 +101,11 @@ from litellm.proxy.management_helpers.team_roster_sync import (
     team_tx_db,
     user_tx_db,
 )
+from litellm.proxy.management_helpers.user_alias import (
+    allocate_and_update_user_alias,
+    allocate_unique_user_alias,
+    is_duplicate_user_alias_error,
+)
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     PrismaClient,
     _premium_user_check,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -258,15 +263,18 @@ class UserProvisionerHelpers:
             new_teams=new_teams,
         )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": existing_user.user_id},
-            data={
+        _, updated_user_obj = await allocate_and_update_user_alias(
+            prisma_client,
+            new_user_request.user_alias,
+            user_id=existing_user.user_id,
+            update_data={
                 "user_email": new_user_request.user_email,
-                "user_alias": new_user_request.user_alias,
                 "metadata": safe_dumps(new_user_request.metadata),
                 **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
             },
+            clear_when_empty=True,
         )
+        updated_user: Final = updated_user_obj
 
         return await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
 
@@ -1881,6 +1889,27 @@ async def get_user(
         raise handle_exception_on_proxy(e)
 
 
+async def _create_scim_user_with_alias_retry(
+    *,
+    prisma_client: PrismaClient,
+    new_user_request: NewUserRequest,
+    raw_alias: str | None,
+) -> NewUserResponse:
+    for attempt_index in range(3):
+        allocated_alias = await allocate_unique_user_alias(raw_alias, prisma_client)
+        create_user_request = new_user_request.model_copy(update={"user_alias": allocated_alias})
+        try:
+            return await new_user(
+                data=create_user_request,
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+            )
+        except (HTTPException, ProxyException) as exc:
+            if is_duplicate_user_alias_error(exc) and attempt_index < 2:
+                continue
+            raise
+    raise HTTPException(status_code=500, detail={"error": "Unable to allocate unique user_alias"})
+
+
 @scim_router.post(
     "/Users",
     response_model=SCIMUser,
@@ -1946,9 +1975,10 @@ async def create_user(
         if existing_user_scim:
             return existing_user_scim
 
-        created_user: Final = await new_user(
-            data=new_user_request,
-            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+        created_user: Final = await _create_scim_user_with_alias_retry(
+            prisma_client=prisma_client,
+            new_user_request=new_user_request,
+            raw_alias=user_data["user_alias"],
         )
 
         scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(user=created_user)
@@ -2021,7 +2051,6 @@ async def update_user(
 
         update_data: Final = {
             "user_email": user_data["user_email"],
-            "user_alias": user_data["user_alias"],
             "sso_user_id": user_data["sso_user_id"],
             "metadata": safe_dumps(metadata),
         }
@@ -2032,10 +2061,14 @@ async def update_user(
                 user.groups or [], admin_group, _default_scim_user_role()
             )
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
+        _, updated_user_obj = await allocate_and_update_user_alias(
+            prisma_client,
+            user_data["user_alias"],
+            user_id=user_id,
+            update_data=update_data,
+            clear_when_empty=True,
         )
+        updated_user: Final = updated_user_obj
         from litellm.proxy.proxy_server import user_api_key_cache
 
         await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
@@ -2893,15 +2926,31 @@ async def patch_user(
                 _default_scim_user_role(),
             )
 
+        patch_updates_alias: Final = "user_alias" in update_data
+        raw_patch_alias_val: Final[object] = update_data.pop("user_alias") if patch_updates_alias else None
+        raw_patch_alias: Final = raw_patch_alias_val if isinstance(raw_patch_alias_val, str) else None
+
         # Serialize metadata to JSON string for Prisma to avoid GraphQL parsing issues
         if "metadata" in update_data and isinstance(update_data["metadata"], dict):
             from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
             update_data["metadata"] = safe_dumps(update_data["metadata"])
 
-        updated_user: Final = await _table(UserRepository(prisma_client)).update(
-            where={"user_id": user_id},
-            data=update_data,
+        updated_user: Final = (
+            (
+                await allocate_and_update_user_alias(
+                    prisma_client,
+                    raw_patch_alias,
+                    user_id=user_id,
+                    update_data=update_data,
+                    clear_when_empty=True,
+                )
+            )[1]
+            if patch_updates_alias
+            else await _table(UserRepository(prisma_client)).update(
+                where={"user_id": user_id},
+                data=update_data,
+            )
         )
         from litellm.proxy.proxy_server import user_api_key_cache
 

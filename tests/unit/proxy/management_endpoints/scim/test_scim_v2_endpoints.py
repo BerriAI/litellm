@@ -803,6 +803,7 @@ async def test_handle_existing_user_by_email_existing_user_updated(mocker):
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
 
     mock_transform = mocker.patch(
@@ -837,7 +838,7 @@ async def test_handle_existing_user_by_email_existing_user_updated(mocker):
         "where": {"user_id": "old-user-id"},
         "data": {
             "user_email": "test@example.com",
-            "user_alias": "New Name",
+            "user_alias": "new.name",
             "metadata": '{"new": "data"}',
         },
     }
@@ -869,6 +870,7 @@ async def test_handle_existing_user_by_email_roster_changes_use_existing_user_id
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
 
     mock_team_member_add = mocker.patch(
@@ -923,6 +925,7 @@ async def test_handle_existing_user_by_email_syncs_roster_and_dedups_teams(mocke
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
 
     mocker.patch(
@@ -964,6 +967,9 @@ class _EmailMatchedUserRow:
 
     async def find_first(self, *, where: dict[str, object]) -> LiteLLM_UserTable:
         return self.user
+
+    async def find_many(self, **kwargs: object) -> list[LiteLLM_UserTable]:
+        return []
 
     async def update(self, *, where: dict[str, object], data: dict[str, object]) -> LiteLLM_UserTable:
         self.user = self.user.model_copy(update=data)
@@ -1034,6 +1040,7 @@ async def test_handle_existing_user_by_email_without_teams_preserves_memberships
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
 
     mocker.patch(  # test-quality-ok: roster helpers are module-level, not injectable into the helper
@@ -1140,6 +1147,7 @@ async def test_handle_existing_user_by_email_roster_add_already_member_repairs_u
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
     tx = mocker.MagicMock()
     tx.query_raw = AsyncMock(side_effect=[[{"locked": None}], [{"members_with_roles": roster}]])
@@ -1263,6 +1271,7 @@ async def test_handle_existing_user_by_email_roster_remove_already_absent_is_noo
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=existing_user)
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={})
 
     mock_team_member_delete = mocker.patch(
@@ -1473,6 +1482,7 @@ async def test_update_user_success(mocker):
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.writer_db = mock_prisma_client.db
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=_every_team_exists)
 
@@ -1671,6 +1681,7 @@ async def test_update_user_without_groups_preserves_memberships_and_role(mocker,
     mock_prisma_client = mocker.MagicMock()
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value={"user_id": "okta-user"})
 
     mocker.patch(  # test-quality-ok: update_user's collaborators are module-level, not injectable
@@ -1821,6 +1832,7 @@ async def test_patch_user_success(mocker):
     mock_prisma_client.db = mocker.MagicMock()
     mock_prisma_client.writer_db = mock_prisma_client.db
     mock_prisma_client.db.litellm_usertable = mocker.MagicMock()
+    mock_prisma_client.db.litellm_usertable.find_many = AsyncMock(return_value=[])
     mock_prisma_client.db.litellm_usertable.update = AsyncMock(return_value=updated_user)
     mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=_every_team_exists)
 
@@ -7449,6 +7461,7 @@ async def test_create_user_past_the_license_seat_cap_answers_a_scim_error_naming
     users: Final = MagicMock()
     users.find_unique = AsyncMock(return_value=None)
     users.find_first = AsyncMock(return_value=None)
+    users.find_many = AsyncMock(return_value=[])
     users.count = AsyncMock(side_effect=lambda where=None: 0 if where is not None else 2)
     _proxy_database(monkeypatch, users=users, teams=MagicMock())
 
@@ -7534,6 +7547,7 @@ async def test_a_user_whose_email_matches_another_only_ignoring_case_answers_409
     users: Final = MagicMock()
     users.find_unique = AsyncMock(return_value=None)
     users.find_first = AsyncMock(side_effect=find_first)
+    users.find_many = AsyncMock(return_value=[])
     _proxy_database(monkeypatch, users=users, teams=MagicMock())
 
     async with proxy_scim_client as client:
