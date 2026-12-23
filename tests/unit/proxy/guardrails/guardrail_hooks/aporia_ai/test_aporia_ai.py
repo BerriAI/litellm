@@ -181,6 +181,62 @@ def test_guardrail_still_starts_when_only_blank_legacy_env_names_are_set(monkeyp
 
 
 @pytest.mark.parametrize(
+    ("env", "missing_name"),
+    [
+        pytest.param({"APORIA_API_KEY": "", "APORIA_API_BASE": ""}, "APORIA_API_KEY", id="both-empty"),
+        pytest.param({"APORIA_API_KEY": "documented-key", "APORIA_API_BASE": ""}, "APORIA_API_BASE", id="base-empty"),
+    ],
+)
+def test_guardrail_treats_an_empty_documented_env_name_as_missing(
+    env: dict[str, str], missing_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in _ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(KeyError, match=missing_name):
+        AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config", "env", "expected_key"),
+    [
+        pytest.param(
+            {"api_key": "config-key"},
+            {"APORIO_API_KEY": "stale-legacy-key", "APORIA_API_BASE": _API_BASE},
+            "config-key",
+            id="key-in-config",
+        ),
+        pytest.param(
+            {"api_base": _API_BASE},
+            {"APORIO_API_BASE": "https://stale.example.test/project-0", "APORIA_API_KEY": "documented-key"},
+            "documented-key",
+            id="base-in-config",
+        ),
+    ],
+)
+async def test_guardrail_ignores_the_legacy_env_name_of_a_field_set_in_config(
+    config: dict[str, str],
+    env: dict[str, str],
+    expected_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    for name in _ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    route = respx_mock.post(f"{_API_BASE}/validate").respond(json={"action": "passthrough"})
+
+    guardrail = AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True, **config)
+    await guardrail.make_aporia_api_request(request_data={}, new_messages=[_USER_MESSAGE])
+
+    assert route.calls.last.request.headers["X-APORIA-API-KEY"] == expected_key
+
+
+@pytest.mark.parametrize(
     ("prefix", "expected_renames"),
     [
         pytest.param("APORIA", (), id="documented-name"),
