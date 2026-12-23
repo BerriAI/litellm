@@ -33,6 +33,7 @@ from litellm.proxy.client.cli.commands.update import (
 )
 
 pytestmark: Final = pytest.mark.skipif(sys.platform == "win32", reason="lite only upgrades itself on macOS and Linux")
+RUNS_AS_ROOT: Final = sys.platform != "win32" and os.geteuid() == 0
 NOW: Final = 1_800_000_000.0
 UNPINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"] }]\n'
 PINNED: Final = '[tool]\nrequirements = [{ name = "litellm", extras = ["cli"], specifier = "==1.110.0" }]\n'
@@ -494,7 +495,7 @@ def _unchangeable(folder: Path, mode: int) -> Iterator[None]:
         folder.chmod(0o755)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can change every folder")
+@pytest.mark.skipif(RUNS_AS_ROOT, reason="root can change every folder")
 def test_the_daily_upgrade_never_starts_while_a_folder_in_the_install_belongs_to_another_user(tmp_path: Path):
     with _unchangeable(tmp_path / "lib" / "yaml" / "__pycache__", 0o555):
         ran, state = _background(tmp_path)
@@ -502,13 +503,13 @@ def test_the_daily_upgrade_never_starts_while_a_folder_in_the_install_belongs_to
     assert state.latest_version == "1.111.0"
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can change every folder")
+@pytest.mark.skipif(RUNS_AS_ROOT, reason="root can change every folder")
 def test_a_folder_outside_the_install_that_the_user_cannot_change_never_stops_the_daily_upgrade(tmp_path: Path):
     (tmp_path / "lib64").symlink_to("/")
     assert _background(tmp_path)[0] == [UPGRADE]
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can change every folder")
+@pytest.mark.skipif(RUNS_AS_ROOT, reason="root can change every folder")
 @pytest.mark.parametrize(
     ("folder", "mode"),
     [(".", 0o555), ("lib/python3.12/site-packages/yaml/__pycache__", 0o000), ("lib", 0o600)],
@@ -528,7 +529,7 @@ def test_lite_update_gives_the_chown_fix_and_never_upgrades_an_install_with_a_fo
     assert not upgrades.exists()
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="needs a test folder that root does not own")
+@pytest.mark.skipif(RUNS_AS_ROOT, reason="needs a test folder that root does not own")
 def test_sudo_lite_update_refuses_to_upgrade_another_users_install_and_leaves_no_root_owned_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
