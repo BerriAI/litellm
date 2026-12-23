@@ -10,7 +10,7 @@ import sys
 from collections.abc import Callable, Container, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from itertools import chain, filterfalse, takewhile
+from itertools import chain, filterfalse, product, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, TypeVar
 from urllib.parse import quote, urlparse
@@ -1393,11 +1393,21 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return any(key in bundled or key in loaded for key in keys)
 
     @staticmethod
-    def states_effort_support(model: str, custom_llm_provider: str) -> bool:
-        return any(
-            AnthropicModelInfo._get_provider_resolved_capability(model, key, custom_llm_provider) is not None
-            or AnthropicModelInfo._get_model_capability(model, key) is not None
-            for key in _EFFORT_CAPABILITY_KEYS
+    def states_effort_support(model: str, custom_llm_provider: str, litellm_params: object) -> bool:
+        from litellm.utils import deployment_model_info
+
+        deployment: Final = deployment_model_info(litellm_params) or {}
+        names: Final = tuple(dict.fromkeys((model, f"{custom_llm_provider}/{model}")))
+        return (
+            any(isinstance(deployment.get(key), bool) for key in _EFFORT_CAPABILITY_KEYS)
+            or any(
+                AnthropicModelInfo._get_provider_resolved_capability(model, key, custom_llm_provider) is not None
+                for key in _EFFORT_CAPABILITY_KEYS
+            )
+            or any(
+                AnthropicModelInfo._get_model_capability(name, key) is not None
+                for name, key in product(names, _EFFORT_CAPABILITY_KEYS)
+            )
         )
 
     @staticmethod

@@ -2720,21 +2720,57 @@ def test_anthropic_chat_request_keeps_an_effort_level_the_name_supports_over_a_n
     assert result.get("output_config") == {"effort": "xhigh"}
 
 
+@pytest.mark.parametrize(
+    ("registrations", "litellm_params"),
+    [
+        pytest.param(
+            {"claude-house-noeffort": {**_PRICES_ONLY_ROW, "supports_output_config": False}},
+            {"drop_params": True, "base_model": "claude-sonnet-4-6"},
+            id="registered_bare_name",
+        ),
+        pytest.param(
+            {"anthropic/claude-house-noeffort": {**_PRICES_ONLY_ROW, "supports_output_config": False}},
+            {"drop_params": True, "base_model": "claude-sonnet-4-6"},
+            id="registered_provider_name",
+        ),
+        pytest.param(
+            {},
+            {"drop_params": True, "base_model": "claude-sonnet-4-6", "model_info": {"supports_output_config": False}},
+            id="deployment_model_info",
+        ),
+    ],
+)
 def test_anthropic_chat_request_drop_params_drops_an_effort_the_name_disables_despite_a_capable_base_model(
-    monkeypatch: pytest.MonkeyPatch,
+    registrations: dict[str, dict[str, object]], litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    litellm.register_model({"claude-house-noeffort": {**_PRICES_ONLY_ROW, "supports_output_config": False}})
+    litellm.register_model(registrations)
 
     result: Final = AnthropicConfig().transform_request(
         model="claude-house-noeffort",
         messages=[{"role": "user", "content": "Hello"}],
         optional_params={"output_config": {"effort": "low"}},
-        litellm_params={"drop_params": True, "base_model": "claude-sonnet-4-6"},
+        litellm_params=litellm_params,
         headers={},
     )
 
     assert result.get("output_config") is None
+
+
+def test_vertex_anthropic_request_strips_an_effort_the_deployment_disables_despite_a_capable_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = VertexAIAnthropicConfig().transform_request(
+        model="claude-house-noeffort",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params={"base_model": "claude-sonnet-4-6", "model_info": {"supports_output_config": False}},
+        headers={},
+    )
+
+    assert "output_config" not in result
 
 
 def test_anthropic_drop_params_strips_output_config_for_pre_4_5_models():

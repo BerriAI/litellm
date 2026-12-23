@@ -3317,7 +3317,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if (
             AnthropicModelInfo.is_catalog_model(model, provider)
             or self._model_supports_effort_param(model, provider)
-            or AnthropicModelInfo.states_effort_support(model, provider)
+            or AnthropicModelInfo.states_effort_support(model, provider, litellm_params)
         ):
             return model
         base_model: Final = litellm_params.get("base_model")
