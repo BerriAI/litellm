@@ -20,6 +20,7 @@ pub mod query;
 pub mod quote;
 pub mod rates;
 pub mod receipt;
+pub mod replicate;
 pub mod rerank;
 pub mod route;
 pub mod row;

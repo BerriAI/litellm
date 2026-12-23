@@ -1,0 +1,47 @@
+{
+ "usd_per_second": 0.0014,
+ "cases": [
+  {
+   "name": "measured_request_time",
+   "total_time_ms": 2345.0,
+   "created": null,
+   "ended": null,
+   "cost": 0.003283
+  },
+  {
+   "name": "measured_time_wins_over_the_response",
+   "total_time_ms": 2345.0,
+   "created": 1700000000.0,
+   "ended": 1700000012.5,
+   "cost": 0.003283
+  },
+  {
+   "name": "response_timestamps",
+   "total_time_ms": 0.0,
+   "created": 1700000000.0,
+   "ended": 1700000012.5,
+   "cost": 0.017499999999999998
+  },
+  {
+   "name": "no_end_time",
+   "total_time_ms": 0.0,
+   "created": 1700000000.0,
+   "ended": null,
+   "cost": 0.0
+  },
+  {
+   "name": "no_start_time",
+   "total_time_ms": 0.0,
+   "created": null,
+   "ended": 1700000012.5,
+   "cost": 0.0
+  },
+  {
+   "name": "nothing_reported",
+   "total_time_ms": 0.0,
+   "created": null,
+   "ended": null,
+   "cost": 0.0
+  }
+ ]
+}

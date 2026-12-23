@@ -542,6 +542,18 @@ mod tests {
         },
         Ok(Rule::Anthropic)
     )]
+    #[case::gemini_flat_price_per_output(
+        Provider::Other("gemini".to_owned()),
+        "lyria",
+        TestRow {
+            prices: prices(&[
+                (Meter::TEXT_INPUT, ServiceTier::Standard, BASE, 1.0),
+                (Meter::Output(OutputUnit::Image(None)), ServiceTier::Standard, BASE, 1.0),
+            ]),
+            ..TestRow::default()
+        },
+        Err(Kind::Tokens)
+    )]
     fn a_row_main_prices_another_way_is_left_to_python(
         #[case] provider: Provider,
         #[case] model: &str,
