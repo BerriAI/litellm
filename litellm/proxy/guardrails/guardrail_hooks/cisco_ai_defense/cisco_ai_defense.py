@@ -1778,6 +1778,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return False
         applied = False
         for index, item in enumerate(output_items):
+            args_key = "input" if self._field(item, "type") == "custom_tool_call" else "arguments"
+            args = self._field(item, args_key)
             if hosted_web_tool_arguments(item):
                 output_items[index] = with_web_search_call_arguments(item, "{}")  # rebind-ok: in-place redaction
                 applied = True
@@ -1796,8 +1798,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                                 applied = True
                             except (AttributeError, TypeError, ValueError):
                                 continue
-            args_key = "input" if self._field(item, "type") == "custom_tool_call" else "arguments"
-            args = self._field(item, args_key)
             if isinstance(args, str) and args:
                 self._clear_arguments_field(item, args_key)
                 applied = True

@@ -114,6 +114,10 @@ def test_custom_tool_input_in_a_responses_reply_is_cleared_when_cisco_redacts_it
     headers: Final = {"Authorization": f"Bearer {guarded.gateway.key}"}
     response: Final = guarded.gateway.client.post("/v1/responses", json=body, headers=headers)
     assert response.status_code == 200, response.text
+    scans: Final = [_JSON_OBJECT.validate_json(request.body)["messages"] for request in guarded.vendor.drain()]
+    assert scans == [
+        [{"role": "user", "content": "mail the customer"}, {"role": "assistant", "content": _CALL["input"]}]
+    ]
     output: Final = _JSON_OBJECT.validate_json(response.content)["output"]
     assert isinstance(output, list), output
     assert [(object_value(item)["type"], object_value(item)["input"]) for item in output] == [("custom_tool_call", "")]
