@@ -16522,7 +16522,8 @@
       "failedRequests": "失败请求",
       "avgResponseTimeMs": "平均响应时间（毫秒）",
       "cacheReadInputTokens": "缓存读取输入 Token",
-      "cacheCreationInputTokens": "缓存写入输入 Token"
+      "cacheCreationInputTokens": "缓存写入输入 Token",
+      "cacheHitRate": "缓存命中率"
     },
     "topKeys": {
       "title": "费用最高的虚拟密钥",
@@ -16552,6 +16553,16 @@
       "promptCaching": "提示词缓存指标",
       "cacheRead": "缓存读取：{{tokens}} 个 Token",
       "cacheCreation": "缓存创建：{{tokens}} 个 Token",
+      "cacheHitRate": "缓存命中率：{{rate}}",
+      "cacheHitRateFormula": "缓存读取 Token / 输入 Token 总数 × 100（不含输出 Token）",
+      "cacheHitRateNoData": "暂无数据",
+      "cacheViewLabel": "提示词缓存视图",
+      "cacheViewTokens": "Token 数",
+      "cacheViewHitRate": "命中率 %",
+      "cacheReadLabel": "缓存读取",
+      "cacheCreationLabel": "缓存创建",
+      "totalInputLabel": "输入总量",
+      "tokensCount": "{{tokens}} 个 Token",
       "totalTokensOverTime": "Token 总数趋势",
       "totalRequestsOverTime": "请求总数趋势"
     },
