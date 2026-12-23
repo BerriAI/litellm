@@ -4441,7 +4441,7 @@ async def test_sampling_inside_a_tool_call_runs_on_the_tool_calls_slot_and_settl
         "call_type": CallTypes.acompletion.value,
         "standard_logging_object": {"metadata": {"user_api_key_hash": api_key}},
     }
-    with borrowing_request_slot(get_request_stash()):
+    async with borrowing_request_slot(get_request_stash()):
         await pre_call(
             {
                 "model": "gpt-4o-mini",
@@ -4509,7 +4509,7 @@ async def test_sampling_outside_a_tool_call_takes_and_gives_back_a_slot_of_its_o
             "litellm_call_id": "listing-outer",
         }
     )
-    with borrowing_request_slot(None):
+    async with borrowing_request_slot(None):
         await pre_call(
             {
                 "model": "gpt-4o-mini",
