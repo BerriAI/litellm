@@ -21836,6 +21836,8 @@
     "coralbricks/glm-5.3-fast": {
         "cache_creation_input_token_cost": 1.68e-06,
         "cache_read_input_token_cost": 0.0,
+        "deprecation_date": "2026-10-18",
+        "deprecation_source": "https://www.coralbricks.ai/docs",
         "input_cost_per_token": 1.12e-06,
         "litellm_provider": "coralbricks",
         "max_input_tokens": 1048576,
@@ -21854,11 +21856,14 @@
         "supports_reasoning": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "successor_model": "coralbricks/deepseek-v4.1-flash-fast"
     },
     "coralbricks/glm-5.3-fp4": {
         "cache_creation_input_token_cost": 1.68e-06,
         "cache_read_input_token_cost": 0.0,
+        "deprecation_date": "2026-10-18",
+        "deprecation_source": "https://www.coralbricks.ai/docs",
         "input_cost_per_token": 1.12e-06,
         "litellm_provider": "coralbricks",
         "max_input_tokens": 1048576,
@@ -21877,11 +21882,14 @@
         "supports_reasoning": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "successor_model": "coralbricks/deepseek-v4.1-flash-fast"
     },
     "coralbricks/glm-5.3": {
         "cache_creation_input_token_cost": 1.68e-06,
         "cache_read_input_token_cost": 0.0,
+        "deprecation_date": "2026-10-18",
+        "deprecation_source": "https://www.coralbricks.ai/docs",
         "input_cost_per_token": 1.12e-06,
         "litellm_provider": "coralbricks",
         "max_input_tokens": 1048576,
@@ -21900,7 +21908,8 @@
         "supports_reasoning": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "successor_model": "coralbricks/deepseek-v4.1-flash-fast"
     },
     "coralbricks/deepseek-v4.1-flash-fast": {
         "cache_creation_input_token_cost": 3.25e-07,
@@ -21926,14 +21935,14 @@
         "supports_vision": true
     },
     "coralbricks/deepseek-v4.1-flash-fast-fp4": {
-        "cache_creation_input_token_cost": 9e-08,
-        "cache_read_input_token_cost": 0.0,
-        "input_cost_per_token": 1e-08,
+        "cache_creation_input_token_cost": 3.25e-07,
+        "cache_read_input_token_cost": 6.5e-09,
+        "input_cost_per_token": 3.25e-07,
         "litellm_provider": "coralbricks",
         "max_input_tokens": 1048576,
-        "max_output_tokens": 1048576,
+        "max_output_tokens": 393216,
         "mode": "chat",
-        "output_cost_per_token": 1.2e-06,
+        "output_cost_per_token": 1.3e-06,
         "source": "https://www.coralbricks.ai/pricing",
         "supported_endpoints": [
             "/v1/chat/completions",
