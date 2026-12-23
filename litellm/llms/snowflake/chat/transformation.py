@@ -3,6 +3,7 @@ Snowflake Cortex REST API — Chat Transformation
 
 Routes to native Cortex REST API endpoints based on model:
   - Claude models → POST /api/v2/cortex/v1/messages (Anthropic format)
+  - Snowflake Decision models → POST /api/v2/aigateways/SNOWFLAKE/v1/systemone (state and questions)
   - All other models → POST /api/v2/cortex/v1/chat/completions (OpenAI format)
 
 Ref: https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-rest-api
@@ -49,6 +50,13 @@ from litellm.types.utils import (
 from ...base_llm.base_model_iterator import BaseModelResponseIterator
 from ...openai_like.chat.transformation import OpenAIGPTConfig
 from ..utils import SnowflakeBaseConfig
+from .decision import (
+    DECISION_ROUTE,
+    decision_gateway_url,
+    is_snowflake_decision_model,
+    transform_decision_request,
+    transform_decision_response,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -117,6 +125,12 @@ def is_snowflake_claude_model(model: str) -> bool:
     """Return True if model name (after stripping snowflake/ prefix) is a Claude model."""
     name: Final = model.lower().removeprefix("snowflake/")
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
+
+
+def _cortex_route(model: str) -> str:
+    if is_snowflake_decision_model(model):
+        return DECISION_ROUTE
+    return _CORTEX_MESSAGES_ROUTE if is_snowflake_claude_model(model) else _CORTEX_CHAT_COMPLETIONS_ROUTE
 
 
 def _rewrite_full_cortex_endpoint_url(api_base: str, route: str) -> str | None:
@@ -254,6 +268,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
     Auto-routes based on model name:
       - Claude models → /api/v2/cortex/v1/messages (Anthropic Messages format)
+      - Snowflake Decision models → /api/v2/aigateways/SNOWFLAKE/v1/systemone (state and questions)
       - All others   → /api/v2/cortex/v1/chat/completions (OpenAI format)
 
     Auth:
@@ -266,6 +281,8 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         return super().get_config()
 
     def get_supported_openai_params(self, model: str) -> list[str]:
+        if is_snowflake_decision_model(model):
+            return ["stream"]
         params: Final = [
             "temperature",
             "max_tokens",
@@ -290,13 +307,24 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
-        route: Final = _CORTEX_MESSAGES_ROUTE if is_snowflake_claude_model(model) else _CORTEX_CHAT_COMPLETIONS_ROUTE
+        route: Final = _cortex_route(model)
         if api_base:
+            gateway_url: Final = decision_gateway_url(api_base) if is_snowflake_decision_model(model) else None
+            if gateway_url is not None:
+                return gateway_url
             rewritten_url: Final = _rewrite_full_cortex_endpoint_url(api_base, route)
             if rewritten_url is not None:
                 return rewritten_url
         resolved_base: Final = self._get_api_base(api_base, optional_params)
         return join_api_base(resolved_base, route)
+
+    def should_fake_stream(
+        self,
+        model: str | None,
+        stream: bool | None,
+        custom_llm_provider: str | None = None,
+    ) -> bool:
+        return model is not None and is_snowflake_decision_model(model)
 
     def validate_environment(
         self,
@@ -466,8 +494,10 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         headers: Mapping[str, object],
     ) -> dict[str, object]:
         stream: Final[bool] = optional_params.pop("stream", False) or False
-        extra_body: Final = optional_params.pop("extra_body", {})
+        extra_body: Final = as_str_mapping(optional_params.pop("extra_body", None)) or {}
 
+        if is_snowflake_decision_model(model):
+            return transform_decision_request(model, messages, optional_params)
         if is_snowflake_claude_model(model):
             return self._transform_request_anthropic(model, messages, optional_params, stream, extra_body)
         return self._transform_request_openai(model, messages, optional_params, stream, extra_body)
@@ -593,6 +623,15 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         api_key: str | None = None,
         json_mode: bool | None = None,
     ) -> ModelResponse:
+        if is_snowflake_decision_model(model):
+            return self._transform_response_openai(
+                model,
+                transform_decision_response(model, raw_response),
+                model_response,
+                logging_obj,
+                request_data,
+                messages,
+            )
         if is_snowflake_claude_model(model):
             return self._transform_response_anthropic(
                 model, raw_response, model_response, logging_obj, request_data, messages

@@ -62494,6 +62494,14 @@
         "max_output_tokens": 8192,
         "mode": "chat"
     },
+    "snowflake/snowflake-decision": {
+        "input_cost_per_token": 4.2e-08,
+        "litellm_provider": "snowflake",
+        "max_input_tokens": 65535,
+        "mode": "chat",
+        "output_cost_per_token": 4.2e-08,
+        "source": "https://docs.snowflake.com/en/release-notes/2026/other/2026-11-20-ai-complete-snowflake-decision-public-preview"
+    },
     "snowflake/snowflake-llama-3.1-405b": {
         "litellm_provider": "snowflake",
         "max_input_tokens": 8000,
