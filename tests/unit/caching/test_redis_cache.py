@@ -1668,6 +1668,42 @@ def test_batch_cache_write_flushes_scoped_ttls_on_successive_event_loops(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_batch_cache_write_preserves_ttl_until_flush_size(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns", redis_flush_size=2)
+    pipe = _SetRecordingPipeline()
+    client = MagicMock()
+    client.pipeline = MagicMock(return_value=pipe)
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        await redis_cache.batch_cache_write("k1", "v1", ttl=120)
+        assert pipe.executes == 0
+
+        await redis_cache.batch_cache_write("k2", "v2", ttl=3600)
+        assert pipe.executes == 1
+
+    assert pipe.sets == [
+        ("ns:k1", '"v1"', timedelta(seconds=120)),
+        ("ns:k2", '"v2"', timedelta(seconds=3600)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_batch_cache_write_prefers_scoped_ttl_over_ttl(monkeypatch, redis_no_ping):
+    monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
+    redis_cache = RedisCache(namespace="ns", redis_flush_size=5)
+    pipe = _SetRecordingPipeline()
+    client = MagicMock()
+    client.pipeline = MagicMock(return_value=pipe)
+
+    with patch.object(redis_cache, "init_async_client", return_value=client):
+        await redis_cache.batch_cache_write("k1", "v1", scoped_ttl=15, ttl=3600)
+        assert pipe.executes == 1
+
+    assert pipe.sets == [("ns:k1", '"v1"', timedelta(seconds=15))]
+
+
+@pytest.mark.asyncio
 async def test_async_set_cache_pipeline_with_ttls_keeps_each_entry_ttl(monkeypatch, redis_no_ping):
     monkeypatch.setenv("REDIS_HOST", "https://my-test-host")
     monkeypatch.setattr(litellm, "default_redis_ttl", 300)

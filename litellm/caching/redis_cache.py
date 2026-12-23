@@ -652,7 +652,7 @@ class RedisCache(BaseCache):
         # redis namespaces
         self.namespace = namespace
         # for high traffic, we store the redis results in memory and then batch write to redis
-        self.redis_batch_writing_buffer: Final = deque[tuple[str, object, int | None]]()
+        self.redis_batch_writing_buffer: Final = deque[tuple[str, object, float | None]]()
         self._batch_buffer_lock: Final = threading.Lock()
         self._batch_flush_locks: Final = WeakValueDictionary[int | None, asyncio.Lock]()
         if redis_flush_size is None:
@@ -1454,10 +1454,18 @@ class RedisCache(BaseCache):
             _record_swallowed_redis_failure(self._health, e)
 
     @_redis_circuit_breaker_guard
-    async def batch_cache_write(self, key: str, value: object, scoped_ttl: int | None = None, **kwargs: object):
+    async def batch_cache_write(
+        self,
+        key: str,
+        value: object,
+        scoped_ttl: int | None = None,
+        ttl: float | None = None,
+        **kwargs: object,
+    ):
+        entry_ttl: Final[float | None] = scoped_ttl if scoped_ttl is not None else ttl
         async with self._batch_flush_lock():
             with self._batch_buffer_lock:
-                self.redis_batch_writing_buffer.append((key, value, scoped_ttl))
+                self.redis_batch_writing_buffer.append((key, value, entry_ttl))
                 should_flush: Final = (
                     scoped_ttl is not None or len(self.redis_batch_writing_buffer) >= self.redis_flush_size
                 )
