@@ -740,20 +740,18 @@ impl<'a> Lookup<'a> {
 /// `_core_should_include_deployment`: the team's deployment under its public name, or a
 /// deployment of the group the team may use.
 fn should_include(model_name: &str, view: &View<'_>, team_id: Option<&str>) -> bool {
-    let team_value = team_id.map(|team| Value::String(team.to_owned()));
     let model_team = view.info.get("team_id");
-    if let Some(team) = &team_value
-        && model_team == Some(team)
-        && view.info.get("team_public_model_name") == Some(&Value::String(model_name.to_owned()))
-    {
-        return true;
-    }
+    let owned_by_caller =
+        team_id.is_some_and(|team| model_team.and_then(Value::as_str) == Some(team));
     if view.name == model_name {
-        return team_value.is_none()
-            || model_team.is_none_or(Value::is_null)
-            || model_team == team_value.as_ref();
+        return team_id.is_none() || owned_by_caller || model_team.is_none_or(Value::is_null);
     }
-    false
+    owned_by_caller
+        && view
+            .info
+            .get("team_public_model_name")
+            .and_then(Value::as_str)
+            == Some(model_name)
 }
 
 /// `deployment_usable_by_team`: a deployment no team owns, or one the team owns.
@@ -832,6 +830,39 @@ mod tests {
         assert_eq!(lookup.all("gpt", Some("V"), None), vec![at(0)]);
         assert_eq!(lookup.all("gpt", None, None), vec![at(0), at(2)]);
         assert_eq!(lookup.all("missing", None, None), vec![]);
+    }
+
+    #[test]
+    fn a_team_scan_of_an_unindexed_name_keeps_shared_deployments_and_the_teams_own() {
+        let registry = registry(json!([
+            entry("gpt", "a", json!({})),
+            entry(
+                "team-gpt",
+                "t",
+                json!({"team_id": "T", "team_public_model_name": "gpt"})
+            ),
+            entry("gpt", "b", json!({"team_id": "U"})),
+            entry("gpt", "c", json!({"team_id": null})),
+        ]));
+        let changes = crate::registry::ChangeSet {
+            host_index: Some(crate::host_index::IndexWrite {
+                model_name: Some(serde_json::Map::new()),
+                team_model: Some(Vec::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let registry = registry.apply(&changes, None).unwrap();
+        let lookup = Lookup::new(&registry);
+        assert_eq!(
+            lookup.all("gpt", Some("T"), None),
+            vec![at(0), at(1), at(3)]
+        );
+        assert_eq!(
+            lookup.all("gpt", Some("U"), None),
+            vec![at(0), at(2), at(3)]
+        );
+        assert_eq!(lookup.all("gpt", Some("V"), None), vec![at(0), at(3)]);
     }
 
     #[test]
