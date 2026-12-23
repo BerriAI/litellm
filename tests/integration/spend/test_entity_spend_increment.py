@@ -1,12 +1,15 @@
 """One spend flush adds every row's cost to its key, user, team, organization, project, tag, agent, and access group."""
 
 import asyncio
+import json
+import os
 import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Final, LiteralString
 
+import psycopg
 import pytest
 from integration._support.database import read_rows, write_rows
 from integration._support.prisma_clients import connected_proxy_prisma
@@ -97,6 +100,7 @@ _KEYS: Final = _ENTITIES[0]
 def prefix() -> Iterator[str]:
     value: Final = f"spend-increment-{uuid.uuid4().hex}"
     yield value
+    write_rows('DELETE FROM "LiteLLM_TeamMembership" WHERE user_id LIKE %s', (f"{value}%",))
     for entity in _ENTITIES:
         write_rows(entity.remove, (f"{value}%",))
 
@@ -175,3 +179,38 @@ async def test_pods_flushing_the_same_keys_in_different_orders_never_deadlock_or
         'SELECT DISTINCT spend FROM "LiteLLM_VerificationToken" WHERE token LIKE %s', (f"{prefix}%",)
     )
     assert spends == [{"spend": pytest.approx(1 + _FLUSHERS * _ROUNDS * 0.5)}]
+
+
+@pytest.mark.asyncio
+async def test_a_member_spend_flush_waits_for_every_teams_roster_change_and_never_recreates_a_removed_member(
+    prefix: str,
+) -> None:
+    teams: Final = tuple(f"{prefix}-{index}" for index in range(3))
+    member: Final = f"{prefix}-member"
+    roster: Final = json.dumps([{"user_id": member, "role": "user"}])
+    for team in teams:
+        write_rows(
+            'INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles) VALUES (%s, %s::jsonb)', (team, roster)
+        )
+
+    async with connected_proxy_prisma() as client:
+        await _flush(client, "team_member_list_transactions", {f"team_id::{teams[0]}::user_id::{member}": 0.5})
+        with psycopg.connect(os.environ["DATABASE_URL"]) as roster_change:
+            roster_change.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (teams[-1],))
+            flush: Final = asyncio.create_task(
+                _flush(
+                    client,
+                    "team_member_list_transactions",
+                    {f"team_id::{team}::user_id::{member}": 0.5 for team in teams},
+                )
+            )
+            _ = await asyncio.wait((flush,), timeout=0.5)
+            assert not flush.done()
+            roster_change.execute(
+                "UPDATE \"LiteLLM_TeamTable\" SET members_with_roles = '[]' WHERE team_id = %s", (teams[-1],)
+            )
+        await flush
+
+    assert read_rows(
+        'SELECT team_id, spend FROM "LiteLLM_TeamMembership" WHERE user_id = %s ORDER BY team_id', (member,)
+    ) == [{"team_id": teams[0], "spend": 1.0}, {"team_id": teams[1], "spend": 0.5}]

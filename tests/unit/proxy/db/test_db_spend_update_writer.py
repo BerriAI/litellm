@@ -32,7 +32,6 @@ from litellm.proxy._types import DailyTagSpendTransaction, Litellm_EntityType, S
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import (
     _SPEND_TABLE_COMMIT_ORDER,
-    _TEAM_ADVISORY_LOCK_SQL,
     _TEAM_MEMBER_SPEND_SQL,
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
@@ -1570,10 +1569,7 @@ async def test_commit_spend_updates_to_db_writes_team_member_spend_in_one_roster
     )
 
     _lock_timeout_call, lock_call, spend_call = mock_transaction.execute_raw.await_args_list
-    lock_statement, locked_team_id = lock_call.args
-    assert lock_statement is _TEAM_ADVISORY_LOCK_SQL
-    assert locked_team_id == team_id
-    assert "pg_advisory_xact_lock(hashtext($1))" in lock_statement
+    assert json.loads(lock_call.args[1]) == [team_id]
     statement, members = spend_call.args
     assert statement is _TEAM_MEMBER_SPEND_SQL
     assert json.loads(members) == [{"user_id": user_id, "team_id": team_id, "cost": response_cost}]
@@ -1616,13 +1612,9 @@ async def test_commit_spend_updates_to_db_orders_team_member_rows_by_team_then_u
         ),
     )
 
-    _lock_timeout_call, *lock_calls, spend_call = mock_transaction.execute_raw.await_args_list
+    _lock_timeout_call, lock_call, spend_call = mock_transaction.execute_raw.await_args_list
     _statement, members = spend_call.args
-    assert [lock_call.args for lock_call in lock_calls] == [
-        (_TEAM_ADVISORY_LOCK_SQL, "eng"),
-        (_TEAM_ADVISORY_LOCK_SQL, "eng-b"),
-        (_TEAM_ADVISORY_LOCK_SQL, "eng2"),
-    ]
+    assert json.loads(lock_call.args[1]) == ["eng", "eng-b", "eng2"]
     assert [(row["team_id"], row["user_id"], row["cost"]) for row in json.loads(members)] == [
         ("eng", "user_x", 0.3),
         ("eng", "user_y", 0.2),

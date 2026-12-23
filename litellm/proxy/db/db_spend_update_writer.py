@@ -693,6 +693,13 @@ async def _requeue_daily_spend_the_commit_left_behind(
 # so the roster check below cannot interleave with their writes. A row lock would deadlock with the
 # access-group endpoints, which lock a team row after an access-group lock.
 _TEAM_ADVISORY_LOCK_SQL: Final = "SELECT pg_advisory_xact_lock(hashtext($1)) IS NULL AS locked"
+_LOCK_TEAMS_IN_ORDER_SQL: Final = """
+SELECT pg_advisory_xact_lock(hashtext(team.id)) IS NULL AS locked
+FROM (
+    SELECT listed.id FROM jsonb_array_elements_text($1::jsonb) WITH ORDINALITY AS listed(id, position)
+    ORDER BY listed.position
+) AS team
+"""
 
 # One statement adds every member's cost to their membership row. A missing row is created only
 # while the user is still on the team's roster, so a spend flush landing after a removal never
@@ -803,8 +810,8 @@ async def lock_teams(transaction: _SpendTransaction, team_ids: tuple[str, ...]) 
 async def _write_team_member_spend(transaction: _SpendTransaction, spend_by_member_key: Mapping[str, float]) -> None:
     # key is "team_id::<value>::user_id::<value>"; locks are taken in sorted team_id order like the team endpoints
     rows: Final = sorted((key.split("::")[1], key.split("::")[3], cost) for key, cost in spend_by_member_key.items())
-    for team_id in dict.fromkeys(team_id for team_id, _user_id, _cost in rows):
-        _ = await transaction.execute_raw(_TEAM_ADVISORY_LOCK_SQL, team_id)
+    team_ids: Final = tuple(dict.fromkeys(team_id for team_id, _user_id, _cost in rows))
+    _ = await transaction.execute_raw(_LOCK_TEAMS_IN_ORDER_SQL, json.dumps(team_ids))
     members: Final = tuple(
         _MemberSpendRow(user_id=user_id, team_id=team_id, cost=cost) for team_id, user_id, cost in rows
     )
