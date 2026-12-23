@@ -34,7 +34,7 @@ from pydantic import BaseModel, model_serializer
 import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
-from litellm.integrations.custom_guardrail import ModifyResponseException
+from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
@@ -1254,6 +1254,33 @@ async def test_async_data_generator_yields_sse_chunks_and_done(monkeypatch):
             }
         ],
     }
+
+
+@pytest.mark.asyncio
+async def test_async_data_generator_runs_a_per_chunk_hook_assigned_mid_stream_on_the_rest_of_that_stream(monkeypatch):
+    guardrail = CustomGuardrail(guardrail_name="starts-checking-late", default_on=True, event_hook="post_call")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+    seen: list[str] = []
+
+    async def record_text_so_far(user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        seen.append(response)
+
+    async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+        yield _simple_chunk(content="one")
+        setattr(guardrail, "async_post_call_streaming_hook", record_text_so_far)
+        yield _simple_chunk(content="two")
+        yield _simple_chunk(content="three")
+
+    sent = [
+        frame
+        async for frame in async_data_generator(
+            response=provider_stream(), user_api_key_dict=_user_auth(), request_data={"model": "gpt-4"}
+        )
+    ]
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (seen, len(sent)) == (["onetwo", "onetwothree"], 4)
 
 
 @pytest.mark.asyncio
@@ -3571,3 +3598,32 @@ async def test_a_passthrough_block_raised_before_a_responses_stream_sends_a_fram
     assert [event["delta"] for event in events if event["type"] == "response.output_text.delta"] == [
         "blocked by policy"
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_the_failure_hook_replaced_fails_a_responses_stream_with_the_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ReplacesClientErrors()])
+
+    async def upstream() -> AsyncIterator[object]:
+        raise ModifyResponseException(
+            message="blocked by policy", model="local-model", request_data={"stream": True}, guardrail_name="g"
+        )
+        yield
+
+    frames: Final = "".join(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in select_data_generator(
+                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+            )
+        ]
+    )
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == ["response.failed"], frames
+    assert "Request blocked by policy" in events[0]["response"]["error"]["message"], frames
+    assert "blocked by policy" not in frames.replace("Request blocked by policy", ""), frames

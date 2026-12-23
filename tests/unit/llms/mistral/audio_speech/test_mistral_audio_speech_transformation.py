@@ -307,3 +307,31 @@ def test_transform_response_rejects_a_request_body_that_is_not_a_json_object(
             raw_response=raw_response,
             logging_obj=MagicMock(),
         )
+
+
+def test_speech_cost_bills_the_spaces_mistral_charges_for():
+    text: Final = "The quick brown fox jumps over the lazy dog"
+    raw_response: Final = httpx.Response(
+        200,
+        json={"audio_data": _SPEECH_AUDIO_B64},
+        request=httpx.Request(
+            "POST",
+            SPEECH_URL,
+            json={"model": "voxtral-mini-tts-3-1", "input": text, "response_format": "mp3"},
+        ),
+    )
+    speech: Final = MistralTextToSpeechConfig().transform_text_to_speech_response(
+        model="voxtral-mini-tts-3-1",
+        raw_response=raw_response,
+        logging_obj=MagicMock(),
+    )
+    cost: Final = litellm.completion_cost(
+        completion_response=speech,
+        model="mistral/voxtral-mini-tts-3-1",
+        custom_llm_provider="mistral",
+        call_type="speech",
+        prompt=text,
+    )
+    price_per_character: Final = litellm.model_cost["mistral/voxtral-mini-tts-3-1"]["input_cost_per_character"]
+    assert len(text) == 43
+    assert cost == pytest.approx(43 * price_per_character)
