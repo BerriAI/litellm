@@ -91,6 +91,14 @@ def connect_claude_code(client: CredentialsManagementClient, name: str) -> None:
     click.echo(f"Connected {account.email} to {name}. Claude Code keeps the login on this device.")
 
 
+def _no_overage(limit: object) -> bool:
+    match limit:
+        case {"isUsingOverage": False}:
+            return True
+        case _:
+            return False
+
+
 def _verified_output(raw: bytes) -> str | None:
     try:
         frames: Final = tuple(_FRAME.validate_json(line) for line in raw.splitlines() if line.strip())
@@ -102,7 +110,7 @@ def _verified_output(raw: bytes) -> str | None:
         return None
     if init.get("apiKeySource") != "none" or init.get("tools") != []:
         return None
-    if not limits or not all(isinstance(limit, dict) and limit.get("isUsingOverage") is False for limit in limits):
+    if not limits or not all(_no_overage(limit) for limit in limits):
         return None
     match frames[-1]:
         case {

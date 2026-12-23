@@ -645,11 +645,12 @@ def _authenticated_user_id(user_api_key_dict: UserAPIKeyAuth) -> str:
 
 
 def _is_claude_code_connection(credential: CredentialItem | None) -> bool:
-    return (
-        credential is not None
-        and credential.credential_values == {"anthropic_auth_type": "claude_code_per_user"}
-        and stored_credential_provider(credential.credential_info.get("custom_llm_provider")) == "anthropic"
+    if credential is None or credential.credential_values != {"anthropic_auth_type": "claude_code_per_user"}:
+        return False
+    info: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
+        credential.credential_info  # pyright: ignore[reportUnknownMemberType]  # untyped credential field
     )
+    return stored_credential_provider(info.get("custom_llm_provider")) == "anthropic"
 
 
 def _per_user_credential_or_404(credential_name: str) -> CredentialItem:
