@@ -155902,5 +155902,331 @@
         "mode": "image_generation",
         "output_cost_per_billable_unit": 0.04,
         "source": "https://fal.ai/models/comfy-org/tatami/image-to-material"
+    },
+    "modapi/claude-fable-5-2": {
+        "cache_creation_input_token_cost": 1.5e-06,
+        "cache_creation_input_token_cost_above_1hr": 2.4e-06,
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 1.2e-06,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 6e-06,
+        "source": "https://modapi.ai/pricing?search=claude-fable-5-2",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_vision": true
+    },
+    "modapi/claude-opus-5-6": {
+        "input_cost_per_token": 6e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 3e-06,
+        "source": "https://modapi.ai/pricing?search=claude-opus-5-6",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_reasoning": true,
+        "supports_vision": true,
+        "thinking_always_on": true
+    },
+    "modapi/claude-opus-5-5": {
+        "cache_creation_input_token_cost": 7.5e-07,
+        "cache_creation_input_token_cost_above_1hr": 1.2e-06,
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 6e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 3e-06,
+        "source": "https://modapi.ai/pricing?search=claude-opus-5-5",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_vision": true
+    },
+    "modapi/claude-sonnet-5-6": {
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-06,
+        "source": "https://modapi.ai/pricing?search=claude-sonnet-5-6",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_reasoning": true,
+        "supports_vision": true,
+        "thinking_always_on": true
+    },
+    "modapi/claude-sonnet-5-5": {
+        "cache_creation_input_token_cost": 3.75e-07,
+        "cache_creation_input_token_cost_above_1hr": 6e-07,
+        "cache_read_input_token_cost": 1.5e-08,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-06,
+        "source": "https://modapi.ai/pricing?search=claude-sonnet-5-5",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_vision": true
+    },
+    "modapi/claude-sonnet-4-6": {
+        "cache_creation_input_token_cost": 5.625e-07,
+        "cache_creation_input_token_cost_above_1hr": 9e-07,
+        "cache_read_input_token_cost": 4.5e-08,
+        "input_cost_per_token": 4.5e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 2.25e-06,
+        "source": "https://modapi.ai/pricing?search=claude-sonnet-4-6",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_vision": true
+    },
+    "modapi/gemini-4-carbon": {
+        "input_cost_per_token": 6e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 3e-06,
+        "source": "https://modapi.ai/pricing?search=gemini-4-carbon",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_vision": true
+    },
+    "modapi/gemini-4-neon": {
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-06,
+        "source": "https://modapi.ai/pricing?search=gemini-4-neon",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_vision": true
+    },
+    "modapi/gemini-4-hydrogen": {
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-07,
+        "source": "https://modapi.ai/pricing?search=gemini-4-hydrogen",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_vision": true
+    },
+    "modapi/gemini-helium": {
+        "input_cost_per_token": 1.5e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-07,
+        "source": "https://modapi.ai/pricing?search=gemini-helium",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_vision": true
+    },
+    "modapi/qwen4-max": {
+        "cache_creation_input_token_cost": 1.125e-06,
+        "cache_creation_input_token_cost_above_1hr": 1.8e-06,
+        "cache_read_input_token_cost": 4.5e-08,
+        "input_cost_per_token": 9e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 991808,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 2.7e-06,
+        "source": "https://modapi.ai/pricing?search=qwen4-max",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_vision": true
+    },
+    "modapi/kimi-k3.1-pro": {
+        "input_cost_per_token": 4e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "mode": "chat",
+        "output_cost_per_token": 2e-06,
+        "source": "https://modapi.ai/pricing?search=kimi-k3.1-pro",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_vision": true
+    },
+    "modapi/glm-5.3-flash": {
+        "cache_read_input_token_cost": 1.8e-08,
+        "input_cost_per_token": 9e-08,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 3e-07,
+        "source": "https://modapi.ai/pricing?search=glm-5.3-flash",
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_vision": false
+    },
+    "modapi/MiniMax-M4": {
+        "cache_read_input_token_cost": 3e-08,
+        "input_cost_per_token": 4.8e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 262144,
+        "mode": "chat",
+        "output_cost_per_token": 1.86e-06,
+        "source": "https://modapi.ai/pricing?search=MiniMax-M4",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_vision": true
+    },
+    "modapi/mimo-v2.6-pro": {
+        "input_cost_per_token": 3.915e-07,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 7.83e-07,
+        "source": "https://modapi.ai/pricing?search=mimo-v2.6-pro",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_vision": true
+    },
+    "modapi/mimo-v2.6-flash": {
+        "input_cost_per_token": 8.4e-08,
+        "litellm_provider": "modapi",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 1.68e-07,
+        "source": "https://modapi.ai/pricing?search=mimo-v2.6-flash",
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "text"
+        ],
+        "supports_function_calling": true,
+        "supports_prompt_caching": false,
+        "supports_vision": true
     }
 }
