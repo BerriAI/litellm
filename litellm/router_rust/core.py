@@ -132,6 +132,7 @@ from litellm.router_rust.invoke.endpoints import (
     plan_for,
     realtime_session_refusal,
     reports_own_success,
+    response_not_found,
     scoped_fallback_fields,
     selection_endpoint,
     stamp_error,
@@ -5138,9 +5139,10 @@ class _Driver:
     def _picked_error(self, event: Mapping[str, object]) -> BaseException:
         """The error a pick an event names raised, as a failed step with that error raises it."""
         model: Final = str(event.get("failed_model") or event.get("model"))
-        return self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        refusal: Final = self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             event, model, None, request=self._request, has_input=self._has_input(), tags=not self._sync
         )
+        return response_not_found(self._plan, self._request, refusal)
 
     def _pick_raised(self, error: Exception, *, logged: bool) -> Mapping[str, object]:
         """A pick raised on the host (a strategy, a tag filter, a pre-routing hook): the try fails with
@@ -6544,9 +6546,10 @@ class _Driver:
         model: Final = str(self._request.get("model"))
         primary: Final = self._error_the_client_gets()
         if primary is None:
-            return self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
+            refusal: Final = self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
                 step, model, self._last_error, request=self._request, has_input=self._has_input(), tags=not self._sync
             )
+            return response_not_found(self._plan, self._request, refusal)
         if self._order_failure is not None:
             own, last, label = self._order_failure
             message: Final[object] = getattr(primary, "message", None)

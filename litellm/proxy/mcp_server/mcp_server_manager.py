@@ -1924,6 +1924,16 @@ def _upstream_failure_suffix(exc: BaseException) -> str:
     return f"\n  upstream exchange: {detail}" if detail else ""
 
 
+def _challenge_rejected_forwarded_read(server: MCPServer, error: BaseException) -> None:
+    """Ask the client to sign in again when the upstream answered a read with 401 to its own token."""
+    if not server.is_client_forwarded_token or server.spec_path:
+        return
+    response: Final = get_scope_response()
+    failure: Final = _extract_upstream_auth_failure(error)
+    if response is not None and failure is not None and failure[0] == 401:
+        response.deny(MCPUpstreamAuthError(401, None, server.name, client_reauth=True))
+
+
 async def _note_scope_refusal(
     server: MCPServer, user_api_key_auth: UserAPIKeyAuth | None, error: BaseException
 ) -> None:
@@ -2141,9 +2151,14 @@ def _config_description_as_text(raw_description: object) -> str | None:
     """Return a config file ``description`` as text.
 
     YAML parses unquoted values like ``2024``, ``true`` or a date as
-    non-string types, which ``MCPServer`` rejects.
+    non-string types, which ``MCPServer`` rejects. A ``!!binary`` value
+    arrives as bytes and is decoded, since ``str()`` would give ``b'...'``.
     """
-    return None if raw_description is None else str(raw_description)
+    if raw_description is None:
+        return None
+    if isinstance(raw_description, bytes):
+        return raw_description.decode("utf-8", errors="replace")
+    return str(raw_description)
 
 
 def _normalize_mcp_server_cost_info(mcp_info: MCPInfo) -> None:
@@ -6014,6 +6029,7 @@ class MCPServerManager:
                 allow_input_required=allow_input_required,
             )
         except Exception as error:
+            _challenge_rejected_forwarded_read(server, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
             raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result
@@ -6067,6 +6083,7 @@ class MCPServerManager:
                 get_prompt_request_params, allow_input_required=allow_input_required
             )
         except Exception as error:
+            _challenge_rejected_forwarded_read(server, error)
             await _note_scope_refusal(server, user_api_key_auth, error)
             raise
         return bind_target(result, server) if isinstance(result, InputRequiredResult) else result
@@ -7893,6 +7910,13 @@ class MCPServerManager:
 
         Raises ValueError for an unknown tool and a 403 HTTPException for a blocked stdio server."""
         return tuple(self._resolve_mcp_server_for_tool_call(server_name, name).guardrails or ())
+
+    def server_for_tool_call(self, server_name: str, name: str) -> MCPServer | None:
+        """The server ``call_tool`` runs this tool on, or None when it would refuse the call."""
+        try:
+            return self._resolve_mcp_server_for_tool_call(server_name, name)
+        except (ValueError, HTTPException):
+            return None
 
     def _resolve_mcp_server_for_tool_call(
         self,

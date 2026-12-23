@@ -10,6 +10,10 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
+from litellm.constants import (
+    RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
+)
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, FailedLookup, VersionCached, published
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
@@ -21,6 +25,9 @@ _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
+_MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
+)
 _OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
 _ROW_IDENTITY_FIELDS: Final = frozenset({"key", "litellm_provider"})
 
@@ -160,13 +167,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
         import litellm
         from litellm.secret_managers.main import get_secret_str
 
-        return (
-            api_key
-            or os.environ.get("OLLAMA_API_KEY")
-            or litellm.api_key
-            or litellm.openai_key
-            or get_secret_str("OLLAMA_API_KEY")
-        )
+        return api_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key or get_secret_str("OLLAMA_API_KEY")
 
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str:
@@ -327,6 +328,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
                 url=join_api_base(api_base, "api/show"),
                 json={"name": model},
                 headers=headers,
+                timeout=_MODEL_INFO_LOOKUP_TIMEOUT,
             )
             response.raise_for_status()
         except Exception:
