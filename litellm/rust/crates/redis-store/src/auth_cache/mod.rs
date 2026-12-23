@@ -68,9 +68,11 @@ impl AuthCache {
     pub fn with_clock(remote: Option<Remote>, settings: Settings, now: Clock) -> Self {
         let redis = Arc::new(RemoteSlot::new(remote));
         let partition = || DualCache::new(redis.clone(), settings.memory(), now.clone());
+        let objects = partition();
+        objects.memory().evict_oldest_write_first();
         Self {
             key_objects: partition(),
-            objects: partition(),
+            objects,
             lens_privacy: partition(),
             redis,
             settings: Mutex::new(settings),

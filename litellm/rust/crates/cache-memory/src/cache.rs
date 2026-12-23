@@ -9,7 +9,7 @@ use std::{
 use litellm_cache::Error;
 use parking_lot::Mutex;
 
-use crate::state::{Deadline, State};
+use crate::state::{Deadline, Eviction, State};
 
 const DEFAULT_MAX_SIZE_IN_MEMORY: usize = 200;
 const DEFAULT_TTL: Duration = Duration::from_secs(600);
@@ -131,6 +131,12 @@ impl<V: Clone> InMemoryCache<V> {
 
     pub fn is_empty(&self) -> Result<bool, Error> {
         Ok(self.len()? == 0)
+    }
+
+    /// A full cache gives up the entry written longest ago instead of the one soonest to expire,
+    /// so a short-lived entry outlives the request that wrote it.
+    pub fn evict_oldest_write_first(&self) {
+        self.state.lock().evict_by(Eviction::OldestWrite);
     }
 
     pub fn max_size_in_memory(&self) -> usize {

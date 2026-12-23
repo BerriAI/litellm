@@ -71,6 +71,10 @@ impl<V: Clone> Memory<V> {
         }
     }
 
+    pub fn evict_oldest_write_first(&self) {
+        self.cache.evict_oldest_write_first();
+    }
+
     pub fn get(&self, key: &str) -> Result<Option<V>, Error> {
         self.cache.get_cache(key)
     }

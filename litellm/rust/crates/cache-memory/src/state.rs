@@ -12,6 +12,15 @@ pub(crate) enum Deadline {
 struct Entry<V> {
     value: V,
     expires_at: Duration,
+    written: u64,
+}
+
+/// Which entry a full cache gives up for a new key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Eviction {
+    #[default]
+    SoonestToExpire,
+    OldestWrite,
 }
 
 /// Entries with an exact index of their deadlines: `by_expiry` holds one record per entry, so it
@@ -19,6 +28,9 @@ struct Entry<V> {
 pub(crate) struct State<V> {
     entries: HashMap<String, Entry<V>>,
     by_expiry: BTreeSet<(Duration, String)>,
+    by_write: BTreeSet<(u64, String)>,
+    writes: u64,
+    eviction: Eviction,
 }
 
 impl<V> State<V> {
@@ -26,7 +38,14 @@ impl<V> State<V> {
         Self {
             entries: HashMap::new(),
             by_expiry: BTreeSet::new(),
+            by_write: BTreeSet::new(),
+            writes: 0,
+            eviction: Eviction::default(),
         }
+    }
+
+    pub(crate) fn evict_by(&mut self, eviction: Eviction) {
+        self.eviction = eviction;
     }
 
     pub(crate) fn get(&mut self, key: &str, now: Duration) -> Option<&V> {
@@ -56,7 +75,7 @@ impl<V> State<V> {
         self.by_expiry.iter().map(|(_, key)| key.as_str())
     }
 
-    /// A key the cache does not hold evicts the entries soonest to expire until it fits `capacity`.
+    /// A key the cache does not hold evicts entries in `eviction` order until it fits `capacity`.
     pub(crate) fn write(
         &mut self,
         key: String,
@@ -72,13 +91,27 @@ impl<V> State<V> {
             (Deadline::UnlessLive(at) | Deadline::Always(at), _) => at,
         };
         while self.entries.len() >= capacity {
-            let Some((_, evicted)) = self.by_expiry.pop_first() else {
+            let evicted = match self.eviction {
+                Eviction::SoonestToExpire => self.by_expiry.first().map(|(_, key)| key.clone()),
+                Eviction::OldestWrite => self.by_write.first().map(|(_, key)| key.clone()),
+            };
+            let Some(evicted) = evicted else {
                 break;
             };
-            self.entries.remove(&evicted);
+            self.take(&evicted);
         }
+        self.writes += 1;
+        let written = self.writes;
         self.by_expiry.insert((expires_at, key.clone()));
-        self.entries.insert(key, Entry { value, expires_at });
+        self.by_write.insert((written, key.clone()));
+        self.entries.insert(
+            key,
+            Entry {
+                value,
+                expires_at,
+                written,
+            },
+        );
     }
 
     pub(crate) fn remove(&mut self, key: &str) {
@@ -88,11 +121,13 @@ impl<V> State<V> {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.by_expiry.clear();
+        self.by_write.clear();
     }
 
     fn take(&mut self, key: &str) -> Option<Entry<V>> {
         let entry = self.entries.remove(key)?;
         self.by_expiry.remove(&(entry.expires_at, key.to_owned()));
+        self.by_write.remove(&(entry.written, key.to_owned()));
         Some(entry)
     }
 
@@ -102,8 +137,10 @@ impl<V> State<V> {
             .first()
             .is_some_and(|(expires_at, _)| *expires_at <= now)
         {
-            if let Some((_, key)) = self.by_expiry.pop_first() {
-                self.entries.remove(&key);
+            if let Some((_, key)) = self.by_expiry.pop_first()
+                && let Some(entry) = self.entries.remove(&key)
+            {
+                self.by_write.remove(&(entry.written, key));
             }
         }
     }
