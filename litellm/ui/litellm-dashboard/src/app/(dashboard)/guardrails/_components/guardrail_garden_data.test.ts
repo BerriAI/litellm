@@ -19,6 +19,7 @@ const EXPECTED_PARTNER_LOGO_FILES: Record<string, string> = {
   presidio: "microsoft_azure.svg",
   bedrock: "bedrock.svg",
   lakera: "lakeraai.jpeg",
+  checkpoint: "checkpoint.svg",
   openai_moderation: "openai_small.svg",
   google_model_armor: "google.svg",
   guardrails_ai: "guardrails_ai.jpeg",

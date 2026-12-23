@@ -114,7 +114,7 @@ def _logged_by_inner_guardrail(method: _GuardrailMethodT) -> _GuardrailMethodT:
     return method
 
 
-class _StreamRewriteObserver(CustomGuardrail):
+class StreamRewriteObserver(CustomGuardrail):
     """Stand-in handed to the endpoint translation in place of a streaming pipeline step's
     guardrail. It records whether the guardrail returned different output than it was given,
     which for guardrails like Bedrock's ANONYMIZED action is only known at runtime. Text and
@@ -130,6 +130,8 @@ class _StreamRewriteObserver(CustomGuardrail):
         super().__init__(guardrail_name=inner.guardrail_name)
         self.inner: Final = inner
         self.keeps_tool_calls: Final = keeps_tool_calls
+        self.scan_tool_calls_as_text = inner.scan_tool_calls_as_text
+        self.reads_stream_marks: Final = getattr(inner, "reads_stream_marks", False) is True
         self.rewrote_texts = False
         self.rewrote_tool_calls = False
         self.tool_call_count_change: tuple[int, int] | None = None
@@ -183,7 +185,7 @@ class _StreamRewriteObserver(CustomGuardrail):
         return None
 
 
-def _rewrite_undeliverable_reason(translation_delivers_rewrites: bool, stream_already_sent: bool) -> str | None:
+def stream_rewrite_undeliverable_reason(translation_delivers_rewrites: bool, stream_already_sent: bool) -> str | None:
     if stream_already_sent:
         return "the client already received the stream live"
     if not translation_delivers_rewrites:
@@ -583,12 +585,12 @@ class PipelineExecutor:
             if PipelineExecutor.supports_unified_execution(callback)
             else _LegacyHookStreamAdapter(callback, endpoint_translation, user_api_key_dict)
         )
-        rewrite_undeliverable_reason: Final = _rewrite_undeliverable_reason(
+        rewrite_undeliverable_reason: Final = stream_rewrite_undeliverable_reason(
             type(endpoint_translation).delivers_ended_stream_rewrites, stream_already_sent
         )
         originals: Final = copy.deepcopy(streaming_chunks)
 
-        async def undeliverable_reason(observer: _StreamRewriteObserver) -> str | None:
+        async def undeliverable_reason(observer: StreamRewriteObserver) -> str | None:
             hook_input.pop("response", None)
             try:
                 if rewrite_undeliverable_reason is None:
@@ -613,13 +615,13 @@ class PipelineExecutor:
             return observer.discard_reason(rewrite_undeliverable_reason)
 
         try:
-            observer: Final = _StreamRewriteObserver(scanner)
+            observer: Final = StreamRewriteObserver(scanner)
             reason: Final = await undeliverable_reason(observer)
             if reason is None:
                 return
             if rewrite_undeliverable_reason is None and observer.rewrote_every_tool_call_in_place():
                 streaming_chunks[:] = copy.deepcopy(originals)  # rebind-ok: the caller's buffer is the client's stream
-                if await undeliverable_reason(_StreamRewriteObserver(scanner, keeps_tool_calls=True)) is None:
+                if await undeliverable_reason(StreamRewriteObserver(scanner, keeps_tool_calls=True)) is None:
                     _log_discarded_tool_call_rewrites(step.guardrail, reason)
                     return
             _release_original_chunks(step.guardrail, reason, streaming_chunks, originals)

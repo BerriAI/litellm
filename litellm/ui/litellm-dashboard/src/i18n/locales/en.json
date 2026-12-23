@@ -12624,6 +12624,9 @@
         "lakera": {
           "description": "AI security platform protecting against prompt injections, data leakage, and harmful content."
         },
+        "checkpoint": {
+          "description": "Check Point AI Guardrails screen prompts, responses, and tool calls against your Check Point policies, and block or mask violations before they reach the model or the user."
+        },
         "openaiModeration": {
           "description": "OpenAI's content moderation API for detecting harmful content across multiple categories."
         },

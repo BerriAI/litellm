@@ -34,6 +34,7 @@ import repelloAiLogo from "../../../../../public/assets/logos/repelloai.png";
 import straikerLogo from "../../../../../public/assets/logos/straiker.svg";
 import wingbackLogo from "../../../../../public/assets/logos/wingback.png";
 import xecguardLogo from "../../../../../public/assets/logos/xecguard.svg";
+import checkpointLogo from "../../../../../public/assets/logos/checkpoint.svg";
 import zscalerLogo from "../../../../../public/assets/logos/zscaler.svg";
 
 // Legacy enum - keeping for backward compatibility
@@ -90,6 +91,7 @@ export const guardrail_provider_map: Record<string, string> = {
   Promptguard: "promptguard",
   LlmAsAJudge: "llm_as_a_judge",
   Xecguard: "xecguard",
+  Checkpoint: "checkpoint",
   Deepkeep: "deepkeep",
   QostodianNexus: "qostodian_nexus",
   Repelloai: "repelloai",
@@ -322,6 +324,7 @@ export const guardrailLogoMap = {
   "Prompt Security": promptSecurityLogo.src,
   PromptGuard: promptguardLogo.src,
   XecGuard: xecguardLogo.src,
+  "Check Point AI Guardrails": checkpointLogo.src,
   "LiteLLM Content Filter": litellmLogo.src,
   "LiteLLM LLM as a Judge": litellmLogo.src,
   "Hide Secrets": litellmLogo.src,

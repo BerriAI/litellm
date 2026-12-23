@@ -20,6 +20,9 @@ from litellm.types.proxy.guardrails.guardrail_hooks.akto import (
 from litellm.types.proxy.guardrails.guardrail_hooks.block_code_execution import (
     BlockCodeExecutionGuardrailConfigModel,
 )
+from litellm.types.proxy.guardrails.guardrail_hooks.checkpoint import (
+    CheckPointGuardrailConfigModel,
+)
 from litellm.types.proxy.guardrails.guardrail_hooks.cisco_ai_defense import (
     CiscoAIDefenseGuardrailConfigModel,
 )
@@ -103,6 +106,7 @@ class SupportedGuardrailIntegrations(Enum):
     BEDROCK = "bedrock"
     DYNAMOAI = "dynamoai"
     GUARDRAILS_AI = "guardrails_ai"
+    CHECKPOINT = "checkpoint"
     LAKERA = "lakera"
     LAKERA_V2 = "lakera_v2"
     PRESIDIO = "presidio"
@@ -1444,6 +1448,7 @@ class LitellmParams(  # pyright: ignore[reportIncompatibleVariableOverride]  # o
     BedrockGuardrailConfigModel,
     LakeraV2GuardrailConfigModel,
     HeadroomGuardrailConfigModel,
+    CheckPointGuardrailConfigModel,
     CompresrGuardrailConfigModel,
     TypeSafeGuardrailConfigModel,
     RepelloAIGuardrailConfigModel,

@@ -12322,6 +12322,9 @@
         "lakera": {
           "description": "AI 安全平台，防范提示词注入、数据泄露和有害内容。"
         },
+        "checkpoint": {
+          "description": "Check Point AI Guardrails 根据您的 Check Point 策略检查提示词、响应和工具调用，并在违规内容到达模型或用户之前将其拦截或遮蔽。"
+        },
         "openaiModeration": {
           "description": "OpenAI 的内容审核 API，可检测多个类别的有害内容。"
         },

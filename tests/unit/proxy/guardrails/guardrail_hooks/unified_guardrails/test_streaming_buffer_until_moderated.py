@@ -14,6 +14,7 @@ import json
 from typing import Any, AsyncGenerator, List, Literal, Optional
 
 import pytest
+from fastapi import HTTPException
 
 import litellm
 from litellm.exceptions import GuardrailRaisedException
@@ -578,7 +579,9 @@ async def _drain_into(collected: List[Any], stream: AsyncGenerator[Any, None]) -
 @pytest.mark.parametrize(
     ("sampling_rate", "after_message_stop"), [(2, False), (1, True)], ids=["mid-stream", "after-message-stop"]
 )
-async def test_windowed_buffer_refuses_an_undecodable_text_event_after_a_clean_scan(sampling_rate: int, after_message_stop: bool):
+async def test_windowed_buffer_refuses_an_undecodable_text_event_after_a_clean_scan(
+    sampling_rate: int, after_message_stop: bool
+):
     guardrail = _CountingPassingGuardrail(guardrail_name="windowed-undecodable", event_hook="post_call")
     guardrail.streaming_buffer_until_moderated = True
     guardrail.streaming_buffer_release_on_scan = True
@@ -657,3 +660,86 @@ def test_pipeline_live_streaming_resolves_the_flag_like_the_flat_streaming_path(
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
     assert _pipelines_stream_live(_detect_only_pipeline(guardrail)) is streams_live
+
+
+MASKED_MARKER = "[MASKED]"
+
+
+class _MarkerMaskingGuardrail(CustomGuardrail):
+    """Rewrites the marker out of the response texts, the way a masking policy does."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Any | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts = [text.replace(ORIGINAL_MARKER, MASKED_MARKER) for text in inputs.get("texts") or []]
+        return {**inputs, "texts": texts}
+
+
+class _ToolCallDroppingGuardrail(CustomGuardrail):
+    """Rewrites the response so it carries no tool calls, which a finished stream cannot express."""
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: Any | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        return {**inputs, "tool_calls": []}
+
+
+def _held_chat_stream(
+    guardrail: CustomGuardrail, collected: list[Any], content_chunks: list[str], tool_argument_chunks: list[str]
+) -> AsyncGenerator[Any, None]:
+    guardrail.streaming_end_of_stream_only = True
+    guardrail.streaming_buffer_until_moderated = True
+    return UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key="test", request_route="/v1/chat/completions"),
+        response=_windowed_chat_stream([], collected, content_chunks, tool_argument_chunks),
+        request_data={
+            "messages": [{"role": "user", "content": "hi"}],
+            "guardrail_to_apply": guardrail,
+            "metadata": {"guardrails": [guardrail.guardrail_name]},
+        },
+    )
+
+
+def _dumped(chunks: list[Any]) -> str:
+    return json.dumps(
+        [chunk.model_dump() if isinstance(chunk, ModelResponseStream) else str(chunk) for chunk in chunks]
+    )
+
+
+@pytest.mark.asyncio
+async def test_buffered_anthropic_stream_releases_the_rewrite_instead_of_the_original():
+    raw = await _run(_MarkerMaskingGuardrail(guardrail_name="masker", event_hook="post_call"))
+    assert ORIGINAL_MARKER not in raw, f"original content leaked: {raw!r}"
+    assert MASKED_MARKER in raw
+
+
+@pytest.mark.asyncio
+async def test_buffered_chat_stream_releases_the_rewrite_instead_of_the_original():
+    guardrail = _MarkerMaskingGuardrail(guardrail_name="masker", event_hook="post_call")
+    collected: list[Any] = []
+    await _drain_into(
+        collected, _held_chat_stream(guardrail, collected, ["Here is ", ORIGINAL_MARKER, " for you."], [])
+    )
+    raw = _dumped(collected)
+    assert ORIGINAL_MARKER not in raw, f"original content leaked: {raw!r}"
+    assert MASKED_MARKER in raw
+
+
+@pytest.mark.asyncio
+async def test_buffered_stream_rewrite_that_cannot_be_written_back_fails_without_releasing_the_original():
+    guardrail = _ToolCallDroppingGuardrail(guardrail_name="dropper", event_hook="post_call")
+    collected: list[Any] = []
+    stream = _held_chat_stream(guardrail, collected, ["Calling a tool."], ['{"cmd": "', TOOL_ARGUMENTS_MARKER, '"}'])
+    with pytest.raises(HTTPException) as raised:
+        await _drain_into(collected, stream)
+    assert raised.value.status_code == 500
+    assert "cannot be written back" in str(raised.value.detail)
+    assert TOOL_ARGUMENTS_MARKER not in _dumped(collected), f"original tool call leaked: {collected!r}"

@@ -220,6 +220,12 @@ export const GUARDRAIL_PRESETS: Record<string, GuardrailPreset> = {
     mode: "pre_call",
     defaultOn: false,
   },
+  checkpoint: {
+    provider: "Checkpoint",
+    guardrailNameSuggestion: "Check Point AI Guardrails",
+    mode: "pre_call",
+    defaultOn: false,
+  },
   openai_moderation: {
     provider: "OpenaiModeration",
     guardrailNameSuggestion: "OpenAI Moderation",
