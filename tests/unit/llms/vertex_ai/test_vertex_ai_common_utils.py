@@ -22,12 +22,14 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
     MAX_ANYOF_MERGE_GROWTH_BYTES,
+    GeminiRowFlag,
     VertexAITokenCounter,
     _fix_enum_types,
     build_json_schema,
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
+    gemini_row_flag,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
     enums_fit,
@@ -661,6 +663,107 @@ def test_supports_response_json_schema(model: str, expected: bool):
     """Every Gemini name newer than 1.x takes responseJsonSchema, whether or not it carries a generation number"""
 
     assert supports_response_json_schema(model) == expected
+
+
+_GEMINI_ROW_FLAGS: Final = (
+    "gemini_supports_function_call_id",
+    "gemini_supports_penalty_parameters",
+    "gemini_uses_thinking_level",
+    "gemini_supports_integer_enums",
+    "gemini_requires_thought_signature",
+    "gemini_uses_v1alpha_api",
+    "gemini_supports_response_json_schema",
+)
+
+
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("model", ["gemini-flash-custom", "gemini-3-custom"])
+@pytest.mark.parametrize("row_value", [True, False])
+def test_gemini_row_flag_wins_over_what_the_model_name_implies(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, model: str, row_value: bool
+) -> None:
+    from_name: Final = gemini_row_flag(model, key)
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {key: row_value})
+
+    assert (gemini_row_flag(model, key), gemini_row_flag(f"{model}-unlisted", key)) == (row_value, from_name)
+
+
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("row_value", [True, False])
+def test_gemini_row_flag_keeps_the_name_answer_for_an_alias_of_a_flagged_row(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, row_value: bool
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+
+    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
+    from_name: Final = gemini_row_flag(alias, key)
+    row: Final = AliasedCostEntry({key: row_value}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert (gemini_row_flag(target, key), gemini_row_flag(alias, key)) == (row_value, from_name)
+
+
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("row_value", [True, False])
+def test_a_custom_row_seeded_from_a_flagged_row_takes_its_gemini_row_flags(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, row_value: bool
+) -> None:
+    base, custom = "gemini-2.5-flash", "vertex_ai/gemini-2.5-flash-001"
+    monkeypatch.setitem(litellm.model_cost, base, {**litellm.model_cost[base], key: row_value})
+    monkeypatch.setitem(litellm.model_cost, custom, {})
+    del litellm.model_cost[custom]
+
+    litellm.register_model({custom: {"input_cost_per_token": 1e-6}})
+
+    assert (
+        litellm.model_cost[custom].get(key),
+        gemini_row_flag(custom, key, custom_llm_provider="vertex_ai"),
+    ) == (row_value, row_value)
+
+
+@pytest.mark.parametrize("row_value", [True, False])
+def test_a_route_that_wraps_ai_studio_reads_the_ai_studio_row_flag(
+    monkeypatch: pytest.MonkeyPatch, row_value: bool
+) -> None:
+    model, key = "gemini-custom-flash", "gemini_uses_thinking_level"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {key: row_value})
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {key: not row_value})
+
+    assert (
+        gemini_row_flag(model, key, custom_llm_provider="opencode_go"),
+        gemini_row_flag(model, key, custom_llm_provider="gemini"),
+        gemini_row_flag(model, key, custom_llm_provider="vertex_ai_beta"),
+    ) == (row_value, row_value, not row_value)
+
+
+@pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize(
+    "uses_thinking_level, expected",
+    [
+        (True, {"thinkingLevel": "low", "includeThoughts": True}),
+        (False, {"thinkingBudget": 1024, "includeThoughts": True}),
+    ],
+)
+def test_reasoning_effort_is_sent_in_the_thinking_shape_the_called_provider_row_declares(
+    monkeypatch: pytest.MonkeyPatch, route: str, uses_thinking_level: bool, expected: Mapping[str, object]
+) -> None:
+    from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    model: Final = "gemini-flash-custom" if uses_thinking_level else "gemini-3-custom"
+    other_route: Final = "gemini" if route == "vertex_ai" else "vertex_ai"
+    monkeypatch.setitem(litellm.model_cost, f"{route}/{model}", {"gemini_uses_thinking_level": uses_thinking_level})
+    monkeypatch.setitem(
+        litellm.model_cost, f"{other_route}/{model}", {"gemini_uses_thinking_level": not uses_thinking_level}
+    )
+    config: Final = VertexGeminiConfig() if route == "vertex_ai" else GoogleAIStudioGeminiConfig()
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "low"}, optional_params={}, model=model, drop_params=False
+    )
+
+    assert optional_params["thinkingConfig"] == expected
 
 
 def test_set_schema_property_ordering_with_excessive_nesting():
@@ -3661,7 +3764,9 @@ def test_build_vertex_schema_unions_required_and_lets_a_branch_override_a_proper
                     "type": "object",
                     "required": ["a", "b"],
                     "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
-                    "anyOf": [{"required": ["b", "c"], "properties": {"b": {"type": "integer"}, "c": {"type": "string"}}}],
+                    "anyOf": [
+                        {"required": ["b", "c"], "properties": {"b": {"type": "integer"}, "c": {"type": "string"}}}
+                    ],
                 }
             },
         }
@@ -3731,7 +3836,11 @@ def test_build_vertex_schema_drops_required_names_a_branch_does_not_define():
                 "field": {
                     "type": ["object", "null"],
                     "required": ["name"],
-                    "anyOf": [_named_branch("People"), {"properties": {"other": {"type": "string"}}}, {"maxProperties": 2}],
+                    "anyOf": [
+                        _named_branch("People"),
+                        {"properties": {"other": {"type": "string"}}},
+                        {"maxProperties": 2},
+                    ],
                 }
             },
         }
@@ -3917,9 +4026,7 @@ def test_build_vertex_schema_keeps_a_nested_required_list_to_the_properties_it_n
         "anyOf": [
             {
                 "type": "object",
-                "properties": {
-                    "inner": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}
-                },
+                "properties": {"inner": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}},
                 "nullable": True,
             }
         ]
@@ -4040,9 +4147,7 @@ def test_build_vertex_schema_keeps_todays_output_when_a_merge_would_copy_many_pr
 
     built: Final = build_vertex_schema({"type": "object", "properties": {"entry": entry}})
 
-    assert built["properties"]["entry"] == {
-        "anyOf": [{"type": "object", "properties": properties, "nullable": True}]
-    }
+    assert built["properties"]["entry"] == {"anyOf": [{"type": "object", "properties": properties, "nullable": True}]}
 
 
 def test_build_vertex_schema_gives_up_on_a_wide_anyof_merge_without_building_every_branch():
@@ -4094,3 +4199,111 @@ def test_enum_budget_answers_fast_when_one_huge_enum_value_repeats_across_branch
     huge: Final = "x" * (8 * 1024 * 1024)
 
     assert enums_fit({"anyOf": [{"type": "string", "enum": [huge]} for _ in range(20_000)]}) is False
+
+
+def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+    from litellm.llms.vertex_ai.common_utils import _gemini_catalog_flag
+
+    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
+    row: Final = AliasedCostEntry({"supports_explicit_context_caching": False}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert _gemini_catalog_flag(alias, "supports_explicit_context_caching", "gemini") is False
+
+
+@pytest.mark.parametrize(
+    "with_boolean_subschemas, equivalent",
+    [
+        pytest.param(
+            {"type": "object", "properties": {"anything": True, "name": {"type": "string"}}, "required": ["anything"]},
+            {"type": "object", "properties": {"anything": {}, "name": {"type": "string"}}, "required": ["anything"]},
+            id="a true property accepts any value like an empty schema",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"blocked": False, "name": {"type": "string"}},
+                "required": ["blocked", "name"],
+            },
+            {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+            id="a false property is dropped along with its required entry",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"blocked": False, "name": {"type": "string"}, "age": {"type": "integer"}},
+                "propertyOrdering": ["blocked", "name", "age"],
+            },
+            {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+                "propertyOrdering": ["name", "age"],
+            },
+            id="a false property is dropped from an explicit property ordering",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"tags": {"type": "array", "items": True}}},
+            {"type": "object", "properties": {"tags": {"type": "array", "items": {}}}},
+            id="true items accept any value like an empty schema",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"source": {"anyOf": [{"type": "string"}, True, False]}}},
+            {"type": "object", "properties": {"source": {"anyOf": [{"type": "string"}, {}]}}},
+            id="a true branch stays as an empty schema and a false branch is dropped",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"source": {"description": "where", "anyOf": [False]}}},
+            {"type": "object", "properties": {"source": {"description": "where"}}},
+            id="a union left with no branches is dropped",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {
+                    "source": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}
+                },
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "source": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": {}}}]}
+                },
+            },
+            id="a true property nested in a oneOf branch",
+        ),
+    ],
+)
+def test_build_vertex_schema_treats_boolean_subschemas_as_their_object_form(
+    with_boolean_subschemas: dict[str, object], equivalent: dict[str, object]
+) -> None:
+    assert build_vertex_schema(with_boolean_subschemas) == build_vertex_schema(equivalent)
+
+
+def test_build_vertex_schema_sends_a_union_written_with_no_branches_as_written() -> None:
+    source: Final = {"description": "where", "anyOf": []}
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"source": source}})
+
+    assert built["properties"]["source"] == source
+
+
+def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {
+            "source": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}
+        },
+    }
+    tools: Final = [{"type": "function", "function": {"name": "browse", "parameters": parameters}}]
+
+    mapped: Final = litellm.GoogleAIStudioGeminiConfig().map_openai_params(
+        non_default_params={"tools": tools}, optional_params={}, model="gemini-2.5-flash", drop_params=False
+    )
+
+    declared: Final = mapped["tools"][0]["function_declarations"][0]["parameters"]
+    object_branch: Final = declared["properties"]["source"]["anyOf"][1]
+    assert "evidence" in object_branch["properties"]

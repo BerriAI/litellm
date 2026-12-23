@@ -4047,6 +4047,19 @@ class TestGuardrailBlockErrorPayloadNeverStringifiesNone:
         assert frame["error"]["param"] is None
         assert frame["error"]["code"] == "400"
 
+    def test_a_context_window_overflow_answers_openais_overflow_code_streamed_and_not(self):
+        from litellm.exceptions import ContextWindowExceededError
+        from litellm.proxy.common_request_processing import proxy_exception_from_route_error, sse_error_payload
+
+        overflow: Final = ContextWindowExceededError(
+            message="prompt is too long: 1350057 tokens > 1000000 maximum", model="claude", llm_provider="anthropic"
+        )
+        error_status, streamed = sse_error_payload(overflow)
+
+        assert error_status == 400
+        assert streamed["code"] == "context_length_exceeded"
+        assert proxy_exception_from_route_error(overflow).to_dict()["code"] == streamed["code"]
+
     def test_a_streaming_frame_keeps_the_status_a_proxy_exception_was_raised_with(self):
         """ProxyException stores its status as the string ``code``, so a 429 raised before the
         first chunk used to reach the SSE frame as a 500."""
@@ -20238,3 +20251,41 @@ def test_a_refused_total_timeout_on_a_polled_background_response_logs_the_respon
 
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", "aresponses")
+
+
+async def _block_before_any_frame() -> AsyncGenerator[object, None]:
+    raise ModifyResponseException(
+        message="blocked by policy", model="test-model", request_data={"stream": True}, guardrail_name="g"
+    )
+    yield
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_raised_before_a_messages_stream_sends_a_frame_streams_the_replacement_text():
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    frames: Final = [
+        frame
+        async for frame in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+            _block_before_any_frame(),
+            ProxyUserAPIKeyAuth(),
+            {"model": "test-model"},
+            ProxyLogging(user_api_key_cache=MagicMock()),
+        )
+    ]
+
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    assert [event["delta"]["text"] for event in events if event["type"] == "content_block_delta"] == [
+        "blocked by policy"
+    ]

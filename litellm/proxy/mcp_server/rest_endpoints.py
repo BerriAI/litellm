@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -44,6 +45,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.exceptions import (
+    MCPOAuthEndpointRefused,
     MCPServerListError,
     MCPServerURLCredentialsError,
     MCPUpstreamAuthError,
@@ -62,6 +64,7 @@ from litellm.proxy.mcp_server.oauth_utils import (  # noqa: F401  # legacy modul
     redact_mcp_resource_url,
 )
 from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call_tool_result
+from litellm.proxy.mcp_server.role_view import info_for_role, name_for_role, upstream_reason
 from litellm.proxy.mcp_server.ui_session_utils import (
     acting_user_auth,
     build_effective_auth_contexts,
@@ -790,6 +793,7 @@ if MCP_AVAILABLE:
         *,
         record_listing: bool,
         use_tool_list_cache: bool,
+        register_tool_names: bool = True,
     ) -> list[MCPTool]:
         mcp_auth_header: Final = (
             server_auth_header
@@ -808,6 +812,7 @@ if MCP_AVAILABLE:
                 proxy_logging_obj=proxy_logging_obj,
                 record_listing=record_listing,
                 use_tool_list_cache=use_tool_list_cache,
+                register_tool_names=register_tool_names,
             )
         )
 
@@ -878,6 +883,57 @@ if MCP_AVAILABLE:
             )
 
         return _create_tool_response_objects(served_tools, server)
+
+    async def list_server_tools_for_management(
+        registered: MCPServer, request: Request, user_api_key_dict: UserAPIKeyAuth, include_disabled_tools: bool
+    ) -> Sequence[object]:
+        """The tools a server serves, whatever the caller's own grants, for someone who manages servers.
+
+        Built-in servers narrow their definitions to a caller's grants, so they are asked for no caller. Looking at a
+        server leaves tool routing as it was.
+        """
+        from litellm.proxy.proxy_server import proxy_logging_obj
+        from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
+
+        server: Final = await resolve_usable_server(registered, user_api_key_dict)
+        mcp_auth_header, mcp_server_auth_headers, raw_headers, caller_oauth2_headers = (
+            _extract_mcp_headers_from_request(request, user_api_key_dict)
+        )
+        try:
+            with anyio.fail_after(MCP_TOOL_LISTING_TIMEOUT):
+                tools: Final = await _list_server_tools(
+                    server,
+                    _get_server_auth_header(server, mcp_server_auth_headers, mcp_auth_header),
+                    raw_headers,
+                    None if isinstance(server, BuiltinToolServer) else user_api_key_dict,
+                    await _get_user_oauth_extra_headers(server, user_api_key_dict)
+                    or _checked_caller_headers(server, caller_oauth2_headers, raw_headers, user_api_key_dict),
+                    IPAddressUtils.get_mcp_client_ip(request),
+                    proxy_logging_obj,
+                    record_listing=False,
+                    use_tool_list_cache=False,
+                    register_tool_names=False,
+                )
+        except MCPUpstreamAuthError as e:
+            raise HTTPException(
+                status_code=e.status_code, detail={"error": "The MCP server did not authorize the tool listing."}
+            ) from e
+        except Exception as e:
+            verbose_logger.exception("Could not list tools of MCP server %s for management", server.server_id)
+            said: Final = ("The MCP server did not list its tools.", upstream_reason(str(e)))
+            raise HTTPException(
+                status_code=list_fault_http_status(classify_list_exception(e)),
+                detail={"error": " ".join(filter(None, said))},
+            ) from e
+        shown: Final = tools if include_disabled_tools else filter_tools_by_allowed_tools(tools, server)
+        visible: Final = (
+            server
+            if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+            else server.model_copy(
+                update={"mcp_info": info_for_role(server), "alias": name_for_role(server.alias, server)}
+            )
+        )
+        return _create_tool_response_objects(shown, visible)
 
     async def fetch_pinnable_tool_catalog(
         server: MCPServer, request: Request, user_api_key_dict: UserAPIKeyAuth
@@ -996,6 +1052,19 @@ if MCP_AVAILABLE:
         except ProfileUnavailable:
             raise
         except MCPServerListError as e:
+            refusal: Final = next(
+                (cause for cause in iter_exception_tree(e) if isinstance(cause, MCPOAuthEndpointRefused)), None
+            )
+            if refusal is not None:
+                detail: Final = (
+                    f"OAuth {refusal.field} was refused. "
+                    "Ask an admin to verify the saved URL and, if its host is trusted, add it to user_url_allowed_hosts."
+                )
+                raise HTTPException(
+                    status_code=401,
+                    detail=detail,
+                    headers={"WWW-Authenticate": f"Bearer error_description={json.dumps(detail)}"},
+                ) from e
             fault: Final = classify_list_exception(e)
             verbose_logger.info("Listing tools from %s failed with a %s fault", server.name, fault.tag)
             raise HTTPException(

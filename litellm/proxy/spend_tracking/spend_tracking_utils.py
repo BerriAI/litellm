@@ -71,6 +71,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
     SpendLogsRouterMetadata,
 )
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.route_llm_request import GENERATE_CONTENT_SPEND_ENDPOINTS, ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust, uses_spend_logs_ledger
 from litellm.proxy.utils import PrismaClient, hash_token, query_raw_within_statement_timeout
@@ -713,8 +714,11 @@ def get_logging_payload(
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
-    return _without_incoherent_prefix_block_hashes(
+    payload: Final = _without_incoherent_prefix_block_hashes(
         legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
+    )
+    return cast(  # cast-ok: the conformed copy has the payload's keys
+        SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
     )
 
 
@@ -796,6 +800,7 @@ async def get_spend_by_team(
     end_date: dt,
     team_id: str | None,
     prisma_client: PrismaClient,
+    customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
     sql_query: Final = """
     WITH SpendByModelApiKey AS (
@@ -816,6 +821,7 @@ async def get_spend_by_team(
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
             AND ($3::text IS NULL OR sl.team_id = $3)
+            AND ($4::text IS NULL OR sl.end_user = $4)
         GROUP BY
             date_trunc('day', sl."startTime"),
             tt.team_alias,
@@ -852,7 +858,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id, customer_id)
     if db_response is None:
         return []
 

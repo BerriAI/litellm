@@ -267,6 +267,7 @@ def _constants() -> dict[str, list[str]]:
         "SpendLogsMetadata": list(_types.SpendLogsMetadata.__annotations__),
         "_CustomerIdentityMetadata": list(spend_tracking_utils._CustomerIdentityMetadata.__annotations__),
         "_REDACTED_REQUEST_FIELDS": list(redact_messages._REDACTED_REQUEST_FIELDS),
+        "_REDACTED_RERANK_REQUEST_FIELDS": list(redact_messages._REDACTED_RERANK_REQUEST_FIELDS),
         "_NESTED_REQUEST_FIELDS": list(redact_messages._NESTED_REQUEST_FIELDS),
         "_WEB_ACTION_TEXT_FIELDS": list(redact_messages._WEB_ACTION_TEXT_FIELDS),
         "_WEB_ACTION_LIST_FIELDS": list(redact_messages._WEB_ACTION_LIST_FIELDS),
@@ -278,6 +279,7 @@ def _constants() -> dict[str, list[str]]:
         "_STAMPED_METADATA_KEYS": spend_tracking_utils._STAMPED_METADATA_KEYS,
         "_NON_SECRET_KEY_ALIASES": spend_tracking_utils._NON_SECRET_KEY_ALIASES,
         "_BATCH_TRACE_CALL_TYPES": legacy_spend_log_rows._BATCH_TRACE_CALL_TYPES,
+        "_RERANK_CALL_TYPES": redact_messages._RERANK_CALL_TYPES,
         "BATCH_COST_REQUEST_ID_SUFFIX": {batch_utils.BATCH_COST_REQUEST_ID_SUFFIX},
         "VIDEO_COST_REQUEST_ID_SUFFIX": {video_utils.VIDEO_COST_REQUEST_ID_SUFFIX},
         "BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX": {
