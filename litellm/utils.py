@@ -8773,6 +8773,13 @@ def _cached_get_model_info(
 
 
 @VersionCached
+def cached_catalog_model_info_base(
+    model: str, custom_llm_provider: str | None = None
+) -> ModelInfoBase | FailedLookup[ModelInfoBase]:
+    return _look_up_model_info(model=model, custom_llm_provider=custom_llm_provider, catalog_only=True)
+
+
+@VersionCached
 def get_catalog_model_info(model: str, custom_llm_provider: str | None = None) -> ModelInfo | FailedLookup[ModelInfo]:
     """``get_model_info`` read from the cost map alone, never asking a provider's server about the model."""
     from litellm.cost.shared.batch_rates import with_batch_rates

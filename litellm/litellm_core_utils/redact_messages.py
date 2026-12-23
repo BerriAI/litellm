@@ -656,7 +656,8 @@ _Hooked = TypeVar("_Hooked")
 async def without_hidden_token_data(response: object, hooked: Awaitable[_Hooked]) -> _Hooked:
     outputs_before: Final = _token_data_outputs(response)
     result: Final = await hooked
-    _drop_token_data_of_rewritten_outputs(response if result is None else result, outputs_before)
+    if outputs_before:
+        _drop_token_data_of_rewritten_outputs(response if result is None else result, outputs_before)
     return result
 
 

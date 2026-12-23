@@ -1878,7 +1878,7 @@ def test_responses_api_bridge_check_strips_responses_prefix():
     """Test that responses_api_bridge_check strips 'responses/' prefix and sets mode."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 4096}
 
         model_info, model = responses_api_bridge_check(
@@ -1888,6 +1888,17 @@ def test_responses_api_bridge_check_strips_responses_prefix():
 
         assert model == "gpt-4-responses"
         assert model_info["mode"] == "responses"
+
+
+def test_responses_api_bridge_check_mode_override_does_not_leak_into_the_next_call():
+    from litellm.main import responses_api_bridge_check
+
+    pinned, _ = responses_api_bridge_check(
+        model="gpt-4o-mini", custom_llm_provider="openai", deployment_model_info={"mode": "responses"}
+    )
+    unpinned, _ = responses_api_bridge_check(model="gpt-4o-mini", custom_llm_provider="openai")
+
+    assert (pinned["mode"], unpinned["mode"]) == ("responses", "chat")
 
 
 def test_responses_api_bridge_check_gpt_5_4_pro():
@@ -1912,7 +1923,7 @@ def test_responses_api_bridge_check_gpt_5_4_tools_plus_reasoning_routes_to_respo
     """gpt-5.4 with both tools and reasoning_effort should route to Responses API."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.4",
@@ -1942,7 +1953,7 @@ def test_responses_api_bridge_check_gpt_5_5_tools_plus_reasoning_routes_to_respo
     """gpt-5.5+ with both tools and reasoning_effort should route to Responses API."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.5-pro",
@@ -1959,7 +1970,7 @@ def test_responses_api_bridge_check_azure_gpt_5_4_tools_plus_reasoning_routes_to
     """Azure gpt-5.4 with both tools and reasoning_effort should route to Responses API."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.4",
@@ -1975,7 +1986,7 @@ def test_responses_api_bridge_check_azure_gpt_5_4_tools_plus_reasoning_routes_to
 def test_responses_api_bridge_check_azure_gpt_5_4_tools_with_default_reasoning_stays_chat():
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.4",
@@ -1991,7 +2002,7 @@ def test_responses_api_bridge_check_azure_gpt_5_4_tools_with_default_reasoning_s
 def test_responses_api_bridge_check_gpt_5_4_tools_with_default_reasoning_stays_chat():
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.4",
@@ -2062,7 +2073,7 @@ def test_responses_api_bridge_check_gpt_5_6_tools_with_default_reasoning_routes_
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.setattr(litellm, "api_base", None)
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model=model_name,
@@ -2082,7 +2093,7 @@ def test_responses_api_bridge_check_gpt_5_4_tools_with_reasoning_none_stays_chat
     """
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.4",
@@ -2143,7 +2154,7 @@ def test_responses_api_bridge_check_reasoning_none_with_summary_still_routes_to_
     """A reasoning summary is Responses-only regardless of effort value."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.4",
@@ -2165,7 +2176,7 @@ def test_responses_api_bridge_check_gpt_5_4_custom_tools_only_stays_chat():
     """
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2182,7 +2193,7 @@ def test_responses_api_bridge_check_gpt_5_4_mixed_function_and_custom_tools_rout
     """One function tool in the mix is enough to make chat unservable with reasoning on."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2202,7 +2213,7 @@ def test_responses_api_bridge_check_gpt_5_4_flat_function_tool_routes_to_respons
     """Responses-style flat function tool defs still count as function tools."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2248,7 +2259,7 @@ def test_responses_api_bridge_check_dict_effort_none_stays_chat():
     """The escape hatch must honor litellm's dict form: {"effort": "none"} means reasoning off."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2264,7 +2275,7 @@ def test_responses_api_bridge_check_dict_effort_none_stays_chat():
 def test_responses_api_bridge_check_dict_effort_active_routes_to_responses():
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2281,7 +2292,7 @@ def test_responses_api_bridge_check_dict_effort_none_with_summary_routes_to_resp
     """A summary inside the dict form is Responses-only even when effort is none."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2303,7 +2314,7 @@ def test_responses_api_bridge_check_blank_api_base_is_default_openai(blank_api_b
     """
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2332,7 +2343,7 @@ def test_responses_api_bridge_check_tool_search_routes_to_responses_on_openai_en
 ):
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, _ = responses_api_bridge_check(
             model="gpt-5.5",
@@ -2356,7 +2367,7 @@ def test_responses_api_bridge_check_custom_api_base_with_unset_effort_stays_chat
     """
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2381,7 +2392,7 @@ def test_responses_api_bridge_check_custom_api_base_via_global_with_unset_effort
     from litellm.main import responses_api_bridge_check
 
     monkeypatch.setattr(litellm, "api_base", "http://vllm.internal:8000/v1")
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2408,7 +2419,7 @@ def test_responses_api_bridge_check_custom_api_base_via_env_with_unset_effort_st
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.setenv(env_var, "http://vllm.internal:8000/v1")
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2502,7 +2513,7 @@ def test_responses_api_bridge_check_custom_api_base_with_explicit_effort_still_r
     """Explicit reasoning_effort keeps its pre-existing bridging behavior on any api_base."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.6",
@@ -2519,7 +2530,7 @@ def test_responses_api_bridge_check_custom_api_base_with_explicit_effort_still_r
 def test_responses_api_bridge_check_azure_gpt_5_4_with_api_base_and_unset_effort_stays_chat():
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.4",
@@ -2800,7 +2811,7 @@ def test_responses_api_bridge_check_older_gpt_5_tools_without_reasoning_stays_ch
     """Pre-5.4 GPT-5 names keep the old boundary: tools alone never bridge."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.1",
@@ -2817,7 +2828,7 @@ def test_responses_api_bridge_check_gpt_5_4_reasoning_summary_without_tools_rout
     """gpt-5.4+ with reasoning_effort + reasoningSummary but no tools should bridge (AI SDK)."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5.4",
@@ -2835,7 +2846,7 @@ def test_responses_api_bridge_check_gpt_5_reasoning_summary_routes_to_responses(
     """Bare ``gpt-5`` with reasoning_effort + reasoningSummary should bridge (not 5.4+)."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5",
@@ -2853,7 +2864,7 @@ def test_responses_api_bridge_check_gpt_5_tools_without_summary_stays_chat():
     """gpt-5 with tools + reasoning_effort but no summary should stay on chat."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.return_value = {"max_tokens": 128000}
         model_info, model = responses_api_bridge_check(
             model="gpt-5",
@@ -6264,7 +6275,7 @@ def test_responses_api_bridge_check_handles_exception():
     """Test that responses_api_bridge_check handles exceptions and still processes responses/ models."""
     from litellm.main import responses_api_bridge_check
 
-    with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+    with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
         mock_get_model_info.side_effect = Exception("Model not found")
 
         model_info, model = responses_api_bridge_check(model="responses/custom-model", custom_llm_provider="custom")
@@ -6292,7 +6303,7 @@ def test_responses_api_bridge_check_global_flag_does_not_affect_azure():
     from litellm.main import responses_api_bridge_check
 
     with patch.object(litellm, "route_all_chat_openai_to_responses", True):
-        with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+        with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
             mock_get_model_info.return_value = {"max_tokens": 4096}
             model_info, model = responses_api_bridge_check(
                 model="gpt-4o",
@@ -6307,7 +6318,7 @@ def test_responses_api_bridge_check_global_flag_default_false():
     from litellm.main import responses_api_bridge_check
 
     with patch.object(litellm, "route_all_chat_openai_to_responses", False):
-        with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
+        with patch("litellm.responses.bridge_check.cached_catalog_model_info_base") as mock_get_model_info:
             mock_get_model_info.return_value = {"max_tokens": 4096}
             model_info, model = responses_api_bridge_check(
                 model="gpt-4o",

@@ -2932,16 +2932,19 @@ class Logging(LiteLLMLoggingBaseClass):
         try:
             return any(
                 _callback_may_read_original_response(callback)
-                for callback in itertools.chain(
-                    litellm.logging_callback_manager.get_all_callbacks(),
-                    litellm.input_callback,
-                    litellm._async_input_callback,  # pyright: ignore[reportPrivateUsage]  # no public accessor
-                    self.dynamic_input_callbacks or (),
-                    self.dynamic_success_callbacks or (),
-                    self.dynamic_async_success_callbacks or (),
-                    self.dynamic_failure_callbacks or (),
-                    self.dynamic_async_failure_callbacks or (),
-                )
+                for callback in {
+                    id(callback): callback
+                    for callback in itertools.chain(
+                        litellm.logging_callback_manager.get_all_callbacks(),
+                        litellm.input_callback,
+                        litellm._async_input_callback,  # pyright: ignore[reportPrivateUsage]  # no public accessor
+                        self.dynamic_input_callbacks or (),
+                        self.dynamic_success_callbacks or (),
+                        self.dynamic_async_success_callbacks or (),
+                        self.dynamic_failure_callbacks or (),
+                        self.dynamic_async_failure_callbacks or (),
+                    )
+                }.values()
             )
         except (AttributeError, RuntimeError, TypeError, ValueError):
             return True
@@ -3998,7 +4001,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 **payload,
                 "response": None,
                 "messages": None,
-                "model_map_information": copy.deepcopy(payload["model_map_information"]),
+                "model_map_information": {**payload["model_map_information"]},
                 "cost_breakdown": copy.deepcopy(payload["cost_breakdown"]),
             },
             usage,
