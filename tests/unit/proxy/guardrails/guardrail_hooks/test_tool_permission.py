@@ -2038,6 +2038,20 @@ class TestToolPermissionGuardrailContainerUploads:
         assert "'deny_code'" in excinfo.value.detail["detection_message"]
 
     @pytest.mark.asyncio
+    async def test_rejects_for_a_request_level_guardrail_on_a_deployment_with_its_own_guardrails(self) -> None:
+        guardrail = self._guardrail(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
+        )
+        request = {**self._request(), "guardrails": ["deployment-content-filter"], "metadata": {}}
+        guardrail.mark_pre_call_hook_ran(request)
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._deployment_call(guardrail, request)
+
+        assert excinfo.value.detail["guardrail_name"] == "container-uploads"
+        assert "'deny_code'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
     async def test_records_the_rejection_for_guardrail_logs(self) -> None:
         guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
         request = {**self._request(), "metadata": {}}

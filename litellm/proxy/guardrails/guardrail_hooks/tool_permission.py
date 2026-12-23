@@ -53,6 +53,7 @@ from litellm.proxy.guardrails.anthropic_sse import (
     is_raw_sse_stream,
     is_sse_error_stream,
 )
+from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
 from litellm.responses.additional_tools import ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
 from litellm.responses.litellm_completion_transformation.tool_search import provider_builds_anthropic_request
 from litellm.types.guardrails import GuardrailEventHooks, LitellmParams
@@ -1834,10 +1835,13 @@ class ToolPermissionGuardrail(CustomGuardrail):
         )
         return None if is_allowed else message
 
+    def _applies_before_the_call(self, data: Mapping[str, object]) -> bool:
+        return self._runs_on(data, GuardrailEventHooks.pre_call) or self.pre_call_hook_ran_or_raised(data)
+
     def _container_upload_denial(self, data: Mapping[str, object], call_type: CallTypes | None) -> str | None:
         if (
             call_type not in (CallTypes.completion, CallTypes.acompletion)
-            or not self._runs_on(data, GuardrailEventHooks.pre_call)
+            or not self._applies_before_the_call(data)
             or not _files_turn_on_code_execution(data)
         ):
             return None
@@ -1853,9 +1857,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
         denial: Final = self._container_upload_denial(request, call_type)
         if denial is not None:
             verbose_proxy_logger.info("Tool Permission Guardrail: %s", denial)
-            self._process_error(
-                e=_policy_violation(denial), request_data=request, event_type=GuardrailEventHooks.pre_call
-            )
+            violation: Final = _policy_violation(denial)
+            enrich_http_exception_with_guardrail_context(violation, self)
+            self._process_error(e=violation, request_data=request, event_type=GuardrailEventHooks.pre_call)
         return checked
 
     @log_guardrail_information
