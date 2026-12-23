@@ -1023,3 +1023,26 @@ async def test_format_pdf_links_leaves_messages_without_pdf_links_alone(probe_se
 
     assert await _format_pdf_links(mode, messages) == tuple(messages)
     assert probe_server.seen == []
+
+
+def test_an_image_over_the_cached_size_cap_is_downloaded_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    url: Final = f"https://img.example/{uuid.uuid4()}.png"
+    fetched: Final[list[str]] = []
+
+    class TwoKilobyteImageClient:
+        def get(self, url: str, follow_redirects: bool = True) -> Response:
+            fetched.append(url)
+            return Response(
+                200,
+                content=b"\x89PNG" + b"x" * 2048,
+                headers={"Content-Type": "image/png"},
+                request=Request("GET", url),
+            )
+
+    monkeypatch.setattr(litellm, "module_level_client", TwoKilobyteImageClient())
+    monkeypatch.setattr(image_handling, "MAX_CACHED_IMG_SIZE_KB", 1)
+
+    convert_url_to_base64(url)
+    convert_url_to_base64(url)
+
+    assert fetched == [url, url]

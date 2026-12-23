@@ -96,7 +96,8 @@ def _process_image_response(response: Response, url: str, download_budget: int |
 
 
 def _cache_data_url(url: str, data_url: str) -> None:
-    in_memory_cache.set_cache(url, data_url)
+    if len(data_url) <= MAX_CACHED_IMG_SIZE_KB * 1024:
+        in_memory_cache.set_cache(url, data_url)
 
 
 def _attempt_timeouts(timeout: float | httpx.Timeout | None) -> Iterable[float | httpx.Timeout | None]:
