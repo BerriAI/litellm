@@ -918,6 +918,40 @@ async def test_usage_chunk_has_empty_choices_only_for_callers_that_asked(
     assert chunks[-1].usage.total_tokens == 6
 
 
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_stream_that_sends_a_usage_chunk_assembles_its_complete_response_once(
+    sync_mode: bool, monkeypatch: pytest.MonkeyPatch
+):
+    usage: Final = Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6)
+    provider_chunks: Final = [
+        ModelResponseStream(id="c1", choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="ok"))]),
+        ModelResponseStream(id="c1", choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+        ModelResponseStream(id="c1", choices=[], usage=usage),
+    ]
+    assembled: Final[list[object]] = []
+    real_builder: Final = litellm.stream_chunk_builder
+
+    def recording_builder(*args: object, **kwargs: object) -> object:
+        assembled.append(real_builder(*args, **kwargs))
+        return assembled[-1]
+
+    monkeypatch.setattr(litellm, "stream_chunk_builder", recording_builder)
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=provider_chunks),
+        model="hosted_vllm/m",
+        custom_llm_provider="hosted_vllm",
+        logging_obj=_usage_test_logging({"include_usage": True}, False),
+        stream_options={"include_usage": True},
+    )
+
+    chunks: Final = list(wrapper) if sync_mode else [chunk async for chunk in wrapper]
+
+    assert chunks[-1].usage.total_tokens == 6
+    assert len(assembled) == 1, "the usage chunk and the end of the stream each assembled the same chunks"
+    assert chunks[-1].usage == assembled[0].usage
+
+
 @pytest.mark.asyncio
 async def test_plain_iterator_stream_keeps_usage_on_its_chunk_when_usage_was_not_requested():
     usage: Final = Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6)

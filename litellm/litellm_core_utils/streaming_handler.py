@@ -842,6 +842,7 @@ class CustomStreamWrapper:
         self.tool_call_choice_indices: frozenset[int] = frozenset()
         # keep track of the returned chunks - used for calculating the input/output tokens for stream options
         self.chunks: list[ModelResponseStream] = []
+        self._built_complete_streaming_response: tuple[int, _CompleteStreamingResponse] | None = None
         self._repeated_messages_count = 1
         self.is_function_call = self.check_is_function_call(logging_obj=logging_obj)
         self.created: int | None = None
@@ -2957,26 +2958,38 @@ class CustomStreamWrapper:
             return None
 
     def _build_complete_streaming_response(self) -> _CompleteStreamingResponse:
+        if (built := self._built_complete_streaming_response) is not None and built[0] == len(self.chunks):
+            return built[1]
         try:
-            return litellm.stream_chunk_builder(
-                chunks=self.chunks,
-                messages=self.messages,
-                logging_obj=self.logging_obj,
-                count_prompt_tokens=self.count_prompt_tokens,
+            return self._remember_complete_streaming_response(
+                litellm.stream_chunk_builder(
+                    chunks=self.chunks,
+                    messages=self.messages,
+                    logging_obj=self.logging_obj,
+                    count_prompt_tokens=self.count_prompt_tokens,
+                )
             )
         except Exception as e:
             return self._builder_failure_response(e)
 
     async def _async_build_complete_streaming_response(self) -> _CompleteStreamingResponse:
+        if (built := self._built_complete_streaming_response) is not None and built[0] == len(self.chunks):
+            return built[1]
         try:
-            return await asyncify(litellm.stream_chunk_builder)(
-                chunks=self.chunks,
-                messages=self.messages,
-                logging_obj=self.logging_obj,
-                count_prompt_tokens=self.count_prompt_tokens,
+            return self._remember_complete_streaming_response(
+                await asyncify(litellm.stream_chunk_builder)(
+                    chunks=self.chunks,
+                    messages=self.messages,
+                    logging_obj=self.logging_obj,
+                    count_prompt_tokens=self.count_prompt_tokens,
+                )
             )
         except Exception as e:
             return self._builder_failure_response(e)
+
+    def _remember_complete_streaming_response(self, response: _CompleteStreamingResponse) -> _CompleteStreamingResponse:
+        self._built_complete_streaming_response = (len(self.chunks), response)
+        return response
 
     def _set_final_chunk_usage(self, chunk: ModelResponseStream) -> None:
         reported_usage: Final = _reported_total_usage(chunks=self.chunks)
