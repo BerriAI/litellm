@@ -440,11 +440,12 @@ async def _finish_through_rust_bridge(logging_obj: LiteLLMLoggingObj, chunks: li
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish_stream", (_drain_through_chunk_processor, _finish_through_rust_bridge))
-@pytest.mark.parametrize("ends_on_error_event", (True, False))
+@pytest.mark.parametrize(("sends_error", "sends_message_stop"), ((True, False), (True, True), (False, False)))
 @pytest.mark.parametrize("line_ending", (b"\n", b"\r\n"))
-async def test_a_cleanly_closed_anthropic_stream_is_logged_by_whether_it_sent_an_error_event(
+async def test_a_cleanly_closed_anthropic_stream_is_a_failure_only_when_it_ends_on_an_error_event(
     finish_stream: Callable[[LiteLLMLoggingObj, list[bytes], str], Awaitable[None]],
-    ends_on_error_event: bool,
+    sends_error: bool,
+    sends_message_stop: bool,
     line_ending: bytes,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -464,6 +465,7 @@ async def test_a_cleanly_closed_anthropic_stream_is_logged_by_whether_it_sent_an
     logging_obj.update_environment_variables(
         model=model, user=None, optional_params={}, litellm_params={}, custom_llm_provider="anthropic"
     )
+    ends_on_error_event: Final = sends_error and not sends_message_stop
     proxy_failures: Final[list[Exception]] = []
 
     async def report_to_proxy(_: LiteLLMLoggingObj, failure: Exception) -> None:
@@ -480,7 +482,8 @@ async def test_a_cleanly_closed_anthropic_stream_is_logged_by_whether_it_sent_an
         (
             *_interrupted_anthropic_stream(model, "partial answer"),
             usage_frame,
-            error_frame if ends_on_error_event else b"",
+            error_frame if sends_error else b"",
+            b'event: message_stop\ndata: {"type": "message_stop"}\n\n' if sends_message_stop else b"",
         )
     )
     stream: Final = events.replace(b"\n", line_ending)

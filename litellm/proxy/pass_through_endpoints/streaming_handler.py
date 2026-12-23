@@ -537,15 +537,16 @@ class PassThroughStreamingHandler:
         complete_frames, incomplete_tail = split_complete_sse_frames(
             b"".join(raw_bytes) if endpoint_type == EndpointType.ANTHROPIC else b""
         )
+        message_stopped: Final = is_message_stop_chunk(complete_frames)
         litellm_logging_obj.model_call_details[  # rebind-ok: stamp evidence on the per-request state read by callbacks
             "prompt_cache_response_complete"
         ] = (
             endpoint_type == EndpointType.ANTHROPIC
             and not incomplete_tail.strip()
-            and is_message_stop_chunk(complete_frames)
+            and message_stopped
             and not is_provider_error_chunk(complete_frames)
         )
-        error_event: Final = parse_anthropic_error_event(complete_frames)
+        error_event: Final = None if message_stopped else parse_anthropic_error_event(complete_frames)
         try:
             if error_event is not None:
                 error_type, message, status_code = error_event
