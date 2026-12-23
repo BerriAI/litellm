@@ -33,6 +33,7 @@ from starlette.types import Receive, Scope, Send
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.middleware.security_headers_middleware import SecurityHeadersMiddleware
+from litellm.proxy.middleware.ui_asset_delivery import UIAssetDeliveryMiddleware
 from litellm.types.proxy.discovery_endpoints.ui_discovery_endpoints import LITELLM_UI_CONFIG_PATH, UI_CONFIG_PATH
 
 _PACKAGED_UI_PATH: Final = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_experimental", "out")
@@ -359,7 +360,9 @@ class _MountedUIFiles(_UIFiles):
 
 class _ControlPlaneUiMount(Mount):
     def __init__(self, path: str, files: _MountedUIFiles, name: str, api_matches: Callable[[Scope], bool]) -> None:
-        super().__init__(path, SecurityHeadersMiddleware(files), name=name)
+        super().__init__(
+            path, SecurityHeadersMiddleware(UIAssetDeliveryMiddleware(files, immutable=name != "ui")), name=name
+        )
         self.api_matches: Final = api_matches
 
     def matches(self, scope: Scope) -> tuple[Match, Scope]:
@@ -653,17 +656,26 @@ def _mount_ui_at_path(
             elif proxy_cache is not None:
                 app.mount(
                     mount,
-                    _ProxyUIFiles(
-                        directory,
-                        html=html,
-                        flat_routes=html and flat_routes,
-                        root=proxy_root,
-                        rewritten_assets=proxy_cache,
+                    UIAssetDeliveryMiddleware(
+                        _ProxyUIFiles(
+                            directory,
+                            html=html,
+                            flat_routes=html and flat_routes,
+                            root=proxy_root,
+                            rewritten_assets=proxy_cache,
+                        ),
+                        immutable=not html,
                     ),
                     name=name,
                 )
             else:
-                app.mount(mount, _UIFiles(directory, html=html, flat_routes=html and flat_routes), name=name)
+                app.mount(
+                    mount,
+                    UIAssetDeliveryMiddleware(
+                        _UIFiles(directory, html=html, flat_routes=html and flat_routes), immutable=not html
+                    ),
+                    name=name,
+                )
         if not restructured and not flat_routes:
             if writable:
                 restructure_ui_html_files(path)
