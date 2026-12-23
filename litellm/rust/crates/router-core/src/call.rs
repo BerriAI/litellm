@@ -16,6 +16,7 @@ use crate::{
     error::{AttemptError, Error, FailureKind, RaisedBy},
     fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
     health::{GroupShape, should_retry_status, team_model_has_alternatives},
+    health_routing::WhenAllUnhealthy,
     host::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
         UncountedRetries,
@@ -654,7 +655,7 @@ impl<H: RouterHost> Call<'_, H> {
         // its own status that the host raised while picking (a routing filter's, with its headers)
         // when no tier of the chain reached a deployment and the last one had none to try. A
         // deployment's own answer stays too when the chain ends on a tier of this order walk that had none to try
-        // and none of its deployments is cooling down, since no wait makes that tier serve the
+        // and none of its deployments is out only for now, since no wait makes that tier serve the
         // request.
         let refused_before_any_attempt = raised_while_picking
             && !level.chain.reached_a_deployment
@@ -671,7 +672,7 @@ impl<H: RouterHost> Call<'_, H> {
                 || (failed_on_a_deployment
                     && match &level.chain.last_hop_tier {
                         Some(tier) if tier.0 == order_group => {
-                            !self.is_cooling_down(&level, tier).await
+                            !self.is_out_for_now(&level, tier).await
                         }
                         _ => false,
                     })))
@@ -687,9 +688,9 @@ impl<H: RouterHost> Call<'_, H> {
         Err(raised.unwrap_or(error))
     }
 
-    /// Whether a deployment of the order tier is cooling down, so a later try of the same request
-    /// can find it.
-    async fn is_cooling_down(&self, level: &Level<'_>, (group, order): &(String, i64)) -> bool {
+    /// Whether a deployment of the order tier is only out for now, cooling down or marked
+    /// unhealthy by the background health checks, so a later try of the same request can find it.
+    async fn is_out_for_now(&self, level: &Level<'_>, (group, order): &(String, i64)) -> bool {
         let listing_team = level.request.listing_team_id.as_deref();
         let members: Vec<_> = group_members(level.snapshot, group, listing_team)
             .into_iter()
@@ -701,10 +702,29 @@ impl<H: RouterHost> Call<'_, H> {
             .filter(|d| d.order() == Some(*order))
             .map(|d| d.id.clone())
             .collect();
-        self.health()
+        if self
+            .health()
             .cooling(&ids, !skip_batch_only)
             .await
             .is_ok_and(|cooling| !cooling.is_empty())
+        {
+            return true;
+        }
+        let when_all_unhealthy = if level.request.health_check_probe {
+            WhenAllUnhealthy::Nothing
+        } else {
+            WhenAllUnhealthy::KeepAll
+        };
+        let unpaused: Vec<_> = members
+            .into_iter()
+            .filter(|d| !d.model_info.blocked)
+            .collect();
+        let unpaused_of_tier = unpaused.iter().filter(|d| ids.contains(&d.id)).count();
+        let checked = self
+            .health()
+            .health_check_filter(&level.snapshot.settings, unpaused, when_all_unhealthy)
+            .await;
+        checked.iter().filter(|d| ids.contains(&d.id)).count() < unpaused_of_tier
     }
 
     /// `run_async_fallback` over one chain: the depth is checked once on entry, then every

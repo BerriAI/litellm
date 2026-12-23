@@ -2165,6 +2165,56 @@ async fn an_order_chain_past_a_filtered_out_tier_raises_by_where_it_ends(
     }));
 }
 
+/// The health checks last failed order 2 of `primary`: a wait helps only while that failure is
+/// fresh enough to still keep the deployment out.
+#[rstest]
+#[case::a_tier_the_health_checks_keep_out_stays_retryable(0.0, None)]
+#[case::a_tier_whose_failed_check_went_stale_keeps_the_deployment_failure(3600.0, Some(401))]
+#[tokio::test]
+async fn an_order_chain_ending_on_an_unhealthy_tier_raises_by_whether_the_check_still_holds(
+    #[case] check_age: f64,
+    #[case] kept_status: Option<u16>,
+) {
+    let host = Arc::new(ScriptedHost {
+        untagged_ids: &["p2"],
+        ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    host.cache.inner.set_health_states(HashMap::from([(
+        "p2".to_owned(),
+        HealthState {
+            is_healthy: false,
+            timestamp: now - check_age,
+        },
+    )]));
+    let mut config = tiers(true);
+    config.enable_health_check_routing = true;
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                filter_tags: true,
+                ..request()
+            },
+        )
+        .await;
+
+    let raised_status = match &refused {
+        Err(Error::Attempt {
+            failure: failed, ..
+        }) => failed.status,
+        Err(Error::NoHealthyDeployments { .. }) => None,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(raised_status, kept_status, "{refused:?}");
+    assert_eq!(host.selected(), ["p1"]);
+}
+
 #[rstest]
 #[case::context_window_skips_it(context_window(), "backup")]
 #[case::a_rate_limit_takes_it(failure(FailureKind::RateLimit, 429), "primary")]
