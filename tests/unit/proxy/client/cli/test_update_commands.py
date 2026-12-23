@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import sysconfig
+import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -26,6 +27,7 @@ from litellm.proxy.client.cli.commands.update import (
     notify_and_schedule_update,
     read_state,
     root_runs_another_users_lite,
+    run_quietly,
     schedule_update_check,
     update_state_path,
     upgrade_command,
@@ -178,6 +180,12 @@ def test_the_upgrade_writes_no_bytecode_for_a_user_who_turned_bytecode_off(tmp_p
 
 def test_a_failed_upgrade_writes_no_bytecode(tmp_path: Path):
     assert _background(tmp_path, environ={}, returncode=1)[0] == [UPGRADE]
+
+
+def test_an_upgrade_step_that_outlives_its_time_limit_is_stopped_and_counts_as_failed():
+    started: Final = time.monotonic()
+    assert run_quietly((sys.executable, "-c", "import time; time.sleep(60)"), os.environ, timeout=0.5) != 0
+    assert time.monotonic() - started < 30
 
 
 @pytest.mark.parametrize("latest", ["1.110.0", "1.109.5", "not-a-version"])

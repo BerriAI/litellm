@@ -215,6 +215,19 @@ class TestRecordedProxyIsRunning:
     def test_false_without_a_record(self, tmp_path):
         assert recorded_proxy_is_running(tmp_path / "pid.json") is False
 
+    @pytest.mark.parametrize("content", [b"not json at all {{{", b"\xff\xfe\x00"])
+    def test_a_record_that_cannot_be_read_counts_as_a_running_proxy(self, tmp_path, content):
+        path = tmp_path / "pid.json"
+        path.write_bytes(content)
+
+        assert recorded_proxy_is_running(path) is True
+
+    def test_a_record_that_cannot_be_opened_counts_as_a_running_proxy(self, tmp_path):
+        path = tmp_path / "pid.json"
+        path.mkdir()
+
+        assert recorded_proxy_is_running(path) is True
+
 
 class TestIsRunning:
     def test_current_process_is_running(self):

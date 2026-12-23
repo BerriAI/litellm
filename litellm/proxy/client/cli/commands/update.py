@@ -29,6 +29,7 @@ from .config import auto_update_enabled
 CHECK_INTERVAL_SECONDS: Final = 24 * 60 * 60
 PYPI_URL: Final = "https://pypi.org/pypi/litellm/json"
 UPGRADE_TIMEOUT_SECONDS: Final = 600
+TIMED_OUT_RETURNCODE: Final = 124
 BACKGROUND_MODULE: Final = "litellm.proxy.client.cli.commands.update"
 UPGRADE_LOCK_NAME: Final = "upgrade.lock"
 UNPINNED_REQUIREMENT_KEYS: Final = frozenset(("name", "extras"))
@@ -272,17 +273,22 @@ def spawn_background_update(working_dir: Path) -> "subprocess.Popen[bytes]":
     )
 
 
-def _run_quietly(command: tuple[str, ...], env: Mapping[str, str], cwd: Path | None = None) -> int:
-    return subprocess.run(
-        command,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=UPGRADE_TIMEOUT_SECONDS,
-        check=False,
-    ).returncode
+def run_quietly(
+    command: tuple[str, ...], env: Mapping[str, str], cwd: Path | None = None, timeout: float = UPGRADE_TIMEOUT_SECONDS
+) -> int:
+    try:
+        return subprocess.run(
+            command,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        return TIMED_OUT_RETURNCODE
 
 
 def compile_command(prefix: Path, environ: Mapping[str, str]) -> tuple[str, ...] | None:
@@ -400,7 +406,7 @@ def background_update(
     environ: Mapping[str, str] = os.environ,
     installed: str = litellm_version,
     fetch_latest: Callable[[], str | None] = _fetch_latest_version,
-    run: Callable[[tuple[str, ...], Mapping[str, str], Path], int] = _run_quietly,
+    run: Callable[[tuple[str, ...], Mapping[str, str], Path], int] = run_quietly,
     which: Callable[[str], str | None] = shutil.which,
 ) -> None:
     """Record the latest release, then upgrade an unpinned uv tool install when one is newer and no `lite autoroute`
@@ -449,7 +455,7 @@ def update() -> None:
         compile_files: Final = compile_command(prefix, os.environ) if returncode == 0 else None
         if compile_files is not None:
             ensure_private_dir(state_dir)
-            _run_quietly(compile_files, _without_proxy_credentials(os.environ), cwd=state_dir)
+            run_quietly(compile_files, _without_proxy_credentials(os.environ), cwd=state_dir)
     finally:
         lock.release()
     sys.exit(returncode)

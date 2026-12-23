@@ -180,8 +180,12 @@ def is_running(pid: int, port: int) -> bool:
 
 
 def recorded_proxy_is_running(path: Path | None = None) -> bool:
-    record: Final = read_pid_record(path)
-    return record is not None and is_running(record.pid, record.port)
+    """A record that cannot be read counts as a running proxy, so an upgrade never replaces files one may run from"""
+    try:
+        record: Final = read_pid_record(path)
+        return record is not None and is_running(record.pid, record.port)
+    except (UpError, OSError, UnicodeDecodeError):
+        return True
 
 
 def terminate(pid: int, port: int, grace_period: float = 5.0) -> None:
