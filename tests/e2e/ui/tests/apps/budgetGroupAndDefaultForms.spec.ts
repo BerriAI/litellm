@@ -12,12 +12,75 @@ const appGroupEndpoint = `/management/v1/app_groups/${appGroupId}`;
 
 type Method = "POST" | "PATCH" | "PUT" | "DELETE";
 
-async function save(
+interface BudgetPayload {
+  max_budget: number | null;
+  budget_duration: string | null;
+}
+
+interface CustomerBudgetPatch {
+  budget?: BudgetPayload;
+  budget_id?: string | null;
+}
+
+interface BudgetGroupItem {
+  budget_id?: string;
+  name: string;
+  cap_policy?: string;
+  max_budget?: number | null;
+  budget_duration?: string | null;
+}
+
+interface CustomerBudgetGroupsPatch {
+  expected_revision: string;
+  default_budgets: BudgetGroupItem[];
+  default_budget_template: string | null;
+}
+
+interface AppDefaultsPatch {
+  default_customer_member_budget?: BudgetPayload;
+  default_customer_member_budget_id?: string | null;
+}
+
+interface AppGroupResource {
+  resource_type: string;
+  resource_id: string;
+}
+
+interface AppGroupPatch {
+  name: string;
+  description?: string | null;
+  apps?: AppGroupResource[];
+  budget?: BudgetPayload;
+  budget_id?: string | null;
+}
+
+type RequestBody =
+  | CustomerBudgetPatch
+  | CustomerBudgetGroupsPatch
+  | AppDefaultsPatch
+  | AppGroupPatch;
+
+interface CustomerOrganizationResponse {
+  budget?: {
+    max_budget: number | null;
+    budget_duration?: string | null;
+  } | null;
+  budget_groups_revision: string;
+  default_budgets?: Array<{
+    budget_id: string;
+    name: string;
+    max_budget: number | null;
+    budget_duration?: string | null;
+  }>;
+  default_budget_template_id?: string | null;
+}
+
+async function save<T extends RequestBody>(
   page: Page,
   control: Locator,
   method: Method,
   endpoint: string,
-  expectedBody?: object,
+  expectedBody: T,
 ) {
   const [response] = await Promise.all([
     page.waitForResponse(
@@ -27,9 +90,7 @@ async function save(
     ),
     control.click(),
   ]);
-  if (expectedBody !== undefined) {
-    expect(response.request().postData()).toBe(JSON.stringify(expectedBody));
-  }
+  expect(response.request().postData()).toBe(JSON.stringify(expectedBody));
   expect(
     response.ok(),
     `${method} ${endpoint} returned ${response.status()}: ${await response.text()}`,
@@ -37,11 +98,11 @@ async function save(
   return response;
 }
 
-async function api(
+async function api<T extends RequestBody>(
   page: Page,
   method: Method | "GET",
   endpoint: string,
-  body?: object,
+  body?: T,
 ) {
   const response = await page.request.fetch(`${rootPath()}${endpoint}`, {
     method,
@@ -78,7 +139,9 @@ test.describe("Budget group and default forms", () => {
     test(`updates customer organization budget from ${name}`, async ({
       page,
     }) => {
-      const initial = await (await api(page, "GET", customerEndpoint)).json();
+      const initial: CustomerOrganizationResponse = await (
+        await api(page, "GET", customerEndpoint)
+      ).json();
       await go(page, route);
       await page.getByRole("button", { name: /^(Edit|Add) budget$/ }).click();
       const dialog = page.getByRole("dialog");
@@ -86,20 +149,21 @@ test.describe("Budget group and default forms", () => {
       await expect(limit).toBeVisible();
       try {
         await limit.fill("275");
-        const response = await save(
+        await save<CustomerBudgetPatch>(
           page,
           dialog.locator('button[type="submit"]'),
           "PATCH",
           customerEndpoint,
-        );
-        expect(JSON.parse(response.request().postData() ?? "{}")).toMatchObject(
           {
-            budget: { max_budget: 275 },
+            budget: {
+              max_budget: 275,
+              budget_duration: initial.budget?.budget_duration ?? null,
+            },
           },
         );
         await expect(dialog).toBeHidden();
       } finally {
-        await api(
+        await api<CustomerBudgetPatch>(
           page,
           "PATCH",
           customerEndpoint,
@@ -119,7 +183,9 @@ test.describe("Budget group and default forms", () => {
   test("saves and restores customer budget groups with revision guard", async ({
     page,
   }) => {
-    const initial = await (await api(page, "GET", customerEndpoint)).json();
+    const initial: CustomerOrganizationResponse = await (
+      await api(page, "GET", customerEndpoint)
+    ).json();
     await go(page, `/customers/manage?org=${customer}&tab=budget_groups`);
     await button(page, "Add budget group").click();
     const row = page.locator("main form").first();
@@ -132,38 +198,49 @@ test.describe("Budget group and default forms", () => {
       .last()
       .fill("125");
     try {
-      const response = await save(
+      await save<CustomerBudgetGroupsPatch>(
         page,
         row.locator('button[type="submit"]'),
         "PATCH",
         customerBudgetGroupsEndpoint,
-      );
-      const sent = JSON.parse(response.request().postData() ?? "{}");
-      expect(sent.expected_revision).toBe(initial.budget_groups_revision);
-      expect(sent.default_budgets).toContainEqual(
-        expect.objectContaining({ name: "E2E Tier", max_budget: 125 }),
+        {
+          expected_revision: initial.budget_groups_revision,
+          default_budgets: [
+            ...(initial.default_budgets ?? []).map((group) => ({
+              budget_id: group.budget_id,
+              name: group.name,
+            })),
+            {
+              name: "E2E Tier",
+              cap_policy: "pause_until_reset",
+              max_budget: 125,
+              budget_duration: null,
+            },
+          ],
+          default_budget_template: initial.default_budget_template_id ?? null,
+        },
       );
     } finally {
-      const current = await (await api(page, "GET", customerEndpoint)).json();
-      await api(page, "PATCH", customerBudgetGroupsEndpoint, {
-        expected_revision: current.budget_groups_revision,
-        default_budgets: (initial.default_budgets ?? []).map(
-          (group: {
-            budget_id: string;
-            name: string;
-            max_budget: number | null;
-            budget_duration?: string | null;
-          }) => ({
+      const current: CustomerOrganizationResponse = await (
+        await api(page, "GET", customerEndpoint)
+      ).json();
+      await api<CustomerBudgetGroupsPatch>(
+        page,
+        "PATCH",
+        customerBudgetGroupsEndpoint,
+        {
+          expected_revision: current.budget_groups_revision,
+          default_budgets: (initial.default_budgets ?? []).map((group) => ({
             budget_id: group.budget_id,
             name: group.name,
             max_budget: group.max_budget,
             ...(group.budget_duration
               ? { budget_duration: group.budget_duration }
               : {}),
-          }),
-        ),
-        default_budget_template: initial.default_budget_template_id ?? null,
-      });
+          })),
+          default_budget_template: initial.default_budget_template_id ?? null,
+        },
+      );
     }
   });
 
@@ -177,7 +254,7 @@ test.describe("Budget group and default forms", () => {
     await dialog.locator('button[type="submit"]').click();
     await expect(dialog).toBeHidden();
     try {
-      await save(
+      await save<AppDefaultsPatch>(
         page,
         appDefaultsForm.locator('button[type="submit"]'),
         "PATCH",
@@ -190,7 +267,7 @@ test.describe("Budget group and default forms", () => {
         },
       );
     } finally {
-      await api(page, "PATCH", appEndpoint, {
+      await api<AppDefaultsPatch>(page, "PATCH", appEndpoint, {
         default_customer_member_budget_id: null,
       });
     }
@@ -211,18 +288,21 @@ test.describe("Budget group and default forms", () => {
     await expect(nameInput).toHaveValue("E2E Forms App Group");
     try {
       await nameInput.fill("E2E Forms App Group Updated");
-      const response = await save(
+      await save<AppGroupPatch>(
         page,
         dialog.locator('button[type="submit"]'),
         "PATCH",
         appGroupEndpoint,
+        {
+          name: "E2E Forms App Group Updated",
+          description: null,
+          apps: [{ resource_type: "team", resource_id: "e2e-app-forms-team" }],
+          budget_id: null,
+        },
       );
-      expect(JSON.parse(response.request().postData() ?? "{}")).toMatchObject({
-        name: "E2E Forms App Group Updated",
-      });
       await expect(dialog).toBeHidden();
     } finally {
-      await api(page, "PATCH", appGroupEndpoint, {
+      await api<AppGroupPatch>(page, "PATCH", appGroupEndpoint, {
         name: "E2E Forms App Group",
       });
     }
