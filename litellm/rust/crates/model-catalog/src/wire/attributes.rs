@@ -64,7 +64,7 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
-    /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`. Released versions do not read it.
+    /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
     bedrock_supports_native_structured_output_by_default_v2: bool,
     bedrock_supports_tool_call_streaming: bool,
     comment: String,
