@@ -448,6 +448,15 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "muken": {
+    "base_url": "https://api.muken.ai/v1",
+    "api_key_env": "MUKEN_API_KEY",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
