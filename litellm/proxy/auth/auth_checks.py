@@ -3129,6 +3129,11 @@ def forget_missing_team(team_id: str) -> None:
     _forget_db_access(key=AuthObject.team(team_id).key, last_db_access_time=last_db_access_time)
 
 
+def remember_created_team(team_id: str) -> None:
+    _remember_the_writer_has_team(team_id)
+    forget_missing_team(team_id)
+
+
 def _forget_db_access(key: str, last_db_access_time: LimitedSizeOrderedDict) -> None:
     last_db_access_time.pop(key, None)
 
@@ -3924,7 +3929,8 @@ async def _get_team_object_from_user_api_key_cache(
     # The database answered and the row is not there. Distinct from every
     # other failure here, which leaves the team's grant unknown.
     if _response is None:
-        _update_last_db_access_time(key=db_access_time_key, value=None, last_db_access_time=last_db_access_time)
+        if team_id not in _teams_seen_on_the_writer:
+            _update_last_db_access_time(key=db_access_time_key, value=None, last_db_access_time=last_db_access_time)
         raise TeamNotFoundError(team_id=team_id)
 
     # Load object_permission if object_permission_id exists but object_permission is not loaded

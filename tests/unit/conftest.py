@@ -491,6 +491,14 @@ _IMPORTED_MODEL_COST_INPUTS: Final = model_cost_inputs.snapshot()
 
 
 @pytest.fixture(autouse=True)
+def isolate_remembered_auth_lookups() -> None:
+    auth_checks: Final = sys.modules.get("litellm.proxy.auth.auth_checks")
+    if auth_checks is not None:
+        auth_checks.last_db_access_time.clear()
+        auth_checks._teams_seen_on_the_writer.clear()
+
+
+@pytest.fixture(autouse=True)
 def isolate_router_model_cost_state() -> Iterator[None]:
     original_live_registries: Final = frozenset(live_router_registries)
     original_model_cost_inputs: Final = model_cost_inputs.snapshot()

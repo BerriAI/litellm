@@ -2495,6 +2495,7 @@ async def test_a_team_deleted_since_this_worker_saw_it_on_the_writer_is_looked_u
     for _ in range(2):
         with pytest.raises(auth_checks.TeamNotFoundError):
             await _look_up_team_for_auth(team_id, prisma_client)
+        auth_checks.forget_missing_team(team_id)
 
     assert (reader.await_count, writer.await_count - 1) == (2, writer_reads_after_the_delete)
 
@@ -5450,7 +5451,7 @@ class _Clock:
 @pytest.fixture
 def team_miss_clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     clock: Final = _Clock()
-    monkeypatch.setattr(auth_checks, "time", clock)
+    monkeypatch.setattr("time.time", clock.time)
     return clock
 
 
