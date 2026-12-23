@@ -63,10 +63,20 @@ describe("metadataWithLogging", () => {
     expect(metadataWithLogging({ a: 1, logging: [s3] }, [])).toEqual({ a: 1 });
   });
 
-  it("logs successes and failures, and drops blank values so they fall back to the proxy's settings", () => {
+  it.each([
+    ["success", "success"],
+    ["failure", "failure"],
+    ["success_and_failure", "success_and_failure"],
+    ["sometimes", "success_and_failure"],
+  ])("saves a bucket stored with the event type %s as %s", (stored, saved) => {
+    expect(metadataWithLogging({}, [{ ...s3, callback_type: stored }])).toEqual({
+      logging: [{ ...s3, callback_type: saved }],
+    });
+  });
+
+  it("drops blank values so they fall back to the proxy's settings", () => {
     const typed = {
       ...s3,
-      callback_type: "success",
       callback_vars: { s3_bucket_name: " org-logs ", s3_region_name: "", s3_path: "  " },
     };
 

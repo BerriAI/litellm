@@ -2,7 +2,13 @@ import React from "react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { CogIcon, BanIcon } from "@heroicons/react/outline";
-import { callbackCatalogs, callbackInfo, reverse_callback_map, type LoggingLevel } from "./callback_info_helpers";
+import {
+  callbackCatalogs,
+  callbackInfo,
+  organizationEventTypeNote,
+  reverse_callback_map,
+  type LoggingLevel,
+} from "./callback_info_helpers";
 import { Logo } from "@/components/molecules/logo/Logo";
 
 interface LoggingConfig {
@@ -63,6 +69,8 @@ export function LoggingIntegrationList({ loggingConfigs, level = "key_team" }: L
       {loggingConfigs.map((config, index) => {
         const displayName = getLoggingDisplayName(config.callback_name);
         const paramLabels = callbackInfo[displayName]?.dynamic_param_labels;
+        const eventTypeNote =
+          level === "organization" ? organizationEventTypeNote(config.callback_name, config.callback_type) : undefined;
 
         return (
           <div
@@ -96,6 +104,7 @@ export function LoggingIntegrationList({ loggingConfigs, level = "key_team" }: L
                     {t("teams.loggingSettings.organization.notUsed")}
                   </span>
                 )}
+                {eventTypeNote && <span className="block text-xs text-muted-foreground">{t(eventTypeNote)}</span>}
               </div>
             </div>
             <Badge variant={getEventTypeVariant(config.callback_type)}>{getEventTypeLabel(config.callback_type)}</Badge>

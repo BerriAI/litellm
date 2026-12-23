@@ -15,6 +15,7 @@ import {
   callbackCatalogs,
   mapDisplayToInternalNames,
   ORGANIZATION_S3_CALLBACK,
+  organizationEventTypeNote,
   type LoggingLevel,
 } from "../callback_info_helpers";
 import { Logo } from "@/components/molecules/logo/Logo";
@@ -129,7 +130,7 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
   const addLoggingConfig = () => {
     const newConfig: LoggingConfig = {
       callback_name: isOrganization ? ORGANIZATION_S3_CALLBACK : "",
-      callback_type: "success",
+      callback_type: isOrganization ? "success_and_failure" : "success",
       callback_vars: {},
     };
     handleChange([...value, newConfig]);
@@ -393,6 +394,9 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
             ? Object.entries(callback_map).find(([_, value]) => value === config.callback_name)?.[0]
             : undefined;
           const isUnsupported = isOrganization && !callbackDisplayName;
+          const eventTypeNote = isOrganization
+            ? organizationEventTypeNote(config.callback_name, config.callback_type)
+            : undefined;
 
           return (
             <Card
@@ -431,6 +435,7 @@ const LoggingSettings: React.FC<LoggingSettingsProps> = ({
                 {isUnsupported && (
                   <p className="text-sm text-muted-foreground">{t("teams.loggingSettings.organization.unsupported")}</p>
                 )}
+                {eventTypeNote && <p className="text-sm text-muted-foreground">{t(eventTypeNote)}</p>}
                 {!isOrganization && (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div className="space-y-2">

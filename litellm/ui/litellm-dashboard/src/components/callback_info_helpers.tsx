@@ -261,6 +261,13 @@ export const CALLBACK_CONFIGS: CallbackConfig[] = [
 
 export const ORGANIZATION_S3_CALLBACK = "s3_v2";
 
+export const organizationEventTypeNote = (callbackName: string, callbackType: string): ParseKeys | undefined => {
+  if (callbackName !== ORGANIZATION_S3_CALLBACK) return undefined;
+  if (callbackType === "success") return "teams.loggingSettings.organization.successOnly";
+  if (callbackType === "failure") return "teams.loggingSettings.organization.failureOnly";
+  return undefined;
+};
+
 const ORGANIZATION_S3_CONFIG: CallbackConfig = {
   id: ORGANIZATION_S3_CALLBACK,
   displayName: "Amazon S3",

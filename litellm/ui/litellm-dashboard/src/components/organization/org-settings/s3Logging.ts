@@ -46,9 +46,15 @@ const withoutBlankVars = (vars: Record<string, string>): Record<string, string> 
       .filter(([, value]) => value !== ""),
   );
 
+const s3EventTypeSchema = z.enum(["success", "failure", "success_and_failure"]).catch("success_and_failure");
+
 const entryToSave = (entry: LoggingEntry): LoggingEntry =>
   isS3Entry(entry)
-    ? { ...entry, callback_type: "success_and_failure", callback_vars: withoutBlankVars(entry.callback_vars) }
+    ? {
+        ...entry,
+        callback_type: s3EventTypeSchema.parse(entry.callback_type),
+        callback_vars: withoutBlankVars(entry.callback_vars),
+      }
     : entry;
 
 export const metadataWithLogging = (

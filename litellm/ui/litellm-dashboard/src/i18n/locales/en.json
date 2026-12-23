@@ -19285,7 +19285,9 @@
         "emptyTitle": "No S3 bucket configured",
         "emptyDescription": "This organization's requests use the proxy-wide logging settings",
         "unsupported": "Organizations only support an S3 bucket here. Remove this entry before you save.",
-        "notUsed": "Not used. Organizations only support an S3 bucket here."
+        "notUsed": "Not used. Organizations only support an S3 bucket here.",
+        "successOnly": "Logs successful requests only, unless the proxy-wide s3_v2 logger records failures too.",
+        "failureOnly": "Logs failed requests only, unless the proxy-wide s3_v2 logger records successes too."
       },
       "callbackTypes": {
         "success": "Success Only",

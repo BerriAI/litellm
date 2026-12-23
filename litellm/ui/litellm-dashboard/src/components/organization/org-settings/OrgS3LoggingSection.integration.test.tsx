@@ -155,6 +155,38 @@ describe("OrgS3LoggingSection", () => {
     expect(patchOrganization).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ["success", /^Logs successful requests only/],
+    ["failure", /^Logs failed requests only/],
+    ["success_and_failure", undefined],
+  ])(
+    "keeps the stored event type %s when another field changes, and says when it is not both",
+    async (stored, note) => {
+      const storedS3 = { ...s3, callback_type: stored };
+      const { patchOrganization, user } = renderSection({
+        org: { ...org, metadata: { cost_center: "eng", logging: [storedS3] } },
+      });
+      const expectNote = () =>
+        note
+          ? expect(screen.getByText(note)).toBeInTheDocument()
+          : expect(screen.queryByText(/requests only/)).not.toBeInTheDocument();
+      expectNote();
+
+      await user.click(screen.getByRole("button", { name: "Edit S3 Logging" }));
+      expectNote();
+      type("Prefix", "litellm");
+      await user.click(screen.getByRole("button", { name: "Save Changes" }));
+
+      await waitFor(() => expect(patchOrganization).toHaveBeenCalledTimes(1));
+      expect(patchOrganization).toHaveBeenCalledWith("org-1", {
+        metadata: {
+          cost_center: "eng",
+          logging: [{ ...storedS3, callback_vars: { ...s3.callback_vars, s3_path: "litellm" } }],
+        },
+      });
+    },
+  );
+
   it("shows an unsupported entry that was stored before and saves the bucket in its place once it is removed", async () => {
     const { patchOrganization, user } = renderSection({ org: orgWithLangfuse });
     expect(screen.getByText("langfuse")).toBeInTheDocument();
