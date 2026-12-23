@@ -199,6 +199,7 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost_above_200k_tokens",
 )
 _FLAT_CACHE_RATE_FIELDS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
+_TIER_CACHE_RATE_FIELDS: Final = (*_FLAT_CACHE_RATE_FIELDS, "explicit_cache_read_input_token_cost")
 _TOKEN_THRESHOLD: Final = re.compile(r"_above_\d+k?_tokens")
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
@@ -453,7 +454,7 @@ def _is_token_rate(field: str) -> bool:
 
 def _tiers_billing_set_cache_rates(entry: Mapping[str, object], declared: Mapping[str, object]) -> Mapping[str, object]:
     set_cache_rates: Final = {
-        field: declared[field] for field in _FLAT_CACHE_RATE_FIELDS if declared.get(field) is not None
+        field: declared[field] for field in _TIER_CACHE_RATE_FIELDS if declared.get(field) is not None
     }
     inherited_tiers: Final = None if declared.get("tiered_pricing") is not None else entry.get("tiered_pricing")
     if not set_cache_rates or inherited_tiers is None:

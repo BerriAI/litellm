@@ -20,6 +20,7 @@ from decimal import Decimal
 from typing import Final, NoReturn
 
 import pytest
+import time_machine
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -1745,6 +1746,7 @@ def test_long_prompt_bills_cache_writes_at_the_deployment_rate(
 
 
 @pytest.mark.parametrize("cache_rate", [pytest.param(0, id="free"), pytest.param(1e-5, id="paid"), None])
+@time_machine.travel(datetime.datetime(2026, 12, 1, 8, tzinfo=datetime.timezone.utc), tick=False)
 def test_off_peak_deployment_bills_long_prompt_cached_tokens_at_its_rate_outside_the_window(
     cache_rate: float | None,
 ) -> None:
@@ -1757,8 +1759,6 @@ def test_off_peak_deployment_bills_long_prompt_cached_tokens_at_its_rate_outside
     expected_rate: Final = (
         builtin["cache_read_input_token_cost_above_272k_tokens"] if cache_rate is None else cache_rate
     )
-    now: Final = datetime.datetime.now(datetime.timezone.utc)
-    closed_window: Final = "-".join(f"{now + datetime.timedelta(hours=hours):%H:%M}" for hours in (2, 3))
     router: Final = Router(
         model_list=[
             {
@@ -1766,7 +1766,7 @@ def test_off_peak_deployment_bills_long_prompt_cached_tokens_at_its_rate_outside
                 "litellm_params": {"model": "openai/gpt-5.4", "api_key": "unused"},
                 "model_info": {
                     "id": deployment_id,
-                    "off_peak_pricing": {"hours_utc": closed_window, "input_cost_per_token": 1e-9},
+                    "off_peak_pricing": {"hours_utc": "10:00-11:00", "input_cost_per_token": 1e-9},
                     **({} if cache_rate is None else {"cache_read_input_token_cost": cache_rate}),
                 },
             }
@@ -1891,6 +1891,53 @@ def test_tiered_deployment_bills_cached_tokens_at_its_cache_rate(prices_in: str,
         _restore_model_cost_entries(original_entries)
         del router
 
+
+
+@pytest.mark.parametrize(
+    "cache_prices",
+    [
+        pytest.param({"cache_read_input_token_cost": 1e-9, "explicit_cache_read_input_token_cost": 2e-9}, id="both"),
+        pytest.param({"explicit_cache_read_input_token_cost": 2e-9}, id="explicit-only"),
+    ],
+)
+@pytest.mark.parametrize("prompt_tokens", [pytest.param(100000, id="first-tier"), pytest.param(300000, id="second-tier")])
+def test_tiered_deployment_bills_explicit_cache_reads_at_its_explicit_cache_rate(
+    cache_prices: Mapping[str, float], prompt_tokens: int
+) -> None:
+    from litellm import Router
+    from litellm.types.utils import ModelResponse, Usage
+
+    deployment_id: Final = "tiered-explicit-cache-price"
+    original_entries: Final = _snapshot_model_cost_entries(["qwen-plus", "dashscope/qwen-plus", deployment_id])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "tiered-explicit-cache-price",
+                "litellm_params": {"model": "dashscope/qwen-plus", "api_key": "unused"},
+                "model_info": {"id": deployment_id, "input_cost_per_token": _CUSTOM_INPUT_RATE, **cache_prices},
+            }
+        ]
+    )
+    try:
+        cost: Final = litellm.completion_cost(
+            completion_response=ModelResponse(
+                model="qwen-plus",
+                usage=Usage(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=0,
+                    total_tokens=prompt_tokens,
+                    prompt_tokens_details={"cached_tokens": prompt_tokens - 10000, "cache_type": "ephemeral"},
+                ),
+            ),
+            model="dashscope/qwen-plus",
+            custom_llm_provider="dashscope",
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+        assert cost == pytest.approx(10000 * _CUSTOM_INPUT_RATE + (prompt_tokens - 10000) * 2e-9)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
 
 _REAL_TIME_CACHE_RATE_ONLY: Final = {"cache_read_input_token_cost": 1e-5}
 _FREE_REAL_TIME_CACHE_RATE_ONLY: Final = {"cache_read_input_token_cost": 0}
