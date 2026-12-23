@@ -447,7 +447,12 @@ def _drop_client_session_metadata(request_body: Mapping[str, object]) -> None:
 
 
 _PROXY_SET_METADATA_KEYS: Final = frozenset(
-    {CALLER_SESSION_ID_METADATA_KEY, BAGGAGE_MAPPED_TAGS_METADATA_KEY, COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY}
+    {
+        CALLER_SESSION_ID_METADATA_KEY,
+        SENT_SESSION_ID_METADATA_KEY,
+        BAGGAGE_MAPPED_TAGS_METADATA_KEY,
+        COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
+    }
 )
 _METADATA_TAGS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 

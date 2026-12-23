@@ -208,6 +208,10 @@ async def test_real_proxy_child_counts_the_parents_session_as_the_callers_only_w
         "litellm_session_id": data["litellm_session_id"], metadata_key: data[metadata_key],
     })})) == counted_session
     assert get_sent_session_id(data) == sent_session
+    logged_metadata: Final = TypeAdapter(Mapping[str, object]).validate_python(data[metadata_key])
+    assert SENT_SESSION_ID_METADATA_KEY not in TypeAdapter(Mapping[str, object]).validate_python(
+        logged_metadata.get("requester_metadata", {})
+    )
 
 
 @pytest.mark.asyncio
