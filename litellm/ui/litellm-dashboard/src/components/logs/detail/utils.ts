@@ -1,4 +1,5 @@
 import type { TFunction } from "i18next";
+import type { LogEntry } from "../types";
 
 export const readMetaString = (metadata: Record<string, unknown> | undefined, key: string): string | undefined => {
   const value = metadata?.[key];
@@ -22,6 +23,44 @@ export function sortSessionLogs<T extends SortableSessionLog>(rows: T[], mode: S
     return [...rows].sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime());
   }
   return [...rows].sort((a, b) => durationMs(b) - durationMs(a));
+}
+
+// Realtime and pass-through rows can span a whole session, so their duration does not measure generation
+const TEXT_GENERATION_CALL_TYPES: ReadonlySet<string> = new Set([
+  "completion",
+  "acompletion",
+  "text_completion",
+  "atext_completion",
+  "responses",
+  "aresponses",
+  "anthropic_messages",
+  "aanthropic_messages",
+  "generate_content",
+  "agenerate_content",
+  "generate_content_stream",
+  "agenerate_content_stream",
+]);
+
+type OutputSpeedLog = Pick<
+  LogEntry,
+  "call_type" | "completion_tokens" | "request_duration_ms" | "cache_hit" | "metadata" | "status"
+>;
+
+export function getOutputTokensPerSecond({
+  call_type,
+  completion_tokens,
+  request_duration_ms,
+  cache_hit,
+  metadata,
+  status,
+}: OutputSpeedLog): number | undefined {
+  if (!TEXT_GENERATION_CALL_TYPES.has(call_type)) return undefined;
+  if (status === "failure" || metadata?.status === "failure") return undefined;
+  if (String(cache_hit).toLowerCase() === "true") return undefined;
+  if (!Number.isFinite(completion_tokens) || completion_tokens <= 0) return undefined;
+  if (!request_duration_ms || request_duration_ms < 0 || !Number.isFinite(request_duration_ms)) return undefined;
+  const rate = (completion_tokens * 1000) / request_duration_ms;
+  return Number.isFinite(rate) ? rate : undefined;
 }
 
 /**

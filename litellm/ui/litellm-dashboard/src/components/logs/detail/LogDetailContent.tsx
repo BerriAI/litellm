@@ -41,6 +41,7 @@ import {
   calculateTotalMaskedEntities,
   getGuardrailLabel,
   checkHasVectorStoreData,
+  getOutputTokensPerSecond,
 } from "./utils";
 import { ToolsSection } from "./sections/ToolsSection";
 import { PrettyMessagesView } from "./PrettyMessagesView";
@@ -417,7 +418,7 @@ const RESPONSE_CACHE_DOCS_URL = "https://docs.litellm.ai/docs/proxy/caching";
 const CACHE_KEY_TOOLTIP: ParseKeys = "logs.detail.metrics.cacheKeyTooltip";
 const PROMPT_CACHE_DOCS_URL = "https://docs.litellm.ai/docs/completion/prompt_caching";
 
-function MetricLabel({ label, tooltip, docsUrl }: { label: string; tooltip: string; docsUrl: string }) {
+function MetricLabel({ label, tooltip, docsUrl }: { label: string; tooltip: string; docsUrl?: string }) {
   const { t } = useTranslation();
   return (
     <span className="inline-flex items-center gap-1">
@@ -437,9 +438,11 @@ function MetricLabel({ label, tooltip, docsUrl }: { label: string; tooltip: stri
           </TooltipTrigger>
           <TooltipContent>
             {tooltip}{" "}
-            <a href={docsUrl} target="_blank" rel="noreferrer" className="underline">
-              {t("logs.detail.metrics.docs")}
-            </a>
+            {docsUrl && (
+              <a href={docsUrl} target="_blank" rel="noreferrer" className="underline">
+                {t("logs.detail.metrics.docs")}
+              </a>
+            )}
           </TooltipContent>
         </Tooltip>
       </TooltipProvider>
@@ -506,6 +509,7 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
     completionStartTime && completionStartTime !== logEntry.endTime
       ? new Date(completionStartTime).getTime() - new Date(logEntry.startTime).getTime()
       : null;
+  const outputTokensPerSecond = getOutputTokensPerSecond(logEntry);
 
   const responseCacheValue = String(logEntry.cache_hit ?? "").toLowerCase();
   const responseCacheKey = logEntry.cache_key && logEntry.cache_key !== "Cache OFF" ? logEntry.cache_key : undefined;
@@ -561,6 +565,18 @@ function MetricsSection({ logEntry, metadata }: { logEntry: LogEntry; metadata: 
               <DescriptionItem label={t("logs.detail.metrics.timeToFirstToken")}>
                 {(ttftMs / 1000).toFixed(3)}
                 {t("logs.detail.metrics.secondsSuffix")}
+              </DescriptionItem>
+            )}
+            {outputTokensPerSecond !== undefined && (
+              <DescriptionItem
+                label={
+                  <MetricLabel
+                    label={t("logs.detail.metrics.outputSpeed")}
+                    tooltip={t("logs.detail.metrics.outputSpeedTooltip")}
+                  />
+                }
+              >
+                {t("logs.detail.metrics.outputSpeedValue", { value: outputTokensPerSecond.toFixed(2) })}
               </DescriptionItem>
             )}
 

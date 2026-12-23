@@ -170,6 +170,30 @@ describe("LogDetailContent", () => {
     expect(screen.getAllByText("$0.00200000").length).toBeGreaterThanOrEqual(1);
   });
 
+  it("shows output speed over the whole request, including the wait for the first token", async () => {
+    const user = userEvent.setup();
+    const streamed: Partial<LogEntry> = {
+      call_type: "acompletion",
+      completion_tokens: 100,
+      startTime: "2025-11-14T00:00:00Z",
+      completionStartTime: "2025-11-14T00:00:02Z",
+      endTime: "2025-11-14T00:00:05Z",
+      request_duration_ms: 5000,
+    };
+    render(<LogDetailContent logEntry={createLogEntry(streamed)} />);
+
+    expect(screen.getByText("20.00 tokens/s")).toBeInTheDocument();
+    await user.hover(screen.getByRole("img", { name: "Output Speed info" }));
+    expect(await screen.findByText(/including time to first token/)).toBeInTheDocument();
+  });
+
+  it("omits output speed for a response served from LiteLLM's cache", () => {
+    const cached: Partial<LogEntry> = { call_type: "acompletion", completion_tokens: 100, cache_hit: "True" };
+    render(<LogDetailContent logEntry={createLogEntry(cached)} />);
+
+    expect(screen.queryByText("Output Speed")).not.toBeInTheDocument();
+  });
+
   it("shows reasoning tokens in Metrics when the usage breakout carries them", () => {
     render(
       <LogDetailContent
