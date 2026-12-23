@@ -5033,6 +5033,199 @@
     "completion": 0.06,
     "total": 0.06
    }
+  },
+  {
+   "kind": "ocr",
+   "name": "deployment_page_price_over_the_catalog",
+   "row_key": "mistral/mistral-ocr-latest",
+   "row": {
+    "litellm_provider": "mistral",
+    "ocr_cost_per_page": 0.004,
+    "ocr_cost_per_page_batches": 0.002,
+    "annotation_cost_per_page": 0.005,
+    "annotation_cost_per_page_batches": 0.0025,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr",
+     "/v1/batch"
+    ],
+    "source": "https://mistral.ai/pricing#api-pricing"
+   },
+   "provider": "mistral",
+   "deployment_row": {
+    "ocr_cost_per_page": 0.0125
+   },
+   "pages_processed": 7,
+   "annotation_pages": 3,
+   "credits": null,
+   "batch": false,
+   "expected": {
+    "prompt": 0.10250000000000001,
+    "completion": 0.0,
+    "total": 0.10250000000000001
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "deployment_annotation_price_only",
+   "row_key": "mistral/mistral-ocr-latest",
+   "row": {
+    "litellm_provider": "mistral",
+    "ocr_cost_per_page": 0.004,
+    "ocr_cost_per_page_batches": 0.002,
+    "annotation_cost_per_page": 0.005,
+    "annotation_cost_per_page_batches": 0.0025,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr",
+     "/v1/batch"
+    ],
+    "source": "https://mistral.ai/pricing#api-pricing"
+   },
+   "provider": "mistral",
+   "deployment_row": {
+    "annotation_cost_per_page": 0.0625
+   },
+   "pages_processed": 7,
+   "annotation_pages": 3,
+   "credits": null,
+   "batch": false,
+   "expected": {
+    "prompt": 0.2155,
+    "completion": 0.0,
+    "total": 0.2155
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "deployment_credit_price_on_a_page_row",
+   "row_key": "mistral/mistral-ocr-latest",
+   "row": {
+    "litellm_provider": "mistral",
+    "ocr_cost_per_page": 0.004,
+    "ocr_cost_per_page_batches": 0.002,
+    "annotation_cost_per_page": 0.005,
+    "annotation_cost_per_page_batches": 0.0025,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr",
+     "/v1/batch"
+    ],
+    "source": "https://mistral.ai/pricing#api-pricing"
+   },
+   "provider": "mistral",
+   "deployment_row": {
+    "ocr_cost_per_credit": 0.25
+   },
+   "pages_processed": 7,
+   "annotation_pages": null,
+   "credits": 9,
+   "batch": false,
+   "expected": {
+    "prompt": 2.25,
+    "completion": 0.0,
+    "total": 2.25
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "batch_listed_batch_page_price",
+   "row_key": "capture/ocr-batch",
+   "row": {
+    "litellm_provider": "mistral",
+    "mode": "ocr",
+    "ocr_cost_per_page": 0.002,
+    "ocr_cost_per_page_batches": 0.001,
+    "annotation_cost_per_page": 0.003
+   },
+   "provider": "mistral",
+   "deployment_row": null,
+   "pages_processed": 7,
+   "annotation_pages": 3,
+   "credits": null,
+   "batch": true,
+   "expected": {
+    "prompt": 0.016,
+    "completion": 0.0,
+    "total": 0.016
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "batch_borrows_the_online_price",
+   "row_key": "mistral/mistral-ocr-latest",
+   "row": {
+    "litellm_provider": "mistral",
+    "ocr_cost_per_page": 0.004,
+    "ocr_cost_per_page_batches": 0.002,
+    "annotation_cost_per_page": 0.005,
+    "annotation_cost_per_page_batches": 0.0025,
+    "mode": "ocr",
+    "supported_endpoints": [
+     "/v1/ocr",
+     "/v1/batch"
+    ],
+    "source": "https://mistral.ai/pricing#api-pricing"
+   },
+   "provider": "mistral",
+   "deployment_row": null,
+   "pages_processed": 7,
+   "annotation_pages": 3,
+   "credits": null,
+   "batch": true,
+   "expected": {
+    "prompt": 0.0215,
+    "completion": 0.0,
+    "total": 0.0215
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "batch_deployment_online_price_over_a_catalog_batch_price",
+   "row_key": "capture/ocr-batch",
+   "row": {
+    "litellm_provider": "mistral",
+    "mode": "ocr",
+    "ocr_cost_per_page": 0.002,
+    "ocr_cost_per_page_batches": 0.001,
+    "annotation_cost_per_page": 0.003
+   },
+   "provider": "mistral",
+   "deployment_row": {
+    "ocr_cost_per_page": 0.0125
+   },
+   "pages_processed": 7,
+   "annotation_pages": null,
+   "credits": null,
+   "batch": true,
+   "expected": {
+    "prompt": 0.08750000000000001,
+    "completion": 0.0,
+    "total": 0.08750000000000001
+   }
+  },
+  {
+   "kind": "ocr",
+   "name": "batch_no_pages",
+   "row_key": "capture/ocr-batch",
+   "row": {
+    "litellm_provider": "mistral",
+    "mode": "ocr",
+    "ocr_cost_per_page": 0.002,
+    "ocr_cost_per_page_batches": 0.001,
+    "annotation_cost_per_page": 0.003
+   },
+   "provider": "mistral",
+   "deployment_row": null,
+   "pages_processed": null,
+   "annotation_pages": null,
+   "credits": null,
+   "batch": true,
+   "expected": {
+    "prompt": 0.0,
+    "completion": 0.0,
+    "total": 0.0
+   }
   }
  ]
 }

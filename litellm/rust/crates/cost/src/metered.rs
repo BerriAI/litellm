@@ -205,6 +205,26 @@ fn receipt(
             (charge, rate)
         })
         .collect();
+    receipt_at(header, candidate, at, billed, addition)
+}
+
+/// The receipt for charges whose rates the handler found itself, as OCR does across a deployment row and the catalog
+pub(crate) fn layered_receipt(
+    header: &Header,
+    candidate: &Candidate,
+    at: &RowRef,
+    billed: Vec<(Charge, Option<Rate>)>,
+) -> Receipt {
+    receipt_at(header, candidate, at, billed, Addition::Plain)
+}
+
+fn receipt_at(
+    header: &Header,
+    candidate: &Candidate,
+    at: &RowRef,
+    billed: Vec<(Charge, Option<Rate>)>,
+    addition: Addition,
+) -> Receipt {
     let lines: Vec<Line> = billed
         .iter()
         .filter_map(|(charge, rate)| {

@@ -114,6 +114,7 @@ mod parity {
                 pages_processed: case["pages_processed"].as_u64(),
                 annotation_pages: case["annotation_pages"].as_u64().unwrap_or(0),
                 credits: case["credits"].as_f64(),
+                batch: case["batch"] == true,
             })),
             "search" => PriceQuery::Search(Box::new(SearchQuery {
                 header,
@@ -405,7 +406,20 @@ mod parity {
             }
             None => (TestSource::default(), Vec::new()),
         };
-        price(&source, &query(kind, case, header(candidates)))
+        let (source, header) = match case.get("deployment_row").filter(|row| row.is_object()) {
+            Some(row) => (
+                source.and_row("deployment", fixture_row(row)),
+                Header {
+                    source: crate::query::PriceSource::Row {
+                        row: crate::testing::row_ref("deployment"),
+                        breakdown_by_name: false,
+                    },
+                    ..header(candidates)
+                },
+            ),
+            None => (source, header(candidates)),
+        };
+        price(&source, &query(kind, case, header))
     }
 
     #[rstest]
@@ -420,6 +434,22 @@ mod parity {
     #[case::ocr_reducto_credits("ocr", "reducto_credits")]
     #[case::ocr_reducto_no_credits_reported("ocr", "reducto_no_credits_reported")]
     #[case::ocr_reducto_nothing_reported("ocr", "reducto_nothing_reported")]
+    #[case::ocr_deployment_page_price_over_the_catalog(
+        "ocr",
+        "deployment_page_price_over_the_catalog"
+    )]
+    #[case::ocr_deployment_annotation_price_only("ocr", "deployment_annotation_price_only")]
+    #[case::ocr_deployment_credit_price_on_a_page_row(
+        "ocr",
+        "deployment_credit_price_on_a_page_row"
+    )]
+    #[case::ocr_batch_listed_batch_page_price("ocr", "batch_listed_batch_page_price")]
+    #[case::ocr_batch_borrows_the_online_price("ocr", "batch_borrows_the_online_price")]
+    #[case::ocr_batch_deployment_online_price_over_a_catalog_batch_price(
+        "ocr",
+        "batch_deployment_online_price_over_a_catalog_batch_price"
+    )]
+    #[case::ocr_batch_no_pages("ocr", "batch_no_pages")]
     #[case::search_flat_one_query("search", "flat_one_query")]
     #[case::search_flat_three_queries("search", "flat_three_queries")]
     #[case::search_tiered_default_results("search", "tiered_default_results")]
