@@ -320,7 +320,7 @@ class TestEncryptedReasoningRoundTrip:
         kept: Final = [
             block["thinking"] for message in messages for block in (message.get("thinking_blocks") or [])
         ]
-        assert kept == (["older"] if reasoning_after_answer else ["newer"])
+        assert kept == ["newer"]
 
     def test_merge_keeps_every_block_whose_place_in_the_answer_was_recorded(self) -> None:
         blocks: Final = [
@@ -961,3 +961,89 @@ def test_two_thinking_blocks_before_the_text_both_go_back_when_thinking_follows_
         {"type": "text", "text": "Checking Linz now."},
         {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
     ]
+
+
+def _reasoning_item(position: int, block: Mapping[str, object]) -> dict[str, object]:
+    return {"type": "reasoning", "id": f"rs_{position}", "summary": [], "encrypted_content": json.dumps([block])}
+
+
+def _answer_item(text: str) -> dict[str, object]:
+    return {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+_OPENING: Final = {"type": "thinking", "thinking": "", "signature": "sig-opening"}
+_AFTER_PART_1: Final = {"type": "thinking", "thinking": "", "signature": "sig-after-part-1", "text_offset": 0}
+_AFTER_PART_2: Final = {"type": "thinking", "thinking": "", "signature": "sig-after-part-2", "text_offset": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("history", "expected_assistant_content"),
+    [
+        pytest.param(
+            [
+                _reasoning_item(1, _OPENING),
+                _answer_item("Part 1. "),
+                _reasoning_item(2, _AFTER_PART_1),
+                _answer_item("Part 2. "),
+                _reasoning_item(3, _AFTER_PART_2),
+                _answer_item("Part 3."),
+            ],
+            [
+                _OPENING,
+                {"type": "text", "text": "Part 1. "},
+                {k: v for k, v in _AFTER_PART_1.items() if k != "text_offset"},
+                {"type": "text", "text": "Part 2. "},
+                {k: v for k, v in _AFTER_PART_2.items() if k != "text_offset"},
+                {"type": "text", "text": "Part 3."},
+            ],
+            id="items_in_written_order",
+        ),
+        pytest.param(
+            [
+                _reasoning_item(1, _OPENING),
+                _reasoning_item(2, _AFTER_PART_1),
+                _reasoning_item(3, _AFTER_PART_2),
+                _answer_item("Part 1. Part 2. Part 3."),
+            ],
+            [_OPENING, {"type": "text", "text": "Part 1. Part 2. Part 3."}],
+            id="regrouped_answer_that_opened_with_thinking",
+        ),
+        pytest.param(
+            [
+                _reasoning_item(1, {**_OPENING, "text_offset": 0}),
+                _reasoning_item(2, _AFTER_PART_1),
+                _answer_item("Part 1. Part 2. Part 3."),
+            ],
+            [{"type": "text", "text": "Part 1. Part 2. Part 3."}],
+            id="regrouped_answer_that_opened_with_text",
+        ),
+        pytest.param(
+            [_reasoning_item(1, _OPENING), _reasoning_item(2, _AFTER_PART_1)],
+            [_OPENING],
+            id="reasoning_resent_without_its_answer",
+        ),
+    ],
+)
+async def test_a_follow_up_replays_only_thinking_that_goes_back_where_claude_wrote_it(
+    history: list[dict[str, object]], expected_assistant_content: list[Mapping[str, object]]
+) -> None:
+    server: Final = _RecordingAnthropicServer()
+
+    await litellm.aresponses(
+        model="anthropic/claude-opus-5-6",
+        api_key="sk-ant-test",
+        input=[_QUESTION, *history, _FOLLOW_UP],
+        reasoning={"effort": "high"},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    )
+
+    assert server.request_body is not None, "the bridged turn never reached Anthropic"
+    wire_messages: Final = server.request_body["messages"]
+    assert isinstance(wire_messages, list)
+    assert [m["content"] for m in wire_messages if m["role"] == "assistant"] == [expected_assistant_content]
