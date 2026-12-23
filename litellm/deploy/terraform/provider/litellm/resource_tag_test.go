@@ -195,6 +195,35 @@ func TestResourceLiteLLMTagRead_ModelMaxBudget(t *testing.T) {
 	}
 }
 
+func TestResourceLiteLLMTagRead_BudgetID(t *testing.T) {
+	for _, tc := range []struct {
+		name, budgetTable, want string
+	}{
+		{"budget still linked", `{"budget_id":"linked-budget"}`, "linked-budget"},
+		{"budget replaced outside Terraform", `{"budget_id":"other-budget"}`, "other-budget"},
+		{"budget removed outside Terraform", `null`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"prod":{"name":"prod","litellm_budget_table":%s}}`, tc.budgetTable)
+			}))
+			defer srv.Close()
+
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMTag().Schema, map[string]interface{}{
+				"name": "prod", "budget_id": "linked-budget",
+			})
+			d.SetId("prod")
+
+			if err := resourceLiteLLMTagRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if got := d.Get("budget_id"); got != tc.want {
+				t.Fatalf("budget_id after read = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestResourceLiteLLMTag_PlanAfterRead(t *testing.T) {
 	const configured = `{"gpt-4":{"max_budget":10.0,"budget_duration":"1d"}}`
 	for _, tc := range []struct {

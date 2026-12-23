@@ -241,10 +241,10 @@ func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
 		d.Set("models", entry.Models)
 	}
 
-	modelMaxBudget := ""
+	budgetID, modelMaxBudget := "", ""
 	if bt := entry.LitellmBudgetTable; bt != nil {
 		modelMaxBudget, _ = budgetModelMaxBudgetString(bt.ModelMaxBudget)
-		d.Set("budget_id", GetStringValue(bt.BudgetID, d.Get("budget_id").(string)))
+		budgetID = GetStringValue(bt.BudgetID, d.Get("budget_id").(string))
 		if bt.MaxBudget != nil {
 			d.Set("max_budget", *bt.MaxBudget)
 		}
@@ -262,6 +262,7 @@ func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
 		}
 		d.Set("budget_duration", GetStringValue(bt.BudgetDuration, d.Get("budget_duration").(string)))
 	}
+	d.Set("budget_id", budgetID)
 	d.Set("model_max_budget", modelMaxBudget)
 
 	log.Printf("[INFO] Successfully read tag with name: %s", d.Id())
