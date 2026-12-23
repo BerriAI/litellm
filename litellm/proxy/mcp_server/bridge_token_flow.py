@@ -24,7 +24,7 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 if TYPE_CHECKING:
     from litellm.models.user import LiteLLM_UserTable
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.auth.jwt import JwtIdentity
+    from litellm.proxy.auth.jwt import ClaimReading, JwtIdentity
     from litellm.proxy.mcp_server.discoverable_endpoints import _BridgeAuthorizationCode
     from litellm.proxy.mcp_server.outbound_credentials.envelope import (
         EnvelopeIdentity,
@@ -403,12 +403,12 @@ async def _key_owner_scim_deactivated(key: "UserAPIKeyAuth") -> bool:
     if prisma_client is None:
         return False
     for owner_id in key_owner_ids(key, lambda user_id: proxy_config.mapped_user_id(user_id).user_id):
-        if await _user_scim_deactivated(owner_id):
+        if await user_scim_deactivated(owner_id):
             return True
     return False
 
 
-async def _user_scim_deactivated(user_id: str) -> bool:
+async def user_scim_deactivated(user_id: str, source: UserRowSource = "cache") -> bool:
     from litellm.proxy.auth.auth_checks import (  # noqa: PLC0415  # inline import avoids a module-load circular import
         get_user_object,
     )
@@ -423,6 +423,7 @@ async def _user_scim_deactivated(user_id: str) -> bool:
             prisma_client=prisma_client,
             user_api_key_cache=user_api_key_cache,
             user_id_upsert=False,
+            check_db_only=source == "database",
         )
     except Exception as exc:  # noqa: BLE001  # fail open: a missing owner (get_user_object's wrapped ValueError) or a DB blip must not revoke a live key
         verbose_logger.debug("refresh: key-owner SCIM lookup failed, not revoking (%s)", type(exc).__name__)
@@ -524,6 +525,18 @@ async def can_store_oauth_credential(request: Request, auth: "UserAPIKeyAuth", s
         return False
 
 
+async def _sent_user_scim_deactivated(token: str, reader: "ClaimReading") -> bool:
+    from litellm.proxy.auth import jwt as proxy_jwt  # noqa: PLC0415  # proxy import cycle
+    from litellm.proxy.proxy_server import (  # noqa: PLC0415  # proxy globals initialized at startup
+        proxy_config,
+    )
+
+    claims: Final = proxy_jwt.unverified_claims(token)
+    sent: Final = None if claims is None else reader.get_written_user_id(claims)
+    original: Final = None if sent is None else proxy_config.mapped_user_id(sent).original_user_id
+    return original is not None and await user_scim_deactivated(original)
+
+
 async def _resolve_jwt_auth(
     request: Request,
     token: str,
@@ -558,6 +571,8 @@ async def _resolve_jwt_auth(
         if write_route is None:
             identity: Final = await proxy_jwt.resolve_identity(settings, token)
             if identity.user_object is not None and isinstance(_active_user_record(identity.user_object), str):
+                return None
+            if await _sent_user_scim_deactivated(token, proxy_jwt.ClaimReading(litellm_jwtauth)):
                 return None
             return identity
         authorized: Final = await proxy_jwt.authorize(

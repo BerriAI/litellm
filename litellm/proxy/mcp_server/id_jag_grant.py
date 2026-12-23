@@ -370,7 +370,7 @@ def subject_resolver(
         team: Final = select_team(team_header, tuple(reader.get_all_jwt_team_ids(token=token)), teams)
         if isinstance(team, SubjectTokenRefusal):
             return team
-        return SubjectIdentity(user_id=user_id, team_id=team)
+        return SubjectIdentity(user_id=user_id, team_id=team, original_user_id=claimed.original_user_id)
 
     return resolve_subject
 
@@ -585,6 +585,7 @@ async def identity_from_id_jag(
     return AssertionIdentity(
         user_id=subject.user_id,
         team_id=subject.team_id,
+        original_user_id=subject.original_user_id,
         replay_key=replay_key,
         replay_ttl_seconds=replay_ttl_seconds,
         scope=scope.scope,

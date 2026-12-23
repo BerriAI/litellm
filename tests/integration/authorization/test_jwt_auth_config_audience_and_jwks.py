@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -113,7 +114,13 @@ class Models:
         )
 
 
-def _config(directory: Path, jwtauth: Mapping[str, JsonValue], *, header: str | None = None) -> Path:
+def _config(
+    directory: Path,
+    jwtauth: Mapping[str, JsonValue],
+    *,
+    header: str | None = None,
+    general_settings: Mapping[str, JsonValue] = MappingProxyType({}),
+) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     path: Final = directory / f"jwt-auth-{uuid.uuid4().hex}.yaml"
     path.write_text(
@@ -122,6 +129,7 @@ def _config(directory: Path, jwtauth: Mapping[str, JsonValue], *, header: str | 
                 **config,
                 "general_settings": {
                     **config["general_settings"],
+                    **general_settings,
                     "enable_jwt_auth": True,
                     **(
                         {
@@ -385,6 +393,7 @@ def iap_gateway(
             directory,
             {"issuers": [{"issuer": issuer, "jwks_url": jwks.url, "audience": CLIENT_ID}]},
             header=header,
+            general_settings={"strip_user_id_affixes": [{"suffix": "_example"}]},
         )
         with owned_proxy(
             session_gateway,
@@ -464,6 +473,21 @@ def test_iap_sign_in_maps_dashboard_and_management_requests_to_the_same_user(
         rejected: Final = browser.get("/sso/key/generate", headers={header: invalid})
         assert rejected.status_code == 401, rejected.text
         assert "set-cookie" not in rejected.headers
+
+
+def test_iap_sign_in_as_an_affixed_id_signs_in_as_the_user_the_rule_maps_it_to(
+    iap_gateway: tuple[Gateway, Signer, Wire, str, str, str],
+) -> None:
+    proxy, signer, _, header, issuer, _ = iap_gateway
+    user_id: Final = str(uuid.uuid4())
+    assertion: Final = signer.token(CLIENT_ID, f"{user_id}_example", issuer=issuer)
+
+    with httpx.Client(base_url=str(proxy.client.base_url)) as browser:
+        login: Final = browser.get("/sso/key/generate", headers={header: assertion}, follow_redirects=False)
+
+    assert login.status_code == 303, login.text
+    session: Final = jwt.decode(login.cookies["token"], proxy.key, algorithms=["HS256"])
+    assert (session["user_id"], _user_rows(proxy, f"{user_id}_example")) == (user_id, [])
 
 
 @pytest.mark.parametrize(

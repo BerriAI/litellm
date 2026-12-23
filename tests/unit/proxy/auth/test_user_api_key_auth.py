@@ -63,7 +63,12 @@ from litellm.types.proxy.auth.customer_hierarchy import (
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
-from tests.unit.proxy.rust_auth_stores import FakeTeamStore, RustAuthStores, install_rust_auth_stores
+from tests.unit.proxy.rust_auth_stores import (
+    FakeTeamMembershipStore,
+    FakeTeamStore,
+    RustAuthStores,
+    install_rust_auth_stores,
+)
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
 
@@ -1067,6 +1072,141 @@ async def test_a_key_owned_by_an_affixed_user_id_is_budgeted_and_charged_as_the_
     assert (
         outcome.type if isinstance(outcome, ProxyException) else (outcome.user_id, outcome.original_user_id)
     ) == expected
+
+
+def _membership(user_id: str, spend: float, rpm_limit: int, tpm_limit: int) -> Mapping[str, object]:
+    return {
+        "user_id": user_id,
+        "team_id": "t1",
+        "spend": spend,
+        "budget_id": f"budget-{user_id}",
+        "litellm_budget_table": {"max_budget": 10, "rpm_limit": rpm_limit, "tpm_limit": tpm_limit},
+    }
+
+
+@pytest.mark.parametrize(
+    ("general_settings", "mapped_spend", "stored_spend", "expected"),
+    [
+        ({"strip_user_id_affixes": [{"suffix": "_example"}]}, 1, 11, ("a1", 1, 7, 70)),
+        ({"strip_user_id_affixes": [{"suffix": "_example"}]}, 11, 1, ProxyErrorTypes.budget_exceeded),
+        ({}, 11, 1, ("a1_example", 1, 3, 30)),
+    ],
+    ids=["rule_set_takes_the_mapped_users_limits", "rule_set_hits_the_mapped_users_budget", "rule_unset_keeps_the_owners"],
+)
+@pytest.mark.asyncio
+async def test_a_team_key_owned_by_an_affixed_user_id_is_held_to_the_mapped_users_team_membership(
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: dict[str, object],
+    mapped_spend: float,
+    stored_spend: float,
+    expected: ProxyErrorTypes | tuple[str, float, int, int],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    key: Final = "sk-affixed-team-owner"
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(key)),
+        value=UserAPIKeyAuth(
+            token=hash_token(key),
+            last_refreshed_at=time.time(),
+            user_id="a1_example",
+            team_id="t1",
+            team_member_spend=stored_spend,
+            team_member_rpm_limit=3,
+            team_member_tpm_limit=30,
+        ),
+    )
+    for user_id in ("a1", "a1_example"):
+        cache.set_cache(
+            key=AuthObject.user(user_id),
+            value=LiteLLM_UserTable(user_id=user_id, spend=0, max_budget=100, user_email=""),
+        )
+    install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(
+            team=FakeTeamStore(
+                rows={
+                    "t1": {
+                        "team_id": "t1",
+                        "members_with_roles": [{"user_id": "a1", "role": "user"}, {"user_id": "a1_example", "role": "user"}],
+                    }
+                }
+            ),
+            team_membership=FakeTeamMembershipStore(
+                rows={
+                    ("a1", "t1"): _membership("a1", mapped_spend, 7, 70),
+                    ("a1_example", "t1"): _membership("a1_example", stored_spend, 3, 30),
+                }
+            ),
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": general_settings})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+    outcome: Final = await _key_auth_outcome(request, f"Bearer {key}")
+
+    assert (
+        outcome.type
+        if isinstance(outcome, ProxyException)
+        else (
+            outcome.user_id,
+            outcome.team_member_spend,
+            outcome.team_member_rpm_limit,
+            outcome.team_member_tpm_limit,
+        )
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    ("sent_as_active", "expected"),
+    [(True, "a1"), (False, ProxyErrorTypes.auth_error)],
+    ids=["sent_as_id_active", "sent_as_id_deactivated"],
+)
+@pytest.mark.asyncio
+async def test_a_session_token_minted_for_a_mapped_user_is_refused_once_the_id_it_was_sent_as_is_deactivated(
+    monkeypatch: pytest.MonkeyPatch,
+    sent_as_active: bool,
+    expected: ProxyErrorTypes | str,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
+
+    rule: Final = {"strip_user_id_affixes": [{"suffix": "_example"}]}
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-mapped-session")
+    session: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="a1", user_role=LitellmUserRoles.INTERNAL_USER.value),
+        original_user_id="a1_example",
+    )
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(key=AuthObject.user("a1"), value=LiteLLM_UserTable(user_id="a1", spend=0, user_email=""))
+    cache.set_cache(
+        key=AuthObject.user("a1_example"),
+        value=LiteLLM_UserTable(user_id="a1_example", spend=0, user_email="", metadata={"scim_active": sent_as_active}),
+    )
+    install_rust_auth_stores(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    monkeypatch.setattr(proxy_server, "general_settings", rule)
+    loaded: Final = proxy_server.ProxyConfig()
+    loaded._load_yaml_settings_stores({"general_settings": rule})
+    monkeypatch.setattr(proxy_server, "proxy_config", loaded)
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+    outcome: Final = await _key_auth_outcome(request, f"Bearer {session}")
+
+    assert (outcome.type if isinstance(outcome, ProxyException) else outcome.user_id) == expected
 
 
 @pytest.mark.parametrize(

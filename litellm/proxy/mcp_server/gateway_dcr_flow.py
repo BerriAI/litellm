@@ -227,6 +227,7 @@ class MintProxyCredential(Protocol):
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        original_user_id: str | None = None,
     ) -> Awaitable[MintedProxyCredential | ProxyCredentialMintFailure]: ...
 
 
@@ -266,6 +267,7 @@ class SubjectIdentity(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
     user_id: str = Field(min_length=1)
     team_id: str | None = None
+    original_user_id: str | None = None
 
 
 class SubjectTokenRefusal(LiteLLMBaseModel):
@@ -333,6 +335,7 @@ async def _refuse_proxy_credential(
     expires_in: int | None = None,
     dpop_jkt: str | None = None,
     agent: AgentStamp | None = None,
+    original_user_id: str | None = None,
 ) -> ProxyCredentialMintFailure:
     return "unresolvable"
 
@@ -1875,9 +1878,12 @@ class _ProxyCredentialIssuer:
                 allowed_routes=HOSTED_CLIENT_ROUTES,
                 expires_in=HOSTED_CREDENTIAL_TTL_SECONDS,
                 dpop_jkt=principal.dpop_jkt,
+                original_user_id=principal.original_user_id,
             )
             if principal.dpop_jkt is not None
-            else self._mint_proxy_credential(principal.user_id, principal.team_id)
+            else self._mint_proxy_credential(
+                principal.user_id, principal.team_id, original_user_id=principal.original_user_id
+            )
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
@@ -1977,9 +1983,15 @@ class _GrantIssuer:
         if isinstance(identity, SubjectTokenRefusal):
             return _subject_token_refusal_response(identity)
         principal: Final = SessionPrincipal(
-            user_id=identity.user_id, client_id=client_id, audience=PROXY_API_AUDIENCE, team_id=identity.team_id
+            user_id=identity.user_id,
+            client_id=client_id,
+            audience=PROXY_API_AUDIENCE,
+            team_id=identity.team_id,
+            original_user_id=identity.original_user_id,
         )
-        minted: Final = await self._mint_proxy_credential(principal.user_id, principal.team_id)
+        minted: Final = await self._mint_proxy_credential(
+            principal.user_id, principal.team_id, original_user_id=principal.original_user_id
+        )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)
         return proxy_credential_response(minted, principal, self._signing, issued_token_type=ACCESS_TOKEN_TOKEN_TYPE)
@@ -2007,7 +2019,11 @@ class _GrantIssuer:
         if refused is not None:
             return refused
         minted: Final = await self._mint_proxy_credential(
-            identity.user_id, identity.team_id, allowed_routes=identity.allowed_routes, agent=identity.agent
+            identity.user_id,
+            identity.team_id,
+            allowed_routes=identity.allowed_routes,
+            agent=identity.agent,
+            original_user_id=identity.original_user_id,
         )
         if not isinstance(minted, MintedProxyCredential):
             return _mint_failure_response(minted)

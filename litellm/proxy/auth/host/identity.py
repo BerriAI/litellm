@@ -76,6 +76,26 @@ def _with_team_grant(token: UserAPIKeyAuth, grant: RustTeamGrant) -> UserAPIKeyA
             return token
 
 
+async def _as_mapped_team_member(
+    host: PythonAuthHost, token: UserAPIKeyAuth, context: RustKeyContext
+) -> UserAPIKeyAuth:
+    owner_id: Final = context.owner_id
+    if owner_id is None or owner_id == context.key.user_id or token.team_id is None:
+        return token
+    membership: Final = await host.load_team_membership(owner_id, token.team_id)
+    if membership is None:
+        return token.model_copy(
+            update={"team_member_spend": None, "team_member_tpm_limit": None, "team_member_rpm_limit": None}
+        )
+    return token.model_copy(
+        update={
+            "team_member_spend": membership.spend,
+            "team_member_tpm_limit": membership.safe_get_team_member_tpm_limit(),
+            "team_member_rpm_limit": membership.safe_get_team_member_rpm_limit(),
+        }
+    )
+
+
 def _context_token(context: RustKeyContext) -> UserAPIKeyAuth:
     """The key with what its checks loaded: the owner's per-model budget, the team's values and the project's."""
     return with_project(
@@ -186,11 +206,12 @@ async def _master_key(host: PythonAuthHost, master_hash: str, end_user: EndUserR
     return _cached_admin(host, admin, end_user)
 
 
-async def _virtual_key(host: PythonAuthHost, token: UserAPIKeyAuth, context: RustKeyContext) -> UserAPIKeyAuth:
+async def _virtual_key(host: PythonAuthHost, context_token: UserAPIKeyAuth, context: RustKeyContext) -> UserAPIKeyAuth:
     from litellm.proxy.auth.user_api_key_auth import (  # noqa: PLC0415  # user_api_key_auth imports this module
         return_user_api_key_auth_obj,
     )
 
+    token: Final = await _as_mapped_team_member(host, context_token, context)
     if token.token is None:
         raise RuntimeError("rust auth accepted a key with no token")
     end_user: Final = context.end_user.end_user

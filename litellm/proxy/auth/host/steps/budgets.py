@@ -134,7 +134,10 @@ class BudgetChecks:
         increase applied. Only the request it refuses sends the alert, since `common_checks` sends it otherwise."""
         user_id: Final = _mapped_owner_id(token)
         team_id: Final = token.team_id
-        if token.team_member_spend is None or self.prisma_client is None or user_id is None or team_id is None:
+        mapped: Final = user_id != token.user_id
+        if (token.team_member_spend is None and not mapped) or self.prisma_client is None:
+            return
+        if user_id is None or team_id is None:
             return
         membership: Final = await self._team_membership(self.prisma_client, user_id, team_id)
         if membership is None or membership.litellm_budget_table is None:
@@ -146,7 +149,7 @@ class BudgetChecks:
 
         spend: Final = await get_current_spend(
             counter_key=team_member_counter(user_id, team_id),
-            fallback_spend=token.team_member_spend,
+            fallback_spend=(membership.spend if mapped else token.team_member_spend) or 0.0,
             max_budget=max_budget,
         )
         native: Final = native_budget_decision(

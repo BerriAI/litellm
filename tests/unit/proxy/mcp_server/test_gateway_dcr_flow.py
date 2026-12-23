@@ -1805,6 +1805,7 @@ class _Minter:
         self.allowed_routes: Final[list[Sequence[str] | None]] = []
         self.server_held: Final[list[tuple[int | None, str | None]]] = []
         self.agents: Final[list[AgentStamp | None]] = []
+        self.original_user_ids: Final[list[str | None]] = []
         self.result: Final = result
 
     async def __call__(
@@ -1815,11 +1816,13 @@ class _Minter:
         expires_in: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        original_user_id: str | None = None,
     ) -> "MintedProxyCredential | ProxyCredentialMintFailure":
         self.calls.append((user_id, team_id))
         self.allowed_routes.append(allowed_routes)
         self.server_held.append((expires_in, dpop_jkt))
         self.agents.append(agent)
+        self.original_user_ids.append(original_user_id)
         if self.result is not None:
             return self.result
         return MintedProxyCredential(
@@ -3328,6 +3331,17 @@ async def test_exchanged_credential_refreshes_and_rotates_like_a_consented_one()
     assert (body["access_token"], body["user_id"], body["team_id"]) == ("sk-cli-u1", "u1", "team-b")
     assert body["refresh_token"] != exchanged["refresh_token"]
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
+
+
+@pytest.mark.asyncio
+async def test_an_exchange_for_a_mapped_user_mints_and_refreshes_rechecking_the_id_it_was_sent_as():
+    client_id = (await _register([LOOPBACK_REDIRECT_URI]))["client_id"]
+    minter, cache = _Minter(), DualCache()
+    exchanger = _Exchanger(SubjectIdentity(user_id="u1", team_id="team-b", original_user_id="u1_example"))
+    exchanged = json.loads((await _exchange_native(client_id, minter, exchanger, cache=cache)).body)
+    refreshed = await _refresh_native(exchanged["refresh_token"], client_id, minter, cache)
+    assert refreshed.status_code == 200
+    assert minter.original_user_ids == ["u1_example", "u1_example"]
     replay = await _refresh_native(exchanged["refresh_token"], client_id, minter, cache)
     assert replay.status_code == 400
     assert json.loads(replay.body)["error"] == "invalid_grant"
@@ -3843,6 +3857,14 @@ async def test_jwt_bearer_grant_mints_the_proxy_credential_for_the_asserted_user
     assert again.status_code == 200
     assert "scope" not in json.loads(again.body)
     assert minter.calls == [("u1", "team-b"), ("u1", "team-b")]
+
+
+@pytest.mark.asyncio
+async def test_jwt_bearer_grant_for_a_mapped_user_mints_rechecking_the_id_it_was_sent_as():
+    minter = _Minter()
+    redeemer = _Redeemer(ASSERTED.model_copy(update={"original_user_id": "u1_example"}))
+    assert (await _redeem_assertion_native(minter, redeemer, cache=DualCache())).status_code == 200
+    assert minter.original_user_ids == ["u1_example"]
 
 
 @pytest.mark.asyncio

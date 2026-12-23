@@ -46,7 +46,7 @@ JWKS_URL = "https://idp.example.com/.well-known/jwks.json"
 JWKS_DOWN = HTTPException(status_code=503, detail=f"JWT Auth: ConnectError fetching {JWKS_URL} after 3 attempts")
 
 
-def _authorized(user_id="u1", team_id="team-b"):
+def _authorized(user_id="u1", team_id="team-b", original_user_id=None):
     return {
         "is_proxy_admin": False,
         "team_object": None,
@@ -62,6 +62,7 @@ def _authorized(user_id="u1", team_id="team-b"):
         "team_membership": None,
         "jwt_claims": {"sub": user_id},
         "agent_id": None,
+        "original_user_id": original_user_id,
     }
 
 
@@ -95,6 +96,13 @@ async def test_a_jwt_the_proxy_accepts_names_its_user_and_team():
     authorizer = _Authorizer()
     assert await _identity(authorizer) == SubjectIdentity(user_id="u1", team_id="team-b")
     assert authorizer.calls == [(IDP_JWT, REQUEST_HEADERS)]
+
+
+@pytest.mark.asyncio
+async def test_a_jwt_for_a_mapped_user_names_the_id_it_was_sent_as() -> None:
+    assert await _identity(_Authorizer(_authorized(original_user_id="u1_example"))) == SubjectIdentity(
+        user_id="u1", team_id="team-b", original_user_id="u1_example"
+    )
 
 
 @pytest.mark.asyncio

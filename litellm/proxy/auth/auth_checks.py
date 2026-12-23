@@ -4445,6 +4445,7 @@ class ExperimentalUIJWTToken:
         expires_in_seconds: int | None = None,
         dpop_jkt: str | None = None,
         agent: AgentStamp | None = None,
+        original_user_id: str | None = None,
     ) -> str:
         """
         Generate a JWT token for CLI authentication with configurable expiration.
@@ -4462,6 +4463,7 @@ class ExperimentalUIJWTToken:
                 ``allowed_routes`` on every route; None leaves every route the role allows
             expires_in_seconds: Lifetime of this token; None uses the configured CLI lifetime
             dpop_jkt: Thumbprint of the client key every request with this token must prove (RFC 9449)
+            original_user_id: The id the caller sent when strip_user_id_affixes mapped it to the user's id
 
         Returns:
             Encrypted JWT token string
@@ -4514,6 +4516,7 @@ class ExperimentalUIJWTToken:
             metadata={DPOP_JKT_METADATA_KEY: dpop_jkt} if dpop_jkt is not None else {},
             agent_id=agent.agent_id if agent is not None else None,
             agent_binding_revision=agent.binding_revision if agent is not None else None,
+            original_user_id=original_user_id,
         )
 
         return encrypt_bearer_token(valid_token.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)

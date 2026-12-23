@@ -559,7 +559,7 @@ async def test_the_subject_names_its_user_without_the_configured_suffix(monkeypa
     resolve: Final = subject_resolver(_Reader(team_ids=("team-ops",)), _known_user, _two_teams, _none_deactivated)
 
     assert await resolve(_claims(sub="okta-user-1_example"), None) == SubjectIdentity(
-        user_id="okta-user-1", team_id="team-ops"
+        user_id="okta-user-1", team_id="team-ops", original_user_id="okta-user-1_example"
     )
 
 

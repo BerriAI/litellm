@@ -231,7 +231,7 @@ def key_facts(token: UserAPIKeyAuth) -> KeyFacts:
         blocked=token.blocked is True,
         expires=None if token.expires is None else _epoch(token.expires),
         is_proxy_admin=token.user_role == LitellmUserRoles.PROXY_ADMIN,
-        user_id=token.user_id,
+        user_id=token.user_id if token.original_user_id is None else token.original_user_id,
         team_id=token.team_id,
         team_object_permission_id=token.team_object_permission_id,
         org_id=token.org_id,
