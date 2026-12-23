@@ -2476,6 +2476,35 @@ async def test_call_v2_guard_returns_the_lakera_verdict_and_logs_it_without_the_
     assert logged["guardrail_response"] == {"flagged": True, "breakdown": verdict["breakdown"]}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lakera_status", [401, 404, 429, 500])
+async def test_lakera_error_response_is_a_503_naming_the_guardrail_without_vendor_detail(
+    lakera_status: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    request: Final = httpx.Request("POST", "https://api.lakera.ai/v2/guard")
+    response: Final = httpx.Response(
+        lakera_status, text="project-stub", headers={"x-request-id": "lakera-request-id"}, request=request
+    )
+    guardrail: Final = LakeraAIGuardrail(api_key="test_key", guardrail_name="lakera-guard")
+    guardrail.async_handler = MagicMock(
+        post=AsyncMock(side_effect=httpx.HTTPStatusError("Lakera error", request=request, response=response))
+    )
+    request_data: Final[dict[str, object]] = {"metadata": {}}
+
+    with caplog.at_level(logging.ERROR), pytest.raises(HTTPException) as raised:
+        await guardrail.call_v2_guard(
+            messages=[{"role": "user", "content": "hello"}], request_data=request_data, event_type="pre_call"
+        )
+
+    assert raised.value.status_code == 503
+    assert "lakera-guard" in raised.value.detail
+    assert "project-stub" not in raised.value.detail
+    assert not raised.value.headers
+    assert "project-stub" in caplog.text
+    logged: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
+    assert logged["guardrail_status"] == "guardrail_failed_to_respond"
+
+
 _CARD: Final = "4111 1111 1111 1111"
 _CARD_REPLY: Final = f"Card {_CARD} is on file."
 _CLEAN_VERDICT: Final = {"flagged": False, "breakdown": [], "payload": []}

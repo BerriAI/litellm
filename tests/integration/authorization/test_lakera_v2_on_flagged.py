@@ -497,6 +497,36 @@ def test_lakera_v2_mask_without_payload_or_breakdown_is_rejected(
     assert "on_flagged='mask' requires payload=True and breakdown=True" in created.text
 
 
+@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+@pytest.mark.parametrize(
+    ("mode", "lakera_status", "stream"),
+    [("pre_call", 404, False), ("pre_call", 404, True), ("during_call", 401, False), ("post_call", 429, False)],
+)
+def test_lakera_v2_backend_error_is_a_guardrail_failure(
+    gateway: Gateway, mode: str, lakera_status: int, stream: bool, endpoint: str
+) -> None:
+    lakera_error: Final = b'{"error": "ErrNotFound", "message": "policy for project project-stub not found"}'
+    with (
+        wire_server(_provider_reply) as provider,
+        wire_server(
+            lambda _: Reply(status=lakera_status, body=lakera_error, headers={"x-request-id": "lakera-request-id"})
+        ) as lakera,
+        gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(api_base=f"{provider.url}/v1", api_key="synthetic-provider-key")
+        guardrail: Final = _create_lakera_guardrail(gateway, scenario.cleanups, lakera.url, mode, "block")
+
+        response: Final = _send(gateway, endpoint, model, guardrail, _BENIGN_PROMPT, stream)
+
+        assert len(lakera.drain()) == 1
+        assert response.status_code == 503, response.text
+        error: Final = object_value(_JSON_OBJECT.validate_json(response.content)["error"])
+        assert guardrail in str(error["message"]), response.text
+        assert "project-stub" not in response.text
+        assert "lakera-request-id" not in response.headers.values(), response.headers
+        assert mode != "pre_call" or provider.drain() == ()
+
+
 def test_lakera_v2_outage_mid_burst_never_forwards_raw_pii(gateway: Gateway) -> None:
     lakera_down: Final = threading.Event()
 

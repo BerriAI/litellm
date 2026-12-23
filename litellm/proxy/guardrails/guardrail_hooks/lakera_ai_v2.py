@@ -8,6 +8,7 @@ from string import Formatter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
+import httpx
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
@@ -482,7 +483,12 @@ class LakeraAIGuardrail(CustomGuardrail):
         except Exception as e:
             status = "guardrail_failed_to_respond"
             exception_str = str(e)
-            raise e
+            if not isinstance(e, httpx.HTTPStatusError):
+                raise e
+            verbose_proxy_logger.error("Lakera AI v2 guard returned %s: %s", e.response.status_code, e.response.text)
+            raise HTTPException(
+                status_code=503, detail=f"Guardrail '{self.guardrail_name}' failed: Lakera returned an error"
+            ) from e
         finally:
             ####################################################
             # Create Guardrail Trace for logging on Langfuse, Datadog, etc.
