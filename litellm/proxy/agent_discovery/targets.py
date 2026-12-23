@@ -51,7 +51,8 @@ _ITEMS: Final = TypeAdapter(tuple[object, ...])
 
 def _walk(value: object) -> Iterator[Mapping[object, object] | str]:
     """Every mapping, key and value held anywhere in `value`."""
-    pending: Final = [value]  # mutable-ok: a stack, since params can nest deeper than Python recurses
+    # A stack, because params can nest deeper than Python recurses.
+    pending: Final = [value]
     while pending:
         item = pending.pop()
         if isinstance(item, Mapping):
