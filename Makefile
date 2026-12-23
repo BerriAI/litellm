@@ -182,18 +182,19 @@ lint-ruff: $(LINT_DEP_INSTALL)
 lint-format-changed: install-dev
 	@base_ref=$$($(RESOLVE_BASE)) && \
 	diff=$$(git diff "$$base_ref" --unified=0 --no-color -- '*.py') && \
-	printf '%s\n' "$$diff" | \
-	perl -ne '\
-		if (/^diff --git a\/(.*) b\//) { $$file = $$1; } \
-		if (/^@@ .* \+(\d+)(?:,(\d+))? @@/) { \
-			$$start = $$1; $$count = $$2 || 1; $$end = $$start + $$count - 1; \
-			print "$$file:$$start:1-$$end:999\n"; \
-		}' | \
+	ranges=$$(printf '%s\n' "$$diff" | perl -n \
+		-e 'if (/^diff --git a\/(.*) b\//) { $$file = $$1; }' \
+		-e 'if (/^@@ .* \+(\d+)(?:,(\d+))? @@/) {' \
+		-e '  $$start = $$1; $$count = $$2 || 1; $$end = $$start + $$count - 1;' \
+		-e '  print "$$file:$$start:1-$$end:999\n";' \
+		-e '}') || exit $$?; \
+	if [ -z "$$ranges" ]; then echo "No changed Python lines to format."; exit 0; fi; \
+	printf '%s\n' "$$ranges" | \
 		while read range; do \
 			file="$${range%%:*}"; \
 			lines="$${range#*:}"; \
 			echo "Formatting $$file (lines $$lines)"; \
-			$(UV_RUN) ruff format --range "$$lines" "$$file"; \
+			$(UV_RUN) ruff format --range "$$lines" "$$file" || exit $$?; \
 		done
 
 lint-ruff-dev: install-dev
