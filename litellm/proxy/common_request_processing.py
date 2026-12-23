@@ -1897,13 +1897,13 @@ class _UpstreamClosingStreamingResponse(StreamingResponse):
         media_type: str | None = None,
         headers: Mapping[str, str] | None = None,
         status_code: int = status.HTTP_200_OK,
-        upstream_generator: AsyncGenerator[str | bytes, None] | None = None,
+        upstream_generator: _ClosesAsync | None = None,
     ) -> None:
         super().__init__(content, status_code=status_code, headers=headers, media_type=media_type)
         self._upstream_generator = upstream_generator
 
     @property
-    def upstream_generator(self) -> AsyncGenerator[str | bytes, None] | None:
+    def upstream_generator(self) -> _ClosesAsync | None:
         """The upstream LLM stream, for a caller that has to run this response's cleanup itself."""
         return self._upstream_generator
 
@@ -1920,6 +1920,24 @@ class _UpstreamClosingStreamingResponse(StreamingResponse):
                         await aclose()
                     except BaseException as e:
                         verbose_proxy_logger.debug("error closing streaming generator: %s", e)
+
+
+@dataclass(frozen=True)
+class _UnstartedRelayCleanup:
+    """Abandons the in-flight upstream call when the client left before the relay ever ran.
+
+    aclose() on a never-started generator skips its body, so the relay cannot do this itself.
+    Setting relay_started here makes a second aclose() a no-op, so the disconnect is audited once.
+    """
+
+    relay_started: asyncio.Event
+    abandon_producer: Callable[[], Awaitable[None]]
+
+    async def aclose(self) -> None:
+        if self.relay_started.is_set():
+            return
+        self.relay_started.set()
+        await self.abandon_producer()
 
 
 class _ClientDisconnectedBeforeFirstChunk(Exception):
@@ -2633,17 +2651,23 @@ async def open_sse_before_first_byte(
         # written early and this is byte-identical to not being wrapped at all.
         return produce_task.result()
 
+    relay_started: Final = asyncio.Event()
+
+    async def abandon_producer() -> None:
+        await _abandon_late_producer(produce_task)
+        failure: Final = _abandoned_producer_failure(produce_task)
+        if failure is not None:
+            with anyio.CancelScope(shield=True):
+                await _sanitized_late_failure(failure, on_late_failure)
+
     async def keepalive_then_relay() -> AsyncGenerator[bytes, None]:
+        relay_started.set()
         try:
             while not produce_task.done():
                 yield SSE_COMMENT_PING_BYTES
                 await asyncio.wait((produce_task,), timeout=interval)
         except BaseException:
-            await _abandon_late_producer(produce_task)
-            failure: Final = _abandoned_producer_failure(produce_task)
-            if failure is not None:
-                with anyio.CancelScope(shield=True):
-                    await _sanitized_late_failure(failure, on_late_failure)
+            await abandon_producer()
             raise
         try:
             try:
@@ -2675,10 +2699,11 @@ async def open_sse_before_first_byte(
     verbose_proxy_logger.info(
         "no upstream response after %ss, opening the SSE response early and sending keepalives", interval
     )
-    return StreamingResponse(
+    return _UpstreamClosingStreamingResponse(
         keepalive_then_relay(),
         media_type=media_type,
         headers=_TTFT_KEEPALIVE_HEADERS,
+        upstream_generator=_UnstartedRelayCleanup(relay_started, abandon_producer),
     )
 
 
