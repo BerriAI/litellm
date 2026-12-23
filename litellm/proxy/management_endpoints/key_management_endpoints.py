@@ -3253,7 +3253,7 @@ def prepare_metadata_fields(
     if "metadata" not in non_default_values:  # allow user to set metadata to none
         non_default_values["metadata"] = existing_metadata.copy()
 
-    casted_metadata: Final = cast(dict, non_default_values["metadata"])
+    casted_metadata: Final = cast(dict[str, object], non_default_values["metadata"])
 
     # Reserved metadata fields are immutable once set. Preserve the existing value
     # when omitted, reject any explicit attempt to change it (including null).
