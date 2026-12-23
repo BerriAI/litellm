@@ -47,7 +47,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Optional, Union
+from typing import IO, Final, Optional, Union
 
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras.lazy_prisma_types import PRISMA_CLI_WITH_DEFERRED_MODEL_TYPES
@@ -214,7 +214,7 @@ def resolve_prisma_argv(argv: Sequence[str]) -> tuple[str, ...]:
     """
     if not argv or argv[0] != PRISMA_CONSOLE_SCRIPT:
         return tuple(argv)
-    script = shutil.which(PRISMA_CONSOLE_SCRIPT)
+    script: Final = shutil.which(PRISMA_CONSOLE_SCRIPT)
     if script is not None and not _is_this_interpreters_script(script):
         return tuple(argv)
     return (sys.executable, "-c", PRISMA_CLI_WITH_DEFERRED_MODEL_TYPES, *argv[1:])
