@@ -61,6 +61,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.cost.shared.batch_rates import BATCH_DISCOUNT
 from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
@@ -440,6 +441,18 @@ def _discounts_an_own_cache_rate(field: str, rates: Mapping[str, object], backen
     return rates.get(real_time) != backend_entry.get(real_time)
 
 
+def _is_own_long_context_cache_rate(
+    field: str, model_info: Mapping[str, object], backend_entry: Mapping[str, object]
+) -> bool:
+    return (
+        field.startswith("cache_")
+        and not field.endswith("_batches")
+        and ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field) is not None
+        and model_info.get(f"{field}_batches") is None
+        and model_info.get(field) != backend_entry.get(field)
+    )
+
+
 def _inherited_unset_prices(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -451,7 +464,7 @@ def _inherited_unset_prices(
     its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and a set batch
     rate for its direction's other batch rates. Beside a set flat input rate, a cost map cache batch rate stays only
     next to the cost map real-time rate it discounts, so a cache price the entry sets or replaces gets its batch rate
-    from that price."""
+    from that price, and a long-context cache price the entry sets gets half of it as its batch rate."""
     custom_prices: Final = tuple(
         field
         for field, value in model_info.items()
@@ -499,13 +512,23 @@ def _inherited_unset_prices(
         model_info,
     )
     sets_flat_input: Final = model_info.get("input_cost_per_token") is not None
+    own_long_context_cache_batch_rates: Final = {
+        f"{field}_batches": value * BATCH_DISCOUNT
+        for field, value in model_info.items()
+        if sets_flat_input
+        and isinstance(value, (int, float))
+        and _is_own_long_context_cache_rate(field, model_info, backend_entry)
+    }
     return {
-        field: copy.deepcopy(value)
-        for field, value in resolved.items()
-        if value is not None
-        and model_info.get(field) is None
-        and field not in superseded
-        and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
+        **{
+            field: copy.deepcopy(value)
+            for field, value in resolved.items()
+            if value is not None
+            and model_info.get(field) is None
+            and field not in superseded
+            and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
+        },
+        **own_long_context_cache_batch_rates,
     }
 
 

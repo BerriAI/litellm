@@ -1758,6 +1758,7 @@ def test_batch_bills_cached_tokens_at_a_batch_cache_rate(
 
 
 _CUSTOM_CACHE_READ_RATE: Final = 1e-8
+_CUSTOM_LONG_CONTEXT_CACHE_READ_RATE: Final = 2e-8
 
 
 @pytest.mark.parametrize(
@@ -1786,6 +1787,34 @@ _CUSTOM_CACHE_READ_RATE: Final = 1e-8
             276000,
             lambda row: row["cache_read_input_token_cost_batches"],
             id="cost-map-cache-price-long",
+        ),
+        pytest.param(
+            lambda _: {
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
+            },
+            276000,
+            lambda _: _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE / 2,
+            id="own-long-context-cache-price-long",
+        ),
+        pytest.param(
+            lambda row: {
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": row["cache_read_input_token_cost_above_272k_tokens"],
+            },
+            276000,
+            lambda row: row["cache_read_input_token_cost_above_272k_tokens_batches"],
+            id="cost-map-long-context-cache-price-long",
+        ),
+        pytest.param(
+            lambda _: {
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens_batches": _CUSTOM_CACHE_READ_RATE / 4,
+            },
+            276000,
+            lambda _: _CUSTOM_CACHE_READ_RATE / 4,
+            id="own-long-context-cache-batch-price-long",
         ),
         pytest.param(lambda _: {}, 20000, lambda row: row["cache_read_input_token_cost_batches"], id="unset-short"),
         pytest.param(
@@ -1837,6 +1866,52 @@ def test_batch_bills_cached_tokens_beside_a_custom_input_price_at_the_batch_rate
             model_info=litellm.model_cost[deployment_id],
         )
         assert prompt_cost == pytest.approx(1000 * _CUSTOM_INPUT_RATE / 2 + cached_tokens * cached_rate(catalog))
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
+def test_batch_keeps_the_cost_map_batch_rate_of_a_long_context_cache_price_equal_to_the_cost_maps() -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.types.utils import Usage
+
+    deployment_id: Final = "batch-input-and-cost-map-long-context-cache-price"
+    backend_model: Final = "gemini/gemini-3.1-pro-preview"
+    original_entries: Final = _snapshot_model_cost_entries([backend_model, deployment_id])
+    catalog: Final = litellm.model_cost[backend_model]
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "batch-input-and-cost-map-long-context-cache",
+                "litellm_params": {
+                    "model": backend_model,
+                    "api_key": "unused",
+                    "input_cost_per_token": _CUSTOM_INPUT_RATE,
+                    "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                    "cache_read_input_token_cost_above_200k_tokens": catalog[
+                        "cache_read_input_token_cost_above_200k_tokens"
+                    ],
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    try:
+        prompt_cost, _ = batch_cost_calculator(
+            Usage(
+                prompt_tokens=210000,
+                completion_tokens=0,
+                total_tokens=210000,
+                prompt_tokens_details={"cached_tokens": 209000},
+            ),
+            model=backend_model,
+            custom_llm_provider="gemini",
+            model_info=litellm.model_cost[deployment_id],
+        )
+        assert prompt_cost == pytest.approx(
+            1000 * _CUSTOM_INPUT_RATE / 2 + 209000 * catalog["cache_read_input_token_cost_above_200k_tokens_batches"]
+        )
     finally:
         _restore_model_cost_entries(original_entries)
         del router
