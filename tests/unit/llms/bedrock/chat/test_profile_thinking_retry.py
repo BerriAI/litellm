@@ -485,6 +485,24 @@ def test_budget_thinking_rejected_without_a_reason_is_retried_with_adaptive_thin
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("lookup", [_control_plane, _deny], ids=["model_found", "lookup_denied"])
+def test_retry_after_an_unexplained_rejection_sends_the_beta_its_block_binding_needs(
+    router: respx.MockRouter, lookup: Callable[[httpx.Request], httpx.Response], asynchronous: bool
+) -> None:
+    bedrock: Final = _bedrock(router, lookup, _runtime_rejecting_budget_thinking_with(UNEXPLAINED_REJECTION))
+    thinking: Final = {"type": "enabled", "budget_tokens": 2048, "block_binding": {"prefix_mismatch_behavior": "error"}}
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"thinking": thinking}, asynchronous=asynchronous)
+    _complete(f"bedrock/converse/{HAIKU_5_5}", {"thinking": thinking}, asynchronous=asynchronous)
+
+    _, retry, named = bedrock.bodies()
+    named_betas: Final = _model_fields(named).get("anthropic_beta")
+    assert isinstance(named_betas, list) and ANTHROPIC_THINKING_BINDING_CONTROLS_BETA_HEADER in named_betas
+    assert _model_fields(retry) == _model_fields(named)
+    assert bedrock.statuses() == (400, 200, 200)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     ("profile", "lookup", "statuses"),
     [

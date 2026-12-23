@@ -116,6 +116,8 @@ class ProfileLookupCache(Protocol):
 
     def set_cache(self, key: str, value: object, *, ttl: float) -> None: ...
 
+    def delete_cache(self, key: str) -> None: ...
+
 
 class ProfileLookupPool(Protocol):
     def submit(self, lookup: Callable[[], None], /) -> object: ...
@@ -268,6 +270,12 @@ def remember_budget_thinking_rejection(
     model: str, rejecting_profiles: ProfileLookupCache = PROFILES_REJECTING_BUDGET_THINKING
 ) -> None:
     rejecting_profiles.set_cache(strip_bedrock_routing_prefix(model), True, ttl=math.inf)
+
+
+def forget_budget_thinking_rejection(
+    model: str, rejecting_profiles: ProfileLookupCache = PROFILES_REJECTING_BUDGET_THINKING
+) -> None:
+    rejecting_profiles.delete_cache(strip_bedrock_routing_prefix(model))
 
 
 def rejects_budget_thinking(
