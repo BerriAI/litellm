@@ -46,6 +46,7 @@ def test_prepare_completion_kwargs_prefers_explicit_prompt_cache_key_over_derive
     "model, extra_kwargs",
     [
         ("gemini/gemini-2.5-pro", {"custom_llm_provider": "gemini"}),
+        ("groq/openai/gpt-oss-120b", {"custom_llm_provider": "groq"}),
         ("openai/gpt-5.6-luna", {}),
     ],
 )

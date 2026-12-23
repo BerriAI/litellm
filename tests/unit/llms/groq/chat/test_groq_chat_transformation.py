@@ -25,6 +25,39 @@ WEB_SEARCH_MODELS = (
 
 COMPOUND_MODELS = ("compound", "compound-mini", "groq/compound", "groq/compound-mini")
 
+# Groq answers 400 "property '<name>' is unsupported" for each of these on every chat model
+# (checked 2026-12-23 on openai/gpt-oss-120b, openai/gpt-oss-20b and qwen/qwen3.8-27b)
+PARAMS_GROQ_REJECTS: Final = (
+    ("prompt_cache_key", "session-abc"),
+    ("prompt_cache_retention", "24h"),
+    ("safety_identifier", "user-1"),
+    ("modalities", ["text"]),
+    ("audio", {"voice": "alloy", "format": "wav"}),
+    ("prediction", {"type": "content", "content": "hi"}),
+)
+
+
+class TestGroqRejectedOpenAIParams:
+    @pytest.mark.parametrize("param, value", PARAMS_GROQ_REJECTS)
+    def test_dropped_with_drop_params(self, param: str, value: object):
+        optional_params = get_optional_params(
+            model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=True, **{param: value}
+        )
+        assert param not in optional_params
+
+    @pytest.mark.parametrize("param, value", PARAMS_GROQ_REJECTS)
+    def test_raises_without_drop_params(self, param: str, value: object):
+        with pytest.raises(litellm.UnsupportedParamsError):
+            get_optional_params(
+                model="openai/gpt-oss-120b", custom_llm_provider="groq", drop_params=False, **{param: value}
+            )
+
+    def test_store_which_groq_accepts_is_still_sent(self):
+        optional_params = get_optional_params(
+            model="openai/gpt-oss-120b", custom_llm_provider="groq", store=False, drop_params=True
+        )
+        assert optional_params["store"] is False
+
 
 class TestGroqWebSearchOptions:
     @pytest.mark.parametrize("model", WEB_SEARCH_MODELS + COMPOUND_MODELS)

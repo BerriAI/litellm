@@ -34,6 +34,9 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 GROQ_COMPOUND_MODELS: Final = frozenset({"compound", "compound-mini"})
+_OPENAI_PARAMS_GROQ_REJECTS: Final = frozenset(
+    {"prompt_cache_key", "prompt_cache_retention", "safety_identifier", "modalities", "audio", "prediction"}
+)
 
 
 class GroqExecutedToolIdentity(LiteLLMBaseModel):
@@ -102,7 +105,9 @@ class GroqChatConfig(OpenAILikeChatConfig):
         )
 
     def get_supported_openai_params(self, model: str) -> list[str]:
-        base_params: Final = super().get_supported_openai_params(model)
+        base_params: Final = [
+            param for param in super().get_supported_openai_params(model) if param not in _OPENAI_PARAMS_GROQ_REJECTS
+        ]
         try:
             base_params.remove("max_retries")
         except ValueError:

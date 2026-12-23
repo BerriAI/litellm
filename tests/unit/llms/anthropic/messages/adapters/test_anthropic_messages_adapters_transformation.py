@@ -1634,6 +1634,8 @@ def test_translate_anthropic_to_openai_sets_prompt_cache_key_for_vertex_maas_mod
         ("vertex_ai/openai/mg-endpoint-lit8592", "vertex_ai"),
         ("anthropic/claude-sonnet-4-5", "anthropic"),
         ("bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0", "bedrock"),
+        ("groq/openai/gpt-oss-120b", "groq"),
+        ("groq/qwen/qwen3.8-27b", "groq"),
         ("no-such-model-lit5875", "no-such-provider-lit5875"),
     ],
 )
