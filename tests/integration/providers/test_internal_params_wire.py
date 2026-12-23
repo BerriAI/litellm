@@ -535,7 +535,8 @@ BEDROCK_ROUTES_WITHOUT_CHAT: Final = MappingProxyType({"async_invoke": "starts a
 API_BASE_CHAT_PROVIDERS: Final = (
     "abliteration", "ai21", "ai21_chat", "aiand", "aiml", "aiohttp_openai", "amazon_nova", "anthropic",
     "anthropic_google_cloud",
-    "anthropic_text", "apertis", "assemblyai", "azure_ai", "baseten", "bigmodel", "cerebras", "charity_engine",
+    "anthropic_text", "apertis", "assemblyai", "azure_ai", "baseten", "bigmodel", "bineric", "cerebras",
+    "charity_engine",
     "chatgpt", "chutes", "clf_ai_gateway", "cloudflare", "codestral", "cognition", "cohere", "cohere_chat",
     "cometapi", "compactifai", "coralbricks", "coreweave", "cortecs", "custom", "custom_openai", "darkbloom", "dashscope",
     "databricks", "databricks_agent", "datarobot", "deepinfra", "deepseek", "docker_model_runner", "edenai",
@@ -609,12 +610,12 @@ EMBEDDING_ROUTES: Final = MappingProxyType(
         **{
             provider: Route(f"{provider}/wire-model")
             for provider in (
-                "azure_ai", "cohere", "cohere_chat", "cometapi", "dashscope", "databricks", "edenai", "empiriolabs",
-                "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai", "litellm_proxy",
-                "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama", "oobabooga", "openai",
-                "openai_like", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform", "qwencloud", "sambanova",
-                "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine", "voyage", "wandb",
-                "xinference",
+                "azure_ai", "bineric", "cohere", "cohere_chat", "cometapi", "dashscope", "databricks", "edenai",
+                "empiriolabs", "fireworks_ai", "gemini", "hosted_vllm", "hostinger_router", "infinity", "jina_ai",
+                "litellm_proxy", "llamafile", "lm_studio", "lyceum", "mistral", "nebius", "nvidia_nim", "ollama",
+                "oobabooga", "openai", "openai_like", "openrouter", "ovhcloud", "perplexity", "qwen_ai_platform",
+                "qwencloud", "sambanova", "snowflake", "together_ai", "triton", "vercel_ai_gateway", "volcengine",
+                "voyage", "wandb", "xinference",
             )
         },
         "azure": Route("azure/wire-model", AZURE_CONNECTION),

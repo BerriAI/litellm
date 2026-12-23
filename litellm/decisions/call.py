@@ -15,7 +15,7 @@ from typing_extensions import assert_never
 import litellm
 from litellm.cost.shared.decisions_pricing import QUERY_PRICED_DECISIONS_PROVIDERS
 from litellm.cost.shared.model_resolution import cost_map_key_prices_anything
-from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
+from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, UPSTREAM_USAGE_COST, normalize_drop_params
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
@@ -1313,12 +1313,14 @@ def _pricing_model(response: DecisionsIRResponse, call: DecisionsCall) -> str:
 def _format_response(response: DecisionsIRResponse, call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
     formatted: Final = _formatted_response(response, call)
     provider_cost: Final = call.provider_config.provider_reported_cost(response)
+    usage_cost: Final = call.provider_config.provider_billed_usage_cost(response)
     formatted.set_hidden_params(
         {
             "model": f"{call.custom_llm_provider}/{call.model}",
             "custom_llm_provider": call.custom_llm_provider,
             "provider_response_model": _pricing_model(response, call),
             **({"additional_headers": {RESPONSE_COST_HEADER: provider_cost}} if provider_cost is not None else {}),
+            **({UPSTREAM_USAGE_COST: usage_cost} if usage_cost is not None else {}),
         }
     )
     return formatted

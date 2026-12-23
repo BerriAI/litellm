@@ -10803,6 +10803,48 @@ def test_websearch_first_round_spend_row_bills_the_first_upstream_reported_cost(
     assert first_row.hidden_params["additional_headers"][RESPONSE_COST_HEADER] == 0.25
 
 
+class _CostBreakdownRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+        self.payload: StandardLoggingPayload | None = None
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.payload = kwargs.get("standard_logging_object")
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_messages_spend_keeps_the_input_and_output_split_of_the_cost_it_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.llm_caching_handler import LLMClientCache
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+    recorder: Final = _CostBreakdownRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    reply: Final = _upstream_messages_reply(
+        {"input_tokens": 1000, "output_tokens": 200, "opencode": {"list_cost": 0.0042}}, "msg_opencode"
+    )
+    with respx.mock() as upstream:
+        upstream.post("https://opencode.ai/inference/go/anthropic/v1/messages").respond(200, json=dict(reply))
+        await litellm.anthropic.messages.acreate(
+            model="opencode_go/claude-haiku-5-5",
+            messages=[{"role": "user", "content": "Say hi"}],
+            max_tokens=64,
+            api_key="opencode-test-key",
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    assert recorder.payload is not None
+    breakdown: Final = recorder.payload["cost_breakdown"]
+    assert recorder.payload["response_cost"] == pytest.approx(0.0042)
+    assert breakdown is not None
+    assert breakdown["input_cost"] > 0
+    assert breakdown["output_cost"] > 0
+
+
 @pytest.mark.parametrize(
     "compaction_block",
     [

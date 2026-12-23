@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts
 from litellm.litellm_core_utils.reasoning_effort_strength import nearest_declared_reasoning_effort
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
+from litellm.llms.openai.chat.gpt_reasoning_transformation import is_gpt_reasoning_series_name
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.llms.openai_like.chat.transformation import OpenAILikeChatConfig
 from litellm.secret_managers.main import get_secret_str
@@ -35,6 +36,15 @@ _PAID_SEARCH_TOOLS: Final = frozenset({"web_search", "web_search_image", "image_
 _PAYLOAD_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _TOOL_USAGE_ADAPTER: Final[TypeAdapter[Mapping[str, int]]] = TypeAdapter(Mapping[str, int])
 _PARAM_NAMES_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+
+
+def _forwards_verbosity(provider: SimpleProviderConfig, model: str) -> bool:
+    if not provider.special_handling_for(model).get("forwards_verbosity_where_supported"):
+        return False
+    row: Final = GetModelCostMap.loaded_model_cost_map().get(f"{provider.slug}/{model}")
+    if row is None:
+        return is_gpt_reasoning_series_name(model)
+    return row.get(f"{provider.slug}_supports_verbosity") is True
 
 
 def web_search_requests_from_tool_usage(payload: object) -> int | None:
@@ -344,6 +354,9 @@ def create_config_class(provider: SimpleProviderConfig):
             _supports_reasoning: Final = supports_reasoning(model=model, custom_llm_provider=provider.slug)
             if _supports_reasoning and "reasoning_effort" not in supported_params:
                 supported_params.append("reasoning_effort")
+
+            if "verbosity" not in supported_params and _forwards_verbosity(provider, model):
+                supported_params.append("verbosity")
 
             return supported_params
 
