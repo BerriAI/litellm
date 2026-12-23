@@ -32056,10 +32056,7 @@
               "type": "string"
             },
             "tools": {
-              "items": {
-                "additionalProperties": true,
-                "type": "object"
-              },
+              "items": {},
               "title": "Tools",
               "type": "array"
             },
@@ -42724,6 +42721,18 @@
               ],
               "title": "Mcp Info"
             },
+            "needs_oauth_client": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The catalog entry of a server whose OAuth client an admin still has to add. Admins only.",
+              "title": "Needs Oauth Client"
+            },
             "oauth2_flow": {
               "anyOf": [
                 {
@@ -46624,6 +46633,18 @@
               ],
               "title": "Mcp Info"
             },
+            "needs_oauth_client": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The catalog entry of a server whose OAuth client an admin still has to add. Admins only.",
+              "title": "Needs Oauth Client"
+            },
             "oauth2_flow": {
               "anyOf": [
                 {
@@ -46960,6 +46981,38 @@
             "transport"
           ],
           "title": "LiteLLM_MCPServerTable",
+          "type": "object"
+        },
+        "MCPCatalogInstallRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "access_groups": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Access Groups",
+              "type": "array"
+            },
+            "allow_all_keys": {
+              "default": false,
+              "title": "Allow All Keys",
+              "type": "boolean"
+            },
+            "servers": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 200,
+              "minItems": 1,
+              "title": "Servers",
+              "type": "array"
+            }
+          },
+          "required": [
+            "servers"
+          ],
+          "title": "MCPCatalogInstallRequest",
           "type": "object"
         },
         "MCPConnectorEntry": {
@@ -50019,6 +50072,53 @@
             }
           ],
           "summary": "Import Mcp Servers",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/server/install": {
+        "post": {
+          "description": "Add servers from the MCP catalog by name",
+          "operationId": "install_mcp_servers_v1_mcp_server_install_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPCatalogInstallRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPConnectorImportResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Install Mcp Servers",
           "tags": [
             "mcp_management"
           ]
@@ -53726,6 +53826,10 @@
               "title": "Index",
               "type": "integer"
             },
+            "text_offset": {
+              "title": "Text Offset",
+              "type": "integer"
+            },
             "type": {
               "const": "redacted_thinking",
               "title": "Type",
@@ -53842,6 +53946,10 @@
                 }
               ],
               "title": "Signature"
+            },
+            "text_offset": {
+              "title": "Text Offset",
+              "type": "integer"
             },
             "thinking": {
               "title": "Thinking",

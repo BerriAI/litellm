@@ -76,7 +76,7 @@ async def test_argilla_logger_sends_the_record_shaped_by_the_configured_field_ma
         await _cancel_background_tasks()
 
     sent_request = bulk_route.calls.last.request
-    assert json.loads(sent_request.content) == [{"fields": expected_fields}]
+    assert json.loads(sent_request.content) == {"items": [{"fields": expected_fields}]}
     assert sent_request.headers["X-Argilla-Api-Key"] == "argilla-key"
     assert logger.argilla_transformation_object is transformation_object
 
@@ -147,6 +147,8 @@ async def _logger_from_env(
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(litellm, "argilla_transformation_object", {"prompt": "messages", "answer": "response"})
     respx_mock.get(f"{ARGILLA_BASE_URL}/api/v1/me/datasets").mock(return_value=httpx.Response(200, json={}))
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
     try:
         return ArgillaLogger(argilla_api_key="argilla-key", argilla_base_url=ARGILLA_BASE_URL, batch_size=batch_size)
     finally:
@@ -174,6 +176,134 @@ async def test_argilla_batch_size_comes_from_the_argument_then_the_env(
     logger: Final = await _logger_from_env(monkeypatch, respx_mock, {"ARGILLA_BATCH_SIZE": "3"}, batch_size=explicit)
 
     assert logger.batch_size == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("argument", "env", "setting"),
+    [
+        (-1, {}, None),
+        (0, {"ARGILLA_BATCH_SIZE": "3"}, None),
+        (None, {"ARGILLA_BATCH_SIZE": "-1"}, None),
+        (None, {"ARGILLA_BATCH_SIZE": "0"}, 3),
+        (None, {}, -1),
+    ],
+    ids=["argument", "zero argument wins over env", "env", "zero env wins over setting", "setting"],
+)
+async def test_argilla_batch_size_below_one_falls_back_to_the_default(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    argument: int | None,
+    env: dict[str, str],
+    setting: int | None,
+) -> None:
+    monkeypatch.setattr(litellm, "argilla_batch_size", setting)
+
+    logger: Final = await _logger_from_env(monkeypatch, respx_mock, env, batch_size=argument)
+
+    assert logger.batch_size == litellm.DEFAULT_BATCH_SIZE
+
+
+def _call(answer: str) -> dict[str, object]:
+    return {"standard_logging_object": {"messages": [USER_MESSAGE], "response": answer}}
+
+
+def _uploaded_answers(route: respx.Route) -> list[list[str]]:
+    return [
+        [item["fields"]["answer"] for item in json.loads(call.request.content)["items"]]
+        for call in route.calls
+        if call.request.headers.get("content-type") == "application/json"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_argilla_keeps_records_logged_while_an_async_upload_is_running(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    logger: Final = await _logger_from_env(monkeypatch, respx_mock, {"ARGILLA_BATCH_SIZE": "2"})
+    upload_started: Final = asyncio.Event()
+    finish_upload: Final = asyncio.Event()
+
+    async def _slow_upload(request: httpx.Request) -> httpx.Response:
+        upload_started.set()
+        await finish_upload.wait()
+        return httpx.Response(200, json={})
+
+    route: Final = respx_mock.put(url__regex=".*/records/bulk").mock(side_effect=_slow_upload)
+
+    await logger.async_log_success_event(_call("first"), None, None, None)
+    full_batch: Final = asyncio.create_task(logger.async_log_success_event(_call("second"), None, None, None))
+    await asyncio.wait_for(upload_started.wait(), timeout=5)
+    late_call: Final = asyncio.create_task(logger.async_log_success_event(_call("during the upload"), None, None, None))
+    await asyncio.sleep(0)
+    finish_upload.set()
+    await asyncio.gather(full_batch, late_call)
+    await logger.flush_queue()
+
+    assert _uploaded_answers(route) == [["first", "second"], ["during the upload"]]
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_argilla_keeps_the_records_of_a_cancelled_upload(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    logger: Final = await _logger_from_env(monkeypatch, respx_mock, {"ARGILLA_BATCH_SIZE": "1"})
+    upload_started: Final = asyncio.Event()
+
+    async def _stuck_upload(request: httpx.Request) -> httpx.Response:
+        upload_started.set()
+        await asyncio.Event().wait()
+        return httpx.Response(200, json={})
+
+    route: Final = respx_mock.put(url__regex=".*/records/bulk").mock(side_effect=_stuck_upload)
+    upload: Final = asyncio.create_task(logger.async_log_success_event(_call("cancelled"), None, None, None))
+    await asyncio.wait_for(upload_started.wait(), timeout=5)
+    upload.cancel()
+    await asyncio.gather(upload, return_exceptions=True)
+    route.mock(return_value=httpx.Response(200, json={}))
+    await logger.flush_queue()
+
+    assert _uploaded_answers(route)[-1] == ["cancelled"]
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_argilla_sync_upload_sends_each_record_once_in_the_items_envelope(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    logger: Final = await _logger_from_env(monkeypatch, respx_mock, {"ARGILLA_BATCH_SIZE": "2"})
+
+    late_answers: Final = iter(["during the upload"])
+
+    def _log_during_the_first_upload(request: httpx.Request) -> httpx.Response:
+        for answer in late_answers:
+            logger.log_success_event(_call(answer), None, None, None)
+        return httpx.Response(201, json={})
+
+    route: Final = respx_mock.post(url__regex=".*/records/bulk").mock(side_effect=_log_during_the_first_upload)
+
+    for answer in ("first", "second", "third"):
+        logger.log_success_event(_call(answer), None, None, None)
+
+    assert _uploaded_answers(route) == [["first", "second"], ["during the upload", "third"]]
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_argilla_sync_upload_retries_records_argilla_could_not_take(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    logger: Final = await _logger_from_env(monkeypatch, respx_mock, {"ARGILLA_BATCH_SIZE": "1"})
+    route: Final = respx_mock.post(url__regex=".*/records/bulk").mock(
+        side_effect=[httpx.Response(503), httpx.Response(201, json={})]
+    )
+
+    logger.log_success_event(_call("first"), None, None, None)
+    logger.log_success_event(_call("second"), None, None, None)
+
+    assert _uploaded_answers(route) == [["first"], ["first", "second"]]
+    assert logger.log_queue == []
 
 
 @pytest.mark.asyncio

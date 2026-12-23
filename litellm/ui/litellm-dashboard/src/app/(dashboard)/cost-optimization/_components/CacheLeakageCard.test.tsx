@@ -128,22 +128,50 @@ describe("CacheLeakageCard", () => {
     mockCacheLeakageKeysCall.mockResolvedValue({ api_keys: [] });
   });
 
-  it("ranks leaking keys from the server-ranked key list and shows cache hit ratio", async () => {
+  it("ranks leaking keys from the server-ranked key list and shows uncached share, reads, writes, and hit rate", async () => {
     mockCacheLeakageKeysCall.mockResolvedValue({
       api_keys: [
-        keyRow("hash-caching", "caching-key", { prompt_tokens: 1000, cache_read_input_tokens: 900 }),
+        keyRow("hash-caching", "caching-key", {
+          prompt_tokens: 10000,
+          cache_read_input_tokens: 5450,
+          cache_creation_input_tokens: 2000,
+        }),
         keyRow("hash-leaky", "leaky-key", { prompt_tokens: 10000, cache_read_input_tokens: 0 }),
+        keyRow("hash-all-writes", "all-writes-key", {
+          prompt_tokens: 4000,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 4000,
+        }),
       ],
     });
     renderWith([]);
 
     expect(await screen.findByText("leaky-key")).toBeInTheDocument();
-    expect(screen.getByText("0.0%")).toBeInTheDocument();
-    expect(screen.getByText("90.0%")).toBeInTheDocument();
+    expect(screen.queryByText("all-writes-key")).not.toBeInTheDocument();
+    const rows = screen.getAllByRole("row");
+    expect(rows[1]).toHaveTextContent("leaky-key");
+    expect(rows[1]).toHaveTextContent("10,000 / 10,000");
+    expect(rows[1]).toHaveTextContent("(100.0%)");
+    expect(rows[1]).toHaveTextContent("0.0%");
+    expect(rows[1]).toHaveTextContent("—");
+
+    expect(rows[2]).toHaveTextContent("caching-key");
+    expect(rows[2]).toHaveTextContent("2,550 / 10,000");
+    expect(rows[2]).toHaveTextContent("(25.5%)");
+    expect(rows[2]).toHaveTextContent("5,450");
+    expect(rows[2]).toHaveTextContent("2,000");
+    expect(rows[2]).toHaveTextContent("54.5%");
+
+    expect(
+      screen.getByText(/Up to 10 keys with uncached input from the top 20 candidate keys by non-cache-read input/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Est. potential savings")).toBeInTheDocument();
     [
-      "Input tokens you sent in this range that weren't served from or written to the cache",
-      "Share of your input tokens that were served from the cache",
-      "About how much you'd save if this uncached input used prompt caching. Estimated as uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Blank when caching is not currently saving anything overall.",
+      "Uncached input tokens out of total input tokens and the uncached percentage (total input minus cache reads and cache writes).",
+      "Input tokens read from the provider cache in this range.",
+      "Input tokens written to the provider cache in this range.",
+      "Share of total input tokens read from the provider cache (cache reads ÷ total input tokens). Cache writes are shown separately and do not count as hits.",
+      "Estimated savings if this uncached input used prompt caching: uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Shows a dash when caching is not currently saving anything overall.",
     ].forEach((info) => expect(screen.getByLabelText(info)).toBeInTheDocument());
   });
 
@@ -191,19 +219,59 @@ describe("CacheLeakageCard", () => {
     expect(firstDataRow()).toHaveTextContent("alpha");
   });
 
-  it("switches to the model view and lists models from every provider", async () => {
+  it("switches to the model view and shows uncached share, reads, writes, and rounded percentages", async () => {
     renderWith([
       dayWithModels("2026-07-12", {
         "claude-sonnet-5": { prompt_tokens: 5000, cache_read_input_tokens: 0 },
-        "vertex_ai/gemini-2.5-pro": { prompt_tokens: 8000, cache_read_input_tokens: 2000 },
+        "vertex_ai/gemini-2.5-pro": {
+          prompt_tokens: 9000,
+          cache_read_input_tokens: 3000,
+          cache_creation_input_tokens: 1500,
+        },
       }),
     ]);
 
     fireEvent.click(await screen.findByText("By model"));
 
     expect(screen.getByText("Cache leakage by model")).toBeInTheDocument();
-    expect(screen.getByText("claude-sonnet-5")).toBeInTheDocument();
-    expect(screen.getByText("vertex_ai/gemini-2.5-pro")).toBeInTheDocument();
+    const rows = screen.getAllByRole("row");
+    expect(rows[1]).toHaveTextContent("claude-sonnet-5");
+    expect(rows[1]).toHaveTextContent("5,000 / 5,000");
+    expect(rows[1]).toHaveTextContent("(100.0%)");
+
+    expect(rows[2]).toHaveTextContent("vertex_ai/gemini-2.5-pro");
+    expect(rows[2]).toHaveTextContent("4,500 / 9,000");
+    expect(rows[2]).toHaveTextContent("(50.0%)");
+    expect(rows[2]).toHaveTextContent("3,000");
+    expect(rows[2]).toHaveTextContent("1,500");
+    expect(rows[2]).toHaveTextContent("33.3%");
+  });
+
+  it("sorts by cache reads and cache writes columns", async () => {
+    mockCacheLeakageKeysCall.mockResolvedValue({
+      api_keys: [
+        keyRow("hash-reader", "heavy-reader", {
+          prompt_tokens: 10000,
+          cache_read_input_tokens: 6000,
+          cache_creation_input_tokens: 500,
+        }),
+        keyRow("hash-writer", "heavy-writer", {
+          prompt_tokens: 10000,
+          cache_read_input_tokens: 1000,
+          cache_creation_input_tokens: 4000,
+        }),
+      ],
+    });
+    renderWith([]);
+
+    expect(await screen.findByText("heavy-writer")).toBeInTheDocument();
+    expect(firstDataRow()).toHaveTextContent("heavy-writer");
+
+    fireEvent.click(screen.getByText("Cache reads"));
+    expect(firstDataRow()).toHaveTextContent("heavy-reader");
+
+    fireEvent.click(screen.getByText("Cache writes"));
+    expect(firstDataRow()).toHaveTextContent("heavy-writer");
   });
 
   it("shows an empty state when no key used tokens in the range", async () => {

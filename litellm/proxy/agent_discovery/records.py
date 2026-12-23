@@ -59,16 +59,13 @@ class Record(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True)
     source: DiscoverySource
     source_id: UUID
-    installation_id: UUID
     revision: int
     inventory_revision: int
     state: Literal["active", "paused", "retired"]
     due: datetime
     attempted: datetime | None
     retry_after: datetime | None
-    successful_start: datetime | None
     successful_finish: datetime | None
-    sync_requested: datetime | None
     result: Literal["succeeded", "failed", "cancelled"] | None
     error: Failure | None
     scan_id: UUID | None
@@ -82,9 +79,9 @@ class Record(BaseModel):
         return cls.model_validate({**row, "source": source})
 
     @property
-    def turn(self) -> datetime:
-        """When the schedule or a sync request asks for the next scan, before any provider wait."""
-        return min(self.due, self.sync_requested or self.due)
+    def asked_again(self) -> bool:
+        """A claim has due <= attempted. A later due means a sync asked for one more check after it."""
+        return self.attempted is not None and self.due > self.attempted
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,13 +103,12 @@ class Quotas:
     def eligible(self, record: Record) -> datetime | None:
         if self.stopped or record.state != "active":
             return None
-        return max(record.turn, self.deadlines.get(record.source.quota, record.turn))
+        return max(record.due, self.deadlines.get(record.source.quota, record.due))
 
 
 @dataclass(frozen=True, slots=True)
 class Transaction:
     db: Connection
-    installation: UUID
     switch: DiscoverySwitch
     now: datetime
     records: tuple[Record, ...]
@@ -140,12 +136,9 @@ class Transaction:
         )
 
     async def held(self) -> Record | None:
-        """The source that holds the installation's claim, of any resource type, expired or not."""
+        """The source that holds the claim, of any resource type, expired or not."""
         row: Final = await (
-            await self.db.execute(
-                'SELECT * FROM "LiteLLM_ResourceDiscoverySource" WHERE installation_id=%s AND scan_id IS NOT NULL',
-                (self.installation,),
-            )
+            await self.db.execute('SELECT * FROM "LiteLLM_ResourceDiscoverySource" WHERE scan_id IS NOT NULL')
         ).fetchone()
         return Record.from_row(row) if row else None
 
@@ -163,28 +156,32 @@ class Transaction:
         return "failed", due, record.failures + 1, crashes
 
     async def end(self, record: Record, result: Result | None) -> None:
-        """End the record's claim with its scan's result, or None for a cancelled scan. Nothing else ends a claim."""
+        """End the record's claim with its scan's result, or None for a cancelled scan. Nothing else ends a claim.
+
+        A result that pauses the source moves its revision, so that an edit begun before the pause is refused.
+        """
         failed: Final = result if isinstance(result, Failed) else None
         failure: Final = failed.failure if failed else None
         wait: Final = UNKNOWN_WAIT if result is None else failed.wait if failed else 0
         outcome, due, failures, crashes = self._ending(record, result)
         succeeded: Final = outcome == "succeeded"
+        pause: Final = failure == "limit" or (failure == "crash" and crashes >= 3)
         await self.db.execute(
             """UPDATE "LiteLLM_ResourceDiscoverySource"
             SET scan_id=NULL,expires=NULL,result=%s,error=%s,due=%s,failures=%s,crashes=%s,
                 retry_after=greatest(retry_after,%s),state=CASE WHEN %s THEN 'paused' ELSE state END,
-                successful_start=CASE WHEN %s THEN attempted ELSE successful_start END,
+                revision=revision+CASE WHEN %s AND state<>'paused' THEN 1 ELSE 0 END,
                 successful_finish=CASE WHEN %s THEN clock_timestamp() ELSE successful_finish END
             WHERE source_id=%s""",
             (
                 outcome,
                 failure,
-                due,
+                min(due, record.due) if record.asked_again else due,
                 failures,
                 crashes,
                 self.now + timedelta(seconds=wait) if wait else None,
-                failure == "limit" or (failure == "crash" and crashes >= 3),
-                succeeded,
+                pause,
+                pause,
                 succeeded,
                 record.source_id,
             ),
