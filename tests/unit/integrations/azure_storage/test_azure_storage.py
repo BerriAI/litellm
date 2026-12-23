@@ -1389,31 +1389,82 @@ def test_request_arriving_after_a_sign_in_ran_past_the_wait_still_waits_for_it_a
     assert _run_on_a_skippable_clock(entra, follow_up_arriving_late_in_a_slow_sign_in) == _STORED_LOG
 
 
-def test_a_read_after_a_sign_in_succeeds_gets_the_whole_sign_in_wait_again(workload_identity_env_vars, monkeypatch):
+def test_a_read_after_another_requests_sign_in_succeeds_gets_the_whole_wait_again(
+    workload_identity_env_vars, monkeypatch
+):
+    _store_holding_the_log(monkeypatch)
+    entra: Final = _ScriptedEntra()
+
+    async def follow_up_that_used_up_its_wait_before_entra_came_back(loop: _SkippableClockLoop) -> object:
+        logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: entra)
+        first_read_done: Final = asyncio.Event()
+        entra_is_back: Final = asyncio.Event()
+
+        async def follow_up() -> tuple[dict[str, object] | None, dict[str, object] | None]:
+            first: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+            first_read_done.set()
+            await entra_is_back.wait()
+            return first, await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+
+        earlier_turns: Final = asyncio.create_task(follow_up())
+        await entra.next_ask()
+        loop.skip(_COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
+        await asyncio.wait_for(first_read_done.wait(), _DEADLOCK_GUARD_SECONDS)
+        entra.answer("token")
+        await asyncio.wait_for(logger.set_valid_azure_ad_token(), _DEADLOCK_GUARD_SECONDS)
+        entra_is_back.set()
+        await entra.next_ask()
+        entra.answer("token")
+        return await asyncio.wait_for(earlier_turns, _DEADLOCK_GUARD_SECONDS)
+
+    assert _run_on_a_skippable_clock(entra, follow_up_that_used_up_its_wait_before_entra_came_back) == (
+        None,
+        _STORED_LOG,
+    )
+
+
+def test_a_read_after_a_sign_in_succeeds_gets_the_whole_wait_while_an_upload_signs_in_again(
+    workload_identity_env_vars, monkeypatch
+):
     _store_holding_the_log(monkeypatch)
     entra: Final = _ScriptedEntra()
     first_sign_in_fails_after: Final = _COLD_STORAGE_SIGN_IN_WAIT_SECONDS - 10
-    third_sign_in_answers_after: Final = _COLD_STORAGE_SIGN_IN_WAIT_SECONDS - 5
+    upload_sign_in_answers_after: Final = _COLD_STORAGE_SIGN_IN_WAIT_SECONDS - 5
 
-    async def follow_up_whose_token_expires_between_reads(loop: _SkippableClockLoop) -> object:
+    async def follow_up_reading_past_an_upload_sign_in(loop: _SkippableClockLoop) -> object:
         logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: entra)
-        earlier_turns: Final = asyncio.create_task(_read_one_after_another(logger, 3))
+        second_read_done: Final = asyncio.Event()
+        upload_is_signing_in: Final = asyncio.Event()
+
+        async def follow_up() -> tuple[dict[str, object] | None, ...]:
+            first: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+            second: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+            second_read_done.set()
+            await upload_is_signing_in.wait()
+            return first, second, await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+
+        earlier_turns: Final = asyncio.create_task(follow_up())
         await entra.next_ask()
         loop.skip(first_sign_in_fails_after)
         entra.answer("refusal")
         await entra.next_ask()
         entra.answer("token")
+        await asyncio.wait_for(second_read_done.wait(), _DEADLOCK_GUARD_SECONDS)
+        upload_sign_in: Final = asyncio.create_task(logger.set_valid_azure_ad_token())
         await entra.next_ask()
-        loop.skip(third_sign_in_answers_after)
+        upload_is_signing_in.set()
+        _ = await asyncio.wait({earlier_turns}, timeout=0.1)
+        loop.skip(upload_sign_in_answers_after)
         _ = await asyncio.wait({earlier_turns}, timeout=0.1)
         entra.answer("token")
+        await asyncio.wait_for(upload_sign_in, _DEADLOCK_GUARD_SECONDS)
         return await asyncio.wait_for(earlier_turns, _DEADLOCK_GUARD_SECONDS)
 
-    assert _run_on_a_skippable_clock(entra, follow_up_whose_token_expires_between_reads) == [
+    assert _run_on_a_skippable_clock(entra, follow_up_reading_past_an_upload_sign_in) == (
         None,
         _STORED_LOG,
         _STORED_LOG,
-    ]
+    )
 
 
 @pytest.mark.parametrize("first_turn_opens_the_socket", [True, False])

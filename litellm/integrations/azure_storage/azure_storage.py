@@ -505,8 +505,10 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         started: Final = loop.time()
         try:
             await asyncio.wait_for(sign_in, timeout=left)
-        finally:
+        except BaseException:
             _ = _cold_storage_sign_in_wait_left.set(max(left - (loop.time() - started), 0.0))
+            raise
+        _ = _cold_storage_sign_in_wait_left.set(_COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
 
     def _last_sign_in_succeeded(self) -> bool:
         last: Final = self._token_refresh
