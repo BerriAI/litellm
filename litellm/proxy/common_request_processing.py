@@ -139,6 +139,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
 )
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.served_output_texts import (
@@ -167,13 +168,22 @@ from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages
 from litellm.llms.custom_httpx.stream_close import SupportsAclose, SupportsClose, aclose_if_supported
 from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES, CreatedResource, create_may_already_exist
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
-from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLMRoutes,
+    LitellmUserRoles,
+    ProxyErrorTypes,
+    ProxyException,
+    UserAPIKeyAuth,
+    openai_error_body_code,
+)
 from litellm.proxy.anthropic_endpoints.answered_status import is_provider_overload, with_openai_overload_status
 from litellm.proxy.auth.auth_checks import (
     can_key_call_resolved_model,
     is_model_cost_zero,
+    names_vector_stores,
     request_skips_budget_checks,
     tag_max_budget_check_for_tags,
+    vector_store_access_check_for_request,
 )
 from litellm.proxy.auth.auth_utils import (
     check_response_size_is_safe,
@@ -1439,12 +1449,14 @@ def proxy_exception_from_route_error(exc: Exception) -> ProxyException:
 
 def _collect_response_file_search_vector_store_ids(data: Mapping[str, object]) -> set[str]:
     vector_store_ids: Final[set[str]] = set()
-    tools: Final = data.get("tools")
-    if not isinstance(tools, list):
-        return vector_store_ids
+    top_level_tools: Final = data.get("tools")
+    tools: Final = (
+        *(top_level_tools if isinstance(top_level_tools, list) else ()),
+        *configuration_update_tool_definitions(data.get("input")),
+    )
 
     for tool in tools:
-        if not isinstance(tool, dict) or tool.get("type") != "file_search":
+        if not isinstance(tool, Mapping) or tool.get("type") != "file_search":
             continue
         ids = tool.get("vector_store_ids") or []
         if not isinstance(ids, list):
@@ -1453,7 +1465,7 @@ def _collect_response_file_search_vector_store_ids(data: Mapping[str, object]) -
                 detail={"error": "file_search.vector_store_ids must be a list of strings"},
             )
         for vector_store_id in ids:
-            if not isinstance(vector_store_id, str) or not vector_store_id:
+            if not isinstance(vector_store_id, str) or not vector_store_id or "\x00" in vector_store_id:
                 raise HTTPException(
                     status_code=400,
                     detail={"error": "file_search.vector_store_ids must be a list of strings"},
@@ -1472,14 +1484,32 @@ async def _authorize_response_file_search_vector_stores(
         return
 
     from litellm.proxy.vector_store_endpoints.utils import (
-        assert_user_can_access_vector_store_id,
+        assert_user_can_access_vector_store,
+        get_litellm_managed_vector_stores,
     )
 
-    for vector_store_id in sorted(vector_store_ids):
-        await assert_user_can_access_vector_store_id(
-            vector_store_id=vector_store_id,
+    for vector_store in await get_litellm_managed_vector_stores(sorted(vector_store_ids)):
+        await assert_user_can_access_vector_store(
+            vector_store=vector_store,
             user_api_key_dict=user_api_key_dict,
         )
+
+
+@runtime_checkable
+class _ResponsesVectorStoreAccessChecker(Protocol):
+    async def check_responses_vector_store_access(
+        self, data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+    ) -> None: ...
+
+
+async def refuse_response_vector_stores_the_key_may_not_use(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: object
+) -> None:
+    if names_vector_stores(data):
+        await vector_store_access_check_for_request(data, user_api_key_dict)
+    await _authorize_response_file_search_vector_stores(data, user_api_key_dict)
+    if isinstance(managed_files, _ResponsesVectorStoreAccessChecker):
+        await managed_files.check_responses_vector_store_access(data, user_api_key_dict)
 
 
 async def resolve_per_request_model_group_alias(
@@ -2012,7 +2042,7 @@ def sse_error_payload(exc: BaseException) -> tuple[int, Mapping[str, object]]:
         "message": message,
         "type": openai_error_type(exc, error_status),
         "param": openai_error_param(exc) or detail_error_param(raw_detail),
-        "code": str(error_status),
+        "code": openai_error_body_code(getattr(exc, "code", None), str(error_status)),
     }
     if not merged_fields:
         return error_status, error_obj
@@ -2153,8 +2183,42 @@ def _stream_failure_frame(
     return seal + error_frame if seal else error_frame
 
 
-def _anthropic_passthrough_block_frames(block: ModifyResponseException) -> tuple[str, ...]:
-    return tuple(chunk.decode() for chunk in AnthropicMessagesHandler().build_block_sse_chunks(block))
+def _after_open_frame_seal(
+    frames: tuple[str, ...], seal_open_frame: Callable[[bytes], str] | None, recent_tail: bytes
+) -> tuple[str, ...]:
+    seal: Final = "" if seal_open_frame is None or not frames else seal_open_frame(recent_tail)
+    return (seal, *frames) if seal else frames
+
+
+class _AnthropicPassthroughBlockReply:
+    """Renders a guardrail's passthrough block for what an Anthropic stream has sent so far.
+
+    Nothing sent gets the whole replacement message, a sent ``message_start`` with no
+    content block gets the rest of that message, and a stream that already sent
+    content gets no frames, so its caller ends it with the error frame.
+    """
+
+    __slots__ = ("_content_started", "_message_started")
+
+    def __init__(self) -> None:
+        self._message_started = False
+        self._content_started = False
+
+    def record(self, frame: object) -> None:
+        """Note a frame on its way out. A passthrough relays raw bytes through a serializer typed as str."""
+        if self._content_started:
+            return
+        sent: Final = frame.encode() if isinstance(frame, str) else frame if isinstance(frame, bytes) else b""
+        self._content_started = b"content_block_start" in sent
+        self._message_started = self._message_started or b"message_start" in sent
+
+    def frames(self, block: ModifyResponseException) -> tuple[str, ...]:
+        if self._content_started:
+            return ()
+        return tuple(
+            chunk.decode()
+            for chunk in AnthropicMessagesHandler().build_block_sse_chunks(block, stream_started=self._message_started)
+        )
 
 
 def _responses_late_failure_frames(exc: Exception) -> tuple[str, ...]:
@@ -4872,6 +4936,10 @@ class ProxyBaseLLMRequestProcessing:
 
                 async def refresh_stream_headers() -> Mapping[str, str]:
                     """`custom_headers` rebuilt for whichever deployment served the stream."""
+                    from litellm.router_rust.invoke.streaming import FallbackAwareAnthropicMessagesStream
+
+                    if isinstance(response, FallbackAwareAnthropicMessagesStream):
+                        response.follow_source_attribution()
                     return self._stream_response_headers(
                         served_image=served_image,
                         hidden_params=(
@@ -6434,9 +6502,11 @@ class ProxyBaseLLMRequestProcessing:
         ``answer_status`` gives a failure the status the route answers it with
         before the failure hook records it.
 
-        ``serialize_passthrough_block`` renders a guardrail's passthrough block raised
-        before any frame went out, such as one on the retry of a stream that broke
-        before output, as the reply a block on the first attempt gets.
+        ``serialize_passthrough_block`` renders a guardrail's passthrough block, such
+        as one on the retry of a stream that broke before output, as the reply a block
+        on the first attempt gets. It returns no frames when the stream is too far
+        along for that reply, and it is skipped when the failure hook replaced the
+        block, so the hook's answer reaches the client.
         """
         verbose_proxy_logger.debug("inside generator")
         # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
@@ -6565,7 +6635,7 @@ class ProxyBaseLLMRequestProcessing:
                 tuple(serialize_passthrough_block(e))
                 if isinstance(e, ModifyResponseException)
                 and serialize_passthrough_block is not None
-                and not response_started
+                and transformed_exception is None
                 else ()
             )
             if (
@@ -6577,7 +6647,7 @@ class ProxyBaseLLMRequestProcessing:
                     raise
                 raise failure from e
             stream_completed = True
-            for frame in block_frames or (
+            for frame in _after_open_frame_seal(block_frames, seal_open_frame, recent_tail) or (
                 _stream_failure_frame(failure, serialize_error, seal_open_frame, recent_tail),
             ):
                 yield frame
@@ -6636,23 +6706,32 @@ class ProxyBaseLLMRequestProcessing:
         response reports.
         """
         restamper: Final = AnthropicStreamModelRestamper(restamp_model) if restamp_model else None
+        block_reply: Final = _AnthropicPassthroughBlockReply()
+        serialize_chunk: Final = ProxyBaseLLMRequestProcessing._sse_chunk_serializer(restamper)
+
+        def serialize_and_record(chunk: object) -> str:
+            frame: Final = serialize_chunk(chunk)
+            block_reply.record(frame)
+            return frame
+
         return wrap_sse_stream_with_keepalive_pings(
             stream=ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
                 response=response,
                 user_api_key_dict=user_api_key_dict,
                 request_data=request_data,
                 proxy_logging_obj=proxy_logging_obj,
-                serialize_chunk=ProxyBaseLLMRequestProcessing._sse_chunk_serializer(restamper),
+                serialize_chunk=serialize_and_record,
                 serialize_error=_anthropic_proxy_error_sse_frame,
                 request=request,
                 flush_tail=None if restamper is None else restamper.flush,
                 seal_open_frame=seal_open_sse_frame,
                 answer_status=with_answered_status,
                 serialize_refusal_after_output=True,
-                serialize_passthrough_block=_anthropic_passthrough_block_frames,
+                serialize_passthrough_block=block_reply.frames,
             ),
             ping_interval_seconds=keepalive_ping_interval_seconds,
             error_frame_after_start=_anthropic_refusal_sse_frame,
+            holds_first_ping=lambda: getattr(response, "awaits_fallback", False) is True,
         )
 
     process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)

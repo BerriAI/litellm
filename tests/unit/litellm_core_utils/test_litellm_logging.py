@@ -2584,7 +2584,9 @@ class TestGetRouterDeploymentModelInfo:
                     "id": "chatcmpl-1",
                     "object": "chat.completion",
                     "model": "acme-batch-served",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
                 },
             },
@@ -2651,6 +2653,92 @@ class TestGetRouterDeploymentModelInfo:
             assert unprefixed["input_cost_per_token"] == azure_rate
         finally:
             for key in ("acme-batch-shared", "azure/acme-batch-shared", deployment_id):
+                litellm.model_cost.pop(key, None)
+
+    def test_a_deployment_audio_price_bills_a_batch_at_half_of_it_over_the_cost_map_batch_rate(self) -> None:
+        from litellm.cost.batch.calculator import batch_cost_calculator
+        from litellm.litellm_core_utils.litellm_logging import deployment_pricing_model_info
+        from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+
+        deployment_id: Final = "deploy-own-audio-price"
+        audio: Final = 0.005
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-own-audio",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o-audio-preview",
+                        "api_key": "fake-key",
+                        "output_cost_per_token": 0.002,
+                        "input_cost_per_audio_token": audio,
+                    },
+                    "model_info": {"id": deployment_id},
+                }
+            ]
+        )
+        try:
+            priced: Final = deployment_pricing_model_info(
+                model_id=deployment_id, deployment_model="openai/gpt-4o-audio-preview"
+            )
+            assert priced is not None
+            prompt_cost, _ = batch_cost_calculator(
+                usage=Usage(
+                    prompt_tokens=1000,
+                    completion_tokens=0,
+                    total_tokens=1000,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(audio_tokens=300),
+                ),
+                model="openai/gpt-4o-audio-preview",
+                model_info=priced,
+            )
+            assert prompt_cost == pytest.approx(700 * priced["input_cost_per_token"] / 2 + 300 * audio / 2)
+        finally:
+            litellm.model_cost.pop(deployment_id, None)
+
+    def test_a_base_model_batch_above_its_long_context_batch_rate_keeps_the_standard_cache_rate(self) -> None:
+        from litellm.cost.batch.calculator import batch_cost_calculator
+        from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+        from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+
+        tier_batch_input: Final = 3e-6
+        cache_read: Final = 1e-6
+        litellm.register_model(
+            model_cost={
+                "acme-batch-long-context": {
+                    "litellm_provider": "openai",
+                    "mode": "chat",
+                    "input_cost_per_token": 4e-6,
+                    "output_cost_per_token": 8e-6,
+                    "cache_read_input_token_cost": cache_read,
+                    "input_cost_per_token_above_200k_tokens_batches": tier_batch_input,
+                }
+            },
+            persist_across_reloads=False,
+        )
+        deployment_id: Final = "deploy-long-context-base-model"
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "batch-long-context",
+                    "litellm_params": {"model": "openai/acme-deployment", "api_key": "fake-key"},
+                    "model_info": {"id": deployment_id, "base_model": "acme-batch-long-context"},
+                }
+            ]
+        )
+        try:
+            prompt_cost, _ = batch_cost_calculator(
+                usage=Usage(
+                    prompt_tokens=250_000,
+                    completion_tokens=0,
+                    total_tokens=250_000,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400),
+                ),
+                model="openai/acme-deployment",
+                model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model="openai/acme-deployment"),
+            )
+            assert prompt_cost == pytest.approx(249_600 * tier_batch_input + 400 * cache_read)
+        finally:
+            for key in ("acme-batch-long-context", deployment_id):
                 litellm.model_cost.pop(key, None)
 
     def test_returns_none_without_a_deployment_id(self, logging_obj) -> None:
@@ -2759,7 +2847,7 @@ class TestGetRouterDeploymentModelInfo:
         logging_obj.model_call_details["model"] = None
         logging_obj.model = None
         try:
-            with patch.object(litellm, "get_model_info", side_effect=Exception("unresolvable")):
+            with patch.object(litellm.utils, "get_model_info_for_call", side_effect=Exception("unresolvable")):
                 assert logging_obj.get_router_deployment_model_info() is None
         finally:
             litellm.model_cost.pop(deployment_id, None)
@@ -7962,6 +8050,156 @@ def test_logging_preserves_missing_usage_without_accepting_request_metadata(
     assert (payload["prompt_tokens"], payload["completion_tokens"], payload["total_tokens"]) == (0, 0, 0)
 
 
+@pytest.mark.parametrize("status", ["success", "failure"])
+@pytest.mark.parametrize("strip", [True, False])
+def test_standard_logging_payload_drops_file_parts_only_under_strip_base64_files_from_logs(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, strip: bool, status: Literal["success", "failure"]
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    now: Final = datetime_unit_test(2026, 1, 1, 12, 0, 0)
+    text: Final = {"type": "text", "text": "What is in this scan"}
+    image: Final = {"type": "image_url", "image_url": {"url": "https://example.com/scan.png"}}
+    document: Final = {"type": "file", "file": {"file_id": "file-123"}}
+    request_messages: Final = [{"role": "user", "content": [image, text, document]}]
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={"messages": request_messages, "system": "Be brief"},
+        init_response_obj=ModelResponse() if status == "success" else None,
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status=status,
+    )
+
+    assert payload is not None
+    assert payload["messages"] == [
+        {"role": "system", "content": "Be brief"},
+        {"role": "user", "content": [text] if strip else [image, text, document]},
+    ]
+    assert request_messages == [{"role": "user", "content": [image, text, document]}]
+
+
+_FIXED_LOG_TIME: Final = datetime.datetime(2026, 1, 1)
+
+
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize("moment", ["_log_provider_request_sent", "_log_provider_response_received"])
+def test_sentry_breadcrumb_drops_attachments_only_under_strip_base64_files_from_logs(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, strip: bool, moment: str
+) -> None:
+    breadcrumb: Final = MagicMock()
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.setattr(litellm_logging, "add_breadcrumb", breadcrumb)
+    messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is in this scan"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+            ],
+        }
+    ]
+    logging_obj.model_call_details = {
+        "messages": messages,
+        "input": [{"role": "user", "content": json.dumps({"messages": messages})}],
+        "additional_args": {"complete_input_dict": {"model": "gpt-4o", "messages": messages}},
+        "litellm_params": {
+            "proxy_server_request": {
+                "url": "/v1/chat/completions",
+                "body": {"messages": messages},
+                "originating_request_masked": {"messages": messages},
+            }
+        },
+        "retried_request_body": {"model": "gpt-4o", "messages": messages},
+    }
+
+    getattr(logging_obj, moment)("sentry", None)
+
+    logged: Final = breadcrumb.call_args.kwargs["message"]
+    assert (logged.count("What is in this scan"), logged.count("QUJD")) == ((4, 0) if strip else (6, 6))
+    assert logging_obj.model_call_details["messages"][0]["content"][1]["type"] == "image_url"
+
+
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize(
+    ("callback", "logger_global", "recorded_key", "succeeds"),
+    [("helicone", "heliconeLogger", "messages", True), ("lunary", "lunaryLogger", "input", False)],
+)
+def test_string_callback_gets_the_stripped_messages_when_the_call_input_is_the_provider_body_as_text(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, callback: str, logger_global: str, recorded_key: str, succeeds: bool
+) -> None:
+    logger: Final = MagicMock()
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.setattr(litellm_logging, logger_global, logger, raising=False)
+    question: Final = {"type": "text", "text": "What is in this scan"}
+    image: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+    messages: Final = [{"role": "user", "content": [question, image]}]
+    provider_input: Final = [{"role": "user", "content": json.dumps({"messages": messages})}]
+    logging_obj: Final = LitellmLogging(
+        model="claude-sonnet-4-5",
+        messages=messages,
+        stream=False,
+        call_type="completion",
+        start_time=_FIXED_LOG_TIME,
+        litellm_call_id="provider-body-input",
+        function_id="provider-body-input",
+        dynamic_success_callbacks=[callback] if succeeds else None,
+        dynamic_failure_callbacks=None if succeeds else [callback],
+    )
+    logging_obj.update_environment_variables(litellm_params={"metadata": {}}, optional_params={})
+    logging_obj.model_call_details["input"] = provider_input
+
+    if succeeds:
+        logging_obj.success_handler(ModelResponse(), _FIXED_LOG_TIME, _FIXED_LOG_TIME)
+    else:
+        logging_obj.failure_handler(ValueError("refused"), "traceback", _FIXED_LOG_TIME, _FIXED_LOG_TIME)
+
+    (call,) = logger.log_success.call_args_list if succeeds else logger.log_event.call_args_list
+    assert call.kwargs[recorded_key] == ([{"role": "user", "content": [question]}] if strip else provider_input)
+
+
+class _PayloadMessagesRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[list[object]] = []  # mutable-ok: records each logged payload
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.logged.append((kwargs.get("standard_logging_object") or {}).get("messages"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strip", [True, False])
+async def test_async_success_payload_drops_file_parts_only_under_strip_base64_files_from_logs(
+    monkeypatch: pytest.MonkeyPatch, strip: bool
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    text: Final = {"type": "text", "text": "What is in this scan"}
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "QUJD" * 100}}
+    request_messages: Final = [{"role": "user", "content": [text, image]}]
+    recorder: Final = _PayloadMessagesRecorder()
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=request_messages,
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime.now(),
+        litellm_call_id="strip-async",
+        function_id="strip-async",
+        dynamic_async_success_callbacks=[recorder],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True, "metadata": {}}, optional_params={})
+    now: Final = datetime.datetime(2026, 1, 1)
+
+    await logging_obj.async_success_handler(ModelResponse(id="chatcmpl-strip-async"), now, now)
+
+    logged_types: Final = [[part["type"] for part in message["content"]] for message in recorder.logged[0]]
+    assert len(recorder.logged) == 1
+    assert logged_types == ([["text"]] if strip else [["text", "image_url"]])
+    assert request_messages == [{"role": "user", "content": [text, image]}]
+
+
 @pytest.mark.parametrize("turn_off_message_logging", [True, False])
 def test_standard_logging_payload_redacts_recovered_provider_errors_when_message_logging_is_off(
     logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, turn_off_message_logging: bool
@@ -10980,6 +11218,21 @@ def test_get_error_information_proxy_exception_preserves_message():
     assert info["error_code"] == "401"
 
 
+def test_get_error_information_logs_http_status_for_context_window_overflow():
+    """The overflow error answers clients with code context_length_exceeded, but logs,
+    Usage errors, OTel and Datadog read error_code as the HTTP status."""
+    from litellm.exceptions import ContextWindowExceededError
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    overflow = ContextWindowExceededError(
+        message="prompt is too long: 1350057 tokens > 1000000 maximum", model="claude", llm_provider="anthropic"
+    )
+
+    info = StandardLoggingPayloadSetup.get_error_information(original_exception=overflow)
+
+    assert (overflow.code, info["error_code"]) == ("context_length_exceeded", "400")
+
+
 def test_get_error_information_prefers_message_attribute_over_empty_str():
     """error_message must come from a populated ``.message`` even when the
     exception's __str__ is empty — guards classes that store the text on
@@ -12894,6 +13147,20 @@ def _assert_raw_request_redacted_for_callbacks_only(logging_obj, metadata: dict)
     typed_dict: Final = logging_obj.model_call_details["raw_request_typed_dict"]
     assert typed_dict["raw_request_body"] == _PRIVATE_RAW_REQUEST_ARGS["complete_input_dict"]
     assert typed_dict["error"] is None
+
+
+@pytest.mark.parametrize("strip", [True, False])
+def test_pre_call_raw_request_is_redacted_for_callbacks_only_under_strip_base64_files_from_logs(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, strip: bool
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+
+    metadata: Final = _pre_call_with_raw_request_logging(logging_obj)
+
+    if strip:
+        _assert_raw_request_redacted_for_callbacks_only(logging_obj, metadata)
+    else:
+        assert "PRIVATE-PHRASE" in metadata["raw_request"]
 
 
 def test_pre_call_raw_request_honors_turn_off_message_logging_set_after_import(logging_obj, monkeypatch):
@@ -15090,6 +15357,44 @@ def test_classifier_audit_obeys_message_logging_before_payload_emission(
         assert "originating_request_masked" not in payload
 
 
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize("turns_key", ["messages", "input"])
+def test_classifier_audit_drops_attachments_only_under_strip_base64_files_from_logs(
+    logging_obj: Logging, monkeypatch: pytest.MonkeyPatch, strip: bool, turns_key: str
+) -> None:
+    from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    question: Final = {"type": "text", "text": "What is in this scan"}
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    caller_body: Final = {"model": "auto", turns_key: [{"role": "user", "content": [question, image]}]}
+    classifier_body: Final = {"contents": [{"parts": [{"inline_data": {"data": "QUJD"}}]}]}
+    logging_obj.call_type = "acompletion"
+    logging_obj.model_call_details["litellm_params"] = {
+        "metadata": {"internal_call_origin": "autorouter_classifier"},
+        "proxy_server_request": {"body": {}, "originating_request_masked": caller_body},
+    }
+    logging_obj.pre_call(input=[], api_key=None, additional_args={"complete_input_dict": classifier_body})
+    now: Final = datetime.datetime(2026, 1, 1)
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={**logging_obj.model_call_details, "call_type": "acompletion"},
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    logged: Final = {key: payload[key] for key in ("classifier_input", "originating_request_masked") if key in payload}
+    assert logged == (
+        {"originating_request_masked": {"model": "auto", turns_key: [{"role": "user", "content": [question]}]}}
+        if strip
+        else {"classifier_input": classifier_body, "originating_request_masked": caller_body}
+    )
+
+
 @pytest.mark.parametrize("call_type,origin", [("completion", None), ("aembedding", "autorouter_classifier")])
 def test_classifier_audit_is_not_added_to_other_calls(logging_obj, call_type, origin):
     logging_obj.call_type = call_type
@@ -16173,7 +16478,7 @@ def test_standard_logging_payload_reports_the_deployment_entry_the_request_was_b
         assert payload is not None
         assert payload["model_map_information"] == {
             "model_map_key": "openai/gpt-5.4-nano",
-            "model_map_value": litellm.get_model_info(model=f"openai/{deployment_id}", custom_llm_provider="openai"),
+            "model_map_value": litellm.utils.get_model_info_for_call(f"openai/{deployment_id}", "openai", None, None),
         }
         model_map_value: Final = payload["model_map_information"]["model_map_value"]
         assert model_map_value is not None
@@ -21154,9 +21459,7 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
                 {"message": "filtered", "innererror": {"code": "ContentFiltered"}},
             )
 
-    non_str_info: Final = StandardLoggingPayloadSetup.get_error_information(
-        original_exception=_NonStringKeyBodyError()
-    )
+    non_str_info: Final = StandardLoggingPayloadSetup.get_error_information(original_exception=_NonStringKeyBodyError())
     assert "provider_specific_fields" not in non_str_info
 
     fallback_info: Final = StandardLoggingPayloadSetup.get_error_information(

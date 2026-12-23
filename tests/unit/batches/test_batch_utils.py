@@ -2292,9 +2292,9 @@ def test_ocr_rows_without_pricing_bill_zero_but_count_as_successful(monkeypatch)
 
 def test_chat_rows_from_mistral_still_use_token_pricing(monkeypatch):
     monkeypatch.setattr(
-        litellm,
-        "get_model_info",
-        lambda model, custom_llm_provider=None: {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+        litellm.utils,
+        "get_model_info_for_call",
+        lambda *_args: {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
     )
     result = bu._aggregate_batch_cost_usage_models(
         entries=[_success_row(model="mistral-small-latest", usage=_usage(10, 5))],

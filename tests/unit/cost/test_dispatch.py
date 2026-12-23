@@ -3961,6 +3961,143 @@ def test_speech_on_a_deployment_with_only_a_per_second_price_bills_its_own_model
     assert billed == pytest.approx(billed_under_its_own_id)
 
 
+def _thousand_character_speech_cost(
+    *, provider: str, model: str, deployment_id: str, base_model: str | None, prices: Mapping[str, float]
+) -> float:
+    litellm.Router(
+        model_list=[
+            {
+                "model_name": "priced-speech-deployment",
+                "litellm_params": {
+                    "model": f"{provider}/{model}",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://example.invalid",
+                    "api_version": "2024-02-01",
+                    **prices,
+                },
+                "model_info": {"id": deployment_id, **({"base_model": base_model} if base_model else {})},
+            }
+        ]
+    )
+    return completion_cost(
+        completion_response=None,
+        model=model,
+        custom_llm_provider=provider,
+        call_type="aspeech",
+        prompt="a" * 1000,
+        custom_pricing=True,
+        router_model_id=deployment_id,
+        base_model=base_model,
+    )
+
+
+_PRICES_SPEECH_IS_NOT_BILLED_BY: Final = (
+    {"input_cost_per_second": 0.001},
+    {"output_cost_per_second": 0.5},
+    {"output_cost_per_character": 0.002},
+)
+
+
+def _catalog_cost_of_a_thousand_characters(catalog_model: str) -> float:
+    return 1000 * litellm.model_cost[catalog_model]["input_cost_per_character"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "deployment_id", "base_model", "catalog_model_billed"),
+    (
+        ("azure", "my-tts", "azure/tts-1", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "tts-1", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "a-uuid-like-id", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "my-tts", "azure/tts-1", "azure/tts-1"),
+        ("azure", "my-tts", "azure/tts-1", "azure/tts-1-hd", "azure/tts-1-hd"),
+        ("openai", "my-custom-tts", "tts-1-hd", "tts-1", "tts-1"),
+        ("openai", "my-custom-tts", "a-uuid-like-id", "tts-1-hd", "tts-1-hd"),
+        ("openai", "tts-1", "a-uuid-like-id", "tts-1-hd", "tts-1-hd"),
+    ),
+)
+@pytest.mark.parametrize("prices", _PRICES_SPEECH_IS_NOT_BILLED_BY)
+def test_speech_on_a_deployment_that_sets_no_speech_price_bills_its_declared_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model: str,
+    deployment_id: str,
+    base_model: str,
+    catalog_model_billed: str,
+    prices: Mapping[str, float],
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    expected: Final = _catalog_cost_of_a_thousand_characters(catalog_model_billed)
+
+    billed: Final = _thousand_character_speech_cost(
+        provider=provider, model=model, deployment_id=deployment_id, base_model=base_model, prices=prices
+    )
+
+    assert billed == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "id_naming_a_catalog_model", "base_model", "catalog_model_billed"),
+    (
+        ("azure", "my-tts", "azure/tts-1", None, "azure/tts-1"),
+        ("azure", "my-tts", "azure/tts-1-hd", None, "azure/tts-1-hd"),
+        ("azure", "my-tts", "azure/tts-1", "not-in-the-catalog", "azure/tts-1"),
+        ("openai", "my-custom-tts", "tts-1-hd", None, "tts-1-hd"),
+    ),
+)
+@pytest.mark.parametrize("prices", _PRICES_SPEECH_IS_NOT_BILLED_BY)
+def test_speech_on_an_off_catalog_model_with_no_priced_base_model_bills_the_catalog_model_its_id_names(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model: str,
+    id_naming_a_catalog_model: str,
+    base_model: str | None,
+    catalog_model_billed: str,
+    prices: Mapping[str, float],
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    expected: Final = _catalog_cost_of_a_thousand_characters(catalog_model_billed)
+
+    billed: Final = _thousand_character_speech_cost(
+        provider=provider, model=model, deployment_id=id_naming_a_catalog_model, base_model=base_model, prices=prices
+    )
+
+    assert billed == pytest.approx(expected)
+
+
+def test_speech_on_an_off_catalog_model_bills_the_character_price_its_deployment_sets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+
+    billed: Final = _thousand_character_speech_cost(
+        provider="azure",
+        model="my-tts",
+        deployment_id="azure/tts-1",
+        base_model="azure/tts-1-hd",
+        prices={"input_cost_per_character": 0.001},
+    )
+
+    assert billed == pytest.approx(1000 * 0.001)
+
+
+@pytest.mark.parametrize("id_naming_a_catalog_model", ("tts-1", "tts-1-hd"))
+@pytest.mark.parametrize("per_second_price", ("output_cost_per_second", "input_cost_per_second"))
+def test_speech_on_a_per_second_only_deployment_missing_from_the_catalog_bills_the_catalog_model_its_id_names(
+    monkeypatch: pytest.MonkeyPatch, id_naming_a_catalog_model: str, per_second_price: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    billed_as_the_catalog_model: Final = _speech_cost_on_a_deployment_with_id(
+        "an-id-of-its-own", id_naming_a_catalog_model, {per_second_price: 0.5}
+    )
+
+    billed: Final = _speech_cost_on_a_deployment_with_id(
+        id_naming_a_catalog_model, "a-deployment-name-missing-from-the-catalog", {per_second_price: 0.5}
+    )
+
+    assert billed > 0
+    assert billed == pytest.approx(billed_as_the_catalog_model)
+
+
 def _groq_whisper_clip_cost_on_a_deployment_with_id(deployment_id: str, seconds: float) -> float:
     litellm.Router(
         model_list=[
@@ -7128,6 +7265,10 @@ def test_completion_cost_logs_cache_and_reasoning_breakdown_for_custom_pricing()
     assert logging_obj.cost_breakdown["cache_read_cost"] == pytest.approx(800 * 1e-7)
     assert logging_obj.cost_breakdown["cache_creation_cost"] == pytest.approx(100 * 1.25e-6)
     assert logging_obj.cost_breakdown["reasoning_cost"] == pytest.approx(200 * 2e-6)
+    assert logging_obj.cost_breakdown["input_cost"] == pytest.approx(100 * 1e-6 + 800 * 1e-7 + 100 * 1.25e-6), (
+        "input_cost carries the cache read and cache write costs, so adding them to it double counts"
+    )
+    assert logging_obj.cost_breakdown["input_cost"] + logging_obj.cost_breakdown["output_cost"] == pytest.approx(total)
     assert total == pytest.approx(100 * 1e-6 + 800 * 1e-7 + 100 * 1.25e-6 + 500 * 2e-6)
 
 
@@ -17628,3 +17769,43 @@ def test_claude_subscription_prices_cached_input_once() -> None:
         cache_creation_input_tokens=8,
         custom_cost_per_token={"input_cost_per_token": 0.001, "output_cost_per_token": 0.001},
     ) == pytest.approx((1.517, 0.011))
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6"])
+def test_anthropic_google_cloud_claude_5_6_is_priced_at_the_anthropic_rate(
+    _local_model_cost_map: None, model: str
+) -> None:
+    from litellm.types.utils import Usage
+
+    usage: Final = Usage(prompt_tokens=10_000, completion_tokens=500, total_tokens=10_500)
+
+    google_cloud_cost: Final = litellm.cost_per_token(
+        model=model, custom_llm_provider="anthropic_google_cloud", usage_object=usage
+    )
+
+    assert sum(google_cloud_cost) > 0
+    assert google_cloud_cost == pytest.approx(
+        litellm.cost_per_token(model=model, custom_llm_provider="anthropic", usage_object=usage)
+    )
+
+
+def test_anthropic_google_cloud_claude_opus_5_6_fast_mode_is_priced_like_opus_5_5_fast_mode(
+    _local_model_cost_map: None,
+) -> None:
+    from litellm.types.utils import Usage
+
+    standard_usage: Final = Usage(prompt_tokens=10_000, completion_tokens=500, total_tokens=10_500)
+    fast_usage: Final = Usage(prompt_tokens=10_000, completion_tokens=500, total_tokens=10_500)
+    fast_usage.speed = "fast"
+
+    def _cost(model: str, usage: Usage) -> float:
+        return sum(
+            litellm.cost_per_token(model=model, custom_llm_provider="anthropic_google_cloud", usage_object=usage)
+        )
+
+    fast_premium: Final = _cost("claude-opus-5-6", fast_usage) / _cost("claude-opus-5-6", standard_usage)
+
+    assert fast_premium > 1
+    assert fast_premium == pytest.approx(
+        _cost("claude-opus-5-5", fast_usage) / _cost("claude-opus-5-5", standard_usage)
+    )

@@ -15,6 +15,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     DefaultTeamSSOParams,
     SSOConfig,
 )
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 client = TestClient(app)
 
@@ -1862,6 +1863,25 @@ class TestProxySettingEndpoints:
         mock_prisma.db.litellm_uisettings.find_unique.assert_called_once_with(
             where={"id": "ui_settings"}
         )
+
+    def test_get_ui_settings_says_whether_change_requests_are_on(
+        self, mock_proxy_config: dict[str, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+        monkeypatch.setattr("litellm.proxy.proxy_server.database_url_configured", False)
+
+        def answer() -> bytes:
+            response: Final = client.get("/get/ui_settings")
+            assert response.status_code == 200
+            return response.content
+
+        switch_change_requests(monkeypatch, None)
+        unset: Final = answer()
+        switch_change_requests(monkeypatch, True)
+        on: Final = answer()
+
+        assert json.loads(unset)["enable_change_requests"] is False
+        assert json.loads(on) == {**json.loads(unset), "enable_change_requests": True}
 
     @pytest.mark.parametrize("stored_opt_out", [None, False, True])
     def test_get_ui_settings_reports_sources(self, monkeypatch: pytest.MonkeyPatch, stored_opt_out: bool | None) -> None:

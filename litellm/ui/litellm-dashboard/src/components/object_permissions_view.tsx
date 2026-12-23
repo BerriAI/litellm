@@ -4,11 +4,13 @@ import VectorStorePermissions from "./permissions/VectorStorePermissions";
 import MCPServerPermissions from "./permissions/MCPServerPermissions";
 import AgentPermissions from "./permissions/AgentPermissions";
 import type { ObjectPermission } from "./object_permission_types";
+import type { McpAccessGroupGrant } from "./mcp_server_management/effectiveMcpServers";
 import { inheritedGrantTooltip, type InheritedGrant } from "./permissions/inheritedGrants";
 
 interface ObjectPermissionsViewProps {
   objectPermission?: ObjectPermission | null;
   inheritedMcpServers?: InheritedGrant[];
+  toolGrantingAccessGroups?: readonly McpAccessGroupGrant[] | null;
   inheritedAgents?: InheritedGrant[];
   inheritedSkills?: InheritedGrant[];
   inheritedVectorStores?: InheritedGrant[];
@@ -21,6 +23,7 @@ interface ObjectPermissionsViewProps {
 export function ObjectPermissionsView({
   objectPermission,
   inheritedMcpServers = [],
+  toolGrantingAccessGroups,
   inheritedAgents = [],
   inheritedSkills,
   inheritedVectorStores,
@@ -91,6 +94,7 @@ export function ObjectPermissionsView({
         mcpToolPermissions={mcpToolPermissions}
         mcpToolsets={mcpToolsets}
         inheritedMcpServers={inheritedMcpServers}
+        toolGrantingAccessGroups={toolGrantingAccessGroups}
         accessToken={accessToken}
       />
       <AgentPermissions

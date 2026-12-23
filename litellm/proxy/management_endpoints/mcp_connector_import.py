@@ -7,13 +7,14 @@ Two interchange shapes are accepted:
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Final
 
-from pydantic import AliasChoices, ConfigDict, Field, ValidationError
+from pydantic import AliasChoices, ConfigDict, Field, ValidationError, field_validator
 
 from litellm.proxy._types import MCPApprovalStatus, NewMCPServerRequest
+from litellm.proxy.mcp_server.mcp_catalog import CatalogPreset, mcp_url_key, one_click_refusal
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.mcp import MCPAuth, MCPAuthType, MCPCredentials, MCPTransport
 
@@ -40,6 +41,19 @@ class MCPConnectorImportRequest(LiteLLMBaseModel):
     mcp_servers: Mapping[str, MCPConnectorEntry] | tuple[MCPConnectorEntry, ...] = Field(
         validation_alias=AliasChoices("mcp_servers", "mcpServers")
     )
+
+
+class MCPCatalogInstallRequest(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    servers: tuple[str, ...] = Field(min_length=1, max_length=200)
+    access_groups: tuple[str, ...] = ()
+    allow_all_keys: bool = False
+
+    @field_validator("access_groups")
+    @classmethod
+    def _each_name_once(cls, groups: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(name for group in groups if (name := group.strip())))
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,4 +197,71 @@ def _named_entry_error(index: int, entry: MCPConnectorEntry) -> ConnectorConvers
     return ConnectorConversionError(
         name=entry.url or f"entry {index}",
         error="Connector entries in list form must have a name.",
+    )
+
+
+def convert_catalog_entries(
+    payload: MCPCatalogInstallRequest,
+    catalog: Sequence[CatalogPreset],
+    server_by_url: Mapping[str | None, str],
+    submitted_names: Set[str],
+) -> tuple[ConvertedConnector | ConnectorConversionError | MCPConnectorImportSkipped, ...]:
+    presets: Final = {preset["name"]: preset for preset in catalog}
+    return tuple(
+        _convert_preset(name, presets.get(name), payload, server_by_url, submitted_names) for name in payload.servers
+    )
+
+
+def _convert_preset(
+    name: str,
+    preset: CatalogPreset | None,
+    payload: MCPCatalogInstallRequest,
+    server_by_url: Mapping[str | None, str],
+    submitted_names: Set[str],
+) -> ConvertedConnector | ConnectorConversionError | MCPConnectorImportSkipped:
+    if preset is None:
+        return ConnectorConversionError(name=name, error="Not in the MCP server catalog.")
+    refusal: Final = one_click_refusal(preset)
+    if refusal is not None:
+        return ConnectorConversionError(name=name, error=refusal)
+    url: Final = preset.get("url")
+    existing: Final = server_by_url.get(mcp_url_key(url))
+    if existing is not None:
+        return MCPConnectorImportSkipped(name=name, reason=f"The MCP server '{existing}' already uses {url}.")
+    alias: Final = sanitize_connector_name(name)
+    if alias.lower() in submitted_names:
+        return ConnectorConversionError(
+            name=name,
+            error=f"A server under Submitted MCPs already uses the name '{alias}'. Approve or delete that one first.",
+        )
+    auth_type: Final = preset.get("auth_type")
+    oauth_client: Final = preset.get("oauth_client")
+    scopes: Final = oauth_client["scopes"] if oauth_client else ()
+    auth_method: Final = oauth_client.get("token_endpoint_auth_method") if oauth_client else None
+    scoped: Final[MCPCredentials] = {"scopes": list(scopes)} if scopes else {}
+    authenticated: Final[MCPCredentials] = {"token_endpoint_auth_method": auth_method} if auth_method else {}
+    resource: Final = preset.get("upstream_resource")
+    indicated: Final[MCPCredentials] = {"upstream_resource": resource} if resource else {}
+    credentials: Final[MCPCredentials] = {**scoped, **authenticated, **indicated}
+    return ConvertedConnector(
+        name=name,
+        request=NewMCPServerRequest(
+            server_name=alias,
+            alias=alias,
+            description=preset["description"],
+            transport=MCPTransport.http,
+            url=url,
+            auth_type=auth_type,
+            oauth2_flow="authorization_code" if auth_type == MCPAuth.oauth2 else None,
+            credentials=credentials or None,
+            mcp_info={
+                "server_name": alias,
+                "display_name": preset["title"],
+                "description": preset["description"],
+                "logo_url": preset.get("icon_url"),
+            },
+            mcp_access_groups=list(payload.access_groups),
+            allow_all_keys=payload.allow_all_keys,
+            approval_status=MCPApprovalStatus.active,
+        ),
     )
