@@ -2573,6 +2573,142 @@
    "expected": {
     "total": 0.10300000000000001
    }
+  },
+  {
+   "kind": "image",
+   "name": "tencent_unitemized_output_is_image_tokens",
+   "row_key": "tencent/seedream-image-v5.0-flash",
+   "row": {
+    "litellm_provider": "tencent",
+    "mode": "image_generation",
+    "output_cost_per_image": 0.018,
+    "output_cost_per_image_token": 1.6e-06,
+    "source": "https://cloud.tencent.com/document/product/1823/130055",
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ]
+   },
+   "provider": "tencent",
+   "returned_images": 2,
+   "usage": {
+    "text": 57,
+    "unitemized_output": 4321
+   },
+   "expected": {
+    "total": 0.0069136
+   }
+  },
+  {
+   "kind": "image",
+   "name": "tencent_itemized_output",
+   "row_key": "capture/tencent-image-text-price",
+   "row": {
+    "litellm_provider": "tencent",
+    "mode": "image_generation",
+    "input_cost_per_token": 3e-07,
+    "output_cost_per_token": 1.1e-06,
+    "output_cost_per_image_token": 1.7e-06,
+    "output_cost_per_image": 0.019
+   },
+   "provider": "tencent",
+   "returned_images": 2,
+   "usage": {
+    "text": 57,
+    "image": 211,
+    "output_text": 123,
+    "output_image": 4198,
+    "itemized": true
+   },
+   "expected": {
+    "total": 0.007352299999999999
+   }
+  },
+  {
+   "kind": "image",
+   "name": "tencent_unitemized_output_without_images_is_text",
+   "row_key": "capture/tencent-image-text-price",
+   "row": {
+    "litellm_provider": "tencent",
+    "mode": "image_generation",
+    "input_cost_per_token": 3e-07,
+    "output_cost_per_token": 1.1e-06,
+    "output_cost_per_image_token": 1.7e-06,
+    "output_cost_per_image": 0.019
+   },
+   "provider": "tencent",
+   "returned_images": 0,
+   "usage": {
+    "text": 57,
+    "unitemized_output": 4321
+   },
+   "expected": {
+    "total": 0.0047702000000000005
+   }
+  },
+  {
+   "kind": "image",
+   "name": "tencent_no_usage_bills_each_image",
+   "row_key": "tencent/seedream-image-v5.0-flash",
+   "row": {
+    "litellm_provider": "tencent",
+    "mode": "image_generation",
+    "output_cost_per_image": 0.018,
+    "output_cost_per_image_token": 1.6e-06,
+    "source": "https://cloud.tencent.com/document/product/1823/130055",
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ]
+   },
+   "provider": "tencent",
+   "returned_images": 3,
+   "expected": {
+    "total": 0.05399999999999999
+   }
+  },
+  {
+   "kind": "image",
+   "name": "tencent_zero_usage_bills_each_image",
+   "row_key": "tencent/seedream-image-v5.0-flash",
+   "row": {
+    "litellm_provider": "tencent",
+    "mode": "image_generation",
+    "output_cost_per_image": 0.018,
+    "output_cost_per_image_token": 1.6e-06,
+    "source": "https://cloud.tencent.com/document/product/1823/130055",
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ]
+   },
+   "provider": "tencent",
+   "returned_images": 3,
+   "usage": {
+    "text": 0
+   },
+   "expected": {
+    "total": 0.05399999999999999
+   }
+  },
+  {
+   "kind": "image",
+   "name": "tencent_usage_on_a_row_without_token_prices_is_free",
+   "row_key": "capture/tencent-image-flat",
+   "row": {
+    "litellm_provider": "tencent",
+    "mode": "image_generation",
+    "output_cost_per_image": 0.019
+   },
+   "provider": "tencent",
+   "returned_images": 3,
+   "usage": {
+    "text": 57,
+    "unitemized_output": 4321
+   },
+   "expected": {
+    "total": 0.0
+   }
   }
  ]
 }

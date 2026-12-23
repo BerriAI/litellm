@@ -13,9 +13,10 @@
 use crate::metered::{self, Billed, Charge};
 use crate::price::{InputUnit, Meter, OutputUnit};
 use crate::priced::Quantity;
-use crate::query::{Header, Kind, Provider};
-use crate::receipt::PriceOutcome;
+use crate::query::{Header, Kind, PriceSource, Provider, TokenUsage, TokensQuery};
+use crate::receipt::{PriceOutcome, Unpriced};
 use crate::row::RowSource;
+use crate::tokens;
 
 const INPUT_IMAGE: Meter = Meter::Input(InputUnit::Image);
 const OUTPUT_IMAGE: Meter = Meter::Output(OutputUnit::Image(None));
@@ -40,11 +41,31 @@ pub struct ImageQuery {
     /// `billable_input_image_count` of the response's hidden params
     #[cfg_attr(feature = "serde", serde(default))]
     pub billable_input_images: u64,
+    /// The token usage the response reports, for a provider that bills image tokens
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tokens: Option<ImageTokens>,
+}
+
+/// `shared/image_token_cost.py` `calculate_image_response_cost_from_usage`: the usage of an image response, with
+/// the completion tokens the response did not itemize kept apart
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct ImageTokens {
+    pub usage: TokenUsage,
+    /// Completion tokens beyond the itemized text, image, audio, and reasoning counts
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub unitemized_output: u64,
+    /// The response named a text, image, or audio output count
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub itemized: bool,
 }
 
 /// Which rule a provider's calculator applies
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Rule {
     FirstListedUnit,
+    /// Token usage when the response reports any, else every returned image
+    TokensOrReturnedImages,
     ReturnedImages,
     ReturnedAndInputImages,
 }
@@ -58,6 +79,7 @@ fn rule(header: &Header) -> Rule {
         Some(Provider::Other(name)) => match name.as_str() {
             "aiml" | "cometapi" | "recraft" => Rule::ReturnedImages,
             "dashscope" => Rule::ReturnedAndInputImages,
+            "tencent" => Rule::TokensOrReturnedImages,
             _ => Rule::FirstListedUnit,
         },
         _ => Rule::FirstListedUnit,
@@ -78,12 +100,27 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
         width: DEFAULT_SIDE,
     });
     let rule = rule(&query.header);
+    if rule == Rule::TokensOrReturnedImages {
+        if query.header.source != PriceSource::Catalog {
+            return Unpriced::NotPorted(Kind::Image).into();
+        }
+        if let Some(billed) = token_usage(query) {
+            return tokens::price(
+                source,
+                &TokensQuery {
+                    header: query.header.clone(),
+                    usage: billed,
+                    requested_model: None,
+                },
+            );
+        }
+    }
     metered::price(source, &query.header, Kind::Image, |_, quote| {
         let returned = Charge::completion(OUTPUT_IMAGE, Quantity::Count(query.returned_images));
         let lists_output = quote.rate(&OUTPUT_IMAGE).is_some();
         match rule {
             Rule::FirstListedUnit => {}
-            Rule::ReturnedImages => {
+            Rule::ReturnedImages | Rule::TokensOrReturnedImages => {
                 return Billed::Charges(lists_output.then_some(returned).into_iter().collect());
             }
             Rule::ReturnedAndInputImages if !lists_output => return Billed::NextCandidate,
@@ -114,6 +151,23 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
     })
 }
 
+/// The usage to bill by token. A catalog row always reads as pricing tokens, since `get_model_info` fills the
+/// text rates it does not list with zero, so only a missing or all-zero usage falls back to the per-image price
+fn token_usage(query: &ImageQuery) -> Option<TokenUsage> {
+    let reported = query.tokens.as_ref()?;
+    let output = reported.usage.completion_total() + reported.unitemized_output;
+    if reported.usage.prompt_tokens == 0 && output == 0 {
+        return None;
+    }
+    let as_images = !reported.itemized && query.returned_images > 0;
+    let mut usage = reported.usage.clone();
+    match as_images {
+        true => usage.output.image += reported.unitemized_output,
+        false => usage.output.text += reported.unitemized_output,
+    }
+    Some(usage)
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -134,6 +188,7 @@ mod tests {
             size: size.map(|(height, width)| PixelSize { height, width }),
             returned_images: 0,
             billable_input_images: 0,
+            tokens: None,
         }
     }
 
@@ -147,6 +202,7 @@ mod tests {
             size: None,
             returned_images,
             billable_input_images,
+            tokens: None,
         }
     }
 

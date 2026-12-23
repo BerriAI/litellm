@@ -158,6 +158,27 @@ mod parity {
                 images: case["n"].as_u64(),
                 returned_images: case["returned_images"].as_u64().unwrap_or(0),
                 billable_input_images: case["billable_input_images"].as_u64().unwrap_or(0),
+                tokens: case.get("usage").map(|usage| {
+                    let tokens = |key: &str| usage[key].as_u64().unwrap_or(0);
+                    crate::image::ImageTokens {
+                        usage: crate::query::TokenUsage {
+                            prompt_tokens: tokens("text") + tokens("image"),
+                            input: crate::query::Modalities {
+                                text: tokens("text"),
+                                image: tokens("image"),
+                                ..Default::default()
+                            },
+                            output: crate::query::Modalities {
+                                text: tokens("output_text"),
+                                image: tokens("output_image"),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                        unitemized_output: tokens("unitemized_output"),
+                        itemized: usage["itemized"] == true,
+                    }
+                }),
                 size: case["size"].as_str().map(|size| {
                     let (height, width) = size.split_once('x').unwrap();
                     PixelSize {
@@ -416,6 +437,24 @@ mod parity {
     #[case::chat_xai_reasoning_inside_completion("chat", "xai_reasoning_inside_completion")]
     #[case::chat_xai_reasoning_beside_completion("chat", "xai_reasoning_beside_completion")]
     #[case::chat_xai_ignores_a_reasoning_price("chat", "xai_ignores_a_reasoning_price")]
+    #[case::image_tencent_unitemized_output_is_image_tokens(
+        "image",
+        "tencent_unitemized_output_is_image_tokens"
+    )]
+    #[case::image_tencent_itemized_output("image", "tencent_itemized_output")]
+    #[case::image_tencent_unitemized_output_without_images_is_text(
+        "image",
+        "tencent_unitemized_output_without_images_is_text"
+    )]
+    #[case::image_tencent_no_usage_bills_each_image("image", "tencent_no_usage_bills_each_image")]
+    #[case::image_tencent_usage_on_a_row_without_token_prices_is_free(
+        "image",
+        "tencent_usage_on_a_row_without_token_prices_is_free"
+    )]
+    #[case::image_tencent_zero_usage_bills_each_image(
+        "image",
+        "tencent_zero_usage_bills_each_image"
+    )]
     #[case::session_closed_live_voice_session("session", "closed_live_voice_session")]
     #[case::session_reported_seconds_of_an_open_session(
         "session",
