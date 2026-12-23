@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import functools
 import json
+import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -38,6 +40,19 @@ _AUDIT_WRITE_RETRY_DELAYS_SECONDS: Final = (0.5, 1.0, 2.0, 4.0, 8.0, 8.0, 5.0)
 _AUDIT_WRITE_RETRY_BUDGET_SECONDS: Final = 30.0
 _AUDIT_DATABASE_CALLBACK_NAME: Final = "audit_log_database"
 _AUDIT_LOG_PRIMARY_KEY: Final = "LiteLLM_AuditLog_pkey"
+_STDOUT_AUDIT_LOG_CALLBACK: Final = "stdout"
+_STDOUT_AUDIT_LOG_WRITER: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="litellm-audit-log-stdout")
+
+
+def _write_stdout_line(line: str) -> None:
+    _ = sys.stdout.write(line)
+    sys.stdout.flush()
+
+
+class _StdoutAuditLogger(CustomLogger):
+    async def async_log_audit_log_event(self, audit_log: StandardAuditLogPayload) -> None:
+        line: Final = json.dumps(audit_log) + "\n"
+        await asyncio.get_running_loop().run_in_executor(_STDOUT_AUDIT_LOG_WRITER, _write_stdout_line, line)
 
 
 class _AuditValues(BaseModel):
@@ -102,6 +117,25 @@ def get_audit_log_changed_by(
     return user_api_key_dict.user_id or litellm_proxy_admin_name
 
 
+def _new_audit_log_callback(name: str) -> "CustomLogger | S3Logger | None":
+    if name == _STDOUT_AUDIT_LOG_CALLBACK:
+        return _StdoutAuditLogger()
+    audit_params: Final[Mapping[str, object] | None] = getattr(litellm, "s3_audit_callback_params", None)
+    if name == "s3_v2" and audit_params is not None:
+        from litellm.integrations import s3_v2
+
+        return s3_v2.S3Logger(s3_callback_params_override=audit_params)
+    from litellm.litellm_core_utils.litellm_logging import (
+        _init_custom_logger_compatible_class,
+    )
+
+    return _init_custom_logger_compatible_class(
+        logging_integration=name,
+        internal_usage_cache=None,
+        llm_router=None,
+    )
+
+
 def _resolve_audit_log_callback(name: str) -> "CustomLogger | S3Logger | None":
     """Resolve a string callback name to a CustomLogger instance, with caching.
 
@@ -112,31 +146,16 @@ def _resolve_audit_log_callback(name: str) -> "CustomLogger | S3Logger | None":
     if name in _audit_log_callback_cache:
         return _audit_log_callback_cache[name]
 
-    instance: CustomLogger | S3Logger | None
-    audit_params: Final[Mapping[str, object] | None] = getattr(litellm, "s3_audit_callback_params", None)
-    if name == "s3_v2" and audit_params is not None:
-        from litellm.integrations import s3_v2
-
-        instance = s3_v2.S3Logger(s3_callback_params_override=audit_params)
-    else:
-        from litellm.litellm_core_utils.litellm_logging import (
-            _init_custom_logger_compatible_class,
-        )
-
-        instance = _init_custom_logger_compatible_class(
-            logging_integration=name,
-            internal_usage_cache=None,
-            llm_router=None,
-        )
-
+    instance: Final = _new_audit_log_callback(name)
     if instance is not None:
         _audit_log_callback_cache[name] = instance
     return instance
 
 
 def known_audit_log_callback_names() -> tuple[str, ...]:
-    return tuple(
-        litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownArgumentType]  # untyped List of the callback Literal's args, no public alias
+    return (
+        _STDOUT_AUDIT_LOG_CALLBACK,
+        *litellm._known_custom_logger_compatible_callbacks,  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownArgumentType]  # untyped List of the callback Literal's args, no public alias
     )
 
 

@@ -6,6 +6,8 @@ Tests the flow: create_audit_log_for_update -> _dispatch_audit_log_to_callbacks 
 
 import asyncio
 import json
+import sys
+import threading
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,7 +21,9 @@ from litellm.proxy.management_helpers.audit_logs import (
     _build_audit_log_payload,
     _dispatch_audit_log_to_callbacks,
     create_audit_log_for_update,
+    drain_audit_tasks,
     is_audit_logging_enabled,
+    reset_audit_log_callback_cache,
 )
 from litellm.types.utils import StandardAuditLogPayload
 from tests.unit.integrations.s3_v2_rust_support import scripted_bucket
@@ -510,3 +514,157 @@ class TestS3AuditCallbackParamsDecoupling:
             assert second is not None
             assert id(second) != id(first)
             assert second.s3_bucket_name == "second"
+
+
+class _FlushedStdout:
+    """Holds written text back until flush, like a block-buffered pipe."""
+
+    def __init__(self) -> None:
+        self._pending: list[str] = []
+        self.flushed = ""
+
+    def write(self, text: str) -> int:
+        self._pending.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        self.flushed += "".join(self._pending)
+        self._pending.clear()
+
+
+class _BrokenStdout:
+    def write(self, text: str) -> int:
+        raise OSError("stdout pipe closed")
+
+    def flush(self) -> None:
+        raise OSError("stdout pipe closed")
+
+
+class _RecordingAuditLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.received: list[StandardAuditLogPayload] = []
+
+    async def async_log_audit_log_event(self, audit_log: StandardAuditLogPayload) -> None:
+        self.received.append(audit_log)
+
+
+def _stdout_audit_log(audit_id: str, updated_values: str | None) -> LiteLLM_AuditLogs:
+    return LiteLLM_AuditLogs(
+        id=audit_id,
+        updated_at=datetime(2026, 3, 9, 12, 0, 0, tzinfo=timezone.utc),
+        changed_by="user-123",
+        changed_by_api_key="hashed-token-1",
+        action="updated",
+        table_name=LitellmTableNames.KEY_TABLE_NAME,
+        object_id="key-789",
+        updated_values=updated_values,
+        before_value=None,
+    )
+
+
+async def _send_audit_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: object,
+    callbacks: list[str | CustomLogger],
+    audit_logs: list[LiteLLM_AuditLogs],
+) -> None:
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(litellm, "audit_log_callbacks", callbacks)
+    reset_audit_log_callback_cache()
+    for audit_log in audit_logs:
+        await _dispatch_audit_log_to_callbacks(audit_log)
+    await drain_audit_tasks()
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_prints_each_event_as_one_flushed_json_line(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    stdout = _FlushedStdout()
+    updated_values = json.dumps({"team_alias": "\u00e9quipe\nzwei"})
+
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
+
+    assert stdout.flushed.endswith("\n") and stdout.flushed.count("\n") == 1
+    assert json.loads(stdout.flushed) == {
+        "id": "audit-1",
+        "updated_at": "2026-03-09T12:00:00+00:00",
+        "changed_by": "user-123",
+        "changed_by_api_key": "hashed-token-1",
+        "action": "updated",
+        "table_name": "LiteLLM_VerificationToken",
+        "object_id": "key-789",
+        "before_value": None,
+        "updated_values": updated_values,
+    }
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_prints_events_in_dispatch_order(monkeypatch: pytest.MonkeyPatch):
+    second_write_started = threading.Event()
+    second_write_overlapped_first: list[bool] = []
+
+    class _SlowFirstWriteStdout(_FlushedStdout):
+        writes = 0
+
+        def write(self, text: str) -> int:
+            self.writes += 1
+            if self.writes == 1:
+                second_write_overlapped_first.append(second_write_started.wait(timeout=0.5))
+            if self.writes == 2:
+                second_write_started.set()
+            return super().write(text)
+
+    stdout = _SlowFirstWriteStdout()
+    audit_ids = [f"audit-{index}" for index in range(50)]
+
+    await _send_audit_logs(
+        monkeypatch, stdout, ["stdout"], [_stdout_audit_log(audit_id, None) for audit_id in audit_ids]
+    )
+
+    assert second_write_overlapped_first == [False]
+    assert [json.loads(line)["id"] for line in stdout.flushed.splitlines()] == audit_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stdout_kind", ("working", "broken"))
+async def test_stdout_audit_callback_composes_with_another_sink(
+    monkeypatch: pytest.MonkeyPatch, stdout_kind: str
+):
+    stdout = _FlushedStdout() if stdout_kind == "working" else _BrokenStdout()
+    sibling = _RecordingAuditLogger()
+
+    await _send_audit_logs(monkeypatch, stdout, ["stdout", sibling], [_stdout_audit_log("audit-1", None)])
+
+    assert [payload["id"] for payload in sibling.received] == ["audit-1"]
+    if isinstance(stdout, _FlushedStdout):
+        assert json.loads(stdout.flushed)["id"] == "audit-1"
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_keeps_the_event_loop_running_while_stdout_is_stuck(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    entered = threading.Event()
+    release = threading.Event()
+    released_while_writing: list[bool] = []
+
+    class _StuckStdout(_FlushedStdout):
+        def write(self, text: str) -> int:
+            entered.set()
+            released_while_writing.append(release.wait(timeout=5))
+            return super().write(text)
+
+    stdout = _StuckStdout()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(litellm, "audit_log_callbacks", ["stdout"])
+    reset_audit_log_callback_cache()
+
+    await _dispatch_audit_log_to_callbacks(_stdout_audit_log("audit-1", None))
+    assert await asyncio.to_thread(entered.wait, 5)
+    release.set()
+    await drain_audit_tasks()
+
+    assert released_while_writing == [True]
+    assert json.loads(stdout.flushed)["id"] == "audit-1"

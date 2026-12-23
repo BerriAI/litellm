@@ -417,6 +417,29 @@ async def test_proxy_config_reports_and_drops_an_unknown_audit_log_callback_name
     assert all("s3_v2" in error for error in errors)
 
 
+@pytest.mark.asyncio
+async def test_proxy_config_accepts_stdout_for_audit_log_callbacks_and_a_reload_with_an_empty_list_removes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "audit_log_callbacks", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    config_file: Final = tmp_path / "callbacks.yaml"
+    config_file.write_text("model_list: []\nlitellm_settings:\n  audit_log_callbacks: [stdout, s3_v2]\n")
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert litellm.audit_log_callbacks == ["stdout", "s3_v2"]
+    assert not [record for record in caplog.records if "audit_log_callbacks" in record.getMessage()]
+
+    config_file.write_text("model_list: []\nlitellm_settings:\n  audit_log_callbacks: []\n")
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert litellm.audit_log_callbacks == []
+
+
 # ---------------------------------------------------------------------------
 # _is_remote_module_url
 # ---------------------------------------------------------------------------
