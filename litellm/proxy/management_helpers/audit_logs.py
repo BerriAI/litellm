@@ -112,10 +112,14 @@ _STDOUT_AUDIT_LOG_WRITER: Final = _StdoutAuditLogWriter()
 
 
 def _redact_json_string(value: str, depth: int) -> str:
+    if not value.lstrip().startswith(("{", "[")):
+        return value
     try:
         decoded: Final[JsonValue] = json.loads(value)
     except json.JSONDecodeError:
         return value
+    except (ValueError, RecursionError):
+        return REDACTED
     return json.dumps(_redact_json_values(decoded, depth)) if isinstance(decoded, dict | list) else value
 
 

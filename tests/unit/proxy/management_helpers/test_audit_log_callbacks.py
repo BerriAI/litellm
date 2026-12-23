@@ -720,6 +720,32 @@ async def test_stdout_audit_callback_redacts_values_nested_past_the_depth_limit(
 
 
 @pytest.mark.asyncio
+async def test_stdout_audit_callback_prints_digit_only_strings_inside_json_metadata(monkeypatch: pytest.MonkeyPatch):
+    stdout = _FlushedStdout()
+    metadata = json.dumps({"note": "1" * 5000, "db_password": "p-digits"})
+    updated_values = json.dumps({"team_id": "team-1", "metadata": metadata})
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
+
+    printed = json.loads(json.loads(json.loads(stdout.flushed)["updated_values"])["metadata"])
+    assert printed == {"note": "1" * 5000, "db_password": "REDACTED"}
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    ['{"limit": ' + "1" * 5000 + ', "password": "p-undecodable"}', "[" * 100_000 + '{"password": "p-undecodable"}' + "]" * 100_000],
+    ids=["int_over_max_str_digits", "nesting_over_recursion_limit"],
+)
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_redacts_json_metadata_it_cannot_decode(monkeypatch: pytest.MonkeyPatch, metadata: str):
+    stdout = _FlushedStdout()
+    updated_values = json.dumps({"team_id": "team-1", "metadata": metadata})
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
+
+    assert "p-undecodable" not in stdout.flushed
+    assert json.loads(json.loads(stdout.flushed)["updated_values"]) == {"team_id": "team-1", "metadata": "REDACTED"}
+
+
+@pytest.mark.asyncio
 async def test_stdout_audit_callback_drops_lines_once_the_queue_is_full(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
