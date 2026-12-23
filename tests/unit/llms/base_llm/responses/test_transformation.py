@@ -2528,6 +2528,69 @@ async def test_responses_fallback_failure_and_success_logs_sum_to_the_provider_b
     )
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _ProxyRows:
+    success: tuple[StandardLoggingPayload, ...]
+    failure: float | None
+
+
+async def _proxy_rows_of_a_cut_chain(
+    bill: _ProviderBill,
+    cut_models: frozenset[str],
+    groups: Mapping[str, str],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> _ProxyRows:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    spend_rows: Final = _SuccessPayloads()
+    for registered_callbacks in _REGISTERED_CALLBACK_LISTS:
+        monkeypatch.setattr(litellm, registered_callbacks, [])
+    monkeypatch.setattr(litellm, "callbacks", [spend_rows])
+    respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=_provider_billed_cuts(bill, cut_models))
+    router: Final = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": model, "api_key": "<API_KEY>"}}
+            for name, model in groups.items()
+        ],
+        fallbacks=[{"primary": [name for name in groups if name != "primary"]}],
+    )
+    request_logging: Final = _request_logging(shares_logging=True)
+    try:
+        stream: Final = await router.aresponses(model="primary", input=_MCP_PROMPT, stream=True, **request_logging)
+        _ = [event async for event in stream]
+        await asyncio.wait_for(spend_rows.logged.wait(), timeout=10)
+    except litellm.InternalServerError:
+        pass
+    finally:
+        router.retire()
+    return _ProxyRows(spend_rows.payloads, _proxy_failure_row(request_logging))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cut_models", "groups", "answered"),
+    [
+        pytest.param(_ONE_CUT, _OPENAI_FALLBACK, True, id="fallback_answers"),
+        pytest.param(_TWO_CUTS, _OPENAI_CHAIN, True, id="chain_answers"),
+        pytest.param(_ONE_CUT | {"fallback-model"}, _OPENAI_FALLBACK, False, id="fallback_dead"),
+        pytest.param(_TWO_CUTS | {"fallback-model"}, _OPENAI_CHAIN, False, id="every_fallback_dead"),
+    ],
+)
+async def test_responses_fallback_proxy_failure_row_bills_each_cut_once_whether_or_not_a_success_log_billed_it(
+    cut_models: frozenset[str],
+    groups: Mapping[str, str],
+    answered: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bill: Final = _ProviderBill()
+    rows: Final = await _proxy_rows_of_a_cut_chain(bill, cut_models, groups, respx_mock, monkeypatch)
+
+    assert len(rows.success) == int(answered)
+    assert sum(row["response_cost"] for row in rows.success) + (rows.failure or 0.0) == pytest.approx(bill.cost)
+
+
 def _usage_with_details(tokens: tuple[int, int], details: Mapping[str, object]) -> Mapping[str, object]:
     return {"input_tokens": tokens[0], "output_tokens": tokens[1], "total_tokens": sum(tokens), **details}
 

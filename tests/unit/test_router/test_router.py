@@ -2989,6 +2989,11 @@ async def test_continued_stream_sharing_the_proxy_logging_object_bills_the_cut_t
     assert recorder.successes[-1]["response_cost"] == pytest.approx(
         failure["response_cost"] + backup_prompt_cost + backup_completion_cost
     )
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    assert _failure_fields_to_lift({"litellm_logging_obj": shared_logging}).get("response_cost") is None, (
+        "a proxy failure row written after the success log billed the cut must not bill it again"
+    )
 
 
 _AGENTIC_FIRST_CALL_USAGE: Final = {"prompt_tokens": 50, "completion_tokens": 7, "total_tokens": 57}

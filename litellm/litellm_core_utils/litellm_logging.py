@@ -1851,6 +1851,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_failure_logged_by: frozenset[int | str] = frozenset()
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_billed_by_continuation: tuple[ServedRound, ...] = ()
+        self._continued_spend_billed_on_success: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
         self._failure_logged_cost_owed_on_success: float = 0.0
         self._continued_cuts: _ContinuedCuts | None = None
@@ -4404,6 +4405,10 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["continued_partial_cost"] = sum((cut.spend[1] for cut in cuts), 0.0)
 
     @property
+    def continued_spend_billed_on_success(self) -> bool:
+        return self._continued_spend_billed_on_success
+
+    @property
     def recorded_cuts(self) -> tuple[CarriedSpend, ...]:
         recorded: Final = self.model_call_details.get("continued_cuts")
         items: Final = _RECORDED_ITEMS.validate_python(recorded) if isinstance(recorded, tuple) else ()
@@ -4429,6 +4434,8 @@ class Logging(LiteLLMLoggingBaseClass):
         if not isinstance(own_cost, (int, float)):
             return _BilledUsage(combined_usage, continued_cuts)
         self.model_call_details["response_cost"] = own_cost + partial_cost
+        self._continued_spend_billed_on_success = True
+        self.settle_attempts_billed_by_continuation()
         if continued_cuts is None:
             self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(partial_cost)
         if self.cost_breakdown is not None and (continued_cuts is None or partial_cost):

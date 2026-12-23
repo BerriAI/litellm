@@ -18461,30 +18461,46 @@ async def test_a_recovered_attempt_bills_a_failed_agentic_follow_up_but_not_a_fa
 _CUT_SPEND: Final = (Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6), 0.00002)
 
 
+_BilledRow: TypeAlias = tuple[float, CostBreakdown | None, int, int, int]
+
+
 class _BillingRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.rows = []
+        self.rows: tuple[_BilledRow, ...] = ()
 
-    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        row: Final = kwargs["standard_logging_object"]
-        self.rows.append(
+    def log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
+        row: Final = cast(StandardLoggingPayload, kwargs["standard_logging_object"])
+        self.rows = (
+            *self.rows,
             (
                 row["response_cost"],
                 row["cost_breakdown"],
                 row["prompt_tokens"],
                 row["completion_tokens"],
                 row["total_tokens"],
-            )
+            ),
         )
 
-    def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    def log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime.datetime,
+        end_time: datetime.datetime,
+    ) -> None:
         return None
 
 
 def _rows_after_an_owed_failed_attempt(
     record_cut: Callable[[LitellmLogging, CustomLogger], None],
-) -> tuple[list, list]:
+) -> tuple[tuple[_BilledRow, ...], tuple[_BilledRow, ...]]:
     saw_cut: Final = _BillingRecorder()
     missed_cut: Final = _BillingRecorder()
     logging_obj: Final = LitellmLogging(
@@ -18527,7 +18543,8 @@ def test_success_row_of_a_logger_that_saw_the_cut_still_bills_the_failed_attempt
     assert uncut_cost > _FAILED_ATTEMPT[1]
     assert saw_rows == uncut_rows
     assert missed_cost == pytest.approx(uncut_cost + _CUT_SPEND[1])
-    assert missed_breakdown["additional_costs"]["mid_stream_partial_cost"] == _CUT_SPEND[1]
+    assert missed_breakdown is not None
+    assert missed_breakdown.get("additional_costs", {}).get("mid_stream_partial_cost") == _CUT_SPEND[1]
     assert (missed_prompt, missed_completion) == (
         uncut_prompt + _CUT_SPEND[0].prompt_tokens,
         uncut_completion + _CUT_SPEND[0].completion_tokens,
