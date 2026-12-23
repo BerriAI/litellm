@@ -6657,10 +6657,6 @@ class ProxyConfig:
 
         config = self._config_with_resolved_settings(config)
 
-        ## PRINT YAML FOR CONFIRMING IT WORKS
-        printed_yaml: Final = copy.deepcopy(config)
-        printed_yaml.pop("environment_variables", None)
-
         # Secret manager reads and the rest of config load make outbound TLS calls before enforce_fips_mode runs
         if fips_build():
             exclude_rsa_key_exchange_and_chacha20(True)
@@ -8022,10 +8018,11 @@ class ProxyConfig:
                 len(kept_config_ids),
             )
 
+        still_desired_ids: Final = frozenset(combined_id_list) | kept_config_ids
         for model_id in router_model_ids:
-            if model_id not in combined_id_list and model_id not in kept_config_ids:
+            if model_id not in still_desired_ids:
                 llm_router.apply(ChangeSet(delete=[model_id]))
-        return frozenset(combined_id_list) | kept_config_ids
+        return still_desired_ids
 
     def _resolve_db_litellm_param(self, key: str, value: object) -> object:
         if not isinstance(value, str):
