@@ -185,20 +185,21 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     _upsert_budget_and_membership,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     blocked_ai_tools,
+    blocked_ai_tools_change_admin_only,
     check_disable_global_guardrails_caller_permission,
     check_passthrough_routes_caller_permission,
     check_require_trace_id_caller_permission,
-    enforce_blocked_ai_tools_change_admin,
-    enforce_new_blocked_ai_tools_admin,
+    invalid_blocked_ai_tools,
     member_budget_patch,
     metadata_keeping_blocked_ai_tools,
+    new_blocked_ai_tools_admin_only,
+    refuse_blocked_ai_tools_failure,
     semantic_cache_metadata_changed,
     set_object_metadata_field,
     team_member_has_permission,
     update_metadata_fields,
     upsert_budget_and_membership,
     user_api_key_has_admin_view,
-    validate_blocked_ai_tools,
     validate_budget_duration,
     validate_rollover_budget_patch,
     validate_semantic_cache_metadata,
@@ -1950,10 +1951,12 @@ async def new_team(
             raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
         validate_semantic_cache_metadata(attribute_or_none(data, "metadata"))
-        enforce_new_blocked_ai_tools_admin(
-            user_api_key_dict, "team", data.blocked_ai_tools, attribute_or_none(data, "metadata")
+        refuse_blocked_ai_tools_failure(
+            new_blocked_ai_tools_admin_only(
+                user_api_key_dict, "team", data.blocked_ai_tools, attribute_or_none(data, "metadata")
+            )
+            or invalid_blocked_ai_tools(data.blocked_ai_tools, attribute_or_none(data, "metadata"))
         )
-        validate_blocked_ai_tools(data.blocked_ai_tools, attribute_or_none(data, "metadata"))
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
         )
@@ -2896,10 +2899,12 @@ async def update_team(
             requested_metadata, _existing_team_metadata
         ):
             validate_semantic_cache_metadata(requested_metadata, _existing_team_metadata)
-        enforce_blocked_ai_tools_change_admin(
-            user_api_key_dict, "team", requested_metadata, data.blocked_ai_tools, _existing_team_metadata
+        refuse_blocked_ai_tools_failure(
+            blocked_ai_tools_change_admin_only(
+                user_api_key_dict, "team", requested_metadata, data.blocked_ai_tools, _existing_team_metadata
+            )
+            or invalid_blocked_ai_tools(data.blocked_ai_tools, requested_metadata, _existing_team_metadata)
         )
-        validate_blocked_ai_tools(data.blocked_ai_tools, requested_metadata, _existing_team_metadata)
         validate_required_customer_headers_metadata(
             _TEAM_METADATA_ADAPTER.validate_python(getattr(data, "metadata", None) or {})
         )

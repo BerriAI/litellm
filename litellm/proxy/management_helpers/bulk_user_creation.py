@@ -43,9 +43,10 @@ from litellm.proxy.list_api.common import PROBLEM_TYPE_BASE, ManagementProblem
 from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.common_utils import (
-    enforce_new_blocked_ai_tools_admin,
+    invalid_blocked_ai_tools,
+    new_blocked_ai_tools_admin_only,
     opted_out_global_guardrails_denial,
-    validate_blocked_ai_tools,
+    refuse_blocked_ai_tools_failure,
     validate_budget_duration,
     with_blocked_ai_tools,
 )
@@ -236,8 +237,10 @@ def _row_error(item: BulkNewUserItem, user_api_key_dict: UserAPIKeyAuth) -> str 
         return config_denial
     try:
         enforce_user_semantic_cache_admin(user_api_key_dict, item.metadata, None)
-        enforce_new_blocked_ai_tools_admin(user_api_key_dict, "user", item.blocked_ai_tools, item.metadata)
-        validate_blocked_ai_tools(item.blocked_ai_tools, item.metadata)
+        refuse_blocked_ai_tools_failure(
+            new_blocked_ai_tools_admin_only(user_api_key_dict, "user", item.blocked_ai_tools, item.metadata)
+            or invalid_blocked_ai_tools(item.blocked_ai_tools, item.metadata)
+        )
         validate_budget_duration(item.budget_duration)
         check_permissions_caller_permission(data=item, user_api_key_dict=user_api_key_dict)
         if item.auto_create_key:

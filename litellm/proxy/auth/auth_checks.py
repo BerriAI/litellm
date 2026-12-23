@@ -3309,7 +3309,9 @@ async def get_user_object(
 
         if _response is None and user_id_upsert:
             from litellm.proxy.management_endpoints.common_utils import (
+                InvalidBlockedAiTools,
                 default_blocked_ai_tools,
+                raise_blocked_ai_tools_failure,
                 with_blocked_ai_tools,
             )
             from litellm.proxy.management_endpoints.internal_user_endpoints import (
@@ -3320,6 +3322,8 @@ async def get_user_object(
 
             default_params: Final = _default_internal_user_params()
             default_block: Final = default_blocked_ai_tools(default_params)
+            if isinstance(default_block, InvalidBlockedAiTools):
+                raise_blocked_ai_tools_failure(default_block)
             configured_defaults: Final = NewUserDefaults.model_validate(default_params)
             defaults: Final = (
                 configured_defaults.model_copy(

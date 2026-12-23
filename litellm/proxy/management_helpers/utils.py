@@ -58,8 +58,10 @@ from litellm.proxy.common_utils.timezone_utils import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.management_endpoints.common_utils import (
+    InvalidBlockedAiTools,
     configured_default_internal_user_params,
     default_blocked_ai_tools,
+    raise_blocked_ai_tools_failure,
     with_blocked_ai_tools,
 )
 from litellm.proxy.utils import PrismaClient, jsonify_object
@@ -326,6 +328,8 @@ def get_new_internal_user_defaults(user_id: str, user_email: str | None = None) 
         if v is not None:
             non_null_dict[k] = v
     default_block: Final = default_blocked_ai_tools(configured_default_internal_user_params())
+    if isinstance(default_block, InvalidBlockedAiTools):
+        raise_blocked_ai_tools_failure(default_block)
     return {
         **non_null_dict,
         **(

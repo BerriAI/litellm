@@ -1,11 +1,13 @@
 import json
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Optional, Union
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Optional, TypeAlias, Union
 
 from fastapi import HTTPException, status
 from pydantic import BaseModel, TypeAdapter, ValidationError
+from typing_extensions import assert_never
 
 
 # Defined above the `litellm.proxy.*` imports so the name is bound even when
@@ -134,6 +136,38 @@ def validate_semantic_cache_metadata(metadata: object, stored: object = None) ->
         )
 
 
+@dataclass(frozen=True, slots=True)
+class InvalidBlockedAiTools:
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedAiToolsAdminOnly:
+    verb: Literal["set", "change"]
+    owner: Literal["user", "team"]
+
+
+BlockedAiToolsFailure: TypeAlias = InvalidBlockedAiTools | BlockedAiToolsAdminOnly
+
+
+def raise_blocked_ai_tools_failure(failure: BlockedAiToolsFailure) -> NoReturn:
+    match failure:
+        case InvalidBlockedAiTools(message=message):
+            raise HTTPException(status_code=400, detail={"error": message})
+        case BlockedAiToolsAdminOnly(verb=verb, owner=owner):
+            raise HTTPException(
+                status_code=403,
+                detail={"error": f"Only proxy admins can {verb} blocked_ai_tools on a {owner}."},
+            )
+        case _:
+            assert_never(failure)
+
+
+def refuse_blocked_ai_tools_failure(failure: BlockedAiToolsFailure | None) -> None:
+    if failure is not None:
+        raise_blocked_ai_tools_failure(failure)
+
+
 def _blocked_ai_tools_error(value: object) -> str | None:
     if value is None:
         return None
@@ -150,17 +184,16 @@ def _blocked_ai_tools_error(value: object) -> str | None:
     )
 
 
-def validate_blocked_ai_tools(
+def invalid_blocked_ai_tools(
     requested: Sequence[str] | None, metadata: object, stored_metadata: object = None
-) -> None:
+) -> InvalidBlockedAiTools | None:
     sent: Final = _metadata_block(metadata)
     errors: Final = (
         _blocked_ai_tools_error(requested),
         None if sent == _metadata_block(stored_metadata) else _blocked_ai_tools_error(sent),
     )
     error: Final = next((message for message in errors if message is not None), None)
-    if error is not None:
-        raise HTTPException(status_code=400, detail={"error": error})
+    return None if error is None else InvalidBlockedAiTools(error)
 
 
 def _metadata_block(metadata: object) -> object:
@@ -168,21 +201,26 @@ def _metadata_block(metadata: object) -> object:
     return fields.get(BLOCKED_AI_TOOLS_METADATA_KEY) if fields is not None else None
 
 
+def metadata_sends_blocked_ai_tools(metadata: object) -> bool:
+    fields: Final = as_str_mapping(metadata)
+    return fields is not None and BLOCKED_AI_TOOLS_METADATA_KEY in fields
+
+
 def configured_default_internal_user_params() -> Mapping[str, object]:
     return _DEFAULT_INTERNAL_USER_PARAMS.validate_python(litellm.default_internal_user_params or {})
 
 
-def default_blocked_ai_tools(default_params: Mapping[str, object]) -> tuple[str, ...]:
+def default_blocked_ai_tools(default_params: Mapping[str, object]) -> tuple[str, ...] | InvalidBlockedAiTools:
     configured: Final = default_params.get(BLOCKED_AI_TOOLS_METADATA_KEY)
     error: Final = _blocked_ai_tools_error(configured)
     if error is not None:
-        raise HTTPException(status_code=400, detail={"error": f"default_internal_user_params.{error}"})
+        return InvalidBlockedAiTools(f"default_internal_user_params.{error}")
     return tuple(_AI_TOOL_IDS.validate_python(configured)) if configured is not None else ()
 
 
 def blocked_ai_tools_or_default(
     requested: Sequence[str] | None, metadata: object, default_params: Mapping[str, object]
-) -> tuple[str, ...]:
+) -> tuple[str, ...] | InvalidBlockedAiTools:
     return tuple(requested or ()) or blocked_ai_tools(metadata) or default_blocked_ai_tools(default_params)
 
 
@@ -204,34 +242,27 @@ def metadata_keeping_blocked_ai_tools(
     return with_blocked_ai_tools(sent_metadata, stored_block)
 
 
-def _blocked_ai_tools_admin_only(verb: Literal["set", "change"], owner: Literal["user", "team"]) -> HTTPException:
-    return HTTPException(
-        status_code=403,
-        detail={"error": f"Only proxy admins can {verb} blocked_ai_tools on a {owner}."},
-    )
-
-
-def enforce_new_blocked_ai_tools_admin(
+def new_blocked_ai_tools_admin_only(
     caller: UserAPIKeyAuth, owner: Literal["user", "team"], requested: Sequence[str] | None, metadata: object
-) -> None:
+) -> BlockedAiToolsAdminOnly | None:
     if caller.user_role == LitellmUserRoles.PROXY_ADMIN or not (requested or blocked_ai_tools(metadata)):
-        return
-    raise _blocked_ai_tools_admin_only("set", owner)
+        return None
+    return BlockedAiToolsAdminOnly("set", owner)
 
 
-def enforce_blocked_ai_tools_change_admin(
+def blocked_ai_tools_change_admin_only(
     caller: UserAPIKeyAuth,
     owner: Literal["user", "team"],
     sent_metadata: object,
     requested: Sequence[str] | None,
     stored_metadata: object,
-) -> None:
+) -> BlockedAiToolsAdminOnly | None:
     written: Final = blocked_ai_tools(metadata_keeping_blocked_ai_tools(sent_metadata, requested, stored_metadata))
     if caller.user_role == LitellmUserRoles.PROXY_ADMIN or frozenset(written) == frozenset(
         blocked_ai_tools(stored_metadata)
     ):
-        return
-    raise _blocked_ai_tools_admin_only("change", owner)
+        return None
+    return BlockedAiToolsAdminOnly("change", owner)
 
 
 def validate_rollover_budget_patch(

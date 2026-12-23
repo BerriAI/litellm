@@ -6,6 +6,7 @@ Python host into the core and back."""
 
 import hashlib
 import json
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
@@ -49,8 +50,8 @@ JWKS_URL: Final = "https://idp.invalid/keys"
 SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 YEAR_2100: Final = 4102444800
 MAPPED_KEY: Final = "sk-team-a-key-0123456789abcdef"
-ADMIN_KEY: Final = "sk-admin-key-0123456789abcdef"
-MASTER_KEY: Final = "sk-profile-master-key-0123456789"
+ADMIN_KEY: Final = "sk-" + secrets.token_hex(16)
+MASTER_KEY: Final = "sk-" + secrets.token_hex(16)
 MAPPED_CLIENT: Final = "client-team-a"
 SOLVER: Final = "/v1/solver/solution"
 COPILOT: Final[Mapping[str, str]] = MappingProxyType({"user-agent": "GitHubCopilotChat/0.30"})

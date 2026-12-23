@@ -97,7 +97,7 @@ async def test_sso_auto_creation_enforces_free_user_cap_through_new_user(
         lambda **kwargs: SimpleNamespace(litellm_usertable=table, tx=MagicMock(return_value=transaction)),
     )
     database: Final = PrismaClient(
-        database_url="postgresql://unused:unused@localhost/unused",
+        database_url="postgresql://localhost/unused",
         proxy_logging_obj=proxy_server.proxy_logging_obj,
     )
     monkeypatch.setattr(proxy_server, "prisma_client", database)
@@ -143,7 +143,7 @@ async def test_sso_sign_in_creates_the_user_with_the_default_blocked_ai_tools(mo
         proxy_server,
         "prisma_client",
         PrismaClient(
-            database_url="postgresql://unused:unused@localhost/unused",
+            database_url="postgresql://localhost/unused",
             proxy_logging_obj=proxy_server.proxy_logging_obj,
         ),
     )

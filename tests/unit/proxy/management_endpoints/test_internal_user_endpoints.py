@@ -6588,7 +6588,17 @@ async def test_bulk_update_all_users_rejects_a_password(_admin_prisma):
 
 
 @pytest.mark.asyncio
-async def test_bulk_update_all_users_rejects_blocked_ai_tools(_admin_prisma):
+@pytest.mark.parametrize(
+    "user_updates",
+    (
+        {"blocked_ai_tools": ["copilot"]},
+        {"metadata": {"region": "eu", "blocked_ai_tools": ["copilot"]}},
+        {"metadata": {"region": "eu", "blocked_ai_tools": []}},
+        {"metadata": {"region": "eu", "blocked_ai_tools": None}},
+    ),
+    ids=("field", "metadata-block", "metadata-empty", "metadata-null"),
+)
+async def test_bulk_update_all_users_rejects_blocked_ai_tools(_admin_prisma, user_updates: dict[str, object]):
     from litellm.proxy._types import UpdateUserRequestNoUserIDorEmail
     from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
@@ -6596,7 +6606,7 @@ async def test_bulk_update_all_users_rejects_blocked_ai_tools(_admin_prisma):
     with pytest.raises(HTTPException) as exc_info:
         await bulk_user_update(
             data=BulkUpdateUserRequest(
-                all_users=True, user_updates=UpdateUserRequestNoUserIDorEmail(blocked_ai_tools=["copilot"])
+                all_users=True, user_updates=UpdateUserRequestNoUserIDorEmail.model_validate(user_updates)
             ),
             user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
         )
@@ -6604,6 +6614,67 @@ async def test_bulk_update_all_users_rejects_blocked_ai_tools(_admin_prisma):
     assert exc_info.value.status_code == 400
     assert "blocked_ai_tools" in str(exc_info.value.detail)
     _admin_prisma.db.litellm_usertable.update_many.assert_not_called()
+
+
+def _last_metadata_written_for(update_many: AsyncMock, user_id: str) -> object:
+    metadata_writes: Final = (
+        call.kwargs for call in reversed(update_many.call_args_list) if "metadata" in call.kwargs["data"]
+    )
+    return json.loads(
+        next(
+            write["data"]["metadata"]
+            for write in metadata_writes
+            if write["where"] == {} or user_id in write["where"]["user_id"]["in"]
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_all_users_metadata_keeps_each_users_stored_tool_block(mocker: MockerFixture) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
+    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
+
+    saved_users: Final = (
+        LiteLLM_UserTable(user_id="user-blocked", metadata={"blocked_ai_tools": ["copilot"], "region": "us"}),
+        LiteLLM_UserTable(user_id="user-open", metadata={"region": "us"}),
+    )
+    update_many: Final = mocker.AsyncMock(return_value=1)
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=list(saved_users))
+    prisma_client.tx = lambda: _transaction_over(
+        SimpleNamespace(
+            litellm_usertable=SimpleNamespace(
+                find_many=mocker.AsyncMock(return_value=list(saved_users)), update_many=update_many
+            )
+        )
+    )
+    mocker.patch(  # test-quality-ok: substitute the database dependency
+        "litellm.proxy.proxy_server.prisma_client",
+        prisma_client,
+    )
+    mocker.patch(  # test-quality-ok: real isolated cache
+        "litellm.proxy.proxy_server.user_api_key_cache",
+        UserApiKeyCache(),
+    )
+    mocker.patch(  # test-quality-ok: keep the Redis publication boundary offline
+        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
+        new_callable=mocker.AsyncMock,
+    )
+
+    response: Final = await bulk_user_update(
+        data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": {"region": "eu"}}),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
+        litellm_changed_by=None,
+    )
+
+    stored_metadata: Final = {user.user_id: _last_metadata_written_for(update_many, user.user_id) for user in saved_users}
+    assert stored_metadata == {
+        "user-blocked": {"region": "eu", "blocked_ai_tools": ["copilot"]},
+        "user-open": {"region": "eu"},
+    }
+    assert {
+        result.user_id: (result.updated_user or {}).get("metadata") for result in response.results
+    } == stored_metadata
 
 
 def _hibp_client_with_handler(handler) -> AsyncHTTPHandler:

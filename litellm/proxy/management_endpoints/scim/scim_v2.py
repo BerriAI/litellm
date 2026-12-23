@@ -66,7 +66,11 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_headers,
 )
 from litellm.proxy.litellm_pre_call_utils import sanitize_for_log
-from litellm.proxy.management_endpoints.common_utils import validate_blocked_ai_tools, with_blocked_ai_tools
+from litellm.proxy.management_endpoints.common_utils import (
+    invalid_blocked_ai_tools,
+    refuse_blocked_ai_tools_failure,
+    with_blocked_ai_tools,
+)
 from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
 from litellm.proxy.management_endpoints.scim.scim_errors import ScimError, ScimRoute, scim_detail_of
 from litellm.proxy.management_endpoints.scim.scim_transformations import (
@@ -2692,7 +2696,7 @@ def _apply_patch_ops(
         if enterprise_updates
         else {**metadata, "scim_metadata": scim_metadata}
     )
-    validate_blocked_ai_tools(None, final_metadata, stored_metadata)
+    refuse_blocked_ai_tools_failure(invalid_blocked_ai_tools(None, final_metadata, stored_metadata))
     update_data["metadata"] = final_metadata
     return update_data, final_teams
 
@@ -3239,9 +3243,13 @@ def _group_patch_attribute_values(op: SCIMPatchOperation) -> tuple[tuple[str, ob
 
 def _validate_sent_blocked_ai_tools(operations: Sequence[SCIMPatchOperation]) -> None:
     written_ops: Final = (op for op in operations if op.op != "remove")
-    for attribute, value in chain.from_iterable(map(_group_patch_attribute_values, written_ops)):
-        if attribute == BLOCKED_AI_TOOLS_METADATA_KEY:
-            validate_blocked_ai_tools(None, {BLOCKED_AI_TOOLS_METADATA_KEY: value})
+    sent_blocks: Final = (
+        value
+        for attribute, value in chain.from_iterable(map(_group_patch_attribute_values, written_ops))
+        if attribute == BLOCKED_AI_TOOLS_METADATA_KEY
+    )
+    failures: Final = (invalid_blocked_ai_tools(None, {BLOCKED_AI_TOOLS_METADATA_KEY: value}) for value in sent_blocks)
+    refuse_blocked_ai_tools_failure(next((failure for failure in failures if failure is not None), None))
 
 
 def _sets_member_roster(op: SCIMPatchOperation) -> bool:
