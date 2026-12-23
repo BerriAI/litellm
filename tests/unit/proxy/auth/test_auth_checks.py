@@ -1771,6 +1771,38 @@ async def test_can_key_call_model_ignores_a_proxy_wide_alias_the_team_alias_over
     assert denial[0] == ProxyErrorTypes.key_model_access_denied
 
 
+@pytest.mark.parametrize(
+    ("model_group_alias", "model_alias_map"),
+    [({_TEAM_ALIAS: _TEAM_ALIAS_TARGET}, {}), ({}, {_TEAM_ALIAS: _TEAM_ALIAS_TARGET})],
+    ids=["router-alias", "global-alias"],
+)
+@pytest.mark.asyncio
+async def test_can_key_call_model_checks_the_proxy_wide_alias_a_deleted_team_alias_falls_back_to(
+    monkeypatch: pytest.MonkeyPatch, model_group_alias: dict[str, str], model_alias_map: dict[str, str]
+):
+    from litellm.proxy.auth.auth_checks import can_key_call_model
+
+    monkeypatch.setattr(litellm, "model_alias_map", model_alias_map)
+    router: Final = _team_alias_router(model_group_alias=model_group_alias)
+
+    assert (
+        await can_key_call_model(
+            model=_TEAM_ALIAS,
+            llm_model_list=None,
+            valid_token=_team_key(models=[_TEAM_ALIAS_TARGET], team_alias_target="model_name_team-1_deleted"),
+            llm_router=router,
+        )
+        is True
+    )
+    with pytest.raises(ProxyException):
+        await can_key_call_model(
+            model=_TEAM_ALIAS,
+            llm_model_list=None,
+            valid_token=_team_key(models=["model-x"], team_alias_target="model_name_team-1_deleted"),
+            llm_router=router,
+        )
+
+
 @pytest.mark.parametrize(("group_models", "allowed"), [([_TEAM_ALIAS_TARGET], True), (["model-y"], False)])
 @pytest.mark.asyncio
 async def test_can_key_call_model_access_group_fallback_bounds_a_team_alias(group_models: list[str], allowed: bool):

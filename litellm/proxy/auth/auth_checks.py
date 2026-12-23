@@ -5254,17 +5254,16 @@ def _can_object_call_model(
     after_team_alias: Final = (
         model if resolved_target or not team_model_aliases else team_model_aliases.get(model, model)
     )
+    team_aliases_in_scope: Final = None if resolved_target else team_model_aliases
+    live_team_alias_target: Final = (
+        _live_team_alias_target(model, team_aliases_in_scope, team_id, llm_router) if team_aliases_in_scope else model
+    )
     global_or_router_alias_target: Final = (
         _global_or_router_alias_target(model, llm_router, include_global_aliases=not resolved_target)
-        if after_team_alias == model
+        if live_team_alias_target == model
         else None
     )
-    team_aliases_in_scope: Final = None if resolved_target else team_model_aliases
-    team_alias_target: Final = (
-        _live_team_alias_target(model, team_aliases_in_scope, team_id, llm_router)
-        if team_aliases_in_scope and not team_aliases_grant_access
-        else model
-    )
+    team_alias_target: Final = model if team_aliases_grant_access else live_team_alias_target
     team_alias_target_names: Final = (
         ()
         if team_alias_target == model
