@@ -541,30 +541,25 @@ def _is_tool_output_item(item: object) -> bool:
 
 
 def _unmatched_tool_output_indices(data: Mapping[str, object], input_data: "ResponseInputParam") -> frozenset[int]:
-    """Input indices of the tool outputs the bridge hands to the model as user turns. A stored follow-up's calls
-    are not in the request, so only its outputs with no call id count."""
+    """Input indices of the tool outputs the bridge may hand to the model as user turns. A stored follow-up's calls
+    are not in the request, so every one of its outputs counts."""
     output_indices: Final = tuple(index for index, item in enumerate(input_data) if _is_tool_output_item(item))
-    if not output_indices:
-        return frozenset()
+    if not output_indices or data.get("previous_response_id"):
+        return frozenset(output_indices)
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
         input=input_data,
         responses_api_request=dict(data),
         replay_reasoning=True,
         replay_tool_search=True,
     )
-    rows: Final = tuple(
-        (message, message is not after)
+    unpaired: Final = tuple(
+        message is not after
         for message, after in zip(messages, with_unpaired_tool_outputs_as_user_turns(messages), strict=True)
         if stream_item_field(message, "role") == "tool"
     )
-    if len(rows) != len(output_indices):
+    if len(unpaired) != len(output_indices):
         return frozenset(output_indices)
-    stored_follow_up: Final = bool(data.get("previous_response_id"))
-    return frozenset(
-        index
-        for index, (message, unpaired) in zip(output_indices, rows, strict=True)
-        if (not stream_item_field(message, "tool_call_id") if stored_follow_up else unpaired)
-    )
+    return frozenset(index for index, is_unpaired in zip(output_indices, unpaired, strict=True) if is_unpaired)
 
 
 def _whole_output_text(output: object) -> str:

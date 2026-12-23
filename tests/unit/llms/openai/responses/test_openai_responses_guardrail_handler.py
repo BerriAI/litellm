@@ -666,16 +666,22 @@ class TestUnmatchedToolOutputsReachTextsGuardrails:
         assert result["input"] == [_unmatched_output({"code": "fine"})]
 
     @pytest.mark.asyncio
-    async def test_stored_follow_up_scans_only_the_output_with_no_call_id(self) -> None:
+    async def test_stored_follow_up_scans_every_output_since_the_request_cannot_show_which_answer_the_stored_call(
+        self,
+    ) -> None:
         guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
 
-        await _masked(
-            [_unmatched_output("stored answer", "call_in_the_stored_turn"), _unmatched_output("SECRET")],
+        result: Final = await _masked(
+            [_unmatched_output("STALE", "call_from_an_earlier_turn"), _unmatched_output("SECRET")],
             guardrail,
             previous_response_id="resp_1",
         )
 
-        assert guardrail.seen_texts == [["SECRET"]]
+        assert guardrail.seen_texts == [["STALE", "SECRET"]]
+        assert result["input"] == [
+            _unmatched_output("STALE [GUARDRAILED]", "call_from_an_earlier_turn"),
+            _unmatched_output("SECRET [GUARDRAILED]"),
+        ]
 
     @pytest.mark.asyncio
     async def test_a_role_on_the_output_does_not_hide_it_when_system_messages_are_skipped(self) -> None:
