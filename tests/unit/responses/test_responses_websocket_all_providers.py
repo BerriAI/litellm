@@ -4116,14 +4116,21 @@ class TestWebSocketTurnAdmission:
         )
 
     @staticmethod
-    def _backend_event(kind: str, response_id: str, tokens: int = 0) -> str:
+    def _backend_event(kind: str, response_id: str | None, tokens: int = 0, stream_id: str | None = None) -> str:
         usage: Final = {"input_tokens": tokens, "output_tokens": tokens, "total_tokens": 2 * tokens}
-        return json.dumps({"type": kind, "response": {"id": response_id, "output": [], "usage": usage}})
+        return json.dumps(
+            {
+                "type": kind,
+                "response": {"output": [], "usage": usage} | ({} if response_id is None else {"id": response_id}),
+            }
+            | ({} if stream_id is None else {"stream_id": stream_id})
+        )
 
     @staticmethod
     async def _settled_turns(client_frames_and_backend_events: Sequence[tuple[str, str]]) -> list[tuple[str, int, int]]:
         """Replay ``("client", turn name or non-turn frame type)`` and ``("backend", event)`` steps in order and
-        return each quota settlement as ``(turn name, input tokens, output tokens)``."""
+        return each quota settlement as ``(turn name, input tokens, output tokens)``. A turn name ending in
+        ``@lane`` is sent with that ``stream_id``."""
         settled: Final[list[tuple[str, int, int]]] = []
 
         def settlement(turn: str):
@@ -4143,8 +4150,12 @@ class TestWebSocketTurnAdmission:
             if side == "backend":
                 await handler._record_backend_event(value)
             elif value.startswith("turn:"):
+                _, _, stream_id = value.partition("@")
                 handler._record_client_frame(
-                    json.dumps({"type": "response.create", "input": value}), quota_settlements=(settlement(value),)
+                    json.dumps(
+                        {"type": "response.create", "input": value} | ({"stream_id": stream_id} if stream_id else {})
+                    ),
+                    quota_settlements=(settlement(value),),
                 )
             else:
                 handler._record_client_frame(json.dumps({"type": value}))
@@ -4244,6 +4255,53 @@ class TestWebSocketTurnAdmission:
         )
 
         assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_a_queued_turn_still_takes_its_own_response_after_an_error_arrived_while_another_turn_ran(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:running"),
+                ("backend", self._backend_event("response.created", "resp_running")),
+                ("client", "turn:queued"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_queued")),
+                ("backend", self._backend_event("response.completed", "resp_queued", 7)),
+            )
+        )
+
+        assert settled == [("turn:queued", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_on_one_stream_lane_never_settles_a_turn_on_another_lane(self) -> None:
+        lane_c_error: Final = json.dumps(json.loads(self._SOCKET_ERROR) | {"stream_id": "c"})
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:large@a"),
+                ("client", "turn:small@b"),
+                ("client", "turn:invalid@c"),
+                ("backend", lane_c_error),
+                ("backend", self._backend_event("response.created", "resp_large", stream_id="a")),
+                ("backend", self._backend_event("response.created", "resp_small", stream_id="b")),
+                ("backend", self._backend_event("response.completed", "resp_small", 1, stream_id="b")),
+                ("backend", self._backend_event("response.completed", "resp_large", 90, stream_id="a")),
+            )
+        )
+
+        assert settled == [("turn:invalid@c", 0, 0), ("turn:small@b", 1, 1), ("turn:large@a", 90, 90)]
+
+    @pytest.mark.asyncio
+    async def test_a_response_event_with_no_id_goes_to_the_turn_and_not_to_a_frame_that_is_not_a_turn(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "not.a.turn"),
+                ("client", "turn:only"),
+                ("backend", self._backend_event("response.failed", None, 3)),
+            )
+        )
+
+        assert settled == [("turn:only", 3, 3)]
 
     @pytest.mark.asyncio
     async def test_an_invalid_turn_rejected_between_turns_gives_its_estimate_back(self) -> None:
