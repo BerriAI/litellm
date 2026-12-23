@@ -113,6 +113,24 @@ PROMPT_TOKENS_OF_A_SEEDED_ROW: Final = 10
 COMPLETION_TOKENS_OF_A_SEEDED_ROW: Final = 5
 JWT_KEY_ID: Final = "integration-team-spend-by-user"
 USER_HEADER: Final = "x-integration-internal-user"
+USER_HEADER_MAPPINGS: Final[list[JsonValue]] = [{"header_name": USER_HEADER, "litellm_user_role": "internal_user"}]
+SIGNED_IN_USER_HEADER: Final = "x-integration-signed-in-user"
+SIGNED_IN_TEAM_HEADER: Final = "x-integration-signed-in-team"
+CUSTOM_AUTH_WITHOUT_A_KEY: Final = f"""
+import os
+
+from fastapi import Request
+
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+
+
+async def user_api_key_auth(request: Request, api_key: str) -> UserAPIKeyAuth:
+    if api_key == os.environ["LITELLM_MASTER_KEY"]:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.PROXY_ADMIN)
+    return UserAPIKeyAuth(
+        user_id=request.headers.get("{SIGNED_IN_USER_HEADER}"), team_id=request.headers["{SIGNED_IN_TEAM_HEADER}"]
+    )
+"""
 REPORTED: Final = (
     "team_id",
     "user_id",
@@ -467,15 +485,74 @@ def test_jwt_spend_is_reported_under_each_jwt_user(gateway: Gateway, tmp_path: P
 
 
 @pytest.mark.shares_worker_state
+@pytest.mark.parametrize(
+    "user_header,sign_in",
+    [
+        pytest.param(SIGNED_IN_USER_HEADER, {"custom_auth": "keyless_custom_auth.user_api_key_auth"}, id="custom_auth"),
+        pytest.param(
+            USER_HEADER,
+            {"custom_auth": "keyless_custom_auth.user_api_key_auth", "user_header_mappings": USER_HEADER_MAPPINGS},
+            id="custom_auth_of_a_team_with_a_mapped_user",
+        ),
+        pytest.param(
+            SIGNED_IN_USER_HEADER,
+            {
+                "enable_oauth2_proxy_auth": True,
+                "trusted_proxy_ranges": ["127.0.0.1/32"],
+                "oauth2_config_mappings": {"user_id": SIGNED_IN_USER_HEADER, "team_id": SIGNED_IN_TEAM_HEADER},
+            },
+            id="trusted_header",
+        ),
+    ],
+)
+def test_spend_of_users_who_sign_in_without_a_key_is_reported_under_each_user(
+    gateway: Gateway, tmp_path: Path, user_header: str, sign_in: Mapping[str, JsonValue]
+) -> None:
+    (tmp_path / "keyless_custom_auth.py").write_text(CUSTOM_AUTH_WITHOUT_A_KEY)
+    shipped: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    path: Final = tmp_path / "keyless_team_spend_by_user.yaml"
+    path.write_text(yaml.safe_dump({**shipped, "general_settings": {**shipped["general_settings"], **sign_in}}))
+    with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
+        model: Final = _priced_model(scenario, wire.url)
+        team: Final = scenario.team(models=[model])
+        twice: Final = _member(scenario, team)
+        once: Final = _member(scenario, team)
+        logged_before_session_keys: Final = (
+            *_requests_of_teams("", {team: 1}),
+            *_requests_of_users("", {once.user: 1}),
+        )
+        today: Final = datetime.now(UTC).strftime("%Y-%m-%d")
+        with (
+            daily_rows(tuple(replace(row, date=today) for row in logged_before_session_keys)),
+            owned_proxy(gateway, tmp_path, {}, config=path) as candidate,
+        ):
+            for user in (twice.user, twice.user, once.user):
+                sent: httpx.Response = candidate.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": model, "messages": [{"role": "user", "content": _prompt()}]},
+                    key="signed-in-without-a-key",
+                    headers={user_header: user, SIGNED_IN_TEAM_HEADER: team},
+                )
+                assert sent.status_code == 200, sent.text
+            _rolled_up(team, 4)
+            _delete_spend_logs_once_logged(team, 3)
+            every: Final = _reported(_spend_by_user(gateway, (team,), *_around_today()))
+            own: Final = _reported(_spend_by_user(gateway, (team,), *_around_today(), key=once.key))
+    assert every == [
+        pytest.approx(_seeded(team, "", None, 1)),
+        pytest.approx(_served(team, twice, 2)),
+        pytest.approx(_served(team, once, 1)),
+    ]
+    assert own == [pytest.approx(_served(team, once, 1))]
+
+
+@pytest.mark.shares_worker_state
 def test_a_key_shared_by_header_mapped_users_is_split_between_them(gateway: Gateway, tmp_path: Path) -> None:
     shipped: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
-    mappings: Final = [{"header_name": USER_HEADER, "litellm_user_role": "internal_user"}]
     path: Final = tmp_path / "shared_key_team_spend_by_user.yaml"
-    path.write_text(
-        yaml.safe_dump(
-            {**shipped, "general_settings": {**shipped["general_settings"], "user_header_mappings": mappings}}
-        )
-    )
+    settings: Final = {**shipped["general_settings"], "user_header_mappings": USER_HEADER_MAPPINGS}
+    path.write_text(yaml.safe_dump({**shipped, "general_settings": settings}))
     with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
         model: Final = _priced_model(scenario, wire.url)
         team: Final = scenario.team(models=[model])

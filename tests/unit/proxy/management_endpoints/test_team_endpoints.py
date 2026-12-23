@@ -18412,6 +18412,33 @@ async def test_get_team_spend_by_user_splits_a_shared_key_without_changing_the_t
 
 
 @pytest.mark.asyncio
+async def test_get_team_spend_by_user_counts_every_failure_of_a_shared_key_also_used_outside_the_team(mock_db_client):
+    from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
+
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
+    one_failure = {"api_requests": 1, "failed_requests": 1}
+    _team_spend_by_user_database(
+        mock_db_client,
+        teams=[alpha],
+        key_spend=[{**_served_requests("team-alpha", "sk-shared", 2), "api_requests": 3, "failed_requests": 1}],
+        user_spend=[
+            {**_served_requests("alice", "sk-shared", 0), **one_failure},
+            _served_requests("bob", "sk-shared", 4),
+        ],
+        keys=[_team_spend_by_user_key("sk-shared", "olga")],
+    )
+
+    response = await get_team_spend_by_user(
+        user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
+    )
+
+    assert {row.user_id: row.failed_requests for row in response.results if row.failed_requests} == {"alice": 1}
+    assert sum(row.successful_requests for row in response.results) == 2
+    assert sum(row.api_requests for row in response.results) == 3
+
+
+@pytest.mark.asyncio
 async def test_get_team_spend_by_user_leaves_out_ptu_flat_cost_rows(mock_db_client):
     from litellm.constants import PTU_SENTINEL_API_KEY
     from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user

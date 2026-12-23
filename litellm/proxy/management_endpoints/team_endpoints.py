@@ -7941,7 +7941,7 @@ def _spend_beyond(limit: _SpendCounters, rows: Sequence[_SpendCounters]) -> _Spe
 
 
 def _has_usage(spend: _SpendCounters) -> bool:
-    return any((round(spend["spend"], 9), spend["prompt_tokens"], spend["completion_tokens"], spend["api_requests"]))
+    return {**spend, "spend": round(spend["spend"], 9)} != _NO_SPEND
 
 
 def _split_by_user(team_row: _KeySpendDbRow, user_rows: Sequence[_KeySpendDbRow], owner: str) -> tuple[_UserSpend, ...]:
