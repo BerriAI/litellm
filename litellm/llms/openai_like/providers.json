@@ -358,7 +358,10 @@
       "/v1/chat/completions",
       "/v1/responses",
       "/v1/messages"
-    ]
+    ],
+    "special_handling": {
+      "rejects_native_responses_websocket": true
+    }
   },
   "refuseless": {
     "base_url": "https://api.refuseless.com/v1",

@@ -464,6 +464,64 @@ class TestStreamedOutputItemRequiredFields:
         assert field not in sent.model_dump(exclude_none=True)["item"]
 
 
+class TestStreamedResponseSnapshotOutput:
+    def _client_view(self, response: Mapping[str, object], event_type: str) -> Mapping[str, object]:
+        import json
+        from unittest.mock import MagicMock
+
+        from litellm.utils import ProviderConfigManager
+
+        config: Final = ProviderConfigManager.get_provider_responses_api_config(provider="cysuo", model="glm-5.3")
+        assert config is not None
+        sent: Final = config.transform_streaming_response(
+            model="glm-5.3",
+            parsed_chunk={"type": event_type, "sequence_number": 0, "response": response},
+            logging_obj=MagicMock(),
+        )
+        return json.loads(sent.model_dump_json(exclude_none=True))
+
+    @pytest.mark.parametrize("event_type", ["response.created", "response.in_progress"])
+    def test_snapshot_without_output_reaches_the_client_with_an_empty_output_list(self, event_type: str):
+        seen = self._client_view(
+            {
+                "id": "resp_0217d5",
+                "object": "response",
+                "created_at": 1797000000,
+                "expire_at": 1797259200,
+                "model": "glm-5.3",
+                "status": "in_progress",
+                "store": False,
+            },
+            event_type,
+        )
+
+        assert seen["type"] == event_type
+        assert seen["response"]["output"] == []
+
+    def test_snapshot_keeps_the_output_the_provider_sent(self):
+        seen = self._client_view(
+            {
+                "id": "resp_0217d5",
+                "object": "response",
+                "created_at": 1797000000,
+                "model": "glm-5.3",
+                "status": "in_progress",
+                "output": [
+                    {
+                        "id": "msg-1",
+                        "type": "message",
+                        "status": "in_progress",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Hi", "annotations": []}],
+                    }
+                ],
+            },
+            "response.created",
+        )
+
+        assert [item["id"] for item in seen["response"]["output"]] == ["msg-1"]
+
+
 class TestResponsesWebSocketSession:
     async def test_a_cysuo_websocket_turn_is_served_by_litellm_without_opening_a_socket_to_cysuo(self):
         import json
@@ -492,3 +550,42 @@ class TestResponsesWebSocketSession:
 
         error_event: Final = json.loads(websocket.send_text.await_args.args[0])
         assert error_event["error"]["message"] == "blocked by guardrail"
+
+    async def test_an_empiriolabs_websocket_session_still_opens_a_socket_to_empiriolabs(self):
+        import asyncio
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+        from urllib.parse import urlparse
+
+        from websockets.asyncio.server import ServerConnection, serve
+
+        from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+        from litellm.utils import ProviderConfigManager
+
+        requested_path: Final = asyncio.get_running_loop().create_future()
+
+        async def _accept(connection: ServerConnection) -> None:
+            if connection.request is not None and not requested_path.done():
+                requested_path.set_result(connection.request.path)
+            await connection.close()
+
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        websocket.close = AsyncMock()
+        websocket.receive_text = AsyncMock(side_effect=ConnectionError("client left"))
+
+        async with serve(_accept, "127.0.0.1", 0) as server:
+            port: Final = next(iter(server.sockets)).getsockname()[1]
+            await BaseLLMHTTPHandler().async_responses_websocket(
+                model="deepseek-v4-flash",
+                websocket=websocket,
+                logging_obj=MagicMock(),
+                responses_api_provider_config=ProviderConfigManager.get_provider_responses_api_config(
+                    provider="empiriolabs", model="deepseek-v4-flash"
+                ),
+                api_base=f"http://127.0.0.1:{port}/v1",
+                api_key="sk-test",
+                custom_llm_provider="empiriolabs",
+                first_message=json.dumps({"type": "response.create", "input": "say hi"}),
+            )
+            assert urlparse(await asyncio.wait_for(requested_path, timeout=5)).path == "/v1/responses"

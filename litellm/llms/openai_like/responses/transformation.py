@@ -22,6 +22,9 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 _OUTPUT_ITEM_ADDED: Final = ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED.value
+_RESPONSE_SNAPSHOT_EVENTS: Final = frozenset(
+    (ResponsesAPIStreamEvents.RESPONSE_CREATED.value, ResponsesAPIStreamEvents.RESPONSE_IN_PROGRESS.value)
+)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -44,6 +47,16 @@ def _with_required_item_field(parsed_chunk: Mapping[str, object]) -> Mapping[str
     if required is None or required[0] in item:
         return parsed_chunk
     return {**parsed_chunk, "item": {**item, required[0]: required[1]}}
+
+
+def _with_response_output(parsed_chunk: Mapping[str, object]) -> Mapping[str, object]:
+    raw_response: Final = parsed_chunk.get("response")
+    if parsed_chunk.get("type") not in _RESPONSE_SNAPSHOT_EVENTS or not isinstance(raw_response, dict):
+        return parsed_chunk
+    response: Final = _JSON_OBJECT.validate_python(raw_response)
+    if response.get("output") is not None:
+        return parsed_chunk
+    return {**parsed_chunk, "response": {**response, "output": []}}
 
 
 class OpenAILikeResponsesConfig(OpenAIResponsesAPIConfig):
@@ -81,9 +94,6 @@ class OpenAILikeResponsesConfig(OpenAIResponsesAPIConfig):
             raise ValueError("api_base is required for openai_like provider")
         return join_api_base(api_base, "responses")
 
-    def supports_native_websocket(self) -> bool:
-        return False
-
     def transform_streaming_response(
         self,
         model: str,
@@ -92,6 +102,6 @@ class OpenAILikeResponsesConfig(OpenAIResponsesAPIConfig):
     ) -> ResponsesAPIStreamingResponse:
         return super().transform_streaming_response(  # pyright: ignore[reportUnknownMemberType]  # base takes an untyped dict
             model=model,
-            parsed_chunk=dict(_with_required_item_field(parsed_chunk)),
+            parsed_chunk=dict(_with_response_output(_with_required_item_field(parsed_chunk))),
             logging_obj=logging_obj,
         )
