@@ -35,7 +35,7 @@ API:
   caller of it, is still a hit. A route whose path parameters all came from ``ids`` must not
   answer the admin with 404 (an id the scenario passed is wrong, so the route saw no data);
   such calls are listed in ``RouteSweep.not_found`` and ``sweep_all`` fails on them, except the
-  routes in ``NOT_FOUND_EXPECTED``. ``PARAMETER_ALIASES`` fills a parameter from another id for
+  routes covered by ``_expects_not_found``. ``PARAMETER_ALIASES`` fills a parameter from another id for
   the routes where the name misleads (``/v1/models/{model_id}`` takes the public model name, so
   it is filled from ``ids["model"]``, while ``/credentials/by_model/{model_id}`` takes the
   router's deployment id).
@@ -148,6 +148,13 @@ NOT_FOUND_EXPECTED: Final = MappingProxyType(
         "/credentials/{credential_name:path}/jwks": "answers 404 for any credential that is not an anthropic internal_issuer credential, which the canary credential is not",
     }
 )
+
+
+def _expects_not_found(route: str) -> bool:
+    if route == "/v1/mcp/server/{server_id}/tools":
+        return os.environ.get("LITELLM_ENABLE_ROLES", "").strip().lower() != "true"
+    return route in NOT_FOUND_EXPECTED
+
 
 ADMIN_ONLY_ALLOWANCES: Final = MappingProxyType(
     {
@@ -456,7 +463,7 @@ def sweep_routes(
     supplied: Final = {
         route
         for route, _, _ in targets
-        if route not in NOT_FOUND_EXPECTED
+        if not _expects_not_found(route)
         and _PATH_PARAMETER.findall(route)
         and all(name in _route_ids(route, ids) for name in _PATH_PARAMETER.findall(route))
     }

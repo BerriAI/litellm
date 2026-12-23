@@ -258,6 +258,29 @@ def test_security_worker_services_isolate_identical_database_and_cache_keys(tmp_
                 assert cache.get("same-key") == marker
 
 
+@pytest.mark.parametrize("roles_enabled", [False, True])
+def test_sweep_checks_mcp_tools_404_for_credentials_even_when_roles_are_off(
+    monkeypatch: pytest.MonkeyPatch, roles_enabled: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_ROLES", str(roles_enabled).lower())
+    marker: Final = canary(MARKER)
+    server: Final = "/v1/mcp/server/registered"
+    tools: Final = f"{server}/tools"
+
+    def respond(request: Request) -> Reply:
+        if request.target == tools:
+            return Reply(status=404, body=marker.value.encode())
+        return Reply(status=404 if request.target == server else 200)
+
+    with wire_server(respond) as peer, httpx.Client(base_url=peer.url, trust_env=False) as client:
+        report: Final = sweep_routes(Gateway(client, "admin", peer.url), (marker,), {"server_id": "registered"})
+
+    tools_404: Final = f"GET {tools} as admin -> 404"
+    server_404: Final = f"GET {server} as admin -> 404"
+    assert set(report.not_found) == ({server_404, tools_404} if roles_enabled else {server_404})
+    assert [(hit.slot, hit.location) for hit in report.hits] == [(MARKER, tools_404)]
+
+
 def test_route_sweep_keeps_connections_auth_and_response_cookies_isolated() -> None:
     callers: Final = {"admin": "sk-sweep-admin", "internal_user": "sk-sweep-user"}
     with wire_server(_response_with_cookie, keep_alive=True) as peer:
