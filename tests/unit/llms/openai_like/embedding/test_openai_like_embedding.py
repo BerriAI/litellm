@@ -11,6 +11,8 @@ import respx
 
 import litellm
 
+from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.openai_like.embedding.handler import OpenAILikeEmbeddingHandler
 from litellm.types.utils import EmbeddingResponse
 
@@ -428,3 +430,34 @@ async def test_provider_params_are_sent_as_top_level_body_fields(
         "input": ["Hello world"],
         "input_type": "query",
     }
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_requests_with_different_timeouts_share_one_client_and_keep_their_timeout(
+    sync_mode: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("http://embeddings.test/v1/embeddings").respond(json=_OPENAI_LIKE_EMBEDDING_BODY)
+    built: Final[list[object]] = []
+    handler_class: Final = HTTPHandler if sync_mode else AsyncHTTPHandler
+    original_init: Final = handler_class.__init__
+
+    def counting_init(self: object, *args: object, **kwargs: object) -> None:
+        built.append(self)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(handler_class, "__init__", counting_init)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", LLMClientCache())
+
+    for timeout in (30.0, 31.0):
+        request = {
+            "model": "openai_like/jina-embeddings-v3",
+            "input": ["Hello world"],
+            "api_base": "http://embeddings.test/v1",
+            "api_key": "<API_KEY>",
+            "timeout": timeout,
+        }
+        _ = litellm.embedding(**request) if sync_mode else await litellm.aembedding(**request)
+
+    assert len(built) == 1
+    assert [call.request.extensions["timeout"]["read"] for call in route.calls] == [30.0, 31.0]
