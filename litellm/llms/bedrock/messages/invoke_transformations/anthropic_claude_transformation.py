@@ -200,7 +200,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         - `scope` (e.g., "global") - always removed
         - `ttl` - "5m" and "1h" kept where `supports_bedrock_prompt_cache_ttl` says the model takes them, else removed
 
-        Processes `tools`, `system`, and `messages` content blocks.
+        Processes `tools`, `system`, `messages` content blocks and the blocks inside each `tool_result`.
 
         Args:
             anthropic_messages_request: The request dictionary to modify in-place

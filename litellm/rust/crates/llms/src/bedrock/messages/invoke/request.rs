@@ -493,7 +493,8 @@ fn process_content_list(blocks: &mut [Value], supports_ttl: bool) {
         .for_each(|cache_control| sanitize_cache_control(cache_control, supports_ttl));
 }
 
-/// Port of Python's `_remove_ttl_from_cache_control`.
+/// Port of Python's `_remove_ttl_from_cache_control`, which also sanitizes the blocks inside each
+/// `tool_result`'s `content`.
 fn remove_ttl_from_cache_control(body: &mut Body, supports_ttl: bool) {
     if let Some(Value::Array(tools)) = body.get_mut("tools") {
         process_content_list(tools, supports_ttl);
@@ -506,8 +507,21 @@ fn remove_ttl_from_cache_control(body: &mut Body, supports_ttl: bool) {
             .iter_mut()
             .filter_map(|message| message.get_mut("content"))
             .filter_map(Value::as_array_mut)
-            .for_each(|content| process_content_list(content, supports_ttl));
+            .for_each(|content| {
+                process_content_list(content, supports_ttl);
+                content
+                    .iter_mut()
+                    .filter_map(tool_result_content)
+                    .for_each(|inner| process_content_list(inner, supports_ttl));
+            });
     }
+}
+
+fn tool_result_content(block: &mut Value) -> Option<&mut Vec<Value>> {
+    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+        return None;
+    }
+    block.get_mut("content").and_then(Value::as_array_mut)
 }
 
 /// The caller's params with their tools shaped as Python's Bedrock invoke transform shapes the
@@ -841,7 +855,7 @@ mod tests {
     #[case::ttl_dropped_without_support(false, json!({"type": "ephemeral", "ttl": "1h", "scope": "global"}), json!({"type": "ephemeral"}))]
     #[case::ttl_kept_with_support(true, json!({"type": "ephemeral", "ttl": "1h", "scope": "global"}), json!({"type": "ephemeral", "ttl": "1h"}))]
     #[case::unknown_ttl_dropped_with_support(true, json!({"type": "ephemeral", "ttl": "2h"}), json!({"type": "ephemeral"}))]
-    fn cache_control_keeps_only_supported_ttl_on_tools_system_and_messages(
+    fn cache_control_keeps_only_supported_ttl_on_tools_system_messages_and_tool_results(
         #[case] supports_ttl: bool,
         #[case] cache_control: Value,
         #[case] expected: Value,
@@ -849,16 +863,28 @@ mod tests {
         let mut request = body(json!({
             "tools": [{"name": "get_weather", "input_schema": {"type": "object"}, "cache_control": cache_control.clone()}],
             "system": [{"type": "text", "text": "You are helpful.", "cache_control": cache_control.clone()}],
-            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": cache_control}]}],
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": cache_control.clone()}]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "cache_control": cache_control.clone(),
+                    "content": [{"type": "text", "text": "Sunny", "cache_control": cache_control}],
+                }]},
+            ],
         }));
         remove_ttl_from_cache_control(&mut request, supports_ttl);
+        let tool_result = &request["messages"][2]["content"][0];
         assert_eq!(
             (
                 &request["tools"][0]["cache_control"],
                 &request["system"][0]["cache_control"],
                 &request["messages"][0]["content"][0]["cache_control"],
+                &tool_result["cache_control"],
+                &tool_result["content"][0]["cache_control"],
             ),
-            (&expected, &expected, &expected)
+            (&expected, &expected, &expected, &expected, &expected)
         );
     }
 

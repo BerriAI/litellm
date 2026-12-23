@@ -2657,6 +2657,17 @@ def test_bedrock_claude_chat_drops_cache_ttls_only_where_the_deployment_opts_out
     messages: Final = [
         {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR_CACHE)}]},
         {"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": dict(_FIVE_MINUTE_CACHE)}]},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "toolu_1",
+            "cache_control": dict(_HOUR_CACHE),
+            "content": [{"type": "text", "text": "Sunny", "cache_control": dict(_HOUR_CACHE)}],
+        },
     ]
     tools: Final = [
         {
@@ -2679,13 +2690,16 @@ def test_bedrock_claude_chat_drops_cache_ttls_only_where_the_deployment_opts_out
         )
     )
 
+    [tool_result] = body["messages"][2]["content"]
     sent_cache_controls: Final = (
         body["tools"][0]["cache_control"],
         body["system"][0]["cache_control"],
         body["messages"][0]["content"][0]["cache_control"],
+        tool_result["cache_control"],
+        tool_result["content"][0]["cache_control"],
     )
     assert sent_cache_controls == (
-        (_HOUR_CACHE, _HOUR_CACHE, _FIVE_MINUTE_CACHE) if ttls_kept else (_UNTIMED_CACHE,) * 3
+        (_HOUR_CACHE, _HOUR_CACHE, _FIVE_MINUTE_CACHE, _HOUR_CACHE, _HOUR_CACHE) if ttls_kept else (_UNTIMED_CACHE,) * 5
     )
     assert (messages, tools) == as_sent
 

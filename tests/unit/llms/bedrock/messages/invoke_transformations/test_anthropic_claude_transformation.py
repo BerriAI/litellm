@@ -523,8 +523,8 @@ def test_remove_ttl_from_cache_control_preserves_tools_ttl_for_claude_4_5(local_
 _HOUR: Final = {"type": "ephemeral", "ttl": "1h"}
 _FIVE_MINUTES: Final = {"type": "ephemeral", "ttl": "5m"}
 _UNTIMED: Final = {"type": "ephemeral"}
-_KEPT_TTLS: Final = (_HOUR, _HOUR, _FIVE_MINUTES, _UNTIMED, _UNTIMED)
-_STRIPPED_TTLS: Final = (_UNTIMED,) * 5
+_KEPT_TTLS: Final = (_HOUR, _HOUR, _FIVE_MINUTES, _UNTIMED, _UNTIMED, _HOUR, _HOUR)
+_STRIPPED_TTLS: Final = (_UNTIMED,) * 7
 _TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 
 
@@ -570,7 +570,19 @@ def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_support
                     {"type": "text", "text": "again", "cache_control": dict(_UNTIMED)},
                     {"type": "text", "text": "later", "cache_control": {"type": "ephemeral", "ttl": "2h"}},
                 ],
-            }
+            },
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "cache_control": dict(_HOUR),
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": {**_HOUR, "scope": "global"}}],
+                    }
+                ],
+            },
         ],
         anthropic_messages_optional_request_params={
             "max_tokens": 64,
@@ -583,7 +595,14 @@ def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_support
         headers={},
     )
 
-    blocks: Final = (*body["tools"], *body["system"], *body["messages"][0]["content"])
+    [tool_result] = body["messages"][2]["content"]
+    blocks: Final = (
+        *body["tools"],
+        *body["system"],
+        *body["messages"][0]["content"],
+        tool_result,
+        *tool_result["content"],
+    )
     assert tuple(block.get("cache_control") for block in blocks) == sent
 
 

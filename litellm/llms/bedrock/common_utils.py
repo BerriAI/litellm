@@ -2243,15 +2243,21 @@ def _mantle_sent_model_id(model: str) -> str:
 def bedrock_cache_control_blocks(
     request: Mapping[str, object],
 ) -> Iterator[dict[str, object]]:  # mutable-ok: the Bedrock transforms edit these blocks' cache_control in place
-    """The request's tools, system blocks and message content blocks that carry a ``cache_control``."""
+    """The request's tools, system blocks, message content blocks and the blocks inside each ``tool_result``'s
+    ``content`` that carry a ``cache_control``."""
     messages: Final = filter(_is_str_keyed_dict, as_object_list(request.get("messages")) or ())
     contents: Final = (as_object_list(message.get("content")) or () for message in messages)
+    message_blocks: Final = filter(_is_str_keyed_dict, chain.from_iterable(contents))
     blocks: Final = chain(
         as_object_list(request.get("tools")) or (),
         as_object_list(request.get("system")) or (),
-        chain.from_iterable(contents),
+        chain.from_iterable((block, *_tool_result_content(block)) for block in message_blocks),
     )
     return (block for block in filter(_is_str_keyed_dict, blocks) if "cache_control" in block)
+
+
+def _tool_result_content(block: Mapping[str, object]) -> Sequence[object]:
+    return (as_object_list(block.get("content")) or ()) if block.get("type") == "tool_result" else ()
 
 
 _PROMPT_CACHE_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"

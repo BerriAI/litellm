@@ -9484,8 +9484,9 @@ _KEPT_CACHE_POINTS: Final = (
     {"type": "default", "ttl": "1h"},
     {"type": "default", "ttl": "5m"},
     {"type": "default", "ttl": "1h"},
+    {"type": "default", "ttl": "1h"},
 )
-_UNTIMED_CACHE_POINTS: Final = ({"type": "default"},) * 3
+_UNTIMED_CACHE_POINTS: Final = ({"type": "default"},) * 4
 _CACHED_HOUR_PRICED_ROW: Final = {**ONE_HOUR_CACHE_WRITE_PRICE, "supports_prompt_caching": True}
 _TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"
 _TTL_SUPPORT_CASES: Final = (
@@ -9532,6 +9533,16 @@ def test_converse_cache_points_keep_ttls_where_the_deployment_or_the_map_support
                 "content": [{"type": "text", "text": "sys", "cache_control": dict(_CACHED_FOR_AN_HOUR)}],
             },
             {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": dict(_FIVE_MINUTES)}]},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "tooluse_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "tooluse_1",
+                "content": [{"type": "text", "text": "Sunny", "cache_control": dict(_CACHED_FOR_AN_HOUR)}],
+            },
         ],
         optional_params={"tools": [{**_LOOKUP_TOOL, "cache_control": dict(_CACHED_FOR_AN_HOUR)}]},
         litellm_params={} if model_info is None else {"model_info": dict(model_info)},

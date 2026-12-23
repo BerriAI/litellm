@@ -1236,7 +1236,7 @@ def test_router_warns_only_when_a_bedrock_deployment_prices_one_hour_cache_write
         "bedrock-priced-unknown-model",
         "mantle-priced-unknown-model",
     ]
-    assert "drop the caller's cache ttl" in warnings[0]
+    assert "drop the caller's cache ttl on /v1/messages and Converse calls" in warnings[0]
     assert "bedrock_supports_prompt_cache_ttl: true" in warnings[0]
 
 

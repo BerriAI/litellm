@@ -773,9 +773,9 @@ def warn_on_unflagged_bedrock_prompt_cache_ttl_price(deployment: Deployment) -> 
     ):
         return None
     warning: Final = (
-        f"Deployment '{route.name}' prices 1-hour cache writes, but litellm will drop the caller's cache ttl "
-        "because its model is not known to accept one. Set bedrock_supports_prompt_cache_ttl: true in its "
-        "model_info if the model takes a ttl."
+        f"Deployment '{route.name}' prices 1-hour cache writes, but litellm will drop the caller's cache ttl on "
+        "/v1/messages and Converse calls because its model is not known to accept one. Set "
+        "bedrock_supports_prompt_cache_ttl: true in its model_info if the model takes a ttl."
     )
     verbose_router_logger.warning(warning)
     return warning

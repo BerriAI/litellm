@@ -165,19 +165,27 @@ def map_ttl_probe(monkeypatch: pytest.MonkeyPatch) -> Callable[[Mapping[str, obj
     return write
 
 
+def _content(block: object) -> tuple[object, ...]:
+    return _BLOCKS.validate_python(_OBJECT.validate_python(block)["content"])
+
+
 def _sent_cache_controls(body: object) -> tuple[object, ...]:
     sent: Final = _OBJECT.validate_python(body)
+    messages: Final = _BLOCKS.validate_python(sent["messages"])
+    [tool_result] = _content(messages[2])
     blocks: Final = (
         *_BLOCKS.validate_python(sent["tools"]),
         *_BLOCKS.validate_python(sent["system"]),
-        *_BLOCKS.validate_python(_OBJECT.validate_python(_BLOCKS.validate_python(sent["messages"])[0])["content"]),
+        *_content(messages[0]),
+        tool_result,
+        *_content(tool_result),
     )
     return tuple(_OBJECT.validate_python(block).get("cache_control") for block in blocks)
 
 
 _BLOCKS: Final = TypeAdapter(tuple[object, ...])
-_KEPT_TTLS: Final = (_HOUR, _HOUR, _FIVE_MINUTES, _UNTIMED, _UNTIMED)
-_STRIPPED_TTLS: Final = (_UNTIMED,) * 5
+_KEPT_TTLS: Final = (_HOUR, _HOUR, _FIVE_MINUTES, _UNTIMED, _UNTIMED, _HOUR, _HOUR)
+_STRIPPED_TTLS: Final = (_UNTIMED,) * 7
 
 
 @pytest.mark.asyncio
@@ -218,7 +226,19 @@ async def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_s
                     {"type": "text", "text": "again", "cache_control": dict(_UNTIMED)},
                     {"type": "text", "text": "later", "cache_control": {"type": "ephemeral", "ttl": "2h"}},
                 ],
-            }
+            },
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "cache_control": dict(_HOUR),
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": {**_HOUR, "scope": "global"}}],
+                    }
+                ],
+            },
         ],
     )
 
