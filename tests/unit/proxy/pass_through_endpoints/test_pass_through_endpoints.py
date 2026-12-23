@@ -6703,7 +6703,10 @@ async def _send_through_pass_through(
     upstream_bodies: Final[list[bytes]] = []
 
     def capture_hook_context(**kwargs: dict[str, object]) -> dict[str, object]:
-        hook_contexts.append(kwargs["data"].get("proxy_server_request"))
+        context: Final = kwargs["data"].get("proxy_server_request")
+        if isinstance(context, dict):
+            context["headers"]["hl-roundtrip-id"] = "stamped-by-pre-call"
+        hook_contexts.append(context)
         return kwargs["data"]
 
     def capture_post_call_context(**kwargs: dict[str, object]) -> object:
@@ -6772,6 +6775,7 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
     assert virtual_key not in json.dumps(hook_context)
     assert "upstream-only-secret" not in json.dumps(hook_context)
     assert post_call_context == hook_context
+    assert post_call_context["headers"]["hl-roundtrip-id"] == "stamped-by-pre-call"
     client_value_forwarded: Final = client_sent_context and not strip_litellm_params
     assert json.loads(upstream_body).get("proxy_server_request") == (forged if client_value_forwarded else None)
 
@@ -8696,6 +8700,8 @@ async def test_websocket_pass_through_pre_call_hook_sees_the_real_request(monkey
     assert hook_context["headers"]["sec-websocket-protocol"].startswith("realtime, ")
     assert virtual_key not in json.dumps(hook_context)
     assert "upstream-only-secret" not in json.dumps(hook_context)
+    session_end_data: Final = mock_proxy_logging.post_call_success_hook.call_args.kwargs["data"]
+    assert session_end_data["proxy_server_request"] == hook_context
 
 
 @pytest.mark.asyncio

@@ -2082,7 +2082,8 @@ async def pass_through_request(
 
         # Store logging_obj in data so guardrails can access it
         _parsed_body["litellm_logging_obj"] = logging_obj
-        _parsed_body["proxy_server_request"] = await _guardrail_request_context(request, user_api_key_dict)
+        request_context: Final = await _guardrail_request_context(request, user_api_key_dict)
+        _parsed_body["proxy_server_request"] = request_context
 
         typed_body: Final = cast(dict[str, object], _parsed_body)  # cast-ok: JSON request after client field filtering
         _prepare_passthrough_billing(typed_body, general_settings_view())
@@ -2658,7 +2659,7 @@ async def pass_through_request(
             # so we re-attach the configured guardrails here so should_run_guardrail
             # sees them.
             hook_data: Final = dict(_parsed_body or {})
-            hook_data["proxy_server_request"] = await _guardrail_request_context(request, user_api_key_dict)
+            hook_data["proxy_server_request"] = request_context
             existing_metadata = hook_data.get("metadata")
             if not isinstance(existing_metadata, dict):
                 existing_metadata = {}
@@ -4122,13 +4123,9 @@ async def websocket_passthrough_request(
         ledger.close_turn(lane, end_time)
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
+    websocket_request_context: Final = await _guardrail_request_context(websocket, user_api_key_dict)
     websocket_hook_data: Final = guardrail_request_data_with_streaming(
-        MappingProxyType(
-            {
-                "litellm_call_id": litellm_call_id,
-                "proxy_server_request": await _guardrail_request_context(websocket, user_api_key_dict),
-            }
-        ),
+        MappingProxyType({"litellm_call_id": litellm_call_id, "proxy_server_request": websocket_request_context}),
         is_streaming=True,
     )
     stamp_request_team_id(websocket_hook_data, user_api_key_dict.team_id)
@@ -4400,7 +4397,10 @@ async def websocket_passthrough_request(
 
             # Call the proxy logging success hook
             if proxy_logging_obj:
-                success_hook_data: Final = {"metadata": {"user_api_key_team_id": user_api_key_dict.team_id}}
+                success_hook_data: Final = {
+                    "metadata": {"user_api_key_team_id": user_api_key_dict.team_id},
+                    "proxy_server_request": websocket_request_context,
+                }
                 await proxy_logging_obj.post_call_success_hook(
                     data=success_hook_data,
                     user_api_key_dict=user_api_key_dict,
