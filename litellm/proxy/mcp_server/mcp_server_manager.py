@@ -5139,6 +5139,7 @@ class MCPServerManager:
         catalog_auth_header: str | dict[str, str] | None | EllipsisType = ...,
         record_listing: bool = False,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> list[MCPTool]:
         result: Final = await self.get_tools_page(
             server=server,
@@ -5153,6 +5154,7 @@ class MCPServerManager:
             catalog_auth_header=catalog_auth_header,
             record_listing=record_listing,
             use_tool_list_cache=use_tool_list_cache,
+            register_tool_names=register_tool_names,
         )
         return result.tools
 
@@ -5164,6 +5166,7 @@ class MCPServerManager:
         user_api_key_auth: UserAPIKeyAuth | None,
         params: PaginatedRequestParams | None,
         add_prefix: bool,
+        register_tool_names: bool,
     ) -> ListToolsResult | None:
         if isinstance(server, BuiltinToolServer):
             if params is not None and params.cursor is not None:
@@ -5171,10 +5174,13 @@ class MCPServerManager:
             if isinstance(server, BuiltinMemoryServer):
                 memory_tools: Final = await memory_tools_for_caller(user_api_key_auth, server)
                 return ListToolsResult(
-                    tools=self._create_prefixed_tools(memory_tools, server, add_prefix, register_bare_names=False)
+                    tools=self._create_prefixed_tools(
+                        memory_tools, server, add_prefix, register_bare_names=False, register=register_tool_names
+                    )
                 )
             tools: Final = await builtin_artifact_tools_for_caller(user_api_key_auth)
-            self._register_tool_spellings(tools, server, register_bare_names=False)
+            if register_tool_names:
+                self._register_tool_spellings(tools, server, register_bare_names=False)
             return ListToolsResult(tools=list(tools))
         if self._skip_blocked_stdio_listing(server, "tool"):
             if params is not None and params.cursor is not None:
@@ -5199,12 +5205,15 @@ class MCPServerManager:
         record_listing: bool = False,
         listing_updates: ExitStack | None = None,
         use_tool_list_cache: bool = True,
+        register_tool_names: bool = True,
     ) -> ListToolsResult:
         from litellm.proxy.mcp_server.tool_registry import (
             global_mcp_tool_registry,
         )
 
-        local_page: Final = await self._local_tools_page(server, user_api_key_auth, params, add_prefix)
+        local_page: Final = await self._local_tools_page(
+            server, user_api_key_auth, params, add_prefix, register_tool_names
+        )
         if local_page is not None:
             return local_page
 
@@ -5358,6 +5367,7 @@ class MCPServerManager:
                 add_prefix=add_prefix,
                 register_bare_names=params is None or (params.cursor is None and not page.next_cursor),
                 listing_updates=listing_updates,
+                register=register_tool_names,
             )
             self.record_listed_tools(
                 server, guarded_tools, listed_caller, listed_generation, record_listing=record_listing
@@ -6745,9 +6755,10 @@ class MCPServerManager:
         *,
         register_bare_names: bool = True,
         listing_updates: ExitStack | None = None,
+        register: bool = True,
     ) -> list[MCPTool]:
         """
-        Create prefixed tools and update tool mapping.
+        Create prefixed tools and update tool mapping, unless ``register`` is False.
 
         Args:
             tools: List of original tools from server
@@ -6757,10 +6768,13 @@ class MCPServerManager:
             List of tools with prefixed names
         """
         prefix: Final = get_server_prefix(server)
-        defer_bare_names: Final = register_bare_names and listing_updates is not None
+        defer_bare_names: Final = register and register_bare_names and listing_updates is not None
         if defer_bare_names and listing_updates is not None:
             listing_updates.callback(self._register_tool_spellings, tools, server, register_bare_names=True)
-        self._register_tool_spellings(tools, server, register_bare_names=register_bare_names and not defer_bare_names)
+        if register:
+            self._register_tool_spellings(
+                tools, server, register_bare_names=register_bare_names and not defer_bare_names
+            )
         prefixed_tools: Final = [
             to_gateway_tool(tool, add_server_prefix_to_name(tool.name, prefix) if add_prefix else tool.name)
             for tool in tools
@@ -7795,6 +7809,7 @@ class MCPServerManager:
                             status_code=401,
                             www_authenticate=www_authenticate,
                             server_name=server_label,
+                            client_reauth=True,
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
@@ -8213,6 +8228,7 @@ class MCPServerManager:
                 and mcp_server.transport in (MCPTransport.http, MCPTransport.sse)
             )
             or checks_forwarded_token(mcp_server)
+            or scope_response.awaits_forwarded_token
         ):
             scope_response.allow()
 
@@ -8247,7 +8263,7 @@ class MCPServerManager:
                 forwarded_headers=openapi_forwarded_headers,
                 authorization=auth_header_value,
             )
-            if scope_response is not None:
+            if scope_response is not None and not scope_response.awaits_forwarded_token:
                 scope_response.allow()
 
             async def _call_openapi_via_handler():

@@ -262,6 +262,9 @@ class VertexAIAnthropicConfig(AnthropicConfig):
             is True
         )
 
+    def forwards_strict_tools(self, model: str) -> bool:
+        return self.uses_native_structured_output(model)
+
     def map_openai_params(
         self,
         non_default_params: Mapping[str, object],

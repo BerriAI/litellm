@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import REASONING_PARAMS, 
 from litellm.litellm_core_utils.token_counter import token_counter, usage_tokenizer_model
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.custom_httpx.accept_encoding import ACCEPT_ENCODING_HEADER
+from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.llms.custom_httpx.http_handler import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
@@ -346,6 +347,7 @@ class OpenAIHTTPClient(httpx.Client):
             limits=_OPENAI_HTTPX_CONNECTION_LIMITS,
             follow_redirects=True,
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     def __del__(self) -> None:
@@ -752,6 +754,7 @@ class BaseOpenAILLM:
             follow_redirects=True,
             http2=use_http2,
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     @classmethod
