@@ -23,7 +23,7 @@ from botocore.credentials import Credentials
 
 import litellm
 from litellm.constants import DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET
-from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError
+from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES
 from litellm.llms.bedrock.files.transformation import BedrockFilesConfig, BedrockJsonlFilesTransformation
 from tests.unit.proxy.conftest import httpx_transport
 
@@ -4701,10 +4701,9 @@ class TestMalformedBatchJsonl:
     line, not escape as a JSONDecodeError the proxy reports as a 500 (#45060)."""
 
     def test_create_file_request_rejects_a_malformed_line_with_a_400(self):
-        from litellm.llms.bedrock.common_utils import BedrockError
         from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
 
-        with pytest.raises(BedrockError) as exc_info:
+        with pytest.raises(litellm.BadRequestError) as exc_info:
             BedrockFilesConfig().transform_create_file_request(
                 model="amazon.nova-pro-v1:0",
                 create_file_data={
@@ -4722,9 +4721,7 @@ class TestMalformedBatchJsonl:
         assert "line 3" in exc_info.value.message
 
     def test_file_content_conversion_rejects_a_malformed_line_with_a_400(self):
-        from litellm.llms.bedrock.common_utils import BedrockError
-
-        with pytest.raises(BedrockError) as exc_info:
+        with pytest.raises(litellm.BadRequestError) as exc_info:
             BedrockJsonlFilesTransformation().transform_openai_file_content_to_bedrock_file_content(
                 _MALFORMED_BATCH_JSONL
             )
@@ -4740,11 +4737,9 @@ class TestMalformedBatchJsonl:
     def test_create_file_rejects_a_malformed_line_before_uploading(self, content_type: str, file_content: bytes):
         """application/x-jsonl is not on the batch MIME allowlist, so the upload skips conversion for it; the line
         check must still run so the broken file is rejected instead of landing in S3 unchanged."""
-        from litellm.llms.bedrock.common_utils import BedrockError
-
         with respx.mock as router:
             any_request: Final = router.route()
-            with pytest.raises(BedrockError) as exc_info:
+            with pytest.raises(litellm.BadRequestError) as exc_info:
                 litellm.create_file(
                     file=("batch.jsonl", file_content, content_type),
                     purpose="batch",
@@ -4890,7 +4885,7 @@ async def test_create_file_rejects_a_malformed_batch_line_with_a_400_before_uplo
 ) -> None:
     put_route: Final = respx_mock.put(url__regex=r"https://s3\..+").respond(status_code=200)
 
-    with pytest.raises(BedrockError) as exc_info:
+    with pytest.raises(litellm.BadRequestError) as exc_info:
         await litellm.acreate_file(
             file=("batch.jsonl", file_content, "application/jsonl"),
             purpose="batch",

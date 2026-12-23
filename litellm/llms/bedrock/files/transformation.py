@@ -404,16 +404,23 @@ _BATCH_RECORD_CONVERSION_ERRORS: Final = (
 )
 
 
-def _batch_line_error(line_number: int, problem: str) -> BedrockError:
-    return _client_error(f"Batch input file line {line_number} {problem}")
+def _batch_line_message(line_number: int, problem: str) -> str:
+    return f"Batch input file line {line_number} {problem}"
+
+
+def _batch_line_error(line_number: int, problem: str, model: str | None = None) -> BadRequestError:
+    message: Final = _batch_line_message(line_number, problem)
+    error: Final = BadRequestError(message=message, model=model, llm_provider="bedrock")
+    error.message = message
+    return error
 
 
 _ERROR_NAME_PREFIXES: Final = re.compile(r"^(?:litellm\.\w+: )+")
 
 
-def _unconvertible_line_message(line_number: int, error: Exception) -> str:
+def _conversion_problem(error: Exception) -> str:
     reason: Final = _ERROR_NAME_PREFIXES.sub("", str(error))
-    return f"Batch input file line {line_number} could not be converted to a Bedrock batch record: {reason}"
+    return f"could not be converted to a Bedrock batch record: {reason}"
 
 
 class _S3MediaInBatchRecord(ValueError):
@@ -1336,14 +1343,12 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 idx, batch_input_line.record, target_model, model_info, deployment_drop_params=deployment_drop_params
             )
         except _S3MediaInBatchRecord as e:
-            raise _batch_line_error(batch_input_line.line_number, str(e)) from e
+            raise _batch_line_error(batch_input_line.line_number, str(e), target_model) from e
         except BadRequestError as e:
-            e.message = _unconvertible_line_message(batch_input_line.line_number, e)
+            e.message = _batch_line_message(batch_input_line.line_number, _conversion_problem(e))
             raise
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
-            refusal: Final = BadRequestError(message=str(e), model=target_model, llm_provider="bedrock")
-            refusal.message = _unconvertible_line_message(batch_input_line.line_number, e)
-            raise refusal from e
+            raise _batch_line_error(batch_input_line.line_number, _conversion_problem(e), target_model) from e
 
     def _transform_openai_batch_record(
         self,
