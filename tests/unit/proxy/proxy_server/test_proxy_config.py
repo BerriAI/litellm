@@ -490,12 +490,15 @@ async def test_a_config_model_keeps_its_values_when_an_env_var_it_reads_stops_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("never_set_param", ["api_key", "merge_reasoning_content_in_choices"])
 async def test_a_config_model_follows_an_env_var_while_another_it_reads_stays_unset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, never_set_param: str
 ) -> None:
     config_file: Final = tmp_path / "config.yaml"
-    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL + "      api_key: os.environ/QA_NEVER_SET_KEY\n")
-    monkeypatch.delenv("QA_NEVER_SET_KEY", raising=False)
+    config_file.write_text(
+        "model_list:\n" + _AZURE_CONFIG_MODEL + f"      {never_set_param}: os.environ/QA_NEVER_SET_VALUE\n"
+    )
+    monkeypatch.delenv("QA_NEVER_SET_VALUE", raising=False)
     monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
     proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
 

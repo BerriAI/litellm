@@ -5734,10 +5734,14 @@ def _unresolved_env_reference_params(raw_entry: object, entry: object, served: D
     params: Final = _litellm_params_of(entry)
     return frozenset(
         chain.from_iterable(
-            _unresolved_env_references(raw_value, params.get(key), served.litellm_params.get(key), path=key)
+            _unresolved_env_references(raw_value, params.get(key), _configured_param(served, key), path=key)
             for key, raw_value in _litellm_params_of(raw_entry).items()
         )
     )
+
+
+def _configured_param(served: Deployment, key: str) -> object:
+    return served.litellm_params.get(key) if key in served.litellm_params.model_fields_set else None
 
 
 def _unresolved_env_references(
