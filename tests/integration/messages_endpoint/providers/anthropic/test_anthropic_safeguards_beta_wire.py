@@ -880,6 +880,25 @@ def test_chat_completions_forward_safeguards_verbatim_without_deriving_the_beta(
         _spend_row(completion.id)
 
 
+def test_chat_completions_keep_an_unlisted_dangerous_tool_use_beta_from_the_provider(gateway: Gateway) -> None:
+    marker: Final = uuid.uuid4().hex
+    with wire_server(anthropic_peer) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model=f"anthropic/{ANTHROPIC_MODEL}", api_base=wire.url, api_key=ANTHROPIC_KEY)
+        client: Final = openai.OpenAI(
+            base_url=str(gateway.client.base_url).rstrip("/") + "/v1", api_key=gateway.key, max_retries=0
+        )
+        completion: Final = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": f"Question marker-{marker}"}],
+            extra_body=_SDK_EXTRA,
+            extra_headers={"anthropic-beta": f"{NEWER_BETA},{BETA},{_CONTEXT_1M_BETA}"},
+        )
+        assert completion.choices[0].message.content == f"answer marker-{marker}", completion
+        observed: Final = _only(wire)
+        assert sorted((observed.beta or "").split(",")) == [_CONTEXT_1M_BETA, BETA], observed.beta
+        assert observed.body.get("safeguards") == SAFEGUARDS, observed.keys
+
+
 async def test_responses_stream_forwards_safeguards_verbatim_without_deriving_the_beta(gateway: Gateway) -> None:
     marker: Final = uuid.uuid4().hex
     with wire_server(anthropic_peer) as wire, gateway.scenario() as scenario:

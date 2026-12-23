@@ -881,3 +881,18 @@ def test_the_header_filter_forwards_every_dangerous_tool_use_beta_the_caller_sen
         "dangerous-tool-use-2026-09-03",
         NEWER_DANGEROUS_TOOL_USE_BETA,
     ]
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
+def test_a_route_without_safeguard_results_drops_only_the_unlisted_dangerous_tool_use_beta(
+    bundled_config: None, provider: str
+) -> None:
+    sent: Final = f"{NEWER_DANGEROUS_TOOL_USE_BETA},dangerous-tool-use-2026-09-03,context-1m-2025-08-07"
+    headers, body = update_request_with_filtered_beta(
+        headers={"anthropic-beta": sent},
+        request_data={"anthropic_beta": sent.split(",")},
+        provider=provider,
+        returns_safeguard_results=False,
+    )
+    assert sorted(headers["anthropic-beta"].split(",")) == ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"]
+    assert NEWER_DANGEROUS_TOOL_USE_BETA not in body.get("anthropic_beta", ())

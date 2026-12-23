@@ -105,9 +105,12 @@ pub(super) fn without_dangerous_tool_use_betas_the_body_sends(
     headers: Headers,
     body_betas: Option<&Value>,
 ) -> Headers {
-    let body_sends_one = body_betas
-        .and_then(Value::as_array)
-        .is_some_and(|betas| betas.iter().filter_map(Value::as_str).any(is_dangerous_tool_use));
+    let body_sends_one = body_betas.and_then(Value::as_array).is_some_and(|betas| {
+        betas
+            .iter()
+            .filter_map(Value::as_str)
+            .any(is_dangerous_tool_use)
+    });
     if !body_sends_one {
         return headers;
     }

@@ -610,6 +610,7 @@ class AnthropicChatCompletion(BaseLLM):
                 request_data=request_data,
                 provider=custom_llm_provider,
                 api_base=api_base,
+                returns_safeguard_results=False,
             )
             data: Final = dict(
                 strip_beta_gated_request_body(

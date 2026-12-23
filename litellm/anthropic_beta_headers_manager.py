@@ -302,15 +302,18 @@ def is_dangerous_tool_use_beta(beta: str) -> bool:
     return beta.startswith(_DANGEROUS_TOOL_USE_BETA_PREFIX)
 
 
-def _forwards_unlisted_dangerous_tool_use_beta(beta: str, provider_mapping: Mapping[str, str | None]) -> bool:
+def _forwards_unlisted_dangerous_tool_use_beta(
+    beta: str, provider_mapping: Mapping[str, str | None], returns_safeguard_results: bool
+) -> bool:
     default: Final = ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
-    return is_dangerous_tool_use_beta(beta) and provider_mapping.get(default) is not None
+    return returns_safeguard_results and is_dangerous_tool_use_beta(beta) and provider_mapping.get(default) is not None
 
 
 def filter_and_transform_beta_headers(
     beta_headers: list[str],
     provider: str,
     placement: BetaPlacement = "header",
+    returns_safeguard_results: bool = True,
 ) -> list[str]:
     """
     Filter and transform beta headers based on provider's mapping configuration.
@@ -324,6 +327,8 @@ def filter_and_transform_beta_headers(
         beta_headers: List of Anthropic beta header values
         provider: Provider name (e.g., "anthropic", "bedrock", "vertex_ai")
         placement: Whether the betas travel as the anthropic-beta header or the anthropic_beta body field
+        returns_safeguard_results: Whether the route hands safeguard_results back to the caller, which is
+            what lets a dangerous-tool-use value the mapping does not list through
 
     Returns:
         List of filtered and transformed beta headers for the provider
@@ -339,7 +344,9 @@ def filter_and_transform_beta_headers(
         header = header.strip()
 
         # Check if header is in the mapping
-        if header not in provider_mapping and not _forwards_unlisted_dangerous_tool_use_beta(header, provider_mapping):
+        if header not in provider_mapping and not _forwards_unlisted_dangerous_tool_use_beta(
+            header, provider_mapping, returns_safeguard_results
+        ):
             verbose_logger.debug(
                 "Dropping unknown beta header '%s' for provider '%s' (not in mapping)", header, provider
             )
@@ -450,6 +457,7 @@ def update_headers_with_filtered_beta(
     provider: str,
     api_base: str | None = None,
     keep: frozenset[str] = frozenset(),
+    returns_safeguard_results: bool = True,
 ) -> _HeadersT:
     """
     Update headers dict by filtering and transforming anthropic-beta header values.
@@ -460,6 +468,7 @@ def update_headers_with_filtered_beta(
         provider: Provider name
         api_base: Deployment api_base, used to pick the allowlist row (Foundry hosts use ``azure_ai``)
         keep: Betas the routed model accepts, forwarded as sent whatever the row says
+        returns_safeguard_results: Whether the route hands safeguard_results back to the caller
 
     Returns:
         Updated headers dict
@@ -478,6 +487,7 @@ def update_headers_with_filtered_beta(
                 *filter_and_transform_beta_headers(
                     beta_headers=[b for b in beta_values if b not in keep],
                     provider=resolve_beta_provider(provider, api_base),
+                    returns_safeguard_results=returns_safeguard_results,
                 ),
                 *(b for b in beta_values if b in keep),
             ]
@@ -499,6 +509,7 @@ def update_request_with_filtered_beta(
     request_data: dict,
     provider: str,
     api_base: str | None = None,
+    returns_safeguard_results: bool = True,
 ) -> tuple[dict[str, str], dict[str, object]]:
     """
     Update both headers and request body beta fields based on provider support.
@@ -509,11 +520,17 @@ def update_request_with_filtered_beta(
         request_data: Request body dict (will be modified in place)
         provider: Provider name
         api_base: Deployment api_base, used to pick the allowlist row (Foundry hosts use ``azure_ai``)
+        returns_safeguard_results: Whether the route hands safeguard_results back to the caller
 
     Returns:
         Tuple of (updated headers, updated request_data)
     """
-    headers = update_headers_with_filtered_beta(headers=headers, provider=provider, api_base=api_base)
+    headers = update_headers_with_filtered_beta(
+        headers=headers,
+        provider=provider,
+        api_base=api_base,
+        returns_safeguard_results=returns_safeguard_results,
+    )
 
     existing_body_betas: Final = request_data.get("anthropic_beta")
     if not existing_body_betas:
@@ -523,6 +540,7 @@ def update_request_with_filtered_beta(
         beta_headers=existing_body_betas,
         provider=resolve_beta_provider(provider, api_base),
         placement="body",
+        returns_safeguard_results=returns_safeguard_results,
     )
 
     if filtered_body_betas:
