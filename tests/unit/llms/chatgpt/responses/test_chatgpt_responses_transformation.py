@@ -21,7 +21,7 @@ import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.chatgpt.authenticator import Authenticator
 from litellm.llms.chatgpt.common_utils import get_chatgpt_default_instructions
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
@@ -938,6 +938,79 @@ def test_instructions_stay_in_the_codex_instructions_without_caller_text_to_move
 
     assert forwarded["instructions"] == forwarded_instructions
     assert forwarded["input"] == [{"role": "user", "content": _CITY_QUESTION}]
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+@pytest.mark.parametrize(
+    ("instructions", "forwarded_instructions", "forwarded_input"),
+    [
+        (
+            "Reply in JSON.",
+            "Be brief.",
+            [{"role": "developer", "content": "Reply in JSON."}, {"role": "user", "content": _CITY_QUESTION}],
+        ),
+        (
+            "Reply in JSON. Be brief. Use the keys city and country.",
+            "Reply in JSON. Be brief. Use the keys city and country.",
+            [{"role": "user", "content": _CITY_QUESTION}],
+        ),
+    ],
+    ids=["after_the_base_prompt", "base_prompt_mid_text"],
+)
+def test_json_object_instructions_move_only_from_after_a_leading_custom_base_prompt(
+    instructions: str,
+    forwarded_instructions: str,
+    forwarded_input: list[dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CHATGPT_DEFAULT_INSTRUCTIONS", "Be brief.")
+
+    forwarded: Final = _send_responses_with_instructions(instructions, {"type": "json_object"})
+
+    assert forwarded["instructions"] == forwarded_instructions
+    assert forwarded["input"] == forwarded_input
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+def test_json_object_compact_request_reaches_the_codex_backend_unchanged() -> None:
+    upstream: Final = MagicMock(
+        return_value=httpx.Response(
+            200, json={"id": "resp_1", "object": "response.compaction", "created_at": 1, "output": []}
+        )
+    )
+
+    litellm.compact_responses(
+        model="chatgpt/gpt-6.1-sol",
+        instructions=_JSON_INSTRUCTION,
+        input=[{"role": "user", "content": _CITY_QUESTION}],
+        text={"format": {"type": "json_object"}},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+    )
+
+    forwarded: Final = _FORWARDED_REQUEST.validate_json(upstream.call_args.args[0].content)
+    assert forwarded["instructions"] == _JSON_INSTRUCTION
+    assert forwarded["input"] == [{"role": "user", "content": _CITY_QUESTION}]
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+async def test_async_json_object_request_moves_the_instructions_and_the_reply_shows_them() -> None:
+    upstream: Final = _completed_codex_upstream('{"city": "Paris", "country": "France"}')
+
+    reply: Final = await litellm.aresponses(
+        model="chatgpt/gpt-6.1-sol",
+        instructions=_JSON_INSTRUCTION,
+        input=[{"role": "user", "content": _CITY_QUESTION}],
+        text={"format": {"type": "json_object"}},
+        client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(upstream))),
+    )
+
+    forwarded: Final = _FORWARDED_REQUEST.validate_json(upstream.call_args.args[0].content)
+    assert forwarded["input"] == [
+        {"role": "developer", "content": _JSON_INSTRUCTION},
+        {"role": "user", "content": _CITY_QUESTION},
+    ]
+    assert forwarded["instructions"] == get_chatgpt_default_instructions()
+    assert reply.instructions == f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"
 
 
 def _json_object_replies(stream: bool, **kwargs: object) -> list[litellm.ResponsesAPIResponse]:

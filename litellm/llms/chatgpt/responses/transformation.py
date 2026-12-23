@@ -77,8 +77,11 @@ def _system_item_as_developer(item: ResponseInputItemParam) -> ResponseInputItem
 
 def _json_object_caller_instructions(request: object, base_instructions: str) -> str | None:
     match request:
-        case {"text": {"format": {"type": "json_object"}}, "instructions": str() as instructions}:
-            return instructions.replace(base_instructions, "").strip() or None
+        case {
+            "text": {"format": {"type": "json_object"}},
+            "instructions": str() as instructions,
+        } if instructions.startswith(base_instructions):
+            return instructions.removeprefix(base_instructions).strip() or None
         case _:
             return None
 
