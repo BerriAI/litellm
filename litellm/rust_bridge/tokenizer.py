@@ -64,9 +64,11 @@ def native_anthropic() -> NativeTokenizer | None:
 
 
 def _python_encoding(name: str) -> tiktoken.Encoding:
+    if name != "cl100k_base":
+        return tiktoken.get_encoding(name)
     from litellm.litellm_core_utils.default_encoding import encoding
 
-    return encoding if name == encoding.name else tiktoken.get_encoding(name)
+    return encoding
 
 
 def get_encoding(name: str) -> Encoding:
