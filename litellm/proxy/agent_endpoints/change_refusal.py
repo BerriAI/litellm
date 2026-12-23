@@ -20,7 +20,6 @@ RefusalCode: TypeAlias = Literal[
     "name_conflict",
     "retry_transaction",
     "review_required",
-    "save_conflict",
     "stale_version",
     "team_changed",
     "unreadable_version",
@@ -48,7 +47,6 @@ _STATUS: Final[Mapping[RefusalCode, int]] = MappingProxyType(
         "name_conflict": 409,
         "retry_transaction": 409,
         "review_required": 409,
-        "save_conflict": 409,
         "stale_version": 409,
         "team_changed": 409,
         "unreadable_version": 409,
@@ -90,3 +88,8 @@ class Refused:
             "message": self.message,
             **{name: value for name, value in optional.items() if value is not None},
         }
+
+
+# Also the answer for what the caller may not see, so it has to be one value.
+NOT_FOUND: Final = Refused("not_found", "Not Found")
+ALREADY_DECIDED: Final = Refused("already_decided", "This proposal has already been decided. Reload it.")

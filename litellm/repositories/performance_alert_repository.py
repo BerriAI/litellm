@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 KEY_DATE_INDEX: Final = "LiteLLM_DailyUserSpend_api_key_date_idx"
-_STATEMENT_TIMEOUT: Final = "2s"
 _TRANSACTION_TIMEOUT: Final = timedelta(seconds=5)
 
 
@@ -141,9 +140,6 @@ WHERE date BETWEEN $2 AND $1{_bounds(source, wrapped)}
 ORDER BY {source.resource_id} LIMIT $3::int"""
 
 
-_LIMITS: Final = f"""SELECT set_config('statement_timeout', '{_STATEMENT_TIMEOUT}', true),
-    set_config('lock_timeout', '100ms', true), set_config('work_mem', '1MB', true),
-    set_config('max_parallel_workers_per_gather', '0', true)"""
 _CLAIM: Final = """INSERT INTO "LiteLLM_PerformanceAlertState" (id, owner, next_run_at, updated_at)
 VALUES (1, $1, now() + $2::interval, now() AT TIME ZONE 'UTC')
 ON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner, next_run_at = EXCLUDED.next_run_at,
@@ -236,9 +232,8 @@ class PerformanceAlertRepository:
 
     async def set_enabled(self, enabled: bool) -> AlertMonitoring:
         async with self._database.tx(timeout=timedelta(seconds=10)) as transaction:
-            await transaction.query_raw(
-                "SELECT set_config('statement_timeout', '6s', true), set_config('lock_timeout', '5s', true)"
-            )
+            await transaction.execute_raw("SET LOCAL statement_timeout = '6s'")
+            await transaction.execute_raw("SET LOCAL lock_timeout = '5s'")
             await self._monitoring(transaction, lock=True)
             await transaction.execute_raw(
                 """UPDATE "LiteLLM_PerformanceAlertState" SET enabled = $1,
@@ -250,7 +245,10 @@ class PerformanceAlertRepository:
     @asynccontextmanager
     async def _transaction(self) -> AsyncGenerator[_Transaction]:
         async with self._database.tx(timeout=_TRANSACTION_TIMEOUT) as transaction:
-            await transaction.query_raw(_LIMITS)
+            await transaction.execute_raw("SET LOCAL statement_timeout = '2s'")
+            await transaction.execute_raw("SET LOCAL lock_timeout = '100ms'")
+            await transaction.execute_raw("SET LOCAL work_mem = '1MB'")
+            await transaction.execute_raw("SET LOCAL max_parallel_workers_per_gather = 0")
             yield transaction
 
     async def claim(self, interval: timedelta) -> Claim | None:

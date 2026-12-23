@@ -112,6 +112,7 @@ from litellm.proxy.mcp_server.idp_token_exchange import (
     exchange_idp_subject_token,
     token_exchange_available,
 )
+from litellm.proxy.mcp_server.mcp_catalog import missing_client_detail
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshOwnershipProven,
     RefreshTokenPresented,
@@ -1402,6 +1403,19 @@ async def _hydrate_bridge_shared_client(mcp_server: MCPServer, request: Request)
     await _reuse_persisted_dcr_client_if_available(mcp_server, f"{get_request_base_url(request)}/callback")
 
 
+def _raise_if_client_missing(server: MCPServer) -> None:
+    if detail := missing_client_detail(server):
+        raise HTTPException(status_code=400, detail=dict(detail))
+
+
+async def _raise_if_client_is_placeholder(server: MCPServer, client_id: str) -> None:
+    """Registering a server answers with the server's own name as the client ID when the gateway keeps the real one.
+    Another worker may have saved that client after this one loaded the server, so the database is read first."""
+    if client_id in (server.alias, server.server_name, server.name, server.server_id) and missing_client_detail(server):
+        await _reuse_persisted_dcr_client_if_available(server)
+        _raise_if_client_missing(server)
+
+
 async def authorize_with_server(
     request: Request,
     mcp_server: MCPServer,
@@ -1420,6 +1434,7 @@ async def authorize_with_server(
         resolved_server.dcr_issuer, resolved_server.dcr_server_url, resolved_server.issuer, resolved_server.url
     ):
         raise HTTPException(status_code=400, detail="OAuth client belongs to a different issuer; register a new client")
+    await _raise_if_client_is_placeholder(resolved_server, client_id)
     if resolved_server.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,
@@ -2478,9 +2493,10 @@ async def _post_dcr_registration(
         )
         response.raise_for_status()
     except httpx.HTTPStatusError as exc:
-        status_code, detail = dcr_fault_detail(
-            classify_upstream_dcr_rejection(exc.response, log_context=server.server_id)
-        )
+        fault: Final = classify_upstream_dcr_rejection(exc.response, log_context=server.server_id)
+        if exc.response.status_code in (401, 403):
+            _raise_if_client_missing(server)
+        status_code, detail = dcr_fault_detail(fault)
         raise HTTPException(status_code=status_code, detail=detail) from exc
     return response
 
@@ -2663,6 +2679,8 @@ async def register_client_with_server(
     ):
         return dummy_return
 
+    if resolved_server.effective_registration_url is None:
+        _raise_if_client_missing(resolved_server)
     if resolved_server.effective_authorization_url is None:
         raise HTTPException(
             status_code=400,

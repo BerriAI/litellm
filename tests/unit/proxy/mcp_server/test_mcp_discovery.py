@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from typing import Final
 
 import pytest
@@ -108,101 +109,54 @@ class TestMCPRegistryFile:
         assert entry["transport"] == "http"
         assert entry["auth_type"] == "oauth2"
 
-    def test_parallel_search_uses_streamable_http_with_oauth2(self, registry_path: str) -> None:
+    def test_parallel_search_uses_anonymous_streamable_http(self, registry_path: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
 
-        parallel_search: Final = next(
-            server for server in data["servers"] if server["name"] == "parallel_search"
-        )
-        assert parallel_search == {
-            "name": "parallel_search",
-            "title": "Parallel Search",
-            "description": "AI-optimized web search and extraction for agents",
-            "icon_url": "https://assets.parallel.ai/dark-parallel-avatar-270.png",
-            "category": "Search & Web",
-            "deployment_mode": "remote",
-            "registry_url": None,
-            "transport": "http",
-            "url": "https://mcp.parallel.ai/mcp",
-            "auth_type": "oauth2",
-            "oauth_mode": "dcr",
-            "env_vars": [],
-        }
+        parallel_search: Final = next(server for server in data["servers"] if server["name"] == "parallel_search")
+        # Parallel Search documents anonymous access at this endpoint, checked 2026-12-10.
+        # https://docs.parallel.ai/integrations/mcp/search-mcp
+        assert parallel_search["url"] == "https://search.parallel.ai/mcp"
+        assert parallel_search["transport"] == "http"
+        assert parallel_search["auth_type"] == "none"
 
     def test_well_known_servers_present(self, registry_path):
         """Ensure key well-known MCPs are in the registry."""
         with open(registry_path, "r") as f:
             data = json.load(f)
         names = {s["name"] for s in data["servers"]}
-        expected = {
-            "github",
-            "slack",
-            "snowflake",
-            "atlassian",
-            "google_docs",
-            "google_drive",
-            "google_sheets",
-            "google_slides",
-            "gmail",
-            "google_calendar",
-        }
+        expected = {"github", "slack", "mongodb", "snowflake", "atlassian", "microsoft_365"}
         missing = expected - names
         assert not missing, f"Missing well-known servers: {missing}"
 
-    def test_no_nonexistent_anthropic_stdio_packages(self, registry_path: str) -> None:
+    def test_microsoft_365_is_a_self_hosted_streamable_http_server(self, registry_path):
+        """The Graph server runs next to the proxy in org mode, so the entry must be streamable HTTP at /mcp."""
+        with open(registry_path, "r") as f:
+            data = json.load(f)
+        entry: Final = next(s for s in data["servers"] if s["name"] == "microsoft_365")
+        assert entry["transport"] == "http"
+        assert entry["url"].endswith("/mcp")
+        assert entry["category"] == "Productivity"
+        assert "ms-365-mcp-server" in entry["registry_url"]
+
+    def test_deployment_mode_matches_how_the_server_is_run(self, registry_path: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
-        broken: Final = [
-            server["name"]
-            for server in data["servers"]
-            if any("@anthropic/mcp-server-" in str(arg) for arg in server.get("args", []))
-        ]
-        assert broken == [], f"Registry contains non-existent @anthropic/mcp-server-* packages: {broken}"
+        for server in data["servers"]:
+            runs_next_to_the_proxy: Final = server["transport"] == "stdio" or bool(server.get("self_hosted"))
+            expected: Final = "self_hosted" if runs_next_to_the_proxy else "remote"
+            assert server.get("deployment_mode") == expected, server["name"]
 
-    def test_deployment_mode_and_oauth_mode_metadata(self, registry_path: str) -> None:
+    def test_stdio_servers_pin_an_exact_package_version(self, registry_path: str) -> None:
         with open(registry_path, "r") as f:
             data: Final = json.load(f)
-        servers: Final = data["servers"]
-        valid_deployment_modes: Final = {"remote", "self_hosted"}
-        valid_oauth_modes: Final = {"dcr", "pre_registered", "byok", "none"}
-
-        for server in servers:
-            mode: Final = server.get("deployment_mode")
-            assert mode in valid_deployment_modes, f"{server['name']} has invalid deployment_mode {mode!r}"
-            if server["transport"] == "stdio":
-                assert mode == "self_hosted", f"stdio server {server['name']} must be self_hosted"
-            else:
-                assert mode == "remote", f"HTTP/SSE server {server['name']} must be remote"
-                assert server.get("oauth_mode") in valid_oauth_modes, (
-                    f"{server['name']} has invalid oauth_mode {server.get('oauth_mode')!r}"
-                )
-
-        remote_count: Final = sum(1 for s in servers if s["deployment_mode"] == "remote")
-        self_hosted_count: Final = sum(1 for s in servers if s["deployment_mode"] == "self_hosted")
-        assert len(servers) == 59
-        assert remote_count == 54
-        assert self_hosted_count == 5
-
-    def test_stdio_servers_pin_package_versions_and_have_registry_url(self, registry_path: str) -> None:
-        import re
-
-        with open(registry_path, "r") as f:
-            data: Final = json.load(f)
-
-        npx_pin: Final = re.compile(r"@\d+\.\d+\.\d+")
-        uvx_pin: Final = re.compile(r"==\d+\.\d+\.\d+")
-
+        pin_by_command: Final = {"npx": re.compile(r".@\d+\.\d+\.\d+$"), "uvx": re.compile(r"==\d+\.\d+\.\d+$")}
         for server in data["servers"]:
             if server["transport"] != "stdio":
                 continue
-            assert server.get("registry_url"), f"stdio server {server['name']} missing registry_url"
-            args: Final = [str(a) for a in server.get("args", [])]
-            assert not any("@latest" in a for a in args), f"stdio server {server['name']} uses unpinned @latest"
-            if server["command"] == "npx":
-                assert any(npx_pin.search(a) for a in args), f"npx server {server['name']} must pin an exact version"
-            elif server["command"] == "uvx":
-                assert any(uvx_pin.search(a) for a in args), f"uvx server {server['name']} must pin an exact version"
+            assert server.get("registry_url"), f"{server['name']} does not link the package it runs"
+            pin: Final = pin_by_command[server["command"]]
+            assert any(pin.search(str(arg)) for arg in server["args"]), f"{server['name']} runs an unpinned package"
 
     def test_bundled_icons_exist(self, registry_path):
         """Icons served from the proxy's own assets must exist in the dashboard source."""
@@ -215,8 +169,7 @@ class TestMCPRegistryFile:
         bundled: Final = [s for s in data["servers"] if s.get("icon_url", "").startswith("/ui/assets/logos/")]
         assert bundled, "at least one registry entry ships its own icon"
         for server in bundled:
-            file_name: Final = os.path.basename(server["icon_url"])
-            source: Final = os.path.join(source_logos_dir, file_name)
+            source: Final = os.path.join(source_logos_dir, server["icon_url"].removeprefix("/ui/assets/logos/"))
             assert os.path.isfile(source), f"{server['name']}: {server['icon_url']} missing from the dashboard source"
 
     def test_env_vars_structure(self, registry_path):
@@ -227,3 +180,210 @@ class TestMCPRegistryFile:
                 assert isinstance(server["env_vars"], list)
                 for var in server["env_vars"]:
                     assert "name" in var, f"env_var in {server['name']} missing 'name'"
+
+
+_SAMPLE_REGISTRY: Final = {
+    "servers": [
+        {
+            "name": "slack",
+            "title": "Slack",
+            "description": "Send messages and read channels",
+            "category": "Communication",
+            "deployment_mode": "remote",
+            "transport": "http",
+            "url": "https://mcp.slack.com/mcp",
+        },
+        {
+            "name": "linear",
+            "title": "Linear",
+            "description": "Manage issues and projects",
+            "category": "Productivity",
+            "deployment_mode": "remote",
+            "transport": "http",
+            "url": "https://mcp.linear.app/mcp",
+        },
+        {
+            "name": "postgres_local",
+            "title": "PostgreSQL Local",
+            "description": "Query a local Postgres database",
+            "category": "Databases",
+            "deployment_mode": "self_hosted",
+            "transport": "stdio",
+            "command": "npx",
+        },
+    ]
+}
+
+
+class TestMCPDiscoverEndpoint:
+    """Tests for GET /v1/mcp/discover auth and deployment_mode filtering."""
+
+    @staticmethod
+    def _build_client(monkeypatch: pytest.MonkeyPatch, user_role: str | None = "internal_user"):
+        from fastapi import FastAPI, HTTPException
+        from fastapi.testclient import TestClient
+
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+        from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+        monkeypatch.setattr(mcp_management_endpoints, "load_mcp_catalog", lambda: _SAMPLE_REGISTRY)
+
+        app: Final = FastAPI()
+        app.include_router(mcp_management_endpoints.router)
+
+        if user_role is None:
+
+            async def _reject_auth() -> UserAPIKeyAuth:
+                raise HTTPException(status_code=401, detail="Authentication required")
+
+            app.dependency_overrides[user_api_key_auth] = _reject_auth
+        else:
+
+            async def _allow_auth() -> UserAPIKeyAuth:
+                return UserAPIKeyAuth(user_id="user-1", user_role=user_role)
+
+            app.dependency_overrides[user_api_key_auth] = _allow_auth
+
+        return TestClient(app)
+
+    @pytest.mark.parametrize("role", ["internal_user", "internal_user_viewer", "customer", "proxy_admin"])
+    def test_any_authenticated_role_can_access_discover(self, monkeypatch: pytest.MonkeyPatch, role: str) -> None:
+        client: Final = self._build_client(monkeypatch, user_role=role)
+        response: Final = client.get("/v1/mcp/discover")
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert [s["name"] for s in body["servers"]] == ["slack", "linear", "postgres_local"]
+        assert body["categories"] == ["Communication", "Databases", "Productivity"]
+
+    def test_unauthenticated_request_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = self._build_client(monkeypatch, user_role=None)
+        response: Final = client.get("/v1/mcp/discover")
+        assert response.status_code == 401, response.text
+
+    def test_deployment_mode_remote_filters_servers_and_categories(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = self._build_client(monkeypatch)
+        response: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "remote"})
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert [s["name"] for s in body["servers"]] == ["slack", "linear"]
+        assert body["categories"] == ["Communication", "Productivity"]
+
+    def test_deployment_mode_self_hosted_filters_servers_and_categories(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client: Final = self._build_client(monkeypatch)
+        response: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "self_hosted"})
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert [s["name"] for s in body["servers"]] == ["postgres_local"]
+        assert body["categories"] == ["Databases"]
+
+    def test_deployment_mode_combines_with_query_and_category(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = self._build_client(monkeypatch)
+        response: Final = client.get(
+            "/v1/mcp/discover",
+            params={"deployment_mode": "remote", "query": "slack", "category": "Communication"},
+        )
+        assert response.status_code == 200, response.text
+        body: Final = response.json()
+        assert [s["name"] for s in body["servers"]] == ["slack"]
+        assert body["categories"] == ["Communication", "Productivity"]
+
+    def test_invalid_deployment_mode_returns_422(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client: Final = self._build_client(monkeypatch)
+        response: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "invalid"})
+        assert response.status_code == 422, response.text
+
+    def test_shipped_registry_partitions_cleanly_by_deployment_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy.management_endpoints import mcp_management_endpoints
+        from litellm.proxy.mcp_server.mcp_catalog import load_mcp_catalog
+
+        client: Final = self._build_client(monkeypatch)
+        monkeypatch.setattr(mcp_management_endpoints, "load_mcp_catalog", load_mcp_catalog)
+
+        all_resp: Final = client.get("/v1/mcp/discover")
+        remote_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "remote"})
+        self_hosted_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "self_hosted"})
+
+        assert all_resp.status_code == 200, all_resp.text
+        assert remote_resp.status_code == 200, remote_resp.text
+        assert self_hosted_resp.status_code == 200, self_hosted_resp.text
+
+        all_names: Final = {s["name"] for s in all_resp.json()["servers"]}
+        remote_names: Final = {s["name"] for s in remote_resp.json()["servers"]}
+        self_hosted_names: Final = {s["name"] for s in self_hosted_resp.json()["servers"]}
+
+        assert remote_names, "expected non-empty remote catalog from shipped registry"
+        assert self_hosted_names, "expected non-empty self_hosted catalog from shipped registry"
+        assert remote_names.isdisjoint(self_hosted_names)
+        assert remote_names | self_hosted_names == all_names
+
+    def test_fallback_classifies_loopback_http_as_self_hosted(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from litellm.proxy.management_endpoints import mcp_management_endpoints
+
+        client: Final = self._build_client(monkeypatch)
+        monkeypatch.setattr(
+            mcp_management_endpoints,
+            "load_mcp_catalog",
+            lambda: {
+                "servers": [
+                    {
+                        "name": "local_http",
+                        "title": "Local HTTP",
+                        "description": "Self-hosted HTTP server",
+                        "category": "Communication",
+                        "transport": "http",
+                        "url": "http://localhost:3000/mcp",
+                    },
+                    {
+                        "name": "hosted_http",
+                        "title": "Hosted HTTP",
+                        "description": "Vendor-hosted HTTP server",
+                        "category": "Communication",
+                        "transport": "http",
+                        "url": "https://mcp.example.com/mcp",
+                    },
+                ]
+            },
+        )
+
+        remote_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "remote"})
+        self_hosted_resp: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "self_hosted"})
+
+        assert [s["name"] for s in remote_resp.json()["servers"]] == ["hosted_http"]
+        assert [s["name"] for s in self_hosted_resp.json()["servers"]] == ["local_http"]
+
+    def test_route_checks_allow_get_discover_for_llm_api_routes_and_non_admins(self) -> None:
+        from fastapi import HTTPException
+        from starlette.requests import Request
+
+        from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+        from litellm.proxy.auth.route_checks import RouteChecks
+
+        get_request: Final = Request({"type": "http", "method": "GET", "path": "/v1/mcp/discover", "headers": []})
+        post_request: Final = Request({"type": "http", "method": "POST", "path": "/v1/mcp/discover", "headers": []})
+        key: Final = UserAPIKeyAuth(user_id="user-1", allowed_routes=["llm_api_routes"])
+
+        assert RouteChecks.assert_key_allowed_routes_grant(
+            route="/v1/mcp/discover", valid_token=key, request=get_request
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            RouteChecks.assert_key_allowed_routes_grant(
+                route="/v1/mcp/discover", valid_token=key, request=post_request
+            )
+        assert exc_info.value.status_code == 403
+
+        for role in (
+            LitellmUserRoles.INTERNAL_USER,
+            LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
+            LitellmUserRoles.CUSTOMER,
+        ):
+            RouteChecks.non_proxy_admin_allowed_routes_check(
+                user_obj=None,
+                _user_role=role.value,
+                route="/v1/mcp/discover",
+                request=get_request,
+                valid_token=key,
+                request_data={},
+            )

@@ -6,10 +6,11 @@ import re
 import sys
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
+from typing_extensions import TypeIs  # noqa: TID251  # narrows the .headers a callback set freely
 
 from litellm._logging import redact_internal_details_from_client_message
 from litellm.constants import (
@@ -17,6 +18,8 @@ from litellm.constants import (
     STRINGIFIED_NONE,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
+from litellm.exceptions import LITELLM_EXCEPTION_TYPES
+from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import error_status_code
 from litellm.litellm_core_utils.provider_error_fields import (
     redacted_provider_specific_fields as _redacted_provider_specific_fields,
@@ -259,10 +262,34 @@ class ProxyHeadersHTTPException(HTTPException):
     pass
 
 
+_LITELLM_EXCEPTIONS: Final = tuple(LITELLM_EXCEPTION_TYPES)
+
+
+class _CarriesRaisedHeaders(Protocol):
+    @property
+    def headers(self) -> object: ...
+
+
 def relayable_raised_headers(exc: Exception) -> dict[str, str]:  # mutable-ok: ProxyException.headers
-    if not isinstance(exc, (HTTPException, ProxyException)) or not exc.headers:
+    if isinstance(exc, (HTTPException, ProxyException)):
+        return relayable_headers(exc.headers) if exc.headers else {}
+    if not isinstance(exc, _LITELLM_EXCEPTIONS) or not has_attributes(exc, _CarriesRaisedHeaders, "headers"):
         return {}
-    return relayable_headers(exc.headers)
+    return {
+        name: value
+        for name, value in relayable_headers(_string_named(exc.headers)).items()
+        if name.lower() != LITELLM_CALL_ID_HEADER
+    }
+
+
+def _string_named(headers: object) -> dict[str, object]:  # mutable-ok: fed to relayable_headers
+    if not _is_mapping(headers):
+        return {}
+    return {name: value for name, value in headers.items() if isinstance(name, str)}
+
+
+def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:  # guard-ok: a callback sets .headers freely
+    return isinstance(value, Mapping)
 
 
 def relayable_headers(headers: Mapping[str, object]) -> dict[str, str]:  # mutable-ok: ProxyException.headers

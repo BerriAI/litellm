@@ -70,6 +70,7 @@ import anyio
 import httpx
 from anyio.to_thread import run_sync
 from openai import Stream as OpenAIStream
+from openai.types.responses import ResponseFunctionWebSearch
 
 import litellm
 import litellm.exceptions as litellm_exceptions
@@ -947,8 +948,17 @@ def _first_choice_delta(chunk: object) -> object:
     return getattr(choices[0], "delta", None)  # pyright: ignore[reportUnknownArgumentType]  # a chunk choice
 
 
+def _chunk_choices(chunk: object) -> Sequence[object]:
+    choices: Final[object] = getattr(chunk, "choices", None)
+    return choices if isinstance(choices, Sequence) else ()  # pyright: ignore[reportUnknownVariableType]  # a chunk's choices
+
+
+def _choice_shows_output(choice: object) -> bool:
+    return _delta_has_content(getattr(choice, "delta", None)) or bool(getattr(choice, "finish_reason", None))
+
+
 def _stream_chunks_have_generated_content(chunks: Sequence[object]) -> bool:
-    return any(_delta_has_content(_first_choice_delta(chunk)) for chunk in chunks)
+    return any(_choice_shows_output(choice) for choice in itertools.chain.from_iterable(map(_chunk_choices, chunks)))
 
 
 def _raise_original_mid_stream_error(e: MidStreamFallbackError) -> NoReturn:
@@ -2699,6 +2709,10 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
     def record_relayed_reasoning(self, reasoning: str) -> None:
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
             self._billing_source.record_relayed_reasoning(reasoning)
+
+    def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
+        if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
+            self._billing_source.record_relayed_web_search_call(call)
 
     def usage_with_missing_counts_filled(self, usage: object) -> "ResponseAPIUsage | None":
         if isinstance(self._billing_source, BaseResponsesAPIStreamingIterator):
