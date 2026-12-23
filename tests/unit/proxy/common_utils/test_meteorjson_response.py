@@ -108,6 +108,14 @@ _CHAT_COMPLETION: Final = ModelResponse(
             },
             id="dict with values json cannot encode on its own",
         ),
+        pytest.param(
+            {"logprob": -7.62939453125e-06, "temperature": 1e-05, "big": 2**70, "text": "caf\u00e9"},
+            id="dict with small floats and an integer wider than 64 bits",
+        ),
+        pytest.param(
+            _CHAT_COMPLETION.model_copy(update={"system_fingerprint": None, "created": 2**70}),
+            id="model with an integer wider than 64 bits",
+        ),
     ],
 )
 def test_rendered_model_response_sends_what_fastapi_sends_for_the_returned_value(result: object) -> None:
@@ -117,6 +125,14 @@ def test_rendered_model_response_sends_what_fastapi_sends_for_the_returned_value
     assert actual.status_code == expected.status_code == 201
     assert dict(actual.headers) == dict(expected.headers)
     assert actual.headers["x-litellm-model-id"] == "deployment-1"
+
+
+def test_rendered_model_response_refuses_nan_like_fastapi_does() -> None:
+    with pytest.raises(ValueError, match="Out of range float values are not JSON compliant"):
+        _served({"logprob": float("nan")})
+
+    with pytest.raises(ValueError, match="Out of range float values are not JSON compliant"):
+        _ = rendered_model_response({"logprob": float("nan")}, Response())
 
 
 def test_rendered_model_response_leaves_a_streaming_response_untouched() -> None:

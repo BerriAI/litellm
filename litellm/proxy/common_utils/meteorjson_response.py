@@ -5,7 +5,6 @@ from typing import Final, ParamSpec
 
 import meteorjson
 from fastapi import Response
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing_extensions import override
@@ -15,19 +14,6 @@ class MeteorJSONResponse(JSONResponse):
     @override
     def render(self, content: object) -> bytes:
         return meteorjson.dumps(content, option=meteorjson.OPT_NON_STR_KEYS | meteorjson.OPT_SERIALIZE_NUMPY)
-
-
-class _EncodedLikeFastAPIResponse(JSONResponse):
-    @override
-    def render(self, content: object) -> bytes:
-        return meteorjson.dumps(
-            content,
-            default=jsonable_encoder,
-            option=meteorjson.OPT_NON_STR_KEYS
-            | meteorjson.OPT_PASSTHROUGH_DATETIME
-            | meteorjson.OPT_PASSTHROUGH_DATACLASS
-            | meteorjson.OPT_PASSTHROUGH_SUBCLASS,
-        )
 
 
 def rendered_model_response(result: object, fastapi_response: Response) -> object:
@@ -46,12 +32,19 @@ def rendered_model_response(result: object, fastapi_response: Response) -> objec
             fastapi_response,
         )
     if isinstance(result, dict):
-        return _rendered(result, fastapi_response)  # pyright: ignore[reportUnknownArgumentType]  # any dict a route returns
+        return _rendered_unless_fastapi_must_encode(result, fastapi_response)  # pyright: ignore[reportUnknownArgumentType]  # any dict a route returns
     return result
 
 
+def _rendered_unless_fastapi_must_encode(body: object, fastapi_response: Response) -> object:
+    try:
+        return _rendered(body, fastapi_response)
+    except TypeError:
+        return body
+
+
 def _rendered(body: object, fastapi_response: Response) -> Response:
-    rendered: Final = _EncodedLikeFastAPIResponse(body, status_code=fastapi_response.status_code or 200)
+    rendered: Final = JSONResponse(body, status_code=fastapi_response.status_code or 200)
     rendered.headers.raw.extend(fastapi_response.headers.raw)
     return rendered
 
