@@ -201,15 +201,37 @@ async def test_a_credential_in_any_caller_supplied_value_never_reaches_the_log()
     assert all(_RAW_KEY not in text for text in lines.texts), lines.texts
 
 
-@pytest.mark.asyncio
-async def test_a_long_user_agent_is_cut_short_before_it_is_logged():
+async def _logged_user_agent(user_agent: str) -> tuple[object, list[str]]:
     logger, lines = _access_logger()
     logger.addFilter(AccessRecordFilter())
     async with _client(_app(logger)) as client:
-        await client.post("/v1/chat/completions", json={}, headers={"user-agent": "a" * 100_000})
+        await client.post("/v1/chat/completions", json={}, headers={"user-agent": user_agent})
+    return lines.lines[0]["user_agent"], lines.texts
 
-    user_agent = lines.lines[0]["user_agent"]
+
+@pytest.mark.asyncio
+async def test_a_long_user_agent_is_cut_short_before_it_is_logged():
+    user_agent, _ = await _logged_user_agent("a" * 1000)
+
     assert isinstance(user_agent, str) and user_agent.startswith("a" * 500) and len(user_agent) < 600, user_agent
+
+
+@pytest.mark.asyncio
+async def test_a_credential_crossing_the_length_cut_is_still_redacted():
+    jwt = ".".join(("eyJ" + "h" * 20, "p" * 200, "s" * 40))
+
+    user_agent, texts = await _logged_user_agent(f"agent/1.0 {'x' * 450} {jwt}")
+
+    assert isinstance(user_agent, str) and user_agent.startswith(f"agent/1.0 {'x' * 450} REDACTED"), user_agent
+    assert all("eyJ" not in text for text in texts), texts
+
+
+@pytest.mark.asyncio
+async def test_a_user_agent_too_long_to_scan_is_logged_only_as_its_length():
+    user_agent, texts = await _logged_user_agent("a" * 100_000)
+
+    assert isinstance(user_agent, str) and "100000" in user_agent and len(user_agent) < 100, user_agent
+    assert all("a" * 50 not in text for text in texts), texts
 
 
 @pytest.mark.asyncio

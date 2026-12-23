@@ -276,6 +276,7 @@ _secret_filter: Final = SecretRedactionFilter()
 
 
 _MAX_SCRUBBED_ACCESS_ARG: Final = 512
+_MAX_SCANNED_ACCESS_VALUE: Final = 8 * _MAX_SCRUBBED_ACCESS_ARG
 
 _REDACTION_PLACEHOLDER: Final = "REDACTED"
 
@@ -310,26 +311,35 @@ def _scrub_access_arg(value: str) -> str:
     before it is scanned; a half-parameter would be too short to match its
     pattern and would then be logged raw.
     """
-    return _bounded_scrub(value, lambda kept: _drop_encoded_credential(python_redact_string(kept)))
+    if len(value) <= _MAX_SCRUBBED_ACCESS_ARG:
+        return _drop_encoded_credential(python_redact_string(value))
+    head: Final = value[:_MAX_SCRUBBED_ACCESS_ARG]
+    kept: Final = head[: max(head.rfind("?"), head.rfind("&"))] if "?" in head else head
+    scrubbed: Final = _drop_encoded_credential(python_redact_string(kept))
+    return f"{scrubbed}... ({len(value) - len(kept)} more chars truncated) ..."
 
 
 def scrub_access_values(values: tuple[str, ...]) -> tuple[str, ...]:
-    """Redact the caller-supplied values of one structured access record through one redaction backend call,
-    bounding each scanned value the same way."""
+    """Redact the caller-supplied values of one structured access record through one redaction backend call.
+
+    Each value is scanned whole before it is shortened, since a credential cut first can be too short to match its
+    pattern, and a value too long to scan cheaply is logged only as its length."""
     if not _ENABLE_SECRET_REDACTION:
         return values
     return diagnostics.run(
-        lambda native: tuple(_bounded_scrub(value, native.redact_text) for value in values),
-        lambda: tuple(_bounded_scrub(value, python_redact_string) for value in values),
+        lambda native: tuple(_scrub_then_bound(value, native.redact_text) for value in values),
+        lambda: tuple(_scrub_then_bound(value, python_redact_string) for value in values),
     )
 
 
-def _bounded_scrub(value: str, scrub: Callable[[str], str]) -> str:
-    if len(value) <= _MAX_SCRUBBED_ACCESS_ARG:
-        return scrub(value)
-    head: Final = value[:_MAX_SCRUBBED_ACCESS_ARG]
-    kept: Final = head[: max(head.rfind("?"), head.rfind("&"))] if "?" in head else head
-    return f"{scrub(kept)}... ({len(value) - len(kept)} more chars truncated) ..."
+def _scrub_then_bound(value: str, scrub: Callable[[str], str]) -> str:
+    if len(value) > _MAX_SCANNED_ACCESS_VALUE:
+        return f"... ({len(value)} chars not logged) ..."
+    scrubbed: Final = scrub(value)
+    if len(scrubbed) <= _MAX_SCRUBBED_ACCESS_ARG:
+        return scrubbed
+    cut: Final = len(scrubbed) - _MAX_SCRUBBED_ACCESS_ARG
+    return f"{scrubbed[:_MAX_SCRUBBED_ACCESS_ARG]}... ({cut} more chars truncated) ..."
 
 
 class AccessLogRedactionFilter(logging.Filter):
