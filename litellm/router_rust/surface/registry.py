@@ -61,6 +61,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.cost.shared.batch_rates import BATCH_DISCOUNT
 from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
@@ -68,7 +69,7 @@ from litellm.cost.shared.model_resolution import (
     cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
 )
-from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES, get_cost_per_unit
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -440,6 +441,12 @@ def _discounts_an_own_cache_rate(field: str, rates: Mapping[str, object], backen
     return rates.get(real_time) != backend_entry.get(real_time)
 
 
+def _halves_the_real_time_cache_rate(field: str, backend_entry: Mapping[str, object]) -> bool:
+    cache_field: Final = field.removesuffix("_batches").partition("_above_")[0]
+    batch_rate: Final = get_cost_per_unit(backend_entry, f"{cache_field}_batches", None)
+    return batch_rate == (get_cost_per_unit(backend_entry, cache_field, None) or 0.0) * BATCH_DISCOUNT
+
+
 def _inherited_unset_prices(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -505,7 +512,10 @@ def _inherited_unset_prices(
         if value is not None
         and model_info.get(field) is None
         and field not in superseded
-        and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
+        and not (
+            _discounts_an_own_cache_rate(field, resolved, backend_entry)
+            and (sets_flat_input or _halves_the_real_time_cache_rate(field, backend_entry))
+        )
     }
 
 

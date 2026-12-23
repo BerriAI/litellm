@@ -1889,6 +1889,72 @@ def test_batch_bills_a_cache_write_price_beside_a_custom_input_price_at_half_tha
         del router
 
 
+@pytest.mark.parametrize(
+    ("backend_model", "provider", "price_field", "tokens"),
+    [
+        pytest.param(
+            "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+            "bedrock",
+            "cache_read_input_token_cost",
+            "read",
+            id="bedrock-read",
+        ),
+        pytest.param(
+            "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+            "bedrock",
+            "cache_creation_input_token_cost",
+            "write",
+            id="bedrock-write",
+        ),
+        pytest.param(
+            "mistral/mistral-large-latest", "mistral", "cache_read_input_token_cost", "read", id="mistral-read"
+        ),
+        pytest.param(
+            "openai/gpt-3.5-turbo", "openai", "cache_read_input_token_cost", "read", id="no-cost-map-cache-price"
+        ),
+    ],
+)
+def test_batch_bills_a_cache_price_set_alone_at_half_when_the_cost_map_batch_rate_is_half_its_own_price(
+    backend_model: str, provider: str, price_field: str, tokens: str
+) -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import Usage
+
+    deployment_id: Final = "batch-cache-price-alone"
+    own_price: Final = 1e-4
+    original_entries: Final = _snapshot_model_cost_entries([backend_model, deployment_id])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "batch-cache-price-alone",
+                "litellm_params": {"model": backend_model, "api_key": "unused", price_field: own_price},
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    try:
+        model_info: Final = batch_pricing_model_info(deployment_id, backend_model, None, provider)
+        assert model_info is not None
+        prompt_cost, _ = batch_cost_calculator(
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=0,
+                total_tokens=1000,
+                cache_read_input_tokens=400 if tokens == "read" else 0,
+                cache_creation_input_tokens=400 if tokens == "write" else 0,
+            ),
+            model=backend_model,
+            custom_llm_provider=provider,
+            model_info=model_info,
+        )
+        assert prompt_cost == pytest.approx(600 * model_info["input_cost_per_token_batches"] + 400 * own_price / 2)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
 def test_flat_custom_rate_stands_in_for_its_cost_map_threshold_variant() -> None:
     from litellm import Router
 
