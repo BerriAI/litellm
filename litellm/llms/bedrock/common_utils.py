@@ -2268,10 +2268,12 @@ _CONVERSE_MIN_MAX_TOKENS_FIELD: Final = "bedrock_converse_min_max_tokens"
 
 
 def _bedrock_catalog_keys(model: str) -> tuple[str, ...]:
-    model_id: Final = strip_bedrock_routing_prefix(_bedrock_model_id_without_region(model))
+    aws_region, routed_id = split_bedrock_region_path(model)
+    model_id: Final = strip_bedrock_routing_prefix(routed_id)
     base: Final = get_bedrock_base_model(model_id)
+    aws_region_rows: Final = () if aws_region is None else (f"bedrock/{aws_region}/{model_id}",)
     regional_ids: Final = (f"{region}.{base}" for region in get_bedrock_cross_region_inference_regions())
-    return tuple(dict.fromkeys((*_bedrock_model_info_candidates(model_id), *regional_ids)))
+    return tuple(dict.fromkeys((*aws_region_rows, *_bedrock_model_info_candidates(model_id), *regional_ids)))
 
 
 def bedrock_model_is_in_catalog(model: str) -> bool:

@@ -2242,6 +2242,41 @@ def test_max_tokens_floor_reads_the_deployment_region_row_before_its_bare_and_gl
 
 
 @pytest.mark.parametrize(
+    "model",
+    [
+        "us-gov-east-1/openai.gpt-example-v1",
+        "converse/us-gov-east-1/openai.gpt-example-v1",
+        "us-gov-east-1/converse/openai.gpt-example-v1",
+    ],
+)
+@pytest.mark.parametrize(("aws_region_floor", "expected_max_tokens"), [(48, 48), (0, 1)])
+def test_max_tokens_floor_reads_the_deployment_aws_region_row_before_its_bare_row(
+    model: str,
+    aws_region_floor: int,
+    expected_max_tokens: int,
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for key, floor in (
+        ("openai.gpt-example-v1", 16),
+        ("bedrock/us-gov-east-1/openai.gpt-example-v1", aws_region_floor),
+    ):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            key,
+            {"litellm_provider": "bedrock_converse", "mode": "chat", "bedrock_converse_min_max_tokens": floor},
+        )
+    optional_params: Final = AmazonConverseConfig().map_openai_params(
+        non_default_params={"max_tokens": 1},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    assert optional_params["maxTokens"] == expected_max_tokens
+
+
+@pytest.mark.parametrize(
     ("model", "expected_max_tokens"),
     [
         ("apac.openai.gpt-6-luna", 16),
