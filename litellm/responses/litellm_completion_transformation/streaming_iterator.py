@@ -41,6 +41,7 @@ from litellm.litellm_core_utils.thinking_text_layout import (
     extend_layout,
     interleaved_layout,
     layout_hidden_param,
+    shifted_annotation,
     streamed_text,
 )
 from litellm.llms.anthropic.common_utils import (
@@ -1254,7 +1255,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def create_output_content_part_done_event(self, litellm_complete_object: ModelResponse) -> ContentPartDoneEvent:
         message: Final = litellm_complete_object.choices[0].message
         return self._output_content_part_done_event(
-            self._final_segment_text(message), getattr(message, "annotations", None)
+            self._final_segment_text(message), self._segment_annotations(getattr(message, "annotations", None))
         )
 
     def _output_content_part_done_event(
@@ -1283,7 +1284,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def create_output_item_done_event(self, litellm_complete_object: ModelResponse) -> OutputItemDoneEvent:
         message: Final = litellm_complete_object.choices[0].message
         return self._output_item_done_event(
-            self._final_segment_text(message), getattr(message, "annotations", None), openai_chat_refusal_text(message)
+            self._final_segment_text(message),
+            self._segment_annotations(getattr(message, "annotations", None)),
+            openai_chat_refusal_text(message),
         )
 
     def _output_item_done_event(
@@ -1727,6 +1730,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             return None
         return self._emitted_layout()
 
+    def _segment_annotations(
+        self, annotations: Sequence[ChatCompletionAnnotation] | None
+    ) -> tuple[ChatCompletionAnnotation, ...]:
+        return tuple(shifted_annotation(annotation, self._rolled_text_chars) for annotation in annotations or ())
+
     def _final_segment_text(self, message: object) -> str:
         content: Final = attribute_or_none(message, "content")
         return content[self._rolled_text_chars :] if isinstance(content, str) else ""
@@ -1942,7 +1950,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         item_id: Final = self._message_item_id()
         response_annotations: Final = (
             LiteLLMCompletionResponsesConfig.transform_chat_completion_annotations_to_response_output_annotations(
-                annotations=annotations
+                annotations=self._segment_annotations(annotations)
             )
         )
         self._pending_response_events.extend(

@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
 )
 from litellm.litellm_core_utils.hidden_params import get_or_create_hidden_params
+from litellm.types.llms.openai import ChatCompletionAnnotation, ChatCompletionAnnotationURLCitation
 from litellm.types.utils import ChatCompletionMessageCustomToolCall, ChatCompletionMessageToolCall, Message
 
 THINKING_TEXT_LAYOUT_KEY: Final = "thinking_text_layout"
@@ -303,6 +304,26 @@ def _summed(first: _RunSizes, second: _RunSizes) -> _RunSizes:
     return first[0] + second[0], first[1] + second[1], first[2] + second[2], first[3] + second[3]
 
 
+def _citation_span(annotation: ChatCompletionAnnotation) -> tuple[int, int] | None:
+    citation: Final = annotation.get("url_citation", ChatCompletionAnnotationURLCitation())
+    start: Final = citation.get("start_index")
+    end: Final = citation.get("end_index")
+    return None if start is None or end is None else (start, end)
+
+
+def shifted_annotation(annotation: ChatCompletionAnnotation, offset: int) -> ChatCompletionAnnotation:
+    citation: Final = annotation.get("url_citation")
+    span: Final = _citation_span(annotation)
+    if citation is None or span is None:
+        return annotation
+    return {**annotation, "url_citation": {**citation, "start_index": span[0] - offset, "end_index": span[1] - offset}}
+
+
+def _cites_within(annotation: ChatCompletionAnnotation, start: int, end: int) -> bool:
+    span: Final = _citation_span(annotation)
+    return span is not None and start <= span[0] < end and span[1] <= end
+
+
 def _thinking_text(blocks: Sequence[Mapping[str, object]]) -> str:
     return "".join(text for text in (block.get("thinking") for block in blocks) if isinstance(text, str))
 
@@ -313,6 +334,7 @@ class _MessageParts:
     reasoning: str
     content: str
     tool_calls: tuple[ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall, ...]
+    annotations: tuple[ChatCompletionAnnotation, ...]
 
     def sizes(self) -> _RunSizes:
         return len(self.thinking_blocks), len(self.reasoning), len(self.content), len(self.tool_calls)
@@ -329,6 +351,7 @@ def _message_parts(message: Message) -> _MessageParts | None:
             reasoning=reasoning,
             content=content,
             tool_calls=tuple(message.tool_calls or ()),
+            annotations=tuple(message.annotations or ()) if hasattr(message, "annotations") else (),
         )
         if isinstance(reasoning, str) and len(thinking_blocks) == len(blocks)
         else None
@@ -345,12 +368,32 @@ def _run_message(message: Message, parts: _MessageParts, run: LayoutRun, end: _R
                 return None
             return message.model_copy(update={"thinking_blocks": list(run_blocks), "reasoning_content": run_reasoning})
         case TextRun(chars=chars):
-            return message.model_copy(update={"content": parts.content[content_end - chars : content_end]})
+            text_start: Final = content_end - chars
+            run_annotations: Final = [
+                shifted_annotation(annotation, text_start)
+                for annotation in parts.annotations
+                if _cites_within(annotation, text_start, content_end)
+            ]
+            return message.model_copy(
+                update={
+                    "content": parts.content[text_start:content_end],
+                    **({"annotations": run_annotations} if parts.annotations else {}),
+                }
+            )
         case SearchRun():
             return message
         case ToolCallRun(call_id=call_id):
             tool_call: Final = parts.tool_calls[tool_calls_end - 1]
             return message.model_copy(update={"tool_calls": [tool_call]}) if tool_call.id == call_id else None
+
+
+def _places_every_annotation(parts: _MessageParts, layout: ThinkingTextLayout, ends: Sequence[_RunSizes]) -> bool:
+    text_spans: Final = tuple(
+        (end[2] - run.chars, end[2]) for run, end in zip(layout, ends, strict=True) if isinstance(run, TextRun)
+    )
+    return all(
+        any(_cites_within(annotation, start, end) for start, end in text_spans) for annotation in parts.annotations
+    )
 
 
 def split_message_by_layout(
@@ -359,6 +402,8 @@ def split_message_by_layout(
     parts: Final = _message_parts(message)
     ends: Final = tuple(accumulate((_run_sizes(run) for run in layout), _summed))
     if parts is None or not ends or ends[-1] != parts.sizes():
+        return None
+    if not _places_every_annotation(parts, layout, ends):
         return None
     run_messages: Final = tuple(_run_message(message, parts, run, end) for run, end in zip(layout, ends, strict=True))
     split: Final = tuple(

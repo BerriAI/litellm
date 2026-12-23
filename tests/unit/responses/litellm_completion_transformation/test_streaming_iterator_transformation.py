@@ -33,7 +33,7 @@ from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
     ResponsesAPIStreamEvents,
 )
-from litellm.types.responses.main import build_web_search_call
+from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation, build_web_search_call
 from litellm.types.utils import (
     Delta,
     ModelResponse,
@@ -2899,6 +2899,83 @@ async def test_each_streamed_reasoning_item_done_carries_only_its_own_run_of_thi
         ["I'm weighing a few twist options for the watch."],
     ]
     assert done_items == completed_items
+
+
+_FIRST_PARAGRAPH: Final = "Every watch that came into Ines's shop told her how it had been worn."
+_CITED_TWIST: Final = "A repairer's mark inside the caseback names who last opened it."
+_STREAMED_CONVERSE_CITED_TWIST: Final[tuple[dict[str, object], ...]] = (
+    {"delta": {"reasoningContent": {"text": "I'm planning a short story."}}, "contentBlockIndex": 0},
+    {"delta": {"reasoningContent": {"signature": "c2lnLW9uZQ=="}}, "contentBlockIndex": 0},
+    {"contentBlockIndex": 0},
+    {"delta": {"text": _FIRST_PARAGRAPH}, "contentBlockIndex": 1},
+    {"contentBlockIndex": 1},
+    {"delta": {"reasoningContent": {"text": "I'm weighing a twist."}}, "contentBlockIndex": 2},
+    {"delta": {"reasoningContent": {"signature": "c2lnLXR3bw=="}}, "contentBlockIndex": 2},
+    {"contentBlockIndex": 2},
+    {
+        "delta": {
+            "citation": {
+                "title": "Watch repair basics",
+                "source": "https://example.com/watch-repair",
+                "sourceContent": [{"text": _CITED_TWIST}],
+                "location": {"searchResultLocation": {"searchResultIndex": 0, "start": 0, "end": 1}},
+            }
+        },
+        "contentBlockIndex": 3,
+    },
+    {"delta": {"text": _CITED_TWIST[:20]}, "contentBlockIndex": 3},
+    {"delta": {"text": _CITED_TWIST[20:]}, "contentBlockIndex": 3},
+    {"contentBlockIndex": 3},
+    {"stopReason": "end_turn"},
+)
+
+
+def _cited_texts(text: str, annotations: Iterable[GenericResponseOutputItemContentAnnotation]) -> list[str]:
+    return [text[annotation.start_index : annotation.end_index] for annotation in annotations]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_streamed_citation_after_interleaved_thinking_points_into_its_own_message(sync_mode: bool) -> None:
+    from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
+
+    model: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    decoder: Final = AWSEventStreamDecoder(model=model)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model=model,
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            map(decoder.converse_chunk_parser, _STREAMED_CONVERSE_CITED_TWIST)
+        ),
+        request_input="Write a paragraph, think about a twist, then write the twist with a source.",
+        responses_api_request={},
+        custom_llm_provider="bedrock",
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    texts: Final = {event.item_id: event.text for event in events if event.type == "response.output_text.done"}
+    added: Final = [event for event in events if event.type == "response.output_text.annotation.added"]
+    done_messages: Final = [
+        event.item for event in events if event.type == "response.output_item.done" and event.item.type == "message"
+    ]
+    completed_messages: Final = [item for item in events[-1].response.output if item.type == "message"]
+    expected: Final = [(_FIRST_PARAGRAPH, []), (_CITED_TWIST, [_CITED_TWIST])]
+    assert [
+        (
+            texts[event.item_id],
+            _cited_texts(texts[event.item_id], [GenericResponseOutputItemContentAnnotation(**event.annotation)]),
+        )
+        for event in added
+    ] == expected[1:]
+    assert [
+        (item.content[0]["text"], _cited_texts(item.content[0]["text"], item.content[0]["annotations"]))
+        for item in done_messages
+    ] == expected
+    assert [
+        (item.content[0].text, _cited_texts(item.content[0].text, item.content[0].annotations))
+        for item in completed_messages
+    ] == expected
+    assert [item.id for item in done_messages] == [item.id for item in completed_messages]
 
 
 def _streamed_search(index: int, call_id: str, query: str) -> tuple[dict[str, object], ...]:
