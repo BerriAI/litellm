@@ -150787,10 +150787,10 @@
         "alias_of": "anthropic_google_cloud/claude-fable-5-2"
     },
     "anthropic_google_cloud/claude-opus-latest": {
-        "alias_of": "anthropic_google_cloud/claude-opus-5-5"
+        "alias_of": "anthropic_google_cloud/claude-opus-5-6"
     },
     "anthropic_google_cloud/claude-sonnet-latest": {
-        "alias_of": "anthropic_google_cloud/claude-sonnet-5-5"
+        "alias_of": "anthropic_google_cloud/claude-sonnet-5-6"
     },
     "anthropic_google_cloud/claude-haiku-latest": {
         "alias_of": "anthropic_google_cloud/claude-haiku-5-5"
