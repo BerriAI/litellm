@@ -1184,16 +1184,19 @@ class LiteLLM_Proxy_MCP_Handler:
                     except Exception:
                         verbose_logger.exception("Failed to run pre_call for MCP tool logging")
 
+                logged_server = (
+                    global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name) or mcp_server
+                )
                 standard_logging_mcp_tool_call: StandardLoggingMCPToolCall = {
                     "name": sanitized_tool_name,
                     "arguments": parsed_arguments,
                     "namespaced_tool_name": tool_name,
-                    "mcp_server_id": mcp_server.server_id if mcp_server else None,
+                    "mcp_server_id": logged_server.server_id if logged_server else None,
                 }
-                if mcp_server:
-                    mcp_info = mcp_server.mcp_info or {}
+                if logged_server:
+                    mcp_info = logged_server.mcp_info or {}
                     standard_logging_mcp_tool_call["mcp_server_name"] = (
-                        mcp_info.get("server_name") or getattr(mcp_server, "server_name", None) or server_name
+                        mcp_info.get("server_name") or getattr(logged_server, "server_name", None) or server_name
                     )
                     logo_url = mcp_info.get("logo_url")
                     if logo_url:

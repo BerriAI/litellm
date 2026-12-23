@@ -1184,6 +1184,39 @@ async def test_new_user_license_gate_counts_only_billable_users(mocker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("license_data", [None, {}, {"max_teams": 1}])
+async def test_new_user_does_not_count_users_when_the_license_sets_no_user_limit(
+    mocker: MockerFixture, license_data: dict[str, int] | None
+) -> None:
+    from litellm.proxy.auth.litellm_license import LicenseCheck
+
+    for duplicate_check in ("_check_duplicate_user_email", "_check_duplicate_user_id"):
+        mocker.patch(
+            f"litellm.proxy.management_endpoints.internal_user_endpoints.{duplicate_check}",
+            new=AsyncMock(return_value=None),
+        )
+    license_check: Final = LicenseCheck()
+    license_check.airgapped_license_data = license_data
+    mocker.patch("litellm.proxy.proxy_server._license_check", license_check)
+    key_gen: Final = mocker.patch(
+        "litellm.proxy.management_endpoints.internal_user_endpoints.generate_key_helper_fn",
+        new=AsyncMock(side_effect=RuntimeError("reached key generation")),
+    )
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.count = AsyncMock(return_value=10_000)
+    mocker.patch("litellm.proxy.proxy_server.prisma_client", prisma)
+
+    with pytest.raises(ProxyException, match="reached key generation"):
+        await new_user(
+            data=NewUserRequest(user_role="internal_user"),
+            user_api_key_dict=UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+    assert key_gen.call_count == 1
+    assert prisma.db.litellm_usertable.count.await_count == 0, "counted users with no limit to compare against"
+
+
+@pytest.mark.asyncio
 async def test_new_user_non_admin_cannot_create_admin(mocker):
     """
     Test that non-admin users cannot create administrative users (PROXY_ADMIN or PROXY_ADMIN_VIEW_ONLY).

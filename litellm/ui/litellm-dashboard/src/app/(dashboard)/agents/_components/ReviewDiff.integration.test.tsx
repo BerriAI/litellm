@@ -56,8 +56,19 @@ describe("ReviewDiff", () => {
     });
 
     expect(screen.getByRole("heading", { name: "Destination · url" })).toBeInTheDocument();
+    expect(screen.getByText("Before")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Header names · static_headers" })).toBeInTheDocument();
-    expect(shownValues().map((text) => JSON.parse(text ?? ""))).toEqual([{ ...destination, changed: true }, headers]);
+    expect(shownValues().slice(0, 2)).toEqual([JSON.stringify(destination.old, null, 2), "Not set"]);
+    expect(JSON.parse(shownValues()[2] ?? "")).toEqual(headers);
+  });
+
+  it("says in one line that a destination stays as it is", () => {
+    const url = "https://example.com/catalog";
+
+    renderDiff({ destinations: { url: { old: url, proposed: url, changed: false } } });
+
+    expect(screen.getByText(`Not changed: "${url}"`)).toBeInTheDocument();
+    expect(shownValues()).toEqual([]);
   });
 
   it("leaves out a header group with no added, removed or changed names", () => {
@@ -87,7 +98,7 @@ describe("ReviewDiff", () => {
       protected_changes: [{ path: `headers.${markup}`, change: "added" }],
     });
 
-    expect(shownValues().slice(0, 2)).toEqual([markup, long]);
+    expect(shownValues().slice(0, 4)).toEqual([markup, long, JSON.stringify(markup), JSON.stringify(long)]);
     expect(screen.getByText(markup, { selector: "code" })).toBeInTheDocument();
     expect(screen.getByText(`headers.${markup}`)).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: `Destination · ${markup}` })).toBeInTheDocument();

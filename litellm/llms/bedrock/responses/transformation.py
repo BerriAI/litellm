@@ -186,11 +186,15 @@ def _without_disabled_reasoning_effort(
     return {**without_reasoning, "reasoning": rest} if rest else without_reasoning
 
 
+def is_kimi_k3(model: str) -> bool:
+    return re.search(r"moonshotai\.kimi-k3", model) is not None
+
+
 def _without_top_p_kimi_k3_rejects(
     params: Mapping[str, object], model: str, drop_params: bool
 ) -> dict[str, object]:  # mutable-ok: becomes the map_openai_params return value
     top_p: Final = params.get("top_p")
-    if top_p is None or top_p == KIMI_K3_TOP_P or re.search(r"moonshotai\.kimi-k3", model) is None:
+    if top_p is None or top_p == KIMI_K3_TOP_P or not is_kimi_k3(model):
         return dict(params)
     if not (drop_params or litellm.drop_params):
         raise litellm.UnsupportedParamsError(
@@ -223,6 +227,10 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         self.async_fetch_image = async_fetch_image
         self.encrypted_agent_messages = encrypted_agent_messages
 
+    @staticmethod
+    def supports_model(model: str) -> bool:
+        return bedrock_supports_openai_responses(_without_chat_completions_route(model), litellm.model_cost)
+
     @classmethod
     def for_model(cls, model: str | None) -> "BedrockOpenAIResponsesConfig | None":
         """This config when ``model`` is served on the OpenAI Responses surface, else ``None``.
@@ -234,9 +242,7 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         opt-in only moves Chat Completions calls off Converse, so a Responses call on such a
         deployment still takes this surface instead of being bridged.
         """
-        if not model or not bedrock_supports_openai_responses(
-            _without_chat_completions_route(model), litellm.model_cost
-        ):
+        if not model or not cls.supports_model(model):
             return None
         return cls(encrypted_agent_messages=bedrock_model_encrypts_agent_messages(model))
 

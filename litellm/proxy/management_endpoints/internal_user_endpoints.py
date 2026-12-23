@@ -665,8 +665,9 @@ async def new_user(
         await _check_duplicate_user_email(data.user_email, prisma_client)
 
         # Check if license is over limit
-        billable_users: Final = await UserRepository(prisma_client).count_billable_users()
-        if billable_users and _license_check.is_over_limit(total_users=billable_users):
+        if _license_check.user_seat_limit() is not None and _license_check.is_over_limit(
+            total_users=await UserRepository(prisma_client).count_billable_users()
+        ):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
@@ -3335,7 +3336,7 @@ async def ui_view_users(
             where=where,
             skip=skip,
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"user_id": "asc"}),
         )
 
         if not users:

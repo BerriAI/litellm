@@ -19069,8 +19069,10 @@ export interface paths {
          * Get Per User Analytics
          * @description Get per-user analytics including successful requests, tokens, and spend by individual users.
          *
-         *     This endpoint provides usage metrics broken down by individual users based on their
-         *     tag activity during the last 30 days ending on UTC today + 1 day.
+         *     This endpoint provides usage metrics broken down by individual users during the last 30 days
+         *     ending on UTC today + 1 day. Without a tag filter each request is counted once. With a tag
+         *     filter a request is counted once per selected tag it carries, since the daily tag rollup
+         *     keeps no per-request data.
          *
          *     Args:
          *         tag_filter: Optional filter to specific tag (legacy)
@@ -23547,6 +23549,26 @@ export interface paths {
          * @description Bulk-import MCP connectors from Anthropic mcpServers or mcp_servers JSON
          */
         post: operations["import_mcp_servers_v1_mcp_server_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/server/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Install Mcp Servers
+         * @description Add servers from the MCP catalog by name
+         */
+        post: operations["install_mcp_servers_v1_mcp_server_install_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -32803,7 +32825,7 @@ export interface components {
          * CallTypes
          * @enum {string}
          */
-        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
+        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "alist_batches" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
         /** CallbackDelete */
         CallbackDelete: {
             /** Callback Name */
@@ -33328,6 +33350,8 @@ export interface components {
             data?: string;
             /** Index */
             index?: number;
+            /** Text Offset */
+            text_offset?: number;
             /**
              * Type
              * @constant
@@ -33378,6 +33402,8 @@ export interface components {
             index?: number;
             /** Signature */
             signature?: string | null;
+            /** Text Offset */
+            text_offset?: number;
             /** Thinking */
             thinking?: string;
             /**
@@ -38024,7 +38050,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["NewKeyPermission"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**
@@ -40305,6 +40331,11 @@ export interface components {
             mcp_info?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Needs Oauth Client
+             * @description The catalog entry of a server whose OAuth client an admin still has to add. Admins only.
+             */
+            needs_oauth_client?: string | null;
             /** Oauth2 Flow */
             oauth2_flow?: ("client_credentials" | "authorization_code") | null;
             oauth_identity_binding?: components["schemas"]["MCPOAuthIdentityBinding"] | null;
@@ -40851,6 +40882,10 @@ export interface components {
             azure_scope?: string | null;
             /** Azure Username */
             azure_username?: string | null;
+            /** Background Completion Window Discount Multiplier 2H */
+            background_completion_window_discount_multiplier_2h?: number | null;
+            /** Background Completion Window Discount Multiplier 8H */
+            background_completion_window_discount_multiplier_8h?: number | null;
             /** Bedrock Tags */
             bedrock_tags?: unknown[] | null;
             /** Bucket Name */
@@ -43306,6 +43341,21 @@ export interface components {
              */
             value: string;
         };
+        /** MCPCatalogInstallRequest */
+        MCPCatalogInstallRequest: {
+            /**
+             * Access Groups
+             * @default []
+             */
+            access_groups: string[];
+            /**
+             * Allow All Keys
+             * @default false
+             */
+            allow_all_keys: boolean;
+            /** Servers */
+            servers: string[];
+        };
         /** MCPConnectorEntry */
         MCPConnectorEntry: {
             /** Args */
@@ -44600,7 +44650,7 @@ export interface components {
              * Mode
              * @default chat
              */
-            mode: string | ("chat" | "embedding" | "completion" | "image_generation" | "audio_transcription" | "rerank" | "moderations") | null;
+            mode: string | ("chat" | "embedding" | "completion" | "image_generation" | "audio_transcription" | "rerank" | "moderations" | "ocr") | null;
             /** Model Group */
             model_group: string;
             /** Otpm */
@@ -45030,6 +45080,48 @@ export interface components {
             tpm_limit?: number | null;
             /** User Id */
             user_id: string;
+        };
+        /** NewKeyPermission */
+        NewKeyPermission: {
+            /** Agent Access Groups */
+            agent_access_groups?: string[] | null;
+            /** Agents */
+            agents?: string[] | null;
+            /** Apps */
+            apps?: string[] | null;
+            /** Blocked Tools */
+            blocked_tools?: string[] | null;
+            /** Mcp Access Groups */
+            mcp_access_groups?: string[] | null;
+            /**
+             * Mcp Auth Profiles
+             * @description Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.
+             */
+            mcp_auth_profiles?: {
+                [key: string]: string;
+            } | null;
+            /** Mcp Servers */
+            mcp_servers?: string[] | null;
+            /** Mcp Tool Permissions */
+            mcp_tool_permissions?: {
+                [key: string]: string[];
+            } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
+            /** Mcp Tool Search Enabled */
+            mcp_tool_search_enabled?: boolean | null;
+            /** Mcp Tool Search Ranking */
+            mcp_tool_search_ranking?: ("keyword" | "embedding") | null;
+            /** Mcp Toolsets */
+            mcp_toolsets?: string[] | null;
+            /** Models */
+            models?: string[] | null;
+            /** Search Tools */
+            search_tools?: string[] | null;
+            /** Skills */
+            skills?: string[] | null;
+            /** Vector Stores */
+            vector_stores?: string[] | null;
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
@@ -51040,9 +51132,7 @@ export interface components {
              */
             mode: "auto" | "required";
             /** Tools */
-            tools: {
-                [key: string]: unknown;
-            }[];
+            tools: unknown[];
             /**
              * Type
              * @constant
@@ -59224,6 +59314,10 @@ export interface components {
             azure_scope?: string | null;
             /** Azure Username */
             azure_username?: string | null;
+            /** Background Completion Window Discount Multiplier 2H */
+            background_completion_window_discount_multiplier_2h?: number | null;
+            /** Background Completion Window Discount Multiplier 8H */
+            background_completion_window_discount_multiplier_8h?: number | null;
             /** Bedrock Tags */
             bedrock_tags?: unknown[] | null;
             /** Bucket Name */
@@ -86414,7 +86508,7 @@ export interface operations {
                 request_id?: string | null;
                 /** @description Time from which to start viewing key spend */
                 start_date?: string | null;
-                /** @description Time till which to view key spend */
+                /** @description Last UTC day, in YYYY-MM-DD, to view key spend for. The whole day is included */
                 end_date?: string | null;
                 /** @description When start_date and end_date are provided, summarize=true returns aggregated data by date (legacy behavior), summarize=false returns filtered individual logs */
                 summarize?: boolean;
@@ -86522,6 +86616,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */
@@ -86644,6 +86740,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */
@@ -94855,6 +94953,39 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["MCPConnectorImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPConnectorImportResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    install_mcp_servers_v1_mcp_server_install_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPCatalogInstallRequest"];
             };
         };
         responses: {
