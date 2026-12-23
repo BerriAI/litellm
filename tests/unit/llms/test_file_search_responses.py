@@ -450,6 +450,41 @@ class TestManagedFilesVectorStoreAccess:
         assert status == expected_status
 
     @pytest.mark.asyncio
+    async def test_F3c_forged_id_reusing_an_owned_store_uuid_is_refused(self):
+        """An id that copies the caller's own store uuid but names another provider store has no creation record."""
+        from fastapi import HTTPException
+        from litellm_enterprise.proxy.hooks.managed_vector_stores import (
+            PROXY_LiteLLMManagedVectorStores as ManagedVectorStores,
+        )
+
+        hook = self._make_hook()
+        owned_id = _make_unified_vs_id(unified_uuid="uuid-created")
+        forged_id = _make_unified_vs_id(unified_uuid="uuid-created", provider_resource_id="vs_other_tenant")
+        owned_record = {"unified_resource_id": owned_id, "created_by": "user-owner", "team_id": "team-owner"}
+
+        created_stores = ManagedVectorStores.__new__(ManagedVectorStores)
+        created_stores.get_unified_resource_id = AsyncMock(
+            side_effect=lambda unified_resource_id, *_: {owned_id: owned_record}.get(unified_resource_id)
+        )
+        proxy_logging_obj = MagicMock()
+        proxy_logging_obj.get_proxy_hook.side_effect = {"managed_vector_stores": created_stores}.get
+
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+            patch(
+                "litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids",
+                AsyncMock(return_value=[]),
+            ),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await hook.check_vector_store_ids_access(
+                [forged_id, owned_id], UserAPIKeyAuth(user_id="user-caller", team_id="team-owner")
+            )
+
+        assert exc_info.value.status_code == 403
+
+    @pytest.mark.asyncio
     async def test_F4_no_team_on_vs_allowed(self):
         """Legacy vector store with no team_id — accessible to all."""
         hook = self._make_hook()

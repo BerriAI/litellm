@@ -2500,8 +2500,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         found_uuids = {row.vector_store_id for row in rows}
 
         created_stores: Final = proxy_logging_obj.get_proxy_hook("managed_vector_stores")
-        for uuid, original_id in uuid_to_unified.items():
-            if uuid in found_uuids:
+        for original_id in dict.fromkeys(vector_store_ids):
+            uuid = extract_unified_uuid_from_unified_id(original_id)
+            if not uuid or uuid in found_uuids:
                 continue
             if isinstance(
                 created_stores, _UnifiedVectorStoreAccessChecker
