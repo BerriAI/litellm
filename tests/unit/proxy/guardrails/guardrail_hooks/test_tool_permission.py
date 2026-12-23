@@ -2,6 +2,7 @@
 Unit tests for Tool Permission Guardrail (OpenAI tool_calls semantics)
 """
 
+import base64
 import copy
 import json
 import logging
@@ -22,6 +23,7 @@ from litellm.caching.dual_cache import DualCache
 from fastapi import HTTPException
 
 from litellm.exceptions import GuardrailRaisedException
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import update_messages_with_model_file_ids
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.tool_permission import (
@@ -1954,6 +1956,14 @@ class TestToolPermissionGuardrailInMemoryUpdate:
 
 
 _CSV_UPLOAD: Final = {"type": "file", "file": {"file_id": "file_011CsvUpload", "format": "text/csv"}}
+
+
+def _managed_file(mime_type: str, provider_file_id: str) -> dict[str, object]:
+    unified_id: Final = (
+        f"litellm_proxy:{mime_type};unified_id,6f1c2d3e-0000-4000-8000-000000000000;"
+        f"target_model_names,claude;llm_output_file_id,{provider_file_id}"
+    )
+    return {"type": "file", "file": {"file_id": base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")}}
 _WEATHER_TOOL: Final = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
 
 
@@ -2039,6 +2049,41 @@ class TestToolPermissionGuardrailContainerUploads:
         assert [(entry["guardrail_name"], entry["guardrail_status"]) for entry in logged] == [
             ("container-uploads", "guardrail_intervened")
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "part",
+        [
+            _managed_file("application/pdf", "file_011Pdf"),
+            _managed_file("image/png", "file_011Png"),
+            _managed_file("text/csv", "file_011Csv"),
+            {"type": "file", "file": {"file_id": "file_011Pdf", "format": "application/pdf"}},
+            {"type": "file", "file": {"file_id": "file_011Unknown"}},
+            _CSV_UPLOAD,
+        ],
+        ids=["managed_pdf", "managed_image", "managed_csv", "pdf", "no_format", "csv"],
+    )
+    async def test_rejects_a_file_exactly_when_the_anthropic_request_adds_code_execution_for_it(
+        self, part: dict[str, object]
+    ) -> None:
+        messages: Final = [{"role": "user", "content": [{"type": "text", "text": "Sum the units column."}, part]}]
+        sent_messages: Final = update_messages_with_model_file_ids(
+            copy.deepcopy(messages), model_id=None, model_file_id_mapping={}
+        )
+        anthropic_request: Final = AnthropicConfig().transform_request(
+            model="claude-opus-5-6",
+            messages=sent_messages,
+            optional_params={"tools": [_WEATHER_TOOL]},
+            litellm_params={},
+            headers={},
+        )
+        adds_code_execution: Final = any(
+            str(tool.get("type", "")).startswith("code_execution") for tool in anthropic_request.get("tools", [])
+        )
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request = {"model": "anthropic/claude-opus-5-6", "messages": messages, "tools": [_WEATHER_TOOL]}
+
+        assert await self._rejects(guardrail, request) == adds_code_execution
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("role", ["user", "assistant", "system", "tool"])
