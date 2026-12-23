@@ -4676,6 +4676,29 @@ def test_failed_request_carries_the_listed_spend_logs_metadata_only_once_auth_pa
     assert span.attributes["litellm.provider.error.code"] == "400"
 
 
+def test_a_failed_request_sent_with_no_log_is_not_stamped(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    logger, exporter = _registered_logger_listing(monkeypatch, _SERVER_SPAN_KEYS)
+    server: Final = logger._emitter.start_span(SpanRole.PROXY_REQUEST, LITELLM_PROXY_REQUEST_SPAN_NAME)
+    set_request_root_span(server)
+
+    async def fail() -> None:
+        REQUEST_AUTH.set(UserAPIKeyAuth())
+        await logger.async_post_call_failure_hook(
+            request_data={"no-log": True, "metadata": {"spend_logs_metadata": {"decision": "block"}}},
+            original_exception=_proxy_exc("blocked", 400),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    asyncio.run(fail())
+    server.end()
+
+    (span,) = exporter.get_finished_spans()
+    assert _stamped_spend_logs_metadata(span) == {}
+    assert span.attributes["litellm.provider.error.code"] == "400"
+
+
 def test_a_failed_request_gets_the_registered_loggers_list_like_a_successful_one(monkeypatch: pytest.MonkeyPatch):
     from litellm.integrations.otel import runtime
     from litellm.proxy._types import UserAPIKeyAuth

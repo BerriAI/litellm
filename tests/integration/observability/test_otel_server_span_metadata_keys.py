@@ -498,12 +498,18 @@ def _leave_a_stream_after_its_first_chunk(rig: Rig, upstream: str, tag: str) -> 
         return rig.spans(since, trace_id, with_model_call=False)
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["sync", "stream"])
-def test_a_request_sent_with_no_log_carries_none_of_the_values(rig: Rig, stream: bool) -> None:
+@pytest.mark.parametrize(
+    ("stream", "tag_prefix", "status"),
+    [(False, "tag-", 200), (True, "tag-", 200), (False, BLOCK, 400)],
+    ids=["sync", "stream", "blocked"],
+)
+def test_a_request_sent_with_no_log_carries_none_of_the_values(
+    rig: Rig, stream: bool, tag_prefix: str, status: int
+) -> None:
     with rig.proxy.scenario() as scenario:
         model: Final = scenario.model(api_base=rig.upstream.url + "/v1")
         key: Final = scenario.key()
-        tag: Final = "tag-" + uuid.uuid4().hex
+        tag: Final = tag_prefix + uuid.uuid4().hex
         trace_id: Final = uuid.uuid4().hex
         since: Final = recorded_spans(rig.sink)[0]
         response: Final = rig.proxy.request(
@@ -517,7 +523,7 @@ def test_a_request_sent_with_no_log_carries_none_of_the_values(rig: Rig, stream:
             key=key,
             headers={"traceparent": f"00-{trace_id}-{uuid.uuid4().hex[:16]}-01"},
         )
-        assert response.status_code == 200, response.text
+        assert response.status_code == status, response.text
         spans: Final = rig.spans(since, trace_id, with_model_call=False)
 
     assert _server_spans(spans), [span["name"] for span in spans]

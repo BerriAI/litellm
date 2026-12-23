@@ -948,16 +948,11 @@ class OpenTelemetryV2(CustomLogger):
             verbose_logger.exception("server_span_metadata_keys: stamping the server span failed")
 
     def _stamp_server_span_metadata(self, data: Mapping[str, object]) -> None:
-        from litellm.litellm_core_utils.litellm_logging import Logging
-
         keys: Final = self.config.server_span_metadata_keys
         span: Final = request_root_span()
         if span is None or not span.is_recording():
             return
-        logging_obj: Final = data.get("litellm_logging_obj")
-        if isinstance(logging_obj, Logging) and not logging_obj.should_run_callback(
-            self, logging_obj.model_call_details.get("litellm_params") or {}, "async_success"
-        ):
+        if self._opted_out_of_logging(data):
             return
         logged: Final = as_str_mapping(data.get(get_metadata_variable_name_from_kwargs(data))) or {}
         scope: Final[Mapping[str, object]] = {"spend_logs_metadata": logged.get("spend_logs_metadata")}
@@ -968,6 +963,18 @@ class OpenTelemetryV2(CustomLogger):
         span.set_attributes(
             {f"{SERVER_SPAN_METADATA_PREFIX}{key}": value for key, value in allowlisted_metadata(values, keys).items()}
         )
+
+    def _opted_out_of_logging(self, data: Mapping[str, object]) -> bool:
+        """Whether the request turned this logger off, read from its logging object, or from ``no-log`` on a failure
+        whose request data no longer carries that object."""
+        from litellm.litellm_core_utils.litellm_logging import Logging
+
+        logging_obj: Final = data.get("litellm_logging_obj")
+        if isinstance(logging_obj, Logging):
+            return not logging_obj.should_run_callback(
+                self, logging_obj.model_call_details.get("litellm_params") or {}, "async_success"
+            )
+        return data.get("no-log") is True and not litellm.global_disable_no_log_param
 
     def set_phase_attributes(self, attributes: Mapping[str, str | int | float | bool]) -> None:
         span: Final = active_phase_span()
