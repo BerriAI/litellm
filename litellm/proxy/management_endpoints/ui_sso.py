@@ -2180,10 +2180,10 @@ def get_disabled_non_admin_personal_key_creation(user_role: str | None) -> bool:
     if key_generation_settings is None:
         return False
     personal_key_generation: Final = key_generation_settings.get("personal_key_generation") or {}
-    allowed_user_roles: Final = personal_key_generation.get("allowed_user_roles")
-    if allowed_user_roles is None:
+    allowed_user_roles: Final = personal_key_generation.get("allowed_user_roles") or []
+    if "proxy_admin" not in allowed_user_roles:
         return False
-    return user_role not in allowed_user_roles
+    return user_role is None or user_role not in allowed_user_roles
 
 
 async def get_existing_user_info_from_db(
