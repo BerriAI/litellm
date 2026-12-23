@@ -20289,7 +20289,7 @@ async def test_a_passthrough_block_raised_before_a_messages_stream_sends_a_frame
 class _Answers451(CustomLogger):
     async def async_post_call_failure_hook(
         self,
-        request_data: dict,
+        request_data: dict[str, object],
         original_exception: Exception,
         user_api_key_dict: UserAPIKeyAuth,
         traceback_str: str | None = None,
