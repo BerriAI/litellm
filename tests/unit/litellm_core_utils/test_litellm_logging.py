@@ -7160,6 +7160,7 @@ async def test_cold_storage_key_names_the_team_and_key_folders_the_azure_data_la
         metadata={"user_api_key_team_alias": "analytics", "user_api_key_alias": "svc/prod"},
         start_time=dt_object(2025, 1, 15, 10, 30, 45, 123456, datetime.timezone.utc),
         response_id="chatcmpl-test-12345",
+        org_s3_path="an-s3-prefix-does-not-apply",
     )
 
     assert metadata["cold_storage_object_key"] == f"{folders}2025-01-15/time-10-30-45-123456_chatcmpl-test-12345.json"

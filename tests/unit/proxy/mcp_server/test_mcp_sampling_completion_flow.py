@@ -7,6 +7,7 @@ through the proxy router / guardrails, and the end-to-end
 `handle_sampling_create_message` success and error-propagation behaviour.
 """
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,6 +19,7 @@ from litellm.proxy.mcp_server.sampling_handler import (
     _run_guardrails_and_call_llm,
     handle_sampling_create_message,
 )
+from litellm.proxy.request_auth_context import REQUEST_AUTH
 
 
 def _params(**overrides):
@@ -179,6 +181,34 @@ class TestHandleSamplingCreateMessagePipeline:
         assert isinstance(result, CreateMessageResult)
         assert result.content.text == "the answer is 42"
         assert result.stop_reason== "endTurn"
+
+    async def test_should_run_as_the_operations_caller_on_a_session_opened_by_an_earlier_one(self):
+        """An upstream session's task keeps the context it was opened in, so a long-lived one would otherwise
+        make its later calls as the caller of the operation that opened it."""
+        served_as = []
+
+        async def answer(**_):
+            served_as.append(REQUEST_AUTH.get())
+            raise ValueError("no answer needed")
+
+        module = "litellm.proxy.mcp_server.sampling_handler."
+        opened_by, calling = SimpleNamespace(user_id="opened"), SimpleNamespace(user_id="calling")
+
+        async def upstream_session():
+            REQUEST_AUTH.set(opened_by)
+            return await handle_sampling_create_message(
+                context=MagicMock(), params=_params(), default_model="gpt-4o", user_api_key_auth=calling
+            )
+
+        with (
+            patch(module + "_check_model_access", new=AsyncMock(return_value=None)),
+            patch(module + "_run_budget_checks", new=AsyncMock(return_value=None)),
+            patch(module + "_build_completion_kwargs", new=AsyncMock(return_value={"model": "gpt-4o", "messages": []})),
+            patch(module + "_run_guardrails_and_call_llm", new=answer),
+        ):
+            await asyncio.create_task(upstream_session())
+
+        assert served_as == [calling]
 
     async def test_should_reraise_known_proxy_exceptions(self):
         from litellm.exceptions import RateLimitError

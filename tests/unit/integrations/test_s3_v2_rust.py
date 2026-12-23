@@ -1129,16 +1129,15 @@ async def test_cold_storage_object_key_matches_the_uploaded_request_log_key(
     assert ("/2026-09-29/14/" in cold_key) is (granularity == "hour")
 
 
-@pytest.mark.parametrize(("cold_storage", "prefix"), [("s3_v2", "org-logs/"), ("gcs_bucket", "")])
 @pytest.mark.asyncio
-async def test_an_organizations_prefix_is_in_the_cold_storage_key_only_when_s3_is_the_cold_storage(
-    monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket, cold_storage: str, prefix: str
+async def test_an_organizations_prefix_is_in_the_cold_storage_key(
+    monkeypatch: pytest.MonkeyPatch, bucket: ScriptedBucket
 ) -> None:
-    monkeypatch.setattr(litellm, "cold_storage_custom_logger", cold_storage)
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "s3_v2")
     monkeypatch.setattr(litellm, "callbacks", [_cold_logger(monkeypatch, bucket, {"s3_path": "coldlogs"})])
 
     assert _cold_storage_key(org_s3_path="org-logs") == (
-        f"{prefix}2026-09-29/time-14-05-09-123456_{_PARTITION_ID}.json"
+        f"org-logs/2026-09-29/time-14-05-09-123456_{_PARTITION_ID}.json"
     )
 
 

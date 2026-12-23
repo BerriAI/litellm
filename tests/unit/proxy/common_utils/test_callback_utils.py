@@ -1100,6 +1100,7 @@ def test_a_key_or_team_can_save_an_entry_without_s3_destination_fields(
     stored: Final = None if before is None else _metadata_with_callback_vars(field, **before)
     assert new_s3_destination_error(field, _metadata_with_callback_vars(field, langfuse_host="a"), stored) is None
     assert new_s3_destination_error(field, {}, stored) is None
+    assert new_s3_destination_error(field, {field: 5}, stored) is None
 
 
 def test_s3_destination_fields_are_found_in_logging_sent_as_json_text() -> None:

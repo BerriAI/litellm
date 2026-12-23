@@ -3,6 +3,7 @@ import json
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Final
@@ -19,11 +20,15 @@ from integration._support.client import (
     object_value,
 )
 from integration._support.database import write_rows
+from integration._support.mcp import INITIALIZE, McpCaller, echo_tool, register_mcp, scripted_peer
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
 
 UPSTREAM_FAILURE: Final = "upstream-failure"
 UPSTREAM_ABORT: Final = "upstream-abort"
+USE_A_TOOL: Final = "use-a-tool"
+MEET_THE_OTHERS: Final = "meet-the-others"
+CALLERS_WHO_MEET: Final = threading.Barrier(3, timeout=60)
 UNREACHABLE_BUCKET: Final = "unreachable-bucket"
 ORG_ROLE: Final = "arn:aws:iam::123456789012:role/org-logs"
 SHORT_LIVED_ROLE: Final = "arn:aws:iam::123456789012:role/short-lived"
@@ -137,12 +142,38 @@ class Rig:
         return landed[0]
 
 
+def _tool_call(name: JsonValue, text: str, *, stream: bool) -> Reply:
+    """A chat completion that asks for one call of ``name``, with ``text`` as its argument."""
+    call: Final = {
+        "index": 0,
+        "id": f"call-{uuid.uuid4().hex}",
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps({"question": text})},
+    }
+    choice: Final = {"index": 0, "finish_reason": "tool_calls"}
+    message: Final = {"role": "assistant", "content": None, "tool_calls": [call]}
+    answer: Final = {"id": f"chatcmpl-{uuid.uuid4().hex}", "created": 1, "model": "gpt-4o-mini"}
+    if not stream:
+        whole: Final = {**answer, "object": "chat.completion", "choices": [{**choice, "message": message}]}
+        return Reply(body=json.dumps(whole).encode())
+    chunk: Final = {**answer, "object": "chat.completion.chunk", "choices": [{**choice, "delta": message}]}
+    return Reply(
+        content_type="text/event-stream", chunks=(f"data: {json.dumps(chunk)}\n\n".encode(), b"data: [DONE]\n\n")
+    )
+
+
 def _provider(request: Request) -> Reply:
     if UPSTREAM_FAILURE.encode() in request.body:
         return Reply(status=503, body=b'{"error": {"message": "synthetic upstream failure"}}')
     body: Final = object_value(json.loads(request.body))
     messages: Final = body["messages"]
     assert isinstance(messages, list), body
+    tools: Final = body.get("tools")
+    if isinstance(tools, list) and USE_A_TOOL.encode() in request.body and b'"tool_call_id"' not in request.body:
+        function: Final = object_value(object_value(tools[0])["function"])
+        return _tool_call(function["name"], request.body.decode(), stream=body.get("stream") is True)
+    if tools is None and MEET_THE_OTHERS.encode() in request.body:
+        _ = CALLERS_WHO_MEET.wait()
     reply: Final = surface_reply(replace(request, body=json.dumps({**body, "messages": messages[-1:]}).encode()))
     return replace(reply, abort_after=1) if UPSTREAM_ABORT.encode() in request.body else reply
 
@@ -650,3 +681,121 @@ def test_an_org_admin_cannot_set_the_destination_of_their_organization(rig: Rig)
         assert {response.status_code for response in answers} <= {401, 403}, answers
         stored: Final = object_value(rig.proxy.get("/organization/info", {"organization_id": org})["metadata"])
         assert stored["logging"] == [entry], stored
+
+
+def _advised(rig: Rig, executor: str, advisor: str, key: str, text: str, **extra: JsonValue) -> int:
+    """A ``/v1/messages`` request whose model asks an advisor, a second model call the proxy makes itself."""
+    tool: Final[dict[str, JsonValue]] = {"type": "advisor_20260301", "name": "advisor", "model": advisor}
+    body: Final[dict[str, JsonValue]] = {
+        "model": executor,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": text}],
+        "tools": [tool],
+        **extra,
+    }
+    return rig.proxy.request("POST", "/v1/messages", body, key=key).status_code
+
+
+@pytest.mark.parametrize("forged", (False, True), ids=("plain", "naming another organization"))
+def test_calls_made_inside_simultaneous_requests_log_to_each_callers_own_bucket(rig: Rig, forged: bool) -> None:
+    marker: Final = _marker()
+    with rig.proxy.scenario() as scenario:
+        provider: Final[dict[str, JsonValue]] = {"api_base": rig.provider_url + "/v1", "api_key": "synthetic-key"}
+        executor: Final = scenario.model(model="hosted_vllm/gpt-4o-mini", **provider)
+        advisor: Final = scenario.model(model="hosted_vllm/gpt-4o-mini", **provider)
+        orgs: Final = {
+            bucket: scenario.organization(models=[executor, advisor], metadata={"logging": [_s3_entry(bucket)]})
+            for bucket in ("org-a-bucket", "org-b-bucket")
+        }
+        keys: Final = {
+            **{bucket: scenario.key(organization_id=org, models=[executor, advisor]) for bucket, org in orgs.items()},
+            BUCKET: scenario.key(models=[executor, advisor]),
+        }
+        another: Final = scenario.organization(metadata={"logging": [_s3_entry("another-bucket")]})
+        claims: Final[dict[str, JsonValue]] = {
+            "user_api_key_org_id": another,
+            "user_api_key_auth": {
+                "org_id": another,
+                "organization_metadata": {"logging": [_s3_entry("another-bucket")]},
+            },
+            "litellm_trusted_callback_vars": {"s3_bucket_name": "another-bucket"},
+        }
+        extra: Final = {**claims, "metadata": claims, "litellm_metadata": claims} if forged else {}
+        with ThreadPoolExecutor(max_workers=len(keys)) as pool:
+            answered: Final = tuple(
+                pool.map(
+                    lambda caller: _advised(
+                        rig,
+                        executor,
+                        advisor,
+                        caller[1],
+                        f"{marker}-{caller[0]} {USE_A_TOOL} {MEET_THE_OTHERS}",
+                        **extra,
+                    ),
+                    keys.items(),
+                )
+            )
+        assert answered == (200, 200, 200)
+
+        def logged(marked: str) -> tuple[StoredLog, ...]:
+            return eventually(lambda: rig.sink.logs_of(marked), lambda logs: len(logs) >= 2, seconds=60)
+
+        for bucket in keys:
+            assert {log.payload["model_group"] for log in logged(f"{marker}-{bucket}")} == {executor, advisor}
+            assert rig.sink.buckets_of(f"{marker}-{bucket}") == (bucket, bucket)
+
+
+@pytest.mark.parametrize("stream", (False, True), ids=("unary", "stream"))
+def test_mcp_calls_made_inside_a_request_are_logged_and_read_back_from_the_organizations_bucket(
+    rig: Rig, stream: bool
+) -> None:
+    marker: Final = _marker()
+    bucket: Final = "org-mcp-bucket"
+    with rig.proxy.scenario() as scenario, scripted_peer(echo_tool("lookup")) as peer:
+        server: Final = register_mcp(scenario, peer, f"orgs3{uuid.uuid4().hex[:8]}")
+        model: Final = scenario.model(
+            model="custom_openai/gpt-4o-mini", api_base=rig.provider_url + "/v1", api_key="synthetic-key"
+        )
+        org: Final = scenario.organization(
+            models=[model], metadata={"logging": [_s3_entry(bucket, s3_path="org-logs")]}
+        )
+        key: Final = scenario.key(organization_id=org, models=[model], object_permission={"mcp_servers": [server]})
+        tools: Final[list[JsonValue]] = [
+            {"type": "mcp", "server_label": "litellm", "server_url": "litellm_proxy", "require_approval": "never"}
+        ]
+        _ = _turn(rig, model, key, f"{marker} {USE_A_TOOL}", stream=stream, tools=tools)
+
+        def rows() -> Mapping[str, tuple[str, str]]:
+            found: Final = rig.proxy.rows(
+                "SELECT request_id, call_type, metadata->>'cold_storage_object_key' AS object_key "
+                'FROM "LiteLLM_SpendLogs" WHERE organization_id = %s',
+                (org,),
+            )
+            return {str(row["call_type"]): (str(row["request_id"]), str(row["object_key"])) for row in found}
+
+        logged: Final = eventually(rows, lambda found: len(found) == 3, seconds=70)
+        assert set(logged) == {"aresponses", "list_mcp_tools", "call_mcp_tool"}, logged
+        written: Final = eventually(lambda: rig.sink.logs_of(org), lambda logs: len(logs) >= 3, seconds=60)
+        assert {log.path for log in written} == {f"{bucket}/{object_key}" for _, object_key in logged.values()}
+        status, shown = _logs_page(rig, logged["call_mcp_tool"][0])
+        assert status == 200 and marker in shown, shown
+
+
+def test_an_open_mcp_session_follows_its_organizations_current_destination(rig: Rig) -> None:
+    with rig.proxy.scenario() as scenario, scripted_peer(echo_tool("lookup")) as peer:
+        server: Final = register_mcp(scenario, peer, f"orgs3{uuid.uuid4().hex[:8]}")
+        org: Final = scenario.organization(metadata={"logging": [_s3_entry("mcp-first-bucket")]})
+        key: Final = scenario.key(organization_id=org, object_permission={"mcp_servers": [server]})
+        opened: Final = McpCaller(rig.proxy, key, "mcp").rpc("initialize", INITIALIZE)
+        session: Final = opened.headers["mcp-session-id"]
+        caller: Final = McpCaller(rig.proxy, key, "mcp", headers={"mcp-session-id": session})
+
+        def lists_into(bucket: str) -> bool:
+            assert caller.list_tools().ok
+            return bucket in rig.sink.buckets_of(org)
+
+        assert eventually(lambda: lists_into("mcp-first-bucket"), bool, seconds=60)
+        assert rig.sink.buckets_of(org) == ("mcp-first-bucket",) * len(rig.sink.buckets_of(org))
+        moved: Final = {"organization_id": org, "metadata": {"logging": [_s3_entry("mcp-second-bucket")]}}
+        assert rig.proxy.request("PATCH", "/organization/update", moved).status_code == 200
+        assert eventually(lambda: lists_into("mcp-second-bucket"), bool, seconds=60)
