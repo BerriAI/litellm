@@ -269,6 +269,7 @@ from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_respon
 from litellm.proxy.telemetry.request_context import bind_call_id as bind_telemetry_call_id
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     HookRun,
+    LateStreamChunkHookWatch,
     ProxyLogging,
     _check_and_merge_model_level_guardrails,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     check_and_merge_model_level_guardrails,
@@ -3645,6 +3646,22 @@ def _metadata_logged_on(logged_on: LiteLLMLoggingObj) -> Mapping[str, object]:
     )
 
 
+def _stream_chunk_text(proxy_logging_obj: ProxyLogging, chunk: object) -> str:
+    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
+        return litellm.get_response_string(response_obj=chunk)
+    if has_attributes(chunk, _DumpsStreamChunk, "model_dump"):
+        try:
+            dumped: Final = chunk.model_dump(mode="json", exclude_none=True)
+            if is_str_keyed_dict(dumped):
+                return _content_text(dumped)
+        except Exception:
+            pass
+        return ""
+    if is_str_keyed_dict(chunk):
+        return _streamed_dict_text(proxy_logging_obj, chunk)
+    return ""
+
+
 class ProxyBaseLLMRequestProcessing:
     def __init__(self, data: dict, served_model: str | None = None, route_type: str | None = None):
         self.data = data
@@ -6479,7 +6496,15 @@ class ProxyBaseLLMRequestProcessing:
             request_data  # pyright: ignore[reportUnknownArgumentType]  # request_data is the untyped proxy request dict
         )
         cost_injection_enabled: Final = stream_cost_injection_requested(request_headers)
-        fast_path = not ProxyLogging.has_streaming_chunk_hook_overrides() and not cost_injection_enabled
+        hook_needed_at_start: Final = ProxyLogging.has_streaming_chunk_hook_overrides()
+        fast_path = not hook_needed_at_start and not cost_injection_enabled  # rebind-ok: a hook can appear mid-stream
+        late_hook_watch: Final = LateStreamChunkHookWatch(
+            hook_needed_at_start=hook_needed_at_start or cost_injection_enabled
+        )
+
+        def chunk_text(chunk: object) -> str:
+            return _stream_chunk_text(proxy_logging_obj, chunk)
+
         debug_enabled: Final = verbose_proxy_logger.isEnabledFor(logging.DEBUG)
         stream_completed = False
         client_disconnected = False
@@ -6506,6 +6531,12 @@ class ProxyBaseLLMRequestProcessing:
                 if debug_enabled:
                     verbose_proxy_logger.debug("async_data_generator: received streaming chunk - %s", chunk)
 
+                if fast_path:
+                    text_before_hook = late_hook_watch.text_sent_before_hook_appeared(chunk, chunk_text)
+                    if text_before_hook is not None:
+                        fast_path = False
+                        str_so_far = text_before_hook
+
                 if not fast_path:
                     chunk = await proxy_logging_obj.async_post_call_streaming_hook(
                         user_api_key_dict=user_api_key_dict,
@@ -6513,19 +6544,7 @@ class ProxyBaseLLMRequestProcessing:
                         data=request_data,
                         str_so_far=str_so_far,
                     )
-
-                    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
-                        response_str = litellm.get_response_string(response_obj=chunk)
-                        str_so_far += response_str
-                    elif has_attributes(chunk, _DumpsStreamChunk, "model_dump"):
-                        try:
-                            d = chunk.model_dump(mode="json", exclude_none=True)
-                            if is_str_keyed_dict(d):
-                                str_so_far += _content_text(d)
-                        except Exception:
-                            pass
-                    elif is_str_keyed_dict(chunk):
-                        str_so_far += _streamed_dict_text(proxy_logging_obj, chunk)
+                    str_so_far += chunk_text(chunk)
 
                     model_name = request_data.get("model", "")
                     chunk = process_chunk_with_cost_injection(

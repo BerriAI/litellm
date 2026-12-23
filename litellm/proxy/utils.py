@@ -2599,6 +2599,25 @@ def _resolves_own_stream_chunk_hook(callback: object) -> bool:
     return getattr(hook, "__func__", None) is not CustomLogger.async_post_call_streaming_hook
 
 
+class LateStreamChunkHookWatch:
+    """Tells a stream that began without a per-chunk hook when a callback gains one, with the text sent so far."""
+
+    def __init__(self, hook_needed_at_start: bool) -> None:
+        self._watching: bool = not hook_needed_at_start and ProxyLogging.callback_capabilities().has_guardrail
+        self._unchecked_chunks: Final[list[object]] = []  # mutable-ok: grows as the stream sends chunks
+
+    def text_sent_before_hook_appeared(self, chunk: object, chunk_text: Callable[[object], str]) -> str | None:
+        if not self._watching:
+            return None
+        if not ProxyLogging.has_streaming_chunk_hook_overrides():
+            self._unchecked_chunks.append(chunk)
+            return None
+        self._watching = False
+        text: Final = "".join(chunk_text(sent) for sent in self._unchecked_chunks)
+        self._unchecked_chunks.clear()
+        return text
+
+
 def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
     return subclass_overrides_hook(type(callback), "apply_guardrail", CustomGuardrail) and not getattr(
         callback, "use_native_lifecycle_hooks", False

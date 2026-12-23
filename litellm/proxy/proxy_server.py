@@ -1144,6 +1144,7 @@ from litellm.proxy.ui_crud_endpoints.user_banner_endpoints import (
     router as user_banner_endpoints_router,
 )
 from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
+    LateStreamChunkHookWatch,
     PrismaClient,
     ProxyLogging,
     ProxyUpdateSpend,
@@ -10590,11 +10591,13 @@ async def _apply_streaming_chunk_hooks(
         str_so_far=str_so_far if str_so_far else None,
     )
 
-    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
-        response_str: Final = litellm.get_response_string(response_obj=chunk)
-        str_so_far += response_str
+    return chunk, str_so_far + _model_chunk_text(chunk)
 
-    return chunk, str_so_far
+
+def _model_chunk_text(chunk: object) -> str:
+    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
+        return litellm.get_response_string(response_obj=chunk)
+    return ""
 
 
 def _format_streaming_sse_chunk(chunk: object) -> str | bytes:
@@ -10913,7 +10916,8 @@ async def async_data_generator(
         # a class overrides the per-chunk hook. Coalescing them into a single flag forced wasted
         # ``get_response_string`` work per chunk on every deployment that
         # happened to ship a streaming-iterator override (the default).
-        needs_per_chunk_hook: Final = proxy_logging_obj.needs_per_chunk_streaming_hook()
+        needs_per_chunk_hook = proxy_logging_obj.needs_per_chunk_streaming_hook()  # rebind-ok: can turn on mid-stream
+        late_hook_watch: Final = LateStreamChunkHookWatch(hook_needed_at_start=needs_per_chunk_hook)
         stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
@@ -10953,6 +10957,11 @@ async def async_data_generator(
             chunk = item
             provider_answered = True
             chunk_received_at = time.perf_counter()
+            if not needs_per_chunk_hook:
+                text_before_hook = late_hook_watch.text_sent_before_hook_appeared(chunk, _model_chunk_text)
+                if text_before_hook is not None:
+                    needs_per_chunk_hook = True
+                    _str_so_far = text_before_hook
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
                 chunk, _str_so_far = await _apply_streaming_chunk_hooks(
