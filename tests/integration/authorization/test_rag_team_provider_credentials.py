@@ -1162,7 +1162,7 @@ def test_files_upload_by_a_key_restricted_under_the_team_wildcard_uses_the_team_
     assert rag_rig.signatures() == (("wildcard", "POST", "/v1/files", f"Bearer {WILDCARD_API_KEY}"),)
 
 
-@pytest.mark.parametrize("batch_options", ({}, {"litellm_credential_name": "no-such-credential"}), ids=("plain", "credential_name"))
+@pytest.mark.parametrize("names_a_credential", (False, True), ids=("plain", "credential_name"))
 @pytest.mark.parametrize(
     ("caller", "prefix", "api_key", "reads_input"),
     (
@@ -1178,9 +1178,10 @@ def test_batch_create_reads_the_input_and_creates_the_batch_through_the_team_dep
     prefix: str,
     api_key: str,
     reads_input: bool,
-    batch_options: Mapping[str, JsonValue],
+    names_a_credential: bool,
 ) -> None:
     key: Final = getattr(rag_rig.tenants, caller)
+    batch_options: Final = {"litellm_credential_name": rag_rig.tenants.credential_name} if names_a_credential else {}
     uploaded: Final = rag_rig.gateway.request_multipart(
         "/v1/files", {"purpose": "batch"}, {"file": BATCH_INPUT}, key=key
     )
@@ -1203,6 +1204,33 @@ def test_batch_create_reads_the_input_and_creates_the_batch_through_the_team_dep
         *input_read,
         (prefix, "POST", "/v1/batches", bearer),
     )
+
+
+def test_batch_create_naming_an_unloaded_credential_is_refused_before_the_batch_reaches_the_provider(
+    rag_rig: RagRig,
+) -> None:
+    key: Final = rag_rig.tenants.team_a_key
+    uploaded: Final = rag_rig.gateway.request_multipart(
+        "/v1/files", {"purpose": "batch"}, {"file": BATCH_INPUT}, key=key
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    file_id: Final = string_value(object_value(uploaded.json())["id"])
+
+    created: Final = rag_rig.gateway.request(
+        "POST",
+        "/v1/batches",
+        {
+            "input_file_id": file_id,
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "litellm_credential_name": "no-such-credential",
+        },
+        key=key,
+    )
+
+    assert created.status_code == 400, created.text
+    assert "No credential named 'no-such-credential' is loaded" in created.text, created.text
+    assert rag_rig.signatures() == (("team", "POST", "/v1/files", f"Bearer {TEAM_API_KEY}"),)
 
 
 def test_gemini_ingest_never_receives_the_team_openai_key(rag_rig: RagRig) -> None:
