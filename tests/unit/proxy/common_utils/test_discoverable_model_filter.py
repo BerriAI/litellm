@@ -111,8 +111,10 @@ def test_flagged_team_model_is_undiscoverable_for_its_team_member():
     assert undiscoverable_model_names(["gpt-4", "team-gpt"], router, member, "team1") == {"team-gpt"}
 
 
-def test_alias_written_with_a_flagged_team_public_name_is_undiscoverable_for_its_team_member():
+@pytest.mark.parametrize("wildcard", [(), (_deployment("*", model="openai/*"),)])
+def test_alias_written_with_a_flagged_team_public_name_is_undiscoverable_for_its_team_member(wildcard):
     router: Final = _router(
+        *wildcard,
         _deployment("gpt-4"),
         _deployment("model_name_team1_abc", team_id="team1", team_public_model_name="team-gpt", discoverable=False),
         _deployment("model_name_team1_def", team_id="team1", team_public_model_name="team-open"),

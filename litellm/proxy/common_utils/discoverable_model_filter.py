@@ -28,9 +28,9 @@ def is_undiscoverable_model_name(model_name: str, llm_router: Router | None, tea
         return False
     registry: Final = llm_router.registry()
     alias_target: Final = registry.resolve(model_name, kind="alias")
-    deployments: Final = registry.deployments(model_name, team_id=team_id) or (
+    deployments: Final = (
         registry.deployments(alias_target, team_id=team_id) if alias_target is not None else None
-    )
+    ) or registry.deployments(model_name, team_id=team_id)
     if not deployments:
         return False
     return all(is_undiscoverable_deployment(deployment) for deployment in deployments)
