@@ -7,6 +7,7 @@ config:
         api_key: provider-key
         api_base: https://api.anthropic.com
         rpm: 300
+        max_parallel_requests: 20
         tpd: 1000000
         rpd: 10000
         daily_reset_time: "09:00"
@@ -33,6 +34,8 @@ config:
     drop_params: true
     cost_discount_config: {anthropic: 0.1, vertex_ai/claude-*: 0.2}
     prometheus_emit_stream_label: true
+    turn_off_message_logging: true
+    modify_params: true
   general_settings:
     master_key: gateway-key
     max_request_size_mb: 1

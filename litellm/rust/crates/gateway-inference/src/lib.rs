@@ -8,6 +8,7 @@ mod base_model_billing;
 mod caching;
 mod checked;
 pub mod client_headers;
+mod deployment_slots;
 mod error;
 mod group_usage;
 mod headers;
@@ -46,6 +47,7 @@ use litellm_secrets::source::SecretSource;
 
 pub use caching::ResponseCaching;
 pub use checked::{BodyCheck, Checked};
+pub use deployment_slots::SlotsTaken;
 pub use error::{BodyError, Ended, Error};
 pub use group_usage::{GroupLimits, group_limits};
 pub use headers::ExposedHeader;
@@ -85,6 +87,9 @@ pub struct Gateway<H> {
     /// `general_settings.forward_client_headers_to_llm_api is True`, which sends the client
     /// headers [`client_headers::forwarded`] keeps on to the provider.
     forward_client_headers_to_llm_api: bool,
+    /// `litellm.modify_params is True`, which lowers a call's `max_tokens` to what its model can
+    /// answer with.
+    modify_params: bool,
 }
 
 impl<H: Host> Gateway<H> {
@@ -102,6 +107,13 @@ impl<H: Host> Gateway<H> {
     pub fn with_forward_client_headers_to_llm_api(self, forward: bool) -> Self {
         Self {
             forward_client_headers_to_llm_api: forward,
+            ..self
+        }
+    }
+
+    pub fn with_modify_params(self, modify_params: bool) -> Self {
+        Self {
+            modify_params,
             ..self
         }
     }
@@ -245,6 +257,7 @@ impl<H: Host> Gateway<H> {
             use_x_forwarded_for: false,
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
             forward_client_headers_to_llm_api: false,
+            modify_params: false,
         })
     }
 }

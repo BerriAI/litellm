@@ -12,6 +12,7 @@ use litellm_router_core::FailureKind;
 use serde_json::{Map, Value, json};
 
 use crate::{
+    deployment_slots::SlotsTaken,
     headers::Routing,
     hooks::{HookError, Refusal},
 };
@@ -33,6 +34,9 @@ pub enum Error {
     Ocr(#[from] OcrError),
     #[error(transparent)]
     NoDeployments(#[from] NoDeployments),
+    /// The attempt found every `max_parallel_requests` slot of its deployment taken.
+    #[error("litellm.RateLimitError: {0}")]
+    SlotsTaken(#[from] SlotsTaken),
     #[error(transparent)]
     Routing(litellm_router_core::Error),
     #[error("{}", .0.message)]
@@ -185,7 +189,7 @@ impl Error {
             Self::ModelAccess(_) => StatusCode::FORBIDDEN,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::InvalidBody(_) | Self::UnknownModel { .. } => StatusCode::BAD_REQUEST,
-            Self::NoDeployments(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::NoDeployments(_) | Self::SlotsTaken(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::BodyRejected(_) => StatusCode::UNAUTHORIZED,
             Self::Internal | Self::Callback(_) | Self::Credentials(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -302,7 +306,7 @@ impl Error {
     fn message(&self) -> String {
         match self {
             Self::Refused(refusal) => refusal.message.clone(),
-            Self::ModelAccess(_) | Self::BodyRejected(_) => self.to_string(),
+            Self::ModelAccess(_) | Self::BodyRejected(_) | Self::SlotsTaken(_) => self.to_string(),
             Self::Routing(error) if let Some(refused) = rate_limit_refusal(error) => refused,
             Self::InvalidBody(_)
             | Self::UnknownModel { .. }

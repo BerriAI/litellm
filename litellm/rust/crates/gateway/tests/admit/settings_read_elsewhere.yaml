@@ -1,0 +1,57 @@
+# Settings that shape key and team management, sign-in, another route or a job of the Python process.
+# No Messages call reads one, so a request stays in Rust under all of them.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    audit_log_callbacks: [s3_v2]
+    s3_audit_callback_params: {s3_bucket_name: audit}
+    default_internal_user_params: {user_role: internal_user_viewer, max_budget: 5}
+    default_team_params: {max_budget: 50}
+    default_key_generate_params: {duration: 30d}
+    upperbound_key_generate_params: {max_budget: 100}
+    key_generation_settings: {team_key_generation: {allowed_team_member_roles: [admin]}}
+    max_internal_user_budget: 10
+    internal_user_budget_duration: 1mo
+    ui_theme_config: {logo_url: https://logo.example/logo.png}
+    public_model_groups: [claude]
+    datadog_params: {turn_off_message_logging: true}
+    vertex_ai_safety_settings: []
+    require_managed_files: true
+    suppress_debug_info: true
+    model_fallbacks: []
+    telemetry: false
+  general_settings:
+    master_key: gateway-key
+    ui_access_mode: admin_only
+    control_plane_url: https://control.example
+    custom_key_generate: hooks.generate_key
+    custom_sso: hooks.sign_in
+    default_team_disabled: true
+    disable_env_credential_login: true
+    disable_custom_api_keys: true
+    password_policy_min_length: 12
+    team_admin_editable_team_fields: [team_alias]
+    max_batch_file_size_mb: 100
+    allowed_file_extensions: [.jsonl]
+    mcp_internal_ip_ranges: [10.0.0.0/8]
+    model_list_healthy_only: true
+    enable_mcp_registry: true
+    background_health_checks: true
+    health_check_interval: 300
+    health_check_details: false
+    use_shared_health_check: true
+    background_health_check_model_groups: [claude]
+    disable_reset_budget: true
+    proxy_budget_rescheduler_min_time: 60
+    scheduled_job_stagger: true
+    use_spend_logs_partitioning: true
+
+requests:
+  - name: plain
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     Error, Gateway,
+    deployment_slots::SlotsTaken,
     error::{Ended, NoDeployments},
     headers::Routing,
     hooks::{CallHooks, HeldStream},
@@ -155,7 +156,11 @@ pub async fn attempt<H: Host, A: RouteAttempt>(
     route: &A,
     attempt: &Attempt,
 ) -> Result<Served<Attempted<A::Output>>, AttemptFailure<Error>> {
-    let (output, recorded) = record::attempt(&attempt.deployment, route.run(attempt)).await;
+    let (output, recorded) = record::attempt(&attempt.deployment, async {
+        let _slot = gateway.routing().slots().enter(&attempt.deployment)?;
+        route.run(attempt).await
+    })
+    .await;
     let mut output = output.map_err(|error| attempt_failure(attempt, error))?;
     let Some(chunks) = A::stream_chunks(&mut output) else {
         let total_tokens = A::counts(&output).map_or(0, Counts::total);
@@ -238,6 +243,16 @@ fn no_response_error() -> AttemptError {
     AttemptError::new(FailureKind::InternalServer, Some(500))
 }
 
+/// A deployment with every slot taken, which another attempt may find free. No provider was
+/// called, so nothing is recorded against the deployment.
+fn slots_taken(taken: &SlotsTaken) -> AttemptError {
+    AttemptError {
+        detail: Some(taken.to_string().into()),
+        recorded: true,
+        ..AttemptError::new(FailureKind::RateLimit, Some(429))
+    }
+}
+
 /// What a route's failure says about the deployment it called, `None` for one that says
 /// nothing about it. `no_response_error` is what a call that got no answer says where it happened.
 pub(crate) fn route_failure(
@@ -271,6 +286,7 @@ pub fn attempt_failure(attempt: &Attempt, error: Error) -> AttemptFailure<Error>
         Error::Ocr(ocr) => ocr
             .upstream_response()
             .map(|response| AttemptError::from_provider(response.status, response.body, None)),
+        Error::SlotsTaken(taken) => Some(slots_taken(taken)),
         _ => None,
     };
     match facts {

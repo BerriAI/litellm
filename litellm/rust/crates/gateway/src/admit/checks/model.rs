@@ -13,7 +13,7 @@ use litellm_router_core::{Reached, registry::DeploymentFilter};
 use serde_json::{Map, Value};
 
 use super::{
-    Admit, Reason, Refused,
+    Admit, Reason, Refused, elsewhere,
     fields::{IsSet, other, unknown},
 };
 
@@ -42,7 +42,8 @@ const HONORED_EXTRA_PARAMS: [&str; 4] = [
 /// models a caller other than the master key may call, and `max_input_tokens` is the context
 /// window the pre-call checks hold a prompt to. `db_model` only marks a model the database stores,
 /// and `blocked`, which boot copies from its row, is honored while it is `false`. `base_model`
-/// names the model whose prices and context window the deployment takes.
+/// names the model whose prices and context window the deployment takes. The keys no call reads
+/// are [`elsewhere::model_info`].
 const HONORED_MODEL_INFO: [&str; 6] = [
     "id",
     "access_groups",
@@ -106,7 +107,7 @@ fn unserved_in_group(admit: &Admit, reached: &Reached) -> Option<Box<str>> {
                 .model_list
                 .iter()
                 .filter(|model| model.model_name == group)
-                .find_map(|model| deployment(model).into_iter().next())
+                .find_map(|model| deployment(admit, model).into_iter().next())
         })
         .or_else(|| {
             admit
@@ -224,8 +225,10 @@ fn signs_itself(params: &LitellmParams) -> bool {
     .is_ok_and(|resolved| CLOUD_CREDENTIAL_PROVIDERS.contains(&resolved.provider))
 }
 
-/// `rpm` and `tpm` are honored as the shuffle's weights, and `tags` as the tags a served call is
-/// logged and charged under. A deployment with no `api_key` outside
+/// `rpm` and `tpm` are honored as the shuffle's weights and, as `max_parallel_requests` is, as the
+/// slots an attempt takes one of, and `tags` as the tags a served call is
+/// logged and charged under. The loader has put the values of a `litellm_credential_name` under
+/// the params, and [`deployment`] names one it could not. A deployment with no `api_key` outside
 /// the cloud credential providers gets its credential from a flow the proxy can host and the
 /// gateway may not, as Entra and workload identity are.
 fn params(params: &LitellmParams) -> Vec<Box<str>> {
@@ -253,7 +256,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         max_retries,
         itpm,
         otpm,
-        max_parallel_requests,
+        max_parallel_requests: _,
         organization,
         tags: _,
         tag_regex,
@@ -263,7 +266,7 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
         default_api_key_rpm_limit,
         use_in_pass_through,
         use_chat_completions_api,
-        litellm_credential_name,
+        litellm_credential_name: _,
         provider_affinity_header,
         extra,
     } = params;
@@ -293,14 +296,12 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
             max_retries,
             itpm,
             otpm,
-            max_parallel_requests,
             organization,
             tag_regex,
             max_budget,
             budget_duration,
             default_api_key_tpm_limit,
             default_api_key_rpm_limit,
-            litellm_credential_name,
             provider_affinity_header,
         ],
         on: [use_in_pass_through, use_chat_completions_api]
@@ -317,17 +318,25 @@ fn params(params: &LitellmParams) -> Vec<Box<str>> {
     .collect()
 }
 
-fn deployment(model: &Model) -> Vec<Box<str>> {
+fn deployment(admit: &Admit, model: &Model) -> Vec<Box<str>> {
     let Model {
-        model_name: _,
+        model_name,
         written_params: _,
+        params_before_credential: _,
         litellm_params,
         model_info,
         blocked,
         additional_fields,
     } = model;
-    params(litellm_params)
+    let unfilled = admit.config.unfilled_credentials.iter().any(|unfilled| {
+        unfilled.model_name == *model_name
+            && litellm_params.litellm_credential_name.as_deref()
+                == Some(unfilled.credential_name.as_str())
+    });
+    unfilled
+        .then(|| "model_list.litellm_params.litellm_credential_name".into())
         .into_iter()
+        .chain(params(litellm_params))
         .chain(other(
             "model_list.model_info.",
             model_info.iter().filter_map(|(key, value)| {
@@ -337,7 +346,7 @@ fn deployment(model: &Model) -> Vec<Box<str>> {
                     && value
                         .as_str()
                         .is_some_and(|mode| SERVED_MODES.contains(&mode));
-                (!off && !served_mode).then_some(key)
+                (!off && !served_mode && !elsewhere::model_info(key)).then_some(key)
             }),
             &HONORED_MODEL_INFO,
         ))

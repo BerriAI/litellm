@@ -1,0 +1,28 @@
+# Python gives `default_internal_user_params` to a user it creates. A JWT creates none without
+# `user_id_upsert`, so the setting reaches no call. `jwt_user_id_upsert_with_defaults` holds the
+# other case.
+enterprise: true
+
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  litellm_settings:
+    default_internal_user_params:
+      user_role: internal_user_viewer
+  general_settings:
+    master_key: gateway-key
+    enable_jwt_auth: true
+    litellm_jwtauth:
+      user_id_jwt_field: sub
+
+users:
+  user-1: {sso_user_id: user-1}
+
+requests:
+  - name: a JWT naming a user the database holds
+    jwt: {claims: {sub: user-1}}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust

@@ -198,6 +198,11 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
             self.gateway.secrets.as_ref(),
         )
         .await?;
+        let body = routing::attempt_body(&self.body, attempt);
+        let body = match self.gateway.modify_params {
+            true => with_clamped_max_tokens(body, deployment, cost_map.catalog()),
+            false => body,
+        };
         let call = MessagesCall {
             timeout: routing::timeout(
                 deployment,
@@ -209,7 +214,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
             ..project(
                 deployment,
                 shaping,
-                routing::attempt_body(&self.body, attempt),
+                body,
                 self.headers,
                 self.gateway.max_base64_length_for_logging,
             )?
@@ -419,6 +424,32 @@ fn drop_paths(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `clamp_max_tokens`: `body` asking for no more output than the cost map says the deployment's
+/// model can answer with. The row is found as `get_max_tokens` finds it, under the model as
+/// written and then without its provider, and a model with no row or limit keeps what was asked.
+/// `get_modified_max_tokens` also leaves room for the prompt where input and output share one
+/// window, which no Claude row does.
+fn with_clamped_max_tokens(
+    mut body: Map<String, Value>,
+    deployment: &Deployment,
+    catalog: &Catalog,
+) -> Map<String, Value> {
+    const MAX_TOKENS: &str = "max_tokens";
+    let limit = [
+        deployment.params.model.as_str(),
+        deployment.served_model().model,
+    ]
+    .into_iter()
+    .find_map(|name| catalog.get(name)?.get("max_output_tokens")?.as_u64());
+    let asked = body.get(MAX_TOKENS).and_then(Value::as_f64);
+    if let (Some(limit), Some(asked)) = (limit, asked)
+        && asked > limit as f64
+    {
+        body.insert(MAX_TOKENS.to_owned(), limit.into());
+    }
+    body
+}
+
 fn deployment_default_params(
     deployment: &Deployment,
 ) -> impl Iterator<Item = (String, Value)> + '_ {
@@ -617,6 +648,42 @@ mod tests {
         Catalog::parse(br#"{"provider-model": {"litellm_provider": "provider"}}"#)
             .unwrap()
             .value
+    }
+
+    #[rstest]
+    #[case::over_the_limit("anthropic/claude-small", json!(9000), json!(4096))]
+    #[case::at_the_limit("anthropic/claude-small", json!(4096), json!(4096))]
+    #[case::under_the_limit("anthropic/claude-small", json!(16), json!(16))]
+    #[case::a_float_over_the_limit("anthropic/claude-small", json!(4096.5), json!(4096))]
+    #[case::the_row_of_the_model_as_written("bedrock/claude-small", json!(9000), json!(512))]
+    #[case::a_row_without_a_limit("anthropic/claude-open", json!(9000), json!(9000))]
+    #[case::no_row("anthropic/claude-new", json!(9000), json!(9000))]
+    #[case::text("anthropic/claude-small", json!("9000"), json!("9000"))]
+    fn max_tokens_is_lowered_to_what_the_model_can_answer_with(
+        #[case] model: &str,
+        #[case] asked: Value,
+        #[case] expected: Value,
+    ) {
+        let catalog = Catalog::parse(
+            json!({
+                "claude-small": {"litellm_provider": "anthropic", "max_output_tokens": 4096},
+                "bedrock/claude-small": {"litellm_provider": "bedrock", "max_output_tokens": 512},
+                "claude-open": {"litellm_provider": "anthropic"},
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap()
+        .value;
+        let body = Map::from_iter([("max_tokens".to_owned(), asked)]);
+
+        let clamped = with_clamped_max_tokens(
+            body,
+            &deployment(json!({"model": model}), json!({})),
+            &catalog,
+        );
+
+        assert_eq!(clamped["max_tokens"], expected);
     }
 
     #[rstest]

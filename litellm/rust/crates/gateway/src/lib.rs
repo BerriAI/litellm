@@ -56,7 +56,7 @@ use std::{path::Path, sync::Arc};
 use axum::Router;
 
 use litellm_callbacks_prometheus::services::Services;
-use litellm_config::{Config, Environment};
+use litellm_config::{Config, Environment, IsTrueFlag};
 use litellm_cost::adjust::{CostConfig, Discounts};
 use litellm_env::{Lookup, ProcessEnvironment};
 use litellm_gateway_inference::RoutingCache;
@@ -212,6 +212,12 @@ pub(crate) async fn inference_over(
             .collect(),
     )?
     .logging_over(router.clone())
+    .with_messages_off(
+        config
+            .litellm_settings
+            .turn_off_message_logging
+            .is_some_and(IsTrueFlag::is_on),
+    )
     .recording_into(services.clone());
     let gateway = Gateway::new(
         resources.core.clone(),
@@ -228,6 +234,12 @@ pub(crate) async fn inference_over(
     .with_use_x_forwarded_for(config.general_settings.use_x_forwarded_for)
     .with_forward_client_headers_to_llm_api(
         config.general_settings.forward_client_headers_to_llm_api == Some(true),
+    )
+    .with_modify_params(
+        config
+            .litellm_settings
+            .modify_params
+            .is_some_and(IsTrueFlag::is_on),
     )
     .with_max_base64_length_for_logging(variables.max_base64_length_for_logging)
     .with_cost_config(CostConfig {

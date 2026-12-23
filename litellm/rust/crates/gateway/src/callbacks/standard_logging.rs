@@ -438,10 +438,11 @@ pub fn standard_logging_payload(
         total_tokens: tokens(&usage, "total_tokens"),
         prompt_tokens: tokens(&usage, "prompt_tokens"),
         completion_tokens: tokens(&usage, "completion_tokens"),
-        request_tags: facts
-            .user_agent_tags
-            .iter()
-            .map(|tag| Value::from(tag.as_str()))
+        request_tags: entries
+            .deployment_tags()
+            .into_iter()
+            .chain(facts.user_agent_tags.iter().cloned())
+            .map(Value::from)
             .collect(),
         request_model_access_groups: Vec::new(),
         end_user: entries.charged.end_user_id.clone(),
@@ -588,6 +589,7 @@ mod tests {
             ],
             requester_custom_headers: Some(BTreeMap::new()),
             client_sent_oauth_token: false,
+            asks_for_redaction: false,
         };
     }
 
@@ -1025,6 +1027,25 @@ mod tests {
                 ("anthropic-ratelimit-requests-remaining", "99"),
             ]);
         }
+    }
+
+    fn served_by_a_tagged_deployment(entries: &mut CallState, deployment: &Arc<Deployment>) {
+        let mut tagged = Deployment::clone(deployment);
+        tagged.params.tags = Some(["paid".to_owned()].into());
+        tagged.params.litellm_credential_name = Some("shared".to_owned());
+        unary_success(entries, &Arc::new(tagged));
+    }
+
+    #[rstest]
+    fn a_call_logs_the_tags_of_its_deployment_before_the_user_agents() {
+        let own = |scenario: Scenario| built(scenario, false).unwrap()["request_tags"].clone();
+        let tags = ["paid", "Credential: shared"].map(Value::from);
+        let user_agent = own(unary_success).as_array().cloned().unwrap();
+
+        assert_eq!(
+            own(served_by_a_tagged_deployment),
+            Value::from([tags.to_vec(), user_agent].concat())
+        );
     }
 
     #[rstest]

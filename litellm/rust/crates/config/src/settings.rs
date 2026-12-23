@@ -452,8 +452,7 @@ pub struct LiteLlmSettings {
     pub drop_params: Option<bool>,
     #[serde_as(as = "LaxBool")]
     pub include_cost_in_streaming_usage: Option<bool>,
-    #[serde_as(as = "LaxBool")]
-    pub modify_params: Option<bool>,
+    pub modify_params: Option<IsTrueFlag>,
     #[serde_as(as = "LaxBool")]
     pub enable_anthropic_prompt_caching: Option<bool>,
     /// `bool(value)`, as Python's `litellm.reasoning_auto_summary or ...` reads the setting.
@@ -473,7 +472,14 @@ pub struct LiteLlmSettings {
     pub anthropic_beta_headers_url: Option<SecretValue>,
     pub autorouter_presets_url: Option<SecretValue>,
     pub request_timeout: Option<Spelled<f64>>,
-    pub num_retries: Option<u64>,
+    /// Python's router takes each of these where `router_settings` leaves it out.
+    pub num_retries: Option<Lenient<u32>>,
+    pub max_fallbacks: Option<Lenient<u32>>,
+    pub allowed_fails: Option<Lenient<u32>>,
+    pub fallbacks: Option<Lenient<Vec<serde_json::Value>>>,
+    pub context_window_fallbacks: Option<Lenient<Vec<serde_json::Value>>>,
+    pub content_policy_fallbacks: Option<Lenient<Vec<serde_json::Value>>>,
+    pub default_fallbacks: Option<Lenient<Vec<String>>>,
     pub cache: Option<bool>,
     pub cache_params: Option<CacheSettings>,
     #[serde_as(as = "LaxBool")]
@@ -499,6 +505,7 @@ pub struct LiteLlmSettings {
     /// As written: the proxy leaves `/metrics` open only when this is exactly `false`.
     pub require_auth_for_metrics_endpoint: Option<Value>,
     pub prometheus_emit_stream_label: Option<IsTrueFlag>,
+    pub turn_off_message_logging: Option<IsTrueFlag>,
     pub prometheus_exclude_metrics: Option<Lenient<BTreeSet<String>>>,
     pub prometheus_exclude_labels: Option<Lenient<BTreeSet<String>>>,
     pub prometheus_initialize_budget_metrics: Option<Lenient<bool>>,
@@ -845,9 +852,9 @@ mod tests {
         #[case] expected: Option<bool>,
     ) {
         let settings: LiteLlmSettings =
-            serde_json::from_value(serde_json::json!({"modify_params": written})).unwrap();
+            serde_json::from_value(serde_json::json!({"drop_params": written})).unwrap();
 
-        assert_eq!(settings.modify_params, expected);
+        assert_eq!(settings.drop_params, expected);
     }
 
     #[test]

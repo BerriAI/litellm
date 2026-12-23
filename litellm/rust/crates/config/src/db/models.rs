@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_yaml_ng::Mapping;
 use veil::Redact;
 
-use crate::{Error, Object, Value};
+use crate::{Config, Error, Object, UnfilledCredential, Value};
 
 mod upstream;
 
@@ -101,7 +101,7 @@ pub struct MissingCredential {
 
 /// A model naming a credential whose `oidc/` api_key is bound to other origins than the model
 /// calls. Python refuses each such call, so the api_key is left out and the model must not be
-/// served natively: admit sends every model naming a credential to Python.
+/// served natively: admit sends a model with an [`UnfilledCredential`] to Python.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WithheldSecret {
     pub model_name: String,
@@ -115,6 +115,43 @@ pub struct Merged {
     pub document: Value,
     pub missing_credentials: Box<[MissingCredential]>,
     pub withheld_secrets: Box<[WithheldSecret]>,
+    /// The params of each model a credential was filled into, before it was, by the model's place
+    /// in the document's `model_list`.
+    before_credentials: Box<[(usize, Value)]>,
+}
+
+impl Merged {
+    /// The document as the typed config, which names each model left without its credential.
+    pub fn into_config(self) -> Result<Config, Error> {
+        let missing = self.missing_credentials.into_iter().map(
+            |MissingCredential {
+                 model_name,
+                 credential_name,
+             }| UnfilledCredential {
+                model_name,
+                credential_name,
+            },
+        );
+        let withheld = self.withheld_secrets.into_iter().map(
+            |WithheldSecret {
+                 model_name,
+                 credential_name,
+             }| UnfilledCredential {
+                model_name,
+                credential_name,
+            },
+        );
+        let mut config = Config::from_value(self.document)?;
+        for (place, params) in self.before_credentials {
+            if let Some(model) = config.model_list.get_mut(place) {
+                model.params_before_credential = Some(params);
+            }
+        }
+        Ok(Config {
+            unfilled_credentials: missing.chain(withheld).collect(),
+            ..config
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -147,17 +184,26 @@ pub fn merge(
     let db_ids: HashSet<String> = models.iter().map(|model| model.model_id.clone()).collect();
     let mut missing_credentials = Vec::new();
     let mut withheld_secrets = Vec::new();
+    let mut before_credentials = Vec::new();
     let model_list = written
         .into_iter()
         .filter(|entry| declared_id(entry).is_none_or(|id| !db_ids.contains(&id)))
         .chain(models.into_iter().map(db_entry))
-        .map(|entry| {
-            with_credential(
+        .enumerate()
+        .map(|(place, entry)| {
+            let written = entry.get("litellm_params").cloned();
+            let filled = with_credential(
                 entry,
                 &credentials,
                 &mut missing_credentials,
                 &mut withheld_secrets,
-            )
+            );
+            before_credentials.extend(
+                written
+                    .filter(|written| filled.get("litellm_params") != Some(written))
+                    .map(|written| (place, written)),
+            );
+            filled
         })
         .collect();
     document.insert(MODEL_LIST.into(), Value::Sequence(model_list));
@@ -165,6 +211,7 @@ pub fn merge(
         document: Value::Mapping(document),
         missing_credentials: missing_credentials.into(),
         withheld_secrets: withheld_secrets.into(),
+        before_credentials: before_credentials.into(),
     })
 }
 

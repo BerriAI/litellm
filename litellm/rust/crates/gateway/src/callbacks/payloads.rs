@@ -24,6 +24,7 @@ use litellm_gateway_inference::{CallType, record::CallState};
 use litellm_python_compat::json;
 use litellm_redaction::SecretRedactor;
 use litellm_router_core::Router;
+use litellm_spend_log_row::without_message_content;
 use litellm_standard_logging::StandardLoggingPayload;
 use litellm_token_counter::TokenCounter;
 use parking_lot::Mutex;
@@ -108,6 +109,9 @@ pub struct LoggingPayloads {
     /// for a failure.
     router: Option<Router>,
     redactor: SecretRedactor,
+    /// `litellm.turn_off_message_logging is True`: a payload keeps no prompt or answer, unless
+    /// the request's own headers say otherwise.
+    messages_off: bool,
     counter: OnceLock<Option<TokenCounter>>,
 }
 
@@ -117,6 +121,7 @@ impl Default for LoggingPayloads {
             host: Arc::default(),
             router: None,
             redactor: SecretRedactor::new(MINIMUM_CUSTOM_KEY_LENGTH),
+            messages_off: false,
             counter: OnceLock::new(),
         }
     }
@@ -129,6 +134,15 @@ impl LoggingPayloads {
         Self {
             router: Some(router),
             ..Self::default()
+        }
+    }
+
+    /// These payloads, without prompts and answers when `messages_off`.
+    #[must_use]
+    pub fn with_messages_off(self, messages_off: bool) -> Self {
+        Self {
+            messages_off,
+            ..self
         }
     }
 
@@ -145,6 +159,11 @@ impl LoggingPayloads {
             .as_ref()
             .and_then(|counter| counter.count_text(text).ok())
             .map_or(0, |count| u64::try_from(count).unwrap_or(u64::MAX))
+    }
+
+    /// `should_redact_message_logging`: the request's own header, or the setting.
+    fn redacts(&self, entries: &CallState) -> bool {
+        self.messages_off || entries.request_facts.asks_for_redaction
     }
 
     /// The payload of the call `entries` records, as of now. `None` for a call that has not
@@ -165,6 +184,11 @@ impl LoggingPayloads {
             count_tokens: &count_tokens,
         };
         match standard_logging_payload(entries, &context) {
+            Ok(payload) if self.redacts(entries) => without_message_content(payload)
+                .inspect_err(|error| {
+                    tracing::error!(error = %litellm_error::Report::new(error), "the standard logging payload was not redacted, so it is not logged");
+                })
+                .ok(),
             Ok(payload) => Some(payload),
             Err(super::standard_logging::Unbuilt::NotEnded) => None,
             Err(error) => {
@@ -339,5 +363,41 @@ mod tests {
             .now_or_never()
             .unwrap();
         assert!(matches!(built, Some(None)));
+    }
+
+    #[rstest]
+    #[case::neither(false, false, false)]
+    #[case::the_setting(true, false, true)]
+    #[case::the_request(false, true, true)]
+    fn a_payload_is_built_without_messages_when_the_request_or_the_setting_says_so(
+        #[case] messages_off: bool,
+        #[case] asks_for_redaction: bool,
+        #[case] redacted: bool,
+    ) {
+        let sent = json!([{"role": "user", "content": "Hey"}]);
+        let built = || {
+            record::write(|entries| {
+                entries.call_type = Some(CallType::AnthropicMessages);
+                entries.logged_request.messages = sent.clone();
+                entries.request_facts.asks_for_redaction = asks_for_redaction;
+                entries.fail(CallFailure::ClientDisconnected, None);
+                LoggingPayloads::default()
+                    .with_messages_off(messages_off)
+                    .build(entries)
+            })
+            .flatten()
+        };
+        let payload = record::scope(CallRecord::new(), async { built() })
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let expected = match redacted {
+            true => (
+                json!([{"role": "user", "content": "redacted-by-litellm"}]),
+                json!({"text": "redacted-by-litellm"}),
+            ),
+            false => (sent, json!({})),
+        };
+        assert_eq!((payload.messages, payload.response), expected);
     }
 }

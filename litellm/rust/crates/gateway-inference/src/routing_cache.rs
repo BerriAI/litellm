@@ -16,16 +16,17 @@ use litellm_router_core::{
     health::CooldownValue,
 };
 
-use crate::worker_outcomes::WorkerOutcomes;
+use crate::{deployment_slots::DeploymentSlots, worker_outcomes::WorkerOutcomes};
 
 /// The deployments' routing state: cooldowns, usage and health checks in memory, shared through
-/// the router's Redis when there is one, and this process's own success and failure counts, which
-/// never leave it.
+/// the router's Redis when there is one, and this process's own success and failure counts and
+/// attempts in flight, which never leave it.
 pub struct RoutingCache {
     cooldowns: Arc<RouterCooldowns>,
     usage: RouterUsage,
     health: DeploymentHealth,
     outcomes: WorkerOutcomes,
+    slots: DeploymentSlots,
 }
 
 impl RoutingCache {
@@ -35,7 +36,12 @@ impl RoutingCache {
             usage: RouterUsage::new(remote.clone(), tiers.usage()),
             health: DeploymentHealth::new(remote, tiers.default_in_memory_ttl),
             outcomes: WorkerOutcomes::default(),
+            slots: DeploymentSlots::default(),
         }
+    }
+
+    pub(crate) fn slots(&self) -> &DeploymentSlots {
+        &self.slots
     }
 
     /// Each counter's value, `None` for one nothing counted.

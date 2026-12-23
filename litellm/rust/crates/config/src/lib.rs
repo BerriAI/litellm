@@ -76,8 +76,19 @@ pub struct Config {
     /// Which keys the environment set, once `with_environment` has put it under this config.
     #[serde(skip)]
     pub origins: Origins,
+    /// The models whose named credential the loader could not fill in, once it has filled the rest.
+    #[serde(skip)]
+    pub unfilled_credentials: Box<[UnfilledCredential]>,
     #[serde(flatten)]
     pub additional_fields: AdditionalFields,
+}
+
+/// A model naming a `litellm_credential_name` its params hold no values of: no source holds the
+/// credential, or its `oidc/` api_key is bound to other origins than the model calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnfilledCredential {
+    pub model_name: String,
+    pub credential_name: String,
 }
 
 impl Config {

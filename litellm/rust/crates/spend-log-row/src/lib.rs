@@ -49,6 +49,7 @@ pub use accounting::{
 };
 pub use consts::VIDEO_STATUS_CALL_TYPES;
 pub use input::RowInput;
+pub use redaction::without_message_content;
 pub use row::{SpendLogRow, SpendLogStatus, hash_token, is_sha256_hex, strip_bearer};
 
 /// The default of `MAX_STRING_LENGTH_PROMPT_IN_DB`.

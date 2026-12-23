@@ -245,6 +245,16 @@ impl Callbacks {
         }
     }
 
+    /// These callbacks, reading payloads without prompts and answers when `messages_off`
+    /// (`litellm_settings.turn_off_message_logging`).
+    #[must_use]
+    pub fn with_messages_off(self, messages_off: bool) -> Self {
+        Self {
+            payloads: self.payloads.with_messages_off(messages_off),
+            ..self
+        }
+    }
+
     /// These callbacks, with each call's pre-call work recorded in `services` when it is set.
     #[must_use]
     pub fn recording_into(self, services: Option<Arc<Services>>) -> Self {

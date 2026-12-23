@@ -223,21 +223,28 @@ impl CallState {
     }
 
     /// The `tags` of every deployment the call was attempted on, each once in the order first
-    /// met. Python adds a deployment's tags to the request before each attempt and never takes
-    /// them back, so a call that retried is logged under the failed deployments' tags too.
+    /// met, a deployment with a named credential adding `Credential: <name>` after its own. Python
+    /// adds a deployment's tags to the request before each attempt and never takes them back, so a
+    /// call that retried is logged under the failed deployments' tags too.
     pub fn deployment_tags(&self) -> Vec<String> {
-        let tags = self
-            .failed_attempts
+        self.failed_attempts
             .iter()
             .chain(&self.attempt)
-            .filter_map(|attempt| attempt.deployment.params.tags.as_deref())
-            .flatten();
-        tags.fold(Vec::new(), |mut seen, tag| {
-            if !seen.contains(tag) {
-                seen.push(tag.clone());
-            }
-            seen
-        })
+            .map(|attempt| &attempt.deployment.params)
+            .flat_map(|params| {
+                let credential = params
+                    .litellm_credential_name
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .map(|name| format!("Credential: {name}"));
+                params.tags.iter().flatten().cloned().chain(credential)
+            })
+            .fold(Vec::new(), |mut seen, tag| {
+                if !seen.contains(&tag) {
+                    seen.push(tag);
+                }
+                seen
+            })
     }
 
     /// What the router did for the call once it served it, the deployment that served it and
@@ -431,6 +438,28 @@ mod tests {
         entries.attempt = Some(on(json!(["up", "paid"])));
 
         assert_eq!(entries.deployment_tags(), ["down", "paid", "up"]);
+    }
+
+    #[rstest]
+    #[case::after_its_tags(json!({"litellm_credential_name": "shared", "tags": ["paid"]}), &["paid", "Credential: shared"])]
+    #[case::alone(json!({"litellm_credential_name": "shared"}), &["Credential: shared"])]
+    #[case::already_a_tag(
+        json!({"litellm_credential_name": "shared", "tags": ["Credential: shared", "paid"]}),
+        &["Credential: shared", "paid"]
+    )]
+    #[case::unnamed(json!({"litellm_credential_name": "", "tags": ["paid"]}), &["paid"])]
+    fn a_named_credential_tags_the_call(#[case] params: Value, #[case] tags: &[&str]) {
+        let mut params = params;
+        params["model"] = json!("anthropic/claude");
+        let spec =
+            serde_json::from_value(json!({"model_name": "claude", "litellm_params": params}))
+                .unwrap();
+        let mut entries = CallState::new("trace-1".to_owned());
+        entries.attempt = Some(AttemptRecord::on(std::sync::Arc::new(
+            litellm_router_core::Deployment::from_spec(spec).unwrap(),
+        )));
+
+        assert_eq!(entries.deployment_tags(), tags);
     }
 
     #[rstest]

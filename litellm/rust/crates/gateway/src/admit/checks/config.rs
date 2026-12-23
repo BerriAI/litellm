@@ -11,7 +11,7 @@ use litellm_config::{
 use litellm_python_compat::lenient::Lenient;
 
 use super::{
-    Admit, Reason, Refused,
+    Admit, Reason, Refused, elsewhere,
     fields::{IsSet, other, unknown},
 };
 use crate::admit::{Companion, PythonEnforced};
@@ -28,21 +28,13 @@ use crate::{
 const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
-/// The `general_settings` keys the config types do not name that the Rust app honors.
-/// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
-/// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
-const HONORED_GENERAL_SETTINGS: [&str; 10] = [
-    "supported_db_objects",
-    "encryption_algorithm",
-    "require_key_mcp_access_defined",
-    "maximum_spend_logs_cleanup_cron",
-    "maximum_spend_logs_cleanup_target_size",
-    "maximum_spend_logs_size_check_interval",
-    "maximum_spend_logs_cleanup_batch_size",
-    "maximum_spend_logs_cleanup_batch_timeout",
-    "maximum_spend_logs_cleanup_max_batches",
-    "maximum_spend_logs_cleanup_run_budget",
-];
+/// The `general_settings` keys the config types do not name that a request the Rust app serves is
+/// shaped by, each honored. [`elsewhere::general`] lists the ones no such request is.
+const HONORED_GENERAL_SETTINGS: [&str; 2] = ["supported_db_objects", "encryption_algorithm"];
+
+/// What the proxy gives each user it creates. Every other place it reads them is a management
+/// route or the role of a user with none, which decides nothing on an inference route.
+const NEW_USER_PARAMS: &str = "default_internal_user_params";
 
 /// The `litellm_settings` keys a variable can fill, as `Config::with_environment` layers them.
 /// `reasoning_auto_summary` and `request_timeout` read their variables as Python does, so neither
@@ -272,8 +264,8 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
-/// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
-/// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
+/// cannot resolve as Python does. The settings that start the spend log cleanup jobs and the
+/// background health checks are [`unenforced`], and the interval only tunes those jobs.
 fn general(
     config: &Config,
     companion: Companion,
@@ -319,7 +311,7 @@ fn general(
         max_parallel_requests,
         global_max_parallel_requests,
         max_response_size_mb,
-        background_health_checks,
+        background_health_checks: _,
         store_model_in_db: _,
         disable_error_logs,
         use_redis_transaction_buffer,
@@ -386,7 +378,6 @@ fn general(
             user_header_mappings,
         ],
         on: [
-            background_health_checks,
             cancel_on_disconnect,
             return_raw_model_name,
             infer_model_from_keys,
@@ -417,7 +408,8 @@ fn general(
         "general_settings.",
         additional_fields
             .keys()
-            .filter(move |key| !supervised_search_tools || key.as_str() != "search_tools"),
+            .filter(move |key| !supervised_search_tools || key.as_str() != "search_tools")
+            .filter(|key| !elsewhere::general(key)),
         &HONORED_GENERAL_SETTINGS,
     ))
     .map(|key| to_origin_name(config, key))
@@ -505,6 +497,23 @@ fn unkept(config: &Config) -> bool {
             || config.router_settings.request_timeout.is_some())
 }
 
+/// A router default written as something other than its type, which Python's router coerces or
+/// raises on.
+fn is_malformed<T>(setting: &Option<Lenient<T>>) -> bool {
+    setting
+        .as_ref()
+        .is_some_and(|written| written.valid().is_none())
+}
+
+/// Whether signing in can create a user, whom Python gives the `default_internal_user_params`.
+fn creates_users(general: &GeneralSettings) -> bool {
+    general.enable_jwt_auth
+        && general
+            .litellm_jwtauth
+            .as_ref()
+            .is_some_and(|jwt| jwt.user_id_upsert)
+}
+
 /// A per-model limit that borrows a model's idle capacity, which the dynamic rate limiter holds
 /// tokens for before the call. The Rust app serves no caller that holds one.
 fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
@@ -518,14 +527,17 @@ fn borrows(settings: &Option<PriorityReservationSettings>) -> bool {
 
 /// `drop_params` and `reasoning_auto_summary` are honored whichever of the config and its
 /// variable set them, `include_cost_in_streaming_usage` as the config sets it, `request_timeout`
-/// unless it is [`unkept`], and `use_chat_completions_url_for_anthropic_messages` is
+/// unless it is [`unkept`], the retry counts and fallback lists as `boot::router_config` layers
+/// them under `router_settings`, `modify_params` unless a response cache keys the answer, and `use_chat_completions_url_for_anthropic_messages` is
 /// [`messages_only`]. The three callback lists are left to [`registration::unserved`]. The
 /// dynamic rate limiter reads
 /// `priority_reservation` and its settings, and the `s3_callback_params` of `s3_v2` are honored
 /// unless [`s3_log::python_hosted`] names them. The Prometheus logger reads
 /// `prometheus_emit_stream_label` unless it is written as a value `lax_bool` reads as on and the
-/// proxy's `is True` as off, where the two would label the same requests differently. The others
-/// the Rust app does not read only shape another route or the UI.
+/// proxy's `is True` as off, where the two would label the same requests differently, and
+/// `callbacks::payloads` reads `turn_off_message_logging` under the same condition.
+/// `default_internal_user_params` is named only when a call can create a user. The others the Rust
+/// app does not read only shape another route or the UI, as [`elsewhere::litellm`] lists.
 fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     let LiteLlmSettings {
         ssl_verify: _,
@@ -544,6 +556,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         set_verbose: _,
         require_auth_for_metrics_endpoint: _,
         prometheus_emit_stream_label,
+        turn_off_message_logging,
         prometheus_initialize_budget_metrics,
         prometheus_exclude_metrics: _,
         prometheus_exclude_labels: _,
@@ -563,6 +576,12 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         enable_anthropic_prompt_caching,
         request_timeout,
         num_retries,
+        max_fallbacks,
+        allowed_fails,
+        fallbacks,
+        context_window_fallbacks,
+        content_policy_fallbacks,
+        default_fallbacks,
         cache,
         cache_params,
         callbacks: _,
@@ -577,20 +596,35 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     set!(
         "litellm_settings.",
         [
-            num_retries,
             anthropic_prompt_caching_ttl,
             anthropic_beta_headers_url,
         ],
-        on: [modify_params, enable_anthropic_prompt_caching],
+        on: [enable_anthropic_prompt_caching],
         by: [
             priority_reservation_settings => borrows,
             request_timeout => |_| unkept(config),
+            num_retries => is_malformed,
+            max_fallbacks => is_malformed,
+            allowed_fails => is_malformed,
+            fallbacks => is_malformed,
+            context_window_fallbacks => is_malformed,
+            content_policy_fallbacks => is_malformed,
+            default_fallbacks => is_malformed,
             model_cost_map_url => |url: &Option<_>| url.is_some() && !set_by_its_variable(config),
             prometheus_initialize_budget_metrics => |flag: &Option<Lenient<bool>>| {
                 flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
             },
             strip_base64_files_from_logs => |flag: &bool| *flag,
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
+                flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
+            },
+            modify_params => |flag: &Option<IsTrueFlag>| {
+                flag.is_some_and(|flag| {
+                    flag.is_on_only_by_lax_bool()
+                        || flag.is_on() && response_cache_is_set(&config.litellm_settings)
+                })
+            },
+            turn_off_message_logging => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
             },
             service_callback => |callbacks: &Option<Value>| {
@@ -601,10 +635,19 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
     .chain(response_cache(*cache, cache_params.as_ref()))
     .chain(other(
         "litellm_settings.",
-        additional_fields.keys(),
+        additional_fields
+            .keys()
+            .filter(|key| !elsewhere::litellm(key))
+            .filter(|key| *key != NEW_USER_PARAMS || creates_users(&config.general_settings)),
         &[s3_log::PARAMS],
     ))
     .map(|key| to_origin_name(config, key))
+}
+
+/// Whether a response cache may be on. Python keys a cached answer by the `max_tokens` the client
+/// sent, before `modify_params` lowers it, and the Rust app by the one it sends.
+fn response_cache_is_set(settings: &LiteLlmSettings) -> bool {
+    settings.cache == Some(true) || settings.cache_params.is_some()
 }
 
 /// A `type: redis` `cache_params` is served from its Redis (see `redis::response_caching`), with
@@ -637,6 +680,7 @@ fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<s
         default_vertex_config,
         mcp_servers,
         credential_list: _,
+        unfilled_credentials: _,
         guardrails,
         prompts,
         sandbox_tools,
@@ -865,6 +909,10 @@ mod tests {
         "litellm_settings:\n  prometheus_emit_stream_label: \"true\"\n",
         "litellm_settings.prometheus_emit_stream_label"
     )]
+    #[case::turn_off_message_logging_is_text(
+        "litellm_settings:\n  turn_off_message_logging: \"true\"\n",
+        "litellm_settings.turn_off_message_logging"
+    )]
     #[case::prometheus_emit_stream_label_is_one(
         "litellm_settings:\n  prometheus_emit_stream_label: 1\n",
         "litellm_settings.prometheus_emit_stream_label"
@@ -929,9 +977,17 @@ mod tests {
         "litellm_settings:\n  modify_params: \"true\"\n",
         "litellm_settings.modify_params"
     )]
+    #[case::modify_params_beside_a_response_cache(
+        "litellm_settings:\n  modify_params: true\n  cache_params: {type: redis, host: localhost, port: 6379}\n",
+        "litellm_settings.modify_params"
+    )]
     #[case::a_key_the_config_types_do_not_name(
         "router_settings:\n  provider_budget_config: {}\n",
         "router_settings.provider_budget_config"
+    )]
+    #[case::the_pass_through_timeout_a_messages_call_falls_back_to(
+        "general_settings:\n  pass_through_request_timeout: 30\n",
+        "general_settings.pass_through_request_timeout"
     )]
     #[case::an_unknown_general_setting_beside_the_encryption_algorithm(
         "general_settings:\n  encryption_algorithm: aes-256-gcm\n  future_setting: true\n",
@@ -1160,17 +1216,18 @@ mod tests {
     #[rstest]
     fn a_setting_the_environment_set_is_named_by_its_variable() {
         assert_eq!(
-            found(&set_by("LITELLM_MODIFY_PARAMS", "true")),
-            ["LITELLM_MODIFY_PARAMS"]
+            found(&set_by("LITELLM_ENABLE_ANTHROPIC_PROMPT_CACHING", "true")),
+            ["LITELLM_ENABLE_ANTHROPIC_PROMPT_CACHING"]
         );
     }
 
     #[rstest]
-    fn a_setting_the_rust_app_honors_is_honored_when_the_environment_set_it() {
-        assert_eq!(
-            found(&set_by("LITELLM_DROP_PARAMS", "true")),
-            Vec::<String>::new()
-        );
+    #[case::drop_params("LITELLM_DROP_PARAMS")]
+    #[case::modify_params("LITELLM_MODIFY_PARAMS")]
+    fn a_setting_the_rust_app_honors_is_honored_when_the_environment_set_it(
+        #[case] variable: &'static str,
+    ) {
+        assert_eq!(found(&set_by(variable, "true")), Vec::<String>::new());
     }
 
     #[rstest]
