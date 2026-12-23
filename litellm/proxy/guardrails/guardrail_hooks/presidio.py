@@ -2665,7 +2665,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         ):
             return await self.apply_exact_unmask(inputs, pii_tokens, _reused_pii_tokens(metadata))
 
-        scans_tool_calls: Final = self.scans_request_tool_arguments if input_type == "request" else self.mask_tool_calls
+        scans_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
         scanned_arguments: Final = (
             tuple(map(_tool_call_arguments, tool_calls)) if scans_tool_calls and tool_calls else ()
         )
@@ -2699,10 +2699,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 list[ChatCompletionToolCallChunk], scanned_tool_calls
             ),
         }
-
-    @property
-    def scans_request_tool_arguments(self) -> bool:
-        return bool(self.pii_entities_config)
 
     def supports_scan_tool_descriptions_as_text(self) -> bool:
         return True

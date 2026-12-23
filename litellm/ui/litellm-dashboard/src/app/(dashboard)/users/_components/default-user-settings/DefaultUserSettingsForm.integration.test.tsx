@@ -51,6 +51,8 @@ const SETTINGS: InternalUserSettings = {
     user_role: "internal_user",
     max_budget: 100,
     budget_duration: "30d",
+    tpm_limit: 2400,
+    rpm_limit: 60,
     max_parallel_requests: 5,
     models: ["gpt-5.2"],
     teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -62,6 +64,8 @@ const SAVED_BODY = {
   user_role: "internal_user",
   max_budget: 100,
   budget_duration: "30d",
+  tpm_limit: 2400,
+  rpm_limit: 60,
   max_parallel_requests: 5,
   models: ["gpt-5.2"],
   teams: [{ team_id: "team-alpha", max_budget_in_team: 25, user_role: "user" }],
@@ -91,6 +95,9 @@ const renderForm = (overrides?: {
 
 const saveButton = async () => await screen.findByRole("button", { name: "Save Changes" });
 
+const viewRow = (label: string, value: string) =>
+  screen.getByText((_content, element) => element?.textContent === `${label}${value}`);
+
 const enterEditMode = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(await screen.findByRole("button", { name: "Edit Settings" }));
 };
@@ -117,6 +124,8 @@ describe("DefaultUserSettingsForm", () => {
 
     expect(await screen.findByText("Internal User")).toBeInTheDocument();
     expect(screen.getByText("100")).toBeInTheDocument();
+    expect(viewRow("TPM Limit", "2400")).toBeInTheDocument();
+    expect(viewRow("RPM Limit", "60")).toBeInTheDocument();
     expect(screen.getByText("5")).toBeInTheDocument();
     expect(screen.getByText("monthly")).toBeInTheDocument();
     expect(screen.getByText("gpt-5.2")).toBeInTheDocument();
@@ -208,6 +217,27 @@ describe("DefaultUserSettingsForm", () => {
     await user.click(await saveButton());
 
     await waitFor(() => expect(updateSettings).toHaveBeenCalledWith({ ...SAVED_BODY, max_parallel_requests: sent }));
+  });
+
+  it.each([
+    { tpm: "5000", rpm: "100", sentTpm: 5000, sentRpm: 100 },
+    { tpm: "", rpm: "", sentTpm: null, sentRpm: null },
+  ])("saves default TPM '$tpm' and RPM '$rpm' as $sentTpm and $sentRpm", async ({ tpm, rpm, sentTpm, sentRpm }) => {
+    const user = userEvent.setup();
+    const { updateSettings } = renderForm();
+
+    await enterEditMode(user);
+    const tpmLimit = screen.getByRole("spinbutton", { name: "TPM Limit" });
+    const rpmLimit = screen.getByRole("spinbutton", { name: "RPM Limit" });
+    expect(tpmLimit).toHaveValue(2400);
+    expect(rpmLimit).toHaveValue(60);
+    fireEvent.change(tpmLimit, { target: { value: tpm } });
+    fireEvent.change(rpmLimit, { target: { value: rpm } });
+    await user.click(await saveButton());
+
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith({ ...SAVED_BODY, tpm_limit: sentTpm, rpm_limit: sentRpm }),
+    );
   });
 
   it("clears an emptied budget with null", async () => {

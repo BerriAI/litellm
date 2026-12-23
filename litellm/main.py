@@ -84,7 +84,6 @@ from litellm.constants import (
     AZURE_OPENAI_AUDIO_PROVIDERS,
     DEFAULT_MOCK_RESPONSE_COMPLETION_TOKEN_COUNT,
     DEFAULT_MOCK_RESPONSE_PROMPT_TOKEN_COUNT,
-    NADIR_DEFAULT_API_BASE,
     OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS,
     PLACEHOLDER_API_KEYS,
 )
@@ -147,7 +146,7 @@ from litellm.litellm_core_utils.mock_functions import (
     mock_embedding,
     mock_image_generation,
 )
-from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response as get_content_from_model_response,  # noqa: PLC0414  # public re-export
 )
@@ -164,6 +163,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     reasoning_effort_needs_allowing,
     resolve_chat_reasoning,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import without_dropped_reasoning_fields
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
 )
@@ -176,7 +176,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     MockResponseIterator,
     convert_model_response_to_streaming,
 )
-from litellm.llms.base_llm.chat.transformation import BaseLLMException, with_attribution_headers
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
@@ -191,8 +191,6 @@ from litellm.llms.bedrock.common_utils import (
     is_bedrock_service_tier_rejection,
     without_bedrock_route_prefix,
 )
-from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
-from litellm.llms.cohere.common_utils import CohereModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
 from litellm.llms.openai.chat.gpt_reasoning_transformation import (
     DeferredReasoningDropWarnings,
@@ -266,6 +264,7 @@ from litellm.utils import (
     get_standard_openai_params,
     is_explicitly_disabled_factory,
     mock_completion_streaming_obj,
+    mock_stream_tool_calls_chunk,
     pre_process_non_default_params,
     read_config_args,
     should_run_mock_completion,
@@ -291,7 +290,6 @@ from .litellm_core_utils.core_helpers import (
     joined,
     keyword_arguments,
     normalize_drop_params,
-    require_attributes,
     safe_deep_copy,
     str_param,
     subscript,
@@ -344,7 +342,6 @@ from .llms.bedrock.chat.native_output_fallback import NativeOutputAttemptResult,
 from .llms.bedrock.embed.embedding import BedrockEmbedding
 from .llms.bedrock.image_edit.handler import BedrockImageEdit
 from .llms.bedrock.image_generation.image_handler import BedrockImageGeneration
-from .llms.bytez.chat.transformation import BytezChatConfig
 from .llms.clarifai.chat.transformation import ClarifaiConfig
 from .llms.codestral.completion.handler import CodestralTextCompletion
 from .llms.cohere.embed import handler as cohere_embed
@@ -455,8 +452,8 @@ google_batch_embeddings: Final = GoogleBatchEmbeddings()
 vertex_partner_models_chat_completion: Final = VertexAIPartnerModels()
 vertex_gemma_chat_completion: Final = VertexAIGemmaModels()
 vertex_model_garden_chat_completion: Final = VertexAIModelGardenModels()
-gdc_transformation: Final = GDCGeminiConfig()
 # vertex_text_to_speech is now replaced by VertexAITextToSpeechConfig
+gdc_transformation: Final = GDCGeminiConfig()
 sagemaker_llm: Final = SagemakerLLM()
 watsonx_chat_completion: Final = WatsonXChatHandler()
 openai_like_embedding: Final = OpenAILikeEmbeddingHandler()
@@ -465,7 +462,6 @@ databricks_embedding: Final = DatabricksEmbeddingHandler()
 base_llm_http_handler = BaseLLMHTTPHandler()
 base_llm_aiohttp_handler = BaseLLMAIOHTTPHandler()
 sagemaker_chat_completion: Final = SagemakerChatHandler()
-bytez_transformation: Final = BytezChatConfig()
 heroku_transformation: Final = HerokuChatConfig()
 ovhcloud_transformation: Final = OVHCloudChatConfig()
 lemonade_transformation: Final = LemonadeChatConfig()
@@ -1213,6 +1209,10 @@ class _AsyncTextCompletionStream:
     def __aiter__(self) -> "_AsyncTextCompletionStream":
         return self
 
+    @property
+    def source_stream(self) -> object | None:
+        return self._resolved if self._resolved is not None else self._response
+
     async def _resolve_source(self, source: object) -> object:
         if not asyncio.iscoroutine(source):
             return source
@@ -1541,11 +1541,25 @@ def mock_completion(
         if stream is True:
             model_response = ModelResponseStream()
             count_prompt_tokens: Final = admitted_prompt_token_counter(prompt_tokens)
+            tool_calls_chunk: Final = (
+                mock_stream_tool_calls_chunk(
+                    model_response,
+                    cast("Sequence[Mapping[str, object]]", mock_tool_calls),  # cast-ok: mock_tool_calls is a bare list
+                    n,
+                )
+                if mock_tool_calls
+                else None
+            )
             # don't try to access stream object,
             if kwargs.get("acompletion", False) is True:
                 return CustomStreamWrapper(
                     completion_stream=async_mock_completion_streaming_obj(
-                        model_response, mock_response=mock_response, model=model, n=n, prompt_tokens=prompt_tokens
+                        model_response,
+                        mock_response=mock_response,
+                        model=model,
+                        n=n,
+                        prompt_tokens=prompt_tokens,
+                        tool_calls_chunk=tool_calls_chunk,
                     ),
                     model=model,
                     custom_llm_provider="openai",
@@ -1555,7 +1569,12 @@ def mock_completion(
                 )
             return CustomStreamWrapper(
                 completion_stream=mock_completion_streaming_obj(
-                    model_response, mock_response=mock_response, model=model, n=n, prompt_tokens=prompt_tokens
+                    model_response,
+                    mock_response=mock_response,
+                    model=model,
+                    n=n,
+                    prompt_tokens=prompt_tokens,
+                    tool_calls_chunk=tool_calls_chunk,
                 ),
                 model=model,
                 custom_llm_provider="openai",
@@ -1776,10 +1795,6 @@ def _replayed_as_stream(
     if isinstance(dispatched, (ModelResponse, TextCompletionResponse, CustomStreamWrapper)):
         return _replayed_answer(dispatched, replay)
     return _replayed_when_done(dispatched, replay)
-
-
-class _MergesMapping(Protocol):
-    def update(self, other: object, /) -> object: ...
 
 
 class _ProxyAuthHeadersProvider(Protocol):
@@ -2076,44 +2091,130 @@ def _complete_azure_text(ctx: CompletionDispatchContext) -> _CompletionDispatchR
     return response
 
 
-_PROVIDERS_WITHOUT_SHARED_SESSION: Final = frozenset({"oci", "datarobot", "sagemaker_chat", "sagemaker_nova"})
-_PROVIDERS_WITHOUT_FAILURE_POST_CALL: Final = frozenset(
-    {"opencode_go", "oci", "datarobot", "sagemaker_chat", "sagemaker_nova"}
+def _complete_gdc(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    acompletion: Final = ctx.acompletion
+    api_base = ctx.api_base
+    api_key = ctx.api_key
+    client: Final = _dispatch_client_http(ctx)
+    custom_llm_provider: Final = ctx.custom_llm_provider
+    headers: Final = ctx.headers
+    litellm_params: Final = ctx.litellm_params
+    logging: Final = ctx.logging
+    messages: Final = ctx.messages
+    model: Final = ctx.model
+    model_response: Final = ctx.model_response
+    optional_params: Final = ctx.optional_params
+    stream: Final = ctx.stream
+    timeout: Final = ctx.timeout
+
+    api_key = api_key or litellm.gdc_key or get_secret_str("GDC_API_KEY") or litellm.api_key
+    api_base = api_base or litellm.gdc_api_base or get_secret_str("GDC_API_BASE") or litellm.api_base
+
+    return base_llm_http_handler.completion(
+        model=model,
+        messages=messages,
+        headers=headers,
+        model_response=model_response,
+        api_key=api_key,
+        api_base=api_base,
+        acompletion=acompletion,
+        logging_obj=logging,
+        optional_params=optional_params,
+        litellm_params=litellm_params,
+        timeout=timeout,
+        client=client,
+        custom_llm_provider=custom_llm_provider,
+        encoding=_get_encoding(),
+        stream=stream,
+        provider_config=gdc_transformation,
+    )
+
+
+_PROVIDERS_WITHOUT_SHARED_SESSION: Final = frozenset(
+    {
+        "oci",
+        "datarobot",
+        "sagemaker_chat",
+        "sagemaker_nova",
+        "huggingface",
+        "compactifai",
+        "databricks",
+        "bytez",
+    }
+)
+_PROVIDERS_WITHOUT_CALLER_CLIENT: Final = frozenset(
+    {"anthropic_text", "cohere_chat", "triton", "cloudflare", "gradient_ai"}
+)
+_PROVIDERS_LOGGING_FAILED_CALLS: Final = frozenset(
+    {"deepseek", "together_ai", "heroku", "ragflow", "scaledown", "xai", "fireworks_ai", "gigachat", "databricks"}
+)
+_PROVIDERS_LOGGING_RESPONSES: Final = frozenset(
+    {"cometapi", "minimax", "hosted_vllm", "nadir", "edenai", "fal_ai", "openrouter"}
 )
 
 
 def _complete_with_provider_config(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    provider: Final = "cohere_chat" if ctx.custom_llm_provider == "cohere" else ctx.custom_llm_provider
+    requested: Final = ChatCallTarget(
+        model=ctx.model,
+        api_key=ctx.api_key,
+        api_base=ctx.api_base,
+        headers=ctx.headers,
+        optional_params=ctx.optional_params,
+        litellm_params=ctx.litellm_params,
+        stream=ctx.stream,
+        extra_headers=ctx.extra_headers,
+    )
+    target: Final = (
+        requested if ctx.provider_config is None else ctx.provider_config.resolve_chat_call_target(requested)
+    )
     try:
-        return base_llm_http_handler.completion(
-            model=ctx.model,
+        response: Final = base_llm_http_handler.completion(
+            model=target.model,
             messages=ctx.messages,
-            headers=ctx.headers,
+            headers=target.headers,
             model_response=ctx.model_response,
-            api_key=ctx.api_key,
-            api_base=ctx.api_base,
+            api_key=target.api_key,
+            api_base=target.api_base,
             acompletion=ctx.acompletion,
             logging_obj=ctx.logging,
-            optional_params=ctx.optional_params,
-            litellm_params=ctx.litellm_params,
-            shared_session=(
-                None if ctx.custom_llm_provider in _PROVIDERS_WITHOUT_SHARED_SESSION else ctx.shared_session
-            ),
+            optional_params=target.optional_params,
+            litellm_params=target.litellm_params,
+            shared_session=None if provider in _PROVIDERS_WITHOUT_SHARED_SESSION else ctx.shared_session,
             timeout=ctx.timeout,
-            client=_dispatch_client_http(ctx),
-            custom_llm_provider=ctx.custom_llm_provider,
+            client=None if provider in _PROVIDERS_WITHOUT_CALLER_CLIENT else _dispatch_client_http(ctx),
+            custom_llm_provider=provider,
             encoding=_get_encoding(),
             stream=ctx.stream,
             provider_config=ctx.provider_config,
         )
     except Exception as error:
-        if ctx.custom_llm_provider not in _PROVIDERS_WITHOUT_FAILURE_POST_CALL:
+        if provider in _PROVIDERS_LOGGING_FAILED_CALLS:
             ctx.logging.post_call(
                 input=ctx.messages,
-                api_key=ctx.api_key,
+                api_key=target.api_key,
                 original_response=str(error),
-                additional_args={"headers": ctx.headers},
+                additional_args={"headers": target.headers},
             )
         raise
+    if provider in _PROVIDERS_LOGGING_RESPONSES:
+        ctx.logging.post_call(
+            input=ctx.messages,
+            api_key=openai.api_key if provider == "openrouter" else target.api_key,
+            original_response=response,
+        )
+    elif provider == "databricks" and target.optional_params.get("stream", False):
+        ctx.logging.post_call(
+            input=ctx.messages,
+            api_key=target.api_key,
+            original_response=response,
+            additional_args={"headers": target.headers},
+        )
+    return response
+
+
+def _complete_ovhcloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    return _complete_with_provider_config(replace(ctx, provider_config=ovhcloud_transformation, shared_session=None))
 
 
 def _complete_azure_ai(
@@ -2352,296 +2453,6 @@ def _complete_text_completion_openai(
     return _response  # pyright: ignore[reportReturnType]  # provider SDK return type is broader than the dispatch contract
 
 
-def _complete_fireworks_ai(
-    ctx: CompletionDispatchContext,
-) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base: Final = ctx.api_base
-    api_key: Final = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    provider_config: Final = ctx.provider_config
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-    optional_params: Final = (
-        provider_config.map_extra_body_params(optional_params=ctx.optional_params, model=model)
-        if isinstance(provider_config, litellm.FireworksAIConfig)
-        else ctx.optional_params
-    )
-
-    try:
-        response: Final = base_llm_http_handler.completion(
-            model=model,
-            messages=messages,
-            headers=headers,
-            model_response=model_response,
-            api_key=api_key,
-            api_base=api_base,
-            acompletion=acompletion,
-            logging_obj=logging,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            shared_session=shared_session,
-            timeout=timeout,
-            client=client,
-            custom_llm_provider=custom_llm_provider,
-            encoding=_get_encoding(),
-            stream=stream,
-            provider_config=provider_config,
-        )
-    except Exception as e:
-        ## LOGGING - log the original exception returned
-        logging.post_call(
-            input=messages,
-            api_key=api_key,
-            original_response=str(e),
-            additional_args={"headers": headers},
-        )
-        raise e
-
-    return response
-
-
-def _complete_groq(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_base = (
-        api_base  # for deepinfra/perplexity/anyscale/groq/friendliai we check in get_llm_provider and pass in the api base from there
-        or litellm.api_base
-        or get_secret("GROQ_API_BASE")
-        or "https://api.groq.com/openai/v1"
-    )
-
-    # set API KEY
-    api_key = (
-        api_key
-        or litellm.api_key  # for deepinfra/perplexity/anyscale/friendliai we check in get_llm_provider and pass in the api key from there
-        or litellm.groq_key
-        or get_secret("GROQ_API_KEY")
-    )
-
-    headers = headers or litellm.headers
-
-    ## LOAD CONFIG - if set
-    config: Final = litellm.GroqChatConfig.get_config()
-    for k, v in _provider_config_items(config):
-        if (
-            k not in optional_params
-        ):  # completion(top_k=3) > openai_config(top_k=3) <- allows for dynamic variables to be passed in
-            optional_params[k] = v
-
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider=custom_llm_provider,
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-        client=client,
-    )
-
-
-def _complete_bedrock_mantle(
-    ctx: CompletionDispatchContext,
-) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_base = api_base or litellm.api_base or get_secret("BEDROCK_MANTLE_API_BASE")
-    api_key = api_key or litellm.api_key or get_secret("BEDROCK_MANTLE_API_KEY")
-    headers = headers or litellm.headers
-    config: Final = bedrock_mantle_chat_config(model).get_config()
-    for k, v in _provider_config_items(config):
-        if k not in optional_params:
-            optional_params[k] = v
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider=custom_llm_provider,
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,
-        client=client,
-    )
-
-
-def _complete_a2a(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    provider_config: Final = ctx.provider_config
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    (
-        api_base,
-        api_key,
-        headers,
-    ) = litellm.A2AConfig.resolve_agent_config_from_registry(
-        agent_name=model,
-        api_base=api_base,
-        api_key=api_key,
-        headers=headers,
-        optional_params=optional_params,
-    )
-
-    # Fall back to environment variables and defaults
-    api_base = api_base or litellm.api_base or get_secret_str("A2A_API_BASE")
-
-    if api_base is None:
-        raise Exception(
-            "api_base is required for A2A provider. "
-            "Either provide api_base parameter, set A2A_API_BASE environment variable, "
-            "or register the agent in the proxy with model='a2a/<agent-name>'."
-        )
-
-    headers = headers or litellm.headers
-
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider=custom_llm_provider,
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,
-        client=client,
-        provider_config=provider_config,
-    )
-
-
-def _complete_gigachat(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base: Final = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    provider_config: Final = ctx.provider_config
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = (
-        api_key
-        or litellm.api_key
-        or litellm.gigachat_key
-        or get_secret("GIGACHAT_API_KEY")
-        or get_secret("GIGACHAT_CREDENTIALS")
-    )
-
-    headers = headers or litellm.headers or {}
-
-    ## COMPLETION CALL
-    try:
-        response: Final = base_llm_http_handler.completion(
-            model=model,
-            messages=messages,
-            headers=headers,
-            model_response=model_response,
-            api_key=api_key,
-            api_base=api_base,
-            acompletion=acompletion,
-            logging_obj=logging,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            shared_session=shared_session,
-            timeout=timeout,
-            client=client,
-            custom_llm_provider=custom_llm_provider,
-            encoding=_get_encoding(),
-            stream=stream,
-            provider_config=provider_config,
-        )
-    except Exception as e:
-        ## LOGGING - log the original exception returned
-        logging.post_call(
-            input=messages,
-            api_key=api_key,
-            original_response=str(e),
-            additional_args={"headers": headers},
-        )
-        raise e
-
-    return response
-
-
 def _complete_sap(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     acompletion: Final = ctx.acompletion
     api_base: Final = ctx.api_base
@@ -2747,145 +2558,6 @@ def _complete_aiohttp_openai(
         encoding=_get_encoding(),
         stream=stream,
     )
-
-
-def _complete_cometapi(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    provider_config: Final = ctx.provider_config
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or litellm.cometapi_key or get_secret_str("COMETAPI_KEY") or litellm.api_key
-
-    api_base = api_base or litellm.api_base or get_secret_str("COMETAPI_API_BASE") or "https://api.cometapi.com/v1"
-
-    ## COMPLETION CALL
-    response: Final = base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        headers=headers,
-        model_response=model_response,
-        api_key=api_key,
-        api_base=api_base,
-        acompletion=acompletion,
-        logging_obj=logging,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        timeout=timeout,
-        client=client,
-        custom_llm_provider=custom_llm_provider,
-        encoding=_get_encoding(),
-        stream=stream,
-        provider_config=provider_config,
-    )
-
-    ## LOGGING
-    logging.post_call(input=messages, api_key=api_key, original_response=response)
-
-    return response
-
-
-def _complete_minimax(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    provider_config: Final = ctx.provider_config
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or get_secret_str("MINIMAX_API_KEY") or litellm.api_key
-
-    api_base = api_base or litellm.api_base or get_secret_str("MINIMAX_API_BASE") or "https://api.minimax.io/v1"
-
-    response: Final = base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        api_base=api_base,
-        custom_llm_provider=custom_llm_provider,
-        model_response=model_response,
-        encoding=_get_encoding(),
-        logging_obj=logging,
-        optional_params=optional_params,
-        timeout=timeout,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        acompletion=acompletion,
-        stream=stream,
-        api_key=api_key,
-        headers=headers,
-        client=client,
-        provider_config=provider_config,
-    )
-    logging.post_call(input=messages, api_key=api_key, original_response=response)
-
-    return response
-
-
-def _complete_hosted_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key: Final = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    provider_config: Final = ctx.provider_config
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_base = api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE")
-
-    response: Final = base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        api_base=api_base,
-        custom_llm_provider=custom_llm_provider,
-        model_response=model_response,
-        encoding=_get_encoding(),
-        logging_obj=logging,
-        optional_params=optional_params,
-        timeout=timeout,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        acompletion=acompletion,
-        stream=stream,
-        api_key=api_key,
-        headers=headers,
-        client=client,
-        provider_config=provider_config,
-    )
-    logging.post_call(input=messages, api_key=api_key, original_response=response)
-
-    return response
 
 
 def _openai_key_fallback(custom_llm_provider: str | None) -> str | None:
@@ -3010,6 +2682,7 @@ def _complete_custom_openai(
             get_copilot_default_headers,
             pin_session_authorization,
             with_caller_headers,
+            with_openai_sdk_header_names,
         )
         from litellm.llms.github_copilot.per_user_auth import (
             require_github_copilot_user_session,
@@ -3017,7 +2690,9 @@ def _complete_custom_openai(
 
         user_session: Final = require_github_copilot_user_session(litellm_params)
         copilot_token: Final = user_session.token if user_session is not None else Authenticator().get_api_key()
-        copilot_headers: Final = with_caller_headers(get_copilot_default_headers(copilot_token), headers, extra_headers)
+        copilot_headers: Final = with_openai_sdk_header_names(
+            with_caller_headers(get_copilot_default_headers(copilot_token), headers, extra_headers)
+        )
         pin_session_authorization(
             copilot_headers, copilot_token, user_session.integration_id if user_session is not None else None
         )
@@ -3122,48 +2797,6 @@ def _complete_custom_openai(
     return response  # pyright: ignore[reportReturnType]  # provider SDK return type is broader than the dispatch contract
 
 
-def _complete_mistral(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    provider_config: Final = ctx.provider_config
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or litellm.api_key or get_secret("MISTRAL_API_KEY")
-    api_base = api_base or litellm.api_base or get_secret("MISTRAL_API_BASE") or "https://api.mistral.ai/v1"
-
-    return base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        api_base=api_base,
-        custom_llm_provider=custom_llm_provider,
-        model_response=model_response,
-        encoding=_get_encoding(),
-        logging_obj=logging,
-        optional_params=optional_params,
-        timeout=timeout,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        acompletion=acompletion,
-        stream=stream,
-        api_key=api_key,
-        headers=headers,
-        client=client,
-        provider_config=provider_config,
-    )
-
-
 def _complete_replicate(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
@@ -3218,62 +2851,13 @@ def _complete_replicate(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     return model_response
 
 
-def _complete_anthropic_text(
-    ctx: CompletionDispatchContext,
-) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    custom_prompt_dict = ctx.custom_prompt_dict
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
-    custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
-    api_base = cast(
-        str | None,
-        api_base
-        or litellm.api_base
-        or get_secret("ANTHROPIC_API_BASE")
-        or get_secret("ANTHROPIC_BASE_URL")
-        or "https://api.anthropic.com/v1/complete",
-    )
-
-    # Check if we should disable automatic URL suffix appending
-    disable_url_suffix: Final = get_secret_bool("LITELLM_ANTHROPIC_DISABLE_URL_SUFFIX")
-    if api_base is not None and not disable_url_suffix:
-        api_base = ensure_api_route(api_base, "v1/complete")
-    elif disable_url_suffix:
-        verbose_logger.debug("LITELLM_ANTHROPIC_DISABLE_URL_SUFFIX is set, skipping /v1/complete suffix")
-
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider="anthropic_text",
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-    )
-
-
 def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    from litellm.llms.claude_subscription import ClaudeCodeSubscriptionClient, subscription_url
+
+    subscription: Final = ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
+    if subscription and isinstance(ctx.client, ClaudeCodeSubscriptionClient):
+        return ctx.client.completion(ctx)
+
     acompletion: Final = ctx.acompletion
     api_base = ctx.api_base
     api_key = ctx.api_key
@@ -3290,17 +2874,25 @@ def _complete_anthropic(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     optional_params: Final = ctx.optional_params
     timeout: Final = ctx.timeout
 
-    api_key = api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    api_key = (
+        ctx.api_key
+        if subscription
+        else api_key or litellm.anthropic_key or litellm.api_key or os.environ.get("ANTHROPIC_API_KEY")
+    )
     custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
     # call /messages
     # default route for all anthropic models
     api_base = cast(
         str | None,
-        api_base
-        or litellm.api_base
-        or get_secret("ANTHROPIC_API_BASE")
-        or get_secret("ANTHROPIC_BASE_URL")
-        or "https://api.anthropic.com/v1/messages",
+        subscription_url(ctx.api_base, model)
+        if subscription
+        else (
+            api_base
+            or litellm.api_base
+            or get_secret("ANTHROPIC_API_BASE")
+            or get_secret("ANTHROPIC_BASE_URL")
+            or "https://api.anthropic.com/v1/messages"
+        ),
     )
 
     # Check if we should disable automatic URL suffix appending
@@ -3463,75 +3055,6 @@ def _complete_aleph_alpha(ctx: CompletionDispatchContext) -> _CompletionDispatch
     return model_response  # pyright: ignore[reportReturnType]  # provider SDK return type is broader than the dispatch contract
 
 
-def _complete_cohere_chat(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key: Final = ctx.api_key
-    extra_headers: Final = ctx.extra_headers
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model = ctx.model
-    model_response: Final = ctx.model_response
-    provider_config: Final = ctx.provider_config
-    optional_params: Final = (
-        provider_config.with_extra_body_strict_tools(ctx.optional_params)
-        if isinstance(provider_config, litellm.CohereV2ChatConfig)
-        else ctx.optional_params
-    )
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    cohere_key: Final = (
-        api_key
-        or litellm.cohere_key
-        or get_secret_str("COHERE_API_KEY")
-        or get_secret_str("CO_API_KEY")
-        or litellm.api_key
-    )
-
-    cohere_route: Final = CohereModelInfo.get_cohere_route(model)
-    verbose_logger.debug("Cohere route: %s", cohere_route)
-    # Set API base based on route
-    if cohere_route == "v2":
-        api_base = api_base or litellm.api_base or get_secret_str("COHERE_API_BASE") or "https://api.cohere.com/v2/chat"
-        # Remove v2/ prefix from model name for the actual API call
-        if "v2/" in model:
-            model = model.replace("v2/", "")
-    else:
-        api_base = api_base or litellm.api_base or get_secret_str("COHERE_API_BASE") or "https://api.cohere.ai/v1/chat"
-
-    headers = headers or litellm.headers or {}
-    if headers is None:
-        headers = {}
-
-    if extra_headers is not None:
-        headers.update(extra_headers)
-
-    verbose_logger.debug("Model: %s, API Base: %s", model, api_base)
-    verbose_logger.debug("Provider Config: %s", provider_config)
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider="cohere_chat",
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=cohere_key,
-        provider_config=provider_config,
-        logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-    )
-
-
 def _complete_maritalk(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     api_base = ctx.api_base
     api_key: Final = ctx.api_key
@@ -3603,91 +3126,6 @@ def _complete_amazon_nova(ctx: CompletionDispatchContext) -> _CompletionDispatch
     )
 
 
-def _complete_huggingface(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base: Final = ctx.api_base
-    api_key: Final = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    huggingface_key: Final = (
-        api_key
-        or litellm.huggingface_key
-        or os.environ.get("HF_TOKEN")
-        or os.environ.get("HUGGINGFACE_API_KEY")
-        or litellm.api_key
-    )
-    hf_headers: Final = headers or litellm.headers
-    return base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        headers=hf_headers,
-        model_response=model_response,
-        api_key=huggingface_key,
-        api_base=api_base,
-        acompletion=acompletion,
-        logging_obj=logging,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        timeout=timeout,
-        client=client,
-        custom_llm_provider=custom_llm_provider,
-        encoding=_get_encoding(),
-        stream=stream,
-    )
-
-
-def _complete_compactifai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    provider_config: Final = ctx.provider_config
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or get_secret_str("COMPACTIFAI_API_KEY") or litellm.api_key
-
-    api_base = api_base or "https://api.compactif.ai/v1"
-
-    ## COMPLETION CALL
-    return base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        headers=headers,
-        model_response=model_response,
-        api_key=api_key,
-        api_base=api_base,
-        acompletion=acompletion,
-        logging_obj=logging,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        timeout=timeout,
-        client=client,
-        custom_llm_provider=custom_llm_provider,
-        encoding=_get_encoding(),
-        stream=stream,
-        provider_config=provider_config,
-    )
-
-
 def _complete_oobabooga(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     api_base: Final = ctx.api_base
     litellm_params: Final = ctx.litellm_params
@@ -3720,307 +3158,6 @@ def _complete_oobabooga(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
             logging_obj=logging,
         )
     return model_response  # pyright: ignore[reportReturnType]  # provider SDK return type is broader than the dispatch contract
-
-
-def _complete_databricks(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base: Final = DatabricksBase.resolve_api_base(ctx.api_base)
-    api_key: Final = DatabricksBase.resolve_api_key(ctx.api_key)
-    client: Final = _dispatch_client_http(ctx)
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    headers = headers or litellm.headers
-
-    ## COMPLETION CALL
-    try:
-        response: Final = base_llm_http_handler.completion(
-            model=model,
-            stream=stream,
-            messages=messages,
-            acompletion=acompletion,
-            api_base=api_base,
-            model_response=model_response,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            custom_llm_provider="databricks",
-            timeout=timeout,
-            headers=headers,
-            encoding=_get_encoding(),
-            api_key=api_key,
-            logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-            client=client,
-        )
-    except Exception as e:
-        ## LOGGING - log the original exception returned
-        logging.post_call(
-            input=messages,
-            api_key=api_key,
-            original_response=str(e),
-            additional_args={"headers": headers},
-        )
-        raise e
-
-    if optional_params.get("stream", False):
-        ## LOGGING
-        logging.post_call(
-            input=messages,
-            api_key=api_key,
-            original_response=response,
-            additional_args={"headers": headers},
-        )
-
-    return response
-
-
-def _complete_openrouter(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_base = api_base or litellm.api_base or get_secret_str("OPENROUTER_API_BASE") or "https://openrouter.ai/api/v1"
-
-    api_key = (
-        api_key
-        or litellm.api_key
-        or litellm.openrouter_key
-        or get_secret_str("OPENROUTER_API_KEY")
-        or get_secret_str("OR_API_KEY")
-    )
-
-    openrouter_site_url: Final = _OPAQUE_VALUE_ADAPTER.validate_python(
-        get_secret("OR_SITE_URL") or "https://litellm.ai"
-    )
-    openrouter_app_name: Final = _OPAQUE_VALUE_ADAPTER.validate_python(get_secret("OR_APP_NAME") or "liteLLM")
-
-    openrouter_headers: Final = {
-        "HTTP-Referer": openrouter_site_url,
-        "X-Title": openrouter_app_name,
-    }
-
-    _headers: Final = headers or litellm.headers
-    if _headers:
-        openrouter_headers.update(_headers)
-
-    headers = openrouter_headers
-
-    ## Load Config
-    config: Final = litellm.OpenrouterConfig.get_config()
-    for k, v in _provider_config_items(config):
-        if k == "extra_body":
-            # we use openai 'extra_body' to pass openrouter specific params - transforms, route, models
-            if "extra_body" in optional_params:
-                require_attributes(optional_params[k], _MergesMapping, "update").update(v)
-            else:
-                optional_params[k] = v
-        elif k not in optional_params:
-            optional_params[k] = v
-
-    ## COMPLETION CALL
-    response: Final = base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider="openrouter",
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-        client=client,
-    )
-    ## LOGGING
-    logging.post_call(input=messages, api_key=openai.api_key, original_response=response)
-
-    return response
-
-
-def _complete_nadir(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    api_base: Final = ctx.api_base or litellm.api_base or get_secret_str("NADIR_API_BASE") or NADIR_DEFAULT_API_BASE
-    api_key: Final = ctx.api_key
-
-    response: Final = base_llm_http_handler.completion(
-        model=ctx.model,
-        stream=ctx.stream,
-        messages=ctx.messages,
-        acompletion=ctx.acompletion,
-        api_base=api_base,
-        model_response=ctx.model_response,
-        optional_params=ctx.optional_params,
-        litellm_params=ctx.litellm_params,
-        shared_session=ctx.shared_session,
-        custom_llm_provider="nadir",
-        timeout=ctx.timeout,
-        headers=ctx.headers or litellm.headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=ctx.logging,
-        client=_dispatch_client_http(ctx),
-    )
-    ctx.logging.post_call(input=ctx.messages, api_key=api_key, original_response=response)
-
-    return response
-
-
-def _complete_vercel_ai_gateway(
-    ctx: CompletionDispatchContext,
-) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_base = (
-        api_base
-        or litellm.api_base
-        or get_secret_str("VERCEL_AI_GATEWAY_API_BASE")
-        or "https://ai-gateway.vercel.sh/v1"
-    )
-
-    api_key = api_key or litellm.api_key or get_secret("VERCEL_AI_GATEWAY_API_KEY")
-
-    vercel_site_url: Final = _OPAQUE_VALUE_ADAPTER.validate_python(
-        get_secret("VERCEL_SITE_URL") or "https://litellm.ai"
-    )
-    vercel_app_name: Final = _OPAQUE_VALUE_ADAPTER.validate_python(get_secret("VERCEL_APP_NAME") or "liteLLM")
-
-    vercel_headers: Final = {
-        "http-referer": vercel_site_url,
-        "x-title": vercel_app_name,
-    }
-
-    _headers: Final = headers or litellm.headers
-    if _headers:
-        vercel_headers.update(_headers)
-
-    headers = vercel_headers
-
-    ## Load Config
-    config: Final = litellm.VercelAIGatewayConfig.get_config()
-    for k, v in _provider_config_items(config):
-        if k == "extra_body":
-            # we use openai 'extra_body' to pass vercel specific params - providerOptions
-            if "extra_body" in optional_params:
-                require_attributes(optional_params[k], _MergesMapping, "update").update(v)
-            else:
-                optional_params[k] = v
-        elif k not in optional_params:
-            optional_params[k] = v
-
-    ## COMPLETION CALL
-    response: Final = base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider="vercel_ai_gateway",
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-        client=client,
-    )
-    ## LOGGING
-    logging.post_call(input=messages, api_key=openai.api_key, original_response=response)
-
-    return response
-
-
-def _complete_edenai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    api_base: Final = litellm.EdenAIChatConfig.get_api_base(ctx.api_base)
-    api_key: Final = litellm.EdenAIChatConfig.get_api_key(ctx.api_key or litellm.api_key)
-    response: Final = base_llm_http_handler.completion(
-        model=ctx.model,
-        messages=ctx.messages,
-        api_base=api_base,
-        custom_llm_provider="edenai",
-        model_response=ctx.model_response,
-        encoding=_get_encoding(),
-        logging_obj=ctx.logging,
-        optional_params=ctx.optional_params,
-        timeout=ctx.timeout,
-        litellm_params=ctx.litellm_params,
-        shared_session=ctx.shared_session,
-        acompletion=ctx.acompletion,
-        stream=ctx.stream,
-        api_key=api_key,
-        headers=ctx.headers or litellm.headers,
-        client=_dispatch_client_http(ctx),
-        provider_config=ctx.provider_config,
-    )
-    ctx.logging.post_call(input=ctx.messages, api_key=api_key, original_response=response)
-    return response
-
-
-def _complete_fal_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    if ctx.stream:
-        raise litellm.FalAIError(
-            status_code=400,
-            message="fal_ai chat completions do not support streaming",
-        )
-    api_base: Final = litellm.FalAIChatConfig.get_api_base(ctx.api_base)
-    api_key: Final = litellm.FalAIChatConfig.get_api_key(ctx.api_key or litellm.api_key)
-    response: Final = base_llm_http_handler.completion(
-        model=ctx.model,
-        messages=ctx.messages,
-        api_base=api_base,
-        custom_llm_provider="fal_ai",
-        model_response=ctx.model_response,
-        encoding=_get_encoding(),
-        logging_obj=ctx.logging,
-        optional_params=ctx.optional_params,
-        timeout=ctx.timeout,
-        litellm_params=ctx.litellm_params,
-        shared_session=ctx.shared_session,
-        acompletion=ctx.acompletion,
-        stream=ctx.stream,
-        api_key=api_key,
-        headers=ctx.headers or litellm.headers,
-        client=_dispatch_client_http(ctx),
-        provider_config=ctx.provider_config,
-    )
-    ctx.logging.post_call(input=ctx.messages, api_key=api_key, original_response=response)
-    return response
 
 
 def _complete_vertex_ai_beta(
@@ -4765,6 +3902,7 @@ def _complete_bedrock_attempt(ctx: CompletionDispatchContext) -> _CompletionDisp
                 api_key=api_key,
                 logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
                 client=client,
+                provider_config=AmazonConverseConfig(),
             )
 
         response = call_with_unresolved_arn_thinking_hint(
@@ -4849,83 +3987,6 @@ def _complete_watsonx(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     )
 
 
-def _complete_watsonx_text(
-    ctx: CompletionDispatchContext,
-) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.unnarrowed_optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = (
-        api_key
-        or optional_params.pop("apikey", None)
-        or get_secret_str("WATSONX_APIKEY")
-        or get_secret_str("WATSONX_API_KEY")
-        or get_secret_str("WX_API_KEY")
-    )
-
-    api_base = (
-        api_base
-        or optional_params.pop(
-            "url",
-            optional_params.pop("api_base", optional_params.pop("base_url", None)),
-        )
-        or get_secret_str("WATSONX_API_BASE")
-        or get_secret_str("WATSONX_URL")
-        or get_secret_str("WX_URL")
-        or get_secret_str("WML_URL")
-    )
-
-    wx_credentials: Final = optional_params.pop(
-        "wx_credentials",
-        optional_params.pop("watsonx_credentials", None),  # follow {provider}_credentials, same as vertex ai
-    )
-
-    token: str | None = None
-    if wx_credentials is not None:
-        api_base = wx_credentials.get("url", api_base)
-        api_key = wx_credentials.get("apikey", wx_credentials.get("api_key", api_key))
-        token = wx_credentials.get(
-            "token",
-            wx_credentials.get(
-                "watsonx_token", None
-            ),  # follow format of {provider}_token, same as azure - e.g. 'azure_ad_token=..'
-        )
-
-    if token is not None:
-        optional_params["token"] = token
-
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider="watsonx_text",
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-        client=client,
-    )
-
-
 def _complete_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     custom_prompt_dict = ctx.custom_prompt_dict
     litellm_params: Final = ctx.litellm_params
@@ -4961,163 +4022,6 @@ def _complete_vllm(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
 
     ## RESPONSE OBJECT
     return model_response
-
-
-def _complete_ollama(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key: Final = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_base = litellm.api_base or api_base or get_secret("OLLAMA_API_BASE") or "http://localhost:11434"
-    if api_key is not None and "Authorization" not in headers:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider="ollama",
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-        client=client,
-    )
-
-
-def _complete_ollama_chat(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_base = litellm.api_base or api_base or get_secret("OLLAMA_API_BASE") or "http://localhost:11434"
-
-    api_key = api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
-    if api_key is not None and "Authorization" not in headers:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider="ollama_chat",
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-        client=client,
-    )
-
-
-def _complete_triton(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key: Final = ctx.api_key
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_base = litellm.api_base or api_base
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider=custom_llm_provider,
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,
-    )
-
-
-def _complete_cloudflare(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    custom_prompt_dict = ctx.custom_prompt_dict
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or litellm.cloudflare_api_key or litellm.api_key or get_secret("CLOUDFLARE_API_KEY")
-    api_base = api_base or litellm.api_base or get_secret("CLOUDFLARE_API_BASE")
-
-    custom_prompt_dict = custom_prompt_dict or litellm.custom_prompt_dict
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider="cloudflare",
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,  # model call logging done inside the class as we make need to modify I/O to fit aleph alpha's requirements
-    )
 
 
 def _complete_petals(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -5213,120 +4117,6 @@ def _complete_snowflake(ctx: CompletionDispatchContext) -> _CompletionDispatchRe
     return response
 
 
-def _complete_gradient_ai(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key: Final = ctx.api_key
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_base = litellm.api_base or api_base
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider="gradient_ai",
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,
-    )
-
-
-def _complete_gdc(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or litellm.gdc_key or get_secret_str("GDC_API_KEY") or litellm.api_key
-    api_base = api_base or litellm.gdc_api_base or get_secret_str("GDC_API_BASE") or litellm.api_base
-
-    return base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        headers=headers,
-        model_response=model_response,
-        api_key=api_key,
-        api_base=api_base,
-        acompletion=acompletion,
-        logging_obj=logging,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        timeout=timeout,
-        client=client,
-        custom_llm_provider=custom_llm_provider,
-        encoding=_get_encoding(),
-        stream=stream,
-        provider_config=gdc_transformation,
-    )
-
-
-def _complete_bytez(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base: Final = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or litellm.bytez_key or get_secret_str("BYTEZ_API_KEY") or litellm.api_key
-
-    response: Final = base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        headers=headers,
-        model_response=model_response,
-        api_key=api_key,
-        api_base=api_base,
-        acompletion=acompletion,
-        logging_obj=logging,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        timeout=timeout,
-        client=client,
-        custom_llm_provider=custom_llm_provider,
-        encoding=_get_encoding(),
-        stream=stream,
-        provider_config=bytez_transformation,
-    )
-
-    return response
-
-
 def _complete_lemonade(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     acompletion: Final = ctx.acompletion
     api_base: Final = ctx.api_base
@@ -5362,53 +4152,6 @@ def _complete_lemonade(ctx: CompletionDispatchContext) -> _CompletionDispatchRes
         encoding=_get_encoding(),
         stream=stream,
         provider_config=lemonade_transformation,
-    )
-
-    return response
-
-
-def _complete_ovhcloud(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers: Final = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    api_key = api_key or litellm.ovhcloud_key or get_secret_str("OVHCLOUD_API_KEY") or litellm.api_key
-
-    api_base = (
-        api_base
-        or litellm.api_base
-        or get_secret_str("OVHCLOUD_API_BASE")
-        or "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1"
-    )
-
-    response: Final = base_llm_http_handler.completion(
-        model=model,
-        messages=messages,
-        headers=headers,
-        model_response=model_response,
-        api_key=api_key,
-        api_base=api_base,
-        acompletion=acompletion,
-        logging_obj=logging,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        timeout=timeout,
-        client=client,
-        custom_llm_provider=custom_llm_provider,
-        encoding=_get_encoding(),
-        stream=stream,
-        provider_config=ovhcloud_transformation,
     )
 
     return response
@@ -5547,55 +4290,6 @@ def _complete_custom_providers(
     return response  # pyright: ignore[reportReturnType]  # provider SDK return type is broader than the dispatch contract
 
 
-def _complete_langgraph(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    from litellm.llms.langgraph.chat.transformation import LangGraphConfig
-
-    (
-        api_base,
-        api_key,
-    ) = LangGraphConfig().get_openai_compatible_provider_info(
-        api_base=api_base or litellm.api_base,
-        api_key=api_key or litellm.api_key,
-    )
-
-    headers = headers or litellm.headers
-
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider=custom_llm_provider,
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,
-        client=client,
-    )
-
-
 def _complete_microsoft_365_copilot(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     from litellm.llms.microsoft_365_copilot.chat.handler import acompletion, completion
     from litellm.llms.microsoft_365_copilot.common_utils import as_secret_fields
@@ -5646,55 +4340,6 @@ def _complete_microsoft_365_copilot(ctx: CompletionDispatchContext) -> _Completi
     )
 
 
-def _complete_langflow(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    acompletion: Final = ctx.acompletion
-    api_base = ctx.api_base
-    api_key = ctx.api_key
-    client: Final = _dispatch_client_http(ctx)
-    custom_llm_provider: Final = ctx.custom_llm_provider
-    headers = ctx.headers
-    litellm_params: Final = ctx.litellm_params
-    logging: Final = ctx.logging
-    messages: Final = ctx.messages
-    model: Final = ctx.model
-    model_response: Final = ctx.model_response
-    optional_params: Final = ctx.optional_params
-    shared_session: Final = ctx.shared_session
-    stream: Final = ctx.stream
-    timeout: Final = ctx.timeout
-
-    from litellm.llms.langflow.chat.transformation import LangFlowConfig
-
-    (
-        api_base,
-        api_key,
-    ) = LangFlowConfig().get_openai_compatible_provider_info(
-        api_base=api_base or litellm.api_base,
-        api_key=api_key or litellm.api_key,
-    )
-
-    headers = headers or litellm.headers
-
-    return base_llm_http_handler.completion(
-        model=model,
-        stream=stream,
-        messages=messages,
-        acompletion=acompletion,
-        api_base=api_base,
-        model_response=model_response,
-        optional_params=optional_params,
-        litellm_params=litellm_params,
-        shared_session=shared_session,
-        custom_llm_provider=custom_llm_provider,
-        timeout=timeout,
-        headers=headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=logging,
-        client=client,
-    )
-
-
 def _bridge_params_without_unretrievable_background_run(
     optional_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     *,
@@ -5733,8 +4378,6 @@ def _bridge_params_without_dropped_reasoning_fields(
     optional_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     routing_kwargs: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    from litellm.responses.utils import without_dropped_reasoning_fields
-
     extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
     if extra_body is None:
         return optional_params
@@ -5747,12 +4390,44 @@ def _bridge_params_without_dropped_reasoning_fields(
     return {**optional_params, "extra_body": dict(kept)}
 
 
+_CONVERSE_FIELD_BY_CHAT_PARAM: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "max_tokens": "maxTokens",
+        "max_completion_tokens": "maxTokens",
+        "top_p": "topP",
+        "service_tier": "serviceTier",
+        "parallel_tool_calls": "_parallel_tool_use_config",
+    }
+)
+
+
+def _bridge_params_with_chat_names_for_converse_fields(
+    mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    chat_params: Mapping[str, object],
+    dropped_params: Collection[str],
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    restored: Final = {
+        chat_param: chat_params[chat_param]
+        for chat_param, converse_field in _CONVERSE_FIELD_BY_CHAT_PARAM.items()
+        if converse_field in mapped_params
+        and chat_param not in dropped_params
+        and chat_params.get(chat_param) is not None
+    }
+    resolved_tier: Final = as_str_mapping(mapped_params.get("serviceTier"))
+    return {
+        **mapped_params,
+        **restored,
+        **({"service_tier": resolved_tier["type"]} if "service_tier" in restored and resolved_tier else {}),
+    }
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
     requested: RequestedReasoningEffort,
     *,
     tool_choice: str | Mapping[str, object] | None,
+    chat_params: Mapping[str, object],
     streams_upstream: bool | None,
     routing_kwargs: Mapping[str, object],
     custom_llm_provider: str,
@@ -5763,6 +4438,13 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
+        _bridge_params_with_chat_names_for_converse_fields(
+            mapped_params, chat_params, drop_policy(routing_kwargs).additional_drop_params
+        )
+        if custom_llm_provider == "bedrock"
+        else mapped_params
+    )
     mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
     mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
     chat_choice: Final = as_str_mapping(tool_choice) or {}
@@ -5819,33 +4501,6 @@ def _responses_bridge_optional_params(
     if kept_effort is None:
         return {**optional_params, "reasoning_effort": {"summary": summary_alias}}
     return {**optional_params, "reasoning_effort": {"effort": kept_effort, "summary": summary_alias}}
-
-
-def _complete_databricks_agent(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
-    from litellm.llms.databricks.agent.transformation import DatabricksAgentConfig
-
-    api_base, api_key = DatabricksAgentConfig.resolve_api_base_and_key(
-        api_base=ctx.api_base or litellm.api_base,
-        api_key=ctx.api_key or litellm.api_key,
-    )
-    return base_llm_http_handler.completion(
-        model=ctx.model,
-        stream=ctx.stream,
-        messages=ctx.messages,
-        acompletion=ctx.acompletion,
-        api_base=api_base,
-        model_response=ctx.model_response,
-        optional_params=ctx.optional_params,
-        litellm_params={**ctx.litellm_params, "api_base": api_base},
-        shared_session=ctx.shared_session,
-        custom_llm_provider=ctx.custom_llm_provider,
-        timeout=ctx.timeout,
-        headers=ctx.headers or litellm.headers,
-        encoding=_get_encoding(),
-        api_key=api_key,
-        logging_obj=ctx.logging,
-        client=_dispatch_client_http(ctx),
-    )
 
 
 _CompletionRoute = Callable[[CompletionDispatchContext], _CompletionDispatchResult | AsyncIterator[ModelResponseStream]]
@@ -5938,53 +4593,53 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
     _route_when(_routes_to_openai_text_completion, _complete_text_completion_openai),
     _exact_routes(
         {
-            "fireworks_ai": _complete_fireworks_ai,
+            "fireworks_ai": _complete_with_provider_config,
             "together_ai": _complete_with_provider_config,
             "heroku": _complete_with_provider_config,
             "ragflow": _complete_with_provider_config,
             "scaledown": _complete_with_provider_config,
             "xai": _complete_with_provider_config,
-            "groq": _complete_groq,
+            "groq": _complete_with_provider_config,
             "opencode_go": _complete_with_provider_config,
-            "bedrock_mantle": _complete_bedrock_mantle,
-            "a2a": _complete_a2a,
-            "gigachat": _complete_gigachat,
+            "bedrock_mantle": _complete_with_provider_config,
+            "a2a": _complete_with_provider_config,
+            "gigachat": _complete_with_provider_config,
             "sap": _complete_sap,
             "aiohttp_openai": _complete_aiohttp_openai,
-            "cometapi": _complete_cometapi,
-            "minimax": _complete_minimax,
-            "hosted_vllm": _complete_hosted_vllm,
-            "edenai": _complete_edenai,
-            "fal_ai": _complete_fal_ai,
+            "cometapi": _complete_with_provider_config,
+            "minimax": _complete_with_provider_config,
+            "hosted_vllm": _complete_with_provider_config,
+            "edenai": _complete_with_provider_config,
+            "fal_ai": _complete_with_provider_config,
         }
     ),
     _route_when(_routes_to_openai_chat, _complete_custom_openai),
     _exact_routes(
         {
-            "mistral": _complete_mistral,
+            "mistral": _complete_with_provider_config,
         }
     ),
     _route_when(_routes_to_replicate, _complete_replicate),
     _exact_routes(
         {
-            "anthropic_text": _complete_anthropic_text,
+            "anthropic_text": _complete_with_provider_config,
             "anthropic": _complete_anthropic,
             "anthropic_google_cloud": _complete_anthropic_google_cloud,
             "nlp_cloud": _complete_nlp_cloud,
             "aleph_alpha": _complete_aleph_alpha,
-            "cohere_chat": _complete_cohere_chat,
-            "cohere": _complete_cohere_chat,
+            "cohere_chat": _complete_with_provider_config,
+            "cohere": _complete_with_provider_config,
             "maritalk": _complete_maritalk,
             "amazon_nova": _complete_amazon_nova,
-            "huggingface": _complete_huggingface,
+            "huggingface": _complete_with_provider_config,
             "oci": _complete_with_provider_config,
-            "compactifai": _complete_compactifai,
+            "compactifai": _complete_with_provider_config,
             "oobabooga": _complete_oobabooga,
-            "databricks": _complete_databricks,
+            "databricks": _complete_with_provider_config,
             "datarobot": _complete_with_provider_config,
-            "openrouter": _complete_openrouter,
-            "nadir": _complete_nadir,
-            "vercel_ai_gateway": _complete_vercel_ai_gateway,
+            "openrouter": _complete_with_provider_config,
+            "nadir": _complete_with_provider_config,
+            "vercel_ai_gateway": _complete_with_provider_config,
             "palm": _complete_palm,
             "vertex_ai_beta": _complete_vertex_ai_beta,
             "gemini": _complete_vertex_ai_beta,
@@ -5997,21 +4652,21 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "sagemaker": _complete_sagemaker,
             "bedrock": _complete_bedrock,
             "watsonx": _complete_watsonx,
-            "watsonx_text": _complete_watsonx_text,
+            "watsonx_text": _complete_with_provider_config,
             "vllm": _complete_vllm,
-            "ollama": _complete_ollama,
-            "ollama_chat": _complete_ollama_chat,
-            "triton": _complete_triton,
-            "cloudflare": _complete_cloudflare,
+            "ollama": _complete_with_provider_config,
+            "ollama_chat": _complete_with_provider_config,
+            "triton": _complete_with_provider_config,
+            "cloudflare": _complete_with_provider_config,
         }
     ),
     _route_when(_routes_to_petals, _complete_petals),
     _route_when(_routes_to_snowflake, _complete_snowflake),
     _exact_routes(
         {
-            "gradient_ai": _complete_gradient_ai,
+            "gradient_ai": _complete_with_provider_config,
             "gdc": _complete_gdc,
-            "bytez": _complete_bytez,
+            "bytez": _complete_with_provider_config,
             "lemonade": _complete_lemonade,
         }
     ),
@@ -6024,10 +4679,10 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
     _route_when(_routes_to_custom_llm, _complete_custom_providers),
     _exact_routes(
         {
-            "langgraph": _complete_langgraph,
+            "langgraph": _complete_with_provider_config,
             "microsoft_365_copilot": _complete_microsoft_365_copilot,
-            "langflow": _complete_langflow,
-            "databricks_agent": _complete_databricks_agent,
+            "langflow": _complete_with_provider_config,
+            "databricks_agent": _complete_with_provider_config,
         }
     ),
 )
@@ -6454,6 +5109,10 @@ def completion(
             litellm_params=supplemental_params.params,
             azure_chat_has_explicit_entra=has_explicit_azure_entra_credentials(supplemental_params.params),
         )
+        if kwargs.get("anthropic_auth_type") is not None:
+            from litellm.llms.claude_subscription import validate_anthropic_auth_type
+
+            validate_anthropic_auth_type(kwargs["anthropic_auth_type"], model, custom_llm_provider)
         _record_agentic_loop_params(
             logging_obj=logging,
             requested_model=requested_model,
@@ -6546,7 +5205,9 @@ def completion(
                 "aws_region_name", None
             )  # support region-based pricing for bedrock
 
-        logging.set_per_call_pricing(per_call_model_info(model, custom_llm_provider, kwargs, "chat"))
+        logging.set_per_call_pricing(
+            per_call_model_info(model, custom_llm_provider, kwargs, "chat"), request_set_prices(kwargs)
+        )
         ### BUILD CUSTOM PROMPT TEMPLATE -- IF GIVEN ###
         custom_prompt_dict: dict[str, dict[str, object]] = {}  # mutable-ok: filled in per template field below
         if initial_prompt_value or roles or final_prompt_value or bos_token or eos_token:
@@ -6707,6 +5368,7 @@ def completion(
                 **mapping_args,  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
+                api_base=api_base,
                 **mapping_special_params,
             )
 
@@ -6858,6 +5520,7 @@ def completion(
                         *OAUTH_TOKEN_EXCHANGE_KWARGS_KEYS,
                         *provider_oauth_litellm_params,
                         *AGENTIC_LOOP_CONTROL_KWARGS_KEYS,
+                        "anthropic_auth_type",
                         "github_copilot_auth_type",
                         "litellm_credential_name",
                         "github_copilot_host",
@@ -6999,6 +5662,7 @@ def completion(
                 rs_val,
                 resolved_reasoning_effort,
                 tool_choice=tool_choice,
+                chat_params=optional_param_args,
                 streams_upstream=dispatch_stream,
                 routing_kwargs=routing_kwargs,
                 custom_llm_provider=custom_llm_provider,
@@ -7095,7 +5759,12 @@ def completion(
             top_p=top_p,
             unnarrowed_optional_params=chat_optional_params,
         )
-        route: Final = _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        route: Final = (
+            _complete_anthropic
+            if custom_llm_provider == "anthropic"
+            and _dispatch_ctx.litellm_params.get("anthropic_auth_type") == "claude_subscription"
+            else _completion_route(model, custom_llm_provider, kwargs.get("text_completion") is True)
+        )
         if route is None:
             raise LiteLLMUnknownProvider(model=model, custom_llm_provider=custom_llm_provider)
         response: Final = cast(  # cast-ok: every route answers with a response, a stream, or a coroutine of either
@@ -7524,7 +6193,9 @@ def embedding(
     )
 
     logging: Final[LiteLLMLoggingObj] = litellm_logging_obj
-    logging.set_per_call_pricing(per_call_model_info(model, custom_llm_provider, request_kwargs, "embedding"))
+    logging.set_per_call_pricing(
+        per_call_model_info(model, custom_llm_provider, request_kwargs, "embedding"), request_set_prices(request_kwargs)
+    )
     logging.update_environment_variables(
         model=model,
         user=user,
@@ -9276,7 +7947,7 @@ def transcription(
             api_key=api_key,
             api_version=azure_api_version,
             azure_ad_token=azure_ad_token,
-            max_retries=resolved_max_retries,
+            max_retries=max_retries if type(max_retries) is int else None,
             litellm_params=litellm_params_dict,
             custom_llm_provider=custom_llm_provider,
         )
