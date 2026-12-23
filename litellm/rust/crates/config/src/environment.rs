@@ -62,6 +62,8 @@ pub struct Environment {
     pub redis_transaction_buffer_max_len: Option<i64>,
     #[serde_as(as = "LaxInt")]
     pub redis_transaction_buffer_ttl_seconds: Option<i64>,
+    #[serde_as(as = "LaxInt")]
+    pub spend_rollup_lock_timeout_ms: Option<i64>,
     pub litellm_local_model_cost_map: Flag,
     pub litellm_offline_mode: Flag,
     #[serde_as(as = "UintOrUnset")]

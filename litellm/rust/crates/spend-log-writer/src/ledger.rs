@@ -23,12 +23,16 @@ pub enum Charges {
     Applied,
 }
 
+/// Python's default `SPEND_ROLLUP_LOCK_TIMEOUT_MS`.
+pub const CHARGE_LOCK_TIMEOUT: Duration = Duration::from_millis(5000);
+
 /// Commits statements to Postgres through the spend log repository, which reports each
 /// statement and applies the deadlines; a transaction gives up after `transaction_timeout`.
 pub struct PgLedgerStore {
     repository: SpendLogRepository,
     transaction_timeout: Duration,
     charges: Charges,
+    charge_lock_timeout: Duration,
 }
 
 impl PgLedgerStore {
@@ -38,6 +42,16 @@ impl PgLedgerStore {
             repository,
             transaction_timeout,
             charges: Charges::Delivered,
+            charge_lock_timeout: CHARGE_LOCK_TIMEOUT,
+        }
+    }
+
+    /// How long an applied charge waits on a row another writer holds:
+    /// `SPEND_ROLLUP_LOCK_TIMEOUT_MS`.
+    pub fn with_charge_lock_timeout(self, charge_lock_timeout: Duration) -> Self {
+        Self {
+            charge_lock_timeout,
+            ..self
         }
     }
 
@@ -57,7 +71,11 @@ impl LedgerStore for PgLedgerStore {
             Charges::Applied => {
                 let charged: Vec<ChargedWrite<'_>> = writes.iter().map(charged).collect();
                 self.repository
-                    .insert_with_charges(&charged, self.transaction_timeout)
+                    .insert_with_charges(
+                        &charged,
+                        self.transaction_timeout,
+                        self.charge_lock_timeout,
+                    )
                     .await
             }
         }

@@ -3,6 +3,8 @@
 //! The spend log ledger's statements on `LiteLLM_SpendLogs` and `LiteLLM_SpendLogDelivery` sit here too,
 //! mirroring the Python ledger writer (`SpendLogsRepository._insert_ledger`).
 
+use std::time::Duration;
+
 use chrono::NaiveDateTime;
 use serde_json::{Value, value::RawValue};
 use sqlx::{PgExecutor, types::Json};
@@ -425,12 +427,21 @@ pub(super) async fn window_seed_totals(
         .await?)
 }
 
-/// `SET LOCAL lock_timeout`, so a charge waiting on a row another writer holds gives up instead
-/// of holding its connection.
-pub(super) async fn set_charge_lock_timeout(executor: impl PgExecutor<'_>) -> Result<(), Error> {
-    sqlx::query_file!("src/spend_log/queries/set_charge_lock_timeout.sql")
-        .execute(executor)
-        .await?;
+/// `SET LOCAL lock_timeout`, so a charge waiting on a row another writer holds gives up after
+/// `timeout` instead of holding its connection. `SET` takes no bind parameter, and
+/// `set_config(..., true)` pins the connection behind AWS RDS Proxy, so the whole milliseconds
+/// are written into the statement.
+pub(super) async fn set_charge_lock_timeout(
+    executor: impl PgExecutor<'_>,
+    timeout: Duration,
+) -> Result<(), Error> {
+    let sql = format!("SET LOCAL lock_timeout = {}", timeout.as_millis());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "SET takes no bind parameter, and the only text added is an integer"
+    )]
+    let query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    query.execute(executor).await?;
     Ok(())
 }
 

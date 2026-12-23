@@ -106,12 +106,13 @@ impl SpendLogRepository {
         &self,
         writes: &[ChargedWrite<'_>],
         transaction_timeout: Duration,
+        lock_timeout: Duration,
     ) -> Result<usize, Error> {
         self.database
             .run(INSERT_SPEND_LOGS, || async {
                 let mut session = self.database.open_session(Side::Writer).await?;
                 let commit = session.transaction(DefaultSchema::SearchPath, async |tx| {
-                    write_charges(tx, writes).await
+                    write_charges(tx, writes, lock_timeout).await
                 });
                 tokio::time::timeout(transaction_timeout, commit)
                     .await
@@ -173,6 +174,7 @@ async fn commit_ledger(
 async fn write_charges(
     transaction: &mut impl Connections,
     writes: &[ChargedWrite<'_>],
+    lock_timeout: Duration,
 ) -> Result<usize, Error> {
     let logs: Vec<&SpendLogRecord> = writes.iter().filter_map(|write| write.log).collect();
     let mut inserted = insert_logs(transaction, &logs).await?;
@@ -194,7 +196,7 @@ async fn write_charges(
             .iter()
             .flat_map(|write| write.charge.iter().cloned()),
     );
-    charges::apply(transaction, &contributions).await?;
+    charges::apply(transaction, &contributions, lock_timeout).await?;
     Ok(logged + renamed.len() + unlogged)
 }
 
@@ -812,6 +814,8 @@ mod tests {
             .await
     }
 
+    const LOCK_TIMEOUT: Duration = Duration::from_millis(1234);
+
     const KEY_SPEND: &str =
         r#"SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = 'hashed'"#;
 
@@ -874,7 +878,7 @@ mod tests {
             charge: charge("charged"),
         }];
         assert_eq!(
-            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?,
             1
         );
         assert_eq!(stored_number(&mut *tx, stored).await?, Some(expected));
@@ -902,9 +906,9 @@ mod tests {
             charge_id: Some("charge-id"),
             charge: charge("charged"),
         }];
-        write_charges(&mut OneTransaction(&mut tx), &writes).await?;
+        write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?;
         assert_eq!(
-            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?,
             replay_wrote
         );
         assert_eq!(stored_number(&mut *tx, KEY_SPEND).await?, Some(key_spend));
@@ -945,10 +949,33 @@ mod tests {
             },
         ];
         assert_eq!(
-            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?,
             2
         );
         assert_eq!(stored_number(&mut *tx, KEY_SPEND).await?, Some(1.0));
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_charge_waits_on_a_held_row_no_longer_than_its_lock_timeout(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_charged_owners(&mut tx).await?;
+        let writes = [ChargedWrite {
+            log: None,
+            charge_id: Some("charge-id"),
+            charge: charge("charged"),
+        }];
+        write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?;
+        let waits: String = sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(&mut *tx)
+            .await?;
+        assert_eq!(waits, "1234ms");
         tx.rollback().await?;
         Ok(())
     }
@@ -986,11 +1013,11 @@ mod tests {
             charge: charge("charged"),
         }];
         assert_eq!(
-            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?,
             1
         );
         assert_eq!(
-            write_charges(&mut OneTransaction(&mut tx), &writes).await?,
+            write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?,
             0
         );
         assert_eq!(stored_number(&mut *tx, stored).await?, expected);
@@ -1027,7 +1054,7 @@ mod tests {
             charge_id: Some("charge-id"),
             charge: charge("charged"),
         }];
-        write_charges(&mut OneTransaction(&mut tx), &writes).await?;
+        write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?;
         assert_eq!(stored_number(&mut *tx, WINDOW).await?, Some(expected));
         tx.rollback().await?;
         Ok(())
@@ -1058,7 +1085,7 @@ mod tests {
             charge_id: Some("charge-id"),
             charge: charge("charged"),
         }];
-        write_charges(&mut OneTransaction(&mut tx), &writes).await?;
+        write_charges(&mut OneTransaction(&mut tx), &writes, LOCK_TIMEOUT).await?;
         assert_eq!(stored_number(&mut *tx, WINDOW).await?, Some(1.0));
         tx.rollback().await?;
         Ok(())

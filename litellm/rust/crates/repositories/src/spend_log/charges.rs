@@ -3,6 +3,8 @@
 //! `apply_deliveries` in `litellm/accounting/application.py` takes, so a charge the gateway
 //! applies and one the Python proxy applies never deadlock.
 
+use std::time::Duration;
+
 use chrono::{DateTime, NaiveDateTime, Timelike};
 use litellm_db::Error;
 use litellm_python_compat::datetime;
@@ -325,19 +327,21 @@ async fn add_daily_spend(
     Ok(())
 }
 
-/// Applies `contributions`, one per row and in the order of the rows' keys, on `transaction`.
+/// Applies `contributions`, one per row and in the order of the rows' keys, on `transaction`,
+/// waiting at most `lock_timeout` on a row another writer holds.
 /// Every team's advisory lock is taken before the first row lock, the order the team roster
 /// writers use.
 pub(super) async fn apply(
     transaction: &mut impl Connections,
     contributions: &[Contribution],
+    lock_timeout: Duration,
 ) -> Result<(), Error> {
     if contributions.is_empty() {
         return Ok(());
     }
     transaction
         .with(Side::Writer, async |db| {
-            queries::set_charge_lock_timeout(db).await
+            queries::set_charge_lock_timeout(db, lock_timeout).await
         })
         .await?;
     let mut teams: Vec<&str> = of(contributions, ChargedTable::Team)
