@@ -201,6 +201,7 @@ _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
         "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
         "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
         "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_entrypoint": re.compile(rf"claude-desktop-3p|{_CLAUDE_CODE_TAG_PATTERN}"),
         "cc_gateway": re.compile(r"1|env"),
         "cc_prev_req": re.compile(rf"req_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
         "cc_project": re.compile(rf"claude_proj_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),

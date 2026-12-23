@@ -36,6 +36,9 @@ CLAUDE_CODE_BILLING_HEADER: Final = "x-anthropic-billing-header: cc_version=2.1.
 CLAUDE_CODE_SUBAGENT_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=true;"
 CLAUDE_CODE_GATEWAY_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_gateway=1;"
 CLAUDE_CODE_SDK_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=sdk-ts")
+CLAUDE_CODE_DESKTOP_3P_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
+    "cc_entrypoint=cli", "cc_entrypoint=claude-desktop-3p"
+)
 CALLER_WORD: Final = "project-falcon"
 CLAUDE_CODE_WORKLOAD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={CALLER_WORD};"
 CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER: Final = CLAUDE_CODE_BILLING_HEADER.replace(
@@ -3316,6 +3319,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             CLAUDE_CODE_SUBAGENT_BILLING_HEADER,
             CLAUDE_CODE_GATEWAY_BILLING_HEADER,
             CLAUDE_CODE_SDK_BILLING_HEADER,
+            CLAUDE_CODE_DESKTOP_3P_BILLING_HEADER,
             CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER,
             CLAUDE_CODE_WORKLOAD_BILLING_HEADER,
             CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER,
@@ -3327,6 +3331,7 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             "subagent",
             "gateway",
             "sdk-entrypoint",
+            "desktop-3p-entrypoint",
             "first-party-turn-fields",
             "workload",
             "custom-entrypoint",
