@@ -21,7 +21,6 @@ from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, ModifyResponseException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.guardrail_token_map import token_map_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
@@ -219,16 +218,20 @@ async def test_a_failed_request_keeps_no_token_map_values(
         function_id="failed-call",
     )
     logging_obj.guardrail_token_maps.open_slot("pii")
-    logging_obj.guardrail_token_maps.keep("pii", token_map_of({"<EMAIL_k7f>": "jane.doe@example.com"}))
+    logging_obj.guardrail_token_maps.keep("pii", {"<EMAIL_k7f>": "jane.doe@example.com"})
+    request: Final[dict[str, object]] = {
+        "litellm_call_id": "failed-call",
+        "model": "gpt-4o",
+        "litellm_logging_obj": logging_obj,
+    }
 
     await proxy_logging.post_call_failure_hook(
-        request_data={"litellm_call_id": "failed-call", "model": "gpt-4o", "litellm_logging_obj": logging_obj},
-        original_exception=ValueError("the provider failed"),
+        request_data=request,
+        original_exception=ValueError("a later guardrail blocked the reply"),
         user_api_key_dict=make_user_api_key_auth(),
     )
 
-    kept: Final = logging_obj.guardrail_token_maps.parked("pii")
-    assert kept is not None and kept.values == {}
+    assert not logging_obj.guardrail_token_maps.restores_reply()
 
 
 @pytest.mark.asyncio

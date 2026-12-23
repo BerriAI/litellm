@@ -23,7 +23,6 @@ from litellm.integrations.otel.model.trace_controls import caller_trace_controls
 from litellm.integrations.otel.model.utils import as_str
 from litellm.integrations.otel.plumbing.context import request_root_span
 from litellm.litellm_core_utils import litellm_logging
-from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
@@ -108,7 +107,7 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
             async for chunk in response:
                 yield chunk
             return
-        masked: Final = _masks_output(request_data)
+        masked: Final = caller_trace_controls(_call_details(request_data)).mask_output
         relayed: Final[list[ModelResponseStream]] = []  # mutable-ok: relayed as they arrive, assembled at end of stream
         async for chunk in response:
             if not masked:
@@ -157,7 +156,7 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
             if output is None:
                 return
             if "response" not in excluded:
-                root.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, REDACTED_BY_LITELLM if _masks_output(data) else output)
+                root.set_attribute(LANGFUSE_OBSERVATION_OUTPUT, REDACTED_BY_LITELLM if masks.mask_output else output)
             rendered_input: Final = None if "messages" in excluded else request_input(data)
         except Exception:  # noqa: BLE001  # telemetry must never fail the request it describes
             verbose_logger.debug(
@@ -171,11 +170,6 @@ class LangfuseContentOpenTelemetryV2(LangfuseOpenTelemetryV2):
 def _call_details(data: Mapping[str, object]) -> Mapping[str, object]:
     logging_obj: Final = data.get("litellm_logging_obj")
     return logging_obj.model_call_details if isinstance(logging_obj, Logging) else MappingProxyType({})
-
-
-def _masks_output(data: Mapping[str, object]) -> bool:
-    restored: Final = token_maps_of(data.get("litellm_logging_obj")).restores_reply()
-    return restored or caller_trace_controls(_call_details(data)).mask_output
 
 
 def _redacts_messages(data: Mapping[str, object]) -> bool:

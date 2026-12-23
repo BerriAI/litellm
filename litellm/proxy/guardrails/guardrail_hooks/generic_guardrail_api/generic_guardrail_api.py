@@ -24,7 +24,7 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
-from litellm.litellm_core_utils.guardrail_token_map import TokenMap, loggable_reply, restored_text, token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.url_utils import (
     BlockedAddressError,
     SSRFError,
@@ -311,36 +311,6 @@ def _structured_rows_to_write_back(
         original if was_echoed else returned
         for original, returned, was_echoed in zip(original_rows, returned_rows, echoed, strict=True)
     )
-
-
-_JSON_REPLY_FORMATS: Final = frozenset({"json_object", "json_schema"})
-
-
-def _asks_for_a_json_reply(request_data: Mapping[str, object]) -> bool:
-    response_format: Final = as_str_mapping(request_data.get("response_format"))
-    return response_format is not None and response_format.get("type") in _JSON_REPLY_FORMATS
-
-
-def _with_restored_arguments(tool_call: Mapping[str, object], token_map: TokenMap) -> Mapping[str, object]:
-    function: Final = _SENT_ROW.validate_python(tool_call.get("function") or {})
-    arguments: Final = function.get("arguments")
-    if not isinstance(arguments, str):
-        return tool_call
-    return {**tool_call, "function": {**function, "arguments": restored_text(arguments, token_map, as_json=True).text}}
-
-
-def _restored_reply(
-    inputs: GenericGuardrailAPIInputs, token_map: TokenMap, *, as_json: bool
-) -> GenericGuardrailAPIInputs:
-    texts: Final = tuple(restored_text(text, token_map, as_json=as_json) for text in inputs.get("texts", []))
-    tool_calls: Final = _SENT_TOOL_CALLS.validate_python(inputs.get("tool_calls"))
-    restored: Final = GenericGuardrailAPIInputs(
-        texts=[text.text for text in texts], stream_holdback_chars=[text.unsettled for text in texts]
-    )
-    restored_calls: Final = tool_calls_to_write_back(
-        tool_calls, [_with_restored_arguments(call, token_map) for call in tool_calls or ()]
-    )
-    return restored if restored_calls is None else {**restored, "tool_calls": list(restored_calls)}
 
 
 def _without_token_map(response_json: object) -> object:
@@ -710,10 +680,6 @@ class GenericGuardrailAPI(CustomGuardrail):
         """
         verbose_proxy_logger.debug("Generic Guardrail API: Applying guardrail to text")
 
-        parked: Final = token_maps_of(logging_obj).parked(self.guardrail_name) if input_type == "response" else None
-        if parked is not None:
-            return _restored_reply(inputs, parked, as_json=_asks_for_a_json_reply(request_data or {}))
-
         # Extract texts and images from inputs
         texts: Final = inputs.get("texts", [])
         images: Final = inputs.get("images")
@@ -767,11 +733,7 @@ class GenericGuardrailAPI(CustomGuardrail):
             response.raise_for_status()
             response_json: Final = _DECODED_JSON.validate_python(response.json())
 
-            answer: Final = _without_token_map(response_json)
-            verbose_proxy_logger.debug(
-                "Generic Guardrail API response: %s",
-                answer if input_type == "request" else loggable_reply(logging_obj, answer),
-            )
+            verbose_proxy_logger.debug("Generic Guardrail API response: %s", _without_token_map(response_json))
 
             guardrail_response: Final = _guardrail_response_from_json(response_json)
 
@@ -828,11 +790,12 @@ class GenericGuardrailAPI(CustomGuardrail):
     def supports_token_map(self) -> bool:
         return True
 
-    def runs_post_call_deployment_hook(self, request_data: Mapping[str, object]) -> bool:
-        """That hook runs before the reply is cached and logged, and both have to keep the placeholders."""
-        if token_maps_of(request_data.get("litellm_logging_obj")).parked(self.guardrail_name) is not None:
+    def should_run_guardrail(self, data: Mapping[str, object], event_type: GuardrailEventHooks) -> bool:
+        """The proxy restores the reply from a token_map itself, so the service is not asked about it."""
+        token_maps: Final = token_maps_of(data.get("litellm_logging_obj"))
+        if event_type == GuardrailEventHooks.post_call and token_maps.answered(self.guardrail_name):
             return False
-        return super().runs_post_call_deployment_hook(request_data)
+        return super().should_run_guardrail(data, event_type)
 
     @staticmethod
     def get_config_model() -> type["GuardrailConfigModel"] | None:

@@ -536,9 +536,6 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
         # Step 1: Extract all text content, images, and tool calls from response choices
         for choice_idx, choice in enumerate(response.choices):
-            verbose_proxy_logger.debug(
-                "OpenAI Chat Completions: Processing choice: %s", loggable_reply(litellm_logging_obj, choice)
-            )
             self._extract_output_text_images_and_tool_calls(
                 choice=choice,
                 choice_idx=choice_idx,
@@ -1081,6 +1078,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
         Override this method to customize text/image/tool call extraction logic.
         """
+        verbose_proxy_logger.debug("OpenAI Chat Completions: Processing choice: %s", choice)
+
         # Determine content source and tool calls based on choice type
         content = None
         tool_calls: Sequence[object] | None = None

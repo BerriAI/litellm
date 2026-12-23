@@ -3206,7 +3206,6 @@ class TestToolCallsInResponse:
 
 EMAIL: Final = "jane.doe@example.com"
 PLACEHOLDER: Final = "<EMAIL_k7f>"
-QUOTED_NAME: Final = 'Jane "JD" Doe\nActing\\CFO'
 
 
 def _pii_guardrail(
@@ -3260,44 +3259,23 @@ async def _masked_request(guardrail: GenericGuardrailAPI, log: Logging | None) -
 
 class TestTokenMap:
     @pytest.mark.asyncio
-    async def test_a_reply_is_restored_from_the_request_answer_without_asking_the_guardrail_again(self) -> None:
-        received: Final[SimpleQueue[str]] = SimpleQueue()
-        guardrail: Final = _pii_guardrail(received)
-        log: Final = _request_log()
-        log.guardrail_token_maps.open_slot("pii")
-
-        masked: Final = await _masked_request(guardrail, log)
-        reply: Final = await guardrail.apply_guardrail(
-            inputs={
-                "texts": [f"I will write to {PLACEHOLDER}.", "no placeholder here"],
-                "tool_calls": [_lookup_call(json.dumps({"email": PLACEHOLDER}))],
-            },
-            request_data={},
-            input_type="response",
-            logging_obj=log,
-        )
-
-        assert masked["texts"] == [f"My email is {PLACEHOLDER}"]
-        assert reply["texts"] == [f"I will write to {EMAIL}.", "no placeholder here"]
-        assert reply["tool_calls"] == [_lookup_call(json.dumps({"email": EMAIL}))]
-        assert received.qsize() == 1
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("token_map", [{PLACEHOLDER: EMAIL}, {}], ids=["values", "empty"])
-    async def test_a_request_answer_with_a_token_map_means_no_guardrail_call_on_the_reply(
+    async def test_a_request_answer_with_a_token_map_masks_the_request_and_leaves_the_reply_to_the_proxy(
         self, token_map: dict[str, str]
     ) -> None:
-        received: Final[SimpleQueue[str]] = SimpleQueue()
-        guardrail: Final = _pii_guardrail(received, token_map=token_map)
+        guardrail: Final = _pii_guardrail(SimpleQueue(), token_map=token_map)
         log: Final = _request_log()
+        request: Final = {"litellm_logging_obj": log}
         log.guardrail_token_maps.open_slot("pii")
+        ran_before: Final = guardrail.should_run_guardrail(request, GuardrailEventHooks.post_call)
 
-        await _masked_request(guardrail, log)
-        await guardrail.apply_guardrail(
-            inputs={"texts": ["a reply"]}, request_data={}, input_type="response", logging_obj=log
-        )
+        masked: Final = await _masked_request(guardrail, log)
 
-        assert received.qsize() == 1
+        assert masked["texts"] == [f"My email is {PLACEHOLDER}"]
+        assert token_maps_of(log).restoring.values == token_map
+        assert ran_before is True
+        assert guardrail.should_run_guardrail(request, GuardrailEventHooks.post_call) is False
+        assert guardrail.should_run_guardrail(request, GuardrailEventHooks.pre_call) is True
 
     @pytest.mark.asyncio
     async def test_a_request_answer_without_a_token_map_still_sends_the_reply_to_the_guardrail(self) -> None:
@@ -3311,46 +3289,9 @@ class TestTokenMap:
             inputs={"texts": [f"write to {EMAIL}"]}, request_data={}, input_type="response", logging_obj=log
         )
 
+        assert guardrail.should_run_guardrail({"litellm_logging_obj": log}, GuardrailEventHooks.post_call) is True
         assert reply["texts"] == [f"write to {PLACEHOLDER}"]
         assert received.qsize() == 2
-        assert token_maps_of(log).parked("pii") is None
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("response_format", [{"type": "json_object"}, {"type": "json_schema", "json_schema": {}}])
-    async def test_a_value_restored_into_a_json_reply_keeps_the_reply_valid_json(
-        self, response_format: dict[str, object]
-    ) -> None:
-        guardrail: Final = _pii_guardrail(SimpleQueue(), token_map={PLACEHOLDER: QUOTED_NAME})
-        log: Final = _request_log()
-        log.guardrail_token_maps.open_slot("pii")
-        await _masked_request(guardrail, log)
-
-        reply: Final = await guardrail.apply_guardrail(
-            inputs={"texts": [json.dumps({"name": PLACEHOLDER})]},
-            request_data={"response_format": response_format},
-            input_type="response",
-            logging_obj=log,
-        )
-
-        assert json.loads(reply["texts"][0]) == {"name": QUOTED_NAME}
-
-    @pytest.mark.asyncio
-    async def test_tool_call_arguments_are_restored_as_json_and_plain_text_as_written(self) -> None:
-        guardrail: Final = _pii_guardrail(SimpleQueue(), token_map={PLACEHOLDER: QUOTED_NAME})
-        log: Final = _request_log()
-        log.guardrail_token_maps.open_slot("pii")
-        await _masked_request(guardrail, log)
-
-        reply: Final = await guardrail.apply_guardrail(
-            inputs={"texts": [f"Dear {PLACEHOLDER}"], "tool_calls": [_lookup_call(json.dumps({"name": PLACEHOLDER}))]},
-            request_data={},
-            input_type="response",
-            logging_obj=log,
-        )
-
-        [restored_call] = reply["tool_calls"]
-        assert reply["texts"] == [f"Dear {QUOTED_NAME}"]
-        assert json.loads(restored_call["function"]["arguments"]) == {"name": QUOTED_NAME}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("fail_on_error", [True, False])
@@ -3366,7 +3307,7 @@ class TestTokenMap:
 
         assert EMAIL not in str(refused.value)
         assert refused.value.status_code == 400
-        assert token_maps_of(log).parked("pii") is None
+        assert not token_maps_of(log).answered("pii")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("fail_on_error", [True, False])
@@ -3392,7 +3333,7 @@ class TestTokenMap:
 
         assert refused.value.status_code == 400
         assert not any(held in str(refused.value) for held in (EMAIL, "4111111111111111", "<EMAIL_"))
-        assert token_maps_of(log).parked("pii") is None
+        assert not token_maps_of(log).answered("pii")
 
     @pytest.mark.asyncio
     async def test_a_malformed_token_map_refuses_the_request_even_when_the_rest_of_the_answer_is_unusable(self) -> None:
@@ -3476,7 +3417,7 @@ class TestTokenMap:
             inputs={"texts": ["a reply"]}, request_data={}, input_type="response", logging_obj=log
         )
 
-        assert token_maps_of(log).parked("pii") is None
+        assert not token_maps_of(log).answered("pii")
 
     @pytest.mark.asyncio
     async def test_the_debug_log_of_the_guardrail_answer_leaves_the_token_map_out(
@@ -3529,8 +3470,7 @@ class TestTokenMap:
         with pytest.raises(GuardrailRaisedException, match="returned a token_map"):
             await guardrail.async_pre_call_deployment_hook(kwargs, CallTypes.acompletion)
 
-        kept: Final = token_maps_of(log).parked("pii")
-        assert kept is None or kept.values == {}
+        assert not token_maps_of(log).restores_reply()
 
     @pytest.mark.asyncio
     async def test_a_deployment_level_check_the_proxy_already_ran_keeps_the_proxys_token_map(self) -> None:
@@ -3550,6 +3490,5 @@ class TestTokenMap:
 
         await guardrail.async_pre_call_deployment_hook(kwargs, CallTypes.acompletion)
 
-        kept: Final = token_maps_of(log).parked("pii")
-        assert kept is not None and kept.values == {PLACEHOLDER: EMAIL}
+        assert token_maps_of(log).restoring.values == {PLACEHOLDER: EMAIL}
         assert received.qsize() == 1

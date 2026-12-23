@@ -12,7 +12,6 @@ from starlette.datastructures import State
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.guardrail_token_map import token_map_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy.utils import get_docs_url, get_openapi_url
 from litellm.types.guardrails import GuardrailEventHooks
@@ -3846,40 +3845,6 @@ async def test_record_served_stream_output_lets_the_event_loop_run_while_assembl
 
     assert logging_obj.model_call_details[SERVED_OUTPUT_TEXTS_KEY] == (ServedChoiceText("final answer"),)
     assert turns_during > 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("restored_from_a_token_map", [True, False])
-async def test_the_log_takes_the_served_stream_text_unless_the_reply_was_restored_from_a_token_map(
-    restored_from_a_token_map: bool,
-) -> None:
-    from litellm.litellm_core_utils.litellm_logging import Logging
-    from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, ServedChoiceText
-    from litellm.proxy.utils import ProxyLogging
-    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
-
-    logging_obj: Final = Logging(
-        model="gpt-4o",
-        messages=[],
-        stream=True,
-        call_type="acompletion",
-        start_time=datetime(2026, 1, 1),
-        litellm_call_id="served-output",
-        function_id="served-output",
-    )
-    logging_obj.guardrail_token_maps.open_slot("pii")
-    if restored_from_a_token_map:
-        logging_obj.guardrail_token_maps.keep("pii", token_map_of({"<EMAIL_k7f>": "jane.doe@example.com"}))
-    served: Final = [
-        ModelResponseStream(
-            choices=[StreamingChoices(index=0, delta=Delta(content="Your email is jane.doe@example.com"))]
-        )
-    ]
-
-    await ProxyLogging._record_served_stream_output({"litellm_logging_obj": logging_obj}, served)
-
-    recorded: Final = logging_obj.model_call_details.get(SERVED_OUTPUT_TEXTS_KEY)
-    assert recorded == (None if restored_from_a_token_map else (ServedChoiceText("Your email is jane.doe@example.com"),))
 
 
 class _RedisDown:

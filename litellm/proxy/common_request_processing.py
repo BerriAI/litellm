@@ -132,7 +132,6 @@ from litellm.litellm_core_utils.dd_tracing import NullTracer, tracer
 from litellm.litellm_core_utils.get_supported_openai_params import (
     get_supported_openai_params,
 )
-from litellm.litellm_core_utils.guardrail_token_map import loggable_reply, token_maps_of
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
@@ -276,6 +275,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     hook_fields,
     routes_through_apply_guardrail,
     run_hook_subscribers,
+    unified_guardrail,
 )
 from litellm.responses.mcp.parked_stream_dispatch import ParkedSuccess, in_flight_round_biller, parked_success
 from litellm.responses.streaming_iterator import (
@@ -5100,8 +5100,7 @@ class ProxyBaseLLMRequestProcessing:
                 user_api_key_dict=user_api_key_dict,
                 response=response,
             )
-            if not token_maps_of(logging_obj).restores_reply():
-                record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
+            record_served_output_texts(logging_obj.model_call_details, served_output_texts(response))
             request_metadata_bucket: Final[object] = get_or_create_metadata_bucket(self.data)[1]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # self.data is an untyped dict
             await finalize_proxy_response_cost(
                 logging_obj,
@@ -5258,7 +5257,7 @@ class ProxyBaseLLMRequestProcessing:
                 user_api_key_dict=user_api_key_dict,
             )
 
-        return response
+        return await unified_guardrail.restored_reply(response, self.data, user_api_key_dict)
 
     @staticmethod
     async def _record_container_owners_from_responses_if_needed(
@@ -6507,9 +6506,7 @@ class ProxyBaseLLMRequestProcessing:
                 # ``.format(chunk)`` was previously evaluated for every chunk
                 # regardless of log level; gate it behind the level check.
                 if debug_enabled:
-                    verbose_proxy_logger.debug(
-                        "async_data_generator: received streaming chunk - %s", loggable_reply(stream_logging_obj, chunk)
-                    )
+                    verbose_proxy_logger.debug("async_data_generator: received streaming chunk - %s", chunk)
 
                 if not fast_path:
                     chunk = await proxy_logging_obj.async_post_call_streaming_hook(

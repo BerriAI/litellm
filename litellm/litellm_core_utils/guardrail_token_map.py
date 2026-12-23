@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import html
 import json
 import re
 from bisect import bisect_right
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType
@@ -24,11 +25,13 @@ CONFLICTING_TOKEN_MAP: Final = (
 )
 UNRESTORABLE_TOKEN_MAP: Final = (
     "the guardrail returned a token_map, which is only restored on proxy /chat/completions requests that run the "
-    "guardrail in pre_call and post_call mode (not in a policy pipeline, with run_in_parallel or with "
-    "scan_raw_request), use neither the legacy functions parameter nor custom tools, and set "
-    "streaming_transform_mode: incremental_diff on the guardrail when they stream, so the request was refused"
+    "guardrail in pre_call and post_call mode (not in a policy pipeline, with run_in_parallel, with "
+    "scan_raw_request or on a fallback model alone), use no legacy functions, custom tools or MCP tools with "
+    "require_approval: never, and set streaming_transform_mode: incremental_diff on the guardrail when they stream, "
+    "so the request was refused"
 )
 
+_HTML_SAFE: Final = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
 _VALUES: Final = TypeAdapter(dict[Annotated[str, Field(min_length=1)], str], config=ConfigDict(strict=True))
 
 
@@ -49,25 +52,45 @@ class TokenMap:
 
 def _lookup_of(values: Mapping[str, str]) -> _Lookup:
     longest_first: Final = sorted(values, key=len, reverse=True)
+    first_characters: Final = re.escape("".join(sorted({placeholder[0] for placeholder in values})))
     return _Lookup(
         values=MappingProxyType(dict(values)),
-        pattern=re.compile("|".join(map(re.escape, longest_first)) or "(?!)"),
+        pattern=re.compile(
+            f"(?=[{first_characters}])(?:{'|'.join(map(re.escape, longest_first))})" if values else "(?!)"
+        ),
         ordered=tuple(sorted(values)),
         longest=max(map(len, values), default=0),
     )
 
 
-def _inside_json(text: str, *, ascii_only: bool) -> str:
+def _inside_json(text: str, *, ascii_only: bool = False) -> str:
     return json.dumps(text, ensure_ascii=ascii_only)[1:-1]
 
 
+def _text_spellings(placeholder: str) -> tuple[str, ...]:
+    return (html.escape(placeholder, quote=False), placeholder)
+
+
+def _json_spellings(placeholder: str) -> tuple[str, ...]:
+    in_ascii: Final = _inside_json(placeholder, ascii_only=True)
+    in_html: Final = _inside_json(html.escape(placeholder, quote=False))
+    return (in_html, in_ascii.translate(_HTML_SAFE), in_ascii, _inside_json(placeholder))
+
+
+def _spelled(values: Mapping[str, str], spellings: Callable[[str], tuple[str, ...]]) -> Mapping[str, str]:
+    """Some models write <EMAIL_1> as &lt;EMAIL_1&gt; and some JSON encoders as \\u003cEMAIL_1\\u003e. Where two
+    placeholders meet in one spelling, the one that is really written that way wins."""
+    each_spelling: Final = zip(*map(spellings, values), strict=True)
+    return dict(chain.from_iterable(zip(spelled, values.values(), strict=True) for spelled in each_spelling))
+
+
 def token_map_of(values: Mapping[str, str]) -> TokenMap:
-    escaped: Final = {placeholder: _inside_json(value, ascii_only=False) for placeholder, value in values.items()}
-    in_json: Final = {
-        **{_inside_json(placeholder, ascii_only=True): value for placeholder, value in escaped.items()},
-        **{_inside_json(placeholder, ascii_only=False): value for placeholder, value in escaped.items()},
-    }
-    return TokenMap(values=MappingProxyType(dict(values)), in_text=_lookup_of(values), in_json=_lookup_of(in_json))
+    json_values: Final = {placeholder: _inside_json(value) for placeholder, value in values.items()}
+    return TokenMap(
+        values=MappingProxyType(dict(values)),
+        in_text=_lookup_of(_spelled(values, _text_spellings)),
+        in_json=_lookup_of(_spelled(json_values, _json_spellings)),
+    )
 
 
 def _overlaps(placeholders: _Lookup, others: Iterable[str]) -> bool:
@@ -75,7 +98,7 @@ def _overlaps(placeholders: _Lookup, others: Iterable[str]) -> bool:
     return any(match is not None and match.group() != other for match, other in found)
 
 
-_DROPPED: Final = token_map_of({})
+_NOTHING_TO_RESTORE: Final = token_map_of({})
 
 
 class RestoredText(NamedTuple):
@@ -111,58 +134,57 @@ def restored_text(text: str, token_map: TokenMap, *, as_json: bool = False) -> R
 class GuardrailTokenMaps:
     """One request's token maps by guardrail name, None for a guardrail that may still return one."""
 
-    __slots__ = ("_maps",)
+    __slots__ = ("_returned", "restoring")
 
     def __init__(self) -> None:
-        self._maps: Mapping[str | None, TokenMap | None] = MappingProxyType({})
+        self._returned: Mapping[str | None, Mapping[str, str] | None] = MappingProxyType({})
+        self.restoring: TokenMap = _NOTHING_TO_RESTORE
 
     def __deepcopy__(self, memo: object) -> GuardrailTokenMaps:
         return self
 
     def open_slot(self, guardrail_name: str | None) -> None:
-        self._maps = MappingProxyType({guardrail_name: None, **self._maps})
+        self._returned = MappingProxyType({guardrail_name: None, **self._returned})
 
-    def merged(self, guardrail_name: str | None, returned: object) -> TokenMap | str:
+    def merged(self, guardrail_name: str | None, returned: object) -> Mapping[str, str] | str:
         """What to ``keep`` for this guardrail after it returned a token_map, or why the request has to be refused."""
         try:
             values: Final = _VALUES.validate_python(returned)
-        except ValidationError:
+            _ = "".join(chain.from_iterable(values.items())).encode()
+        except (ValidationError, UnicodeEncodeError):
             return INVALID_TOKEN_MAP
-        if guardrail_name not in self._maps:
-            return UNRESTORABLE_TOKEN_MAP if values else _DROPPED
-        parked: Final = tuple(token_map for token_map in self._maps.values() if token_map is not None)
-        known: Final = token_map_of(dict(chain.from_iterable(token_map.values.items() for token_map in parked)))
-        added: Final = {placeholder: restored_text(value, known).text for placeholder, value in values.items()}
-        if any(known.values.get(placeholder, value) != value for placeholder, value in added.items()):
+        if guardrail_name not in self._returned:
+            return UNRESTORABLE_TOKEN_MAP if values else values
+        added: Final = {placeholder: restored_text(value, self.restoring).text for placeholder, value in values.items()}
+        if any(self.restoring.values.get(placeholder, value) != value for placeholder, value in added.items()):
             return CONFLICTING_TOKEN_MAP
-        kept: Final = token_map_of({**(self._maps[guardrail_name] or _DROPPED).values, **added})
-        if len(kept.values) > MAX_TOKEN_MAP_ENTRIES:
+        kept: Final = {**(self._returned[guardrail_name] or {}), **added}
+        if len(kept) > MAX_TOKEN_MAP_ENTRIES:
             return INVALID_TOKEN_MAP
-        others: Final = tuple(held for name, held in self._maps.items() if held is not None and name != guardrail_name)
-        if any(_overlaps(kept.in_text, other.values) or _overlaps(other.in_text, kept.values) for other in others):
+        others: Final = tuple(held for name, held in self._returned.items() if held and name != guardrail_name)
+        ours: Final = _lookup_of(kept)
+        if any(_overlaps(ours, other) or _overlaps(_lookup_of(other), kept) for other in others):
             return CONFLICTING_TOKEN_MAP
-        return kept
+        return MappingProxyType(kept)
 
-    def keep(self, guardrail_name: str | None, token_map: TokenMap) -> None:
-        if guardrail_name in self._maps:
-            self._maps = MappingProxyType({**self._maps, guardrail_name: token_map})
+    def keep(self, guardrail_name: str | None, token_map: Mapping[str, str]) -> None:
+        if guardrail_name not in self._returned:
+            return
+        self._returned = MappingProxyType({**self._returned, guardrail_name: token_map})
+        held: Final = tuple(each.items() for each in self._returned.values() if each)
+        self.restoring = token_map_of(dict(chain.from_iterable(held))) if held else _NOTHING_TO_RESTORE
 
-    def parked(self, guardrail_name: str | None) -> TokenMap | None:
-        return self._maps.get(guardrail_name)
+    def answered(self, guardrail_name: str | None) -> bool:
+        return self._returned.get(guardrail_name) is not None
 
-    def drop(self, guardrail_name: str | None = None) -> None:
-        self._maps = MappingProxyType(
-            {
-                name: _DROPPED if token_map is not None and guardrail_name in (None, name) else token_map
-                for name, token_map in self._maps.items()
-            }
+    def drop(self) -> None:
+        self._returned = MappingProxyType(
+            {name: None if token_map is None else MappingProxyType({}) for name, token_map in self._returned.items()}
         )
-
-    def restoring_guardrails(self) -> tuple[str | None, ...]:
-        return tuple(name for name, token_map in self._maps.items() if token_map is not None)
+        self.restoring = _NOTHING_TO_RESTORE
 
     def restores_reply(self) -> bool:
-        return bool(self.restoring_guardrails())
+        return bool(self.restoring.values)
 
 
 def token_maps_of(carrier: object) -> GuardrailTokenMaps:

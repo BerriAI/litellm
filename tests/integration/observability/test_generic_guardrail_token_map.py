@@ -23,12 +23,16 @@ NAME_FRAGMENT: Final = "Acting"
 EMAIL_PLACEHOLDER: Final = "<EMAIL_1>"
 TOKEN_MAP: Final = "token-map"
 TOKEN_MAP_NAMES: Final = "token-map-names"
+TOKEN_MAP_REPLICAS: Final = "token-map-replicas"
 TOKEN_MAP_BLOCK_ONLY: Final = "token-map-block-only"
 NO_TOKEN_MAP: Final = "no-token-map"
+TOKEN_MAP_EMPTY: Final = "token-map-empty"
 TOKEN_MAP_MALFORMED: Final = "token-map-malformed"
 TOKEN_MAP_MALFORMED_FAILS_OPEN: Final = "token-map-malformed-fails-open"
 REPLY_MODERATION: Final = "reply-moderation"
+REPLY_MODERATION_LISTED_LAST: Final = "reply-moderation-listed-last"
 REPLY_MASKER: Final = "reply-masker"
+REPLY_MASKER_LISTED_LAST: Final = "reply-masker-listed-last"
 HIDDEN_WORD: Final = "[HIDDEN]"
 MODEL: Final = "token-map-model"
 DOWN_MODEL: Final = "token-map-down"
@@ -95,6 +99,7 @@ def _pii_service(request: Request) -> Reply:
     malformed: Final[dict[str, JsonValue]] = {placeholder: [value] for placeholder, value in token_map.items()}
     returned_map: Final[dict[str, JsonValue]] = {
         "none": {},
+        "empty": {"token_map": {}},
         "malformed": {"token_map": malformed},
         "valid": {"token_map": {**token_map}},
     }[str(params.get("token_map") or "valid")]
@@ -239,6 +244,19 @@ def _guardrail(
     }
 
 
+def _moderation(name: str, api_base: str) -> dict[str, JsonValue]:
+    return {
+        "guardrail_name": name,
+        "litellm_params": {
+            "guardrail": "generic_guardrail_api",
+            "mode": "post_call",
+            "default_on": False,
+            "api_base": api_base,
+            "streaming_end_of_stream_only": True,
+        },
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class Rig:
     gateway: Gateway
@@ -275,23 +293,19 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         "callbacks": ["integration._support.redaction_probe.probe"],
                     },
                     "guardrails": [
-                        {
-                            "guardrail_name": REPLY_MODERATION,
-                            "litellm_params": {
-                                "guardrail": "generic_guardrail_api",
-                                "mode": "post_call",
-                                "default_on": False,
-                                "api_base": moderation.url,
-                                "streaming_end_of_stream_only": True,
-                            },
-                        },
+                        _moderation(REPLY_MODERATION, moderation.url),
                         _guardrail(REPLY_MASKER, pii.url, mode=("post_call",), kind="reply_words"),
                         _guardrail(TOKEN_MAP, pii.url),
                         _guardrail(TOKEN_MAP_NAMES, pii.url, kind="names"),
+                        _guardrail(TOKEN_MAP_REPLICAS, pii.url),
+                        _guardrail(TOKEN_MAP_REPLICAS, f"{pii.url}/replica"),
                         _guardrail(TOKEN_MAP_BLOCK_ONLY, pii.url, incremental=False),
                         _guardrail(NO_TOKEN_MAP, pii.url, token_map="none"),
+                        _guardrail(TOKEN_MAP_EMPTY, pii.url, token_map="empty"),
                         _guardrail(TOKEN_MAP_MALFORMED, pii.url, token_map="malformed"),
                         _guardrail(TOKEN_MAP_MALFORMED_FAILS_OPEN, pii.url, fail_on_error=False, token_map="malformed"),
+                        _guardrail(REPLY_MASKER_LISTED_LAST, pii.url, mode=("post_call",), kind="reply_words"),
+                        _moderation(REPLY_MODERATION_LISTED_LAST, moderation.url),
                     ],
                 }
             )
@@ -418,6 +432,21 @@ def test_a_chat_reply_gets_the_real_value_back_while_the_model_and_the_logs_see_
     sent: Final = _provider_bodies(rig)
     assert len(sent) == 1 and EMAIL_PLACEHOLDER in sent[0] and EMAIL not in sent[0], sent
     assert _guardrail_calls(rig) == ["request"]
+    _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_guardrail_balanced_over_two_services_restores_the_reply_and_keeps_the_logs_masked(
+    rig: Rig, stream: bool
+) -> None:
+    marker: Final = _marker()
+    _ = rig.pii.drain()
+
+    served: Final = _chat(rig, marker, f"Email {EMAIL}", [TOKEN_MAP_REPLICAS], stream=stream)
+
+    assert served.status == 200, served.raw
+    assert served.text == f"Writing to {EMAIL}."
+    assert "response" not in _guardrail_calls(rig)
     _assert_the_logs_keep_the_placeholders(rig, marker, EMAIL)
 
 
@@ -555,10 +584,32 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             },
             TOKEN_MAP,
         ),
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
+                "tools": [
+                    {
+                        "type": "mcp",
+                        "server_label": "crm",
+                        "server_url": "litellm_proxy",
+                        "require_approval": "never",
+                    }
+                ],
+            },
+            TOKEN_MAP,
+        ),
         ("/v1/responses", {"input": f"Email {EMAIL}"}, TOKEN_MAP),
         ("/v1/messages", {"messages": [{"role": "user", "content": f"Email {EMAIL}"}], "max_tokens": 64}, TOKEN_MAP),
     ],
-    ids=["stream_without_incremental_diff", "legacy_functions", "custom_tool", "responses_api", "messages_api"],
+    ids=[
+        "stream_without_incremental_diff",
+        "legacy_functions",
+        "custom_tool",
+        "mcp_tool_the_proxy_runs_itself",
+        "responses_api",
+        "messages_api",
+    ],
 )
 def test_a_token_map_the_reply_cannot_use_refuses_the_request_before_the_model_is_called(
     rig: Rig, path: str, body: dict[str, JsonValue], guardrail: str
@@ -571,6 +622,22 @@ def test_a_token_map_the_reply_cannot_use_refuses_the_request_before_the_model_i
     assert "returned a token_map" in response.text
     assert EMAIL not in response.text and EMAIL_PLACEHOLDER not in response.text
     assert _provider_bodies(rig) == []
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+def test_a_guardrail_on_the_fallback_model_alone_refuses_that_fallback_instead_of_serving_a_placeholder(
+    rig: Rig, stream: bool
+) -> None:
+    _ = rig.provider.drain()
+
+    served: Final = _chat(
+        rig, _marker(), f"Email {EMAIL}", [], model=DOWN_MODEL, fallbacks=[GUARDED_MODEL], stream=stream
+    )
+
+    assert served.status >= 400, served.raw
+    assert "returned a token_map" in served.raw and "fallback model alone" in served.raw, served.raw
+    assert EMAIL not in served.raw and EMAIL_PLACEHOLDER not in served.raw
+    assert all(_JSON.validate_json(body)["model"] == DOWN_MODEL for body in _provider_bodies(rig))
 
 
 @pytest.mark.parametrize("guardrail", [TOKEN_MAP_MALFORMED, TOKEN_MAP_MALFORMED_FAILS_OPEN])
@@ -634,12 +701,28 @@ def test_a_guardrail_that_returns_no_token_map_still_checks_the_reply_and_the_lo
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-def test_a_reply_guardrail_listed_before_the_token_map_guardrail_reads_the_reply_with_its_placeholders(
+def test_an_empty_token_map_leaves_the_reply_as_it_is_and_does_not_ask_the_guardrail_about_it(
     rig: Rig, stream: bool
+) -> None:
+    marker: Final = _marker()
+    _ = rig.pii.drain()
+
+    served: Final = _chat(rig, marker, "Say hello", [TOKEN_MAP_EMPTY], stream=stream)
+
+    assert served.status == 200, served.raw
+    assert served.text == "Writing to ."
+    assert _guardrail_calls(rig) == ["request"]
+    assert "Writing to ." in _spend_rows(rig, marker)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
+@pytest.mark.parametrize("moderation", [REPLY_MODERATION, REPLY_MODERATION_LISTED_LAST], ids=["first", "last"])
+def test_a_reply_guardrail_reads_the_reply_with_its_placeholders_wherever_it_is_listed(
+    rig: Rig, moderation: str, stream: bool
 ) -> None:
     _ = rig.moderation.drain()
 
-    served: Final = _chat(rig, _marker(), f"Email {EMAIL}", [REPLY_MODERATION, TOKEN_MAP], stream=stream)
+    served: Final = _chat(rig, _marker(), f"Email {EMAIL}", [moderation, TOKEN_MAP], stream=stream)
 
     moderated: Final = [request.body.decode() for request in rig.moderation.drain()]
     assert served.status == 200, served.raw
@@ -648,10 +731,13 @@ def test_a_reply_guardrail_listed_before_the_token_map_guardrail_reads_the_reply
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-def test_the_logs_of_a_restored_reply_keep_what_an_earlier_guardrail_hid(rig: Rig, stream: bool) -> None:
+@pytest.mark.parametrize("masker", [REPLY_MASKER, REPLY_MASKER_LISTED_LAST], ids=["first", "last"])
+def test_the_logs_of_a_restored_reply_keep_what_another_guardrail_hid_wherever_it_is_listed(
+    rig: Rig, masker: str, stream: bool
+) -> None:
     marker: Final = _marker()
 
-    served: Final = _chat(rig, marker, f"Email {EMAIL}", [REPLY_MASKER, TOKEN_MAP], stream=stream)
+    served: Final = _chat(rig, marker, f"Email {EMAIL}", [masker, TOKEN_MAP], stream=stream)
 
     assert served.status == 200, served.raw
     assert served.text == f"{HIDDEN_WORD} to {EMAIL}."

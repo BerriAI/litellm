@@ -27,9 +27,9 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
-from litellm.litellm_core_utils.guardrail_token_map import token_map_of, token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.served_output_texts import SERVED_OUTPUT_TEXTS_KEY, served_stream_output_texts
+from litellm.litellm_core_utils.served_output_texts import served_stream_output_texts
 from litellm.llms import discover_guardrail_translation_mappings, load_guardrail_translation_mappings
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.llms.base_llm.guardrail_translation.utils import (
@@ -3650,6 +3650,7 @@ EMAIL: Final = "jane.doe@example.com"
 PLACEHOLDER: Final = "<EMAIL_k7f>"
 QUOTED_NAME: Final = 'Jane "JD" Doe\nActing\\CFO'
 CHAT_KEY: Final = UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions")
+MCP_TOOL: Final = {"type": "mcp", "server_label": "crm", "server_url": "litellm_proxy"}
 
 
 def _pii_guardrail(
@@ -3727,16 +3728,11 @@ async def _through_the_proxy(
     return sent
 
 
-def _restoring_request(
-    values: Mapping[str, str], **fields: object
-) -> tuple[GenericGuardrailAPI, Logging, dict[str, object]]:
-    guardrail: Final = _pii_guardrail(
-        SimpleQueue(), streaming_transform_mode="incremental_diff", streaming_sampling_rate=1
-    )
+def _restoring_request(values: Mapping[str, str], **fields: object) -> tuple[Logging, dict[str, object]]:
     log: Final = _request_log()
     log.guardrail_token_maps.open_slot("pii")
-    log.guardrail_token_maps.keep("pii", token_map_of(values))
-    return guardrail, log, _chat_request(guardrail, log, **fields)
+    log.guardrail_token_maps.keep("pii", values)
+    return log, {"model": "gpt-4o", "messages": [], "litellm_logging_obj": log, **fields}
 
 
 def _tool_call_chunk(
@@ -3785,27 +3781,15 @@ def _debug_logs(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
 
 
 async def _served_stream(request: dict[str, object], chunks: list[ModelResponseStream]) -> list[object]:
-    async def provider() -> AsyncGenerator[ModelResponseStream, None]:
+    async def provider() -> AsyncGenerator[object, None]:
         for chunk in chunks:
             yield chunk
 
-    return [
-        item
-        async for item in UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
-            user_api_key_dict=CHAT_KEY, response=provider(), request_data=request
-        )
-    ]
+    return [item async for item in UnifiedLLMGuardrails().restored_stream(provider(), request, CHAT_KEY)]
 
 
-async def _restore(request: dict[str, object], text: str, *, stream: bool) -> None:
-    if stream:
-        final: Final = StreamingChoices(index=0, delta=Delta(content=text), finish_reason="stop")
-        await _served_stream(request, [ModelResponseStream(choices=[final])])
-        return
-    message: Final = Message(role="assistant", content=text)
-    await UnifiedLLMGuardrails().async_post_call_success_hook(
-        data=request, user_api_key_dict=CHAT_KEY, response=ModelResponse(choices=[Choices(index=0, message=message)])
-    )
+def _reply(content: str) -> ModelResponse:
+    return ModelResponse(choices=[Choices(index=0, message=Message(role="assistant", content=content))])
 
 
 class TestTokenMapReplies:
@@ -3823,9 +3807,10 @@ class TestTokenMapReplies:
             ({}, {}),
             ({"streaming_transform_mode": "incremental_diff"}, {"stream": True}),
             ({}, {"tools": [{"type": "function", "function": {"name": "lookup_profile", "parameters": {}}}]}),
+            ({}, {"tools": [{**MCP_TOOL, "require_approval": "always"}]}),
             ({}, {"n": 2}),
         ],
-        ids=["plain", "stream_with_incremental_diff", "tools", "two_choices"],
+        ids=["plain", "stream_with_incremental_diff", "tools", "mcp_tool_the_client_approves", "two_choices"],
     )
     async def test_a_chat_request_keeps_the_token_map_and_goes_out_masked(
         self, params: dict[str, object], fields: dict[str, object]
@@ -3835,9 +3820,8 @@ class TestTokenMapReplies:
 
         sent: Final = await _through_the_proxy(guardrail, log=log, **fields)
 
-        kept: Final = token_maps_of(log).parked("pii")
         assert sent["messages"] == [{"role": "user", "content": f"My email is {PLACEHOLDER}"}]
-        assert kept is not None and kept.values == {PLACEHOLDER: EMAIL}
+        assert token_maps_of(log).restoring.values == {PLACEHOLDER: EMAIL}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3853,6 +3837,7 @@ class TestTokenMapReplies:
             ({}, {"functions": [{"name": "lookup_profile", "parameters": {}}]}, "acompletion", CHAT_KEY),
             ({}, {"function_call": "auto"}, "acompletion", CHAT_KEY),
             ({}, {"tools": [{"type": "custom", "custom": {"name": "shell"}}]}, "acompletion", CHAT_KEY),
+            ({}, {"tools": [{**MCP_TOOL, "require_approval": "never"}]}, "acompletion", CHAT_KEY),
             ({}, {}, "acompletion", UserAPIKeyAuth(api_key="test-key")),
             ({}, {}, "acompletion", UserAPIKeyAuth(api_key="test-key", request_route="/v1/files")),
             ({"event_hook": "pre_call"}, {}, "acompletion", CHAT_KEY),
@@ -3879,6 +3864,7 @@ class TestTokenMapReplies:
             "legacy_functions",
             "legacy_function_call",
             "custom_tool",
+            "mcp_tool_the_proxy_runs_itself",
             "unknown_route",
             "chat_record_of_an_uploaded_batch_file",
             "no_post_call_mode",
@@ -3901,7 +3887,7 @@ class TestTokenMapReplies:
 
         assert refused.value.status_code == 400
         assert EMAIL not in str(refused.value)
-        assert token_maps_of(log).parked("pii") is None
+        assert not token_maps_of(log).answered("pii")
 
     @pytest.mark.asyncio
     async def test_a_guardrail_that_only_runs_during_the_call_cannot_keep_a_token_map(self) -> None:
@@ -3916,11 +3902,7 @@ class TestTokenMapReplies:
 
     @pytest.mark.asyncio
     async def test_a_restored_reply_is_a_copy_and_the_provider_reply_keeps_its_placeholders(self) -> None:
-        received: Final[SimpleQueue[str]] = SimpleQueue()
-        guardrail: Final = _pii_guardrail(received)
-        log: Final = _request_log()
-        unified: Final = UnifiedLLMGuardrails()
-        request: Final = await _through_the_proxy(guardrail, log=log, n=2)
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, n=2)
         arguments: Final = json.dumps({"email": PLACEHOLDER})
         from_provider: Final = ModelResponse(
             choices=[
@@ -3939,9 +3921,7 @@ class TestTokenMapReplies:
             ]
         )
 
-        served: Final = await unified.async_post_call_success_hook(
-            data={**request, "guardrail_to_apply": guardrail}, user_api_key_dict=CHAT_KEY, response=from_provider
-        )
+        served: Final = await UnifiedLLMGuardrails().restored_reply(from_provider, request, CHAT_KEY)
 
         assert isinstance(served, ModelResponse) and served is not from_provider
         assert [choice.message.content for choice in served.choices] == [f"I will write to {EMAIL}.", f"{EMAIL}?"]
@@ -3951,31 +3931,33 @@ class TestTokenMapReplies:
             f"{PLACEHOLDER}?",
         ]
         assert from_provider.choices[0].message.tool_calls[0].function.arguments == arguments
-        assert received.qsize() == 1
 
     @pytest.mark.asyncio
     async def test_the_token_map_is_gone_once_the_reply_is_restored_and_the_request_keeps_no_restored_reply(
         self,
     ) -> None:
-        guardrail, log, request = _restoring_request({PLACEHOLDER: EMAIL})
-        from_provider: Final = ModelResponse(
-            choices=[Choices(index=0, message=Message(role="assistant", content=f"Hello {PLACEHOLDER}"))]
-        )
+        log, request = _restoring_request({PLACEHOLDER: EMAIL})
+        before: Final = dict(request)
 
-        await UnifiedLLMGuardrails().async_post_call_success_hook(
-            data=request, user_api_key_dict=CHAT_KEY, response=from_provider
-        )
+        served: Final = await UnifiedLLMGuardrails().restored_reply(_reply(f"Hello {PLACEHOLDER}"), request, CHAT_KEY)
 
-        kept: Final = token_maps_of(log).parked("pii")
-        assert kept is not None and kept.values == {}
-        assert "response" not in request
+        assert isinstance(served, ModelResponse) and served.choices[0].message.content == f"Hello {EMAIL}"
+        assert not token_maps_of(log).restores_reply()
+        assert request == before
+
+    @pytest.mark.asyncio
+    async def test_a_reply_with_nothing_to_restore_is_handed_on_as_it_is(self) -> None:
+        _, request = _restoring_request({})
+        reply: Final = _reply("Hello")
+
+        assert await UnifiedLLMGuardrails().restored_reply(reply, request, CHAT_KEY) is reply
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
     async def test_debug_logs_of_a_restored_reply_never_show_the_real_value(
         self, stream: bool, caplog: pytest.LogCaptureFixture
     ) -> None:
-        guardrail, _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=stream)
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=stream)
         arguments: Final = json.dumps({"email": PLACEHOLDER})
         call: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": arguments}}
         reply: Final = Message(role="assistant", content=f"Hello {PLACEHOLDER}", tool_calls=[call])
@@ -3992,70 +3974,13 @@ class TestTokenMapReplies:
                 )
                 assert EMAIL in "".join(map(_delta_text, served)) and EMAIL in _streamed_tool_call_arguments(served)
             else:
-                await UnifiedLLMGuardrails().async_post_call_success_hook(
-                    data=request,
-                    user_api_key_dict=CHAT_KEY,
-                    response=ModelResponse(choices=[Choices(index=0, message=reply)]),
+                await UnifiedLLMGuardrails().restored_reply(
+                    ModelResponse(choices=[Choices(index=0, message=reply)]), request, CHAT_KEY
                 )
 
         logged: Final = "\n".join(record.getMessage() for record in caplog.records)
-        assert "Processed output response" in logged and "Guardrail response" in logged
+        assert "Processed output" in logged
         assert EMAIL not in logged
-
-    @pytest.mark.asyncio
-    async def test_a_guardrail_that_reads_an_already_restored_reply_keeps_it_out_of_its_debug_logs(
-        self, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        _, log, _ = _restoring_request({PLACEHOLDER: EMAIL})
-
-        def echo(request: httpx.Request) -> httpx.Response:
-            texts: Final = json.loads(request.content)["texts"]
-            return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "texts": texts}, request=request)
-
-        later: Final = GenericGuardrailAPI(
-            api_base="https://later.test.guardrail.com",
-            guardrail_name="later",
-            event_hook="post_call",
-            default_on=True,
-            async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(echo)),
-        )
-        restored: Final = Message(role="assistant", content=f"Hello {EMAIL}")
-
-        with _debug_logs(caplog):
-            await UnifiedLLMGuardrails().async_post_call_success_hook(
-                data=_chat_request(later, log),
-                user_api_key_dict=CHAT_KEY,
-                response=ModelResponse(choices=[Choices(index=0, message=restored)]),
-            )
-
-        logged: Final = "\n".join(record.getMessage() for record in caplog.records)
-        assert "Processing choice" in logged and "Generic Guardrail API response" in logged
-        assert EMAIL not in logged
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-    async def test_the_log_takes_what_an_earlier_guardrail_made_of_the_reply_with_its_placeholders(
-        self, stream: bool
-    ) -> None:
-        _, log, request = _restoring_request({PLACEHOLDER: EMAIL})
-        text: Final = f"[HIDDEN] to {PLACEHOLDER}"
-
-        await _restore(request, text, stream=stream)
-
-        [logged] = log.model_call_details[SERVED_OUTPUT_TEXTS_KEY]
-        assert logged.content == text
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("stream", [False, True], ids=["complete", "streamed"])
-    async def test_the_log_takes_no_text_that_another_token_map_already_restored(self, stream: bool) -> None:
-        _, log, request = _restoring_request({PLACEHOLDER: EMAIL})
-        log.guardrail_token_maps.open_slot("names")
-        log.guardrail_token_maps.keep("names", token_map_of({"<NAME_1>": "Jane"}))
-        log.guardrail_token_maps.drop("names")
-
-        await _restore(request, f"Jane, write to {PLACEHOLDER}", stream=stream)
-
-        assert SERVED_OUTPUT_TEXTS_KEY not in log.model_call_details
 
     @pytest.mark.asyncio
     async def test_a_guardrail_that_returns_no_token_map_rewrites_the_provider_reply_itself_as_before(self) -> None:
@@ -4077,23 +4002,23 @@ class TestTokenMapReplies:
         assert received.qsize() == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("size", [1, 2, 3, 7])
     async def test_streamed_text_is_restored_and_a_placeholder_cut_between_chunks_never_reaches_the_client(
-        self,
+        self, size: int
     ) -> None:
-        guardrail, log, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        text: Final = f"Your email is {PLACEHOLDER}. I will write to {PLACEHOLDER} today, and to nobody else. Bye"
         chunks: Final = [
-            _stream_chunk("Your email is <EM"),
-            _stream_chunk("AIL_k7"),
-            _stream_chunk("f>. Bye"),
+            *(_stream_chunk(text[start : start + size]) for start in range(0, len(text), size)),
             _stream_chunk("", finish_reason="stop"),
         ]
 
         out: Final = await _served_stream(request, chunks)
 
         sent: Final = tuple(itertools.accumulate(_delta_text(item) for item in out))
-        assert sent[-1] == f"Your email is {EMAIL}. Bye"
-        assert not any("<" in so_far for so_far in sent)
-        assert [chunk.choices[0].delta.content for chunk in chunks] == ["Your email is <EM", "AIL_k7", "f>. Bye", ""]
+        assert sent[-1] == text.replace(PLACEHOLDER, EMAIL)
+        assert len(sent) > 2 and not any("<" in so_far for so_far in sent)
+        assert "".join(_delta_text(chunk) for chunk in chunks) == text
         assert out[-1].choices[0].finish_reason == "stop"
 
     @pytest.mark.asyncio
@@ -4102,7 +4027,7 @@ class TestTokenMapReplies:
         request: Final = await _through_the_proxy(guardrail, log=_request_log())
 
         out: Final = await _served_stream(
-            {**request, "guardrail_to_apply": guardrail},
+            request,
             [_stream_chunk("Your email is <EMAIL"), _stream_chunk("_k7f>"), _stream_chunk("", finish_reason="stop")],
         )
 
@@ -4110,7 +4035,7 @@ class TestTokenMapReplies:
 
     @pytest.mark.asyncio
     async def test_a_stream_that_ends_on_a_placeholder_another_one_starts_with_restores_the_shorter_one(self) -> None:
-        guardrail, log, request = _restoring_request({"PERSON_1": "Ann", "PERSON_10": "Bob"}, stream=True)
+        _, request = _restoring_request({"PERSON_1": "Ann", "PERSON_10": "Bob"}, stream=True)
 
         out: Final = await _served_stream(
             request,
@@ -4121,7 +4046,7 @@ class TestTokenMapReplies:
 
     @pytest.mark.asyncio
     async def test_each_streamed_choice_is_restored_on_its_own(self) -> None:
-        guardrail, log, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True, n=2)
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True, n=2)
 
         out: Final = await _served_stream(
             request,
@@ -4142,7 +4067,7 @@ class TestTokenMapReplies:
 
     @pytest.mark.asyncio
     async def test_a_streamed_json_reply_stays_valid_json_once_restored(self) -> None:
-        guardrail, log, request = _restoring_request(
+        _, request = _restoring_request(
             {PLACEHOLDER: QUOTED_NAME}, stream=True, response_format={"type": "json_object"}
         )
 
@@ -4155,7 +4080,7 @@ class TestTokenMapReplies:
 
     @pytest.mark.asyncio
     async def test_streamed_tool_call_arguments_are_held_and_leave_restored_as_valid_json(self) -> None:
-        guardrail, log, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
+        _, request = _restoring_request({PLACEHOLDER: QUOTED_NAME}, stream=True)
         chunks: Final = [
             _stream_chunk("Looking that up."),
             _tool_call_chunk(0, call_id="call_1", name="lookup_profile"),
@@ -4176,7 +4101,7 @@ class TestTokenMapReplies:
 
     @pytest.mark.asyncio
     async def test_every_streamed_tool_call_of_every_choice_is_restored_with_its_own_arguments(self) -> None:
-        guardrail, log, request = _restoring_request({"<A>": "Ann", "<B>": "Bob", "<C>": "Cy"}, stream=True, n=2)
+        _, request = _restoring_request({"<A>": "Ann", "<B>": "Bob", "<C>": "Cy"}, stream=True, n=2)
 
         out: Final = await _served_stream(
             request,
@@ -4237,26 +4162,47 @@ class TestTokenMapReplies:
         assert released_early
 
     @pytest.mark.asyncio
+    async def test_the_error_another_guardrail_ends_a_stream_with_reaches_the_client(self) -> None:
+        _, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        error: Final = 'data: {"error": {"message": "blocked"}}\n\n'
+
+        async def guarded() -> AsyncGenerator[object, None]:
+            yield _stream_chunk(f"Writing to {PLACEHOLDER}")
+            yield _tool_call_chunk(0, call_id="call_1", name="lookup_profile", arguments="{}")
+            yield error
+            yield _stream_chunk("never served", finish_reason="stop")
+
+        served: Final = [item async for item in UnifiedLLMGuardrails().restored_stream(guarded(), request, CHAT_KEY)]
+
+        assert served[-1] == error
+        assert "never served" not in str(served)
+        assert not any(getattr(item, "choices", ()) and item.choices[0].delta.tool_calls for item in served[:-1])
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("read_to_the_end", [True, False], ids=["stream_ends", "client_disconnects"])
-    async def test_the_token_map_is_gone_when_the_stream_is_over(self, read_to_the_end: bool) -> None:
-        guardrail, log, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+    async def test_the_token_map_is_gone_and_the_provider_stream_closed_when_the_stream_is_over(
+        self, read_to_the_end: bool
+    ) -> None:
+        log, request = _restoring_request({PLACEHOLDER: EMAIL}, stream=True)
+        before: Final = dict(request)
+        closed: Final = asyncio.Event()
 
         async def provider() -> AsyncGenerator[ModelResponseStream, None]:
-            yield _stream_chunk(f"Hello {PLACEHOLDER}, ")
-            yield _stream_chunk("more")
-            yield _stream_chunk("", finish_reason="stop")
+            try:
+                for text in ("Hello ", PLACEHOLDER, ", ", "how ", "are ", "you"):
+                    yield _stream_chunk(text)
+                yield _stream_chunk("", finish_reason="stop")
+            finally:
+                closed.set()
 
-        stream: Final = UnifiedLLMGuardrails().async_post_call_streaming_iterator_hook(
-            user_api_key_dict=CHAT_KEY, response=provider(), request_data=request
-        )
+        stream: Final = UnifiedLLMGuardrails().restored_stream(provider(), request, CHAT_KEY)
         first: Final = await stream.__anext__()
-        kept_while_streaming: Final = token_maps_of(log).parked("pii")
+        kept_while_streaming: Final = token_maps_of(log).restores_reply()
         if read_to_the_end:
             _ = [item async for item in stream]
         await stream.aclose()
 
-        kept_after: Final = token_maps_of(log).parked("pii")
         assert EMAIL in _delta_text(first)
-        assert kept_while_streaming is not None and kept_while_streaming.values == {PLACEHOLDER: EMAIL}
-        assert kept_after is not None and kept_after.values == {}
-        assert not {"response", "responses"} & request.keys()
+        assert kept_while_streaming and not token_maps_of(log).restores_reply()
+        assert closed.is_set()
+        assert request == before

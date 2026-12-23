@@ -39,7 +39,6 @@ from litellm.litellm_core_utils.core_helpers import (
     redact_nested_match_and_regex_keys,
     require_attributes,
 )
-from litellm.litellm_core_utils.guardrail_token_map import loggable_reply
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.guardrails import (
@@ -2031,9 +2030,7 @@ class CustomGuardrail(CustomLogger):
             event_type=event_type,
         )
 
-        verbose_logger.debug(
-            "Guardrail response: %s", loggable_reply(request_data.get("litellm_logging_obj"), response)
-        )
+        verbose_logger.debug("Guardrail response: %s", response)
 
         self.add_standard_logging_guardrail_information_to_request_data(
             guardrail_json_response=guardrail_response,
