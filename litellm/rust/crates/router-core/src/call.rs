@@ -104,6 +104,20 @@ struct FallbackChain {
     scopes: u32,
     provider_refused_window: bool,
     reached_a_deployment: bool,
+    /// A guardrail blocked a retry: the block is the caller's answer, whichever hop it came on.
+    guardrail_blocked_a_retry: bool,
+}
+
+impl FallbackChain {
+    fn attempted_targets(&self) -> Vec<FallbackTarget> {
+        self.attempted
+            .iter()
+            .filter_map(|tried| match tried {
+                Tried::Target(target) => Some(target.clone()),
+                Tried::Order(..) | Tried::Failover(..) => None,
+            })
+            .collect()
+    }
 }
 
 /// What one level of the chain serves: a group, or the same group at a later `order`, with the
@@ -579,7 +593,11 @@ impl<H: RouterHost> Call<'_, H> {
             level.target.failover_excluded = excluded;
             match self.run_fallbacks(&mut level, vec![failover]).await {
                 Ok(response) => return Ok(response),
-                Err(Some(raised)) if ends_call(&raised) => return Err(raised),
+                Err(Some(raised))
+                    if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
+                {
+                    return Err(raised);
+                }
                 Err(raised)
                     if !raised.as_ref().is_some_and(may_have_created)
                         && defers_to_regular_fallbacks(raised.as_ref().unwrap_or(&error)) => {}
@@ -603,7 +621,9 @@ impl<H: RouterHost> Call<'_, H> {
         };
         let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
             Ok(response) => return Ok(response),
-            Err(Some(raised)) if ends_call(&raised) => return Err(raised),
+            Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
+                return Err(raised);
+            }
             Err(raised) => raised,
         };
         if !order_path {
@@ -835,7 +855,11 @@ impl<H: RouterHost> Call<'_, H> {
                         response.attempted_fallbacks = hop;
                         return Ok(response);
                     }
-                    Err(raised) if ends_call(&raised) || may_have_created(&raised) => {
+                    Err(raised)
+                        if ends_call(&raised)
+                            || may_have_created(&raised)
+                            || chain.guardrail_blocked_a_retry =>
+                    {
                         return Err(Some(raised));
                     }
                     Err(raised) => last_hop_error = Some(raised),
@@ -1282,6 +1306,7 @@ impl<H: RouterHost> Call<'_, H> {
                     return Err(next);
                 }
                 Err(next) if next.error.attempt().is_some_and(AttemptError::ends_retries) => {
+                    level.chain.guardrail_blocked_a_retry |= blocked_by_guardrail(&next.error);
                     return Err(refused_or(refusal, next));
                 }
                 Err(next)
@@ -1534,6 +1559,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
             provider_refused_window: level.chain.provider_refused_window,
+            attempted_targets: level.chain.attempted_targets(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
         // request's `OutcomeCallbacks` reach, except a deferred stream's: its request counts now
@@ -1819,6 +1845,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: Vec::new(),
             provider_refused_window: level.chain.provider_refused_window,
+            attempted_targets: level.chain.attempted_targets(),
         };
         match self.host.attempt(&attempt).await {
             Ok(output) => Ok(RouterResponse {

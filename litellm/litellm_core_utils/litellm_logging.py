@@ -112,6 +112,7 @@ from litellm.cost.shared.zero_cost_diagnostic import (
     zero_cost_warning,
 )
 from litellm.exceptions import (
+    CONTEXT_LENGTH_EXCEEDED_CODE,
     BudgetExceededError,
     logged_class_name,
     validate_rate_limit_category,
@@ -9667,9 +9668,11 @@ class StandardLoggingPayloadSetup:
 
         # ProxyException uses .code, LiteLLM exceptions use .status_code,
         # httpx.HTTPStatusError exposes status only as .response.status_code.
+        # ContextWindowExceededError's .code is the "context_length_exceeded" clients
+        # read, not a status, so it logs its HTTP status like it did before it had one.
         # Stringified for Prisma JSON compatibility.
         error_code_attr: Final[object] = getattr(original_exception, "code", None)
-        if error_code_attr is not None and str(error_code_attr) not in ("", "None"):
+        if error_code_attr is not None and str(error_code_attr) not in ("", "None", CONTEXT_LENGTH_EXCEEDED_CODE):
             error_status: str = str(error_code_attr)
         else:
             status_code_attr: object = getattr(original_exception, "status_code", None)

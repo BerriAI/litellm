@@ -60,6 +60,7 @@ from litellm.litellm_core_utils.attempt_settlement import (
 from litellm.litellm_core_utils.batch_utils import VECTOR_STORE_AND_CONTAINER_CALLS, is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
+    as_object_list,
     as_str_mapping,
     canonical_drop_params,
     get_parent_otel_span_from_kwargs,
@@ -5657,6 +5658,8 @@ class _Driver:
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
+            attempted_targets=tuple(as_object_list(step.get("attempted_targets")) or ()),
+            params=as_str_mapping(step.get("params")),
             slot=slot,
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),
@@ -5706,6 +5709,8 @@ class _Driver:
         retry: Final = step.get("retry")
         if isinstance(retry, int) and retry > 0:
             self._chain_to_hop_first(error, level)
+            if isinstance(error, Exception) and is_guardrail_intervention(error):
+                self._ending_error = error
         self._level_errors[level] = error
         attempted_on: Final = step.get("deployment_id")
         if isinstance(attempted_on, str):

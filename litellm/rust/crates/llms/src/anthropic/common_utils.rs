@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 
 use crate::base_llm::messages::context::MessagesModelCapabilities;
 use crate::base_llm::messages::final_turn::{
-    is_raw_unsigned_thinking_block, is_unsigned_thinking_block,
+    is_raw_thinking_block, is_raw_unsigned_thinking_block, is_unsigned_thinking_block,
+    raw_final_turn_opens_with,
 };
 use fancy_regex::Regex;
 use litellm_auth::CredentialPlacement;
@@ -1445,6 +1446,14 @@ fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
     })
 }
 
+fn opens_with_raw_claude_thinking(block: &Value) -> bool {
+    is_raw_thinking_block(block) && !is_raw_encrypted_reasoning_block(block)
+}
+
+pub fn raw_final_turn_opens_with_claude_thinking(messages: Option<&Value>) -> bool {
+    raw_final_turn_opens_with(messages, opens_with_raw_claude_thinking)
+}
+
 /// Whether [`strip_raw_encrypted_reasoning_blocks`] takes `block` out.
 pub fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
     let field = match raw_block_type(block) {
@@ -1577,6 +1586,90 @@ pub fn strip_thinking_blocks_from_anthropic_messages_request(request_body: Value
     }
     if !has_clear_thinking_edit(&body) {
         body.shift_remove("thinking");
+    }
+    Value::Object(body)
+}
+
+fn named_thinking_block_locations(error_text: &str) -> HashSet<(usize, usize)> {
+    error_text
+        .match_indices("messages.")
+        .filter_map(|(start, _)| {
+            let rest = &error_text[start + "messages.".len()..];
+            let (message_index, rest) = rest.split_once(".content.")?;
+            let block_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            Some((message_index.parse().ok()?, block_digits.parse().ok()?))
+        })
+        .collect()
+}
+
+fn holds_thinking_block(messages: &[Value], (message_index, block_index): (usize, usize)) -> bool {
+    messages
+        .get(message_index)
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|content| content.get(block_index))
+        .is_some_and(is_thinking_value_block)
+}
+
+fn without_thinking_value_blocks_through(
+    message_index: usize,
+    message: Value,
+    cutoff: (usize, usize),
+) -> Option<Value> {
+    let Value::Object(mut message) = message else {
+        return Some(message);
+    };
+    if let Some(Value::Array(content)) = message.get_mut("content") {
+        let before = content.len();
+        let mut block_index = 0;
+        content.retain(|block| {
+            let removed = (message_index, block_index) <= cutoff && is_thinking_value_block(block);
+            block_index += 1;
+            !removed
+        });
+        if content.is_empty() && before > 0 {
+            return None;
+        }
+    }
+    Some(Value::Object(message))
+}
+
+/// Removes the thinking block the error names and every thinking block before it, since Anthropic only
+/// accepts an unbroken run of a conversation's thinking blocks, and keeps `thinking`. An error naming no
+/// block, or `every_block`, removes every thinking block, and one naming a block the request does not hold
+/// changes nothing.
+pub fn strip_invalid_thinking_blocks_from_anthropic_messages_request(
+    request_body: Value,
+    error_text: &str,
+    every_block: bool,
+) -> Value {
+    let locations = if every_block {
+        HashSet::new()
+    } else {
+        named_thinking_block_locations(error_text)
+    };
+    let Value::Object(mut body) = request_body else {
+        return request_body;
+    };
+    if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        if locations.is_empty() {
+            *messages = std::mem::take(messages)
+                .into_iter()
+                .filter_map(without_thinking_value_blocks)
+                .collect();
+        } else if let Some(cutoff) = locations
+            .into_iter()
+            .filter(|&location| holds_thinking_block(messages, location))
+            .max()
+        {
+            *messages = std::mem::take(messages)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(message_index, message)| {
+                    without_thinking_value_blocks_through(message_index, message, cutoff)
+                })
+                .collect();
+        }
     }
     Value::Object(body)
 }
