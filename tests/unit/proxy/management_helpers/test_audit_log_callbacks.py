@@ -710,6 +710,33 @@ async def test_stdout_audit_callback_redacts_values_nested_past_the_depth_limit(
 
 
 @pytest.mark.asyncio
+async def test_stdout_audit_callback_redacts_json_metadata_encoded_twice(monkeypatch: pytest.MonkeyPatch):
+    metadata = json.dumps(json.dumps({"db_password": "p-twice", "team": "a"}))
+    updated_values = json.dumps({"team_id": "team-1", "metadata": metadata})
+    audit_log = _stdout_audit_log("audit-1", updated_values)
+    audit_log.before_value = json.dumps(json.dumps({"client_secret": "s-twice"}))
+    stdout = _FlushedStdout()
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [audit_log])
+
+    printed = json.loads(stdout.flushed)
+    assert "twice" not in stdout.flushed, stdout.flushed
+    assert json.loads(json.loads(json.loads(printed["updated_values"])["metadata"])) == {
+        "db_password": "REDACTED",
+        "team": "a",
+    }
+    assert json.loads(json.loads(printed["before_value"])) == {"client_secret": "REDACTED"}
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_prints_json_encoded_plain_strings_unchanged(monkeypatch: pytest.MonkeyPatch):
+    updated_values = json.dumps({"team_id": "team-1", "alias": json.dumps("team one")})
+    stdout = _FlushedStdout()
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
+
+    assert json.loads(stdout.flushed)["updated_values"] == updated_values
+
+
+@pytest.mark.asyncio
 async def test_stdout_audit_callback_prints_digit_only_strings_inside_json_metadata(monkeypatch: pytest.MonkeyPatch):
     stdout = _FlushedStdout()
     metadata = json.dumps({"note": "1" * 5000, "db_password": "p-digits"})
@@ -857,9 +884,9 @@ async def test_stdout_audit_callback_does_not_block_the_event_loop_on_the_drop_w
         started = time.monotonic()
         await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log("audit-2", None)))
         assert time.monotonic() - started < 1
-        assert await asyncio.to_thread(warned.wait, 5)
     finally:
         release.set()
+    assert await asyncio.to_thread(warned.wait, 5)
     await asyncio.to_thread(writer.join)
 
 

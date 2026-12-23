@@ -74,10 +74,8 @@ class _StdoutAuditLogWriter:
     __slots__ = (
         "_drop_lock",
         "_dropped",
-        "_drops_pending",
         "_last_dropped_id",
         "_lines",
-        "_reporter",
         "_start_lock",
         "_thread",
     )
@@ -86,14 +84,12 @@ class _StdoutAuditLogWriter:
         self._lines: Final[queue.Queue[str]] = queue.Queue(maxsize=_STDOUT_AUDIT_LOG_QUEUE_SIZE)
         self._start_lock: Final = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._reporter: threading.Thread | None = None
         self._drop_lock: Final = threading.Lock()
-        self._drops_pending: Final = threading.Event()
         self._dropped = 0
         self._last_dropped_id = ""
 
     def submit(self, line: str, audit_id: str) -> None:
-        """Drops the line when the queue is full. The warning is logged from a reporter thread, since stderr often shares the stuck stdout pipe."""
+        """Drops the line when the queue is full. The writer thread logs the drops once stdout takes a line again, since stderr often shares the stuck stdout pipe."""
         self._ensure_started()
         try:
             self._lines.put_nowait(line)
@@ -101,7 +97,6 @@ class _StdoutAuditLogWriter:
             with self._drop_lock:
                 self._dropped += 1
                 self._last_dropped_id = audit_id
-            self._drops_pending.set()
 
     def join(self) -> None:
         self._lines.join()
@@ -111,26 +106,18 @@ class _StdoutAuditLogWriter:
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, name="litellm-audit-log-stdout", daemon=True)
                 self._thread.start()
-            if self._reporter is None or not self._reporter.is_alive():
-                self._reporter = threading.Thread(
-                    target=self._report_drops, name="litellm-audit-log-stdout-drops", daemon=True
-                )
-                self._reporter.start()
 
-    def _report_drops(self) -> None:
-        while True:
-            _ = self._drops_pending.wait()
-            self._drops_pending.clear()
-            with self._drop_lock:
-                dropped, last_dropped_id = self._dropped, self._last_dropped_id
-                self._dropped = 0
-            if dropped:
-                verbose_proxy_logger.warning(
-                    "stdout audit log queue is full (%d lines), dropped %d audit logs, latest %s",
-                    _STDOUT_AUDIT_LOG_QUEUE_SIZE,
-                    dropped,
-                    last_dropped_id,
-                )
+    def _log_drops(self) -> None:
+        with self._drop_lock:
+            dropped, last_dropped_id = self._dropped, self._last_dropped_id
+            self._dropped = 0
+        if dropped:
+            verbose_proxy_logger.warning(
+                "stdout audit log queue is full (%d lines), dropped %d audit logs, latest %s",
+                _STDOUT_AUDIT_LOG_QUEUE_SIZE,
+                dropped,
+                last_dropped_id,
+            )
 
     def _run(self) -> None:
         previous_write_failed = False
@@ -139,6 +126,7 @@ class _StdoutAuditLogWriter:
             try:
                 _write_stdout_line("\n" + line if previous_write_failed else line)
                 previous_write_failed = False
+                self._log_drops()
             except Exception:  # noqa: BLE001  # the writer thread must outlive any write error
                 previous_write_failed = True
                 verbose_proxy_logger.exception("Failed to write audit log to stdout")
@@ -150,7 +138,7 @@ _STDOUT_AUDIT_LOG_WRITER: Final = _StdoutAuditLogWriter()
 
 
 def _redact_json_string(value: str, depth: int) -> str:
-    if not value.lstrip().startswith(("{", "[")):
+    if not value.lstrip().startswith(("{", "[", '"')):
         return value
     try:
         decoded: Final[JsonValue] = json.loads(value)
@@ -159,11 +147,18 @@ def _redact_json_string(value: str, depth: int) -> str:
         return REDACTED if any(pattern in lowered for pattern in _STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS) else value
     except (ValueError, RecursionError):
         return REDACTED
-    return json.dumps(_redact_json_values(decoded, depth)) if isinstance(decoded, dict | list) else value
+    match decoded:
+        case dict() | list():
+            return json.dumps(_redact_json_values(decoded, depth))
+        case str():
+            redacted: Final = _redact_json_values(decoded, depth)
+            return value if redacted == decoded else json.dumps(redacted)
+        case _:
+            return value
 
 
 def _redact_json_values(value: JsonValue, depth: int = 0) -> object:
-    """Redacts sensitive keys, including inside strings that hold a JSON object or array, such as team metadata. Anything past the depth limit is redacted whole, since it went unchecked."""
+    """Redacts sensitive keys, including inside strings that hold JSON, such as team metadata, however many times they were encoded. Anything past the depth limit is redacted whole, since it went unchecked."""
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         return REDACTED
     match value:
