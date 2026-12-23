@@ -152,7 +152,7 @@ mod tests {
 
     use rstest::{fixture, rstest};
 
-    use super::{Deadline, State};
+    use super::{Deadline, Eviction, State};
 
     const START: Duration = Duration::ZERO;
 
@@ -216,6 +216,44 @@ mod tests {
         );
 
         assert_eq!(full.expires_at("early", secs(10)), Some(secs(30)));
+    }
+
+    #[rstest]
+    fn a_short_lived_entry_outlives_older_writes_when_the_oldest_write_goes_first() {
+        let mut state = State::new();
+        state.evict_by(Eviction::OldestWrite);
+        put(&mut state, "long lived", "a", 60);
+        put(&mut state, "short lived", "b", 5);
+
+        put(&mut state, "new", "c", 60);
+
+        assert_eq!(
+            (
+                state.get("long lived", START).copied(),
+                state.get("short lived", START).copied(),
+                state.get("new", START).copied()
+            ),
+            (None, Some("b"), Some("c"))
+        );
+    }
+
+    #[rstest]
+    fn a_rewritten_key_counts_as_the_newest_write() {
+        let mut state = State::new();
+        state.evict_by(Eviction::OldestWrite);
+        put(&mut state, "first", "a", 60);
+        put(&mut state, "second", "b", 60);
+        put(&mut state, "first", "a2", 60);
+
+        put(&mut state, "new", "c", 60);
+
+        assert_eq!(
+            (
+                state.get("first", START).copied(),
+                state.get("second", START).copied()
+            ),
+            (Some("a2"), None)
+        );
     }
 
     #[rstest]
