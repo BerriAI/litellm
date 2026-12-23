@@ -18,6 +18,7 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.chatgpt.authenticator import Authenticator
 from litellm.llms.chatgpt.common_utils import get_chatgpt_default_instructions
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
@@ -26,7 +27,7 @@ from litellm.llms.openai.common_utils import OpenAIError
 from litellm.llms.openai.responses.transformation import OPENAI_RESPONSES_API_MIN_MAX_OUTPUT_TOKENS
 from litellm.main import responses_api_bridge_check
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import LlmProviders
+from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager
 
 
@@ -873,6 +874,7 @@ class _ForwardedRequest(TypedDict):
 
 
 _FORWARDED_REQUEST: Final = TypeAdapter(_ForwardedRequest)
+_OBJECT_DICTS: Final = TypeAdapter(list[dict[str, object]])
 
 
 _CITY_QUESTION: Final = "Paris is the capital of France. Return the city and country."
@@ -938,24 +940,84 @@ def test_instructions_stay_in_the_codex_instructions_without_caller_text_to_move
     assert forwarded["input"] == [{"role": "user", "content": _CITY_QUESTION}]
 
 
-@pytest.mark.usefixtures("chatgpt_token_dir")
-@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
-def test_json_object_reply_shows_the_callers_instructions_after_they_move_into_input(stream: bool) -> None:
+def _json_object_replies(stream: bool, **kwargs: object) -> list[litellm.ResponsesAPIResponse]:
     response: Final = litellm.responses(
         model="chatgpt/gpt-6.1-sol",
-        instructions=_JSON_INSTRUCTION,
         input=_CITY_QUESTION,
         text={"format": {"type": "json_object"}},
         stream=stream,
         client=HTTPHandler(
             client=httpx.Client(transport=httpx.MockTransport(_completed_codex_upstream('{"city": "Paris"}')))
         ),
+        **kwargs,
     )
-    replies: Final = (
-        [event.response for event in response if event.type == "response.completed"] if stream else [response]
-    )
+    return [event.response for event in response if event.type == "response.completed"] if stream else [response]
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+@pytest.mark.parametrize("redacted", [False, True], ids=["logged", "message_redaction"])
+def test_json_object_reply_shows_the_callers_instructions_after_they_move_into_input(
+    stream: bool, redacted: bool
+) -> None:
+    replies: Final = _json_object_replies(stream, instructions=_JSON_INSTRUCTION, turn_off_message_logging=redacted)
 
     assert [reply.instructions for reply in replies] == [f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}"]
+
+
+_HOOK_INSTRUCTION: Final = "Reply in JSON with the key city only."
+
+
+class _InstructionsRewritingHook(CustomLogger):
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        return {**kwargs, "instructions": _HOOK_INSTRUCTION}
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+@pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
+def test_json_object_reply_shows_the_instructions_a_deployment_hook_sent(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_InstructionsRewritingHook()])
+
+    replies: Final = _json_object_replies(stream, instructions=_JSON_INSTRUCTION)
+
+    assert [reply.instructions for reply in replies] == [f"{get_chatgpt_default_instructions()}\n\n{_HOOK_INSTRUCTION}"]
+
+
+class _RequestRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[object] = []  # mutable-ok: collects what each logged call received
+
+    def log_pre_api_call(self, model: object, messages: object, kwargs: dict[str, object]) -> None:
+        match kwargs.get("additional_args"):
+            case {"complete_input_dict": request}:
+                self.requests.append(json.loads(json.dumps(request)))
+            case _:
+                pass
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+def test_callbacks_log_a_json_object_request_with_the_callers_instructions_in_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _RequestRecorder()
+    monkeypatch.setattr(litellm, "input_callback", [recorder])
+
+    _send_responses_with_instructions(_JSON_INSTRUCTION, {"type": "json_object"})
+
+    assert [
+        {"instructions": request["instructions"], "input": request["input"]}
+        for request in _OBJECT_DICTS.validate_python(recorder.requests)
+    ] == [
+        {
+            "instructions": f"{get_chatgpt_default_instructions()}\n\n{_JSON_INSTRUCTION}",
+            "input": [{"role": "user", "content": _CITY_QUESTION}],
+        }
+    ]
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")
