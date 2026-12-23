@@ -2451,7 +2451,10 @@ class LiteLLMCompletionResponsesConfig:
         immediately following assistant message.
 
         Signed ``thinking_blocks`` decoded from ``encrypted_content`` travel the
-        same way, but each assistant message keeps only the newest one, including
+        same way. A message that only calls client tools keeps every block in
+        order, since Claude binds each block to the one before it and rejects a
+        replay with a block missing from the middle of the run. Any other assistant
+        message keeps only the newest one, including
         a reasoning message that hosted search text was merged onto. A reasoning item does not
         record where each block sat between the turn's server tool steps and
         text, and Claude rejects a latest assistant message whose thinking
@@ -2505,6 +2508,14 @@ class LiteLLMCompletionResponsesConfig:
                 for tool_call in parts_of(_tool_calls(msg))
             )
 
+        def _calls_only_client_tools(msg: object) -> bool:
+            call_ids: Final = tuple(str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg)))
+            return (
+                isinstance(_content(msg), (str, type(None)))
+                and bool(call_ids)
+                and not any(call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) for call_id in call_ids)
+            )
+
         def _apply_pending(
             msg: object,
             pending_items: Sequence[
@@ -2518,7 +2529,7 @@ class LiteLLMCompletionResponsesConfig:
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             own_blocks: Final = _thinking_blocks(msg) or ()
             blocks: Final = pending_blocks + own_blocks
-            keeps_every_block: Final = len(blocks) <= _server_tool_steps(msg) + 1
+            keeps_every_block: Final = _calls_only_client_tools(msg) or len(blocks) <= _server_tool_steps(msg) + 1
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))

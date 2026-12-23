@@ -240,28 +240,40 @@ class TestEncryptedReasoningRoundTrip:
         ]
         assert len(messages[0]["tool_calls"]) == 1
 
-    def test_tool_call_turn_with_several_blocks_replays_only_the_newest(self) -> None:
-        blocks: Final = [
-            {"type": "thinking", "thinking": "", "signature": "sig-before-call-1"},
-            {"type": "thinking", "thinking": "", "signature": "sig-before-call-2"},
+    def test_client_tool_call_steps_replay_every_block_in_order(self) -> None:
+        step_blocks: Final = [
+            [
+                {"type": "thinking", "thinking": "", "signature": f"sig-step-{step}-block-{position}"}
+                for position in range(2)
+            ]
+            for step in range(2)
         ]
         messages: Final = _transform_input(
             [
-                {"role": "user", "content": "What is the weather in Lisbon?"},
-                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
-                {
-                    "type": "function_call",
-                    "call_id": "call_1",
-                    "name": "get_weather",
-                    "arguments": '{"city": "Lisbon"}',
-                },
-                {"type": "function_call_output", "call_id": "call_1", "output": "22 C, sunny"},
+                {"role": "user", "content": "What is the weather in Lisbon and Porto?"},
+                *chain.from_iterable(
+                    [
+                        {
+                            "type": "reasoning",
+                            "id": f"rs_{step}",
+                            "summary": [],
+                            "encrypted_content": json.dumps(blocks),
+                        },
+                        {
+                            "type": "function_call",
+                            "call_id": f"call_{step}",
+                            "name": "get_weather",
+                            "arguments": '{"city": "Lisbon"}',
+                        },
+                        {"type": "function_call_output", "call_id": f"call_{step}", "output": "22 C, sunny"},
+                    ]
+                    for step, blocks in enumerate(step_blocks)
+                ),
             ]
         )
         assistants: Final = [message for message in messages if message["role"] == "assistant"]
-        assert len(assistants) == 1
-        assert assistants[0]["thinking_blocks"] == [blocks[-1]]
-        assert len(assistants[0]["tool_calls"]) == 1
+        assert [message["thinking_blocks"] for message in assistants] == step_blocks
+        assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
     def test_merge_keeps_only_the_newest_block(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
@@ -290,7 +302,11 @@ class TestEncryptedReasoningRoundTrip:
             pytest.param(
                 [{"type": "text", "text": "Searching my tools."}], "srvtoolu_01Search", ["b"], id="list_content"
             ),
-            pytest.param(None, "toolu_01Weather", ["b"], id="client_tool_call"),
+            pytest.param(None, "toolu_01Weather", ["a", "b"], id="client_tool_call"),
+            pytest.param("Checking the weather.", "toolu_01Weather", ["a", "b"], id="client_tool_call_with_text"),
+            pytest.param(
+                [{"type": "text", "text": "Checking the weather."}], "toolu_01Weather", ["b"], id="client_list_content"
+            ),
         ],
     )
     def test_turn_with_server_tool_calls_keeps_every_block_the_factory_can_place(
