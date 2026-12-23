@@ -2,12 +2,22 @@ import asyncio
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType, TracebackType
-from typing import Final
+from typing import Annotated, Final
 from urllib.parse import urlparse, urlunparse
 
-from pydantic import BaseModel, ConfigDict, JsonValue, StrictBool, StrictStr, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    JsonValue,
+    StrictBool,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+)
 from typing_extensions import NotRequired, ReadOnly, Required, Self, TypedDict
 
 from litellm import verbose_logger
@@ -35,6 +45,7 @@ from litellm.llms.base_llm.realtime.transcription_protocol import (
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
 from litellm.llms.custom_httpx.http_handler import realtime_ssl_for_url
 from litellm.llms.soniox.common_utils import SonioxException, get_soniox_api_key
+from litellm.llms.soniox.types import SonioxContext
 from litellm.types.llms.openai import (
     OpenAIRealtimeErrorEvent,
     OpenAIRealtimeEvents,
@@ -61,6 +72,8 @@ _CONTROL_FRAMES: Final = frozenset((_FINALIZE, _KEEPALIVE, _END_STREAM))
 SESSION_STARTED_FRAME: Final = '{"type":"litellm.soniox.session_started"}'
 _ENDPOINT_TOKEN: Final = "<end>"
 _FINALIZED_TOKEN: Final = "<fin>"
+_STARTED_STREAM_CHANGE: Final = "Soniox realtime can't change the session once the stream has started"
+_SONIOX_CONTEXT: Final = TypeAdapter(SonioxContext)
 _SESSION_OPTION_KEYS: Final = frozenset(
     ("prompt", "context", "enable_speaker_diarization", "enable_language_identification")
 )
@@ -93,11 +106,16 @@ class SonioxStartRequest(SonioxRealtimeOptions):
     enable_endpoint_detection: bool
 
 
+def _soniox_context(context: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    _SONIOX_CONTEXT.validate_python(context)
+    return context
+
+
 class SonioxSessionOptions(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     prompt: StrictStr | None = None
-    context: StrictStr | Mapping[str, JsonValue] | None = None
+    context: StrictStr | Annotated[Mapping[str, JsonValue], AfterValidator(_soniox_context)] | None = None
     enable_speaker_diarization: StrictBool | None = None
     enable_language_identification: StrictBool | None = None
 
@@ -199,37 +217,61 @@ def _merged_section(configured: JsonValue, session: JsonValue) -> JsonValue:
     if isinstance(configured, str) and isinstance(session, str):
         return f"{configured}\n\n{session}"
     if isinstance(configured, list) and isinstance(session, list):
-        return [*configured, *session]
+        return [*configured, *(item for item in session if item not in configured)]
     return session
 
 
-def _merged_context(configured: JsonValue | None, session: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    deployment: Final = _context_sections(configured)
+def _merged_context(
+    first: JsonValue | Mapping[str, JsonValue] | None, second: JsonValue | Mapping[str, JsonValue] | None
+) -> Mapping[str, JsonValue]:
+    earlier: Final = _context_sections(first)
+    later: Final = _context_sections(second)
     return {
-        **deployment,
-        **{
-            key: _merged_section(deployment[key], value) if key in deployment else value
-            for key, value in session.items()
-        },
+        **earlier,
+        **{key: _merged_section(earlier[key], value) if key in earlier else value for key, value in later.items()},
     }
+
+
+@dataclass(frozen=True, slots=True)
+class _SessionOverrides:
+    context: Mapping[str, JsonValue] | None = None
+    enable_speaker_diarization: bool | None = None
+    enable_language_identification: bool | None = None
+
+    def start_fields(self) -> Mapping[str, JsonValue | Mapping[str, JsonValue]]:
+        requested: Final[Mapping[str, JsonValue | Mapping[str, JsonValue]]] = {
+            "context": self.context,
+            "enable_speaker_diarization": self.enable_speaker_diarization,
+            "enable_language_identification": self.enable_language_identification,
+        }
+        return {key: value for key, value in requested.items() if value is not None}
+
+    def changes(self, started: SonioxStartRequest) -> bool:
+        return (
+            (self.context is not None and self.context != started.context)
+            or (
+                self.enable_speaker_diarization is not None
+                and self.enable_speaker_diarization != bool(started.enable_speaker_diarization)
+            )
+            or (
+                self.enable_language_identification is not None
+                and self.enable_language_identification != bool(started.enable_language_identification)
+            )
+        )
 
 
 def _session_overrides(
     update: TranscriptionSessionUpdate | None, configured: SonioxRealtimeOptions, drop_params: bool
-) -> Mapping[str, JsonValue | Mapping[str, JsonValue]]:
+) -> _SessionOverrides:
     if update is None:
-        return EMPTY_JSON_OBJECT
+        return _SessionOverrides()
     session: Final = _session_options(update, drop_params)
-    session_context: Final = {
-        **_context_sections(session.prompt),
-        **_context_sections(session.context),
-    }
-    requested: Final[Mapping[str, JsonValue | Mapping[str, JsonValue]]] = {
-        "context": _merged_context(configured.context, session_context) if session_context else None,
-        "enable_speaker_diarization": session.enable_speaker_diarization,
-        "enable_language_identification": session.enable_language_identification,
-    }
-    return {key: value for key, value in requested.items() if value is not None}
+    session_context: Final = _merged_context(session.prompt, session.context)
+    return _SessionOverrides(
+        context=_merged_context(configured.context, session_context) if session_context else None,
+        enable_speaker_diarization=session.enable_speaker_diarization,
+        enable_language_identification=session.enable_language_identification,
+    )
 
 
 def build_start_request(
@@ -239,7 +281,7 @@ def build_start_request(
     return SonioxStartRequest.model_validate(
         {
             **configured_options,
-            **_session_overrides(update, options, drop_params),
+            **_session_overrides(update, options, drop_params).start_fields(),
             "language_hints": _language_hints(
                 None if update is None else update.language, options.language_hints, options.language_hints_strict
             ),
@@ -271,9 +313,7 @@ def _changes_started_rate(update: TranscriptionSessionUpdate, started: SonioxSta
     return audio_format.rate is not None and requested_rate != started.sample_rate
 
 
-def _changes_started_stream(
-    update: TranscriptionSessionUpdate, started: SonioxStartRequest, options: SonioxRealtimeOptions, drop_params: bool
-) -> bool:
+def _changes_started_stream(update: TranscriptionSessionUpdate, started: SonioxStartRequest, drop_params: bool) -> bool:
     turn_detection_set: Final = update.turn_detection is not None or update.turn_detection_disabled
     return (
         _changes_started_rate(update, started)
@@ -283,9 +323,6 @@ def _changes_started_stream(
             != started.language_hints
         )
         or (turn_detection_set and _uses_endpoint_detection(update, drop_params) != started.enable_endpoint_detection)
-        or any(
-            getattr(started, key) != value for key, value in _session_overrides(update, options, drop_params).items()
-        )
     )
 
 
@@ -650,13 +687,23 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
     def _start(self, model: str, update: TranscriptionSessionUpdate | None) -> tuple[str, ...]:
         started: Final = self._start_request
         if started is not None:
-            if update is not None and _changes_started_stream(update, started, self._options, self._drop_params):
-                raise SonioxProtocolError("Soniox realtime can't change the session once the stream has started")
-            return ()
+            return self._restart(update, started)
         start_request: Final = build_start_request(model, update, self._options, self._drop_params)
         self._start_request = start_request
         self._started_at = self._clock()
         return (start_request.model_dump_json(exclude_none=True),)
+
+    def _restart(self, update: TranscriptionSessionUpdate | None, started: SonioxStartRequest) -> tuple[str, ...]:
+        if update is None:
+            return ()
+        if _changes_started_stream(update, started, self._drop_params):
+            raise SonioxProtocolError(_STARTED_STREAM_CHANGE)
+        if not _session_overrides(update, self._options, self._drop_params).changes(started):
+            return ()
+        if not self._drop_params:
+            raise SonioxProtocolError(_STARTED_STREAM_CHANGE)
+        verbose_logger.warning("Soniox realtime: dropping session settings changed after the stream started")
+        return ()
 
 
 def _finishes_stream(frame: str | bytes) -> bool:

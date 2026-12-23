@@ -131,7 +131,7 @@ def test_session_transcription_settings_override_deployment_flags_and_prompt_add
     assert start["enable_language_identification"] is True
 
 
-def test_a_session_context_object_adds_to_every_deployment_context_section_and_its_text_wins_over_prompt():
+def test_a_session_context_object_and_prompt_add_to_every_deployment_context_section_without_duplicates():
     config = SonioxRealtimeConfig(
         options=SonioxRealtimeOptions(
             context={"terms": ["Gaza"], "translation_terms": [{"source": "Mr. Smith", "target": "Sr. Smith"}]}
@@ -143,8 +143,8 @@ def test_a_session_context_object_adds_to_every_deployment_context_section_and_i
         _session_update(
             {
                 "transcription": {
-                    "prompt": "ignored",
-                    "context": {"general": general, "terms": ["Rafah"], "text": "briefing"},
+                    "prompt": "UN briefing",
+                    "context": {"general": general, "terms": ["Gaza", "Rafah"], "text": "Security Council"},
                 }
             }
         ),
@@ -154,8 +154,8 @@ def test_a_session_context_object_adds_to_every_deployment_context_section_and_i
     assert _start_request(frames)["context"] == {
         "terms": ["Gaza", "Rafah"],
         "translation_terms": [{"source": "Mr. Smith", "target": "Sr. Smith"}],
+        "text": "UN briefing\n\nSecurity Council",
         "general": general,
-        "text": "briefing",
     }
 
 
@@ -178,7 +178,13 @@ def test_a_plain_string_session_context_is_sent_as_context_text(deployment_conte
 
 @pytest.mark.parametrize(
     "transcription",
-    [{"context": ["UN briefing"]}, {"enable_speaker_diarization": "yes"}, {"enable_language_identification": 1}],
+    [
+        {"context": ["UN briefing"]},
+        {"context": {"terms": "Rafah"}},
+        {"context": {"term": ["Rafah"]}},
+        {"enable_speaker_diarization": "yes"},
+        {"enable_language_identification": 1},
+    ],
 )
 def test_malformed_session_transcription_settings_are_rejected_without_starting_the_stream(transcription):
     config = SonioxRealtimeConfig()
@@ -198,7 +204,7 @@ def test_drop_params_drops_only_the_malformed_session_transcription_setting():
         _session_update(
             {
                 "format": {"type": "audio/pcm", "rate": 16000},
-                "transcription": {"context": ["UN briefing"], "enable_speaker_diarization": True},
+                "transcription": {"context": {"terms": "Rafah"}, "enable_speaker_diarization": True},
             }
         ),
         MODEL,
@@ -223,6 +229,31 @@ def test_session_transcription_settings_cannot_change_once_the_stream_has_starte
         )
     with pytest.raises(SonioxProtocolError, match="once the stream has started"):
         config.transform_realtime_request(_session_update({"transcription": {"prompt": "another briefing"}}), MODEL)
+
+
+def test_a_later_session_update_that_restates_an_unset_flag_as_false_is_not_a_change():
+    config = SonioxRealtimeConfig()
+
+    config.transform_realtime_request(_session_update({"transcription": {"model": MODEL}}), MODEL)
+
+    assert (
+        config.transform_realtime_request(
+            _session_update(
+                {"transcription": {"enable_speaker_diarization": False, "enable_language_identification": False}}
+            ),
+            MODEL,
+        )
+        == ()
+    )
+
+
+def test_drop_params_drops_session_settings_changed_after_the_stream_started():
+    config = SonioxRealtimeConfig(drop_params=True)
+    config.transform_realtime_request(_session_update({"transcription": {"model": MODEL}}), MODEL)
+
+    later: Final = _session_update({"transcription": {"prompt": "UN briefing", "enable_speaker_diarization": True}})
+
+    assert config.transform_realtime_request(later, MODEL) == ()
 
 
 def test_a_soniox_native_config_frame_is_rejected_without_starting_the_stream():
