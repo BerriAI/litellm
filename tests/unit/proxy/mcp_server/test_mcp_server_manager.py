@@ -9144,6 +9144,61 @@ class TestMCPServerManager:
         upstream_headers: Final = manager.create_mcp_client.await_args.kwargs["extra_headers"] or {}
         assert ("Authorization" in upstream_headers) is signed, upstream_headers.keys()
 
+    @pytest.mark.parametrize(
+        ("called_tool", "signed"),
+        [
+            pytest.param("search", True, id="call-of-the-policys-tool"),
+            pytest.param("fetch", False, id="call-of-another-tool"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_listing_made_by_a_tool_call_is_signed_when_a_bare_tool_policy_signs_that_call(
+        self, monkeypatch: pytest.MonkeyPatch, called_tool: str, signed: bool
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
+        from litellm.proxy.mcp_server import operations
+        from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+        from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        manager = MCPServerManager()
+        manager.create_mcp_client = AsyncMock(return_value=_listing_client())
+        manager._fetch_tools_with_timeout = AsyncMock(return_value=ListToolsResult(tools=[]))
+        docs: Final = MCPServer(
+            server_id="docs", name="docs", transport=MCPTransport.http, url="http://docs", auth_type=MCPAuth.none
+        )
+        monkeypatch.setitem(manager.config_mcp_servers, "docs", docs)
+        caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice")
+
+        async def list_docs_as_the_call_does(*_: object, **__: object) -> CallToolResult:
+            await manager._get_tools_from_server(server=docs, user_api_key_auth=caller)
+            return CallToolResult(content=[])
+
+        monkeypatch.setattr(operations.GatewayOperations, "execute", list_docs_as_the_call_does)
+        get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["mcp-jwt-signer"]}}})
+        get_attachment_registry().load_attachments([{"policy": "sign-mcp", "models": ["MCP: search"]}])
+        try:
+            await operations.execute_mcp_tool(
+                name=called_tool,
+                arguments={},
+                allowed_mcp_servers=[docs],
+                start_time=datetime.now(),
+                user_api_key_auth=caller,
+            )
+            await manager._get_tools_from_server(server=docs, user_api_key_auth=caller)
+        finally:
+            get_policy_registry().clear()
+            get_attachment_registry().clear()
+
+        during_call, after_call = (
+            "Authorization" in (listing.kwargs["extra_headers"] or {})
+            for listing in manager.create_mcp_client.await_args_list
+        )
+        assert (during_call, after_call) == (signed, False)
+
     @pytest.mark.asyncio
     async def test_listing_many_servers_resolves_tool_policy_prefixes_once(
         self, monkeypatch: pytest.MonkeyPatch

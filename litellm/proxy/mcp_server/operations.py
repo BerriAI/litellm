@@ -69,6 +69,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     publish_cache_invalidation,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import signing_listings_as_tool_call
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     get_chain_id_from_headers,
@@ -2352,7 +2353,8 @@ async def execute_mcp_tool(
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     async with proxy_logging_obj.alert_if_hanging(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
-        return await GatewayOperations().execute(operation, context)
+        with signing_listings_as_tool_call(name):
+            return await GatewayOperations().execute(operation, context)
 
 
 async def _execute_mcp_tool(
