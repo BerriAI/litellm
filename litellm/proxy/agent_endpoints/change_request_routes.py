@@ -15,7 +15,9 @@ from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGate
 from litellm.proxy.agent_endpoints.change_requests import (
     Actor,
     AgentChangeDetail,
+    Decision,
     Submit,
+    decide,
     invalid_field,
     propose,
     read,
@@ -53,6 +55,9 @@ class _JsonRoute(ChangeRequestGatedRoute):
             try:
                 return await handler(request)
             except ProxyException as exc:
+                # Authentication hides a change from someone who may not decide it.
+                if (exc.code, exc.param) == ("404", "change_request"):
+                    _refuse(NOT_FOUND)
                 if (exc.code, exc.param) != ("400", "request_body"):
                     raise
                 _refuse(_NOT_JSON)
@@ -149,3 +154,18 @@ async def withdraw_agent_change(change_id: str, request: Request, auth: _Auth) -
         except ValidationError:
             _refuse(Refused("invalid_body", "Send an empty body or an empty JSON object.", "body"))
     return _answer(await withdraw(client, actor, change_id))
+
+
+@router.post(
+    "/v1/change_requests/{change_id}/decide",
+    openapi_extra={"requestBody": {"content": {"application/json": {"schema": Decision.model_json_schema()}}}},
+)
+async def decide_agent_change(change_id: str, request: Request, auth: _Auth) -> AgentChangeDetail:
+    """Approve or reject a member's proposed change. Another admin has to, never its author."""
+    client: Final = await _database(auth)
+    actor: Final = _actor(auth, change_id)
+    try:
+        decision: Final = Decision.model_validate_json(await request.body(), strict=True)
+    except ValidationError as exc:
+        _refuse(invalid_field(exc))
+    return _answer(await decide(client, actor, change_id, decision))

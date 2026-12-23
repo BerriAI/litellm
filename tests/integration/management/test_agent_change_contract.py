@@ -34,7 +34,12 @@ from tests.integration._support.agent_changes import (
     fleet,
     world,
 )
-from tests.integration._support.client import JSON_OBJECT, gateway_from_environment, object_value, string_value
+from tests.integration._support.client import (
+    JSON_OBJECT,
+    gateway_from_environment,
+    object_value,
+    string_value,
+)
 from tests.integration._support.database_relay import StatementFault
 from tests.integration._support.process import graceful_stop_seconds
 
@@ -62,6 +67,7 @@ class Case:
 class Seen:
     before: State
     response: httpx.Response
+    note: str | None = None
 
 
 CASES: Final = tuple(
@@ -290,18 +296,20 @@ def _state_of_proposal(world: World, state: str) -> str:
     if state == "missing":
         return str(uuid.uuid4())
     proposal: Final = string_value(world.propose("owner", {"agent_card_params": {"description": "proposed"}})["id"])
-    if state == "withdrawn":
-        moved: Final = world.send("owner", "POST", f"{ROOT}/{proposal}/withdraw", {})
+    action: Final[Mapping[str, tuple[str, str, dict[str, JsonValue]]]] = {
+        "rejected": ("reviewer", "decide", {"deploy": False, "note": "Please revise"}),
+        "withdrawn": ("owner", "withdraw", {}),
+    }
+    if state in action:
+        actor, verb, body = action[state]
+        moved: Final = world.send(actor, "POST", f"{ROOT}/{proposal}/{verb}", body)
         assert moved.status_code == 200, moved.text
-    elif state in ("deployed", "rejected"):
-        # No request can decide a proposal yet, so the row is moved to where an admin's decision would leave it.
+    elif state == "deployed":
+        # No request can approve a proposal yet, so the row is moved to where an approval would leave it.
         assert world.execute(
-            'UPDATE "LiteLLM_AgentRevision" SET status=%s, version=%s, decided_by=%s, decided_at=NOW(), note=%s '
+            "UPDATE \"LiteLLM_AgentRevision\" SET status='deployed', version=4, decided_by=%s, decided_at=NOW() "
             "WHERE id=%s",
-            state,
-            4 if state == "deployed" else None,
             world.people["reviewer"].user_id,
-            "Please revise" if state == "rejected" else None,
             proposal,
         )
     return proposal
@@ -352,6 +360,17 @@ def _withdraw(world: World, case: Case) -> Seen:
     return Seen(before, world.raw(actor, path, *raw[case.text("body")], site, headers=headers))
 
 
+def _decide(world: World, case: Case) -> Seen:
+    codepoints: Final = case.fixture.get("note_codepoints")
+    note: Final = "\U00010348" * codepoints if isinstance(codepoints, int) else "Please revise"
+    proposal: Final = _state_of_proposal(world, case.text("state") or "proposed")
+    sender, headers = _identity(world, case) if case.text("caller") else (case.text("actor") or "reviewer", {})
+    before: Final = world.state()
+    path: Final = f"{ROOT}/{proposal}/decide"
+    body: Final[dict[str, JsonValue]] = {"deploy": False, "note": note}
+    return Seen(before, world.send(sender, "POST", path, body, headers=headers), note)
+
+
 def _gated(world: World, case: Case) -> Seen:
     mode: Final = case.text("gate") or ""
     site: Final[Site] = "unreadable" if mode == "unreadable" else "off"
@@ -366,6 +385,7 @@ def _gated(world: World, case: Case) -> Seen:
         "propose_edit": (ROOT, {"resource_type": "agent", "team_id": world.team, **edit}),
         "propose_create": (ROOT, {"resource_type": "agent", "team_id": world.team, **create}),
         "withdraw": (f"{ROOT}/{proposal}/withdraw", {}),
+        "reject": (f"{ROOT}/{proposal}/decide", {"deploy": False, "note": "Please revise"}),
     }
     before: Final = world.state()
     response, unknown = _beside_an_unknown_route(
@@ -413,11 +433,14 @@ def _effect(world: World, case: Case, seen: Seen) -> str:
 
 
 def _closed(world: World, seen: Seen, old: Row, new: Row) -> str:
-    assert old["status"] == "proposed" and new["status"] == "withdrawn"
-    assert differing(old, new) == {"status", "decided_by", "decided_at"}
-    assert new["decided_by"] == old["created_by"]
-    assert _fields(seen.response)["status"] == "withdrawn"
-    return "withdrawn"
+    status: Final = string_value(new["status"])
+    withdrawn: Final = status == "withdrawn"
+    assert old["status"] == "proposed" and status in ("withdrawn", "rejected")
+    assert differing(old, new) == {"status", "decided_by", "decided_at"} | (set() if withdrawn else {"note"})
+    assert new["decided_by"] == world.people["owner" if withdrawn else "reviewer"].user_id
+    assert new["note"] == seen.note
+    assert _fields(seen.response)["status"] == status
+    return status
 
 
 def _fields(response: httpx.Response) -> Mapping[str, JsonValue]:
@@ -457,6 +480,7 @@ OPERATIONS: Final[Mapping[str, Callable[[World, Case], Seen]]] = {
     "propose_edit": _propose,
     "get": _read_one,
     "withdraw": _withdraw,
+    "reject": _decide,
 }
 
 
