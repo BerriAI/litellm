@@ -5,6 +5,7 @@ from typing import Final, TypeVar
 
 from pydantic import TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     content_parts,
     messages_have_anthropic_pdf_document,
@@ -15,7 +16,9 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
+from litellm.llms.perplexity.responses.transformation import perplexity_agent_api_tool_params
 from litellm.main import pdf_input_unreadable, pdf_only_request_error
+from litellm.responses.bridge_check import responses_api_bridge_check
 from litellm.responses.litellm_completion_transformation.count_request import COUNTED_CHAT_PARAMS
 from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.utils import TokenCountMessagesFormat
@@ -144,6 +147,20 @@ def _api_base(litellm_params: Mapping[str, object]) -> str | None:
             return None
 
 
+def _responses_bridge_tool_params(target: DroppingCompletionTarget) -> tuple[str, ...]:
+    agent_api_tool_params: Final = perplexity_agent_api_tool_params(target.model, target.custom_llm_provider)
+    if not agent_api_tool_params:
+        return ()
+    bridged_model_info, _ = responses_api_bridge_check(
+        model=target.model,
+        custom_llm_provider=target.custom_llm_provider,
+        api_base=_api_base(target.litellm_params),
+        deployment_model_info=target.model_info,
+        model_is_provider_local=True,
+    )
+    return agent_api_tool_params if bridged_model_info.get("mode") == "responses" else ()
+
+
 def dropped_tool_params(
     target: DroppingCompletionTarget | None, sent_params: Mapping[str, object], configured_drops: frozenset[str]
 ) -> frozenset[str]:
@@ -161,7 +178,10 @@ def dropped_tool_params(
             target.custom_llm_provider,
             target.base_model,
             {**target.litellm_params, **sent_params},
-            target.litellm_params.get("allowed_openai_params"),
+            (
+                *allowed_openai_param_names(target.litellm_params.get("allowed_openai_params")),
+                *_responses_bridge_tool_params(target),
+            ),
             tuple(drop_policy(target.litellm_params).additional_drop_params),
             target.model_info,
             _api_base(target.litellm_params),

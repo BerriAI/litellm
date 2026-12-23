@@ -10016,6 +10016,23 @@ async def test_utils_token_counter_counts_tools_only_when_inference_sends_them_u
     assert tools_counted or with_tools == question_alone
 
 
+_PARIS_WEATHER_TURN: Final = [{"role": "user", "content": "What is the weather in Paris?"}]
+
+
+async def _utils_total_tokens(request: TokenCountRequest) -> int:
+    counted: Final = await token_counter(
+        request=request,
+        http_request=_json_request({}, "python-httpx/0.28.1"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    return counted.total_tokens
+
+
+def _dropping_router(litellm_params: Mapping[str, JsonValue]) -> Router:
+    return Router(model_list=[{"model_name": "counted", "litellm_params": {**litellm_params, "drop_params": True}}])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("api_base", "tools_counted"),
@@ -10031,41 +10048,42 @@ async def test_utils_token_counter_drops_the_tools_an_api_base_rejects_like_infe
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
         "llm_router",
-        Router(
-            model_list=[
-                {
-                    "model_name": "gradient",
-                    "litellm_params": {
-                        "model": "gradient_ai/llama3.3-70b-instruct",
-                        "api_key": "test-key",
-                        "drop_params": True,
-                        **({} if api_base is None else {"api_base": api_base}),
-                    },
-                }
-            ]
+        _dropping_router(
+            {
+                "model": "gradient_ai/llama3.3-70b-instruct",
+                "api_key": "test-key",
+                **({} if api_base is None else {"api_base": api_base}),
+            }
         ),
     )
-    question: Final = [{"role": "user", "content": "What is the weather in Paris?"}]
-    weather_tool: Final[dict[str, JsonValue]] = {
-        "type": "function",
-        "function": {
-            "name": "get_weather",
-            "description": "Look up the current weather for a city",
-            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
-        },
-    }
 
-    async def total_tokens(request: TokenCountRequest) -> int:
-        counted: Final = await token_counter(
-            request=request,
-            http_request=_json_request({}, "python-httpx/0.28.1"),
-            fastapi_response=Response(),
-            user_api_key_dict=UserAPIKeyAuth(),
-        )
-        return counted.total_tokens
+    with_tools: Final = await _utils_total_tokens(
+        TokenCountRequest(model="counted", messages=_PARIS_WEATHER_TURN, tools=[_CHAT_WEATHER_TOOL])
+    )
+    question_alone: Final = await _utils_total_tokens(TokenCountRequest(model="counted", messages=_PARIS_WEATHER_TURN))
 
-    with_tools: Final = await total_tokens(TokenCountRequest(model="gradient", messages=question, tools=[weather_tool]))
-    question_alone: Final = await total_tokens(TokenCountRequest(model="gradient", messages=question))
+    assert (with_tools > question_alone) is tools_counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "tools_counted"),
+    (
+        pytest.param("perplexity/perplexity/sonar", True, id="agent_api_id_keeps_tools"),
+        pytest.param("perplexity/sonar", False, id="sonar_chat_id_drops_tools"),
+    ),
+)
+async def test_utils_token_counter_keeps_the_tools_inference_sends_to_the_perplexity_agent_api(
+    monkeypatch: pytest.MonkeyPatch, model: str, tools_counted: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "llm_router", _dropping_router({"model": model, "api_key": "test-key"})
+    )
+
+    with_tools: Final = await _utils_total_tokens(
+        TokenCountRequest(model="counted", messages=_PARIS_WEATHER_TURN, tools=[_CHAT_WEATHER_TOOL])
+    )
+    question_alone: Final = await _utils_total_tokens(TokenCountRequest(model="counted", messages=_PARIS_WEATHER_TURN))
 
     assert (with_tools > question_alone) is tools_counted
 
