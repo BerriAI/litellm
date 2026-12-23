@@ -1538,9 +1538,12 @@ def reject_credential_name_the_served_model_does_not_take(
 def query_fields_for_body_check(request: Request) -> Mapping[str, object]:
     """The merged request data keeps the body's value where the query string repeats a field, while a handler that
     copies its query string over its data uses the query's, so the query string is checked on its own too."""
-    if request_dispatched_to_pass_through_endpoint(request) or "query_string" not in request.scope:
+    if request_dispatched_to_pass_through_endpoint(request):
         return MappingProxyType({})
-    return MappingProxyType(dict(request.query_params))
+    try:
+        return MappingProxyType(dict(request.query_params))
+    except (AttributeError, KeyError):
+        return MappingProxyType({})
 
 
 def request_fields_for_body_check(request: Request, request_data: Mapping[str, object]) -> Mapping[str, object]:
@@ -3377,6 +3380,11 @@ def _handler_selected_model(
         kind=kind,
     )
     return model if isinstance(model, str) and model else route_model or None
+
+
+def requested_model_for_body_check(request_data: Mapping[str, object], route: str) -> str | None:
+    model: Final = request_data.get("model")
+    return model if isinstance(model, str) and model else _model_from_route_path(route)
 
 
 def _model_from_route_path(route: str) -> str | None:

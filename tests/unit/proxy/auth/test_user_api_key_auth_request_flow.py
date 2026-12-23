@@ -3632,8 +3632,17 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
     ],
     ids=["no_rewrite", "key_alias", "key_model_group_alias", "key_fallback", "alias_to_the_same_credential"],
 )
+@pytest.mark.parametrize(
+    "route, body_model",
+    [("/v1/chat/completions", {"model": "pinned"}), ("/v1beta/models/pinned:generateContent", {})],
+    ids=["model_in_body", "model_in_path"],
+)
 async def test_a_named_credential_follows_the_keys_own_rewrites_of_the_model(
-    monkeypatch: pytest.MonkeyPatch, key_settings: Mapping[str, object], is_allowed: bool
+    monkeypatch: pytest.MonkeyPatch,
+    key_settings: Mapping[str, object],
+    is_allowed: bool,
+    route: str,
+    body_model: Mapping[str, str],
 ) -> None:
     """A key's aliases and router_settings move the request to another model only after the body check, so
     naming the credential the requested model uses must not carry it to a model that uses none."""
@@ -3659,14 +3668,13 @@ async def test_a_named_credential_follows_the_keys_own_rewrites_of_the_model(
     }
     for name, value in attributes.items():
         monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
-    route: Final = "/v1/chat/completions"
     request: Final = Request(
         {"type": "http", "method": "POST", "path": route, "headers": [], "route": SimpleNamespace(path=route)},
         receive=AsyncMock(
             return_value={
                 "type": "http.request",
                 "more_body": False,
-                "body": json.dumps({"model": "pinned", "litellm_credential_name": "team-b-key"}).encode(),
+                "body": json.dumps({**body_model, "litellm_credential_name": "team-b-key"}).encode(),
             }
         ),
     )

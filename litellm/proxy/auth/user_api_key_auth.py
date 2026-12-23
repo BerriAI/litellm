@@ -147,6 +147,7 @@ from litellm.proxy.auth.auth_utils import (
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
     request_fields_for_body_check,
+    requested_model_for_body_check,
     route_in_additonal_public_routes,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
@@ -457,8 +458,8 @@ async def _reject_credential_name_the_served_model_does_not_take(
         for fields in (request_fields_for_body_check(request, request_data), query_fields_for_body_check(request))
         if STORED_CREDENTIAL_PARAM in fields
     )
-    model: Final = request_data.get("model")
-    if not named or llm_router is None or not isinstance(model, str):
+    model: Final = requested_model_for_body_check(request_data, route)
+    if not named or llm_router is None or model is None:
         return
     from litellm.proxy.proxy_server import current_general_settings, prisma_client, proxy_config, proxy_logging_obj
 
