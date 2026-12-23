@@ -39,15 +39,29 @@ const TOP_LEVEL_FIRST: ReadonlySet<string> = new Set([
   "generic_guardrail_api.forward_messages_as_sent",
 ]);
 
-const effectiveOptionalParams = (storedParams: Record<string, unknown>): Record<string, unknown> => {
+const NESTED_NULL_HIDES_TOP_LEVEL: ReadonlySet<string> = new Set([
+  "crowdstrike_aidr",
+  "realmlabs",
+  "ibm_guardrails",
+  "typesafe",
+]);
+
+const NESTED_FIRST_PROVIDER_FIELDS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["openai_moderation", ["streaming_end_of_stream_only", "streaming_sampling_rate"]],
+]);
+
+const nestedFirstProviderFields = (storedParams: Record<string, unknown> | undefined): readonly string[] =>
+  NESTED_FIRST_PROVIDER_FIELDS.get(asText(storedParams?.guardrail)) ?? [];
+
+const runningParams = (storedParams: Record<string, unknown>): Record<string, unknown> => {
   const guardrail = asText(storedParams.guardrail);
-  return Object.fromEntries(
-    Object.entries(storedParams.optional_params ?? {}).map(([name, nested]) => {
-      const topLevel = storedParams[name];
-      const topLevelFirst = TOP_LEVEL_FIRST.has(guardrail) || TOP_LEVEL_FIRST.has(`${guardrail}.${name}`);
-      return [name, (topLevelFirst ? topLevel ?? nested : nested ?? topLevel) ?? null];
-    }),
-  );
+  const nestedParams = Object.entries(storedParams.optional_params ?? {}).map(([name, nested]) => {
+    const topLevel = storedParams[name];
+    const topLevelFirst = TOP_LEVEL_FIRST.has(guardrail) || TOP_LEVEL_FIRST.has(`${guardrail}.${name}`);
+    const fallback = NESTED_NULL_HIDES_TOP_LEVEL.has(guardrail) ? null : topLevel;
+    return [name, (topLevelFirst ? topLevel ?? nested : nested ?? fallback) ?? null];
+  });
+  return { ...storedParams, ...Object.fromEntries(nestedParams) };
 };
 
 const blankToNull = (value: unknown): unknown => (value === undefined || value === "" ? null : value);
@@ -64,10 +78,12 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
     stream_scope_by_mode: streamScopeByModeFromConfig(storedParams?.stream_scope, toModeArray(storedParams?.mode)),
     guardrail_info: guardrailData.guardrail_info ? JSON.stringify(guardrailData.guardrail_info, null, 2) : "",
   };
-  if (storedParams?.optional_params) {
-    values.optional_params = effectiveOptionalParams(storedParams);
+  if (!storedParams?.optional_params) {
+    return values;
   }
-  return values;
+  const running = runningParams(storedParams);
+  const providerValues = nestedFirstProviderFields(storedParams).map((name) => [name, running[name]]);
+  return { ...values, ...Object.fromEntries(providerValues), optional_params: running };
 };
 
 interface BuildGuardrailUpdateParams {
@@ -220,19 +236,19 @@ export const buildGuardrailUpdatePayload = ({
       });
     }
 
-    const nestedParams = new Map<string, unknown>(Object.entries(guardrailData.litellm_params?.optional_params ?? {}));
-    let nestedChanged = false;
+    ["patterns", "blocked_words", "categories"].forEach((paramName) => allowedParams.delete(paramName));
+
+    const optionalFields = providerSpecificParams.optional_params?.fields ?? {};
+    const formValue = (paramName: string): unknown =>
+      blankToNull(values[paramName]) ??
+      (paramName in optionalFields ? readRecord(values.optional_params, paramName) : undefined);
+    const syncedNames = new Set([
+      ...Object.keys(optionalFields).filter((paramName) => allowedParams.has(paramName)),
+      ...nestedFirstProviderFields(guardrailData.litellm_params),
+    ]);
 
     allowedParams.forEach((paramName) => {
-      if (paramName === "patterns" || paramName === "blocked_words" || paramName === "categories") {
-        return;
-      }
-      const directValue = values[paramName];
-      const paramValue =
-        directValue === undefined || directValue === null || directValue === ""
-          ? readRecord(values.optional_params, paramName)
-          : directValue;
-
+      const paramValue = formValue(paramName);
       const originalValue = guardrailData.litellm_params?.[paramName];
       const hasChanged = JSON.stringify(paramValue) !== JSON.stringify(originalValue);
 
@@ -243,23 +259,16 @@ export const buildGuardrailUpdatePayload = ({
           updateData.litellm_params[paramName] = null;
         }
       }
-
-      const nextValue = blankToNull(paramValue);
-      if (
-        nestedParams.has(paramName) &&
-        JSON.stringify(nextValue) !== JSON.stringify(blankToNull(nestedParams.get(paramName)))
-      ) {
-        nestedChanged = true;
-        if (nextValue === null) {
-          nestedParams.delete(paramName);
-        } else {
-          nestedParams.set(paramName, nextValue);
-        }
-      }
     });
 
-    if (nestedChanged) {
-      updateData.litellm_params.optional_params = Object.fromEntries(nestedParams);
+    const storedNested = Object.entries(guardrailData.litellm_params?.optional_params ?? {});
+    const nextNested = storedNested
+      .map(([name, stored]) => [name, syncedNames.has(name) ? blankToNull(formValue(name)) : stored, stored])
+      .filter(([, next, stored]) => next !== null || blankToNull(stored) === null)
+      .map(([name, next, stored]) => [name, next ?? stored]);
+
+    if (JSON.stringify(nextNested) !== JSON.stringify(storedNested)) {
+      updateData.litellm_params.optional_params = Object.fromEntries(nextNested);
     }
   }
 
@@ -273,3 +282,14 @@ export const buildGuardrailUpdatePayload = ({
 
   return updateData;
 };
+
+export const mergeOptionalParams = (
+  opened: Record<string, unknown>,
+  saved: Record<string, unknown>,
+  latest: Record<string, unknown>,
+): Record<string, unknown> =>
+  Object.fromEntries(
+    Object.keys({ ...latest, ...saved })
+      .map((name) => [name, JSON.stringify(saved[name]) === JSON.stringify(opened[name]) ? latest[name] : saved[name]])
+      .filter(([, value]) => value !== undefined),
+  );

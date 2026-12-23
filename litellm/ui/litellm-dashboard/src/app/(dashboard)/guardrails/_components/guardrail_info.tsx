@@ -43,7 +43,7 @@ import {
   supportsDirectionalLoggingOnlyScope,
   toModeArray,
 } from "./guardrail_info_helpers";
-import { buildGuardrailUpdatePayload, guardrailInfoToFormValues } from "./guardrailInfoMapper";
+import { buildGuardrailUpdatePayload, guardrailInfoToFormValues, mergeOptionalParams } from "./guardrailInfoMapper";
 import { createGuardrailInfoSchema } from "./guardrailInfoSchema";
 import { GuardrailStreamScopeCaption, StreamScopeFormField } from "./StreamScopeFields";
 import GuardrailOptionalParams from "./guardrail_optional_params";
@@ -303,6 +303,15 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
         toast.info(t("guardrails.info.toasts.noChanges"));
         setIsEditing(false);
         return;
+      }
+
+      if (updateData.litellm_params?.optional_params) {
+        const latest = await getGuardrailInfo(accessToken, guardrailId);
+        updateData.litellm_params.optional_params = mergeOptionalParams(
+          guardrailData.litellm_params.optional_params,
+          updateData.litellm_params.optional_params,
+          latest.litellm_params?.optional_params ?? {},
+        );
       }
 
       await updateGuardrailCall(accessToken, guardrailId, updateData);
