@@ -247,8 +247,16 @@ class StreamAttempt:
     def should_retry_status(self, status_code: int) -> bool:
         return bool(self.core._host.invoke("should_retry")(status_code))  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the wrapper serves its own core's host
 
+    def _drop_first_token(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+        logging_obj: Final = self.kwargs.get("litellm_logging_obj")
+        if isinstance(logging_obj, LiteLLMLogging):
+            logging_obj.clear_completion_start_time()
+
     async def fallback(self, trigger: BaseException, request: Mapping[str, object] | None = None) -> object:
         """The fallback walk for this stream's failure; raises when no fallback answers."""
+        self._drop_first_token()
         await self.release_stream_resources()
         return await self.core.recover_stream(
             "fallback",
@@ -263,6 +271,7 @@ class StreamAttempt:
         return self.total_deadline is not None and self.total_deadline.remaining() == 0
 
     def fallback_sync(self, trigger: BaseException) -> object:
+        self._drop_first_token()
         self.close_pod_lease()
         with under_total_deadline(self.total_deadline):
             return self.core.recover_stream_sync(
@@ -271,6 +280,7 @@ class StreamAttempt:
 
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
+        self._drop_first_token()
         await self.release_stream_resources()
         return await self.core.retry_stream(
             self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin

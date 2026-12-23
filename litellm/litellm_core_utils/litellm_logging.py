@@ -2027,7 +2027,6 @@ class Logging(LiteLLMLoggingBaseClass):
             self.model_call_details["current_attempt_api_call_start_time"] = api_call_start_time
             if self.model_call_details.get("first_api_call_start_time") is None:
                 self.model_call_details["first_api_call_start_time"] = api_call_start_time
-            self.clear_completion_start_time()
 
     def _record_retry_pre_call(self, additional_args: Mapping[str, object], api_key: object = None) -> None:
         parsed_body: Final = _parse_retry_request_body(additional_args.get("complete_input_dict"))
