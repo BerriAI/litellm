@@ -8,8 +8,10 @@ import pytest
 import time_machine
 
 import litellm
+from litellm.constants import FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
 from litellm.cost.dispatch import cost_per_token
 from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.litellm_core_utils.model_cost_table import VersionCached, changed_in_place, publish, write
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
@@ -867,3 +869,56 @@ def test_clearing_cache_prevents_an_older_lookup_from_serving_later_reads() -> N
 
     assert cached() == 2000
     assert cached() == 2000
+
+
+def test_an_unmapped_model_is_looked_up_once_until_the_retry_window_ends() -> None:
+    lookups: Final = iter(range(10))
+
+    def load(model: str) -> int:
+        raise ModelNotMappedError(f"{model} attempt {next(lookups)}")
+
+    cached: Final = VersionCached(load)
+
+    def failure() -> ModelNotMappedError:
+        with pytest.raises(ModelNotMappedError) as raised:
+            _ = cached("lit-unmapped")
+        return raised.value
+
+    with time_machine.travel(0, tick=False) as clock:
+        first: Final = failure()
+        second: Final = failure()
+        clock.shift(FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS)
+        third: Final = failure()
+
+    assert [str(error) for error in (first, second, third)] == [
+        "lit-unmapped attempt 0",
+        "lit-unmapped attempt 0",
+        "lit-unmapped attempt 1",
+    ]
+    assert first is not second
+
+
+def test_an_unmapped_model_is_found_as_soon_as_it_is_registered() -> None:
+    for _ in range(2):
+        with pytest.raises(ModelNotMappedError):
+            _ = litellm.get_model_info(_MODEL, "openai")
+
+    litellm.register_model({_MODEL: _row(4.0)})
+
+    assert litellm.get_model_info(_MODEL, "openai")["input_cost_per_token"] == 4.0
+
+
+def test_a_lookup_that_fails_for_another_reason_is_not_remembered() -> None:
+    answers: Final = iter((RuntimeError("provider is down"), 7))
+
+    def load() -> int:
+        answer: Final = next(answers)
+        if isinstance(answer, RuntimeError):
+            raise answer
+        return answer
+
+    cached: Final = VersionCached(load)
+
+    with pytest.raises(RuntimeError):
+        _ = cached()
+    assert cached() == 7

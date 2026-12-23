@@ -653,6 +653,36 @@ def test_auth_functions_tracer_wrapping():
             )
 
 
+def test_region_from_the_aws_config_file_is_read_once_and_follows_every_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("AWS_REGION_NAME", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    config: Final = tmp_path / "config"
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+    sessions: Final = Mock(side_effect=boto3.Session)
+    monkeypatch.setattr(boto3, "Session", sessions)
+
+    def region() -> str:
+        return BaseAWSLLM().get_aws_region_name({})
+
+    assert region() == "us-west-2"
+
+    config.write_text("[default]\nregion = eu-west-1\n[profile lit]\nregion = ap-south-1\n")
+    assert [region() for _ in range(3)] == ["eu-west-1"] * 3
+    assert sessions.call_count == 2
+
+    config.write_text("[default]\nregion = eu-central-1\n[profile lit]\nregion = ap-south-1\n")
+    assert region() == "eu-central-1"
+
+    monkeypatch.setenv("AWS_PROFILE", "lit")
+    assert region() == "ap-south-1"
+
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ca-central-1")
+    assert region() == "ca-central-1"
+
+
 def test_get_aws_region_name_boto3_fallback():
     """
     Test the boto3 session fallback logic in _get_aws_region_name method.

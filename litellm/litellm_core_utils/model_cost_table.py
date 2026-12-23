@@ -16,6 +16,7 @@ from typing import Final, Generic, ParamSpec, TypeVar
 from pydantic import TypeAdapter
 
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS
+from litellm.exceptions import ModelNotMappedError
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -254,10 +255,17 @@ class _Failure(Generic[R]):
     failed_at: float
 
 
+@dataclass(frozen=True, slots=True)
+class _Unmapped:
+    message: str
+    failed_at: float
+
+
 class VersionCached(Generic[P, R]):
     """Decorates ``function`` with a ``maxsize`` ``lru_cache`` keyed on the ``litellm.model_cost`` version each call
     read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
-    unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned."""
+    unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned. A
+    ``ModelNotMappedError`` is kept as long and raised again as a new exception."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
@@ -281,7 +289,13 @@ class VersionCached(Generic[P, R]):
             return result
 
         lasting: Final = lru_cache(maxsize=maxsize)(at)
-        failures: Final = OrderedDict[Hashable, _Failure[R]]()
+        failures: Final = OrderedDict[Hashable, _Failure[R] | _Unmapped]()
+
+        def remember(key: Hashable, failure: _Failure[R] | _Unmapped) -> None:
+            failures.pop(key, None)
+            failures[key] = failure
+            if len(failures) > maxsize:
+                failures.popitem(last=False)
 
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
             version: Final = model_cost_version()
@@ -289,15 +303,17 @@ class VersionCached(Generic[P, R]):
             key: Final = (generation, version, args, tuple(sorted(kwargs.items())))
             recent: Final = failures.get(key)
             if recent is not None and time.monotonic() - recent.failed_at < FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS:
+                if isinstance(recent, _Unmapped):
+                    raise ModelNotMappedError(recent.message)
                 return recent.value
             try:
                 return lasting(generation, version, *args, **kwargs)
             except Failed as failed:
-                failures.pop(key, None)
-                failures[key] = _Failure(failed.value, time.monotonic())
-                if len(failures) > maxsize:
-                    failures.popitem(last=False)
+                remember(key, _Failure(failed.value, time.monotonic()))
                 return failed.value
+            except ModelNotMappedError as unmapped:
+                remember(key, _Unmapped(str(unmapped), time.monotonic()))
+                raise
 
         def cache_clear() -> None:
             clears.record()

@@ -9,7 +9,7 @@ import urllib.parse
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from threading import Lock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, ParamSpec, TypeVar, cast, get_args, overload
@@ -49,6 +49,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams, AwsSessionTag, BearerPreparedRequest
 
 if TYPE_CHECKING:
+    from boto3 import Session
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSPreparedRequest
     from botocore.credentials import Credentials
@@ -163,6 +164,33 @@ class AwsAuthError(Exception):
 
 class SignsRequestsWithAWS:
     pass
+
+
+_AWS_REGION_ENV_VARS: Final = ("AWS_DEFAULT_REGION", "AWS_DEFAULT_PROFILE", "AWS_PROFILE")
+
+
+def _file_state(path: str) -> tuple[str, int, int, int] | None:
+    expanded: Final = os.path.expandvars(os.path.expanduser(path))
+    try:
+        stat: Final = os.stat(expanded)
+    except OSError:
+        return None
+    return expanded, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _aws_region_sources() -> tuple[object, ...]:
+    """Everything boto3 reads a session's region from, so an edited AWS config file is seen at once."""
+    return (
+        *(os.environ.get(name) for name in _AWS_REGION_ENV_VARS),
+        _file_state(os.environ.get("AWS_CONFIG_FILE", "~/.aws/config")),
+        _file_state(os.environ.get("AWS_SHARED_CREDENTIALS_FILE", "~/.aws/credentials")),
+    )
+
+
+@lru_cache(maxsize=16)
+def _session_region(new_session: Callable[[], "Session"], sources: tuple[object, ...]) -> str | None:
+    with tracer.trace("boto3.Session()"):
+        return new_session().region_name
 
 
 class BaseAWSLLM(SignsRequestsWithAWS):
@@ -821,11 +849,9 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         if aws_region_name is None:
             try:
                 ensure_optional_import("boto3")
-                import boto3
+                from boto3 import Session
 
-                with tracer.trace("boto3.Session()"):
-                    session: Final = boto3.Session()
-                configured_region: Final = session.region_name
+                configured_region: Final = _session_region(Session, _aws_region_sources())
                 if configured_region:
                     aws_region_name = configured_region
                 else:
