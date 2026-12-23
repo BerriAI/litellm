@@ -26936,12 +26936,14 @@ class _KeyRows:
         order: Mapping[str, object] | Sequence[Mapping[str, object]],
         include: Mapping[str, object] | None = None,
     ) -> Sequence[SimpleNamespace]:
-        rows = [row for row in self._rows if _sql_matches(row, where)]
-        for part in reversed([order] if isinstance(order, Mapping) else order):
-            ((field, direction),) = part.items()
-            descending = (direction if isinstance(direction, str) else direction["sort"]) == "desc"
-            rows.sort(key=lambda row: row[field] or "", reverse=descending)
-            rows.sort(key=lambda row: row[field] is None)
+        ((field, direction),) = (order if isinstance(order, Mapping) else order[0]).items()
+        descending: Final = (direction if isinstance(direction, str) else direction["sort"]) == "desc"
+        matching: Final = sorted((row for row in self._rows if _sql_matches(row, where)), key=lambda row: row["token"])
+        with_value: Final = tuple(row for row in matching if row[field] is not None)
+        rows: Final = (
+            *sorted(with_value, key=lambda row: row[field], reverse=descending),
+            *(row for row in matching if row[field] is None),
+        )
         return [
             SimpleNamespace(model_dump=lambda row=row: {**row, "object_permission_id": None})
             for row in rows[skip : skip + take]

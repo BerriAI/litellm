@@ -302,7 +302,7 @@ async def test_key_list_sorts_empty_and_null_owners_last(
     )
     try:
         expected: Final = [
-            *(token for name in owned for token, owner in owners.items() if owner == name),
+            *sorted((token for token, owner in owners.items() if owner), key=lambda token: owned.index(owners[token])),
             *sorted(token for token, owner in owners.items() if not owner),
         ]
         for size in (1, 2, 3, 100):
