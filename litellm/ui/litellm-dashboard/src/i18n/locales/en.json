@@ -8053,6 +8053,8 @@
       "enterpriseFeature": "✨ Enterprise Feature",
       "saveChanges": "Save Changes",
       "testAlerts": "Test Alerts",
+      "loadFailed": "Could not load the saved alert settings, so saving is turned off until they load",
+      "retryLoad": "Retry",
       "toasts": {
         "saved": "Alerts updated successfully",
         "testTriggered": "Alert test triggered. Test request to slack made - check logs/alerts on slack to verify"
