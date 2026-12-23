@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import concurrent.futures
 import importlib
 import logging
 import os
@@ -162,6 +163,9 @@ from litellm.litellm_core_utils.get_model_cost_map import (  # noqa: E402  # sam
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER  # noqa: E402  # same import-time dependency
 from litellm.litellm_core_utils.model_cost_table import publish  # noqa: E402  # same import-time dependency
+from litellm.litellm_core_utils.thread_pool_executor import (  # noqa: E402  # same import-time dependency
+    executor as sync_logging_executor,
+)
 from litellm.litellm_core_utils.prompt_templates import (
     factory as prompt_factory_module,  # noqa: E402  # same import-time dependency
 )
@@ -310,7 +314,45 @@ async def _complete_test_logging() -> None:
     await GLOBAL_LOGGING_WORKER.stop()
 
 
+_SYNC_LOGGING_LOCK: Final = threading.Lock()
+_SYNC_LOGGING: Final[set[concurrent.futures.Future[object]]] = set()
+_SYNC_LOGGING_WAIT_SECONDS: Final = 10.0
+_submit_sync_logging: Final = sync_logging_executor.submit
+
+
+def _sync_logging_finished(future: concurrent.futures.Future[object]) -> None:
+    with _SYNC_LOGGING_LOCK:
+        _SYNC_LOGGING.discard(future)
+
+
+def _submit_tracked_sync_logging(
+    fn: Callable[..., object], /, *args: object, **kwargs: object
+) -> concurrent.futures.Future[object]:
+    future: Final = _submit_sync_logging(fn, *args, **kwargs)
+    with _SYNC_LOGGING_LOCK:
+        _SYNC_LOGGING.add(future)
+    future.add_done_callback(_sync_logging_finished)
+    return future
+
+
+sync_logging_executor.submit = _submit_tracked_sync_logging
+
+
+def _unfinished_sync_logging() -> tuple[concurrent.futures.Future[object], ...]:
+    with _SYNC_LOGGING_LOCK:
+        return tuple(_SYNC_LOGGING)
+
+
+def _finish_sync_test_logging() -> None:
+    give_up_at: Final = time.monotonic() + _SYNC_LOGGING_WAIT_SECONDS
+    for unfinished in iter(_unfinished_sync_logging, ()):
+        remaining = give_up_at - time.monotonic()
+        if remaining <= 0 or concurrent.futures.wait(unfinished, timeout=remaining).not_done:
+            return
+
+
 def _flush_completed_test_logging() -> None:
+    _finish_sync_test_logging()
     queue: Final = GLOBAL_LOGGING_WORKER._queue
     if queue is None or queue._unfinished_tasks == 0:
         return

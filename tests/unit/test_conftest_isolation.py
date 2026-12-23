@@ -5,7 +5,7 @@ import sys
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
-from threading import Thread
+from threading import Event, Thread
 from typing import Final, Literal
 
 import pytest
@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     model_cost_inputs,
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.thread_pool_executor import executor as sync_logging_executor
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from tests.unit import conftest as unit_harness
 
@@ -35,6 +36,27 @@ class _LoggingOwner:
 
     async def deliver(self) -> None:
         self.delivered = (*self.delivered, self.current)
+
+
+def test_sync_logging_still_running_when_a_test_ends_finishes_before_the_next_test_starts() -> None:
+    callback_may_finish: Final = Event()
+    delivered: Final = Event()
+
+    def deliver() -> None:
+        _ = callback_may_finish.wait()
+        delivered.set()
+
+    _ = sync_logging_executor.submit(deliver)
+    test_ending: Final = Thread(target=unit_harness._flush_completed_test_logging)
+    test_ending.start()
+    test_ending.join(timeout=0.2)
+    ended_before_its_logging: Final = not test_ending.is_alive()
+    callback_may_finish.set()
+    test_ending.join(timeout=10)
+
+    assert not ended_before_its_logging, "the test ended with its sync success logging still queued"
+    assert not test_ending.is_alive()
+    assert delivered.is_set()
 
 
 @pytest.mark.parametrize("loop_state", ("stopped", "running", "closed"))
