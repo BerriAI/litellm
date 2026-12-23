@@ -56,7 +56,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     tool_result_text_part,
 )
 from litellm.llms.anthropic.messages.deferred_tools import client_tool_search_name
-from litellm.llms.anthropic.messages.native.mcp_gateway_calls import is_surfaced_result
+from litellm.llms.anthropic.messages.native.mcp_gateway_calls import is_surfaced_result, with_gateway_calls_replayed
 from litellm.llms.anthropic.messages.native.utils import filtered_safeguard_results, redacted_stop_details
 from litellm.llms.anthropic.messages.stream_assembly import (
     build_complete_streaming_response,
@@ -792,22 +792,44 @@ def _only_text(returned: Sequence[str] | None, original: str) -> str:
     return returned[0] if returned is not None and len(returned) == 1 else original
 
 
+_StreamedMcpTextScan = Literal["alone", "batched", "unscanned"]
+
+
+def _is_checked_in_streams(block: Mapping[str, object]) -> bool:
+    return block.get("type") != "mcp_tool_result" or is_surfaced_result(block)
+
+
+def _streamed_mcp_text_scan(block: Mapping[str, object], reads_one_text: bool) -> _StreamedMcpTextScan:
+    if not is_surfaced_result(block):
+        return "unscanned"
+    return "alone" if reads_one_text else "batched"
+
+
+def _mcp_text_rewrite(text: str, scan: _StreamedMcpTextScan, alone: Iterator[str], batched: Iterator[str]) -> str:
+    match scan:
+        case "alone":
+            return next(alone, text)
+        case "batched":
+            return next(batched, text)
+        case "unscanned":
+            return text
+        case _:
+            assert_never(scan)
+
+
 def _merged_mcp_rewrites(
-    texts: Sequence[str], scanned_alone: Sequence[bool], alone_rewrites: Sequence[str], batched_rewrites: Sequence[str]
+    texts: Sequence[str],
+    scans: Sequence[_StreamedMcpTextScan],
+    alone_rewrites: Sequence[str],
+    batched_rewrites: Sequence[str],
 ) -> tuple[str, ...]:
     alone: Final = iter(alone_rewrites)
     batched: Final = iter(batched_rewrites)
-    return tuple(
-        next(alone if is_alone else batched, text) for text, is_alone in zip(texts, scanned_alone, strict=True)
-    )
+    return tuple(_mcp_text_rewrite(text, scan, alone, batched) for text, scan in zip(texts, scans, strict=True))
 
 
 def _is_mcp_tool_use_block(block: Mapping[str, object]) -> bool:
     return block.get("type") == "mcp_tool_use"
-
-
-def _is_mcp_tool_result(fields: "tuple[object, Mapping[str, object]] | None") -> bool:
-    return fields is not None and fields[0] == "mcp_tool_result"
 
 
 def _is_surfaced_mcp_result(fields: "tuple[object, Mapping[str, object]] | None") -> bool:
@@ -1030,6 +1052,13 @@ def _parse_sse_event(adapter: TypeAdapter[_SSEEventT], event_type: str, data_lin
 def _mapping_type(value: object) -> object:
     mapping: Final = as_str_mapping(value)
     return mapping.get("type") if mapping is not None else None
+
+
+def _with_gateway_calls_replayed(request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = as_object_list(request.get("messages"))
+    if messages is None:
+        return request
+    return {**request, "messages": list(with_gateway_calls_replayed(messages))}
 
 
 def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object]:
@@ -1337,7 +1366,8 @@ class AnthropicMessagesHandler(BaseTranslation):
             only_claude_code_billing_fields=True,
         ).translate_anthropic_to_openai(
             anthropic_message_request=cast(
-                AnthropicMessagesRequest, scannable_tool_result_request(_with_valid_roles_only(data))
+                AnthropicMessagesRequest,
+                scannable_tool_result_request(_with_valid_roles_only(_with_gateway_calls_replayed(data))),
             ),
             preserve_midturn_system=True,
         )
@@ -1779,10 +1809,11 @@ class AnthropicMessagesHandler(BaseTranslation):
             cast(Sequence[object], converted),  # cast-ok: Anthropic message payload
             original_tool_names,
         )
-        original_messages: Final = data.get("messages")
+        replayed: Final = _with_gateway_calls_replayed(data)
         data["messages"] = list(
             _with_messages_without_valid_role_restored(
-                keep_original_fields(converted, _with_valid_roles_only(data).get("messages")), original_messages
+                keep_original_fields(converted, _with_valid_roles_only(replayed).get("messages")),
+                replayed.get("messages"),
             )
         )
 
@@ -2079,25 +2110,19 @@ class AnthropicMessagesHandler(BaseTranslation):
                 if fields is not None
             )
         )
-        scan_order: Final = sorted(
-            range(len(texts_to_check)), key=lambda idx: not _is_mcp_tool_result(block_fields[task_mappings[idx][0]])
+        surfaced_order: Final = tuple(
+            idx
+            for idx, (content_idx, _) in enumerate(task_mappings)
+            if _is_surfaced_mcp_result(block_fields[content_idx])
         )
-        mcp_result_count: Final = sum(
-            _is_mcp_tool_result(block_fields[content_idx]) for content_idx, _ in task_mappings
-        )
-        alone_order: Final = (
-            ()
-            if guardrail_to_apply.scans_each_text_separately()
-            else tuple(
-                idx
-                for idx in scan_order[:mcp_result_count]
-                if _is_surfaced_mcp_result(block_fields[task_mappings[idx][0]])
-            )
-        )
-        batched_mcp_count: Final = mcp_result_count - len(alone_order)
+        alone_order: Final = () if guardrail_to_apply.scans_each_text_separately() else surfaced_order
+        batched_surfaced_count: Final = len(surfaced_order) - len(alone_order)
         alone_texts: Final = tuple(texts_to_check[idx] for idx in alone_order)
         alone_mappings: Final = [task_mappings[idx] for idx in alone_order]
-        batched_order: Final = tuple(idx for idx in scan_order if idx not in alone_order)
+        batched_order: Final = (
+            *surfaced_order[:batched_surfaced_count],
+            *(idx for idx in range(len(texts_to_check)) if idx not in surfaced_order),
+        )
         scanned_texts: Final = [texts_to_check[idx] for idx in batched_order]
         scanned_mappings: Final = [task_mappings[idx] for idx in batched_order]
 
@@ -2130,15 +2155,15 @@ class AnthropicMessagesHandler(BaseTranslation):
             web_search_rewrites, reply_rewrites = _split_web_search_texts(
                 guardrailed_inputs.get("texts", []), len(web_search_strings), len(scanned_texts)
             )
-            mcp_results_unmatched: Final = batched_mcp_count > 0 and len(reply_rewrites) < len(scanned_mappings)
+            surfaced_unmatched: Final = batched_surfaced_count > 0 and len(reply_rewrites) < len(scanned_mappings)
             rewritten_mappings: Final = (
-                scanned_mappings[batched_mcp_count:] if mcp_results_unmatched else scanned_mappings
+                scanned_mappings[batched_surfaced_count:] if surfaced_unmatched else scanned_mappings
             )
 
             # Step 3: Map guardrail responses back to original response structure
             await self._apply_guardrail_responses_to_output(
                 response=response,
-                responses=list(reply_rewrites[: len(rewritten_mappings)] if mcp_results_unmatched else reply_rewrites),
+                responses=list(reply_rewrites[: len(rewritten_mappings)] if surfaced_unmatched else reply_rewrites),
                 task_mappings=rewritten_mappings,
             )
             await self._apply_guardrail_responses_to_output(
@@ -2225,12 +2250,12 @@ class AnthropicMessagesHandler(BaseTranslation):
                 )
                 mcp_texts: Final = tuple(text for _, _, text in mcp_scan.text_targets)
                 reads_one_text: Final = not guardrail_to_apply.scans_each_text_separately()
-                scanned_alone: Final = tuple(
-                    reads_one_text and is_surfaced_result(mcp_scan.scanned[position])
+                text_scans: Final[tuple[_StreamedMcpTextScan, ...]] = tuple(
+                    _streamed_mcp_text_scan(mcp_scan.scanned[position], reads_one_text)
                     for position, _, _ in mcp_scan.text_targets
                 )
-                alone_texts: Final = tuple(text for text, alone in zip(mcp_texts, scanned_alone) if alone)
-                batched_mcp_texts: Final = tuple(text for text, alone in zip(mcp_texts, scanned_alone) if not alone)
+                alone_texts: Final = tuple(text for text, scan in zip(mcp_texts, text_scans) if scan == "alone")
+                batched_mcp_texts: Final = tuple(text for text, scan in zip(mcp_texts, text_scans) if scan == "batched")
                 texts_to_check: Final = [
                     *(target.value for target in streamed_web_search_strings),
                     *batched_mcp_texts,
@@ -2243,7 +2268,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 if mcp_scan.scanned:
                     model_response.hidden_params = {
                         **(as_str_mapping(stream_item_field(model_response, "hidden_params")) or {}),
-                        _STREAMED_MCP_BLOCKS_PARAM: [*mcp_scan.scanned],
+                        _STREAMED_MCP_BLOCKS_PARAM: [*filter(_is_checked_in_streams, mcp_scan.scanned)],
                     }
 
                 try:
@@ -2275,7 +2300,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                     len(leading_texts),
                 )
                 mcp_text_rewrites: Final = _merged_mcp_rewrites(
-                    mcp_texts, scanned_alone, alone_rewrites, batched_mcp_rewrites
+                    mcp_texts, text_scans, alone_rewrites, batched_mcp_rewrites
                 )
                 returned_tool_calls: Final = _split_returned_tool_calls(
                     as_object_list(_guardrailed_inputs.get("tool_calls")),

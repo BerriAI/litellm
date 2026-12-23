@@ -2505,13 +2505,13 @@ class _AnthropicMaskingLegacyGuardrail(_LegacyHookGuardrail):
                 block["content"] = result_text.replace("hello", "[MASKED]")
 
 
-def _mcp_tool_use_events(tool_input_in_deltas: bool) -> tuple[dict[str, object], ...]:
+def _mcp_tool_use_events(tool_input_in_deltas: bool, tool_use_id: str) -> tuple[dict[str, object], ...]:
     start: Final = {
         "type": "content_block_start",
         "index": 1,
         "content_block": {
             "type": "mcp_tool_use",
-            "id": "mcptoolu_1",
+            "id": tool_use_id,
             "name": "get_ticket",
             "server_name": "tracker",
             "input": {} if tool_input_in_deltas else {"id": "hello-1"},
@@ -2524,7 +2524,7 @@ def _mcp_tool_use_events(tool_input_in_deltas: bool) -> tuple[dict[str, object],
     return (start, *deltas) if tool_input_in_deltas else (start,)
 
 
-def _anthropic_mcp_stream(tool_input_in_deltas: bool = False) -> list[bytes]:
+def _anthropic_mcp_stream(tool_input_in_deltas: bool = False, tool_use_id: str = "mcptoolu_1") -> list[bytes]:
     return _anthropic_sse(
         (
             {
@@ -2542,14 +2542,14 @@ def _anthropic_mcp_stream(tool_input_in_deltas: bool = False) -> list[bytes]:
             {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
             {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hello, checking"}},
             {"type": "content_block_stop", "index": 0},
-            *_mcp_tool_use_events(tool_input_in_deltas),
+            *_mcp_tool_use_events(tool_input_in_deltas, tool_use_id),
             {"type": "content_block_stop", "index": 1},
             {
                 "type": "content_block_start",
                 "index": 2,
                 "content_block": {
                     "type": "mcp_tool_result",
-                    "tool_use_id": "mcptoolu_1",
+                    "tool_use_id": tool_use_id,
                     "is_error": False,
                     "content": "owner is hello",
                 },
@@ -2570,10 +2570,10 @@ def _streamed_block_start(chunks: Sequence[bytes], index: int) -> object:
 
 
 @pytest.mark.asyncio
-async def test_streaming_step_delivers_a_legacy_hook_mask_of_streamed_mcp_blocks(
+async def test_streaming_step_delivers_a_legacy_hook_mask_of_streamed_gateway_mcp_blocks(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    chunks: Final = _anthropic_mcp_stream()
+    chunks: Final = _anthropic_mcp_stream(tool_use_id="litellm_mcp_1_toolu_1")
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         result: Final = await _run_legacy_streaming_step(
@@ -2584,14 +2584,14 @@ async def test_streaming_step_delivers_a_legacy_hook_mask_of_streamed_mcp_blocks
     assert _streamed_block_deltas(chunks, 0, "text") == "[MASKED], checking"
     assert _streamed_block_start(chunks, 1) == {
         "type": "mcp_tool_use",
-        "id": "mcptoolu_1",
+        "id": "litellm_mcp_1_toolu_1",
         "name": "get_ticket",
         "server_name": "tracker",
         "input": {"id": "[MASKED]"},
     }
     assert _streamed_block_start(chunks, 2) == {
         "type": "mcp_tool_result",
-        "tool_use_id": "mcptoolu_1",
+        "tool_use_id": "litellm_mcp_1_toolu_1",
         "is_error": False,
         "content": "owner is [MASKED]",
     }
@@ -2611,7 +2611,7 @@ async def test_streaming_step_delivers_a_legacy_hook_mask_of_an_mcp_tool_input_s
 
     assert [step.outcome for step in result.step_results] == ["pass"]
     assert json.loads(_streamed_block_deltas(chunks, 1, "partial_json")) == {"id": "[MASKED]"}
-    assert "hello" not in b"".join(chunks).decode()
+    assert _streamed_block_deltas(chunks, 0, "text") == "[MASKED], checking"
 
 
 class _LastBlockMaskingLegacyGuardrail(_LegacyHookGuardrail):
