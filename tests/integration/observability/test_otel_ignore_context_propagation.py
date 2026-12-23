@@ -1,3 +1,4 @@
+import json
 import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from typing import Final
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually, gateway_from_environment
+from integration._support.mcp import McpCaller, mcp_peer, register_mcp, tool_calls
 from integration._support.otlp_sink import (
     AuditConfigWriter,
     Span,
@@ -16,6 +18,7 @@ from integration._support.otlp_sink import (
     spans_for_trace,
 )
 from integration._support.process import owned_proxy
+from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
 pytestmark: Final = pytest.mark.timeout(180)
@@ -250,3 +253,99 @@ def test_a_metadata_trace_id_names_the_langfuse_trace_of_a_request_with_a_tracep
     in_trace: Final = spans_for_trace(spans, expected)
     assert any(_is_model_call(span) for span in in_trace), sorted(span["name"] for span in in_trace)
     assert any(span["kind"] == SERVER for span in in_trace), sorted(span["name"] for span in in_trace)
+
+
+CALLER_TRACESTATE: Final = "vendor=caller"
+
+
+def _caller_trace_headers(trace_id: str) -> dict[str, str]:
+    return {"traceparent": _caller_traceparent(trace_id), "tracestate": CALLER_TRACESTATE}
+
+
+def _echo_trace_headers(request: Request) -> Reply:
+    return Reply(body=json.dumps({name: request.headers.get(name) for name in ("traceparent", "tracestate")}).encode())
+
+
+@pytest.mark.parametrize("forward_headers", [True, False], ids=["forwarding", "not-forwarding"])
+def test_a_pass_through_upstream_continues_the_proxys_own_trace_while_ignoring_propagation(
+    rig: Rig, forward_headers: bool
+) -> None:
+    caller_trace_id: Final = uuid.uuid4().hex
+    route: Final = f"/ignoring-relay-{uuid.uuid4().hex[:12]}"
+    with wire_server(_echo_trace_headers) as upstream:
+        created: Final = rig.proxy.request(
+            "POST",
+            "/config/pass_through_endpoint",
+            {"path": route, "target": upstream.url + "/trace", "forward_headers": forward_headers},
+        )
+        assert created.status_code == 200, created.text
+        endpoint: Final = created.json()["endpoints"][0]["id"]
+        try:
+            response: Final = rig.proxy.request("POST", route, {}, headers=_caller_trace_headers(caller_trace_id))
+        finally:
+            rig.proxy.request("DELETE", "/config/pass_through_endpoint", params={"endpoint_id": endpoint})
+
+    assert response.status_code == 200, response.text
+    received: Final = response.json()
+    _, trace_id, parent_id, _ = received["traceparent"].split("-")
+    proxy_trace_id: Final = response.headers["traceresponse"].split("-")[1]
+    assert (proxy_trace_id == caller_trace_id) is not rig.ignores, response.headers["traceresponse"]
+    assert trace_id == proxy_trace_id, received
+    assert parent_id != CALLER_SPAN, received
+    assert received["tracestate"] == (None if rig.ignores else CALLER_TRACESTATE), received
+
+
+def test_a_pass_through_route_preserving_trace_context_still_relays_the_callers_context(rig: Rig) -> None:
+    caller: Final = _caller_trace_headers(uuid.uuid4().hex)
+    route: Final = f"/preserving-relay-{uuid.uuid4().hex[:12]}"
+    with wire_server(_echo_trace_headers) as upstream:
+        created: Final = rig.proxy.request(
+            "POST",
+            "/config/pass_through_endpoint",
+            {"path": route, "target": upstream.url + "/trace", "forward_headers": True, "preserve_trace_context": True},
+        )
+        assert created.status_code == 200, created.text
+        endpoint: Final = created.json()["endpoints"][0]["id"]
+        try:
+            response: Final = rig.proxy.request("POST", route, {}, headers=caller)
+        finally:
+            rig.proxy.request("DELETE", "/config/pass_through_endpoint", params={"endpoint_id": endpoint})
+
+    assert response.status_code == 200, response.text
+    assert response.json() == caller, response.json()
+
+
+def test_an_mcp_tool_call_forwarding_the_traceparent_keeps_the_callers_session_while_ignoring_propagation(
+    rig: Rig,
+) -> None:
+    caller_trace_id: Final = uuid.uuid4().hex
+    with mcp_peer() as peer, rig.proxy.scenario() as scenario:
+        alias: Final = "trace" + uuid.uuid4().hex[:8]
+        register_mcp(scenario, peer, alias, extra_headers=["traceparent", "tracestate"])
+        caller: Final = McpCaller(
+            rig.proxy, rig.proxy.key, "server_mcp", alias, headers=_caller_trace_headers(caller_trace_id)
+        )
+        peer.drain()
+        outcome: Final = caller.call(f"{alias}-add", {"a": 2, "b": 3})
+        assert outcome.ok, outcome.raw
+        (call,) = tool_calls(peer.drain())
+        sessions: Final = eventually(
+            lambda: rig.proxy.rows(
+                'SELECT session_id FROM "LiteLLM_SpendLogs" WHERE call_type = %s AND session_id = %s',
+                ("call_mcp_tool", caller_trace_id),
+            ),
+            lambda rows: len(rows) == 1,
+            seconds=70,
+        )
+
+    headers: Final = {
+        name.decode() if isinstance(name, bytes) else str(name): value.decode()
+        if isinstance(value, bytes)
+        else str(value)
+        for name, value in dict(call["headers"]).items()
+    }
+    _, trace_id, parent_id, _ = headers["traceparent"].split("-")
+    assert sessions == [{"session_id": caller_trace_id}], sessions
+    assert (trace_id == caller_trace_id) is not rig.ignores, headers
+    assert parent_id != CALLER_SPAN, headers
+    assert headers.get("tracestate") == CALLER_TRACESTATE, headers
