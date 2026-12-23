@@ -4503,6 +4503,10 @@ def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> N
         ("wild/claude-opus-4-8", "claude-opus-4-8"),
         ("bedrock-opus", "bedrock-opus"),
         ("claude-opus-4-8", "claude-opus-4-8"),
+        ("claude-opus-5-5", "claude-opus-5-5"),
+        ("claude-opus-4-6", "claude-opus-4-6"),
+        ("claude-opus-4-7", "claude-opus-4-6"),
+        ("claude-opus-5-unreleased", "claude-opus-4-7"),
         ("claude-not-in-the-router", "claude-not-in-the-router"),
     ],
 )
@@ -4520,8 +4524,14 @@ def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_s
                 {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
                 {"model_name": "wild/*", "litellm_params": {"model": "anthropic/*"}},
                 {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
+                {"model_name": "claude-opus-5*", "litellm_params": {"model": "anthropic/claude-opus-4-7"}},
+                {"model_name": "claude-opus-4-7", "litellm_params": {"model": "anthropic/claude-opus-4-6"}},
             ],
-            model_group_alias={"opus-alias": "code/claude-opus-4-8"},
+            model_group_alias={
+                "opus-alias": "code/claude-opus-4-8",
+                "claude-opus-4-6": "code/claude-opus-4-8",
+                "claude-opus-4-7": "code/claude-opus-4-8",
+            },
         ),
     )
     lookup_tool: Final = {"name": "lookup_record", "input_schema": {"type": "object", "properties": {}}}
