@@ -1520,49 +1520,49 @@ if MCP_AVAILABLE:
             data["metadata"] = model_metadata
             proxy_base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
             _request_start_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the tool start time below
-            try:
-                (
+            async with proxy_logging_obj.alert_if_tool_call_hangs(f"MCP: {tool_name}", user_api_key_dict):
+                try:
+                    (
+                        allowed_mcp_servers,
+                        canonical_server_id,
+                    ) = await _resolve_allowed_mcp_servers_with_ip_filter(request, user_api_key_dict, server_id)
+                except Exception as access_error:
+                    try:
+                        failure_pre_call_result: Final = (
+                            await proxy_base_llm_response_processor.common_processing_pre_call_logic(
+                                request=request,
+                                user_api_key_dict=user_api_key_dict,
+                                proxy_config=proxy_config,
+                                route_type=CallTypes.call_mcp_tool.value,
+                                proxy_logging_obj=proxy_logging_obj,
+                                general_settings=general_settings,
+                                skip_guardrails=True,
+                                logging_auth=user_api_key_dict,
+                            )
+                        )
+                        failure_data, failure_logging_candidate = TypeAdapter(
+                            tuple[dict[str, object], object]
+                        ).validate_python(failure_pre_call_result)
+                        if isinstance(failure_logging_candidate, LiteLLMLoggingObj):
+                            _stamp_mcp_tool_metadata(failure_logging_candidate, server_id, tool_name)
+                            await _safe_fire_mcp_tool_call_failure_logging(
+                                failure_logging_candidate,
+                                access_error,
+                                _request_start_time,
+                                user_api_key_dict,
+                                failure_data,
+                            )
+                        else:
+                            verbose_logger.warning("MCP request processing did not return a logging object")
+                    except Exception as logging_error:  # noqa: BLE001  # logging failures must not mask the access error
+                        verbose_logger.warning("MCP tool call access-failure logging failed: %s", logging_error)
+                    raise
+                target_server, guardrail_auth = await _rest_tool_call_server_and_auth(
+                    user_api_key_dict,
                     allowed_mcp_servers,
                     canonical_server_id,
-                ) = await _resolve_allowed_mcp_servers_with_ip_filter(request, user_api_key_dict, server_id)
-            except Exception as access_error:
-                try:
-                    failure_pre_call_result: Final = (
-                        await proxy_base_llm_response_processor.common_processing_pre_call_logic(
-                            request=request,
-                            user_api_key_dict=user_api_key_dict,
-                            proxy_config=proxy_config,
-                            route_type=CallTypes.call_mcp_tool.value,
-                            proxy_logging_obj=proxy_logging_obj,
-                            general_settings=general_settings,
-                            skip_guardrails=True,
-                            logging_auth=user_api_key_dict,
-                        )
-                    )
-                    failure_data, failure_logging_candidate = TypeAdapter(
-                        tuple[dict[str, object], object]
-                    ).validate_python(failure_pre_call_result)
-                    if isinstance(failure_logging_candidate, LiteLLMLoggingObj):
-                        _stamp_mcp_tool_metadata(failure_logging_candidate, server_id, tool_name)
-                        await _safe_fire_mcp_tool_call_failure_logging(
-                            failure_logging_candidate,
-                            access_error,
-                            _request_start_time,
-                            user_api_key_dict,
-                            failure_data,
-                        )
-                    else:
-                        verbose_logger.warning("MCP request processing did not return a logging object")
-                except Exception as logging_error:  # noqa: BLE001  # logging failures must not mask the access error
-                    verbose_logger.warning("MCP tool call access-failure logging failed: %s", logging_error)
-                raise
-            target_server, guardrail_auth = await _rest_tool_call_server_and_auth(
-                user_api_key_dict,
-                allowed_mcp_servers,
-                canonical_server_id,
-                tool_name,
-            )
-            async with proxy_logging_obj.alert_if_tool_call_hangs(f"MCP: {tool_name}", user_api_key_dict):
+                    tool_name,
+                )
                 try:
                     pre_call_result: Final = await proxy_base_llm_response_processor.common_processing_pre_call_logic(
                         request=request,
