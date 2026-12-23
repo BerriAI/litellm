@@ -309,7 +309,7 @@ fn without_batch_only_deployments(
 }
 
 impl<H: RouterHost> Call<'_, H> {
-    pub(crate) fn context<'a>(
+    fn context<'a>(
         &'a self,
         snapshot: &'a RouterStateSnapshot,
         op: &'a Op,

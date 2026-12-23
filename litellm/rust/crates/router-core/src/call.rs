@@ -687,8 +687,8 @@ impl<H: RouterHost> Call<'_, H> {
         Err(raised.unwrap_or(error))
     }
 
-    /// Whether a deployment of the order tier that the request's tags allow is cooling down, so
-    /// a later try of the same request can find it.
+    /// Whether a deployment of the order tier is cooling down, so a later try of the same request
+    /// can find it.
     async fn is_cooling_down(&self, level: &Level<'_>, (group, order): &(String, i64)) -> bool {
         let listing_team = level.request.listing_team_id.as_deref();
         let members: Vec<_> = group_members(level.snapshot, group, listing_team)
@@ -701,30 +701,10 @@ impl<H: RouterHost> Call<'_, H> {
             .filter(|d| d.order() == Some(*order))
             .map(|d| d.id.clone())
             .collect();
-        let Ok(cooling) = self.health().cooling(&ids, !skip_batch_only).await else {
-            return false;
-        };
-        let cooling: Vec<_> = members
-            .iter()
-            .filter(|d| cooling.iter().any(|(id, _)| *id == d.id))
-            .cloned()
-            .collect();
-        if cooling.is_empty() || !level.request.filter_tags {
-            return !cooling.is_empty();
-        }
-        let mut ctx = self.context(
-            level.snapshot,
-            level.op,
-            level.request,
-            group,
-            group,
-            crate::strategy::StrategyScope::Default,
-        );
-        ctx.pool = &members;
-        self.host
-            .select(&crate::SelectStage::Tags, &ctx, cooling)
+        self.health()
+            .cooling(&ids, !skip_batch_only)
             .await
-            .is_ok_and(|allowed| !allowed.is_empty())
+            .is_ok_and(|cooling| !cooling.is_empty())
     }
 
     /// `run_async_fallback` over one chain: the depth is checked once on entry, then every
