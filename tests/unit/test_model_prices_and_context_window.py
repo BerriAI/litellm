@@ -93,7 +93,7 @@ def test_gemini_live_translate_bills_only_audio_tokens(local_model_cost_map: Non
 @pytest.mark.parametrize(
     "model",
     (
-        "cysuo/deepseek-v4-pro",
+        "cysuo/deepseek-v4-pro-0813",
         "cysuo/deepseek-v4.1-flash",
         "cysuo/deepseek-v4.1-flash-1017",
         "cysuo/ernie-5.5-flash-preview",

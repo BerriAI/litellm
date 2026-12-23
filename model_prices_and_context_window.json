@@ -19126,30 +19126,6 @@
         "supports_response_schema": true,
         "supports_vision": false
     },
-    "cysuo/deepseek-v4-pro": {
-        "cache_read_input_token_cost": 4.47414e-08,
-        "input_cost_per_token": 1.34224e-06,
-        "litellm_provider": "cysuo",
-        "max_input_tokens": 1000000,
-        "max_output_tokens": 393216,
-        "metadata": {
-            "comment": "Vendor list price on the Cysuo model page, checked 2026-12-21: input 9, output 27, cached input 0.3 CNY per million tokens, converted at the 2026-12-03 CFETS central parity of 6.7052 CNY/USD. Each supplier resource bills at or below this price, so set a deployment price to match the resources an API key routes to."
-        },
-        "mode": "chat",
-        "output_cost_per_token": 4.02673e-06,
-        "source": "https://cysuo.com/model-market/deepseek-v4-pro",
-        "supported_endpoints": [
-            "/v1/chat/completions",
-            "/v1/responses",
-            "/v1/messages"
-        ],
-        "supports_function_calling": true,
-        "supports_native_streaming": true,
-        "supports_prompt_caching": true,
-        "supports_reasoning": true,
-        "supports_response_schema": true,
-        "supports_vision": false
-    },
     "cysuo/deepseek-v4-pro-0813": {
         "cache_read_input_token_cost": 4.47414e-08,
         "input_cost_per_token": 1.34224e-06,
@@ -19267,7 +19243,7 @@
         "supports_native_streaming": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
+        "supports_response_schema": false,
         "supports_vision": false
     },
     "cysuo/glm-5.2": {
@@ -19291,7 +19267,7 @@
         "supports_native_streaming": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
+        "supports_response_schema": false,
         "supports_vision": false
     },
     "cysuo/glm-5.3": {
@@ -19339,7 +19315,7 @@
         "supports_native_streaming": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "supports_response_schema": true,
+        "supports_response_schema": false,
         "supports_vision": true
     },
     "dashscope/deepseek-v4-flash": {

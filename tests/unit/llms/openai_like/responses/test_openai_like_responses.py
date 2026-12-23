@@ -325,8 +325,8 @@ class TestProviderConfigManagerResponsesAPI:
                 del JSONProviderRegistry._providers["perplexity"]
 
 
-class TestStreamedMessageItemContent:
-    """A provider that streams a message item without its content list still gives OpenAI clients a valid message."""
+class TestStreamedOutputItemRequiredFields:
+    """A provider that streams an output item without a field the Responses spec requires still gives OpenAI clients a valid item."""
 
     def _config(self):
         from litellm.llms.openai_like.dynamic_config import (
@@ -399,3 +399,39 @@ class TestStreamedMessageItemContent:
         )
 
         assert [part.text for part in seen.item.content] == ["1 2 3"]
+
+    @pytest.mark.parametrize(
+        "event_type", ["response.output_item.added", "response.output_item.done"]
+    )
+    def test_function_call_item_without_arguments_reaches_the_client_with_empty_arguments(
+        self, event_type
+    ):
+        seen = self._client_view(
+            {
+                "id": "fc-q0mdlfmd8c",
+                "type": "function_call",
+                "status": "in_progress",
+                "name": "get_weather",
+                "call_id": "call_8d1e2a",
+            },
+            event_type,
+        )
+
+        assert seen.item.type == "function_call"
+        assert seen.item.arguments == ""
+        assert (seen.item.name, seen.item.call_id) == ("get_weather", "call_8d1e2a")
+
+    def test_function_call_item_keeps_the_arguments_the_provider_sent(self):
+        seen = self._client_view(
+            {
+                "id": "fc-q0mdlfmd8c",
+                "type": "function_call",
+                "status": "completed",
+                "name": "get_weather",
+                "call_id": "call_8d1e2a",
+                "arguments": '{"city": "Paris"}',
+            },
+            "response.output_item.done",
+        )
+
+        assert seen.item.arguments == '{"city": "Paris"}'

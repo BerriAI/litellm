@@ -27,14 +27,25 @@ _OUTPUT_ITEM_EVENTS: Final = frozenset(
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 
 
-def _with_message_content(parsed_chunk: Mapping[str, object]) -> Mapping[str, object]:
+def _required_item_field(item_type: object) -> tuple[str, object] | None:
+    match item_type:
+        case "message":
+            return ("content", [])
+        case "function_call":
+            return ("arguments", "")
+        case _:
+            return None
+
+
+def _with_required_item_field(parsed_chunk: Mapping[str, object]) -> Mapping[str, object]:
     raw_item: Final = parsed_chunk.get("item")
     if parsed_chunk.get("type") not in _OUTPUT_ITEM_EVENTS or not isinstance(raw_item, dict):
         return parsed_chunk
     item: Final = _JSON_OBJECT.validate_python(raw_item)
-    if item.get("type") != "message" or "content" in item:
+    required: Final = _required_item_field(item.get("type"))
+    if required is None or required[0] in item:
         return parsed_chunk
-    return {**parsed_chunk, "item": {**item, "content": []}}
+    return {**parsed_chunk, "item": {**item, required[0]: required[1]}}
 
 
 class OpenAILikeResponsesConfig(OpenAIResponsesAPIConfig):
@@ -80,6 +91,6 @@ class OpenAILikeResponsesConfig(OpenAIResponsesAPIConfig):
     ) -> ResponsesAPIStreamingResponse:
         return super().transform_streaming_response(  # pyright: ignore[reportUnknownMemberType]  # base takes an untyped dict
             model=model,
-            parsed_chunk=dict(_with_message_content(parsed_chunk)),
+            parsed_chunk=dict(_with_required_item_field(parsed_chunk)),
             logging_obj=logging_obj,
         )
