@@ -280,6 +280,18 @@ func TestTeamMemberAddUpdateLeavesUnchangedSettingsAlone(t *testing.T) {
 	}
 }
 
+func TestTeamMemberAddUpdateRewritesMembersThatDriftedApart(t *testing.T) {
+	d := newTeamMemberUpdateResourceData(t,
+		map[string]string{memberBudgetConfiguredAttr: "true", memberSettingsInSyncAttr: "false"},
+		map[string]string{memberBudgetConfiguredAttr: "true", memberSettingsInSyncAttr: "true"},
+	)
+
+	update := runTeamMemberUpdate(t, d)[0]
+	if update["user_id"] != "user-1" || update["max_budget_in_team"] != float64(25) {
+		t.Fatalf("member_update payload = %v, want user-1 written back to the configured budget 25", update)
+	}
+}
+
 func readTeamMemberAdd(t *testing.T, status int, body string, members []interface{}, settings map[string]interface{}) *schema.ResourceData {
 	t.Helper()
 	srv := newTeamInfoServer(t, "team-1", status, body)
