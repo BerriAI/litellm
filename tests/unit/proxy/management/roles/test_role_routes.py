@@ -11,8 +11,14 @@ from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAut
 from litellm.proxy.auth import user_api_key_auth as auth_module
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.guardrails import guardrail_endpoints
-from litellm.proxy.management.roles.authorize import may, role_route, widened_by_roles, with_role_permissions
-from litellm.proxy.management.roles.permissions import Permission
+from litellm.proxy.management.roles.authorize import (
+    may,
+    require,
+    role_route,
+    widened_by_roles,
+    with_role_permissions,
+)
+from litellm.proxy.management.roles.permissions import Needs, NeedsPermissions, NeedsProxyAdmin, Permission
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
 from litellm.proxy.mcp_server.catalog import catalog_operation
 
@@ -93,7 +99,7 @@ def _rule(answer: object = "main's answer", failure: Exception | None = None) ->
     return answer
 
 
-def test_only_the_guardrail_test_and_read_endpoints_are_marked() -> None:
+def test_exactly_these_guardrail_endpoints_are_marked() -> None:
     marked: Final = {
         name: sorted(permission.value for permission in endpoint.litellm_opened_by.permissions)
         for name, endpoint in vars(guardrail_endpoints).items()
@@ -101,6 +107,11 @@ def test_only_the_guardrail_test_and_read_endpoints_are_marked() -> None:
     }
     assert marked == {
         "apply_guardrail": ["guardrail.test"],
+        "approve_guardrail_submission": ["guardrail.approve"],
+        "create_guardrail": ["guardrail.create"],
+        "delete_guardrail": ["guardrail.delete"],
+        "patch_guardrail": ["guardrail.update"],
+        "reject_guardrail_submission": ["guardrail.approve"],
         "test_custom_code_guardrail": ["guardrail.test"],
         "get_guardrail_info": ["guardrail.read"],
         "get_guardrail_submission": ["guardrail.read"],
@@ -274,3 +285,31 @@ def test_with_the_switch_off_the_route_check_is_mains_own_function(
     caller: Final = _attached(_caller())
     assert widened_by_roles(_rule, _request(), caller) is _rule
     assert database.reads == []
+
+
+def test_a_key_limited_to_some_routes_gets_no_guardrail_write_from_a_role(database: FakeDatabase) -> None:
+    database.rows = ({"role_id": "writer", "permissions": [each.value for each in Permission]},)
+    granted: Final = _attached(_caller(allowed_routes=["/guardrails/*"])).role_permissions
+    assert sorted(each for each in granted if each.startswith("guardrail.")) == []
+
+
+@pytest.mark.parametrize(
+    "needs, refusal",
+    [
+        (NeedsProxyAdmin(), "Only a proxy admin can do this. No role includes it."),
+        (
+            NeedsPermissions(frozenset({Permission.GUARDRAIL_UPDATE, Permission.GUARDRAIL_CREATE})),
+            "Your roles do not include this. Missing: guardrail.create, guardrail.update",
+        ),
+    ],
+)
+def test_require_says_what_is_missing(needs: Needs, refusal: str) -> None:
+    with pytest.raises(HTTPException) as refused:
+        require(_caller(), needs)
+    assert (refused.value.status_code, refused.value.detail) == (403, {"error": refusal})
+    require(_caller(user_role=LitellmUserRoles.PROXY_ADMIN), needs)
+
+
+def test_require_passes_a_caller_who_holds_everything_needed() -> None:
+    holder: Final = _caller().with_role_permissions(frozenset({Permission.GUARDRAIL_CREATE}))
+    assert require(holder, NeedsPermissions(frozenset({Permission.GUARDRAIL_CREATE}))) is None

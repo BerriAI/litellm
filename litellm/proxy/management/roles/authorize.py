@@ -40,6 +40,9 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
         Permission.MCP_TOOLSET_READ,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
+        Permission.GUARDRAIL_CREATE,
+        Permission.GUARDRAIL_UPDATE,
+        Permission.GUARDRAIL_DELETE,
         Permission.GUARDRAIL_APPROVE,
     }
 )
