@@ -5987,6 +5987,7 @@ def test_aws_credentials_and_region_pass_on_a_group_with_no_aws_deployment(param
         "sagemaker_chat/endpoint",
         "sagemaker_nova/endpoint",
         "aws_polly/standard",
+        "aws_textract/textract",
         "strands_decider/decider",
     ],
 )

@@ -3482,6 +3482,7 @@ async def run_centralized_common_checks(
                 project_object if isinstance(project_object, LiteLLM_ProjectTableCachedObj) else None
             )
             if not route_skips_budget_checks(route=route):
+                model_before_budget_fallback: Final = request_data.get("model")
                 await _check_team_member_model_budget_with_fallback(
                     valid_token=user_api_key_auth_obj,
                     model_max_budget_limiter=model_max_budget_limiter,
@@ -3500,6 +3501,8 @@ async def run_centralized_common_checks(
                     user_api_key_cache=user_api_key_cache,
                     proxy_logging_obj=proxy_logging_obj,
                 )
+                if not sub_call and request_data.get("model") != model_before_budget_fallback:
+                    await _recheck_request_body_after_key_lookup(user_api_key_auth_obj, request, request_data, route)
                 await _check_end_user_model_budget(
                     end_user_id=end_user_id,
                     end_user_model_max_budget=user_api_key_auth_obj.end_user_model_max_budget,

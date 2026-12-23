@@ -408,6 +408,7 @@ _AWS_CREDENTIAL_READING_PROVIDERS: Final[frozenset[str]] = frozenset(
         LlmProviders.SAGEMAKER_CHAT.value,
         LlmProviders.SAGEMAKER_NOVA.value,
         LlmProviders.AWS_POLLY.value,
+        LlmProviders.AWS_TEXTRACT.value,
         LlmProviders.STRANDS_DECIDER.value,
     )
 )

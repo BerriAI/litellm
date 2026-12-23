@@ -4891,6 +4891,110 @@ async def test_centralized_common_checks_holds_the_end_user_to_the_model_a_team_
     assert request_data["model"] == "gpt-4o-mini"
 
 
+@pytest.mark.parametrize(
+    ("key_aliases", "must_raise"),
+    [
+        pytest.param({}, False, id="fallback-group-ignores-aws-fields"),
+        pytest.param({"gpt-4o-mini": "pinned-bedrock"}, True, id="fallback-group-aliased-to-bedrock"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_centralized_common_checks_judges_body_aws_fields_against_the_team_member_budget_fallback(
+    monkeypatch: pytest.MonkeyPatch, key_aliases: dict[str, str], must_raise: bool
+) -> None:
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from litellm.proxy.utils import ProxyLogging
+
+    budget_id: Final = "member-budget-1"
+    user_api_key_cache: Final = UserApiKeyCache()
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team_membership_reservation(user_id="u1", team_id="t1"),
+        value=LiteLLM_TeamMembership(user_id="u1", team_id="t1", budget_id=budget_id),
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team("t1"),
+        value=LiteLLM_TeamTableCachedObj(
+            team_id="t1", models=["gpt-4o", "gpt-4o-mini", "pinned-bedrock"], metadata={"team_member_budget_id": budget_id}
+        ),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.team_member_default_budget(budget_id),
+        value=LiteLLM_BudgetTable(
+            budget_id=budget_id, model_max_budget={"gpt-4o": {"max_budget": 0.00004, "budget_duration": "1d"}}
+        ),
+        model_type=LiteLLM_BudgetTable,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER),
+        model_type=LiteLLM_UserTable,
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    await limiter.dual_cache.async_set_cache(
+        key=model_budget_spend_cache_key(
+            entity_type=Litellm_EntityType.TEAM_MEMBER,
+            entity_id=team_member_budget_entity_id(user_id="u1", team_id="t1"),
+            budget_model="gpt-4o",
+            budget_duration="1d",
+        ),
+        value=0.0001,
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "gpt-4o", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+            },
+        ],
+        fallbacks=[{"gpt-4o": ["gpt-4o-mini"]}],
+    )
+    for attribute, value in {
+        **_proxy_attrs_for_centralized_checks(),
+        "general_settings": {"disable_budget_reservation": True},
+        "llm_model_list": router.model_list,
+        "llm_router": router,
+        "prisma_client": prisma_with_empty_config(),
+        "user_api_key_cache": user_api_key_cache,
+        "spend_counter_cache": DualCache(),
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=user_api_key_cache),
+        "model_max_budget_limiter": limiter,
+    }.items():
+        monkeypatch.setattr(_proxy_server_mod, attribute, value, raising=False)
+    request: Final = Request(scope={"type": "http", "path_params": {}, "headers": []})
+    request._url = URL(url="/v1/chat/completions")
+    request_data: Final = {
+        "model": "gpt-4o",
+        "aws_region_name": "us-west-2",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    with (
+        pytest.raises(ValueError, match="Rejected Request: aws_region_name is not allowed in request body")
+        if must_raise
+        else nullcontext()
+    ):
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=UserAPIKeyAuth(
+                api_key="sk-test",
+                token="hashed",
+                user_id="u1",
+                team_id="t1",
+                models=["gpt-4o", "gpt-4o-mini", "pinned-bedrock"],
+                aliases=key_aliases,
+                user_role=LitellmUserRoles.INTERNAL_USER,
+            ),
+            request=request,
+            request_data=request_data,
+            route="/v1/chat/completions",
+        )
+    assert request_data["model"] == "gpt-4o-mini"
+
+
 def _access_groups_only_team_t1_puts_gpt_4o_in(model: str, team_id: str | None) -> frozenset[str]:
     return frozenset({"t1-group"}) if (model, team_id) == ("gpt-4o", "t1") else frozenset()
 
