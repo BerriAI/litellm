@@ -40,11 +40,24 @@ describe("mcpPageAccess", () => {
     ["mcp.toolset.write", "canWriteToolsets"],
     ["mcp.logs.read", "canViewActivity"],
   ])("lets %s open only %s", (permission, action) => {
-    expect(mcpPageAccess("Internal User", [permission])).toEqual({ ...NOTHING, [action]: true });
+    expect(mcpPageAccess("Internal User", [permission], { rolesEnabled: true })).toEqual({
+      ...NOTHING,
+      [action]: true,
+    });
+  });
+
+  it.each([
+    ["Admin", false, true],
+    ["Admin", true, true],
+    ["org_admin", false, true],
+    ["Internal User", false, false],
+    ["Internal Viewer", true, false],
+  ])("with roles off lets %s (view only: %s) add a server: %s", (role, isViewOnly, canAddServer) => {
+    expect(mcpPageAccess(role, [], { isViewOnly }).canAddServer).toBe(canAddServer);
   });
 
   it("keeps the admin viewer's read access and limits creation to the delegated form", () => {
-    const viewer = mcpPageAccess("Admin", ["mcp.server.create"], true);
+    const viewer = mcpPageAccess("Admin", ["mcp.server.create"], { isViewOnly: true, rolesEnabled: true });
     expect(viewer.canReadServers).toBe(true);
     expect(viewer.canAddServer).toBe(true);
     expect(groupsForNewServer(viewer).has("proxy_admin")).toBe(false);

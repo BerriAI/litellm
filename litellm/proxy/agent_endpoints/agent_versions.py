@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, fields
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast  # noqa: TID251  # _InTransaction
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy.agent_endpoints.agent_registry import announced_when_committed
-from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, seal, unseal
+from litellm.proxy.agent_endpoints.agent_registry import agents_table, announced_when_committed, global_agent_registry
+from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, seal, unseal
 from litellm.proxy.agent_endpoints.agent_transaction import transaction
-from litellm.proxy.agent_endpoints.change_refusal import Refused, UnreadableRevision
+from litellm.proxy.agent_endpoints.change_refusal import ALREADY_DECIDED, Refused, UnreadableRevision
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.utils import PrismaClient
 from litellm.types.agents import AgentResponse
@@ -43,6 +45,11 @@ _APPEND: Final = (
     "COALESCE($7::text::timestamptz, NOW()), $8, GREATEST(clock_timestamp(), $7::text::timestamptz), $9)"
 )
 _SET_VERSION: Final = 'UPDATE "LiteLLM_AgentsTable" SET version = $2 WHERE agent_id = $1'
+_DEPLOY: Final = (
+    "UPDATE \"LiteLLM_AgentRevision\" SET status = 'deployed', version = $2, decided_by = $3, "
+    "decided_at = GREATEST(clock_timestamp(), created_at), note = $4 WHERE id = $1 AND status = 'proposed'"
+)
+_PLAIN: Final = TypeAdapter(dict[str, object])
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +94,14 @@ class LiveAgent:
 
     version: int
     snapshot: AgentSnapshot = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Approval:
+    """The proposal whose own row becomes the version."""
+
+    proposal_id: str
+    note: str | None = field(repr=False)
 
 
 async def _read(tx: PrismaTransaction, agent_id: str, lock: Literal["", " FOR NO KEY UPDATE"] = "") -> _Row | None:
@@ -177,6 +192,58 @@ async def config_at(tx: PrismaTransaction, agent_id: str, version: int) -> Agent
     """The configuration history holds under ``version``. None for one it never held, or for a deletion."""
     stored: Final = next(iter(await tx.query_raw(_CONFIG_AT, agent_id, version)), None)
     return None if stored is None or stored["config"] is None else unseal(str(stored["config"]))
+
+
+async def _write(tx: PrismaTransaction, agent_id: str, reviewed: AgentSnapshot, actor: str) -> AgentResponse:
+    """Store what a member can propose, so that every other column keeps what it holds."""
+    bound: Final = cast("PrismaClient", _InTransaction(tx))  # cast-ok: the table is read from db alone
+    values: Final = _PLAIN.validate_json(canonical_json_bytes(reviewed))
+    columns: Final = {
+        "agent_card_params": json.dumps(values["agent_card_params"] or {}),
+        "litellm_params": json.dumps(values["litellm_params"] or {}),
+        "static_headers": json.dumps(values["static_headers"] or {}),
+        "extra_headers": list(reviewed.extra_headers or ()),
+        "updated_by": actor,
+        "updated_at": datetime.now(timezone.utc),
+    }
+    row: Final = await agents_table(bound).update(
+        where={"agent_id": agent_id}, data=columns, include={"object_permission": True, "identity": True}
+    )
+    if row is None:
+        raise UnreadableRevision("The agent disappeared while it was locked.")
+    return AgentResponse.model_validate(row.model_dump())
+
+
+async def save_reviewed(
+    tx: PrismaTransaction,
+    agent_id: str,
+    live: LiveAgent,
+    reviewed: AgentSnapshot,
+    actor: str,
+    approval: Approval,
+) -> AgentResponse | Refused:
+    """Save exactly ``reviewed`` as the version after ``live``, and close the approved proposal at it.
+
+    ``live`` is what ``hold_live`` answered in this transaction. Whether it is still the
+    version that was reviewed is the caller's to check. Keep nothing of the transaction after a refusal.
+    """
+    saved: Final = await _write(tx, agent_id, reviewed, actor)
+    version: Final = live.version + 1
+    await tx.execute_raw(_SET_VERSION, agent_id, version)
+    stored: Final = await _read(tx, agent_id)
+    if stored is None or stored.snapshot() != reviewed:
+        return Refused("review_required", "The saved configuration would differ. Submit it for review again.")
+    deployed: Final = await tx.execute_raw(_DEPLOY, approval.proposal_id, version, actor, approval.note)
+    return saved if deployed else ALREADY_DECIDED
+
+
+def announce(saved: AgentResponse) -> None:
+    """Serve a saved agent from this server's memory. Call it once the save has committed."""
+    try:
+        global_agent_registry.deregister_agent(agent_name=saved.agent_name)
+        global_agent_registry.register_agent(agent_config=saved)
+    except Exception as exc:  # noqa: BLE001  # the agent is saved, and the next reload from the database serves it
+        verbose_proxy_logger.warning("Agent %s was saved but not refreshed: %s", saved.agent_id, type(exc).__name__)
 
 
 async def save_version(

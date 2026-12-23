@@ -13,7 +13,12 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import AgentRequestHandler
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from litellm.proxy.agent_endpoints.team_grant import MEMBERSHIP_REQUIRED, TeamIdentity, access_of_author
+from litellm.proxy.agent_endpoints.team_grant import (
+    MEMBERSHIP_REQUIRED,
+    TeamIdentity,
+    access_at_review,
+    access_of_author,
+)
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.database import Database
@@ -245,3 +250,45 @@ async def test_a_dashboard_login_is_judged_by_the_team_it_picks(
             if isinstance(await access_of_author(client, login, *case, creating=False), TeamIdentity)
         ]
     assert allowed == [(naming, named)]
+
+
+@pytest.mark.parametrize("default_deny", [False, True])
+@pytest.mark.asyncio
+async def test_an_approval_and_a_proposal_agree_on_a_managed_agent(
+    database: str, monkeypatch: pytest.MonkeyPatch, default_deny: bool
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"agent_access_default_deny": default_deny})
+    states: Final = ("enabled", "disabled", "unbound", "inactive")
+    agents: Final = {state: f"agreed-{state}-{default_deny}" for state in states}
+    for agent in agents.values():
+        _agent(database, agent, managed=True)
+    teams: Final = {grant: f"agreed-{grant}-{default_deny}" for grant in ("named", "unnamed", "unruled")}
+    _team(database, teams["named"], *agents.values())
+    _team(database, teams["unnamed"], "another")
+    _team(database, teams["unruled"])
+    keys: Final = {team: f"{default_deny:d}{index}".ljust(64, "0") for index, team in enumerate(teams.values())}
+    with psycopg.connect(database) as db:
+        db.execute('UPDATE "LiteLLM_AgentsTable" SET enabled = false WHERE agent_id = %s', (agents["disabled"],))
+        db.execute('DELETE FROM "LiteLLM_AgentIdentity" WHERE agent_id = %s', (agents["unbound"],))
+        db.execute('UPDATE "LiteLLM_AgentIdentity" SET active = false WHERE agent_id = %s', (agents["inactive"],))
+        for team, token in keys.items():
+            db.execute(
+                'INSERT INTO "LiteLLM_VerificationToken" (token, user_id, team_id) VALUES (%s, %s, %s)',
+                (token, "alice", team),
+            )
+        created: Final = dict(db.execute('SELECT team_id, created_at FROM "LiteLLM_TeamTable"').fetchall())
+    cases: Final = tuple(product(teams, agents))
+    async with _proxy(database, monkeypatch) as client:
+
+        async def outcome(grant: str, state: str) -> tuple[bool, bool]:
+            team: Final = teams[grant]
+            auth: Final = _key(team).model_copy(update={"api_key": keys[team], "token": keys[team]})
+            proposal: Final = await access_of_author(client, auth, team, agents[state], creating=False)
+            identity: Final = TeamIdentity(team, created[team].replace(tzinfo=timezone.utc))
+            approval: Final = await access_at_review(client, identity, "alice", agents[state])
+            return isinstance(proposal, TeamIdentity), approval is None
+
+        outcomes: Final = {case: await outcome(*case) for case in cases}
+    proposing: Final = {case for case, (proposes, _) in outcomes.items() if proposes}
+    approving: Final = {case for case, (_, approves) in outcomes.items() if approves}
+    assert proposing == approving == {("named", "enabled")}

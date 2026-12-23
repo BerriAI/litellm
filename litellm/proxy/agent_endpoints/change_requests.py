@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
@@ -24,7 +25,11 @@ from pydantic_core import PydanticCustomError
 
 from litellm.proxy._types import LitellmUserRoles
 from litellm.proxy.agent_endpoints.agent_destinations import refused_address
-from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
+from litellm.proxy.agent_endpoints.agent_registry import (
+    announced_when_committed,
+    forget_when_committed,
+    global_agent_registry,
+)
 from litellm.proxy.agent_endpoints.agent_review import displayed, displayed_to_author, review_diff, suggested_change
 from litellm.proxy.agent_endpoints.agent_snapshot import (
     AgentSnapshot,
@@ -34,25 +39,38 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
     unseal,
 )
 from litellm.proxy.agent_endpoints.agent_transaction import transaction
-from litellm.proxy.agent_endpoints.agent_versions import LiveAgent, config_at, hold_live
+from litellm.proxy.agent_endpoints.agent_versions import (
+    Approval,
+    LiveAgent,
+    announce,
+    config_at,
+    hold_live,
+    save_reviewed,
+)
 from litellm.proxy.agent_endpoints.change_refusal import ALREADY_DECIDED, NOT_FOUND, Refused, UnreadableRevision
 from litellm.proxy.agent_endpoints.proposal_config import proposed
-from litellm.proxy.agent_endpoints.team_grant import TeamIdentity, access_of_author
+from litellm.proxy.agent_endpoints.team_grant import (
+    TEAM_CHANGED,
+    TeamIdentity,
+    access_at_review,
+    access_of_author,
+)
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import PrismaClient
+    from litellm.types.agents import AgentResponse
 
 # The message of a validation error of this type is shown to the caller.
 _EXPLAINED: Final = "explained"
 _READ_ONLY: Final = Refused("read_only_agent", "Edit this agent in the proxy configuration.", "resource_id")
 _WRONG_ACTOR: Final = Refused("wrong_actor", "Only the author can withdraw. A different full proxy admin must review.")
-_APPROVAL_LATER: Final = Refused("approval_unavailable", "Proposals cannot be approved yet.")
+_NEW_AGENT_LATER: Final = Refused("approval_unavailable", "A new agent cannot be approved yet.")
 _PROPOSALS: Final = ("proposal_create", "proposal_edit")
 _COLUMNS: Final = (
-    "id, resource_type, resource_id, team_id, kind, made_from, version, restored_from, status, created_by, "
-    "created_at, decided_by, decided_at, note, config"
+    "id, resource_type, resource_id, team_id, team_created_at, kind, made_from, version, restored_from, status, "
+    "created_by, created_at, decided_by, decided_at, note, config"
 )
 _INSERT: Final = (
     'INSERT INTO "LiteLLM_AgentRevision" (id, resource_id, kind, made_from, team_id, team_created_at, status, '
@@ -71,6 +89,8 @@ _CLOSE: Final = (
     "decided_at = GREATEST(clock_timestamp(), created_at) WHERE id = $1 AND status = 'proposed' "
     f"RETURNING {_COLUMNS}"
 )
+# A save goes on when its caller stops waiting, so something has to keep it alive until it is done.
+_APPROVING: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: each task removes itself
 _VERSION_OF: Final = 'SELECT version FROM "LiteLLM_AgentsTable" WHERE agent_id = $1'
 
 
@@ -140,10 +160,14 @@ class Decision(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class Actor:
-    """Who reads or closes a change. An admin sees every change, anyone else their own proposals."""
+    """Who reads or closes a change. An admin sees every change, anyone else their own proposals.
+
+    Someone who can only view is offered no action.
+    """
 
     user_id: str
     admin: bool
+    view_only: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -177,6 +201,7 @@ class AgentChangeDetail(AgentChangeSummary):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _Change(AgentChangeSummary):
+    team_created_at: AwareDatetime | None
     note: str | None = field(repr=False)
     config: str | None = field(repr=False)
 
@@ -224,6 +249,8 @@ async def _store(
         live: Final = await hold_live(tx, agent_id)
         if live is None or live.version != base.version:
             return _stale(None if live is None else live.version)
+    # A save writes an empty object for no settings, so the proposal holds what will be read back.
+    stored: Final = replace(candidate, litellm_params=candidate.litellm_params or {})
     rows: Final = await tx.query_raw(
         _INSERT,
         str(uuid.uuid4()),
@@ -233,7 +260,7 @@ async def _store(
         team.team_id,
         team.created_at.isoformat(),
         actor.user_id,
-        seal(candidate),
+        seal(stored),
     )
     return await _detail(tx, actor, _CHANGE.validate_python(next(iter(rows))))
 
@@ -315,7 +342,7 @@ def _config(actor: Actor, snapshot: AgentSnapshot | None, compared: _Comparison 
 
 
 def _actions(change: _Change, actor: Actor, *, deployable: bool) -> tuple[Literal["deploy", "reject", "withdraw"], ...]:
-    if change.status != "proposed":
+    if change.status != "proposed" or actor.view_only:
         return ()
     if change.created_by == actor.user_id:
         return ("withdraw",)
@@ -386,10 +413,92 @@ async def withdraw(client: PrismaClient, actor: Actor, proposal_id: str) -> Agen
     return await _close(client, actor, proposal_id, "withdrawn", None)
 
 
+@dataclass(frozen=True, slots=True)
+class _Proposal:
+    change: _Change
+    team: TeamIdentity
+    candidate: AgentSnapshot = field(repr=False)
+
+
+async def _proposal_of(tx: PrismaTransaction, actor: Actor, proposal_id: str) -> _Proposal | Refused:
+    pending: Final = _decidable(await _find(tx, proposal_id, actor), actor, withdrawing=False)
+    if isinstance(pending, Refused):
+        return pending
+    if pending.kind == "proposal_create":
+        return _NEW_AGENT_LATER
+    if pending.team_id is None or pending.team_created_at is None:
+        return TEAM_CHANGED
+    if pending.config is None:
+        return Refused("unreadable_version", "Stored revision cannot be read.")
+    return _Proposal(pending, TeamIdentity(pending.team_id, pending.team_created_at), unseal(pending.config))
+
+
+def _moved_on(live: LiveAgent | None, made_from: int | None) -> Refused | None:
+    """Why a proposal made from ``made_from`` no longer applies to ``live``."""
+    version: Final = None if live is None else live.version
+    return None if version == made_from else _stale(version)
+
+
+async def _save_approved(
+    tx: PrismaTransaction, actor: Actor, proposal: _Proposal, note: str | None
+) -> tuple[AgentChangeDetail, AgentResponse] | Refused:
+    change: Final = proposal.change
+    held: Final = _decidable(await _find(tx, change.id, actor, " FOR UPDATE"), actor, withdrawing=False)
+    if isinstance(held, Refused):
+        return held
+    live: Final = await hold_live(tx, change.resource_id)
+    moved: Final = _moved_on(live, change.made_from)
+    if moved is not None or live is None:
+        return moved or _stale(None)
+    approval: Final = Approval(change.id, note)
+    saved: Final = await save_reviewed(tx, change.resource_id, live, proposal.candidate, actor.user_id, approval)
+    if isinstance(saved, Refused):
+        return saved
+    await forget_when_committed(saved)
+    deployed: Final = await _find(tx, change.id, actor)
+    return NOT_FOUND if deployed is None else (await _detail(tx, actor, deployed), saved)
+
+
+async def _approve(
+    client: PrismaClient, actor: Actor, proposal_id: str, note: str | None
+) -> AgentChangeDetail | Refused:
+    proposal: Final = await transaction(client, lambda tx: _proposal_of(tx, actor, proposal_id))
+    if isinstance(proposal, Refused):
+        return proposal
+    change: Final = proposal.change
+    # Commits whatever is answered, as reading the agent for a proposal does.
+    live: Final = await transaction(client, lambda tx: hold_live(tx, change.resource_id))
+    if isinstance(live, Refused):
+        return live
+    moved: Final = _moved_on(live, change.made_from)
+    if moved is not None or live is None:
+        return moved or _stale(None)
+    refused: Final = await refused_address(live.snapshot, proposal.candidate)
+    if refused is not None:
+        # The reviewer did not write the configuration, so a problem in it is not a mistake in their request.
+        return replace(refused, code="review_required") if refused.code == "invalid_field" else refused
+    # Last, so that only moments pass between this check and the save.
+    lost: Final = await access_at_review(client, proposal.team, change.created_by, change.resource_id)
+    if lost is not None:
+        return lost
+    async with announced_when_committed():
+        outcome: Final = await transaction(client, lambda tx: _save_approved(tx, actor, proposal, note))
+        if not isinstance(outcome, Refused):
+            # Before anything is awaited, so that a later save is not served first and then overwritten by this one.
+            announce(outcome[1])
+    return outcome if isinstance(outcome, Refused) else outcome[0]
+
+
 async def decide(
     client: PrismaClient, actor: Actor, proposal_id: str, decision: Decision
 ) -> AgentChangeDetail | Refused:
-    """Reject a proposal with the reviewer's reason. Approving one is refused, and nothing is read or written."""
-    if decision.deploy:
-        return _APPROVAL_LATER
-    return await _close(client, actor, proposal_id, "rejected", decision.note)
+    """Reject a proposal, or save exactly the configuration it holds if the agent is still the one it was made from.
+
+    Never raises for a refusal. An approval that has started finishes even if the caller stops waiting.
+    """
+    if not decision.deploy:
+        return await _close(client, actor, proposal_id, "rejected", decision.note)
+    approving: Final = asyncio.create_task(_approve(client, actor, proposal_id, decision.note))
+    _APPROVING.add(approving)
+    approving.add_done_callback(_APPROVING.discard)
+    return await asyncio.shield(approving)

@@ -93,6 +93,17 @@ def _code(response: httpx.Response) -> str:
     return "not_found" if detail == "Not Found" else string_value(object_value(detail)["code"])
 
 
+def _unreadable(world: World, query: str, *args: object) -> None:
+    changed: Final = world.execute(
+        f"UPDATE \"LiteLLM_AgentRevision\" SET config='v1:acr-gcm:unreadable' WHERE {query}", *args
+    )
+    assert changed == 1
+
+
+def _admin_save(world: World, **fields: JsonValue) -> None:
+    world.admin("PATCH", f"/v1/agents/{world.agent}", fields)
+
+
 def _sized(world: World, create: bool, size: int) -> dict[str, JsonValue]:
     def change(description: str) -> dict[str, JsonValue]:
         return (
@@ -257,9 +268,14 @@ def _propose(world: World, case: Case) -> Seen:
     return Seen(before, response)
 
 
-def _losing_the_database(world: World, call: Callable[[], httpx.Response]) -> httpx.Response:
-    """The database drops the request's connection while it waits to read the agent."""
-    world.fleet.relay.arm(StatementFault((TRANSACTION, b'"LiteLLM_AgentsTable" WHERE agent_id'), hold=True))
+AGENT_READ: Final = (TRANSACTION, b'"LiteLLM_AgentsTable" WHERE agent_id')
+
+
+def _losing_the_database(
+    world: World, call: Callable[[], httpx.Response], steps: tuple[bytes, ...] = AGENT_READ
+) -> httpx.Response:
+    """The database drops the request's connection while it waits to send the last of ``steps``."""
+    world.fleet.relay.arm(StatementFault(steps, hold=True))
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending: Final = pool.submit(call)
         try:
@@ -297,6 +313,7 @@ def _state_of_proposal(world: World, state: str) -> str:
         return str(uuid.uuid4())
     proposal: Final = string_value(world.propose("owner", {"agent_card_params": {"description": "proposed"}})["id"])
     action: Final[Mapping[str, tuple[str, str, dict[str, JsonValue]]]] = {
+        "deployed": ("reviewer", "decide", {"deploy": True}),
         "rejected": ("reviewer", "decide", {"deploy": False, "note": "Please revise"}),
         "withdrawn": ("owner", "withdraw", {}),
     }
@@ -304,14 +321,6 @@ def _state_of_proposal(world: World, state: str) -> str:
         actor, verb, body = action[state]
         moved: Final = world.send(actor, "POST", f"{ROOT}/{proposal}/{verb}", body)
         assert moved.status_code == 200, moved.text
-    elif state == "deployed":
-        # No request can approve a proposal yet, so the row is moved to where an approval would leave it.
-        assert world.execute(
-            "UPDATE \"LiteLLM_AgentRevision\" SET status='deployed', version=4, decided_by=%s, decided_at=NOW() "
-            "WHERE id=%s",
-            world.people["reviewer"].user_id,
-            proposal,
-        )
     return proposal
 
 
@@ -361,14 +370,90 @@ def _withdraw(world: World, case: Case) -> Seen:
 
 
 def _decide(world: World, case: Case) -> Seen:
-    codepoints: Final = case.fixture.get("note_codepoints")
-    note: Final = "\U00010348" * codepoints if isinstance(codepoints, int) else "Please revise"
-    proposal: Final = _state_of_proposal(world, case.text("state") or "proposed")
-    sender, headers = _identity(world, case) if case.text("caller") else (case.text("actor") or "reviewer", {})
+    deploy: Final = case.operation == "deploy"
+    variation, codepoints = case.text("variation"), case.fixture.get("note_codepoints")
+    actor: Final = case.text("actor") or "reviewer"
+    note: Final = (
+        "\U00010348" * codepoints
+        if isinstance(codepoints, int)
+        else "Reviewed and approved"
+        if variation == "note_saved"
+        else None
+        if deploy
+        else "Please revise"
+    )
+    url: Final = world.fleet.peer.url + "/moved"
+    if variation == "legacy_v0":
+        _make_legacy(world)
+    destination: Final = variation in ("changed_policy", "denied_destination")
+    proposal: Final = (
+        string_value(
+            world.propose(
+                "owner",
+                {"agent_card_params": {"url": url} if destination else {"description": "proposed"}},
+                made_from=0 if variation == "legacy_v0" else 3,
+            )["id"]
+        )
+        if variation
+        else _state_of_proposal(world, case.text("state") or "proposed")
+    )
+    body: Final[dict[str, JsonValue]] = {"deploy": deploy, **({} if note is None else {"note": note})}
+
+    sender, headers = _identity(world, case) if case.text("caller") else (actor, {})
+
+    def call(site: Site = "on") -> httpx.Response:
+        return world.send(sender, "POST", f"{ROOT}/{proposal}/decide", body, site, headers=headers)
+
+    site: Site = "on"  # rebind-ok: cases replace it
+    fault: AbstractContextManager[object] = nullcontext()  # rebind-ok: cases replace it
+    match variation:
+        case None | "note_saved" | "legacy_v0":
+            pass
+        case "v4" | "unrelated_admin_change":
+            _admin_save(world, **({"rpm_limit": 7} if variation == "v4" else {"tpm_limit": 9}))
+        case "missing_live":
+            world.admin("DELETE", f"/v1/agents/{world.agent}")
+        case "unreadable":
+            _unreadable(world, "id=%s", proposal)
+        case "changed_policy" | "denied_destination":
+            site = "strict"
+        case "lock_timeout":
+            fault = world.locked('SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=%s FOR UPDATE', world.agent)
+        case "db_unavailable" | "proposal_io":
+            pass
+        case "postimage_mismatch":
+            fault = world.rewritten_card()
+        case "after_commit_error":
+            fault = world.failing_cache_deletes()
+        case "lost_membership":
+            world.execute("UPDATE \"LiteLLM_TeamTable\" SET members_with_roles='[]' WHERE team_id=%s", world.team)
+        case "lost_reach":
+            _direct_agents(world, "unrelated")
+        case "team_deleted":
+            world.admin("POST", "/team/delete", {"team_ids": [world.team]})
+        case "already_withdrawn":
+            assert world.send("owner", "POST", f"{ROOT}/{proposal}/withdraw", {}).status_code == 200
+        case _:
+            raise AssertionError(f"Unknown decision variation {variation}")
+    lost: Final[Mapping[str | None, tuple[bytes, ...]]] = {
+        "db_unavailable": (TRANSACTION,),
+        "proposal_io": (TRANSACTION, b'"LiteLLM_AgentRevision"'),
+    }
     before: Final = world.state()
-    path: Final = f"{ROOT}/{proposal}/decide"
-    body: Final[dict[str, JsonValue]] = {"deploy": False, "note": note}
-    return Seen(before, world.send(sender, "POST", path, body, headers=headers), note)
+    if variation in lost:
+        return Seen(before, _losing_the_database(world, lambda: call(site), lost[variation]), note)
+    with fault:
+        response: Final = call(site)
+    if variation == "after_commit_error":
+        _assert_refreshed(world)
+    return Seen(before, response, note)
+
+
+def _assert_refreshed(world: World) -> None:
+    """The card a caller gets comes from the proxy's memory, so this fails until that holds the saved agent."""
+    card_path: Final = f"/a2a/{world.agent}/.well-known/agent-card.json"
+    served: Final = JSON_OBJECT.validate_json(world.send("owner", "GET", card_path).content)
+    assert served["description"] == object_value(world.live()["agent_card_params"])["description"]
 
 
 def _gated(world: World, case: Case) -> Seen:
@@ -385,6 +470,7 @@ def _gated(world: World, case: Case) -> Seen:
         "propose_edit": (ROOT, {"resource_type": "agent", "team_id": world.team, **edit}),
         "propose_create": (ROOT, {"resource_type": "agent", "team_id": world.team, **create}),
         "withdraw": (f"{ROOT}/{proposal}/withdraw", {}),
+        "deploy": (f"{ROOT}/{proposal}/decide", {"deploy": True}),
         "reject": (f"{ROOT}/{proposal}/decide", {"deploy": False, "note": "Please revise"}),
     }
     before: Final = world.state()
@@ -413,8 +499,16 @@ def _effect(world: World, case: Case, seen: Seen) -> str:
     agents, revisions, teams, permissions, groups = (
         delta(seen.before, after, table) for table in ("agents", "revisions", "teams", "permissions", "groups")
     )
-    assert (agents.shape, teams.shape, permissions.shape, groups.shape) == ((0, 0, 0),) * 4, seen.response.text
+    access: Final = (teams.shape, permissions.shape, groups.shape)
+    untouched: Final = ((0, 0, 0),) * 3
+    body: Final = _fields(seen.response)
     assert revisions.removed == ()
+    match agents.shape, revisions.shape:
+        case (0, 0, 1), ((0, 0, 1) | (1, 0, 1)) if access == untouched:
+            return _deployed(world, seen, agents.changed[0], revisions.changed[0], after, body)
+        case _:
+            pass
+    assert agents.shape == (0, 0, 0) and access == untouched, seen.response.text
     if revisions.changed:
         assert revisions.added == () and len(revisions.changed) == 1
         return _closed(world, seen, *revisions.changed[0])
@@ -425,11 +519,27 @@ def _effect(world: World, case: Case, seen: Seen) -> str:
             assert (recorded["kind"], recorded["version"], recorded["resource_id"]) == ("baseline", 0, world.agent)
     if case.operation in ("get", "withdraw"):
         assert revisions.added == ()
-        return f"read_{_fields(seen.response)['status']}" if seen.response.is_success else "none"
-    if not proposals:
+        return f"read_{body['status']}" if seen.response.is_success else "none"
+    if not proposals or case.operation in ("deploy", "reject"):
+        assert case.operation in ("deploy", "reject") or not proposals
         return "none"
     (proposal,) = proposals
-    return _proposed(world, case, proposal, _fields(seen.response))
+    return _proposed(world, case, proposal, body)
+
+
+def _assert_matches_live(world: World, revision: Row, live: Row) -> None:
+    config: Final = world.config(revision)
+    for column in (
+        "agent_name",
+        "agent_card_params",
+        "litellm_params",
+        "static_headers",
+        "enabled",
+        "execution_mode",
+        "rpm_limit",
+        "tpm_limit",
+    ):
+        assert (config[column] or None) == (live[column] or None), column
 
 
 def _closed(world: World, seen: Seen, old: Row, new: Row) -> str:
@@ -441,6 +551,43 @@ def _closed(world: World, seen: Seen, old: Row, new: Row) -> str:
     assert new["note"] == seen.note
     assert _fields(seen.response)["status"] == status
     return status
+
+
+def _assert_promoted(world: World, seen: Seen, old: Row, new: Row, version: int) -> None:
+    assert old["status"] == "proposed" and new["status"] == "deployed"
+    assert differing(old, new) <= {"status", "version", "decided_by", "decided_at", "note"}
+    assert (new["version"], new["decided_by"], new["note"]) == (
+        version,
+        world.people["reviewer"].user_id,
+        seen.note,
+    )
+
+
+def _deployed(
+    world: World, seen: Seen, agent: tuple[Row, Row], promoted: tuple[Row, Row], after: State, body: Row
+) -> str:
+    (old, new), version = agent, agent[1]["version"]
+    assert isinstance(version, int) and version == body["version"]
+    _assert_promoted(world, seen, *promoted, version)
+    _assert_matches_live(world, promoted[1], new)
+    assert differing(old, new) <= {"version", "agent_card_params", "litellm_params", "updated_at", "updated_by"} | {
+        "static_headers"
+    }
+    assert object_value(new["agent_card_params"])["description"] == "proposed"
+    assert object_value(world.config(promoted[1])["litellm_params"])["api_key"] == world.marker
+    _assert_baseline(world, old, after)
+    return f"deploy{version}"
+
+
+def _assert_baseline(world: World, old: Row, after: State) -> None:
+    """An agent saved before versions existed has version 0 recorded as what it was."""
+    baselines: Final = tuple(
+        row for row in after["revisions"].values() if row["kind"] == "baseline" and row["resource_id"] == world.agent
+    )
+    if old["version"] == 0:
+        (baseline,) = baselines
+        assert baseline["version"] == 0
+        _assert_matches_live(world, baseline, old)
 
 
 def _fields(response: httpx.Response) -> Mapping[str, JsonValue]:
@@ -480,6 +627,7 @@ OPERATIONS: Final[Mapping[str, Callable[[World, Case], Seen]]] = {
     "propose_edit": _propose,
     "get": _read_one,
     "withdraw": _withdraw,
+    "deploy": _decide,
     "reject": _decide,
 }
 

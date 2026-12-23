@@ -71,7 +71,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     with_persistent_reasoning_requirements,
     without_persistent_reasoning_items,
 )
-from litellm.litellm_core_utils.tool_fields import qualified_member_name
+from litellm.litellm_core_utils.tool_fields import drop_policy, qualified_member_name
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
@@ -999,14 +999,44 @@ def requests_background_run(params: Mapping[str, object]) -> bool:
     )
 
 
+_BACKGROUND_RUN_FIELDS: Final = frozenset({"background", "background_options"})
+_BACKGROUND_OPTIONS_FIELD: Final = frozenset({"background_options"})
+
+
+def _without_fields(
+    optional_params: Mapping[str, object], fields: frozenset[str]
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    kept: Final = {key: value for key, value in optional_params.items() if key not in fields}
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    if extra_body is None or fields.isdisjoint(extra_body):
+        return kept
+    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key not in fields}}
+
+
 def without_background(
     optional_params: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    kept: Final = {key: value for key, value in optional_params.items() if key != "background"}
-    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
-    if extra_body is None or "background" not in extra_body:
-        return kept
-    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key != "background"}}
+    return _without_fields(optional_params, _BACKGROUND_RUN_FIELDS)
+
+
+def without_dropped_background_for_responses(params: Mapping[str, object]) -> Mapping[str, object]:
+    if not drop_policy(params).drops("background"):
+        return params
+    return _without_fields(
+        params, _BACKGROUND_RUN_FIELDS if requests_background_run(params) else _BACKGROUND_OPTIONS_FIELD
+    )
+
+
+def without_dropped_background_for_chat(params: Mapping[str, object]) -> Mapping[str, object]:
+    if not drop_policy(params).drops("background"):
+        return params
+    return without_background(params)
+
+
+_DROP_BACKGROUND_HINT: Final = (
+    "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
+    "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+)
 
 
 def unretrievable_background_run(
@@ -1022,9 +1052,22 @@ def unretrievable_background_run(
         llm_provider=custom_llm_provider,
         message=(
             f"LiteLLM does not support parameters: ['background'], for model={model} outside the Responses API. "
-            f"{outcome} that only the Responses API can retrieve. "
-            "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
-            "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
+            f"{outcome} that only the Responses API can retrieve. {_DROP_BACKGROUND_HINT}"
+        ),
+    )
+
+
+def reject_background_on_messages(model: str, params: Mapping[str, object]) -> None:
+    if not requests_background_run(params) or drop_policy(params).drops("background"):
+        return
+    provider_hint: Final = params.get("custom_llm_provider")
+    raise litellm.UnsupportedParamsError(
+        model=model,
+        llm_provider=provider_hint if isinstance(provider_hint, str) else litellm.get_llm_provider(model=model)[1],
+        message=(
+            f"/v1/messages does not support parameters: ['background'], for model={model}. "
+            "A background run answers with a response id the Anthropic Messages API has no way to retrieve. "
+            f"{_DROP_BACKGROUND_HINT}"
         ),
     )
 
