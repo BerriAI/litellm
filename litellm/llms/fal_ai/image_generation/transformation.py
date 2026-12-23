@@ -93,7 +93,7 @@ class FalAIBaseConfig(BaseImageGenerationConfig):
             return join_api_base(base_url, self._endpoint_for_model(model))
         if urlsplit(base_url).path.strip("/"):
             return base_url.rstrip("/")
-        return join_api_base(base_url, encode_url_path_segments(model.strip("/"), field_name="model"))
+        return join_api_base(base_url, encode_url_path_segments(model, field_name="model"))
 
     def _endpoint_for_model(self, model: str) -> str:
         path: Final = encode_url_path_segments(model.strip("/"), field_name="model")

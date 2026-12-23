@@ -174,6 +174,17 @@ def test_fal_ai_model_without_its_own_config_keeps_an_api_base_that_already_carr
     )
 
 
+@pytest.mark.parametrize("model", ["speridlabs/iris360-dev/", "/speridlabs/iris360-dev", "speridlabs//iris360-dev"])
+def test_fal_ai_model_without_its_own_config_rejects_a_name_padded_with_slashes(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FAL_AI_API_BASE", raising=False)
+    config: Final = get_fal_ai_image_generation_config(model)
+
+    with pytest.raises(ValueError, match="model is required"):
+        config.get_complete_url(api_base=None, api_key=None, model=model, optional_params={}, litellm_params={})
+
+
 @pytest.fixture(autouse=True)
 def _vcr_outcome_gate(request, vcr):
     install_live_call_probe(request, vcr)
