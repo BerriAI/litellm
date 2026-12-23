@@ -1,13 +1,19 @@
 //! The `image` kind, a port of `default_image_cost_calculator` (`litellm/cost/shared/image_pricing.py`), the rule
 //! image providers without a calculator of their own share. A row bills the first unit price it lists: per input
 //! image, per output image, or per input pixel of the requested size. A row with none of them does not price, so
-//! the next candidate is tried. The per-provider calculators under `litellm/cost/image/providers/` and the
-//! quality and size keyed row names are the caller's candidate order and are not ported
+//! the next candidate is tried
+//!
+//! The providers under `litellm/cost/image/providers/` that bill each returned image have their rule here too.
+//! AI/ML, CometAPI, and Recraft bill the row's output image price for every image the response holds, and a row
+//! without that price is free. DashScope bills the same and adds the row's input image price for each input image
+//! the provider billed, and a row without an output image price does not price. The providers that bill image
+//! tokens, a resolution tier, or a reported cost are not ported, and the quality and size keyed row names are the
+//! caller's candidate order
 
 use crate::metered::{self, Billed, Charge};
 use crate::price::{InputUnit, Meter, OutputUnit};
 use crate::priced::Quantity;
-use crate::query::{Header, Kind};
+use crate::query::{Header, Kind, Provider};
 use crate::receipt::PriceOutcome;
 use crate::row::RowSource;
 
@@ -28,6 +34,34 @@ pub struct ImageQuery {
     /// The requested size in pixels, `1024x1024` when the request names none
     #[cfg_attr(feature = "serde", serde(default))]
     pub size: Option<PixelSize>,
+    /// How many images the response holds
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub returned_images: u64,
+    /// `billable_input_image_count` of the response's hidden params
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub billable_input_images: u64,
+}
+
+/// Which rule a provider's calculator applies
+enum Rule {
+    FirstListedUnit,
+    ReturnedImages,
+    ReturnedAndInputImages,
+}
+
+fn rule(header: &Header) -> Rule {
+    match header
+        .candidates
+        .first()
+        .map(|candidate| &candidate.provider)
+    {
+        Some(Provider::Other(name)) => match name.as_str() {
+            "aiml" | "cometapi" | "recraft" => Rule::ReturnedImages,
+            "dashscope" => Rule::ReturnedAndInputImages,
+            _ => Rule::FirstListedUnit,
+        },
+        _ => Rule::FirstListedUnit,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +77,23 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
         height: DEFAULT_SIDE,
         width: DEFAULT_SIDE,
     });
+    let rule = rule(&query.header);
     metered::price(source, &query.header, Kind::Image, |_, quote| {
+        let returned = Charge::completion(OUTPUT_IMAGE, Quantity::Count(query.returned_images));
+        let lists_output = quote.rate(&OUTPUT_IMAGE).is_some();
+        match rule {
+            Rule::FirstListedUnit => {}
+            Rule::ReturnedImages => {
+                return Billed::Charges(lists_output.then_some(returned).into_iter().collect());
+            }
+            Rule::ReturnedAndInputImages if !lists_output => return Billed::NextCandidate,
+            Rule::ReturnedAndInputImages => {
+                let inputs = quote.rate(&INPUT_IMAGE).is_some().then(|| {
+                    Charge::prompt(INPUT_IMAGE, Quantity::Count(query.billable_input_images))
+                });
+                return Billed::Charges(std::iter::once(returned).chain(inputs).collect());
+            }
+        }
         let charge = if quote.rate(&INPUT_IMAGE).is_some() {
             Charge::prompt(INPUT_IMAGE, Quantity::Count(images))
         } else if quote.rate(&OUTPUT_IMAGE).is_some() {
@@ -82,7 +132,50 @@ mod tests {
             ]),
             images,
             size: size.map(|(height, width)| PixelSize { height, width }),
+            returned_images: 0,
+            billable_input_images: 0,
         }
+    }
+
+    fn returned(provider: &str, returned_images: u64, billable_input_images: u64) -> ImageQuery {
+        ImageQuery {
+            header: header(vec![
+                candidate(Provider::Other(provider.into()), "unlisted"),
+                candidate(Provider::Other(provider.into()), "flux"),
+            ]),
+            images: Some(9),
+            size: None,
+            returned_images,
+            billable_input_images,
+        }
+    }
+
+    #[rstest]
+    #[case::aiml_bills_each_returned_image(&[(OUTPUT_IMAGE, 0.5)], returned("aiml", 3, 0), Some(1.5))]
+    #[case::recraft_ignores_the_input_image_price(
+        &[(INPUT_IMAGE, 4.0), (OUTPUT_IMAGE, 0.5)],
+        returned("recraft", 2, 5),
+        Some(1.0)
+    )]
+    #[case::cometapi_without_an_output_price_is_free(&[(INPUT_IMAGE, 4.0)], returned("cometapi", 2, 0), Some(0.0))]
+    #[case::dashscope_adds_billed_input_images(
+        &[(INPUT_IMAGE, 0.25), (OUTPUT_IMAGE, 0.5)],
+        returned("dashscope", 2, 3),
+        Some(1.75)
+    )]
+    #[case::dashscope_without_an_input_price(&[(OUTPUT_IMAGE, 0.5)], returned("dashscope", 2, 3), Some(1.0))]
+    #[case::dashscope_without_an_output_price_does_not_price(&[(INPUT_IMAGE, 0.25)], returned("dashscope", 2, 3), None)]
+    fn a_provider_that_bills_returned_images_reads_the_output_image_price(
+        #[case] rates: &[(Meter, f64)],
+        #[case] query: ImageQuery,
+        #[case] expected: Option<f64>,
+    ) {
+        let source = TestSource::with_row("flux", unit_row(rates));
+        let total = match price(&source, &query) {
+            crate::receipt::PriceOutcome::Priced(receipt) => Some(receipt.total),
+            crate::receipt::PriceOutcome::Unpriced(_) => None,
+        };
+        assert_eq!(total, expected);
     }
 
     #[rstest]

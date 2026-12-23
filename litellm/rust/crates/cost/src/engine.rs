@@ -156,6 +156,8 @@ mod parity {
             "image" => PriceQuery::Image(Box::new(ImageQuery {
                 header,
                 images: case["n"].as_u64(),
+                returned_images: case["returned_images"].as_u64().unwrap_or(0),
+                billable_input_images: case["billable_input_images"].as_u64().unwrap_or(0),
                 size: case["size"].as_str().map(|size| {
                     let (height, width) = size.split_once('x').unwrap();
                     PixelSize {
@@ -392,6 +394,15 @@ mod parity {
     )]
     #[case::assistant_tools_every_add_on("assistant_tools", "every_add_on")]
     #[case::assistant_tools_another_provider("assistant_tools", "another_provider")]
+    #[case::image_aiml_returned_images("image", "aiml_returned_images")]
+    #[case::image_aiml_no_images("image", "aiml_no_images")]
+    #[case::image_recraft_returned_images("image", "recraft_returned_images")]
+    #[case::image_dashscope_returned_images("image", "dashscope_returned_images")]
+    #[case::image_dashscope_input_images_without_a_price(
+        "image",
+        "dashscope_input_images_without_a_price"
+    )]
+    #[case::image_dashscope_billed_input_images("image", "dashscope_billed_input_images")]
     #[case::session_closed_live_voice_session("session", "closed_live_voice_session")]
     #[case::session_reported_seconds_of_an_open_session(
         "session",

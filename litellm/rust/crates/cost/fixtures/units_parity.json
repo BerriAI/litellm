@@ -2175,6 +2175,131 @@
    "expected": {
     "total": 0.0
    }
+  },
+  {
+   "kind": "image",
+   "name": "aiml_returned_images",
+   "row_key": "aiml/dall-e-3",
+   "row": {
+    "litellm_provider": "aiml",
+    "metadata": {
+     "notes": "DALL-E 3 via AI/ML API - High-quality text-to-image generation"
+    },
+    "mode": "image_generation",
+    "output_cost_per_image": 0.052,
+    "source": "https://docs.aimlapi.com/",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ]
+   },
+   "provider": "aiml",
+   "returned_images": 3,
+   "billable_input_images": 0,
+   "expected": {
+    "total": 0.156
+   }
+  },
+  {
+   "kind": "image",
+   "name": "aiml_no_images",
+   "row_key": "aiml/dall-e-3",
+   "row": {
+    "litellm_provider": "aiml",
+    "metadata": {
+     "notes": "DALL-E 3 via AI/ML API - High-quality text-to-image generation"
+    },
+    "mode": "image_generation",
+    "output_cost_per_image": 0.052,
+    "source": "https://docs.aimlapi.com/",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ]
+   },
+   "provider": "aiml",
+   "returned_images": 0,
+   "billable_input_images": 0,
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "image",
+   "name": "recraft_returned_images",
+   "row_key": "recraft/recraftv3",
+   "row": {
+    "litellm_provider": "recraft",
+    "mode": "image_generation",
+    "output_cost_per_image": 0.04,
+    "source": "https://www.recraft.ai/docs#pricing",
+    "supported_endpoints": [
+     "/v1/images/generations"
+    ]
+   },
+   "provider": "recraft",
+   "returned_images": 2,
+   "billable_input_images": 0,
+   "expected": {
+    "total": 0.08
+   }
+  },
+  {
+   "kind": "image",
+   "name": "dashscope_returned_images",
+   "row_key": "dashscope/qwen-image-2.0",
+   "row": {
+    "litellm_provider": "dashscope",
+    "mode": "image_generation",
+    "output_cost_per_image": 0.035,
+    "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ]
+   },
+   "provider": "dashscope",
+   "returned_images": 4,
+   "billable_input_images": 0,
+   "expected": {
+    "total": 0.14
+   }
+  },
+  {
+   "kind": "image",
+   "name": "dashscope_input_images_without_a_price",
+   "row_key": "dashscope/qwen-image-2.0",
+   "row": {
+    "litellm_provider": "dashscope",
+    "mode": "image_generation",
+    "output_cost_per_image": 0.035,
+    "source": "https://www.alibabacloud.com/help/en/model-studio/model-pricing",
+    "supported_endpoints": [
+     "/v1/images/generations",
+     "/v1/images/edits"
+    ]
+   },
+   "provider": "dashscope",
+   "returned_images": 2,
+   "billable_input_images": 3,
+   "expected": {
+    "total": 0.07
+   }
+  },
+  {
+   "kind": "image",
+   "name": "dashscope_billed_input_images",
+   "row_key": "capture/dashscope-edit",
+   "row": {
+    "litellm_provider": "dashscope",
+    "mode": "image_generation",
+    "output_cost_per_image": 0.035,
+    "input_cost_per_image": 0.011
+   },
+   "provider": "dashscope",
+   "returned_images": 2,
+   "billable_input_images": 3,
+   "expected": {
+    "total": 0.10300000000000001
+   }
   }
  ]
 }
