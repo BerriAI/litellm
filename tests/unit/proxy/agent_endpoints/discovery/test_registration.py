@@ -219,6 +219,17 @@ def test_model_without_a_provider_proves_nothing_because_litellm_calls_the_card_
     assert match(AWS, ARN.replace("Billing", "Sales"), {"Support": target}) == NOT_REGISTERED
 
 
+@pytest.mark.parametrize("host", ["xn--zz--.com", "xn--.com"])
+def test_an_address_that_cannot_be_decoded_leaves_only_its_own_agent_unresolved(host: str) -> None:
+    params: Final = {"model": "azure_ai/agents/Billing", "custom_llm_provider": "azure_ai"}
+    agents: Final = {
+        "Broken": {**params, "api_base": f"https://{host}"},
+        "Support": {**params, "model": "azure_ai/agents/Support", "api_base": FOUNDRY_URL},
+    }
+    assert match(FOUNDRY, FOUNDRY.scope + "/Billing", agents) == unresolved("Broken")
+    assert match(FOUNDRY, FOUNDRY.scope + "/Support", agents) == registered("Support")
+
+
 def test_registered_foundry_agent_does_not_hide_its_neighbors() -> None:
     target: Final = {"model": "agents/Billing", "custom_llm_provider": "azure_ai", "api_base": FOUNDRY_URL}
     assert match(FOUNDRY, FOUNDRY.scope + "/Refunds", {"Billing": target}) == NOT_REGISTERED
