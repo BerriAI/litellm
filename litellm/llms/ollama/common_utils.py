@@ -146,20 +146,13 @@ class OllamaModelInfo(BaseLLMModelInfo):
         import litellm
         from litellm.secret_managers.main import get_secret_str
 
-        return (
-            api_key
-            or litellm.ollama_key
-            or os.environ.get("OLLAMA_API_KEY")
-            or litellm.api_key
-            or get_secret_str("OLLAMA_API_KEY")
-        )
+        return api_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key or get_secret_str("OLLAMA_API_KEY")
 
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str:
         from litellm.secret_managers.main import get_secret_str
 
-        # env var OLLAMA_API_BASE or default
-        return api_base or get_secret_str("OLLAMA_API_BASE") or "http://localhost:11434"
+        return api_base or litellm.api_base or get_secret_str("OLLAMA_API_BASE") or "http://localhost:11434"
 
     @classmethod
     def get_server_api_base(cls, api_base: str | None = None) -> str:
@@ -298,10 +291,11 @@ class OllamaModelInfo(BaseLLMModelInfo):
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         from litellm import module_level_client
 
+        ollama_chat_key: Final = litellm.ollama_key if model.startswith("ollama_chat/") else None
         model = self._strip_ollama_model_prefix(model)
         passed_api_base: Final = api_base
         api_base = self.get_server_api_base(api_base)
-        api_key = self.get_api_key(api_key) if passed_api_base is None or api_key else None
+        api_key = self.get_api_key(api_key or ollama_chat_key) if passed_api_base is None or api_key else None
         headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
         try:
