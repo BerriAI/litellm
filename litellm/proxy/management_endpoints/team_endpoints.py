@@ -3619,31 +3619,31 @@ async def _process_team_members(
     no_budget_of_their_own: Final = (
         data.max_budget_in_team is None and member_allowed_models is None and data.budget_duration is None
     )
-    if (
+    shares_a_budget: Final = (
         no_budget_of_their_own
         and 1 < len(new_members) <= MAX_MEMBERS_SHARING_A_BUDGET
         and len(new_user_ids) == len(new_members)
-    ):
-        users, memberships = await add_new_members_sharing_a_budget(
-            user_ids=new_user_ids,
-            prisma_client=prisma_client,
-            team_id=data.team_id,
-            budget_id=await resolve_member_budget_id(
-                prisma_client=prisma_client,
-                user_api_key_dict=user_api_key_dict,
-                litellm_proxy_admin_name=litellm_proxy_admin_name,
-                max_budget_in_team=None,
-                allowed_models=None,
-                budget_duration=None,
-                default_team_budget_id=default_team_budget_id,
-                tx=tx,
-            ),
-            tx=tx,
-        )
-        return list(users), list(memberships)
-
+    )
     for m in new_members:
         try:
+            if shares_a_budget:
+                users, memberships = await add_new_members_sharing_a_budget(
+                    user_ids=new_user_ids,
+                    prisma_client=prisma_client,
+                    team_id=data.team_id,
+                    budget_id=await resolve_member_budget_id(
+                        prisma_client=prisma_client,
+                        user_api_key_dict=user_api_key_dict,
+                        litellm_proxy_admin_name=litellm_proxy_admin_name,
+                        max_budget_in_team=None,
+                        allowed_models=None,
+                        budget_duration=None,
+                        default_team_budget_id=default_team_budget_id,
+                        tx=tx,
+                    ),
+                    tx=tx,
+                )
+                return list(users), list(memberships)
             updated_user, updated_tm = await add_new_member(
                 new_member=m,
                 max_budget_in_team=data.max_budget_in_team,
@@ -3656,14 +3656,14 @@ async def _process_team_members(
                 budget_duration=data.budget_duration,
                 tx=tx,
             )
+            updated_users.append(updated_user)
+            if updated_tm is not None:
+                updated_team_memberships.append(updated_tm)
         except Exception as e:
             raise HTTPException(
                 status_code=500,
                 detail={"error": f"Unable to add user - {m}, to team - {data.team_id}, for reason - {e}"},
             )
-        updated_users.append(updated_user)
-        if updated_tm is not None:
-            updated_team_memberships.append(updated_tm)
 
     return updated_users, updated_team_memberships
 

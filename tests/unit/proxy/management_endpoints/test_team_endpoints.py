@@ -1951,6 +1951,39 @@ async def test_process_team_members_multiple_members():
 
 
 @pytest.mark.asyncio
+async def test_process_team_members_reports_a_failed_shared_budget_add_like_a_single_add() -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _process_team_members
+
+    team: Final = MagicMock(spec=LiteLLM_TeamTable)
+    team.metadata = None
+    team.default_team_member_models = None
+    team.members_with_roles = []
+
+    with patch(
+        "litellm.proxy.management_endpoints.team_endpoints.add_new_members_sharing_a_budget",
+        new_callable=AsyncMock,
+        side_effect=ValueError("database is down"),
+    ):
+        with pytest.raises(HTTPException) as raised:
+            await _process_team_members(
+                data=TeamMemberAddRequest(
+                    team_id="test-team-123",
+                    member=[Member(user_id="user-1", role="user"), Member(user_id="user-2", role="user")],
+                ),
+                complete_team_data=team,
+                prisma_client=MagicMock(),
+                user_api_key_dict=UserAPIKeyAuth(),
+                litellm_proxy_admin_name="admin",
+            )
+
+    assert raised.value.status_code == 500
+    error: Final = raised.value.detail["error"]
+    assert error.startswith("Unable to add user - ")
+    assert "user-1" in error
+    assert error.endswith("to team - test-team-123, for reason - database is down")
+
+
+@pytest.mark.asyncio
 async def test_update_team_members_list_single_member():
     """
     Test _update_team_members_list with a single member
