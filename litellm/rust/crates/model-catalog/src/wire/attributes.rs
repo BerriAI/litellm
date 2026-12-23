@@ -59,6 +59,7 @@ attributes! {
     audio_transcription_config: String,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
+    bedrock_converse_supports_tool_result_status: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
@@ -350,6 +351,7 @@ provider_config! {
     BedrockProviderCostMapConfig {
         converse_reasoning_signer: String,
         converse_supports_strict_tools: bool,
+        converse_supports_tool_result_status: bool,
         cost_per_second: UnitPrice,
         guardrail_cost_per_unit: BTreeMap<String, UnitPrice>,
         invoke_takes_openai_chat_body: bool,
@@ -666,6 +668,8 @@ mod tests {
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
+    #[case::tool_result_status("bedrock_converse_supports_tool_result_status", json!(true), true)]
+    #[case::tool_result_status_not_a_flag("bedrock_converse_supports_tool_result_status", json!("yes"), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
     #[case::elevenlabs_realtime_dialogue("elevenlabs_supports_realtime_dialogue", json!(true), true)]
@@ -688,6 +692,8 @@ mod tests {
     #[case::anthropic_provider_config_model_key("anthropic_provider_config", json!({"supports_vision": true}), false)]
     #[case::bedrock_provider_config("bedrock_provider_config", json!({"converse_reasoning_signer": "oai", "output_config_effort_ceiling": "high", "supports_tool_cache_point": true, "token_count_model": {"model": "claude-x"}, "token_count_tokenizer": "kimi_k3", "use_openai_responses_path": true}), true)]
     #[case::bedrock_provider_config_empty("bedrock_provider_config", json!({}), true)]
+    #[case::bedrock_provider_config_tool_result_status("bedrock_provider_config", json!({"converse_supports_tool_result_status": false}), true)]
+    #[case::bedrock_provider_config_tool_result_status_not_a_flag("bedrock_provider_config", json!({"converse_supports_tool_result_status": "yes"}), false)]
     #[case::bedrock_provider_config_unknown_effort("bedrock_provider_config", json!({"output_config_effort_ceiling": "highest"}), false)]
     #[case::bedrock_provider_config_unknown_tokenizer("bedrock_provider_config", json!({"token_count_tokenizer": "other"}), false)]
     #[case::bedrock_provider_config_count_model_without_a_model("bedrock_provider_config", json!({"token_count_model": {"region": "us-east-1"}}), false)]
