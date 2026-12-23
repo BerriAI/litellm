@@ -511,7 +511,7 @@ class UISettingsResponse(SettingsResponse):
     """Response model for UI settings"""
 
     source: dict[str, FieldSource]
-    enable_change_requests: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
+    enable_change_requests: bool = Field(default=False, description="Whether agent change requests are turned on")
     enable_roles: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
     supports_similarity_threshold: bool = Field(
         default=False, description="Whether the active response cache supports similarity thresholds"
