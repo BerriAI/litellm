@@ -2,7 +2,7 @@ import json
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, TypeVar, cast
 from urllib.parse import urlparse
 
 from pydantic import ConfigDict, TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict, TypeIs  # noqa: TID251  # narrows untyped kwargs without copying
 
 import litellm
 from litellm._internal_context import nested_failure_spares_request_span
@@ -159,6 +159,39 @@ def _text_as_stored_on_span(span: Span, key: str, text: str) -> str:
 
     stored: Final = span.attributes.get(key) if isinstance(span, ReadableSpan) and span.attributes else None
     return stored if isinstance(stored, str) else text
+
+
+_INPUT_MESSAGE_KEYS: Final = frozenset({"role", "content", "id", "tool_calls", "tool_call_id"})
+
+
+def _is_json_object(value: object) -> TypeIs[Mapping[str, object]]:  # guard-ok: JSON keys are str
+    return isinstance(value, dict)
+
+
+def _is_json_array(value: object) -> TypeIs[Sequence[object]]:  # guard-ok: a decoded JSON array is a list
+    return isinstance(value, list)
+
+
+def _fits_in_input_messages(message: object) -> bool:
+    if not _is_json_object(message) or not message.keys() <= _INPUT_MESSAGE_KEYS:
+        return False
+    content: Final = message.get("content")
+    return (
+        content is None
+        or isinstance(content, str)
+        or (_is_json_array(content) and all(isinstance(part, dict) for part in content))
+    )
+
+
+def _messages_exported_on(span: Span | None, messages: object) -> Sequence[object] | None:
+    """*messages*, when *span* holds every field of them in ``gen_ai.input.messages``."""
+    from opentelemetry.sdk.trace import ReadableSpan
+
+    if not isinstance(span, ReadableSpan) or SpanAttributes.GEN_AI_INPUT_MESSAGES.value not in (span.attributes or {}):
+        return None
+    if not _is_json_array(messages) or not all(_fits_in_input_messages(message) for message in messages):
+        return None
+    return messages
 
 
 # Cap on credential-scoped providers held at once; each one owns an exporter thread.
@@ -1749,13 +1782,16 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         raw_span_name: Final = generation_name if generation_name else RAW_REQUEST_SPAN_NAME
 
         otel_tracer: Final[Tracer] = self.get_tracer_to_use_for_request(kwargs)
+        parent_context: Final = trace.set_span_in_context(parent_span)
         raw_span: Final = otel_tracer.start_span(
             name=raw_span_name,
             start_time=self._to_ns(start_time),
-            context=trace.set_span_in_context(parent_span),
+            context=parent_context,
         )
         raw_span.set_status(Status(StatusCode.OK))
-        self.set_raw_request_attributes(raw_span, kwargs, response_obj)
+        self.set_raw_request_attributes(
+            raw_span, kwargs, response_obj, parent_span=trace.get_current_span(parent_context)
+        )
         self._set_team_attributes_from_kwargs(raw_span, kwargs)
         raw_span.end(end_time=self._to_ns(end_time))
 
@@ -3310,7 +3346,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 transformed.append({"role": "assistant", "parts": [part]})
         return transformed
 
-    def set_raw_request_attributes(self, span: Span, kwargs: Mapping[str, object], response_obj: object):
+    def set_raw_request_attributes(
+        self, span: Span, kwargs: Mapping[str, object], response_obj: object, parent_span: Span | None = None
+    ):
         try:
             # Only set provider-specific raw payload attributes on this span.
             # The parent litellm_request span already carries the standard
@@ -3332,7 +3370,10 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             # OTEL Attributes for the RAW Request to https://docs.anthropic.com/en/api/messages
             if complete_input_dict and isinstance(complete_input_dict, dict) and logs_provider_request():
+                exported_messages: Final = _messages_exported_on(parent_span, kwargs.get("messages"))
                 for param, val in complete_input_dict.items():
+                    if exported_messages is not None and val == exported_messages:
+                        continue
                     self.safe_set_attribute(
                         span=span,
                         key=f"llm.{custom_llm_provider}.{param}",

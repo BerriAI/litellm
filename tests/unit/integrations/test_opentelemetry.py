@@ -9285,3 +9285,71 @@ async def test_otel_legacy_completion_events_describe_each_choice_of_a_chat_resu
         ),
     )
     assert logged.errors == ()
+
+
+def _exported_attributes_by_span(
+    messages: list[dict[str, object]], provider_body: dict[str, object]
+) -> dict[str, dict[str, object]]:
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    timestamp: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    OpenTelemetry(tracer_provider=provider).log_success_event(
+        {
+            "model": "gpt-4o",
+            "messages": messages,
+            "optional_params": {},
+            "litellm_params": {"custom_llm_provider": "openai"},
+            "additional_args": {"complete_input_dict": provider_body},
+            "original_response": '{"id": "r1"}',
+            "standard_logging_object": {"id": "r1", "call_type": "completion", "metadata": {}, "hidden_params": {}},
+        },
+        {"id": "r1", "model": "gpt-4o", "choices": []},
+        timestamp,
+        timestamp,
+    )
+    return {span.name: dict(span.attributes or {}) for span in exporter.get_finished_spans()}
+
+
+def test_prompt_already_on_the_request_span_is_not_repeated_on_the_raw_span() -> None:
+    messages: Final[list[dict[str, object]]] = [{"role": "user", "content": "a prompt sent unchanged"}]
+
+    spans: Final = _exported_attributes_by_span(messages, {"model": "gpt-4o", "temperature": 0, "messages": messages})
+
+    assert spans["raw_gen_ai_request"] == {
+        "llm.openai.model": "gpt-4o",
+        "llm.openai.temperature": 0,
+        "llm.openai.id": "r1",
+    }
+    assert json.loads(str(spans["litellm_request"]["gen_ai.input.messages"])) == [
+        {"role": "user", "parts": [{"type": "text", "content": "a prompt sent unchanged"}]}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("messages", "sent"),
+    [
+        pytest.param(
+            [{"role": "user", "content": "hi"}],
+            [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            id="provider body reshapes the prompt",
+        ),
+        pytest.param(
+            [{"role": "user", "content": "hi", "name": "ana"}],
+            [{"role": "user", "content": "hi", "name": "ana"}],
+            id="request span has no place for the name field",
+        ),
+        pytest.param(
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": ["plain part"]}],
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": ["plain part"]}],
+            id="request span rewrites a non-dict part",
+        ),
+    ],
+)
+def test_raw_span_keeps_provider_messages_the_request_span_does_not_hold(
+    messages: list[dict[str, object]], sent: list[dict[str, object]]
+) -> None:
+    raw: Final = _exported_attributes_by_span(messages, {"messages": sent})["raw_gen_ai_request"]
+
+    assert raw["llm.openai.messages"] == str(sent)
