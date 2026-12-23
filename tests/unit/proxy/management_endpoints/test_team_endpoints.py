@@ -20659,7 +20659,7 @@ def test_team_logging_shape_preserves_empty_and_previously_accepted_object_confi
         (["foo[bar*"], ["foo[bar*"], True),
         (["foo[bar*"], ["model-A"], False),
         (["model-A"], ["no-default-models"], True),
-        (["model-A"], ["model-B", "no-default-models"], False),
+        (["model-A"], ["no-default-models", "model-B"], False),
     ],
     ids=[
         "concrete-model-in-org-access-group",
@@ -20729,7 +20729,7 @@ async def test_check_org_team_limits_expands_org_access_groups(
                 llm_router=router,
             )
         assert exc_info.value.status_code == 400
-        assert team_models[0] in str(exc_info.value.detail)
+        assert team_models[-1] in str(exc_info.value.detail)
 
 
 @pytest.mark.asyncio
