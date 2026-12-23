@@ -62,7 +62,7 @@ describe("logFilterRouting", () => {
       const { result } = renderHook(() => useLogFilterUrlState(), { wrapper });
 
       act(() => {
-        result.current.syncUrlFilters([{ id: LOG_FILTER_IDS.MODEL, value: "gpt-4o" }]);
+        result.current.syncUrlFilters([{ id: LOG_FILTER_IDS.MODEL_ID, value: "gpt-4o" }]);
       });
       expect(onUrlUpdate).not.toHaveBeenCalled();
 
