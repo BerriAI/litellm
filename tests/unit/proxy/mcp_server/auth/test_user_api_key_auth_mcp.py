@@ -1318,6 +1318,52 @@ class TestMCPRequestHandler:
         assert (second[0], sorted(second[1] or [])) == (["server-a"], ["add"])
         assert row_read.await_count == 2, "the key row is read once per MCP operation"
 
+    async def test_a_task_started_inside_an_mcp_operation_reads_a_key_permission_row_again_in_its_later_operations(
+        self,
+    ):
+        from litellm.proxy.mcp_server.catalog import catalog_operation
+
+        key = UserAPIKeyAuth(api_key="test-key", team_id="team-1", object_permission_id="op-1")
+        team = LiteLLM_TeamTable(
+            team_id="team-1",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="op-team",
+                mcp_servers=["server-a"],
+                mcp_tool_permissions={"server-a": ["add", "sub"]},
+            ),
+        )
+        rows = [
+            LiteLLM_ObjectPermissionTable(object_permission_id="op-1", mcp_tool_permissions={"server-a": tools})
+            for tools in (["add"], ["sub"])
+        ]
+        row_read = AsyncMock(side_effect=rows)
+        manager = self._real_manager_with_toolsets({})
+        session_resumes = asyncio.Event()
+
+        @catalog_operation(lambda: manager)
+        async def call_a_tool():
+            with patch("litellm.proxy.proxy_server.prisma_client", MagicMock()):
+                return await MCPRequestHandler.get_allowed_tools_for_server("server-a", key)
+
+        async def session():
+            await session_resumes.wait()
+            return await call_a_tool(), await call_a_tool()
+
+        @catalog_operation(lambda: manager)
+        async def open_a_session():
+            return asyncio.create_task(session())
+
+        with (
+            patch("litellm.proxy.auth.auth_checks.get_team_object", AsyncMock(return_value=team)),
+            patch("litellm.proxy.auth.auth_checks.get_object_permission", row_read),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager),
+        ):
+            running = await open_a_session()
+            session_resumes.set()
+            first, second = await running
+
+        assert (first, second) == (["add"], ["sub"])
+
     async def test_org_toolset_restricts_tools_on_granted_server(self):
         """An org's toolset must act as the org tool ceiling, unioned with the
         org's direct tool permissions"""

@@ -739,26 +739,38 @@ def shares_entitlement_reads(function: Callable[_P, Awaitable[_R]]) -> Callable[
     return wrapped
 
 
-_own_permission_reads: Final[ContextVar[_EntitlementReads[LiteLLM_ObjectPermissionTable | None] | None]] = ContextVar(
+@dataclass(slots=True)
+class _OwnPermissionScope:
+    reads: _EntitlementReads[LiteLLM_ObjectPermissionTable | None] | None
+
+
+_own_permission_scope: Final[ContextVar[_OwnPermissionScope | None]] = ContextVar(
     "mcp_own_permission_reads", default=None
 )
+
+
+def _open_own_permission_reads() -> _EntitlementReads[LiteLLM_ObjectPermissionTable | None] | None:
+    scope: Final = _own_permission_scope.get()
+    return scope.reads if scope is not None else None
 
 
 @contextmanager
 def shared_own_permission_reads() -> Generator[None]:
     """Read a credential's own permission row once per MCP operation, as a row loaded at auth rides the auth object
     for the whole request. A read that finds no row is shared too, so the server and tool checks of one operation agree
-    and wait on it once."""
-    if _own_permission_reads.get() is not None:
+    and wait on it once. A task started inside the operation keeps its context, so the reads close with it."""
+    if _open_own_permission_reads() is not None:
         yield
         return
     reads: Final = _EntitlementReads[LiteLLM_ObjectPermissionTable | None]()
-    token: Final = _own_permission_reads.set(reads)
+    scope: Final = _OwnPermissionScope(reads)
+    token: Final = _own_permission_scope.set(scope)
     try:
         yield
     finally:
+        scope.reads = None
         reads.cancel_pending()
-        _own_permission_reads.reset(token)
+        _own_permission_scope.reset(token)
 
 
 class MCPRequestHandler:
@@ -3517,7 +3529,7 @@ class MCPRequestHandler:
         async def load() -> LiteLLM_ObjectPermissionTable | None:
             return await MCPRequestHandler._read_object_permission(permission_id, client, user_api_key_auth)
 
-        reads: Final = _own_permission_reads.get()
+        reads: Final = _open_own_permission_reads()
         if reads is None:
             return await load()
         return await reads.get((permission_id, bool(user_api_key_auth.requires_fresh_policy)), load)
