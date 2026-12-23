@@ -149,14 +149,26 @@ type LiteLLMParams struct {
 
 // ModelInfo represents information about a model.
 type ModelInfo struct {
-	ID           string   `json:"id"`
-	DBModel      bool     `json:"db_model"`
-	BaseModel    string   `json:"base_model,omitempty"`
-	Tier         string   `json:"tier,omitempty"`
-	Mode         string   `json:"mode"`
-	TeamID       string   `json:"team_id,omitempty"`
-	DisplayName  string   `json:"display_name,omitempty"`
-	AccessGroups []string `json:"access_groups,omitempty"`
+	ID           string            `json:"id"`
+	DBModel      bool              `json:"db_model"`
+	BaseModel    string            `json:"base_model,omitempty"`
+	Tier         string            `json:"tier,omitempty"`
+	Mode         string            `json:"mode"`
+	TeamID       string            `json:"team_id,omitempty"`
+	DisplayName  string            `json:"display_name,omitempty"`
+	AccessGroups modelAccessGroups `json:"access_groups,omitempty"`
+}
+
+type modelAccessGroups []string
+
+func (g *modelAccessGroups) UnmarshalJSON(data []byte) error {
+	var groups []string
+	if err := json.Unmarshal(data, &groups); err != nil {
+		*g = nil
+		return nil
+	}
+	*g = groups
+	return nil
 }
 
 // Key represents a LiteLLM API key.
