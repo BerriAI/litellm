@@ -5180,6 +5180,22 @@ def test_transform_request_counts_a_cache_marked_tool_search_tool_toward_the_cap
         pytest.param(
             [
                 {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Listen"},
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "AA==", "format": "wav"},
+                            "prompt_cache_breakpoint": {"mode": "explicit"},
+                        },
+                    ],
+                }
+            ],
+            id="audio_part",
+        ),
+        pytest.param(
+            [
+                {
                     "role": "assistant",
                     "content": [{"type": "text", "text": "Noted.", "prompt_cache_breakpoint": {"mode": "explicit"}}],
                 }
@@ -13439,6 +13455,34 @@ def test_claude_cache_control_cap_keeps_a_cached_tool_and_drops_the_oldest_messa
 
     assert body["tools"][0]["cache_control"] == {"type": "ephemeral"}
     assert sorted(_cached_texts(body["messages"])) == ["answer 1", "turn 2", "turn 3"]
+
+
+@pytest.mark.parametrize("content", [None, ""])
+def test_claude_keeps_the_system_hint_on_a_tool_only_turn(content: str | None) -> None:
+    hint: Final = {"type": "ephemeral"}
+    body: Final = _anthropic_body(
+        [
+            {"role": "system", "content": "Be brief", "cache_control": hint},
+            {"role": "user", "content": "Search", "cache_control": hint},
+            {
+                "role": "assistant",
+                "content": content,
+                "cache_control": hint,
+                "tool_calls": [
+                    {
+                        "id": "call_search",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{}"},
+                        "cache_control": hint,
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_search", "content": "found", "cache_control": hint},
+        ],
+        litellm_params={"drop_params": True},
+    )
+    assert body["system"] == [{"type": "text", "text": "Be brief", "cache_control": hint}]
+    assert json.dumps(body).count('"cache_control"') == 4
 
 
 def test_claude_cache_control_cap_drops_a_string_assistant_turns_text_hint_before_its_tool_call_hints(

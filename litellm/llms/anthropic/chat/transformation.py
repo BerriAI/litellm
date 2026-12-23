@@ -396,6 +396,31 @@ def malformed_thinking_blocks_error(messages: Sequence[object]) -> AnthropicErro
     return AnthropicError(status_code=400, message=invalid_type_message(*fault))
 
 
+def _with_sent_cache_hints(message: AllMessageValues) -> AllMessageValues:
+    fields: Final = as_str_mapping(message)
+    if fields is None:
+        return message
+    content: Final = fields.get("content")
+    if fields.get("role") == "assistant" and not content and "cache_control" in fields:
+        return cast(  # cast-ok: remove only the optional message hint
+            AllMessageValues, {key: value for key, value in fields.items() if key != "cache_control"}
+        )
+    parts: Final = as_object_list(content)
+    if (
+        fields.get("role") != "user"
+        or not parts
+        or not any(message_field(part, "type") == "input_audio" for part in parts)
+    ):
+        return message
+    cleaned: Final = [
+        {key: value for key, value in block.items() if key not in ("prompt_cache_breakpoint", "cache_control")}
+        if (block := as_str_mapping(part)) is not None and block.get("type") == "input_audio"
+        else part
+        for part in parts
+    ]
+    return cast(AllMessageValues, {**message, "content": cleaned})  # cast-ok: same user message without audio hints
+
+
 def _with_thinking_blocks(message: AllMessageValues, thinking_blocks: Sequence[object] | None) -> AllMessageValues:
     if isinstance(message, BaseModel):
         return cast(  # cast-ok: a replayed response Message reads like a message dict
@@ -2976,17 +3001,18 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         rewrites_tool_use_ids: Final = renames_tool_use_ids_up_front(
             model, self._resolved_provider, api_base if isinstance(api_base, str) else None
         )
+        prepared_messages: Final = [_with_sent_cache_hints(message) for message in messages]
         translated_messages: Final = (
             list(
                 AnthropicCacheControlHook.prompt_cache_breakpoints_as_capped_cache_control(
-                    messages,
+                    prepared_messages,
                     drop_params,
                     cache_control_count,
                     lambda: AnthropicCacheControlHook.count_chat_external_cache_breakpoints(optional_params),
                 )
             )
             if self.translates_prompt_cache_breakpoint(model)
-            else messages
+            else prepared_messages
         )
         capped_messages: Final = (
             list(
