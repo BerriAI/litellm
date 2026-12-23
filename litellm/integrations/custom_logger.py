@@ -69,6 +69,11 @@ _BASE64_INLINE_PATTERN: Final = re.compile(
 _TEXT_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"text", "input_text", "output_text"})
 
 
+class CallbackSettingsError(ValueError):
+    """A callback's settings are wrong. Raised while it is built, it stops proxy startup for a callback configured
+    in ``litellm_settings``, where a proxy running without it would serve calls it was meant to check or record."""
+
+
 class _TruncatedPayloadFields(TypedDict, total=False):
     error_str: ReadOnly[str]
     messages: ReadOnly[str]
@@ -85,6 +90,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     runs_on_no_log_requests: ClassVar[bool] = False
     """Proxy accounting hooks that must see every request, ``no-log`` ones included. A class named ``_PROXY_*``
     counts as one without setting this."""
+    callers_can_disable: ClassVar[bool] = True
+    """Whether a caller's ``x-litellm-disable-callbacks`` header can turn this logger off. One that bills sets it
+    to ``False``, so whoever is billed can't decide to skip it; the key's ``litellm_disabled_callbacks`` still can."""
     runs_pre_call_hooks_from_logging_registration: ClassVar[bool] = False
     """Whether registering this logger proxy-wide for success logging (``success_callback``, as the Admin UI
     does) also runs its pre-call hooks, as listing it under ``callbacks`` does. A request's own

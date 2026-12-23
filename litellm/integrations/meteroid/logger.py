@@ -111,6 +111,8 @@ def _no_customer(sources: Sequence[CustomerSource]) -> Exception:
 class MeteroidLogger(CustomBatchLogger):
     # Usage is billed, not merely logged: a `no-log` request is billed like any other.
     runs_on_no_log_requests: ClassVar[bool] = True
+    # Nor can a caller's x-litellm-disable-callbacks header skip it.
+    callers_can_disable: ClassVar[bool] = False
     # Added from the Admin UI, the callback is registered for success logging only: it still checks calls.
     runs_pre_call_hooks_from_logging_registration: ClassVar[bool] = True
 
@@ -259,6 +261,11 @@ class MeteroidLogger(CustomBatchLogger):
             verbose_logger.error("Meteroid: dropping %s calls, %s", len(batch.calls), failure.detail)
         self.outage.clear()
         return len(pending)
+
+    async def async_close_proxy(self) -> None:
+        """Sends what is queued when the proxy shuts down gracefully: a restarting worker can stop before
+        ``flush_at_exit`` runs, and the calls of the last flush window would go unbilled."""
+        await self.flush_queue()
 
     def flush_at_exit(self) -> None:
         self.sync_flusher.drain()

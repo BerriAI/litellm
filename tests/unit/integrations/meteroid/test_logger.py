@@ -18,9 +18,16 @@ import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.meteroid import MeteroidLogger
 from litellm.integrations.meteroid.client import MeteroidClient
-from litellm.litellm_core_utils.litellm_logging import build_custom_logger_compatible_class
+from litellm.constants import X_LITELLM_DISABLE_CALLBACKS
+from litellm.integrations.custom_logger import CallbackSettingsError
+from litellm.litellm_core_utils.litellm_logging import (
+    build_custom_logger_compatible_class,
+    callback_disabled_dynamically,
+    init_custom_logger_compatible_class_at_startup,
+)
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy._types import ProxyException
+from litellm.proxy.common_utils.callback_lifecycle import close_proxy_callbacks
 from litellm.integrations.meteroid.settings import resolve_settings
 from litellm.types.integrations.meteroid import (
     SETTINGS_REFRESH_SECONDS,
@@ -29,7 +36,7 @@ from litellm.types.integrations.meteroid import (
     QueuedCall,
 )
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
-from litellm.types.utils import ModelResponse, Usage
+from litellm.types.utils import ModelResponse, StandardCallbackDynamicParams, Usage
 from litellm.utils import register_custom_logger_for_event
 
 
@@ -376,6 +383,18 @@ async def test_a_call_arriving_during_a_successful_flush_is_kept_for_the_next():
     assert [call.usage["litellm_call_id"] for call in logger.log_queue] == ["call-2"]
 
 
+async def test_a_graceful_proxy_shutdown_sends_the_calls_of_the_last_flush_window():
+    meteroid: Final = Meteroid()
+    logger: Final = _logger(meteroid, batch_size=100, flush_interval=3600)
+    await _log(logger, "call-1")
+    await _log(logger, "call-2")
+
+    await close_proxy_callbacks((logger,))
+
+    assert [call["litellm_call_id"] for call in meteroid.batches[-1].calls] == ["call-1", "call-2"]
+    assert logger.log_queue == []
+
+
 def _sync_logged(call_id: str) -> Mapping[str, object]:
     return {**_logged(call_id), "litellm_params": {}}
 
@@ -621,6 +640,48 @@ def test_the_meteroid_callback_refuses_to_start_without_an_api_key(monkeypatch: 
 
     with pytest.raises(ValueError, match="METEROID_API_KEY"):
         MeteroidLogger()
+
+
+@pytest.mark.usefixtures("empty_callback_lists")
+@pytest.mark.parametrize(
+    ("api_key", "access_check", "reason"),
+    [(None, "balance", "METEROID_API_KEY"), ("mtr_from_env", "balanse", "METEROID_ACCESS_CHECK=balanse")],
+)
+def test_wrong_meteroid_settings_stop_the_proxy_at_startup_instead_of_serving_unchecked_calls(
+    monkeypatch: pytest.MonkeyPatch, api_key: str | None, access_check: str, reason: str
+):
+    if api_key is None:
+        monkeypatch.delenv("METEROID_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("METEROID_API_KEY", api_key)
+    monkeypatch.setenv("METEROID_ACCESS_CHECK", access_check)
+
+    with pytest.raises(CallbackSettingsError, match=reason):
+        init_custom_logger_compatible_class_at_startup("meteroid", internal_usage_cache=None, llm_router=None)
+
+
+@pytest.mark.parametrize(
+    ("header", "key_disabled", "skipped"),
+    [("meteroid", None, False), ("langfuse, meteroid", None, False), (None, ["meteroid"], True)],
+)
+def test_a_caller_cannot_turn_billing_off_with_a_header_but_the_key_can(
+    monkeypatch: pytest.MonkeyPatch, header: str | None, key_disabled: list[str] | None, skipped: bool
+):
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "allow_dynamic_callback_disabling", True)
+    headers: Final = {} if header is None else {X_LITELLM_DISABLE_CALLBACKS: header}
+    params: Final = StandardCallbackDynamicParams()
+    if key_disabled is not None:
+        params["litellm_disabled_callbacks"] = key_disabled
+
+    assert (
+        callback_disabled_dynamically(
+            _logger(Meteroid()), {"proxy_server_request": {"headers": headers}}, params
+        )
+        is skipped
+    )
 
 
 class Wallet:

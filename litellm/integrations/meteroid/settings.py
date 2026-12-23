@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.integrations.custom_logger import CallbackSettingsError
 from litellm.litellm_core_utils.env_utils import get_env_float_in_range, get_env_int_in_range
 from litellm.secret_managers.main import get_secret_str, str_to_bool
 from litellm.types.integrations.meteroid import (
@@ -84,13 +85,13 @@ def parse_access_check(raw: str | None) -> AccessCheck:
         case "feature", feature if feature:
             return FeatureCheck(feature=feature)
         case _:
-            raise ValueError(f"Meteroid: METEROID_ACCESS_CHECK={value} is not one of {_ACCESS_CHECK_VALUES}")
+            raise CallbackSettingsError(f"Meteroid: METEROID_ACCESS_CHECK={value} is not one of {_ACCESS_CHECK_VALUES}")
 
 
 def resolve_settings(params: MeteroidInitParams) -> MeteroidSettings:
     api_key: Final = _secret(params.api_key, "METEROID_API_KEY")
     if not api_key:
-        raise ValueError(
+        raise CallbackSettingsError(
             "Meteroid logging requires an API key. Set METEROID_API_KEY, "
             "or litellm_settings.meteroid_params.api_key in config.yaml"
         )
