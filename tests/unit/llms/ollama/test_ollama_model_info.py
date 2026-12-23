@@ -348,7 +348,7 @@ class TestOllamaGetModelInfo:
 
         assert info["max_input_tokens"] == 8192
         assert lookup_authorizations == (call_authorization,)
-        assert "Bearer openai-key" not in lookup_authorizations
+        assert all("openai-key" not in (authorization or "") for authorization in lookup_authorizations)
 
     @pytest.mark.respx(assert_all_called=False)
     @pytest.mark.parametrize(
@@ -393,7 +393,7 @@ class TestOllamaGetModelInfo:
             cached_get_model_info_helper.cache_clear()
             _model_cache.flush_cache()
 
-        assert [call.request.headers.get("authorization") for call in served.calls] == ["Bearer module-ollama-key"]
+        assert [call.request.headers.get("authorization") for call in served.calls] == [f"Bearer {litellm.ollama_key}"]
 
     @pytest.mark.respx(assert_all_called=False)
     def test_default_server_ollama_chat_requests_go_to_the_server_an_ollama_chat_call_uses(
@@ -489,8 +489,9 @@ class TestOllamaGetModelInfo:
         from litellm.proxy.auth.model_checks import deployment_model_info
         from litellm.utils import cached_get_model_info_helper
 
+        env_ollama_key: Final = "env-ollama-key"
         monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
-        monkeypatch.setenv("OLLAMA_API_KEY", "env-ollama-key")
+        monkeypatch.setenv("OLLAMA_API_KEY", env_ollama_key)
         monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
         show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
             200, json={"template": "", "model_info": {"llama.context_length": 8192}}
@@ -506,7 +507,48 @@ class TestOllamaGetModelInfo:
             cached_get_model_info_helper.cache_clear()
 
         assert info["max_input_tokens"] == 8192
-        assert {call.request.headers.get("authorization") for call in show.calls} == {"Bearer env-ollama-key"}
+        assert {call.request.headers.get("authorization") for call in show.calls} == {f"Bearer {env_ollama_key}"}
+
+    @pytest.mark.respx(assert_all_called=False)
+    def test_a_secret_manager_ollama_api_key_stays_ahead_of_the_ollama_key_on_lookups(
+        self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+    ) -> None:
+        from litellm.integrations.custom_secret_manager import CustomSecretManager
+        from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+        from litellm.utils import cached_get_model_info_helper
+
+        secret_manager_key: Final = "vault-ollama-key"
+
+        class OllamaKeyVault(CustomSecretManager):
+            def __init__(self) -> None:
+                super().__init__(secret_manager_name="ollama_key_vault")
+
+            async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+                return self.sync_read_secret(secret_name, optional_params, timeout)
+
+            def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+                return secret_manager_key if secret_name == "OLLAMA_API_KEY" else None
+
+        monkeypatch.setenv("OLLAMA_API_BASE", "http://ollama-default.test:11434")
+        monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+        monkeypatch.setattr(litellm, "secret_manager_client", OllamaKeyVault())
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+        monkeypatch.setattr(litellm, "api_key", None)
+        monkeypatch.setattr(litellm, "ollama_key", "module-ollama-key")
+        show: Final = respx_mock.post("http://ollama-default.test:11434/api/show").respond(
+            200, json={"template": "", "model_info": {"llama.context_length": 8192}}
+        )
+        litellm.get_model_info.cache_clear()
+        cached_get_model_info_helper.cache_clear()
+        try:
+            info: Final = litellm.get_model_info("ollama_chat/key-probe")
+        finally:
+            litellm.get_model_info.cache_clear()
+            cached_get_model_info_helper.cache_clear()
+
+        assert info["max_input_tokens"] == 8192
+        assert [call.request.headers.get("authorization") for call in show.calls] == [f"Bearer {secret_manager_key}"]
 
     def test_get_model_info_uses_explicit_api_key_for_provided_api_base(
         self, monkeypatch

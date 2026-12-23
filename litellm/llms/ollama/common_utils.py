@@ -157,12 +157,14 @@ class OllamaModelInfo(BaseLLMModelInfo):
         import litellm
         from litellm.secret_managers.main import get_secret_str
 
+        in_place_of_global_key: Final = ollama_chat_key if litellm.api_key else None
         return (
             api_key
             or os.environ.get("OLLAMA_API_KEY")
-            or ollama_chat_key
+            or in_place_of_global_key
             or litellm.api_key
             or get_secret_str("OLLAMA_API_KEY")
+            or ollama_chat_key
         )
 
     @staticmethod
