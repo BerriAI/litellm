@@ -386,6 +386,70 @@ class TestProxyInitializationHelpers:
         assert {call.request.headers["Authorization"] for call in respx.calls} == {"Bearer sk-cli-master"}
 
     @respx.mock
+    def test_test_flag_moves_past_a_listed_model_that_answers_streaming_requests_only(self) -> None:
+        _mock_cli_test_model_list(
+            httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "streaming-only-model", "mode": "chat"},
+                        {"id": "served-chat-model", "mode": "chat"},
+                    ]
+                },
+            )
+        )
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            body: Final = json.loads(request.content)
+            if body["model"] == "streaming-only-model" and not body.get("stream"):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": 'This model only supports streaming. Set "stream": true.',
+                            "type": "invalid_request_error",
+                            "param": "stream",
+                            "code": "400",
+                        }
+                    },
+                )
+            return _cli_test_completion_reply(request)
+
+        completions: Final = (
+            respx.post(url__regex=rf"^{re.escape(_CLI_TEST_PROXY)}/(chat/)?completions$").mock(side_effect=reply).calls
+        )
+
+        run_server.main(["--test", *_CLI_TEST_PROXY_ARGS], standalone_mode=False)
+
+        assert [json.loads(call.request.content)["model"] for call in completions] == [
+            "streaming-only-model",
+            "served-chat-model",
+            "served-chat-model",
+            "served-chat-model",
+        ]
+
+    @pytest.mark.parametrize(
+        ("flags", "listed_models"),
+        [
+            pytest.param(("--model", "streaming-only-model"), [], id="the-model-the-user-passed"),
+            pytest.param((), [{"id": "streaming-only-model", "mode": "chat"}], id="the-only-listed-model"),
+        ],
+    )
+    @respx.mock
+    def test_test_flag_fails_on_a_streaming_only_model_with_no_other_model_to_try(
+        self, flags: tuple[str, ...], listed_models: list[dict[str, str]]
+    ) -> None:
+        _mock_cli_test_model_list(httpx.Response(200, json={"data": listed_models}))
+        respx.post(f"{_CLI_TEST_PROXY}/chat/completions").mock(
+            return_value=httpx.Response(400, json={"error": {"message": "streaming only", "param": "stream"}})
+        )
+
+        with pytest.raises(click.ClickException) as raised:
+            run_server.main(["--test", *flags, *_CLI_TEST_PROXY_ARGS], standalone_mode=False)
+
+        assert "answered 400" in raised.value.message
+
+    @respx.mock
     def test_test_flag_with_a_model_skips_the_model_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-cli-master")
         models: Final = respx.get(f"{_CLI_TEST_PROXY}/v1/models")

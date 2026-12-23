@@ -3961,6 +3961,24 @@ def test_speech_on_a_deployment_with_only_a_per_second_price_bills_its_own_model
     assert billed == pytest.approx(billed_under_its_own_id)
 
 
+@pytest.mark.parametrize("id_naming_a_catalog_model", ("tts-1", "tts-1-hd"))
+@pytest.mark.parametrize("per_second_price", ("output_cost_per_second", "input_cost_per_second"))
+def test_speech_on_a_per_second_only_deployment_missing_from_the_catalog_bills_the_catalog_model_its_id_names(
+    monkeypatch: pytest.MonkeyPatch, id_naming_a_catalog_model: str, per_second_price: str
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    billed_as_the_catalog_model: Final = _speech_cost_on_a_deployment_with_id(
+        "an-id-of-its-own", id_naming_a_catalog_model, {per_second_price: 0.5}
+    )
+
+    billed: Final = _speech_cost_on_a_deployment_with_id(
+        id_naming_a_catalog_model, "a-deployment-name-missing-from-the-catalog", {per_second_price: 0.5}
+    )
+
+    assert billed > 0
+    assert billed == pytest.approx(billed_as_the_catalog_model)
+
+
 def _groq_whisper_clip_cost_on_a_deployment_with_id(deployment_id: str, seconds: float) -> float:
     litellm.Router(
         model_list=[
