@@ -462,8 +462,25 @@ def _allow_model_level_clientside_configurable_parameters(
             request_body_value=request_body_value,
             configurable_clientside_auth_params=deployment_clientside_auth_params(deployment["litellm_params"]),
         )
+        or _names_the_deployments_own_credential(param, request_body_value, deployment["litellm_params"])
         for deployment in deployments
     )
+
+
+def _names_no_credential(credential_name: object) -> bool:
+    return credential_name is None or (isinstance(credential_name, str) and not credential_name.strip())
+
+
+def _names_the_deployments_own_credential(
+    param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict
+) -> bool:
+    if param != STORED_CREDENTIAL_PARAM:
+        return False
+    match litellm_params:
+        case {"litellm_credential_name": str(pinned)}:
+            return request_body_value == pinned
+        case _:
+            return False
 
 
 # Config dicts whose entries are spread as ``**dict`` into outbound LLM
@@ -578,11 +595,17 @@ _BANNED_PARAMS_ALLOWED_IN_METADATA: Final[frozenset[str]] = VERTEX_TARGET_PARAMS
 )
 
 
-def _entra_params_owned_by_route(route: str | None) -> frozenset[str]:
+STORED_CREDENTIAL_PARAM: Final = "litellm_credential_name"
+_VECTOR_STORE_REGISTRATION_ROUTES: Final[frozenset[str]] = frozenset(("/vector_store/new", "/vector_store/update"))
+
+
+def _params_owned_by_route(route: str | None) -> frozenset[str]:
     if route in _TRANSCRIPTION_SESSION_ROUTES:
         return _TRANSCRIPTION_SESSION_FIELDS
     if route_manages_mcp_servers(route) or route == _TOKEN_INTROSPECTION_ROUTE:
         return _MCP_OAUTH_CLIENT_FORM_FIELDS
+    if route_manages_deployments(route) or route in _VECTOR_STORE_REGISTRATION_ROUTES:
+        return frozenset((STORED_CREDENTIAL_PARAM,))
     return frozenset()
 
 
@@ -742,6 +765,8 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     "vertex_ai_credentials",
     # The deployment or saved credential determines subscription billing.
     "anthropic_auth_type",
+    # Stored credentials are proxy-wide, so a caller naming one would run the call on any team's provider key.
+    STORED_CREDENTIAL_PARAM,
     # Per-user GitHub Copilot connection slots: the mode is decided by the
     # stored credential's values and the caller's connection by the proxy's own
     # secret_fields, so a body-supplied value could only spoof either.
@@ -1006,6 +1031,8 @@ def _check_banned_params(
             continue
         if param in route_owned_params:
             continue
+        if param == STORED_CREDENTIAL_PARAM and _names_no_credential(body[param]):
+            continue
         if general_settings.get("allow_client_side_credentials") is True:
             # Proxy-wide opt-in: every banned param is permitted, exit
             # entirely so the rest of the loop doesn't waste work.
@@ -1232,7 +1259,7 @@ def is_request_body_safe(
         llm_router,
         manages_deployments=manages_deployments,
         mcp_server_fields_allowed=route_manages_mcp_servers(route),
-        route_owned_params=_entra_params_owned_by_route(route),
+        route_owned_params=_params_owned_by_route(route),
         opt_in_groups=opt_in_groups,
         defer_model_checks=defer_model_checks,
         defer_s3_buckets=defer_s3_buckets,
@@ -1304,6 +1331,15 @@ def is_request_body_safe(
             _reject_url_valued_fallback_target(target)
     for user_config_params in _iter_user_config_litellm_params(request_body.get("user_config")):
         _reject_client_chosen_federation(user_config_params, manages_deployments=manages_deployments)
+        _check_banned_params(
+            user_config_params,
+            general_settings,
+            llm_router,
+            manages_deployments=manages_deployments,
+            banned_params=(STORED_CREDENTIAL_PARAM,),
+            opt_in_groups=opt_in_groups,
+            defer_model_checks=defer_model_checks,
+        )
     litellm_params: Final = _coerce_metadata_to_dict(request_body.get("litellm_params"))
     if litellm_params is not None:
         _reject_request_credential_params(litellm_params, manages_deployments=manages_deployments)

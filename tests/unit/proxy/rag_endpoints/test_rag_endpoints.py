@@ -548,6 +548,28 @@ def test_rag_ingest_json_body_ignores_a_request_field_it_does_not_read(client_te
     assert mock_aingest.await_args.kwargs["ingest_options"]["vector_store"]["api_key"] == _TEAM_PROVIDER_KEY
 
 
+def test_rag_ingest_refuses_a_caller_credential_name_the_admin_did_not_opt_in(client_team_a):
+    aingest_patch, registry_patch = _patched_ingest_boundary(
+        None,
+        {"status": "completed", "vector_store_id": "vs_new", "file_id": "file_123"},
+    )
+
+    with (
+        aingest_patch as mock_aingest,
+        registry_patch,
+        patch("litellm.proxy.proxy_server.llm_router", _team_provider_router()),
+        _patched_prisma_client(None),
+    ):
+        response: Final = client_team_a.post(
+            "/v1/rag/ingest",
+            **_ingest_form({"custom_llm_provider": "openai", "litellm_credential_name": "caller-openai"}),
+        )
+
+    assert response.status_code == 400, response.json()
+    assert "litellm_credential_name is not allowed in request body" in response.json()["detail"]["error"]
+    mock_aingest.assert_not_awaited()
+
+
 def test_rag_ingest_caller_credential_name_suppresses_team_provider_credentials(client_team_a):
     aingest_patch, registry_patch = _patched_ingest_boundary(
         None,
@@ -558,6 +580,7 @@ def test_rag_ingest_caller_credential_name_suppresses_team_provider_credentials(
         aingest_patch as mock_aingest,
         registry_patch,
         patch("litellm.proxy.proxy_server.llm_router", _team_provider_router()),
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}),
         _patched_prisma_client(None),
     ):
         response: Final = client_team_a.post(
@@ -814,7 +837,7 @@ def test_rag_ingest_registers_a_url_upload_with_the_type_its_path_names(client_t
             {"custom_llm_provider": "openai", "litellm_credential_name": "caller-openai"},
             None,
             {},
-            {},
+            {"allow_client_side_credentials": True},
             id="caller-credential-name",
         ),
         pytest.param(
@@ -1919,6 +1942,7 @@ def test_rag_ingest_db_managed_store_drops_the_callers_credential_name(client_in
     with (
         aingest_patch as mock_aingest,
         registry_patch,
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}),
         _patched_prisma_client(None),
     ):
         response = client_internal_user.post(
@@ -1940,6 +1964,7 @@ def test_rag_ingest_registry_store_credential_name_beats_the_callers(client_inte
     with (
         aingest_patch as mock_aingest,
         registry_patch,
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}),
         _patched_prisma_client(None),
     ):
         response = client_internal_user.post(

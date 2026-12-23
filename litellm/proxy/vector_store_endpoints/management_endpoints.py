@@ -29,6 +29,7 @@ from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy._types import (
     LiteLLM_ManagedVectorStoresTable,
+    LitellmUserRoles,
     ResponseLiteLLM_ManagedVectorStore,
     UserAPIKeyAuth,
 )
@@ -182,6 +183,23 @@ async def _fetch_and_authorize_vector_store(
     return typed
 
 
+def _reject_non_admin_credential_attach(
+    vector_store: LiteLLM_ManagedVectorStore, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    litellm_params: Final[Mapping[str, object]] = vector_store.get("litellm_params") or {}
+    if not vector_store.get("litellm_credential_name") and not litellm_params.get("litellm_credential_name"):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            "Only a proxy admin can attach a stored credential (litellm_credential_name) to a vector store. "
+            f"Your role={user_api_key_dict.user_role}."
+        ),
+    )
+
+
 ########################################################
 # Helper Functions
 ########################################################
@@ -327,6 +345,7 @@ async def new_vector_store(
                 detail="vector_store_id and custom_llm_provider are required",
             )
         _raise_if_config_owned(vector_store_id)
+        _reject_non_admin_credential_attach(vector_store, user_api_key_dict)
 
         # Extract and validate metadata
         metadata: Final = vector_store.get("vector_store_metadata")
