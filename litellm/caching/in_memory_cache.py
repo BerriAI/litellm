@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -51,33 +51,48 @@ def _attributes(value: object) -> Mapping[str, object] | None:
         return None
 
 
-def content_size_kb(value: object) -> float:
+def _held_values(value: object) -> Iterable[object] | None:
+    mapping: Final = as_str_mapping(value)
+    if mapping is not None:
+        return (*mapping.keys(), *mapping.values())
+    collection: Final = _as_collection(value)
+    if collection is not None:
+        return collection
+    attributes: Final = _attributes(value)
+    return None if attributes is None else (*attributes.keys(), *attributes.values())
+
+
+def _leaf_bytes(value: object) -> int | None:
+    if isinstance(value, str):
+        return len(value) if value.isascii() else len(value.encode("utf-8", errors="replace"))
+    if isinstance(value, (bytes, bytearray)):
+        return len(value)
+    if isinstance(value, memoryview):
+        return value.nbytes
+    if value is None or isinstance(value, (bool, int, float)):
+        return _SCALAR_BYTES
+    return None
+
+
+def _content_bytes(value: object) -> Iterator[int]:
     seen: Final[set[int]] = set()  # mutable-ok: ids visited in this walk, so a shared or cyclic value counts once
+    pending: Final[list[object]] = [value]  # mutable-ok: the walk's own stack, since recursion is banned in litellm
+    while pending:
+        item = pending.pop()
+        leaf_bytes = _leaf_bytes(item)
+        if leaf_bytes is not None:
+            yield leaf_bytes
+        elif id(item) not in seen:
+            seen.add(id(item))
+            held = _held_values(item)
+            if held is None:
+                yield sys.getsizeof(item)
+            else:
+                pending.extend(held)
 
-    def content_bytes(item: object) -> int:
-        if isinstance(item, str):
-            return len(item) if item.isascii() else len(item.encode("utf-8", errors="replace"))
-        if isinstance(item, (bytes, bytearray)):
-            return len(item)
-        if isinstance(item, memoryview):
-            return item.nbytes
-        if item is None or isinstance(item, (bool, int, float)):
-            return _SCALAR_BYTES
-        if id(item) in seen:
-            return 0
-        seen.add(id(item))
-        mapping: Final = as_str_mapping(item)
-        if mapping is not None:
-            return sum(content_bytes(key) + content_bytes(held) for key, held in mapping.items())
-        collection: Final = _as_collection(item)
-        if collection is not None:
-            return sum(content_bytes(held) for held in collection)
-        attributes: Final = _attributes(item)
-        if attributes is None:
-            return sys.getsizeof(item)
-        return sum(content_bytes(name) + content_bytes(held) for name, held in attributes.items())
 
-    return content_bytes(value) / 1024
+def content_size_kb(value: object) -> float:
+    return sum(_content_bytes(value)) / 1024
 
 
 class InMemoryCache(BaseCache):

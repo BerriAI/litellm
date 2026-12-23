@@ -183,6 +183,20 @@ def test_response_cache_counts_every_model_in_a_list(monkeypatch: pytest.MonkeyP
     assert response_cache.get_cache(key="replies") is None
 
 
+def test_response_cache_measures_a_deeply_nested_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1024)
+    reply: Final[dict[str, object]] = {"content": "ok"}
+    innermost = reply
+    for _ in range(5000):
+        nested: dict[str, object] = {"content": "ok"}
+        innermost["next"] = nested
+        innermost = nested
+
+    response_cache.set_cache(key="reply", value=reply)
+
+    assert response_cache.get_cache(key="reply") is reply
+
+
 def test_response_cache_measures_a_value_shared_many_times_once(monkeypatch: pytest.MonkeyPatch) -> None:
     response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1)
     shared: Final = {"content": "a" * 100}
