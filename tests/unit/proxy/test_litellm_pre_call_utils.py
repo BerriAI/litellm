@@ -13005,6 +13005,14 @@ def _by_trusted_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
     return caller.model_copy(update={"via_trusted_header": True})
 
 
+def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]},
+        caller,
+        {"x-attribution": "bob"},
+    )
+
+
 @pytest.mark.parametrize(
     ("caller", "logged_key"),
     [
@@ -13064,9 +13072,34 @@ def _by_trusted_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
             id="trusted_header_user",
         ),
         pytest.param(
+            _by_trusted_header(UserAPIKeyAuth(team_id="team-1")),
+            None,
+            id="trusted_header_team_without_a_user",
+        ),
+        pytest.param(
             UserAPIKeyAuth(user_id="alice", team_id="team-1"),
             None,
             id="internal_call_for_a_user_who_did_not_sign_in",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(UserAPIKeyAuth(team_id="team-1", jwt_claims={"team_id": "team-1"})),
+            "jwt-session-bob",
+            id="keyless_jwt_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_custom_auth(UserAPIKeyAuth(team_id="team-1"))),
+            "jwt-session-bob",
+            id="custom_auth_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_trusted_header(UserAPIKeyAuth(team_id="team-1"))),
+            "jwt-session-bob",
+            id="trusted_header_team_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_custom_auth(UserAPIKeyAuth(user_id="alice", team_id="team-1"))),
+            "jwt-session-bob",
+            id="signed_in_user_with_a_mapped_header",
         ),
         pytest.param(
             UserAPIKeyAuth.model_validate(
@@ -13082,7 +13115,7 @@ def _by_trusted_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
         ),
     ],
 )
-def test_add_user_api_key_auth_to_request_metadata_gives_only_a_signed_in_user_without_a_key_a_jwt_session_key(
+def test_add_user_api_key_auth_to_request_metadata_logs_a_sign_in_without_a_key_under_its_rows_user(
     caller: UserAPIKeyAuth, logged_key: str | None
 ):
     metadata = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(

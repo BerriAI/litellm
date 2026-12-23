@@ -13307,9 +13307,9 @@ async def test_oauth2_proxy_identity_takes_the_internal_role_its_user_row_names(
     )
 
     user_id: Final = headers.get("X-User")
-    assert result.model_dump() == UserAPIKeyAuth(
+    assert result == UserAPIKeyAuth(
         user_id=user_id, user_email=headers.get("X-Email"), user_role=expected_role
-    ).model_dump()
+    ).model_copy(update={"via_trusted_header": True})
     assert LiteLLMProxyRequestSetup.get_logged_api_key(result) == (
         None if user_id is None else f"jwt-session-{user_id}"
     )
