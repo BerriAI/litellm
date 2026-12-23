@@ -20,6 +20,7 @@ sys.path[:] = [entry for entry in sys.path if not Path(entry, "litellm_enterpris
 def test_licensed_proxy_without_the_enterprise_package_starts_without_an_expiry_alert_error(
     gateway: Gateway, tmp_path: Path
 ) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), "the expiry alert job is only set up on a licensed proxy"
     (tmp_path / "sitecustomize.py").write_text(_UNINSTALL_ENTERPRISE)
     without_enterprise: Final = {
         "PYTHONPATH": os.pathsep.join((str(tmp_path), os.environ["PYTHONPATH"])),
