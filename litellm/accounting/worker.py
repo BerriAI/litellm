@@ -18,6 +18,7 @@ from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_backlog_before
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryBatchResult,
@@ -133,6 +134,7 @@ async def _apply_pending_deliveries(
                 prisma_client=prisma_client,
                 writer=writer,
                 proxy_logging_obj=proxy_logging_obj,
+                backlog_before=spend_logs_backlog_before(os.environ),
             )
         except Exception as apply_error:
             apply_errors.append(apply_error)

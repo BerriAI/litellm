@@ -236,3 +236,25 @@ def test_group_totals_and_history_use_each_requests_snapshot_after_membership_ch
         ("first", "chat", "other"): 4,
         ("second", "chat", "org"): 8,
     }
+
+
+def test_a_request_that_started_before_the_backlog_time_adds_to_totals_but_to_no_budget_window() -> None:
+    old: Final = DeliveryProjection(_payload(1.0, _NOW - timedelta(days=40), _NOW - timedelta(days=40)))
+    current: Final = DeliveryProjection(_payload(2.0))
+
+    drained: Final = project_deliveries((old, current), backlog_before=_NOW)
+
+    assert _spend(drained, "LiteLLM_BudgetWindowSpend") == (2.0,)
+    assert [
+        (table, _spend(drained, table))
+        for table in ("LiteLLM_VerificationToken", "LiteLLM_TeamTable", "LiteLLM_UserTable")
+    ] == [("LiteLLM_VerificationToken", (3.0,)), ("LiteLLM_TeamTable", (3.0,)), ("LiteLLM_UserTable", (3.0,))]
+    assert sorted(_spend(project_deliveries((old, current)), "LiteLLM_BudgetWindowSpend")) == [1.0, 2.0]
+
+
+def test_a_request_with_no_readable_start_keeps_its_budget_window_during_a_backlog_drain() -> None:
+    unreadable: Final = DeliveryProjection({**_payload(1.0), "startTime": "not a time"})
+    text: Final = DeliveryProjection({**_payload(2.0), "startTime": "2026-11-01T00:00:00Z"})
+
+    assert _spend(project_deliveries((unreadable,), backlog_before=_NOW), "LiteLLM_BudgetWindowSpend") == (1.0,)
+    assert _spend(project_deliveries((text,), backlog_before=_NOW), "LiteLLM_BudgetWindowSpend") == ()

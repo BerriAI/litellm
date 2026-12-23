@@ -1,13 +1,16 @@
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from typing import Final
 
 import pytest
 
 import litellm.proxy.proxy_server as ps
-from litellm.proxy.spend_tracking.rust_spend_log_rows import uses_spend_logs_ledger
+from litellm.proxy.spend_tracking.rust_spend_log_rows import drains_spend_logs_ledger, uses_spend_logs_ledger
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
+    BACKLOG_BEFORE_ENV,
     capture_spend_logs_ledger_setting,
     note_spend_logs_delivery_stored,
+    spend_logs_backlog_before,
     spend_logs_ledger_drains,
     spend_logs_ledger_enabled,
 )
@@ -84,3 +87,33 @@ def test_an_unset_setting_captured_at_startup_outlives_later_settings() -> None:
         assert spend_logs_ledger_enabled(_LEDGER_ON) is False
     finally:
         forget()
+
+
+@pytest.mark.parametrize(
+    ("written", "expected"),
+    [
+        ("2026-12-01T00:00:00Z", datetime(2026, 12, 1, tzinfo=timezone.utc)),
+        ("2026-12-01T02:00:00+02:00", datetime(2026, 12, 1, tzinfo=timezone.utc)),
+        ("2026-12-01", datetime(2026, 12, 1, tzinfo=timezone.utc)),
+        ("", None),
+        ("true", None),
+    ],
+)
+def test_the_backlog_time_is_read_as_utc_and_an_unreadable_one_drains_nothing(
+    written: str, expected: datetime | None
+) -> None:
+    assert spend_logs_backlog_before({BACKLOG_BEFORE_ENV: written}) == expected
+    assert spend_logs_backlog_before({}) is None
+
+
+@pytest.mark.parametrize(("written", "drains"), [("2026-12-01T00:00:00Z", True), ("true", False)])
+def test_a_process_with_the_ledger_off_applies_stored_deliveries_while_a_backlog_time_is_set(
+    monkeypatch: pytest.MonkeyPatch, written: str, drains: bool
+) -> None:
+    capture_spend_logs_ledger_setting(_LEDGER_OFF)()
+    monkeypatch.setattr(ps, "general_settings", dict(_LEDGER_OFF))
+    assert drains_spend_logs_ledger() is False
+
+    monkeypatch.setenv(BACKLOG_BEFORE_ENV, written)
+
+    assert drains_spend_logs_ledger() is drains
