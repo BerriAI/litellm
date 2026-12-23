@@ -285,7 +285,7 @@ async def test_an_approval_and_a_proposal_agree_on_a_managed_agent(
             auth: Final = _key(team).model_copy(update={"api_key": keys[team], "token": keys[team]})
             proposal: Final = await access_of_author(client, auth, team, agents[state], creating=False)
             identity: Final = TeamIdentity(team, created[team].replace(tzinfo=timezone.utc))
-            approval: Final = await access_at_review(client, identity, "alice", agents[state])
+            approval: Final = await access_at_review(client, identity, "alice", agents[state], creating=False)
             return isinstance(proposal, TeamIdentity), approval is None
 
         outcomes: Final = {case: await outcome(*case) for case in cases}
