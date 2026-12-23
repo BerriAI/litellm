@@ -103,6 +103,14 @@ def get_stable_session_id(litellm_params: object | None) -> str | None:
     return _non_generated_litellm_session_id(litellm_params) or _metadata_session_id(litellm_params)
 
 
+def get_trace_header(source: object) -> str | None:
+    """The ``x-litellm-trace-id`` in a request's or metadata's headers. A sub-call that copies its parent's session id
+    has to carry it, since that session id may be this trace id."""
+    headers: Final = as_str_mapping(_get_value(source, "headers")) or {}
+    trace_id: Final = next((value for key, value in headers.items() if key.lower() == "x-litellm-trace-id"), None)
+    return trace_id if isinstance(trace_id, str) and trace_id else None
+
+
 def get_caller_session_id(litellm_params: object | None) -> str | None:
     """Resolve a caller conversation without accepting a generated session or a promoted trace id."""
     if litellm_params is None:
@@ -123,13 +131,7 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
         return direct_session
 
     proxy_request: Final = _get_value(litellm_params, "proxy_server_request")
-    header_sources: Final = (proxy_request, *metadata_values)
-    headers: Final = next(
-        (found for source in header_sources if (found := as_str_mapping(_get_value(source, "headers")))), None
-    )
-    trace_header: Final = next(
-        (value for key, value in (headers or {}).items() if key.lower() == "x-litellm-trace-id"), None
-    )
+    trace_headers: Final = tuple(get_trace_header(source) for source in (proxy_request, *metadata_values))
     candidates: Final = (
         get_caller_litellm_session_id(litellm_params),
         *(
@@ -138,7 +140,9 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
             if not _get_value(metadata, SESSION_ID_GENERATED_METADATA_KEY)
         ),
     )
-    return next((value for value in candidates if isinstance(value, str) and value and value != trace_header), None)
+    return next(
+        (value for value in candidates if isinstance(value, str) and value and value not in trace_headers), None
+    )
 
 
 ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})

@@ -37,13 +37,14 @@ def test_get_stable_session_id_does_not_use_trace_id():
 
 @pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
 @pytest.mark.parametrize(("session", "expected"), [("trace", None), ("conversation", "conversation")])
+@pytest.mark.parametrize("own_request", [{"body": {"model": "classifier"}}, {"headers": {"langfuse_trace_id": "t"}}])
 def test_a_sub_call_does_not_take_its_parents_trace_header_for_a_session(
-    metadata_key: str, session: str, expected: str | None
+    metadata_key: str, session: str, expected: str | None, own_request: dict[str, object]
 ) -> None:
     sub_call: Final = {
         "litellm_session_id": session,
         metadata_key: {"session_id": session, "headers": {"x-litellm-trace-id": "trace"}},
-        "proxy_server_request": {"body": {"model": "classifier"}},
+        "proxy_server_request": own_request,
     }
     assert get_caller_session_id(sub_call) == expected
 

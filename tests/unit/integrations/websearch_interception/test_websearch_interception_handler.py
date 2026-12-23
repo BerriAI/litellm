@@ -409,6 +409,39 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("trace_header", "expected"), [("session-abc", None), ("another-trace", "session-abc")])
+async def test_execute_search_does_not_take_the_parents_trace_header_for_a_session(
+    monkeypatch: pytest.MonkeyPatch, trace_header: str, expected: str | None
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
+    from litellm.proxy import proxy_server
+
+    sessions: list[str | None] = []
+
+    async def search(**forwarded: object) -> SearchResponse:
+        sessions.append(get_caller_session_id(forwarded))
+        return SearchResponse(object="search", results=[])
+
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="perplexity-sonar-pro")
+    monkeypatch.setattr(proxy_server, "llm_router", _perplexity_router())
+    monkeypatch.setattr(litellm, "asearch", search)
+
+    await logger._execute_search(
+        "what is litellm",
+        kwargs={
+            "litellm_session_id": "session-abc",
+            "metadata": {
+                "user_api_key_auth": UserAPIKeyAuth(api_key="hashed-sk-9876"),
+                "headers": {"x-litellm-trace-id": trace_header},
+            },
+        },
+    )
+
+    assert sessions == [expected]
+
+
+@pytest.mark.asyncio
 async def test_execute_search_forwards_parent_otel_span_from_key_auth(monkeypatch: pytest.MonkeyPatch):
     import litellm
     from litellm.proxy import proxy_server

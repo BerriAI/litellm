@@ -12,6 +12,7 @@ import respx
 
 import litellm
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
+from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.llms import compaction as native
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from litellm.caching.dual_cache import DualCache
@@ -280,6 +281,19 @@ async def test_compaction_counts_the_parents_session_as_the_callers_only_when_th
     child_metadata_key: Final = "litellm_metadata" if protocol == "messages" else "metadata"
     child_params: Final = {"litellm_session_id": child["litellm_session_id"], child_metadata_key: child[child_metadata_key]}
     assert caller_session_for_accounting({"litellm_params": child_params}) == counted_session
+
+
+@pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
+@pytest.mark.parametrize(
+    ("trace_header", "expected"), [("parent-session", None), ("another-trace", "parent-session")]
+)
+async def test_compaction_does_not_take_the_parents_trace_header_for_a_session(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, trace_header: str, expected: str | None
+) -> None:
+    protocol, child = await _compaction_child(surface, {"headers": {"X-LiteLLM-Trace-Id": trace_header}})
+    child_metadata_key: Final = "litellm_metadata" if protocol == "messages" else "metadata"
+    child_params: Final = {"litellm_session_id": child["litellm_session_id"], child_metadata_key: child[child_metadata_key]}
+    assert get_caller_session_id(child_params) == expected
 
 
 @pytest.mark.parametrize("surface", ["chat", "messages", "responses"])

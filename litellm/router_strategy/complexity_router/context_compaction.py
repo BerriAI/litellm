@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     parent_session_kwargs,
     sanitized_forwardable_call_metadata,
 )
+from litellm.litellm_core_utils.provider_affinity import get_trace_header
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # legacy privacy owner accepts validated call details
 )
@@ -467,9 +468,11 @@ async def _compact_to_fit(
     parent_metadata: Final = _MAPPING.validate_python(
         payload.get("litellm_metadata") or payload.get("metadata") or _EMPTY
     )
+    trace_header: Final = get_trace_header(parent_metadata)
     metadata: Final = {
         **sanitized_forwardable_call_metadata(parent_metadata, "autorouter_compaction"),
         **minted_session_marker(parent_metadata),
+        **({"headers": {"x-litellm-trace-id": trace_header}} if trace_header else {}),
     }
     protocol: Final[CompactionProtocol] = "messages" if surface == "messages" else "chat"
     request: Final = MappingProxyType(

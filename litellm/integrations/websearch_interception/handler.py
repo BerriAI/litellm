@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+from litellm.litellm_core_utils.provider_affinity import get_trace_header
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
     model_group_from_metadata,
@@ -374,6 +375,7 @@ class _ParentRequestCorrelation:
     trace_id: str | None
     parent_request_id: str | None
     parent_otel_span: object | None
+    trace_header: str | None = None
 
     def as_search_metadata(self) -> Mapping[str, object]:
         return MappingProxyType(
@@ -384,6 +386,7 @@ class _ParentRequestCorrelation:
                     ("trace_id", self.trace_id),
                     ("parent_request_id", self.parent_request_id),
                     ("litellm_parent_otel_span", self.parent_otel_span),
+                    ("headers", {"x-litellm-trace-id": self.trace_header} if self.trace_header else None),
                 )
                 if value is not None
             }
@@ -2243,6 +2246,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             trace_id=first_str("litellm_trace_id", "trace_id"),
             parent_request_id=first_str("litellm_call_id", None),
             parent_otel_span=parent_otel_span,
+            trace_header=next((header for metadata in metadatas if (header := get_trace_header(metadata))), None),
         )
 
     @staticmethod
