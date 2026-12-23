@@ -373,7 +373,9 @@ pub fn transform_anthropic_messages_request_on_http_error(
     let litellm_removed_the_opener = context.caller_final_turn_opens_with_unsigned_thinking
         || ((thinking_stripped_by_an_earlier_retry || rejected_thinking)
             && context.caller_final_turn_opens_with_thinking);
-    let loses_leading_thinking_on_the_last_retry = context.final_http_error_retry
+    let last_budgeted_retry = context.final_http_error_retry
+        && (thinking_stripped_by_an_earlier_retry || !rejected_thinking);
+    let loses_leading_thinking_on_the_last_retry = last_budgeted_retry
         && body.get("thinking").is_some()
         && litellm_removed_the_opener
         && !raw_final_turn_opens_with_claude_thinking(body.get("messages"));
@@ -2806,17 +2808,26 @@ mod tests {
     }
 
     #[rstest]
-    #[case::the_final_retry_after_a_strip_turns_thinking_off(true, true, false, None)]
-    #[case::an_earlier_retry_keeps_it(false, true, false, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
+    #[case::the_final_retry_after_a_strip_turns_thinking_off(true, true, 1, false, None)]
+    #[case::an_earlier_retry_keeps_it(false, true, 1, false, Some(json!({"type": "enabled", "budget_tokens": 2048})))]
     #[case::the_first_strip_stays_targeted_on_the_final_retry(
         true,
         false,
+        1,
         true,
+        Some(json!({"type": "enabled", "budget_tokens": 2048}))
+    )]
+    #[case::the_free_first_strip_of_the_opener_keeps_thinking(
+        true,
+        false,
+        3,
+        false,
         Some(json!({"type": "enabled", "budget_tokens": 2048}))
     )]
     fn only_a_second_thinking_retry_clears_every_block_and_only_the_final_one_turns_thinking_off(
         #[case] final_retry: bool,
         #[case] thinking_stripped_by_an_earlier_retry: bool,
+        #[case] rejected_message: usize,
         #[case] kept_second: bool,
         #[case] thinking_after: Option<Value>,
     ) {
@@ -2827,7 +2838,9 @@ mod tests {
 
         let retried = transform_anthropic_messages_request_on_http_error(
             400,
-            "messages.1.content.0: Invalid `signature` in `thinking` block",
+            &format!(
+                "messages.{rejected_message}.content.0: Invalid `signature` in `thinking` block"
+            ),
             body,
             &MessagesTransformContext {
                 final_http_error_retry: final_retry,

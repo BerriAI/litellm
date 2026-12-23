@@ -381,25 +381,27 @@ _THINKING_ENABLED: Final = {"type": "enabled", "budget_tokens": 2048}
 
 
 @pytest.mark.parametrize(
-    ("final_retry", "earlier_errors", "kept_second", "thinking_after"),
+    ("final_retry", "earlier_errors", "rejected_message", "kept_second", "thinking_after"),
     [
         pytest.param(
-            True, (_signature_rejection(1),), False, None, id="the-final-retry-after-a-strip-turns-thinking-off"
+            True, (_signature_rejection(1),), 1, False, None, id="the-final-retry-after-a-strip-turns-thinking-off"
         ),
-        pytest.param(False, (_signature_rejection(1),), False, _THINKING_ENABLED, id="an-earlier-retry-keeps-it"),
-        pytest.param(True, (), True, _THINKING_ENABLED, id="the-first-strip-stays-targeted-on-the-final-retry"),
+        pytest.param(False, (_signature_rejection(1),), 1, False, _THINKING_ENABLED, id="an-earlier-retry-keeps-it"),
+        pytest.param(True, (), 1, True, _THINKING_ENABLED, id="the-first-strip-stays-targeted-on-the-final-retry"),
+        pytest.param(True, (), 3, False, _THINKING_ENABLED, id="the-free-first-strip-of-the-opener-keeps-thinking"),
     ],
 )
 def test_only_a_second_thinking_retry_clears_every_block_and_only_the_final_one_turns_thinking_off(
     final_retry: bool,
     earlier_errors: tuple[httpx.HTTPStatusError, ...],
+    rejected_message: int,
     kept_second: bool,
     thinking_after: Mapping[str, object] | None,
 ) -> None:
     body: Final = {"thinking": _THINKING_ENABLED, "messages": _thinking_then_tool_turn(True, True)}
 
     transformed: Final = AnthropicMessagesConfig().transform_anthropic_messages_request_on_http_error(
-        e=_signature_rejection(1),
+        e=_signature_rejection(rejected_message),
         request_data=copy.deepcopy(body),
         final_retry=final_retry,
         earlier_errors=earlier_errors,

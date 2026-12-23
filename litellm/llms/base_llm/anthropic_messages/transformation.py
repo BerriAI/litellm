@@ -289,9 +289,10 @@ class BaseAnthropicMessagesConfig(ABC):
         """
         Mutates request_data in place when retrying after a recoverable HTTP error. The first rejected thinking block
         goes with the blocks before it on any attempt, since that retry stays out of the budget, and a thinking error
-        after that removes every thinking block, as a single retry used to. The final retry of any kind also turns
-        thinking off once LiteLLM has removed the thinking that opened the final turn of ``caller_messages``, since no
-        retry is left for a provider that requires it.
+        after that removes every thinking block, as a single retry used to. The final budgeted retry of any kind also
+        turns thinking off once LiteLLM has removed the thinking that opened the final turn of ``caller_messages``,
+        since no retry is left for a provider that requires it. The first thinking retry is never that one, since it
+        stays out of the budget.
         """
         from litellm.llms.anthropic.common_utils import (
             drop_clear_thinking_edits,
@@ -349,8 +350,9 @@ class BaseAnthropicMessagesConfig(ABC):
         if without_strict is not None:
             warn_claude_strict_tools_dropped(without_strict.dropped_count)
             request_data["tools"] = list(without_strict.tools)  # rebind-ok: the retry loop re-signs this same dict
+        last_budgeted_retry: Final = final_retry and (clears_every_block or not rejected_thinking)
         loses_leading_thinking_on_the_last_retry: Final = (
-            final_retry
+            last_budgeted_retry
             and "thinking" in request_data
             and lost_the_thinking_that_opened_the_final_turn(
                 caller_messages,
