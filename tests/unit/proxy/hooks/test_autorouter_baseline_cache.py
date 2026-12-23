@@ -612,6 +612,7 @@ async def test_plain_fallback_invalidates_existing_autorouter_capture(monkeypatc
     assert logging.baseline_observation.observation.reason == "retried_request"
 
 
+@pytest.mark.timeout(60)
 async def test_native_count_finishing_after_quarter_worker_budget_keeps_plan_and_spend(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1031,6 +1032,7 @@ async def test_native_request_rewritten_after_capture_preserves_spend_without_gu
     assert isinstance(actual, float) and actual > 0
 
 
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("history", ("long_session", "non_ascii"))
 async def test_native_baseline_models_long_and_non_ascii_history(monkeypatch: pytest.MonkeyPatch, history: str) -> None:
     rounds: Final = tuple(
