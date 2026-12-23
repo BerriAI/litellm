@@ -1,11 +1,13 @@
 package litellm
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/go-cty/cty"
@@ -43,9 +45,11 @@ type tagInfoEntry struct {
 func resourceLiteLLMTag() *schema.Resource {
 	return &schema.Resource{
 		Create: resourceLiteLLMTagCreate,
-		Read:   resourceLiteLLMTagRead,
-		Update: resourceLiteLLMTagUpdate,
-		Delete: resourceLiteLLMTagDelete,
+
+		CustomizeDiff: customizeLiteLLMTagDiff,
+		Read:          resourceLiteLLMTagRead,
+		Update:        resourceLiteLLMTagUpdate,
+		Delete:        resourceLiteLLMTagDelete,
 
 		Importer: &schema.ResourceImporter{StateContext: schema.ImportStatePassthroughContext},
 
@@ -121,7 +125,57 @@ func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema
 	if newValue == "" {
 		newValue = "{}"
 	}
-	return budgetSuppressEquivalentJSON(k, oldValue, newValue, d)
+	return budgetSuppressEquivalentJSON(k, normalizeTagModelMaxBudget(oldValue), normalizeTagModelMaxBudget(newValue), d)
+}
+
+// The proxy stores model_max_budget as written on create and in its canonical
+// form after an update: budget_limit and time_period become max_budget and
+// budget_duration, and numeric strings become numbers. Both forms must compare
+// equal or the same change is planned on every run.
+func normalizeTagModelMaxBudget(value string) string {
+	var models map[string]interface{}
+	if err := json.Unmarshal([]byte(value), &models); err != nil {
+		return value
+	}
+	for _, model := range models {
+		entry, ok := model.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		for alias, canonical := range map[string]string{"budget_limit": "max_budget", "time_period": "budget_duration"} {
+			if aliased, ok := entry[alias]; ok {
+				entry[canonical] = aliased
+				delete(entry, alias)
+			}
+		}
+		for _, key := range []string{"max_budget", "tpm_limit", "rpm_limit"} {
+			if text, ok := entry[key].(string); ok {
+				if number, err := strconv.ParseFloat(strings.TrimSpace(text), 64); err == nil {
+					entry[key] = number
+				}
+			}
+		}
+	}
+	normalized, err := json.Marshal(models)
+	if err != nil {
+		return value
+	}
+	return string(normalized)
+}
+
+// An update that sets the first budget field on a tag without a budget makes
+// the proxy create one, so its ID is only known after apply.
+func customizeLiteLLMTagDiff(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
+	if d.Id() == "" || d.Get("budget_id").(string) != "" {
+		return nil
+	}
+	for _, key := range []string{"max_budget", "soft_budget", "max_parallel_requests", "tpm_limit",
+		"rpm_limit", "budget_duration", "model_max_budget"} {
+		if _, set := d.GetOk(key); set && d.HasChange(key) {
+			return d.SetNewComputed("budget_id")
+		}
+	}
+	return nil
 }
 
 // d.Get merges state into attributes the config leaves out, so a computed

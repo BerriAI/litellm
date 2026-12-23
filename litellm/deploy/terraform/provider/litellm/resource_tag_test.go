@@ -300,6 +300,8 @@ func TestResourceLiteLLMTag_PlanAfterRead(t *testing.T) {
 		{"empty object configured and no budget on the proxy", "", "{}", false},
 		{"empty object configured and a budget on the proxy", `{"gpt-4":{"max_budget":77}}`, "{}", true},
 		{"left out of the config and a budget on the proxy", `{"gpt-4":{"max_budget":77}}`, "", false},
+		{"aliases and numeric strings the proxy rewrote on update", `{"gpt-4":{"max_budget":10,"budget_duration":"1d","rpm_limit":7}}`, `{"gpt-4":{"budget_limit":"10","time_period":"1d","rpm_limit":"7"}}`, false},
+		{"aliased budget changed outside Terraform", `{"gpt-4":{"max_budget":77,"budget_duration":"1d"}}`, `{"gpt-4":{"budget_limit":"10","time_period":"1d"}}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := resourceLiteLLMTag()
@@ -480,5 +482,37 @@ func TestResourceLiteLLMTagDelete(t *testing.T) {
 	}
 	if d.Id() != "" {
 		t.Fatalf("expected ID cleared after delete, got %q", d.Id())
+	}
+}
+
+func TestResourceLiteLLMTag_FirstBudgetFieldPlansUnknownBudgetID(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		priorBudgetID string
+		config        map[string]interface{}
+		wantUnknown   bool
+	}{
+		{"first inline limit on a tag without a budget", "", map[string]interface{}{"name": "prod", "max_budget": 5.0}, true},
+		{"limit changed on a tag that has a budget", "proxy-created-budget", map[string]interface{}{"name": "prod", "max_budget": 5.0}, false},
+		{"no budget field configured", "", map[string]interface{}{"name": "prod", "description": "changed"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := resourceLiteLLMTag()
+			priorAttrs := map[string]interface{}{"name": "prod"}
+			if tc.priorBudgetID != "" {
+				priorAttrs["budget_id"] = tc.priorBudgetID
+			}
+			prior := schema.TestResourceDataRaw(t, res.Schema, priorAttrs)
+			prior.SetId("prod")
+
+			diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(tc.config), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			got := diff != nil && diff.Attributes["budget_id"] != nil && diff.Attributes["budget_id"].NewComputed
+			if got != tc.wantUnknown {
+				t.Errorf("budget_id known after apply = %v, want %v", got, tc.wantUnknown)
+			}
+		})
 	}
 }
