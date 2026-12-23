@@ -761,11 +761,13 @@ async def test_output_item_added_without_an_item_streams_through_under_affinity(
 def _faked_reasoning_stream(
     response: Mapping[str, object], litellm_metadata: dict[str, object]
 ) -> MockResponsesAPIStreamingIterator:
+    logging_obj: Final = _logging_obj_stub()
     return MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200, json=response),
+        transformed=OpenAIResponsesAPIConfig().transform_response_api_response(
+            model="gpt-5-mini", raw_response=httpx.Response(200, json=response), logging_obj=logging_obj
+        ),
         model="gpt-5-mini",
-        responses_api_provider_config=OpenAIResponsesAPIConfig(),
-        logging_obj=_logging_obj_stub(),
+        logging_obj=logging_obj,
         litellm_metadata=litellm_metadata,
         custom_llm_provider="openai",
     )
@@ -2203,6 +2205,26 @@ def _bridged_chat_logging_obj(callbacks: tuple[CustomLogger, ...]) -> LiteLLMLog
 _MAX_OUTPUT_TOKENS: Final = {"incomplete_details": {"reason": "max_output_tokens"}}
 
 
+def _guarded_faked_stream(
+    usage: Mapping[str, object],
+    logging_obj: LiteLLMLoggingObj,
+    *,
+    terminal_type: Literal["response.completed", "response.incomplete"],
+    response_fields: Mapping[str, object],
+) -> MockResponsesAPIStreamingIterator:
+    return MockResponsesAPIStreamingIterator(
+        transformed=OpenAIResponsesAPIConfig().transform_response_api_response(
+            model="gpt-4o-mini",
+            raw_response=httpx.Response(200, json=_guarded_response(usage, terminal_type, response_fields)),
+            logging_obj=logging_obj,
+        ),
+        model="gpt-4o-mini",
+        logging_obj=logging_obj,
+        request_data={"input": _GUARDED_PROMPT},
+        custom_llm_provider="openai",
+    )
+
+
 async def _faked_stream_terminal_event(
     usage: Mapping[str, object],
     logging_obj: LiteLLMLoggingObj,
@@ -2210,13 +2232,8 @@ async def _faked_stream_terminal_event(
     terminal_type: Literal["response.completed", "response.incomplete"],
     response_fields: Mapping[str, object],
 ) -> object:
-    faked_stream: Final = MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200, json=_guarded_response(usage, terminal_type, response_fields)),
-        model="gpt-4o-mini",
-        responses_api_provider_config=OpenAIResponsesAPIConfig(),
-        logging_obj=logging_obj,
-        request_data={"input": _GUARDED_PROMPT},
-        custom_llm_provider="openai",
+    faked_stream: Final = _guarded_faked_stream(
+        usage, logging_obj, terminal_type=terminal_type, response_fields=response_fields
     )
     events: Final = [event async for event in faked_stream]
     return events[-1]
@@ -2283,13 +2300,11 @@ async def test_faked_stream_without_an_output_count_bills_what_a_real_stream_of_
         usage, _openai_logging_obj(callbacks=(real,)), terminal_type=terminal_type, response_fields=response_fields
     )
     faked: Final = _SuccessRecordingLogger()
-    faked_stream: Final = MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200, json=_guarded_response(usage, terminal_type, response_fields)),
-        model="gpt-4o-mini",
-        responses_api_provider_config=OpenAIResponsesAPIConfig(),
-        logging_obj=_openai_logging_obj(callbacks=(faked,)),
-        request_data={"input": _GUARDED_PROMPT},
-        custom_llm_provider="openai",
+    faked_stream: Final = _guarded_faked_stream(
+        usage,
+        _openai_logging_obj(callbacks=(faked,)),
+        terminal_type=terminal_type,
+        response_fields=response_fields,
     )
 
     if iterated == "sync":
@@ -3711,16 +3726,11 @@ async def test_mock_responses_streaming_iterator_async_iteration_logs_completion
         fake_update_metadata,
     )
 
-    class _MockTransformConfig:
-        def transform_response_api_response(self, **kwargs):
-            return _make_completed_response("resp_mock").response
-
     logging_obj = _FakeLoggingObj()
 
     iterator = MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200),
+        transformed=_make_completed_response("resp_mock").response,
         model="test-model",
-        responses_api_provider_config=_MockTransformConfig(),
         logging_obj=logging_obj,
         request_data={"model": "test-model", "stream": True},
         call_type=CallTypes.responses.value,
@@ -3759,15 +3769,10 @@ def test_mock_responses_streaming_iterator_sync_iteration_logs_completion(monkey
         fake_update_metadata,
     )
 
-    class _MockTransformConfig:
-        def transform_response_api_response(self, **kwargs):
-            return _make_completed_response("resp_mock_sync").response
-
     logging_obj = _FakeLoggingObj()
     iterator = MockResponsesAPIStreamingIterator(
-        response=httpx.Response(200),
+        transformed=_make_completed_response("resp_mock_sync").response,
         model="test-model",
-        responses_api_provider_config=_MockTransformConfig(),
         logging_obj=logging_obj,
         request_data={"model": "test-model", "stream": True},
         call_type=CallTypes.responses.value,
@@ -3973,9 +3978,12 @@ async def test_synthetic_stream_preserves_terminal_status_and_success_callbacks(
         CachedResponsesAPIStreamingIterator(response=transformed, logging_obj=logging_obj)
         if cached
         else MockResponsesAPIStreamingIterator(
-            response=httpx.Response(200, json=transformed.model_dump()),
+            transformed=OpenAIResponsesAPIConfig().transform_response_api_response(
+                model=transformed.model,
+                raw_response=httpx.Response(200, json=transformed.model_dump()),
+                logging_obj=logging_obj,
+            ),
             model=transformed.model,
-            responses_api_provider_config=OpenAIResponsesAPIConfig(),
             logging_obj=logging_obj,
         )
     )
