@@ -106,6 +106,18 @@ struct FallbackChain {
     reached_a_deployment: bool,
 }
 
+impl FallbackChain {
+    fn attempted_targets(&self) -> Vec<FallbackTarget> {
+        self.attempted
+            .iter()
+            .filter_map(|tried| match tried {
+                Tried::Target(target) => Some(target.clone()),
+                Tried::Order(..) | Tried::Failover(..) => None,
+            })
+            .collect()
+    }
+}
+
 /// What one level of the chain serves: a group, or the same group at a later `order`, with the
 /// request params the chain's dict targets merged so far (`kwargs.update(target)`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1534,6 +1546,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
             provider_refused_window: level.chain.provider_refused_window,
+            attempted_targets: level.chain.attempted_targets(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
         // request's `OutcomeCallbacks` reach, except a deferred stream's: its request counts now
@@ -1819,6 +1832,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: Vec::new(),
             provider_refused_window: level.chain.provider_refused_window,
+            attempted_targets: level.chain.attempted_targets(),
         };
         match self.host.attempt(&attempt).await {
             Ok(output) => Ok(RouterResponse {

@@ -4902,6 +4902,10 @@ class ProxyBaseLLMRequestProcessing:
 
                 async def refresh_stream_headers() -> Mapping[str, str]:
                     """`custom_headers` rebuilt for whichever deployment served the stream."""
+                    from litellm.router_rust.invoke.streaming import FallbackAwareAnthropicMessagesStream
+
+                    if isinstance(response, FallbackAwareAnthropicMessagesStream):
+                        response.follow_source_attribution()
                     return self._stream_response_headers(
                         served_image=served_image,
                         hidden_params=(
@@ -6683,6 +6687,7 @@ class ProxyBaseLLMRequestProcessing:
             ),
             ping_interval_seconds=keepalive_ping_interval_seconds,
             error_frame_after_start=_anthropic_refusal_sse_frame,
+            holds_first_ping=lambda: getattr(response, "awaits_fallback", False) is True,
         )
 
     process_chunk_with_cost_injection = staticmethod(process_chunk_with_cost_injection)
