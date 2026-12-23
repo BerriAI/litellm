@@ -154,10 +154,10 @@ def _config_value(server: LiteLLM_MCPServerTable, name: str) -> object:
 
 
 def _is_address(name: str, server: LiteLLM_MCPServerTable | MCPServer) -> bool:
-    """Whether a name is a URL, or the server's own address without its scheme."""
+    """Whether a name is a URL, or the server's own address with or without its scheme."""
     text: Final = name.strip().rstrip("/")
-    stored: Final = (address.rstrip("/").partition("://")[2] for address in (server.url, server.spec_path) if address)
-    return "://" in text or (bool(text) and text in stored)
+    stored: Final = tuple(address.rstrip("/") for address in (server.url, server.spec_path) if address)
+    return "://" in text or any(text in (address, address.partition("://")[2]) for address in stored if text)
 
 
 def name_for_role(name: str | None, server: LiteLLM_MCPServerTable | MCPServer) -> str | None:

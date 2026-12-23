@@ -1,10 +1,10 @@
-"""The life of a proposed change to an agent: what a request may hold, who may make it, and what is stored."""
+"""The life of a proposed change to an agent: what a request may hold, who may see it, and what is stored."""
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias
 
 from pydantic import (
@@ -21,12 +21,20 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
+from litellm.proxy._types import LitellmUserRoles
 from litellm.proxy.agent_endpoints.agent_destinations import refused_address
 from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
-from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, seal
+from litellm.proxy.agent_endpoints.agent_review import displayed, displayed_to_author, review_diff, suggested_change
+from litellm.proxy.agent_endpoints.agent_snapshot import (
+    AgentSnapshot,
+    FrozenJsonObject,
+    canonical_json_bytes,
+    seal,
+    unseal,
+)
 from litellm.proxy.agent_endpoints.agent_transaction import transaction
-from litellm.proxy.agent_endpoints.agent_versions import LiveAgent, hold_live
-from litellm.proxy.agent_endpoints.change_refusal import NOT_FOUND, Refused
+from litellm.proxy.agent_endpoints.agent_versions import LiveAgent, config_at, hold_live
+from litellm.proxy.agent_endpoints.change_refusal import NOT_FOUND, Refused, UnreadableRevision
 from litellm.proxy.agent_endpoints.proposal_config import proposed
 from litellm.proxy.agent_endpoints.team_grant import TeamIdentity, access_of_author
 
@@ -38,12 +46,31 @@ if TYPE_CHECKING:
 # The message of a validation error of this type is shown to the caller.
 _EXPLAINED: Final = "explained"
 _READ_ONLY: Final = Refused("read_only_agent", "Edit this agent in the proxy configuration.", "resource_id")
+_ALREADY_DECIDED: Final = Refused("already_decided", "This proposal has already been decided. Reload it.")
+_WRONG_ACTOR: Final = Refused("wrong_actor", "Only the author can withdraw. A different full proxy admin must review.")
+_PROPOSALS: Final = ("proposal_create", "proposal_edit")
+_COLUMNS: Final = (
+    "id, resource_type, resource_id, team_id, kind, made_from, version, restored_from, status, created_by, "
+    "created_at, decided_by, decided_at, note, config"
+)
 _INSERT: Final = (
     'INSERT INTO "LiteLLM_AgentRevision" (id, resource_id, kind, made_from, team_id, team_created_at, status, '
     "created_by, config) VALUES ($1, $2, $3, $4, $5, $6::text::timestamptz, 'proposed', $7, $8) "
-    "RETURNING id, resource_type, resource_id, team_id, kind, made_from, version, restored_from, status, "
-    "created_by, created_at, decided_by, decided_at"
+    f"RETURNING {_COLUMNS}"
 )
+_FIND: Final = f'SELECT {_COLUMNS} FROM "LiteLLM_AgentRevision" WHERE id = $1'
+# A user ID can be given out again after a deletion, and the new holder must not see the old one's proposals.
+_OWN: Final = (
+    " AND kind IN ('proposal_create', 'proposal_edit') AND created_by = $2 AND created_at >= COALESCE("
+    "(SELECT u.created_at AT TIME ZONE 'UTC' FROM \"LiteLLM_UserTable\" u WHERE u.user_id = $2), "
+    "'-infinity'::timestamptz)"
+)
+_WITHDRAW: Final = (
+    "UPDATE \"LiteLLM_AgentRevision\" SET status = 'withdrawn', decided_by = $2, "
+    "decided_at = GREATEST(clock_timestamp(), created_at) WHERE id = $1 AND status = 'proposed' "
+    f"RETURNING {_COLUMNS}"
+)
+_VERSION_OF: Final = 'SELECT version FROM "LiteLLM_AgentsTable" WHERE agent_id = $1'
 
 
 def _explained(message: str) -> PydanticCustomError:
@@ -95,13 +122,21 @@ class Submit(BaseModel):
         return value
 
 
+@dataclass(frozen=True, slots=True)
+class Actor:
+    """Who reads or closes a change. An admin sees every change, anyone else their own proposals."""
+
+    user_id: str
+    admin: bool
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AgentChangeSummary:
     id: str
     resource_type: Literal["agent"]
     resource_id: str
     team_id: str | None
-    kind: Literal["proposal_create", "proposal_edit"]
+    kind: Literal["baseline", "admin_create", "admin_edit", "delete", "rollback", "proposal_create", "proposal_edit"]
     made_from: int | None
     version: int | None
     restored_from: int | None
@@ -112,7 +147,27 @@ class AgentChangeSummary:
     decided_at: AwareDatetime | None
 
 
-_SUMMARY: Final = TypeAdapter(AgentChangeSummary)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentChangeDetail(AgentChangeSummary):
+    """One change as the caller may see it. Only an admin gets the comparison."""
+
+    note: str | None
+    config: Mapping[str, object] | None
+    diff: Mapping[str, object] | None
+    suggested_change: Mapping[str, object] | None
+    current_version: int | None
+    actions: tuple[Literal["deploy", "reject", "withdraw"], ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Change(AgentChangeSummary):
+    note: str | None = field(repr=False)
+    config: str | None = field(repr=False)
+
+
+_CHANGE: Final = TypeAdapter(_Change)
+_DETAIL: Final = TypeAdapter(AgentChangeDetail)
+_PLAIN: Final = TypeAdapter(dict[str, object])
 
 
 def invalid_field(error: ValidationError) -> Refused:
@@ -144,9 +199,9 @@ async def _store(
     agent_id: str,
     base: LiveAgent | None,
     team: TeamIdentity,
-    author: str,
+    actor: Actor,
     candidate: AgentSnapshot,
-) -> AgentChangeSummary | Refused:
+) -> AgentChangeDetail | Refused:
     if base is not None:
         live: Final = await hold_live(tx, agent_id)
         if live is None or live.version != base.version:
@@ -159,15 +214,15 @@ async def _store(
         None if base is None else base.version,
         team.team_id,
         team.created_at.isoformat(),
-        author,
+        actor.user_id,
         seal(candidate),
     )
-    return _SUMMARY.validate_python(next(iter(rows)))
+    return await _detail(tx, actor, _CHANGE.validate_python(next(iter(rows))))
 
 
 async def propose(
     client: PrismaClient, auth: UserAPIKeyAuth, request: Submit, *, proxy_url: str
-) -> AgentChangeSummary | Refused:
+) -> AgentChangeDetail | Refused:
     """Store a change for review. The live agent keeps its configuration.
 
     Never raises for a refusal. It reads the team and resolves new addresses outside any transaction.
@@ -191,5 +246,117 @@ async def propose(
     current: Final = await access_of_author(client, auth, request.team_id, agent_id, creating=creating)
     if isinstance(current, Refused):
         return current
-    author: Final = str(auth.user_id)  # access_of_author refuses a key without a user
-    return await transaction(client, lambda tx: _store(tx, agent_id, base, current, author, candidate))
+    # access_of_author refuses a key without a user.
+    actor: Final = Actor(str(auth.user_id), admin=auth.user_role == LitellmUserRoles.PROXY_ADMIN)
+    return await transaction(client, lambda tx: _store(tx, agent_id, base, current, actor, candidate))
+
+
+async def _find(
+    tx: PrismaTransaction, change_id: str, actor: Actor, lock: Literal["", " FOR UPDATE"] = ""
+) -> _Change | None:
+    scope: Final = () if actor.admin else (actor.user_id,)
+    query: Final = _FIND + ("" if actor.admin else _OWN) + lock
+    row: Final = next(iter(await tx.query_raw(query, change_id, *scope)), None)
+    return None if row is None else _CHANGE.validate_python(row)
+
+
+def _readable(change: _Change) -> AgentSnapshot | None:
+    try:
+        return None if change.config is None else unseal(change.config)
+    except UnreadableRevision:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _Comparison:
+    base: AgentSnapshot | None
+    proposed: AgentSnapshot
+
+
+async def _comparison(tx: PrismaTransaction, change: _Change, proposal: AgentSnapshot | None) -> _Comparison | None:
+    """What a proposal changes. None once either side cannot be read, so that it can still be closed."""
+    if change.kind not in _PROPOSALS or proposal is None:
+        return None
+    if change.made_from is None:
+        return _Comparison(None, proposal)
+    try:
+        base: Final = await config_at(tx, change.resource_id, change.made_from)
+    except UnreadableRevision:
+        return None
+    return None if base is None else _Comparison(base, proposal)
+
+
+def _plain(value: FrozenJsonObject | None) -> Mapping[str, object] | None:
+    return None if value is None else _PLAIN.validate_json(canonical_json_bytes(value))
+
+
+def _config(actor: Actor, snapshot: AgentSnapshot | None, compared: _Comparison | None) -> FrozenJsonObject | None:
+    if actor.admin:
+        return None if snapshot is None else displayed(snapshot)
+    return None if compared is None else displayed_to_author(compared.base, compared.proposed)
+
+
+def _actions(change: _Change, actor: Actor, *, deployable: bool) -> tuple[Literal["deploy", "reject", "withdraw"], ...]:
+    if change.status != "proposed":
+        return ()
+    if change.created_by == actor.user_id:
+        return ("withdraw",)
+    return ("deploy", "reject") if deployable else ("reject",)
+
+
+async def _detail(tx: PrismaTransaction, actor: Actor, change: _Change) -> AgentChangeDetail:
+    proposal: Final = change.kind in _PROPOSALS
+    live: Final = next(iter(await tx.query_raw(_VERSION_OF, change.resource_id)), None) if proposal else None
+    current_version: Final = None if live is None else live["version"]
+    outdated: Final = change.status == "proposed" and current_version != change.made_from
+    revisable: Final = change.created_by == actor.user_id and (change.status == "rejected" or outdated)
+    snapshot: Final = _readable(change)
+    compared: Final = await _comparison(tx, change, snapshot)
+    return _DETAIL.validate_python(
+        {
+            **{column.name: getattr(change, column.name) for column in fields(AgentChangeSummary)},
+            "note": change.note,
+            "config": _plain(_config(actor, snapshot, compared)),
+            "diff": _plain(review_diff(compared.base, compared.proposed)) if compared and actor.admin else None,
+            "suggested_change": _plain(suggested_change(compared.base, compared.proposed))
+            if compared and revisable
+            else None,
+            "current_version": current_version,
+            "actions": _actions(change, actor, deployable=compared is not None and not outdated),
+        }
+    )
+
+
+async def read(client: PrismaClient, actor: Actor, change_id: str) -> AgentChangeDetail | Refused:
+    """The change ``change_id`` as ``actor`` may see it. One they may not see is not found."""
+
+    async def work(tx: PrismaTransaction) -> AgentChangeDetail | Refused:
+        change: Final = await _find(tx, change_id, actor)
+        return NOT_FOUND if change is None else await _detail(tx, actor, change)
+
+    return await transaction(client, work)
+
+
+def _decidable(change: _Change | None, actor: Actor) -> Refused | None:
+    """Why ``actor`` may not withdraw this change."""
+    if change is None or change.kind not in _PROPOSALS:
+        return NOT_FOUND
+    # For a proxy admin, an equal ID is the author even if it was deleted and made again. Otherwise recreating an
+    # account would let an admin approve their own change, and withdrawing gives nothing a rejection does not.
+    if change.created_by != actor.user_id:
+        return _WRONG_ACTOR
+    return None if change.status == "proposed" else _ALREADY_DECIDED
+
+
+async def withdraw(client: PrismaClient, actor: Actor, proposal_id: str) -> AgentChangeDetail | Refused:
+    """Close a proposal its author no longer wants. It leaves ``proposed`` at most once."""
+
+    async def work(tx: PrismaTransaction) -> AgentChangeDetail | Refused:
+        held: Final = await _find(tx, proposal_id, actor, " FOR UPDATE")
+        refusal: Final = _decidable(held, actor)
+        if refusal is not None:
+            return refusal
+        row: Final = next(iter(await tx.query_raw(_WITHDRAW, proposal_id, actor.user_id)), None)
+        return _ALREADY_DECIDED if row is None else await _detail(tx, actor, _CHANGE.validate_python(row))
+
+    return await transaction(client, work)

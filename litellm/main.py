@@ -5368,6 +5368,7 @@ def completion(
                 **mapping_args,  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
+                api_base=api_base,
                 **mapping_special_params,
             )
 
