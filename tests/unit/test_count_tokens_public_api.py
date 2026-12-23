@@ -345,3 +345,62 @@ def test_acount_tokens_counts_a_bedrock_mantle_route_model_on_mantle_in_one_requ
     assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 20, "bedrock_mantle_api")
     assert sent_paths == ["/anthropic/v1/messages/count_tokens"]
     assert json.loads(route.calls.last.request.content)["model"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.parametrize(
+    ("api_base", "mantle_api_key", "expected_url", "expected_authorization"),
+    (
+        (
+            None,
+            None,
+            "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-east-1/bedrock/aws4_request",
+        ),
+        (
+            "https://bedrock-mantle.us-west-2.api.aws/v1",
+            None,
+            "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+        ),
+        (
+            None,
+            "<BEDROCK_MANTLE_API_KEY>",
+            "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens",
+            "Bearer <BEDROCK_MANTLE_API_KEY>",
+        ),
+    ),
+    ids=("no-api-base", "public-host-in-another-region", "bedrock-mantle-api-key"),
+)
+def test_acount_tokens_counts_a_bedrock_mantle_claude_model_on_its_mantle_endpoint_in_one_request(
+    httpx_transport_clients: None,
+    monkeypatch: pytest.MonkeyPatch,
+    api_base: str | None,
+    mantle_api_key: str | None,
+    expected_url: str,
+    expected_authorization: str,
+) -> None:
+    for name in ("AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_MANTLE_API_BASE", "BEDROCK_MANTLE_REGION", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "<AWS_SESSION_TOKEN>")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    if mantle_api_key is None:
+        monkeypatch.delenv("BEDROCK_MANTLE_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", mantle_api_key)
+    with respx.mock(assert_all_called=True) as router:
+        route: Final = router.post(expected_url).mock(return_value=httpx.Response(200, json={"input_tokens": 20}))
+        result: Final = asyncio.run(
+            litellm.acount_tokens(
+                model="bedrock_mantle/anthropic.claude-opus-5-5",
+                messages=[{"role": "user", "content": "Hello, how many tokens is this?"}],
+                api_base=api_base,
+            )
+        )
+        sent_urls: Final = [str(call.request.url) for call in router.calls]
+
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 20, "bedrock_mantle_api")
+    assert sent_urls == [expected_url]
+    assert json.loads(route.calls.last.request.content)["model"] == "anthropic.claude-opus-5-5"
+    assert expected_authorization in route.calls.last.request.headers["Authorization"]
