@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 import yaml
-from integration._support.client import JSON_OBJECT, Gateway, gateway_from_environment, string_value
+from integration._support.client import JSON_OBJECT, Gateway, Scenario, gateway_from_environment, string_value
 from integration._support.database import write_rows
 from integration._support.mcp import McpPeer, call_tool, mcp_peer, tool_calls
 from integration._support.oauth_server import AuthorizationServer, oauth_server
@@ -75,6 +75,14 @@ def tickets(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway,
 
 def _permission(server: str, profile: str) -> dict[str, JsonValue]:
     return {"mcp_servers": [server], "mcp_auth_profiles": {server: profile}}
+
+
+def _access_group(gateway: Gateway, scenario: Scenario) -> str:
+    result: Final = gateway.request("POST", "/v1/access_group", {"access_group_name": uuid4().hex})
+    assert result.status_code == 201, result.text
+    group: Final = string_value(JSON_OBJECT.validate_json(result.content)["access_group_id"])
+    scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group}")
+    return group
 
 
 def _saved_grant(gateway: Gateway, key: str) -> list[dict[str, JsonValue]]:
@@ -285,10 +293,7 @@ def test_profile_grant_cannot_exceed_team_scope(tickets: tuple[Gateway, McpPeer,
 def test_new_key_and_access_group_link_to_each_other(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
     gateway, _, _ = tickets
     with gateway.scenario() as scenario:
-        result: Final = gateway.request("POST", "/v1/access_group", {"access_group_name": uuid4().hex})
-        assert result.status_code == 201, result.text
-        group: Final = string_value(JSON_OBJECT.validate_json(result.content)["access_group_id"])
-        scenario.cleanups.callback(gateway.request, "DELETE", f"/v1/access_group/{group}")
+        group: Final = _access_group(gateway, scenario)
         key: Final = scenario.key(object_permission=_permission(_SERVER, "Reader"), access_group_ids=[group, group])
         rows: Final = gateway.rows(
             "SELECT k.access_group_ids, g.assigned_key_ids = ARRAY[k.token] AS linked "
@@ -299,16 +304,78 @@ def test_new_key_and_access_group_link_to_each_other(tickets: tuple[Gateway, Mcp
         assert rows == [{"access_group_ids": [group], "linked": True}]
 
 
-def test_missing_group_rolls_back_the_entire_granted_key(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
+def test_missing_groups_are_named_and_nothing_is_saved(tickets: tuple[Gateway, McpPeer, AuthorizationServer]) -> None:
     gateway, _, _ = tickets
-    before: Final = _row_counts(gateway)
-    response: Final = gateway.request(
-        "POST",
-        "/key/generate",
-        {"object_permission": _permission(_SERVER, "Reader"), "access_group_ids": [uuid4().hex], "soft_budget": 12},
-    )
-    assert response.status_code == 409, response.text
-    assert _row_counts(gateway) == before
+    with gateway.scenario() as scenario:
+        group: Final = _access_group(gateway, scenario)
+        missing: Final = sorted((uuid4().hex, uuid4().hex))
+        before: Final = _row_counts(gateway)
+        response: Final = gateway.request(
+            "POST",
+            "/key/generate",
+            {
+                "object_permission": _permission(_SERVER, "Reader"),
+                "access_group_ids": [missing[1], group, missing[0]],
+                "soft_budget": 12,
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert f"Access group(s) not found: {missing[0]}, {missing[1]}" in response.text
+        assert _row_counts(gateway) == before
+
+
+def test_group_deleted_during_the_save_rolls_back_the_entire_granted_key(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer],
+) -> None:
+    gateway, _, _ = tickets
+    assert gateway.database_url is not None
+    with gateway.scenario() as scenario:
+        group: Final = _access_group(gateway, scenario)
+        before: Final = _row_counts(gateway)
+        write_rows(
+            "CREATE FUNCTION drop_groups() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+            'DELETE FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = ANY(NEW.access_group_ids); '
+            "RETURN NEW; END; $$",
+            (),
+            database_url=gateway.database_url,
+        )
+        try:
+            write_rows(
+                'CREATE TRIGGER drop_groups BEFORE INSERT ON "LiteLLM_VerificationToken" '
+                "FOR EACH ROW EXECUTE FUNCTION drop_groups()",
+                (),
+                database_url=gateway.database_url,
+            )
+            response: Final = gateway.request(
+                "POST",
+                "/key/generate",
+                {"object_permission": _permission(_SERVER, "Reader"), "access_group_ids": [group], "soft_budget": 12},
+            )
+            assert response.status_code == 409, response.text
+            assert _row_counts(gateway) == before
+        finally:
+            write_rows("DROP FUNCTION drop_groups() CASCADE", (), database_url=gateway.database_url)
+
+
+def test_a_group_that_still_lists_a_deleted_key_accepts_the_same_key_again(
+    tickets: tuple[Gateway, McpPeer, AuthorizationServer],
+) -> None:
+    gateway, _, _ = tickets
+    assert gateway.database_url is not None
+    with gateway.scenario() as scenario:
+        group: Final = _access_group(gateway, scenario)
+        value: Final = string_value(gateway.post("/key/generate", {})["key"])
+        gateway.post("/key/delete", {"keys": [value]})
+        token: Final = sha256(value.encode()).hexdigest()
+        write_rows(
+            'UPDATE "LiteLLM_AccessGroupTable" SET assigned_key_ids = ARRAY[%s] WHERE access_group_id = %s',
+            (token, group),
+            database_url=gateway.database_url,
+        )
+        scenario.key(key=value, object_permission=_permission(_SERVER, "Reader"), access_group_ids=[group])
+        assert gateway.rows(
+            'SELECT assigned_key_ids FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = %s', (group,)
+        ) == [{"assigned_key_ids": [token]}]
 
 
 def test_transient_conflict_retries_the_entire_granted_key(

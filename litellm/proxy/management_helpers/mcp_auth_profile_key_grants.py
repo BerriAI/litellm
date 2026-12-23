@@ -6,7 +6,7 @@ from fastapi import HTTPException
 
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
-from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups
+from litellm.proxy.management_helpers.access_group_key_sync import attach_new_key_to_groups, missing_access_groups
 from litellm.proxy.management_helpers.object_permission_utils import (
     ObjectPermissionUpsert,
     prepare_object_permission_upsert,
@@ -126,4 +126,8 @@ async def granted_key_writer(
         raise HTTPException(status_code=400, detail=f"Unknown or unusable auth profile for MCP server '{server_id}'.")
 
     canonical: Final = {server_id: profile_id(server_id) for server_id in grants}
-    return GrantedKeyWriter(client, permission, canonical, budget, tuple(dict.fromkeys(data.access_group_ids or ())))
+    groups: Final = tuple(dict.fromkeys(data.access_group_ids or ()))
+    missing: Final = await missing_access_groups(client, groups) if groups else ()
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Access group(s) not found: {', '.join(missing)}")
+    return GrantedKeyWriter(client, permission, canonical, budget, groups)
