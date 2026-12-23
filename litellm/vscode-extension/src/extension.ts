@@ -1,17 +1,75 @@
 import * as vscode from "vscode";
+import { openGetStarted, registerCommands, vscodeNotifier } from "./commands";
 import { createGatewayClient } from "./gateway";
+import { VENDOR } from "./ids";
+import { policyFilePath } from "./policy";
 import { LiteLLMChatProvider } from "./provider";
+import { SESSION_KEY_PREFIX, SessionManager } from "./session";
+import { SettingsState } from "./settings";
+import { refreshSession, revokeSession } from "./sso";
+import { StatusController } from "./status";
 
-export const VENDOR = "litellm";
-export const REFRESH_COMMAND = "litellm.refreshModels";
+const WALKTHROUGH_SHOWN_KEY = "litellm.walkthroughShown";
 
-export function activate(context: vscode.ExtensionContext): void {
-  const provider = new LiteLLMChatProvider(createGatewayClient());
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  const log = vscode.window.createOutputChannel("LiteLLM", { log: true });
+  const settings = new SettingsState(policyFilePath(process.platform, process.env), log);
+  const refreshStatus = (): void => void status.refresh();
+  const sessions = new SessionManager({
+    secrets: context.secrets,
+    tokens: {
+      refresh: (session) => refreshSession(fetch, session, Date.now),
+      revoke: async (session) => {
+        const result = await revokeSession(fetch, session);
+        if (result.kind === "failed") {
+          log.warn(`Could not revoke the LiteLLM sign-in: ${result.reason}`);
+        }
+      },
+    },
+    now: Date.now,
+    log,
+    onDidChange: refreshStatus,
+  });
+  const status: StatusController = new StatusController({
+    fetch,
+    settings,
+    sessions,
+    log,
+    onSignedInChanged: () => provider.refresh(),
+  });
+  const provider: LiteLLMChatProvider = new LiteLLMChatProvider({
+    gateway: createGatewayClient(),
+    sessions,
+    connection: () => settings.current(),
+    notifier: vscodeNotifier,
+    account: () => status.accountContext(),
+    onRequestFinished: (summary) => status.recordRequest(summary),
+  });
   context.subscriptions.push(
+    log,
+    settings,
+    status,
     provider,
     vscode.lm.registerLanguageModelChatProvider(VENDOR, provider),
-    vscode.commands.registerCommand(REFRESH_COMMAND, () => provider.refresh()),
+    ...registerCommands({ fetch, log, settings, sessions, status, provider }),
+    settings.onDidChange(() => {
+      provider.refresh();
+      refreshStatus();
+    }),
+    context.secrets.onDidChange((event) => {
+      if (event.key.startsWith(SESSION_KEY_PREFIX)) {
+        refreshStatus();
+      }
+    }),
   );
+  await settings.reloadPolicy();
+  refreshStatus();
+  const root = settings.current().gatewayRoot;
+  const signedIn = root !== undefined && (await sessions.session(root)) !== undefined;
+  if (!signedIn && context.globalState.get<boolean>(WALKTHROUGH_SHOWN_KEY) !== true) {
+    await context.globalState.update(WALKTHROUGH_SHOWN_KEY, true);
+    await openGetStarted();
+  }
 }
 
 export function deactivate(): void {}

@@ -1,0 +1,249 @@
+import { describe, expect, it } from "vitest";
+import {
+  RENEW_BEFORE_EXPIRY_MS,
+  SessionManager,
+  callWithSession,
+  parseStoredSession,
+  sessionKey,
+  type SecretStore,
+  type SessionAccess,
+  type TokenClient,
+} from "../src/session";
+import type { RefreshResult, SsoSession } from "../src/sso";
+
+const ROOT = "https://litellm.example.com";
+const NOW = 10_000_000;
+
+class MemorySecrets implements SecretStore {
+  readonly values = new Map<string, string>();
+
+  async get(key: string): Promise<string | undefined> {
+    return this.values.get(key);
+  }
+
+  async store(key: string, value: string): Promise<void> {
+    this.values.set(key, value);
+  }
+
+  async delete(key: string): Promise<void> {
+    this.values.delete(key);
+  }
+}
+
+const ssoSession = (overrides: Partial<SsoSession> = {}): SsoSession => ({
+  kind: "sso",
+  accessToken: "access-1",
+  refreshToken: "refresh-1",
+  expiresAt: NOW + 60 * 60 * 1000,
+  clientId: "client",
+  tokenEndpoint: `${ROOT}/token`,
+  revocationEndpoint: `${ROOT}/revoke`,
+  resource: ROOT,
+  userId: "u-1",
+  teamId: "team-1",
+  userEmail: "dev@example.com",
+  userAlias: undefined,
+  ...overrides,
+});
+
+interface Harness {
+  readonly manager: SessionManager;
+  readonly secrets: MemorySecrets;
+  readonly refreshed: SsoSession[];
+  readonly revoked: SsoSession[];
+  readonly warnings: string[];
+  readonly changes: { count: number };
+}
+
+const harness = (refresh: (session: SsoSession) => Promise<RefreshResult>, secrets = new MemorySecrets()): Harness => {
+  const refreshed: SsoSession[] = [];
+  const revoked: SsoSession[] = [];
+  const warnings: string[] = [];
+  const changes = { count: 0 };
+  const tokens: TokenClient = {
+    refresh: (session) => {
+      refreshed.push(session);
+      return refresh(session);
+    },
+    revoke: async (session) => {
+      revoked.push(session);
+    },
+  };
+  const manager = new SessionManager({
+    secrets,
+    tokens,
+    now: () => NOW,
+    log: { info: () => undefined, warn: (message) => warnings.push(message), error: () => undefined },
+    onDidChange: () => {
+      changes.count += 1;
+    },
+  });
+  return { manager, secrets, refreshed, revoked, warnings, changes };
+};
+
+const stored = (secrets: MemorySecrets): unknown => JSON.parse(secrets.values.get(sessionKey(ROOT)) ?? "null");
+
+const rotated = (session: SsoSession): RefreshResult => ({
+  kind: "ok",
+  session: { ...session, accessToken: "access-2", refreshToken: "refresh-2", expiresAt: NOW + 3_600_000 },
+});
+
+const expiringSoon = ssoSession({ expiresAt: NOW + RENEW_BEFORE_EXPIRY_MS - 1 });
+
+describe("SessionManager.credential", () => {
+  it("returns a fresh access token without refreshing", async () => {
+    const { manager, refreshed } = harness(async (session) => rotated(session));
+    await manager.save(ROOT, ssoSession({ expiresAt: NOW + RENEW_BEFORE_EXPIRY_MS + 1 }));
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-1", mode: "sso" });
+    expect(refreshed).toEqual([]);
+  });
+
+  it("refreshes a token that expires within five minutes and stores the rotated pair", async () => {
+    const { manager, secrets, refreshed } = harness(async (session) => rotated(session));
+    await manager.save(ROOT, expiringSoon);
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-2", mode: "sso" });
+    expect(refreshed.map((session) => session.refreshToken)).toEqual(["refresh-1"]);
+    expect(stored(secrets)).toMatchObject({ accessToken: "access-2", refreshToken: "refresh-2" });
+  });
+
+  it("shares one refresh between concurrent callers, since the refresh token is single use", async () => {
+    const release: { resolve: () => void } = { resolve: () => undefined };
+    const gate = new Promise<void>((resolve) => {
+      release.resolve = resolve;
+    });
+    const { manager, refreshed } = harness(async (session) => {
+      await gate;
+      return rotated(session);
+    });
+    await manager.save(ROOT, expiringSoon);
+    const both = Promise.all([manager.credential(ROOT), manager.credential(ROOT), manager.renewAfterRejection(ROOT, "access-1")]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    release.resolve();
+    expect(await both).toEqual([
+      { kind: "ok", apiKey: "access-2", mode: "sso" },
+      { kind: "ok", apiKey: "access-2", mode: "sso" },
+      { kind: "ok", apiKey: "access-2", mode: "sso" },
+    ]);
+    expect(refreshed).toHaveLength(1);
+  });
+
+  it("clears the stored session and signs out when the gateway answers invalid_grant", async () => {
+    const { manager, secrets, changes, warnings } = harness(async () => ({ kind: "invalid_grant" }));
+    await manager.save(ROOT, expiringSoon);
+    const changesBefore = changes.count;
+    expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
+    expect(secrets.values.has(sessionKey(ROOT))).toBe(false);
+    expect(changes.count).toBe(changesBefore + 1);
+    expect(warnings).toEqual([expect.stringContaining("Sign in again")]);
+    expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
+  });
+
+  it("keeps a session another window already rotated instead of signing out on its invalid_grant", async () => {
+    const secrets = new MemorySecrets();
+    const { manager } = harness(async () => {
+      await secrets.store(sessionKey(ROOT), JSON.stringify(ssoSession({ accessToken: "sibling-access", refreshToken: "sibling-refresh" })));
+      return { kind: "invalid_grant" };
+    }, secrets);
+    await manager.save(ROOT, expiringSoon);
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "sibling-access", mode: "sso" });
+    expect(stored(secrets)).toMatchObject({ refreshToken: "sibling-refresh" });
+  });
+
+  it("keeps the current token when the refresh fails for another reason", async () => {
+    const { manager, secrets, warnings } = harness(async () => ({ kind: "failed", reason: "token refresh could not reach the gateway: ECONNREFUSED" }));
+    await manager.save(ROOT, expiringSoon);
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-1", mode: "sso" });
+    expect(stored(secrets)).toMatchObject({ refreshToken: "refresh-1" });
+    expect(warnings).toEqual([expect.stringContaining("ECONNREFUSED")]);
+  });
+
+  it("never refreshes a virtual key and reports signed out with nothing stored", async () => {
+    const { manager, refreshed } = harness(async (session) => rotated(session));
+    expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
+    await manager.save(ROOT, { kind: "key", apiKey: "sk-virtual" });
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "sk-virtual", mode: "key" });
+    expect(await manager.renewAfterRejection(ROOT, "sk-virtual")).toEqual({ kind: "signed_out" });
+    expect(refreshed).toEqual([]);
+  });
+});
+
+describe("SessionManager.renewAfterRejection", () => {
+  it("does not spend the refresh token when the rejected token was already replaced", async () => {
+    const { manager, refreshed } = harness(async (session) => rotated(session));
+    await manager.save(ROOT, ssoSession({ accessToken: "access-current" }));
+    expect(await manager.renewAfterRejection(ROOT, "access-stale")).toEqual({ kind: "ok", apiKey: "access-current", mode: "sso" });
+    expect(refreshed).toEqual([]);
+  });
+
+  it("refreshes even a token that looked fresh once the gateway rejected it", async () => {
+    const { manager, refreshed } = harness(async (session) => rotated(session));
+    await manager.save(ROOT, ssoSession());
+    expect(await manager.renewAfterRejection(ROOT, "access-1")).toEqual({ kind: "ok", apiKey: "access-2", mode: "sso" });
+    expect(refreshed).toHaveLength(1);
+  });
+});
+
+describe("SessionManager.save and signOut", () => {
+  it("revokes the session a new sign-in replaces, and revokes and deletes on sign-out", async () => {
+    const { manager, secrets, revoked } = harness(async (session) => rotated(session));
+    await manager.save(ROOT, ssoSession());
+    await manager.save(ROOT, ssoSession({ refreshToken: "refresh-new" }));
+    expect(revoked.map((session) => session.refreshToken)).toEqual(["refresh-1"]);
+    await manager.signOut(ROOT);
+    expect(revoked.map((session) => session.refreshToken)).toEqual(["refresh-1", "refresh-new"]);
+    expect(secrets.values.size).toBe(0);
+  });
+});
+
+describe("parseStoredSession", () => {
+  it("rejects anything that is not a complete session", () => {
+    expect(parseStoredSession(undefined)).toBeUndefined();
+    expect(parseStoredSession("not json")).toBeUndefined();
+    expect(parseStoredSession(JSON.stringify({ kind: "key" }))).toBeUndefined();
+    const { refreshToken: _dropped, ...withoutRefresh } = ssoSession();
+    expect(parseStoredSession(JSON.stringify(withoutRefresh))).toBeUndefined();
+    expect(parseStoredSession(JSON.stringify(ssoSession()))).toEqual(ssoSession());
+  });
+});
+
+describe("callWithSession", () => {
+  const sessions = (mode: "sso" | "key", renewed: string | undefined): SessionAccess & { readonly renewals: string[] } => {
+    const renewals: string[] = [];
+    return {
+      renewals,
+      credential: async () => ({ kind: "ok", apiKey: "first", mode }),
+      renewAfterRejection: async (_root, rejected) => {
+        renewals.push(rejected);
+        return renewed === undefined ? { kind: "signed_out" } : { kind: "ok", apiKey: renewed, mode };
+      },
+    };
+  };
+
+  it("retries an SSO call once with the renewed token when the first answer was an expired session", async () => {
+    const access = sessions("sso", "second");
+    const calls: string[] = [];
+    const result = await callWithSession(access, ROOT, async (apiKey) => {
+      calls.push(apiKey);
+      return apiKey === "first" ? "expired" : "ok";
+    }, (value) => value === "expired");
+    expect(result).toEqual({ kind: "done", value: "ok" });
+    expect(calls).toEqual(["first", "second"]);
+  });
+
+  it("never retries more than once", async () => {
+    const calls: string[] = [];
+    const result = await callWithSession(sessions("sso", "second"), ROOT, async (apiKey) => {
+      calls.push(apiKey);
+      return "expired";
+    }, () => true);
+    expect(result).toEqual({ kind: "done", value: "expired" });
+    expect(calls).toEqual(["first", "second"]);
+  });
+
+  it("does not retry a virtual key and reports signed out when renewal ends the session", async () => {
+    const keyAccess = sessions("key", "second");
+    expect(await callWithSession(keyAccess, ROOT, async () => "expired", () => true)).toEqual({ kind: "done", value: "expired" });
+    expect(keyAccess.renewals).toEqual([]);
+    expect(await callWithSession(sessions("sso", undefined), ROOT, async () => "expired", () => true)).toEqual({ kind: "signed_out" });
+  });
+});

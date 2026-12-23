@@ -34,10 +34,11 @@ const collect = async (chunks: readonly ChatCompletionChunk[]): Promise<readonly
 };
 
 describe("responseParts", () => {
-  it("yields text deltas as they arrive and ignores empty and usage-only chunks", async () => {
+  it("yields text deltas as they arrive, skips empty ones, and reports the final usage", async () => {
     expect(await collect([chunk({ role: "assistant", content: "" }), chunk({ content: "Hel" }), chunk({ content: "lo" }), usageChunk])).toEqual([
       { kind: "text", value: "Hel" },
       { kind: "text", value: "lo" },
+      { kind: "usage", usage: { promptTokens: 3, completionTokens: 2 } },
     ]);
   });
 
@@ -74,6 +75,7 @@ describe("responseParts", () => {
     expect(await collect([chunk({ content: "half" }), chunk({}, "length"), usageChunk])).toEqual([
       { kind: "text", value: "half" },
       { kind: "truncated" },
+      { kind: "usage", usage: { promptTokens: 3, completionTokens: 2 } },
     ]);
   });
 

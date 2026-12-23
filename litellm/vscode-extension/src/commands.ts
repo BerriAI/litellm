@@ -1,0 +1,258 @@
+import * as vscode from "vscode";
+import { budgetLine } from "./account";
+import { SYSTEM_CLOCK, connectCopilotSeats, copilotConnections, createCopilotApi, type ConnectOutcome, type SeatPrompt, type SeatResult } from "./copilot";
+import { describeFailure, type FailureNotice, type GatewayFailure } from "./failures";
+import { gatewayRoot } from "./gateway";
+import { Commands, WALKTHROUGH_ID } from "./ids";
+import type { LiteLLMChatProvider, Notifier } from "./provider";
+import type { SessionManager } from "./session";
+import type { SettingsState } from "./settings";
+import { SIGN_IN_TIMEOUT_MS, runSsoSignIn, type SignInResult } from "./sso";
+import type { StatusController } from "./status";
+
+export interface CommandDeps {
+  readonly fetch: typeof fetch;
+  readonly log: vscode.LogOutputChannel;
+  readonly settings: SettingsState;
+  readonly sessions: SessionManager;
+  readonly status: StatusController;
+  readonly provider: LiteLLMChatProvider;
+}
+
+const openExternal = (url: string): Promise<boolean> => Promise.resolve(vscode.env.openExternal(vscode.Uri.parse(url)));
+
+const withCancellableProgress = <T>(title: string, run: (progress: vscode.Progress<{ message?: string }>, signal: AbortSignal) => Promise<T>): Thenable<T> =>
+  vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true }, async (progress, token) => {
+    const controller = new AbortController();
+    const subscription = token.onCancellationRequested(() => controller.abort());
+    try {
+      return await run(progress, controller.signal);
+    } finally {
+      subscription.dispose();
+    }
+  });
+
+export const showNotice = async (show: typeof vscode.window.showErrorMessage, notice: FailureNotice): Promise<void> => {
+  const picked = await show(notice.message, ...(notice.action === undefined ? [] : [notice.action.label]));
+  if (picked !== undefined && notice.action !== undefined) {
+    await vscode.commands.executeCommand(notice.action.command);
+  }
+};
+
+export const vscodeNotifier: Notifier = {
+  error: (notice) => void showNotice(vscode.window.showErrorMessage, notice),
+  warning: (notice) => void showNotice(vscode.window.showWarningMessage, notice),
+};
+
+const promptGatewayUrl = async (deps: CommandDeps): Promise<string | undefined> => {
+  const entered = await vscode.window.showInputBox({
+    title: "Sign in to LiteLLM",
+    prompt: "The address of your company's LiteLLM AI Gateway",
+    placeHolder: "https://litellm.example.com",
+    ignoreFocusOut: true,
+    validateInput: (value) => (gatewayRoot(value) === undefined ? "Enter an http or https URL" : undefined),
+  });
+  const root = entered === undefined ? undefined : gatewayRoot(entered);
+  if (root !== undefined) {
+    await deps.settings.saveGatewayUrl(root);
+  }
+  return root;
+};
+
+const runSso = (deps: CommandDeps, root: string): Thenable<SignInResult> =>
+  withCancellableProgress(`Signing in to ${root}`, (progress, signal) => {
+    progress.report({ message: "Approve the sign-in in your browser" });
+    return runSsoSignIn({ fetch: deps.fetch, openBrowser: openExternal, now: Date.now, timeoutMs: SIGN_IN_TIMEOUT_MS }, root, signal);
+  });
+
+const offerCopilotSeat = async (deps: CommandDeps, root: string): Promise<void> => {
+  if (!deps.settings.current().connectCopilotSeat) {
+    return;
+  }
+  const listed = await createCopilotApi(deps.fetch, deps.sessions, root).listConnections();
+  const unconnected = listed.kind === "ok" ? copilotConnections(listed.value).filter((connection) => !connection.connected) : [];
+  if (unconnected.length === 0) {
+    return;
+  }
+  const picked = await vscode.window.showInformationMessage(
+    "Your gateway has models that run on a GitHub Copilot seat. Connect yours to use them",
+    "Connect Copilot seat",
+  );
+  if (picked !== undefined) {
+    await vscode.commands.executeCommand(Commands.connectCopilotSeat);
+  }
+};
+
+const signInWithSso = async (deps: CommandDeps, root: string): Promise<boolean> => {
+  const result = await runSso(deps, root);
+  switch (result.kind) {
+    case "cancelled":
+      return false;
+    case "failed": {
+      deps.log.error(`SSO sign-in to ${root} failed: ${result.reason}`);
+      const picked = await vscode.window.showErrorMessage(`LiteLLM sign-in failed: ${result.reason}`, "Try again");
+      if (picked !== undefined) {
+        await vscode.commands.executeCommand(Commands.signIn);
+      }
+      return false;
+    }
+    case "ok":
+      await deps.sessions.save(root, result.value);
+      void vscode.window.showInformationMessage(`Signed in to LiteLLM as ${result.value.userEmail ?? result.value.userAlias ?? result.value.userId ?? "you"}`);
+      return true;
+  }
+};
+
+const signInWithKey = async (deps: CommandDeps, root: string): Promise<boolean> => {
+  const key = await vscode.window.showInputBox({
+    title: "Sign in to LiteLLM",
+    prompt: `Paste your LiteLLM virtual key for ${root}`,
+    password: true,
+    ignoreFocusOut: true,
+    validateInput: (value) => (value.trim() === "" ? "Paste a virtual key" : undefined),
+  });
+  if (key === undefined || key.trim() === "") {
+    return false;
+  }
+  await deps.sessions.save(root, { kind: "key", apiKey: key.trim() });
+  void vscode.window.showInformationMessage(`Signed in to LiteLLM at ${root} with a virtual key`);
+  return true;
+};
+
+export const signIn = async (deps: CommandDeps): Promise<void> => {
+  const settings = deps.settings.current();
+  const root = settings.gatewayRoot ?? (await promptGatewayUrl(deps));
+  if (root === undefined) {
+    return;
+  }
+  const signedIn = settings.signIn === "sso" ? await signInWithSso(deps, root) : await signInWithKey(deps, root);
+  if (signedIn) {
+    await deps.status.refresh();
+    await offerCopilotSeat(deps, root);
+  }
+};
+
+export const signOut = async (deps: CommandDeps): Promise<void> => {
+  const root = deps.settings.current().gatewayRoot;
+  if (root === undefined || (await deps.sessions.session(root)) === undefined) {
+    void vscode.window.showInformationMessage("You are not signed in to LiteLLM");
+    return;
+  }
+  await deps.sessions.signOut(root);
+  void vscode.window.showInformationMessage("Signed out of LiteLLM");
+};
+
+const seatFailure = (deps: CommandDeps, failure: GatewayFailure, root: string): Promise<void> =>
+  showNotice(vscode.window.showErrorMessage, describeFailure(failure, { model: "This model", gateway: root, ...deps.status.accountContext() }));
+
+const tryAgain = async (message: string): Promise<void> => {
+  const picked = await vscode.window.showWarningMessage(message, "Try again");
+  if (picked !== undefined) {
+    await vscode.commands.executeCommand(Commands.connectCopilotSeat);
+  }
+};
+
+const reportOutcome = async (deps: CommandDeps, outcome: ConnectOutcome, root: string): Promise<void> => {
+  switch (outcome.kind) {
+    case "connected":
+      void vscode.window.showInformationMessage(`GitHub Copilot connected as ${outcome.githubLogin ?? "your GitHub account"}`);
+      return;
+    case "denied":
+      return tryAgain("Not connected. The GitHub sign-in was denied");
+    case "expired":
+      return tryAgain("Not connected. The GitHub code expired before it was approved");
+    case "no_copilot_seat":
+      void vscode.window.showWarningMessage("Your GitHub account has no Copilot seat. The other gateway models still work");
+      return;
+    case "failed":
+      return seatFailure(deps, outcome.failure, root);
+    case "cancelled":
+      return;
+  }
+};
+
+const reportSeat = async (deps: CommandDeps, result: SeatResult, root: string): Promise<void> => {
+  switch (result.kind) {
+    case "none_needed":
+      void vscode.window.showInformationMessage(
+        result.connectedAs.length === 0
+          ? "This gateway has no GitHub Copilot seat models to connect"
+          : `GitHub Copilot is already connected as ${result.connectedAs.join(", ")}`,
+      );
+      return;
+    case "failed":
+      return seatFailure(deps, result.failure, root);
+    case "finished":
+      return reportOutcome(deps, result.outcome, root);
+  }
+};
+
+export const connectCopilotSeat = async (deps: CommandDeps): Promise<void> => {
+  const root = deps.settings.current().gatewayRoot;
+  if (root === undefined || (await deps.sessions.session(root)) === undefined) {
+    const picked = await vscode.window.showWarningMessage("Sign in to LiteLLM before you connect your GitHub Copilot seat", "Sign in");
+    if (picked !== undefined) {
+      await vscode.commands.executeCommand(Commands.signIn);
+    }
+    return;
+  }
+  const api = createCopilotApi(deps.fetch, deps.sessions, root);
+  const result = await withCancellableProgress("Connecting your GitHub Copilot seat", (progress, signal) => {
+    const prompt: SeatPrompt = async (flow) => {
+      await vscode.env.clipboard.writeText(flow.userCode);
+      progress.report({ message: `Enter code ${flow.userCode} on GitHub. It is on your clipboard` });
+      await openExternal(flow.verificationUri);
+    };
+    return connectCopilotSeats(api, prompt, SYSTEM_CLOCK, signal);
+  });
+  await deps.status.refresh();
+  await reportSeat(deps, result, root);
+};
+
+export const showBudget = async (deps: CommandDeps): Promise<void> => {
+  await deps.status.refresh();
+  const account = deps.status.snapshot;
+  const lines =
+    account === undefined
+      ? ["Your budget could not be read from the gateway. Check the LiteLLM log for details"]
+      : account.budgets.length === 0
+        ? ["No budget applies to you on this gateway"]
+        : account.budgets.map(budgetLine);
+  await vscode.window.showInformationMessage("LiteLLM budget", { modal: true, detail: lines.join("\n") });
+};
+
+interface MenuItem extends vscode.QuickPickItem {
+  readonly command: string;
+}
+
+const MENU: readonly MenuItem[] = [
+  { label: "View budget details", command: Commands.showBudget },
+  { label: "Connect GitHub Copilot seat", command: Commands.connectCopilotSeat },
+  { label: "Refresh models", command: Commands.refreshModels },
+  { label: "Get started", command: Commands.getStarted },
+  { label: "Show log", command: Commands.showLog },
+  { label: "Sign out", command: Commands.signOut },
+];
+
+export const showMenu = async (): Promise<void> => {
+  const picked = await vscode.window.showQuickPick(MENU, { title: "LiteLLM" });
+  if (picked !== undefined) {
+    await vscode.commands.executeCommand(picked.command);
+  }
+};
+
+export const openGetStarted = (): Thenable<unknown> => vscode.commands.executeCommand(Commands.openWalkthrough, WALKTHROUGH_ID, false);
+
+export const registerCommands = (deps: CommandDeps): readonly vscode.Disposable[] => [
+  vscode.commands.registerCommand(Commands.signIn, () => signIn(deps)),
+  vscode.commands.registerCommand(Commands.signOut, () => signOut(deps)),
+  vscode.commands.registerCommand(Commands.connectCopilotSeat, () => connectCopilotSeat(deps)),
+  vscode.commands.registerCommand(Commands.refreshModels, async () => {
+    deps.provider.refresh();
+    await deps.status.refresh();
+  }),
+  vscode.commands.registerCommand(Commands.showBudget, () => showBudget(deps)),
+  vscode.commands.registerCommand(Commands.showMenu, showMenu),
+  vscode.commands.registerCommand(Commands.getStarted, openGetStarted),
+  vscode.commands.registerCommand(Commands.showLog, () => deps.log.show()),
+];

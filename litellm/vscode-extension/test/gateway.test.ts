@@ -139,6 +139,13 @@ describe("listModelGroups", () => {
     });
   });
 
+  it("reports a gateway that cannot be reached instead of throwing", async () => {
+    const gateway = await startGateway(() => undefined);
+    servers.splice(0).forEach((server) => server.close());
+    const result = await createGatewayClient().listModelGroups({ baseUrl: gateway.url, apiKey: "sk" }, new AbortController().signal);
+    expect(result).toEqual({ kind: "unreachable", reason: "ECONNREFUSED" });
+  });
+
   it("reports a payload that is not a model group listing", async () => {
     const gateway = await startGateway((_request, response) => {
       response.writeHead(200, { "content-type": "application/json" });
@@ -167,12 +174,13 @@ describe("streamChatCompletion", () => {
       reasoningEffort: "high",
       modelOptions: {},
     });
-    const chunks = await createGatewayClient().streamChatCompletion(configFor(`${gateway.url}/`, "sk-test"), params, new AbortController().signal);
+    const stream = await createGatewayClient().streamChatCompletion(configFor(`${gateway.url}/`, "sk-test"), params, new AbortController().signal);
     const contents: string[] = [];
-    for await (const chunk of chunks) {
+    for await (const chunk of stream.chunks) {
       contents.push(chunk.choices[0]?.delta.content ?? "");
     }
     expect(contents.join("")).toBe("Hi");
+    expect(stream.fallbackErrors).toBeUndefined();
     const [request] = gateway.requests;
     expect(request).toMatchObject({ method: "POST", url: "/v1/chat/completions", authorization: "Bearer sk-test", userAgent: USER_AGENT });
     expect(JSON.parse(request?.body ?? "{}")).toMatchObject({
@@ -182,6 +190,24 @@ describe("streamChatCompletion", () => {
       reasoning_effort: "high",
       messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
     });
+  });
+
+  it("hands back the gateway's fallback errors header with the stream", async () => {
+    const fallbackErrors = JSON.stringify([{ message: "copilot down", type: "authentication_error", code: "401" }]);
+    const gateway = await startGateway((_request, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream", "x-litellm-fallback-errors": fallbackErrors });
+      response.end("data: [DONE]\n\n");
+    });
+    const params = buildChatCompletionParams({
+      model: "gpt-5.6",
+      messages: [{ role: 1, content: [{ value: "hello" }], name: undefined }],
+      tools: [],
+      requireToolCall: false,
+      reasoningEffort: undefined,
+      modelOptions: {},
+    });
+    const stream = await createGatewayClient().streamChatCompletion({ baseUrl: gateway.url, apiKey: "sk" }, params, new AbortController().signal);
+    expect(stream.fallbackErrors).toBe(fallbackErrors);
   });
 
   it("leaves retries to the gateway instead of resending a failed request", async () => {

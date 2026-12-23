@@ -1,0 +1,197 @@
+import { APIConnectionError, APIError, APIUserAbortError } from "openai";
+import { summarizeErrorBody } from "./gateway";
+import { describeNetworkError, isRecord, optionalString, parseJson } from "./http";
+import { Commands } from "./ids";
+import { formatUsd } from "./models";
+
+export interface ErrorEnvelope {
+  readonly message: string | undefined;
+  readonly type: string | undefined;
+}
+
+export type AccessScope = "team" | "key" | "user" | "org" | "project" | "other";
+
+export type GatewayFailure =
+  | { readonly kind: "signed_out"; readonly expired: boolean }
+  | { readonly kind: "copilot_not_connected"; readonly credential: string }
+  | { readonly kind: "budget_exceeded"; readonly spend: number | undefined; readonly maxBudget: number | undefined }
+  | { readonly kind: "model_not_allowed"; readonly scope: AccessScope }
+  | { readonly kind: "unreachable"; readonly reason: string }
+  | { readonly kind: "other"; readonly message: string };
+
+export interface FixAction {
+  readonly label: string;
+  readonly command: string;
+}
+
+export interface FailureNotice {
+  readonly message: string;
+  readonly action: FixAction | undefined;
+}
+
+export interface FailureContext {
+  readonly model: string;
+  readonly gateway: string;
+  readonly teamName: string | undefined;
+  readonly budgetResetsAt: string | undefined;
+}
+
+const COPILOT_MESSAGES: readonly RegExp[] = [
+  /has not connected GitHub Copilot for '([^']*)'/,
+  /GitHub rejected the GitHub Copilot connection for credential '([^']*)'/,
+];
+
+const BUDGET_NUMBERS = /Current cost:\s*([-+0-9.eE]+),\s*Max budget:\s*([-+0-9.eE]+)/;
+
+const ACCESS_SCOPES: ReadonlyMap<string, AccessScope> = new Map([
+  ["team_model_access_denied", "team"],
+  ["key_model_access_denied", "key"],
+  ["user_model_access_denied", "user"],
+  ["org_model_access_denied", "org"],
+  ["project_model_access_denied", "project"],
+]);
+
+export const copilotCredentialIn = (message: string): string | undefined =>
+  COPILOT_MESSAGES.map((pattern) => pattern.exec(message)?.[1]).find((credential) => credential !== undefined);
+
+const finiteNumber = (text: string | undefined): number | undefined => {
+  const value = text === undefined ? Number.NaN : Number(text);
+  return Number.isFinite(value) ? value : undefined;
+};
+
+const budgetNumbers = (message: string): { readonly spend: number | undefined; readonly maxBudget: number | undefined } => {
+  const match = BUDGET_NUMBERS.exec(message);
+  return { spend: finiteNumber(match?.[1]), maxBudget: finiteNumber(match?.[2]) };
+};
+
+export const classifyFailure = (status: number | undefined, envelope: ErrorEnvelope, summary: string): GatewayFailure => {
+  const message = envelope.message ?? summary;
+  const credential = copilotCredentialIn(message);
+  if (credential !== undefined) {
+    return { kind: "copilot_not_connected", credential };
+  }
+  const type = envelope.type;
+  if (type === "budget_exceeded") {
+    return { kind: "budget_exceeded", ...budgetNumbers(message) };
+  }
+  if (type?.endsWith("_model_access_denied") === true) {
+    return { kind: "model_not_allowed", scope: ACCESS_SCOPES.get(type) ?? "other" };
+  }
+  if (type === "expired_key") {
+    return { kind: "signed_out", expired: true };
+  }
+  if (status === 401 && type === "auth_error") {
+    return { kind: "signed_out", expired: false };
+  }
+  return { kind: "other", message: summary };
+};
+
+export const envelopeFromBody = (body: string): ErrorEnvelope => {
+  const parsed = parseJson(body);
+  const error = isRecord(parsed) ? parsed.error : undefined;
+  return isRecord(error) ? { message: optionalString(error.message), type: optionalString(error.type) } : { message: undefined, type: undefined };
+};
+
+export const isExpiredKeyBody = (status: number, body: string): boolean => status === 401 && envelopeFromBody(body).type === "expired_key";
+
+export const classifyHttpFailure = (status: number, body: string): GatewayFailure =>
+  classifyFailure(status, envelopeFromBody(body), summarizeErrorBody(body));
+
+const envelopeFromApiError = (error: APIError): ErrorEnvelope => ({
+  message: isRecord(error.error) ? optionalString(error.error.message) : undefined,
+  type: error.type ?? undefined,
+});
+
+export const classifyThrown = (error: unknown): GatewayFailure | undefined => {
+  if (error instanceof APIUserAbortError) {
+    return undefined;
+  }
+  if (error instanceof APIConnectionError) {
+    return { kind: "unreachable", reason: describeNetworkError(error) };
+  }
+  if (error instanceof APIError) {
+    return classifyFailure(error.status, envelopeFromApiError(error), error.message);
+  }
+  return undefined;
+};
+
+export const isExpiredSession = (failure: GatewayFailure | undefined): boolean =>
+  failure?.kind === "signed_out" && failure.expired;
+
+export const formatResetDate = (iso: string): string | undefined => {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? undefined : date.toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" });
+};
+
+const whoCannotUse = (scope: AccessScope, teamName: string | undefined): string => {
+  switch (scope) {
+    case "team":
+      return teamName ?? "Your team";
+    case "key":
+      return "Your key";
+    case "user":
+      return "Your account";
+    case "org":
+      return "Your organization";
+    case "project":
+      return "Your project";
+    case "other":
+      return "You";
+  }
+};
+
+const budgetMessage = (failure: Extract<GatewayFailure, { kind: "budget_exceeded" }>, resetsAt: string | undefined): string => {
+  const used =
+    failure.spend === undefined || failure.maxBudget === undefined
+      ? "You have reached your LiteLLM budget"
+      : `You have used ${formatUsd(failure.spend)} of ${formatUsd(failure.maxBudget)}`;
+  const reset = resetsAt === undefined ? undefined : formatResetDate(resetsAt);
+  return reset === undefined ? used : `${used}. Resets on ${reset}`;
+};
+
+export const describeFailure = (failure: GatewayFailure, context: FailureContext): FailureNotice => {
+  switch (failure.kind) {
+    case "signed_out":
+      return {
+        message: "You were signed out of LiteLLM. Your chat is kept",
+        action: { label: "Sign in again", command: Commands.signIn },
+      };
+    case "copilot_not_connected":
+      return {
+        message: `${context.model} runs on a GitHub Copilot seat that is not connected`,
+        action: { label: "Connect Copilot seat", command: Commands.connectCopilotSeat },
+      };
+    case "budget_exceeded":
+      return {
+        message: budgetMessage(failure, context.budgetResetsAt),
+        action: { label: "View my usage", command: Commands.showBudget },
+      };
+    case "model_not_allowed":
+      return {
+        message: `${whoCannotUse(failure.scope, context.teamName)} cannot use ${context.model} on this gateway`,
+        action: { label: "Pick a model", command: Commands.openModelPicker },
+      };
+    case "unreachable":
+      return {
+        message: `Could not reach ${context.gateway}. Check your VPN. The request was not sent anywhere else`,
+        action: { label: "Try again", command: Commands.refreshModels },
+      };
+    case "other":
+      return { message: failure.message, action: undefined };
+  }
+};
+
+const fallbackMessages = (header: string): readonly string[] => {
+  const parsed = parseJson(header);
+  return Array.isArray(parsed)
+    ? parsed.map((entry: unknown) => (isRecord(entry) ? optionalString(entry.message) : undefined)).filter((message): message is string => message !== undefined)
+    : [];
+};
+
+export const copilotFallbackIn = (header: string | undefined): boolean =>
+  header !== undefined && fallbackMessages(header).some((message) => copilotCredentialIn(message) !== undefined);
+
+export const fallbackWarning = (model: string): FailureNotice => ({
+  message: `This answer came from a fallback model, not ${model}, because your GitHub Copilot seat is not connected`,
+  action: { label: "Connect Copilot seat", command: Commands.connectCopilotSeat },
+});

@@ -1,10 +1,13 @@
 .gitignore
 .vscodeignore
+.vscode/**
 node_modules/**
 src/**
 test/**
+coverage/**
 tsconfig.json
 package-lock.json
+vitest.config.mts
+**/*.ts
 **/*.map
 **/*.vsix
-vitest.config.mts

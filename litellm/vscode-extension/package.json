@@ -1,9 +1,14 @@
 {
   "name": "litellm-vscode",
   "displayName": "LiteLLM",
-  "description": "Chat with every model behind your LiteLLM AI Gateway in VS Code, with live pricing and reasoning effort controls in the model picker",
-  "version": "0.1.0",
+  "description": "Use GitHub Copilot Chat through your company's LiteLLM AI Gateway. Sign in with SSO, pick from the models your team is allowed to use, and see what each request cost.",
+  "version": "2.0.0",
   "publisher": "litellm",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#0B1220",
+    "theme": "dark"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -29,7 +34,13 @@
     "copilot"
   ],
   "main": "./dist/extension.js",
-  "activationEvents": [],
+  "extensionKind": [
+    "ui",
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
     "languageModelChatProviders": [
       {
@@ -60,9 +71,133 @@
     ],
     "commands": [
       {
+        "command": "litellm.signIn",
+        "title": "Sign In",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.signOut",
+        "title": "Sign Out",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.connectCopilotSeat",
+        "title": "Connect GitHub Copilot Seat",
+        "category": "LiteLLM"
+      },
+      {
         "command": "litellm.refreshModels",
         "title": "Refresh Models",
         "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.showBudget",
+        "title": "View Budget Details",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.getStarted",
+        "title": "Get Started",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.showLog",
+        "title": "Show Log",
+        "category": "LiteLLM"
+      },
+      {
+        "command": "litellm.showMenu",
+        "title": "Show Status Menu",
+        "category": "LiteLLM"
+      }
+    ],
+    "configuration": {
+      "title": "LiteLLM",
+      "properties": {
+        "litellm.gatewayUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "markdownDescription": "Address of your company's LiteLLM AI Gateway, for example `https://litellm.example.com`. `LiteLLM: Sign In` asks for it when it is empty. A managed policy file from your admin overrides it"
+        },
+        "litellm.signIn": {
+          "type": "string",
+          "enum": [
+            "sso",
+            "key"
+          ],
+          "enumDescriptions": [
+            "Sign in through your company's SSO in the browser. The extension renews the sign-in in the background",
+            "Paste a LiteLLM virtual key, for gateways without SSO"
+          ],
+          "default": "sso",
+          "scope": "application",
+          "description": "How LiteLLM: Sign In signs you in to the gateway. A managed policy file from your admin overrides it"
+        },
+        "litellm.connectCopilotSeat": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "After you sign in, offer to connect your GitHub Copilot seat when the gateway has models that run on one. A managed policy file from your admin overrides it"
+        }
+      }
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "litellm.signOut",
+          "when": "litellm.signedIn"
+        },
+        {
+          "command": "litellm.showBudget",
+          "when": "litellm.signedIn"
+        },
+        {
+          "command": "litellm.showMenu",
+          "when": "false"
+        }
+      ]
+    },
+    "walkthroughs": [
+      {
+        "id": "getStarted",
+        "title": "Get started with LiteLLM",
+        "description": "Use GitHub Copilot Chat through your company's LiteLLM AI Gateway",
+        "steps": [
+          {
+            "id": "signIn",
+            "title": "Sign in to your gateway",
+            "description": "Sign in with your company's SSO, or with a virtual key if your gateway does not use SSO. The extension keeps the sign-in fresh, so you never paste a token again\n[Sign in](command:litellm.signIn)",
+            "media": {
+              "markdown": "media/walkthrough/sign-in.md"
+            },
+            "completionEvents": [
+              "onContext:litellm.signedIn"
+            ]
+          },
+          {
+            "id": "connectCopilotSeat",
+            "title": "Connect your GitHub Copilot seat",
+            "description": "Some gateway models run on your own GitHub Copilot seat. Connect it once with a code from GitHub. This step is done already when your gateway has no such models\n[Connect Copilot seat](command:litellm.connectCopilotSeat)",
+            "media": {
+              "markdown": "media/walkthrough/copilot-seat.md"
+            },
+            "completionEvents": [
+              "onContext:litellm.copilotSeatReady"
+            ]
+          },
+          {
+            "id": "openChat",
+            "title": "Open Copilot Chat",
+            "description": "Pick one of your gateway's models in the chat model picker. Each one shows its price per 1M tokens\n[Open Copilot Chat](command:workbench.action.chat.open)",
+            "media": {
+              "markdown": "media/walkthrough/open-chat.md"
+            },
+            "completionEvents": [
+              "onCommand:workbench.action.chat.open"
+            ]
+          }
+        ]
       }
     ]
   },

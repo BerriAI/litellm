@@ -1,0 +1,137 @@
+import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortError } from "openai";
+import { describe, expect, it } from "vitest";
+import {
+  classifyHttpFailure,
+  classifyThrown,
+  copilotFallbackIn,
+  describeFailure,
+  type FailureContext,
+  type GatewayFailure,
+} from "../src/failures";
+import { Commands } from "../src/ids";
+
+const envelope = (message: string, type: string, code: number): string => JSON.stringify({ error: { message, type, param: null, code: String(code) } });
+
+const NOT_CONNECTED = "User 'u-1' (the owner of this key) has not connected GitHub Copilot for 'copilot-seat'.";
+const REJECTED =
+  "GitHub rejected the GitHub Copilot connection for credential 'copilot-seat'. Reconnect GitHub Copilot for credential 'copilot-seat' in the LiteLLM UI (LLM Credentials)";
+
+const context: FailureContext = {
+  model: "claude-sonnet-4-5",
+  gateway: "https://litellm.example.com",
+  teamName: "Payments Platform",
+  budgetResetsAt: "2027-01-01T00:00:00Z",
+};
+
+describe("classifyHttpFailure", () => {
+  it("maps each gateway error the extension has a fix for", () => {
+    const cases: readonly (readonly [number, string, GatewayFailure])[] = [
+      [401, envelope("Authentication Error - Expired Key", "expired_key", 401), { kind: "signed_out", expired: true }],
+      [401, envelope("Authentication Error, Invalid proxy server token passed", "auth_error", 401), { kind: "signed_out", expired: false }],
+      [401, envelope(NOT_CONNECTED, "authentication_error", 401), { kind: "copilot_not_connected", credential: "copilot-seat" }],
+      [401, envelope(REJECTED, "authentication_error", 401), { kind: "copilot_not_connected", credential: "copilot-seat" }],
+      [
+        422,
+        envelope("Budget has been exceeded! Current cost: 200.0, Max budget: 200.0", "budget_exceeded", 422),
+        { kind: "budget_exceeded", spend: 200, maxBudget: 200 },
+      ],
+      [
+        429,
+        envelope("Budget has been exceeded! Current cost: 63.4, Max budget: 50", "budget_exceeded", 429),
+        { kind: "budget_exceeded", spend: 63.4, maxBudget: 50 },
+      ],
+      [403, envelope("team not allowed", "team_model_access_denied", 403), { kind: "model_not_allowed", scope: "team" }],
+      [403, envelope("key not allowed", "key_model_access_denied", 403), { kind: "model_not_allowed", scope: "key" }],
+      [403, envelope("user not allowed", "user_model_access_denied", 403), { kind: "model_not_allowed", scope: "user" }],
+      [403, envelope("agent not allowed", "agent_model_access_denied", 403), { kind: "model_not_allowed", scope: "other" }],
+    ];
+    cases.forEach(([status, body, expected]) => expect(classifyHttpFailure(status, body)).toEqual(expected));
+  });
+
+  it("keeps the summarized gateway message for everything else", () => {
+    expect(classifyHttpFailure(500, envelope("upstream exploded", "internal_server_error", 500))).toEqual({ kind: "other", message: "upstream exploded" });
+    expect(classifyHttpFailure(403, envelope("forbidden", "auth_error", 403))).toEqual({ kind: "other", message: "forbidden" });
+    expect(classifyHttpFailure(502, "<html>Bad Gateway</html>")).toEqual({ kind: "other", message: "<html>Bad Gateway</html>" });
+  });
+
+  it("reports a budget error without numbers as unknown amounts", () => {
+    expect(classifyHttpFailure(429, envelope("Team budget exceeded", "budget_exceeded", 429))).toEqual({
+      kind: "budget_exceeded",
+      spend: undefined,
+      maxBudget: undefined,
+    });
+  });
+});
+
+describe("classifyThrown", () => {
+  it("maps the OpenAI SDK's errors from the chat stream", () => {
+    const expired = APIError.generate(401, { error: { message: "Expired Key", type: "expired_key", param: null, code: "401" } }, undefined, new Headers());
+    const midStream = new APIError(undefined, { message: NOT_CONNECTED, type: "authentication_error" }, undefined, new Headers());
+    expect(classifyThrown(expired)).toEqual({ kind: "signed_out", expired: true });
+    expect(classifyThrown(midStream)).toEqual({ kind: "copilot_not_connected", credential: "copilot-seat" });
+  });
+
+  it("treats connection errors, DNS failures, and timeouts as an unreachable gateway", () => {
+    const dns = Object.assign(new Error("getaddrinfo ENOTFOUND litellm.example.com"), { code: "ENOTFOUND" });
+    expect(classifyThrown(new APIConnectionError({ cause: dns }))).toEqual({ kind: "unreachable", reason: "ENOTFOUND" });
+    expect(classifyThrown(new APIConnectionTimeoutError())).toMatchObject({ kind: "unreachable" });
+  });
+
+  it("leaves cancellations and the extension's own errors alone", () => {
+    expect(classifyThrown(new APIUserAbortError())).toBeUndefined();
+    expect(classifyThrown(new Error("Model returned invalid JSON arguments for tool grep: {oops"))).toBeUndefined();
+  });
+});
+
+describe("describeFailure", () => {
+  it("gives each failure one plain-language message and the one button that fixes it", () => {
+    const cases: readonly (readonly [GatewayFailure, string, string | undefined, string | undefined])[] = [
+      [{ kind: "signed_out", expired: true }, "You were signed out of LiteLLM. Your chat is kept", "Sign in again", Commands.signIn],
+      [
+        { kind: "copilot_not_connected", credential: "copilot-seat" },
+        "claude-sonnet-4-5 runs on a GitHub Copilot seat that is not connected",
+        "Connect Copilot seat",
+        Commands.connectCopilotSeat,
+      ],
+      [{ kind: "budget_exceeded", spend: 200, maxBudget: 200 }, "You have used $200.00 of $200.00. Resets on January 1", "View my usage", Commands.showBudget],
+      [
+        { kind: "model_not_allowed", scope: "team" },
+        "Payments Platform cannot use claude-sonnet-4-5 on this gateway",
+        "Pick a model",
+        "workbench.action.chat.openModelPicker",
+      ],
+      [{ kind: "model_not_allowed", scope: "key" }, "Your key cannot use claude-sonnet-4-5 on this gateway", "Pick a model", Commands.openModelPicker],
+      [
+        { kind: "unreachable", reason: "ENOTFOUND" },
+        "Could not reach https://litellm.example.com. Check your VPN. The request was not sent anywhere else",
+        "Try again",
+        Commands.refreshModels,
+      ],
+      [{ kind: "other", message: "upstream exploded" }, "upstream exploded", undefined, undefined],
+    ];
+    cases.forEach(([failure, message, label, command]) =>
+      expect(describeFailure(failure, context)).toEqual({ message, action: label === undefined || command === undefined ? undefined : { label, command } }),
+    );
+  });
+
+  it("leaves out the reset date and the team name when they are not known", () => {
+    const unknown: FailureContext = { ...context, teamName: undefined, budgetResetsAt: undefined };
+    expect(describeFailure({ kind: "budget_exceeded", spend: 12.5, maxBudget: 10 }, unknown).message).toBe("You have used $12.50 of $10.00");
+    expect(describeFailure({ kind: "budget_exceeded", spend: undefined, maxBudget: undefined }, unknown).message).toBe("You have reached your LiteLLM budget");
+    expect(describeFailure({ kind: "model_not_allowed", scope: "team" }, unknown).message).toBe("Your team cannot use claude-sonnet-4-5 on this gateway");
+  });
+});
+
+describe("copilotFallbackIn", () => {
+  it("finds a Copilot connection error a fallback hid", () => {
+    expect(copilotFallbackIn(JSON.stringify([{ message: "rate limited", type: "rate_limit_error", code: "429" }, { message: REJECTED, type: "authentication_error", code: "401" }]))).toBe(true);
+    expect(copilotFallbackIn(JSON.stringify([{ message: NOT_CONNECTED, type: "authentication_error", code: "401" }]))).toBe(true);
+  });
+
+  it("ignores unrelated fallbacks, a missing header, and a header that is not JSON", () => {
+    expect(copilotFallbackIn(JSON.stringify([{ message: "rate limited", type: "rate_limit_error", code: "429" }]))).toBe(false);
+    expect(copilotFallbackIn(undefined)).toBe(false);
+    expect(copilotFallbackIn("not json")).toBe(false);
+    expect(copilotFallbackIn(JSON.stringify({ message: NOT_CONNECTED }))).toBe(false);
+  });
+});

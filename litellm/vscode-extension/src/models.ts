@@ -27,6 +27,7 @@ export interface ConfigurationSchema {
 }
 
 export interface ModelDescriptor {
+  readonly prices: ModelPrices;
   readonly id: string;
   readonly name: string;
   readonly family: string;
@@ -88,11 +89,22 @@ export const parseModelGroups = (body: unknown): ModelGroupsParseResult => {
 
 const isChatGroup = (group: ModelGroupInfo): boolean => group.mode === undefined || group.mode === "chat";
 
-export const formatUsdPerMillionTokens = (costPerToken: number): string => {
-  const perMillion = costPerToken * 1_000_000;
-  const digits = perMillion === 0 || perMillion >= 0.01 ? perMillion.toFixed(2) : perMillion.toPrecision(2);
-  return `$${digits}`;
-};
+export const formatUsd = (amount: number): string =>
+  `$${amount === 0 || Math.abs(amount) >= 0.01 ? amount.toFixed(2) : amount.toPrecision(2)}`;
+
+export const formatUsdPerMillionTokens = (costPerToken: number): string => formatUsd(costPerToken * 1_000_000);
+
+export type ModelPrices = Pick<ModelGroupInfo, "inputCostPerToken" | "outputCostPerToken">;
+
+export interface TokenUsage {
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+}
+
+export const requestCost = (usage: TokenUsage | undefined, prices: ModelPrices): number | undefined =>
+  usage === undefined || prices.inputCostPerToken === undefined || prices.outputCostPerToken === undefined
+    ? undefined
+    : usage.promptTokens * prices.inputCostPerToken + usage.completionTokens * prices.outputCostPerToken;
 
 const priceLine = (label: string, costPerToken: number | undefined): string =>
   costPerToken === undefined ? `${label}: no price configured` : `${label}: ${formatUsdPerMillionTokens(costPerToken)} per 1M tokens`;
@@ -146,6 +158,7 @@ const tooltipFor = (group: ModelGroupInfo): string => {
 };
 
 const describeGroup = (group: ModelGroupInfo): ModelDescriptor => ({
+  prices: { inputCostPerToken: group.inputCostPerToken, outputCostPerToken: group.outputCostPerToken },
   id: group.modelGroup,
   name: group.modelGroup,
   family: group.modelGroup,

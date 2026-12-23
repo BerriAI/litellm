@@ -1,7 +1,9 @@
 import OpenAI from "openai";
 import type { ChatCompletionChunk, ChatCompletionCreateParamsStreaming } from "openai/resources/chat/completions";
-import packageJson from "../package.json";
+import { USER_AGENT, isRecord, sendRequest } from "./http";
 import { parseModelGroups, type ConfigurationValues, type ModelGroupInfo } from "./models";
+
+export { USER_AGENT } from "./http";
 
 export interface GatewayConfig {
   readonly baseUrl: string;
@@ -17,19 +19,21 @@ export type GatewayConfigResult =
 export type ModelGroupsResult =
   | { readonly kind: "ok"; readonly groups: readonly ModelGroupInfo[] }
   | { readonly kind: "http_error"; readonly status: number; readonly body: string }
-  | { readonly kind: "invalid_response"; readonly reason: string };
+  | { readonly kind: "invalid_response"; readonly reason: string }
+  | { readonly kind: "unreachable"; readonly reason: string };
+
+export interface ChatStream {
+  readonly chunks: AsyncIterable<ChatCompletionChunk>;
+  readonly fallbackErrors: string | undefined;
+}
 
 export interface GatewayClient {
   listModelGroups(config: GatewayConfig, signal: AbortSignal): Promise<ModelGroupsResult>;
-  streamChatCompletion(
-    config: GatewayConfig,
-    params: ChatCompletionCreateParamsStreaming,
-    signal: AbortSignal,
-  ): Promise<AsyncIterable<ChatCompletionChunk>>;
+  streamChatCompletion(config: GatewayConfig, params: ChatCompletionCreateParamsStreaming, signal: AbortSignal): Promise<ChatStream>;
 }
 
-export const USER_AGENT = `litellm-vscode/${packageJson.version}`;
 export const ERROR_SUMMARY_LIMIT = 200;
+export const FALLBACK_ERRORS_HEADER = "x-litellm-fallback-errors";
 
 const GATEWAY_PROTOCOLS: ReadonlySet<string> = new Set(["http:", "https:"]);
 
@@ -63,11 +67,20 @@ export const gatewayConfigFrom = (configuration: ConfigurationValues | undefined
   return root === undefined ? { kind: "invalid_url", baseUrl } : { kind: "ok", config: { baseUrl: root, apiKey } };
 };
 
+const canonicalGateway = (root: string): string => {
+  const url = new URL(root);
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+};
+
+export const sameGateway = (left: string, right: string): boolean => {
+  const leftRoot = gatewayRoot(left);
+  const rightRoot = gatewayRoot(right);
+  return leftRoot !== undefined && rightRoot !== undefined && canonicalGateway(leftRoot) === canonicalGateway(rightRoot);
+};
+
 export const modelGroupInfoUrl = (root: string): string => `${root}/model_group/info`;
 
 export const openAiBaseUrl = (root: string): string => `${root}/v1`;
-
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
 
 const errorMessageIn = (body: string): string | undefined => {
   try {
@@ -91,17 +104,23 @@ export const summarizeErrorBody = (body: string): string => {
 
 export const createGatewayClient = (fetchImpl: typeof fetch = fetch): GatewayClient => ({
   async listModelGroups(config, signal) {
-    const response = await fetchImpl(modelGroupInfoUrl(config.baseUrl), {
-      headers: { Authorization: `Bearer ${config.apiKey}`, "User-Agent": USER_AGENT },
-      signal,
-    });
-    if (!response.ok) {
-      return { kind: "http_error", status: response.status, body: await response.text() };
+    const result = await sendRequest(fetchImpl, { method: "GET", url: modelGroupInfoUrl(config.baseUrl), bearer: config.apiKey, signal });
+    switch (result.kind) {
+      case "ok": {
+        const parsed = parseModelGroups(result.body);
+        return parsed.kind === "ok" ? parsed : { kind: "invalid_response", reason: parsed.reason };
+      }
+      case "http_error":
+        return result;
+      case "redirected":
+        return { kind: "invalid_response", reason: `redirected to ${result.location ?? "another address"}` };
+      case "invalid_json":
+        return { kind: "invalid_response", reason: "response is not JSON" };
+      case "unreachable":
+        return result;
     }
-    const parsed = parseModelGroups(await response.json());
-    return parsed.kind === "ok" ? parsed : { kind: "invalid_response", reason: parsed.reason };
   },
-  streamChatCompletion(config, params, signal) {
+  async streamChatCompletion(config, params, signal) {
     const client = new OpenAI({
       apiKey: config.apiKey,
       baseURL: openAiBaseUrl(config.baseUrl),
@@ -109,6 +128,7 @@ export const createGatewayClient = (fetchImpl: typeof fetch = fetch): GatewayCli
       fetch: fetchImpl,
       maxRetries: 0,
     });
-    return client.chat.completions.create(params, { signal });
+    const { data, response } = await client.chat.completions.create(params, { signal }).withResponse();
+    return { chunks: data, fallbackErrors: response.headers.get(FALLBACK_ERRORS_HEADER) ?? undefined };
   },
 });

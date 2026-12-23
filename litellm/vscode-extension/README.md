@@ -1,23 +1,75 @@
 # LiteLLM for VS Code
 
-Chat in VS Code with every model your [LiteLLM AI Gateway](https://docs.litellm.ai) exposes. The extension registers LiteLLM as a language model provider, so the gateway's models show up in the chat model picker next to the built-in ones, with the price and reasoning effort controls the gateway reports for each of them
+Use GitHub Copilot Chat through your company's [LiteLLM AI Gateway](https://docs.litellm.ai). Sign in with SSO, pick from the models your team is allowed to use, and see what each request cost. Every request goes to your gateway, so its routing, fallbacks, guardrails, budgets, and spend tracking apply as usual
 
-## What you get
+## After you install
 
-The model list comes from the gateway's `GET /model_group/info` endpoint, scoped to the virtual key you configure, so the picker shows exactly the chat models that key can use. Each model carries its input and output price per 1M tokens in the picker and in the Language Models editor, and its context limits come from the gateway too, so VS Code sizes prompts correctly. A model whose gateway entry lists `supported_reasoning_efforts` gets a Reasoning Effort submenu in the picker's Configure Model menu, and the chosen effort is sent as `reasoning_effort` on every request to that model. Requests go to `POST /v1/chat/completions` on the gateway as streaming chat completions with tools and images passed through, so routing, fallbacks, guardrails, and spend tracking all apply as usual
+1. The Get started page opens. Click **Sign in** and approve the sign-in in your browser, then pick the team to bill. If your admin did not set the gateway for you, VS Code asks for its address once
+2. If your gateway has models that run on a GitHub Copilot seat, click **Connect Copilot seat**. The code is copied to your clipboard and GitHub's device page opens, so paste it and authorize
+3. Open Copilot Chat and pick one of your gateway's models in the model picker. Each one shows its price per 1M tokens
 
-## Setup
+The status bar then shows who is signed in and the budget that runs out first, for example `LiteLLM $63.40 / $200`. Click it to see budget details, connect your Copilot seat, refresh the models, open Get started again, show the log, or sign out
 
-1. Install the extension
-2. Run `Chat: Manage Language Models` from the Command Palette and pick `LiteLLM`
-3. Enter a name for the connection, the gateway URL (for example `https://litellm.example.com`), and a LiteLLM virtual key. The key is stored in VS Code's secret storage
-4. Open the chat model picker. The gateway's chat models are listed under the name you chose, each with its price
+## For platform admins
 
-Add the same provider again with another name to reach a second gateway or a second key. Run `LiteLLM: Refresh Models` after the gateway's model list changes. To change the key of an existing connection or to drop it, use the gear on its row in the Language Models editor (`Update API Key`, `Delete`); to change the URL, open its entry with `Open in Language Models (JSON)` from the same menu. If the stored key is ever lost the editor shows a `missing its API key` row for that connection until you update the key
+Push one JSON policy file to every machine with your MDM tool. The extension reads it from a machine path users cannot write
+
+| OS | Policy file |
+| --- | --- |
+| macOS | `/Library/Application Support/LiteLLM/vscode-policy.json` |
+| Windows | `%ProgramData%\LiteLLM\vscode-policy.json` (usually `C:\ProgramData`) |
+| Linux | `/etc/litellm/vscode-policy.json` |
+
+The admin dashboard's Rollout page writes this file for you. A complete example
+
+```json
+{
+  "litellm.gatewayUrl": "https://litellm.example.com",
+  "litellm.signIn": "sso",
+  "litellm.lockConnection": true,
+  "litellm.connectCopilotSeat": true,
+  "litellm.hideModelsOutsideGateway": true,
+  "litellm.organization": "Platform Engineering"
+}
+```
+
+`litellm.gatewayUrl` is the gateway every developer signs in to, so nobody types a URL. `litellm.signIn` is `sso` for browser sign-in or `key` for a pasted virtual key. `litellm.lockConnection` makes the extension talk only to that gateway, and a provider group someone adds by hand for any other address is refused with a message that names your organization and the allowed URL. `litellm.connectCopilotSeat` turns the offer to connect a GitHub Copilot seat after sign-in on or off. `litellm.organization` is the name shown as "set by ..." next to the gateway in the status bar tooltip
+
+Policy values win over the user's own settings. The extension picks up a changed file right away, and a reload of the VS Code window always does. A file that is not valid JSON, or a value of the wrong type, is ignored and the reason is written to the LiteLLM output channel (`LiteLLM: Show Log`), so a bad push never breaks the extension
+
+`litellm.hideModelsOutsideGateway` is accepted, but an extension cannot hide the models VS Code and GitHub ship with. Hide them through your GitHub Copilot organization policy or VS Code's own enterprise policies, which your MDM tool can push too. VS Code does not let third-party extensions add entries to its enterprise policy list, which is why this extension reads its own file
+
+Without a policy file the same three user settings exist in VS Code's settings: `litellm.gatewayUrl`, `litellm.signIn` (default `sso`), and `litellm.connectCopilotSeat` (default on). They are machine-wide settings, so a workspace cannot point the extension at another gateway
+
+## Sign-in
+
+With `sso`, `LiteLLM: Sign In` opens your gateway's sign-in page in the browser and gets the answer back on a local address on your own machine (`http://127.0.0.1`). The sign-in is kept in VS Code's secret storage and renewed in the background before it runs out, so a developer only signs in again after about two weeks without using VS Code, or when an admin revokes the session. `LiteLLM: Sign Out` revokes it on the gateway and forgets it
+
+With `key`, `LiteLLM: Sign In` asks for a LiteLLM virtual key and keeps it in VS Code's secret storage
+
+You can still add the gateway by hand with `Chat: Manage Language Models`, a gateway URL, and a virtual key, for example to reach a second gateway. Those provider groups work exactly as before, unless the policy locks the connection to another gateway
+
+## GitHub Copilot seat
+
+Some gateway models run on each developer's own GitHub Copilot seat. `LiteLLM: Connect GitHub Copilot Seat` starts GitHub's device sign-in through the gateway, copies the code to your clipboard, opens GitHub's device page, and waits until you authorize. The step is done already when the gateway has no Copilot seat models. If the code expires or you decline, it says Not connected with a Try again button. If your GitHub account has no Copilot seat, the other gateway models still work
+
+## When a request fails
+
+The chat keeps your conversation and shows what happened in plain words, and a notification offers the one button that fixes it
+
+| What happened | What you see | Button |
+| --- | --- | --- |
+| Sign-in ended or was revoked | You were signed out of LiteLLM. Your chat is kept | Sign in again |
+| Copilot seat not connected | The model runs on a GitHub Copilot seat that is not connected | Connect Copilot seat |
+| Budget reached | You have used $X of $Y. Resets on the reset date | View my usage |
+| Model not allowed | Your team or key cannot use the model on this gateway | Pick a model |
+| Gateway unreachable | Could not reach the gateway. Check your VPN. The request was not sent anywhere else | Try again |
+
+Anything else shows the gateway's own error message. When the gateway answers from a fallback model because your Copilot seat is not connected, you get the answer plus a warning with a Connect Copilot seat button, so a fallback never hides a seat problem
 
 ## Requirements
 
-VS Code 1.115 or newer and a LiteLLM AI Gateway the key can reach. The key needs access to at least one model group whose mode is `chat`
+VS Code 1.115 or newer and a LiteLLM AI Gateway you can reach. SSO sign-in needs a gateway that serves `/.well-known/litellm-cli-auth`
 
 ## Development
 
@@ -28,4 +80,4 @@ npm test
 npm run package
 ```
 
-`npm run package` writes a `.vsix` you can install with `code --install-extension litellm-vscode-<version>.vsix`
+`npm run package` writes a `.vsix` you can install with `code --install-extension litellm-vscode-<version>.vsix`. Pushing a `vscode-extension-v<version>` tag publishes that version to the Marketplace from `.github/workflows/publish-vscode-extension.yml`

@@ -6,8 +6,10 @@ import {
   describeModels,
   estimateTokens,
   formatUsdPerMillionTokens,
+  formatUsd,
   parseModelGroups,
   reasoningEffortFrom,
+  requestCost,
   type ModelGroupInfo,
 } from "../src/models";
 
@@ -181,5 +183,25 @@ describe("estimateTokens", () => {
     expect(estimateTokens("")).toBe(0);
     expect(estimateTokens("abcd")).toBe(1);
     expect(estimateTokens("abcde")).toBe(2);
+  });
+});
+
+describe("requestCost", () => {
+  it("prices prompt and completion tokens at the model's own rates", () => {
+    expect(requestCost({ promptTokens: 48120, completionTokens: 2380 }, { inputCostPerToken: 3e-6, outputCostPerToken: 1.5e-5 })).toBeCloseTo(0.18006, 10);
+    expect(requestCost({ promptTokens: 1000, completionTokens: 0 }, { inputCostPerToken: 0, outputCostPerToken: 0 })).toBe(0);
+  });
+
+  it("does not guess a cost without usage or without both prices", () => {
+    expect(requestCost(undefined, { inputCostPerToken: 3e-6, outputCostPerToken: 1.5e-5 })).toBeUndefined();
+    expect(requestCost({ promptTokens: 10, completionTokens: 10 }, { inputCostPerToken: 3e-6, outputCostPerToken: undefined })).toBeUndefined();
+  });
+});
+
+describe("formatUsd", () => {
+  it("shows cents and two significant digits below a cent", () => {
+    expect(formatUsd(0.18006)).toBe("$0.18");
+    expect(formatUsd(0.0012)).toBe("$0.0012");
+    expect(formatUsd(0)).toBe("$0.00");
   });
 });

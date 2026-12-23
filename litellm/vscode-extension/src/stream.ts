@@ -1,7 +1,9 @@
 import type { ChatCompletionChunk } from "openai/resources/chat/completions";
+import type { TokenUsage } from "./models";
 
 export type ResponsePart =
   | { readonly kind: "text"; readonly value: string }
+  | { readonly kind: "usage"; readonly usage: TokenUsage }
   | { readonly kind: "tool_call"; readonly callId: string; readonly name: string; readonly input: object }
   | { readonly kind: "invalid_tool_call"; readonly callId: string; readonly name: string; readonly arguments: string }
   | { readonly kind: "truncated" };
@@ -46,15 +48,20 @@ const mergeToolCallDelta = (pending: PendingToolCalls, delta: ToolCallDelta): Pe
   return target === undefined ? [...pending, merged] : pending.map((call) => (call === target ? merged : call));
 };
 
+const usageParts = (chunk: ChatCompletionChunk): readonly ResponsePart[] =>
+  chunk.usage === undefined || chunk.usage === null
+    ? []
+    : [{ kind: "usage", usage: { promptTokens: chunk.usage.prompt_tokens, completionTokens: chunk.usage.completion_tokens } }];
+
 export const applyChunk = (pending: PendingToolCalls, chunk: ChatCompletionChunk): ChunkOutcome => {
   const choice = chunk.choices[0];
   if (choice === undefined) {
-    return { pending, parts: [] };
+    return { pending, parts: usageParts(chunk) };
   }
   const text = typeof choice.delta.content === "string" && choice.delta.content !== "" ? [{ kind: "text", value: choice.delta.content } as const] : [];
   const truncated = choice.finish_reason === "length" ? [{ kind: "truncated" } as const] : [];
   const nextPending = (choice.delta.tool_calls ?? []).reduce(mergeToolCallDelta, pending);
-  return { pending: nextPending, parts: [...text, ...truncated] };
+  return { pending: nextPending, parts: [...text, ...truncated, ...usageParts(chunk)] };
 };
 
 const parseArguments = (raw: string): object | undefined => {
