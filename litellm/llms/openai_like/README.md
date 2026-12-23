@@ -61,6 +61,10 @@ That's it! The provider will be automatically loaded and available.
     },
     
     // Optional: Special handling flags
+    // web_search_options_as_tool sends web_search_options as a
+    // {"type": "web_search"} tool next to the request's function tools
+    // web_search_sources_as_annotations turns each message.web_search source
+    // the answer cites as [n] or [n](url) into a url_citation annotation
     "special_handling": {
       "convert_content_list_to_string": true
     }
@@ -118,6 +122,20 @@ This enables `litellm.responses(model="your_provider/model-name", ...)` with zer
 The provider inherits all request/response handling from OpenAI's Responses API config.
 
 If `supported_endpoints` is omitted, it defaults to `[]` (only chat completions, which is always enabled for JSON providers).
+
+When the provider's `api_base_env` or a deployment's `api_base` names a host shared with non-chat routes, list the path each chat model needs under `model_api_paths`. LiteLLM adds it to whichever base wins, unless that base already ends with it, so `https://api.example.com` and `https://api.example.com/v1` both resolve to `https://api.example.com/v1`:
+
+```json
+{
+  "your_provider": {
+    "base_url": "https://api.example.com",
+    "api_base_env": "YOUR_PROVIDER_API_BASE",
+    "model_api_paths": {
+      "chat-model": "v1"
+    }
+  }
+}
+```
 
 When only some models need `reads_prompt_cache_breakpoint`, `rejects_json_object_response_format` or `starts_background_runs`, set it under `model_special_handling`. A model's flags override the provider's. Every other `special_handling` flag applies to the whole provider only:
 
