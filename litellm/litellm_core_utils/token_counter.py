@@ -1754,11 +1754,14 @@ def usage_tokenizer_model(model: str, base_model: str | None, provider: object, 
     ):
         return base_model
     sent_as: Final = dispatched_model if isinstance(dispatched_model, str) and dispatched_model else model
+    if not sent_as:
+        return model
     chosen: Final = tokenizer_choice_model(_provider_qualified_model(sent_as, provider), sent_as)
     if litellm.utils.huggingface_tokenizer_kind(chosen) == "deepseek":
         return chosen
     serves_a_distill: Final = _DEEPSEEK_DISTILL_MODEL.search(sent_as) is not None
-    return sent_as if serves_a_distill and litellm.utils.huggingface_tokenizer_kind(model) == "deepseek" else model
+    client_reads_as_deepseek: Final = bool(model) and litellm.utils.huggingface_tokenizer_kind(model) == "deepseek"
+    return sent_as if serves_a_distill and client_reads_as_deepseek else model
 
 
 def tokenizer_choice_model(qualified: str | None, stripped: str) -> str:

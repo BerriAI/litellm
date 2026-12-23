@@ -3301,6 +3301,34 @@ def test_stream_chunk_builder_counts_a_bare_deepseek_r1_with_the_tokenizer_its_p
     assert built.usage.prompt_tokens == litellm.token_counter(model=counted_as, messages=messages)
 
 
+@pytest.mark.parametrize("dispatched_model", [None, "deepseek-r1:8b"])
+def test_stream_chunk_builder_estimates_usage_when_the_chunks_name_no_model(dispatched_model: str | None) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    messages: Final = [{"role": "user", "content": "深度求索的模型使用自己的分词器来计算提示词。" * 20}]
+    chunks: Final = [
+        ModelResponseStream(id="s", choices=[StreamingChoices(index=0, delta=Delta(content="好"))]),
+        ModelResponseStream(id="s", choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")]),
+    ]
+    logging_obj: Final = Logging(
+        model="deepseek-r1",
+        messages=messages,
+        stream=True,
+        call_type="acompletion",
+        start_time=None,
+        litellm_call_id="call",
+        function_id="fn",
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "ollama"
+    logging_obj.model_call_details["model"] = dispatched_model
+
+    built: Final = stream_chunk_builder(chunks=chunks, messages=messages, logging_obj=logging_obj)
+
+    assert built is not None
+    assert built.usage.prompt_tokens == litellm.token_counter(messages=messages)
+
+
 def _google_reason_stream(final_choice_fields: Mapping[str, object]) -> tuple[ModelResponseStream, ...]:
     return (
         ModelResponseStream(
