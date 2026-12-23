@@ -135,6 +135,9 @@ _STATEFUL_SESSION_IDLE_TIMEOUT_SECONDS: Final = 30 * 60
 # the cap is still hit (every session in flight), the new `initialize` is
 # rejected with 429.
 _MAX_STATEFUL_SESSIONS_PER_OWNER: Final = 100
+# A new API key is a new owner, so API-key owners behind one IP also share this ceiling. Without it one IP
+# could take every session the worker has and lock out all other callers.
+_MAX_STATEFUL_SESSIONS_PER_API_KEY_POOL: Final = 1000
 # Maximum bytes to peek when sniffing the JSON-RPC method on a POST.
 # An `initialize` envelope is a few hundred bytes; capping the peek
 # prevents an authenticated client from forcing the proxy to buffer an
@@ -769,6 +772,8 @@ if MCP_AVAILABLE:
     # Without this, a leaked mcp-session-id could be driven (or terminated)
     # by any other authenticated proxy user.
     _stateful_session_owners: Final[dict[str, str]] = {}
+    # API-key owners only: the ceiling the session counts against, fixed when it opens.
+    _stateful_session_pools: Final[dict[str, str]] = {}  # mutable-ok: cleared on session teardown
     # Per-session lock that serializes ``handle_request`` for the same
     # mcp-session-id. The stored ``MCPAuthenticatedUser`` is mutated in place
     # by ``_update_auth_context`` each request; without this lock, two
@@ -795,6 +800,7 @@ if MCP_AVAILABLE:
         _stateful_session_auth_contexts.pop(session_id, None)
         _stateful_session_auth_context_last_seen.pop(session_id, None)
         _stateful_session_owners.pop(session_id, None)
+        _stateful_session_pools.pop(session_id, None)
         _stateful_session_locks.pop(session_id, None)
         _stateful_session_active_request_counts.pop(session_id, None)
         _stateful_session_client_info.pop(session_id, None)
@@ -844,44 +850,49 @@ if MCP_AVAILABLE:
                 _remove_stateful_session_tracking(session_id)
         _forget_expired_admin_terminated_session_ids(now)
 
-    async def _enforce_stateful_session_cap_for_owner(owner: str) -> bool:
+    async def _evict_idle_sessions_below(holders: Mapping[str, str], holder: str, limit: int) -> bool:
         """
-        Bound the number of concurrent stateful sessions a single caller holds
-        before routing a new ``initialize`` to the stateful manager.
+        Make room for one more session in ``holder``'s share of ``holders``.
 
-        Evicts the caller's *own* oldest idle sessions (no in-flight requests)
-        to make room, so a busy-but-legitimate client keeps its newest sessions
-        and other callers are never affected. Returns ``True`` if the new
-        session may proceed, or ``False`` when the caller is already at the cap
-        with every session in flight (the new ``initialize`` should be rejected).
+        Evicts its oldest idle sessions (no in-flight requests), so a busy-but-legitimate
+        client keeps its newest sessions. Returns ``False`` when it is at the limit with
+        every session in flight.
         """
         server_instances: Final = _stateful_server_instances()
 
-        def _owned_live_session_ids() -> list[str]:
+        def _live_session_ids() -> list[str]:
             return [
                 session_id
-                for session_id, session_owner in _stateful_session_owners.items()
-                if session_owner == owner and session_id in server_instances
+                for session_id, held_by in holders.items()
+                if held_by == holder and session_id in server_instances
             ]
 
-        owned: Final = _owned_live_session_ids()
-        if len(owned) < _MAX_STATEFUL_SESSIONS_PER_OWNER:
+        held: Final = _live_session_ids()
+        if len(held) < limit:
             return True
 
         for session_id in sorted(
-            owned,
+            held,
             key=lambda sid: _stateful_session_auth_context_last_seen.get(sid, 0.0),
         ):
-            if len(_owned_live_session_ids()) < _MAX_STATEFUL_SESSIONS_PER_OWNER:
-                break
             if _stateful_session_active_request_counts.get(session_id, 0) > 0:
                 continue
+            if len(_live_session_ids()) < limit:
+                break
             transport = server_instances.pop(session_id, None)
             if transport is not None:
                 await transport.terminate()
             _remove_stateful_session_tracking(session_id)
 
-        return len(_owned_live_session_ids()) < _MAX_STATEFUL_SESSIONS_PER_OWNER
+        return len(_live_session_ids()) < limit
+
+    async def _enforce_stateful_session_cap_for_owner(owner: str, pool: str | None = None) -> bool:
+        """Make room for one more session under the caller's own limit and, for API-key owners, their pool's."""
+        if not await _evict_idle_sessions_below(_stateful_session_owners, owner, _MAX_STATEFUL_SESSIONS_PER_OWNER):
+            return False
+        return pool is None or await _evict_idle_sessions_below(
+            _stateful_session_pools, pool, _MAX_STATEFUL_SESSIONS_PER_API_KEY_POOL
+        )
 
     async def _cleanup_expired_stateful_session_auth_contexts() -> None:
         while True:
@@ -1186,7 +1197,7 @@ if MCP_AVAILABLE:
     )
 
     from litellm.proxy.mcp_server.artifact_tools import artifact_database_connected, artifact_tool_definitions
-    from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
+    from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization, api_key_pool
 
     subscriptions: Final = GatewaySubscriptions()
     legacy_subscription_request: Final[contextvars.ContextVar[StarletteRequest | None]] = contextvars.ContextVar(
@@ -1231,7 +1242,7 @@ if MCP_AVAILABLE:
         ctx: ServerRequestContext, params: SubscriptionsListenRequestParams
     ) -> SubscriptionsListenResult:
         async with _subscription_authorization(ctx) as authorization:
-            return await subscriptions.listen(ctx, params, authorization, authorization.owner)
+            return await subscriptions.listen(ctx, params, authorization, authorization.owner, authorization.pool)
 
     async def legacy_notifications(ctx: ServerRequestContext, params: NotificationParams) -> None:
         if _mcp_proxy_mode.get():
@@ -1511,10 +1522,26 @@ if MCP_AVAILABLE:
                 return header_value.decode() if isinstance(header_value, bytes) else str(header_value)
         return None
 
+    def _upstream_api_keys(raw_headers: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
+        """Sorted non-blank API-key headers, leaving out the ones LiteLLM reads its own key from."""
+        from litellm.proxy.litellm_pre_call_utils import configured_proxy_key_header
+
+        litellm_names: Final = (MCPRequestHandler.LITELLM_API_KEY_HEADER_NAME_PRIMARY, configured_proxy_key_header())
+        return tuple(
+            sorted(
+                (name.lower().replace("_", "-"), value)
+                for name, value in raw_headers.items()
+                if name.lower() not in litellm_names
+                and name.lower().replace("_", "-").endswith(("api-key", "apikey", "subscription-key"))
+                and value.strip()
+            )
+        )
+
     def _owner_fingerprint_for(
         user_api_key_auth: UserAPIKeyAuth | None,
         oauth2_headers: Mapping[str, str] | None = None,
         client_ip: str | None = None,
+        raw_headers: Mapping[str, str] | None = None,
     ) -> str:
         """
         Stable, non-reversible identifier for the caller used to bind an
@@ -1525,6 +1552,9 @@ if MCP_AVAILABLE:
         the caller's identity is the upstream OAuth bearer; hash it so two
         OAuth callers with different tokens don't both fingerprint to
         ``anonymous`` and end up sharing a session.
+
+        A caller whose only credential is an upstream API-key header is told apart by it and the client IP
+        together, so a key shared across addresses is split as the IP alone would split it.
 
         When no caller-identifying credentials are available at all
         (e.g. proxy running without master key, or an unauthenticated
@@ -1563,6 +1593,11 @@ if MCP_AVAILABLE:
             authz_bytes: Final = _bytes_for_hash(authz)
             if authz_bytes:
                 return f"oauth:{hashlib.sha256(authz_bytes).hexdigest()}"
+        # Custom auth may read a refreshing token from one of these headers, so its caller stays on the IP.
+        custom_auth: Final = user_api_key_auth is not None and user_api_key_auth.authenticated_by_custom_auth
+        api_keys: Final = () if custom_auth else _upstream_api_keys(raw_headers or {})
+        if api_keys:
+            return f"apikey:{hashlib.sha256(json.dumps((client_ip or '', api_keys)).encode()).hexdigest()}"
         if client_ip and isinstance(client_ip, str):
             return f"ip:{hashlib.sha256(client_ip.encode('utf-8')).hexdigest()}"
         return "anonymous"
@@ -2838,7 +2873,7 @@ if MCP_AVAILABLE:
             # stale DELETE.
             if session_id:
                 expected_owner: Final = _stateful_session_owners.get(session_id)
-                request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
+                request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip, raw_headers)
                 if expected_owner is not None and expected_owner != request_owner:
                     verbose_logger.warning(
                         "Rejecting MCP request: session '%s' owner mismatch.",
@@ -2913,8 +2948,11 @@ if MCP_AVAILABLE:
             # session. Cap how many a single caller can hold so an authenticated
             # client cannot spam `initialize` and exhaust memory.
             if is_initialize and not session_id:
-                request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip)
-                if not await _enforce_stateful_session_cap_for_owner(request_owner):
+                request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip, raw_headers)
+                request_pool: Final = api_key_pool(
+                    request_owner, _owner_fingerprint_for, user_api_key_auth, oauth2_headers, _client_ip
+                )
+                if not await _enforce_stateful_session_cap_for_owner(request_owner, request_pool):
                     verbose_logger.warning(
                         "Rejecting MCP initialize: caller already holds the maximum number of active stateful sessions."
                     )
@@ -3026,7 +3064,7 @@ if MCP_AVAILABLE:
                     local_send = _wrap_send_with_stateful_session_auth_context(
                         local_send,
                         auth_user,
-                        _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
+                        _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip, raw_headers),
                         _track_initialized_stateful_session,
                         client_info=_extract_initialize_client_info(body),
                     )
@@ -3214,7 +3252,7 @@ if MCP_AVAILABLE:
                 client_ip=_sse_client_ip,
             )
 
-            owner: Final = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _sse_client_ip)
+            owner: Final = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _sse_client_ip, raw_headers)
             transport_scope: Final[Scope] = {
                 **scope,
                 "user": AuthenticatedUser(AccessToken(token=owner, client_id=owner, scopes=[])),
@@ -3454,6 +3492,9 @@ if MCP_AVAILABLE:
         on_session_registered: Callable[[str], None] | None = None,
         client_info: Implementation | None = None,
     ) -> Send:
+        caller: Final = (auth_user.user_api_key_auth, auth_user.oauth2_headers, auth_user.client_ip)
+        pool: Final = api_key_pool(owner_fingerprint, _owner_fingerprint_for, *caller)
+
         async def wrapped_send(message: Message) -> None:
             if message.get("type") == "http.response.start":
                 response_headers: Final = _raw_header_pairs(message)
@@ -3467,6 +3508,8 @@ if MCP_AVAILABLE:
                         _stateful_session_auth_contexts[session_id] = auth_user
                         _stateful_session_auth_context_last_seen[session_id] = time.monotonic()
                         _stateful_session_owners[session_id] = owner_fingerprint
+                        if pool is not None:
+                            _stateful_session_pools[session_id] = pool
                         operations.global_mcp_server_manager.track_gateway_session(session_id)
                         if client_info is not None:
                             _stateful_session_client_info[session_id] = client_info

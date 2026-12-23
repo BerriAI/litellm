@@ -1,9 +1,12 @@
 import asyncio
 import contextlib
 import contextvars
+import dataclasses
+import hashlib
 import json
 import os
-from collections.abc import Coroutine, Iterator, Sequence
+import uuid
+from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Callable, Final, Literal
@@ -12,6 +15,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
+from hypothesis import example, given
+from hypothesis import strategies as st
 from mcp import ReadResourceResult, Resource
 from mcp.server.context import ServerRequestContext
 from mcp.server.models import InitializationOptions
@@ -3809,6 +3814,378 @@ async def test_owner_fingerprint_distinguishes_oauth_callers():
     assert fp_ip_a == fp_ip_a_again
     assert fp_ip_a.startswith("ip:")
     assert "10.0.0.1" not in fp_ip_a
+
+
+def _owner_of(
+    auth: UserAPIKeyAuth,
+    headers: Mapping[str, str],
+    authorization: str | None = None,
+    client_ip: str | None = "10.0.0.1",
+) -> str:
+    """The owner the gateway binds a request with these headers to."""
+    from litellm.proxy.mcp_server.contracts import OperationContext
+    from litellm.proxy.mcp_server.server import _owner_fingerprint_for
+    from litellm.proxy.mcp_server.subscriptions import SubscriptionAuthorization
+
+    context: Final = OperationContext(
+        _caller=auth,
+        oauth2_headers={"Authorization": authorization} if authorization else None,
+        raw_headers=headers,
+        client_ip=client_ip,
+    )
+
+    async def refresh() -> OperationContext:
+        return context
+
+    return SubscriptionAuthorization(context, refresh, _owner_fingerprint_for).owner
+
+
+@pytest.mark.parametrize(
+    ("auth", "authorization", "kind"),
+    [
+        (UserAPIKeyAuth(api_key=uuid.uuid4().hex), None, "key:"),
+        (UserAPIKeyAuth(user_id="alice"), None, "user:"),
+        (UserAPIKeyAuth(), "Bearer " + uuid.uuid4().hex, "oauth:"),
+    ],
+    ids=("litellm_key", "user_id", "authorization"),
+)
+def test_api_key_header_never_outranks_a_known_caller(
+    auth: UserAPIKeyAuth, authorization: str | None, kind: str
+) -> None:
+    owners: Final = {
+        _owner_of(auth, headers, authorization)
+        for headers in ({}, {"x-api-key": uuid.uuid4().hex}, {"x-api-key": uuid.uuid4().hex})
+    }
+
+    assert len(owners) == 1
+    assert all(owner.startswith(kind) for owner in owners)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"x-api-key": ""}, {"x-api-key": "  ", "ocp-apim-subscription-key": ""}, {"x-trace-id": "one"}],
+    ids=("none", "empty", "blank", "unrelated"),
+)
+def test_callers_without_an_api_key_header_keep_their_owner(headers: dict[str, str]) -> None:
+    assert _owner_of(UserAPIKeyAuth(), headers) == "ip:" + hashlib.sha256(b"10.0.0.1").hexdigest()
+    assert _owner_of(UserAPIKeyAuth(), headers, client_ip=None) == "anonymous"
+
+
+@pytest.mark.parametrize(
+    ("header", "configured"),
+    [("x-litellm-api-key", None), ("x-company-api-key", "X-Company-API-Key")],
+    ids=("default", "configured"),
+)
+def test_litellm_key_header_is_not_an_upstream_api_key(
+    header: str, configured: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "litellm_key_header_name", configured)
+    tokens: Final = tuple(".".join(uuid.uuid4().hex for _ in range(3)) for _ in range(2))
+
+    owners: Final = {_owner_of(UserAPIKeyAuth(), {header: "Bearer " + token}) for token in tokens}
+
+    assert owners == {"ip:" + hashlib.sha256(b"10.0.0.1").hexdigest()}
+
+
+def test_a_custom_auth_caller_keeps_their_owner() -> None:
+    auth: Final = UserAPIKeyAuth().model_copy(update={"authenticated_by_custom_auth": True})
+    tokens: Final = (uuid.uuid4().hex, uuid.uuid4().hex)
+
+    owners: Final = {_owner_of(auth, {"x-api-key": token}) for token in tokens}
+
+    assert owners == {"ip:" + hashlib.sha256(b"10.0.0.1").hexdigest()}
+
+
+_API_KEY_NAMES: Final = st.builds(
+    "{}{}".format,
+    st.sampled_from(["", "x-", "x_", "ocp-apim-", "x-mcp-github-x-"]),
+    st.sampled_from(["api-key", "api_key", "apikey", "subscription-key", "subscription_key"]),
+)
+_API_KEY_HEADERS: Final = st.lists(
+    st.tuples(_API_KEY_NAMES, st.builds("{}{}".format, st.uuids().map(lambda value: value.hex), st.text(max_size=8))),
+    min_size=1,
+    max_size=4,
+    unique_by=lambda pair: pair[0].replace("_", "-"),
+).map(dict)
+_OTHER_HEADERS: Final = st.dictionaries(
+    st.sampled_from(["x-trace-id", "cookie", "x-mcp-github-authorization", "x-api-key-id", "x-token", "host"]),
+    st.text(max_size=12),
+)
+
+
+@given(api_keys=_API_KEY_HEADERS, others=_OTHER_HEADERS, more_others=_OTHER_HEADERS)
+def test_api_key_owner_depends_only_on_the_api_keys_and_the_ip(
+    api_keys: dict[str, str], others: dict[str, str], more_others: dict[str, str]
+) -> None:
+    owner: Final = _owner_of(UserAPIKeyAuth(), {**api_keys, **others})
+    reordered: Final = {name.upper(): value for name, value in reversed(api_keys.items())}
+    first: Final = next(iter(api_keys))
+    value: Final = api_keys[first]
+    renamed: Final = {("z-" if name == first else "") + name: held for name, held in api_keys.items()}
+
+    assert owner.startswith("apikey:")
+    assert _owner_of(UserAPIKeyAuth(), {**more_others, **reordered}) == owner
+    assert _owner_of(UserAPIKeyAuth(), {**api_keys, first: value + "x"}) != owner
+    assert _owner_of(UserAPIKeyAuth(), renamed) != owner
+    assert _owner_of(UserAPIKeyAuth(), api_keys, client_ip="10.0.0.2") != owner
+    assert all(held not in owner for held in api_keys.values())
+
+
+def test_api_key_owner_follows_the_ip() -> None:
+    headers: Final = {"x-api-key": uuid.uuid4().hex}
+
+    assert _owner_of(UserAPIKeyAuth(), headers, client_ip="10.0.0.1") != _owner_of(
+        UserAPIKeyAuth(), headers, client_ip="10.0.0.2"
+    )
+
+
+_ANY_CALLER: Final = st.tuples(
+    st.sampled_from(
+        [
+            UserAPIKeyAuth(),
+            UserAPIKeyAuth(api_key="litellm-one"),
+            UserAPIKeyAuth(api_key="litellm-two"),
+            UserAPIKeyAuth(user_id="alice"),
+            UserAPIKeyAuth().model_copy(update={"authenticated_by_custom_auth": True}),
+        ]
+    ),
+    st.dictionaries(
+        st.sampled_from(["x-api-key", "api-key", "x-trace-id"]), st.sampled_from(["", "one", "two"]), max_size=3
+    ),
+    st.sampled_from([None, "Bearer one", "Bearer two"]),
+    st.sampled_from([None, "10.0.0.1", "10.0.0.2"]),
+)
+
+
+@given(first=_ANY_CALLER, second=_ANY_CALLER)
+@example(
+    first=(UserAPIKeyAuth(), {"x-api-key": "one"}, None, "10.0.0.1"),
+    second=(UserAPIKeyAuth(), {"x-api-key": "one"}, None, "10.0.0.2"),
+)
+def test_api_key_owners_only_split_the_owners_main_gives(
+    first: tuple[UserAPIKeyAuth, dict[str, str], str | None, str | None],
+    second: tuple[UserAPIKeyAuth, dict[str, str], str | None, str | None],
+) -> None:
+    """Callers main tells apart stay apart, so no caller ever has less room than on main."""
+
+    def owners(caller: tuple[UserAPIKeyAuth, dict[str, str], str | None, str | None]) -> tuple[str, str]:
+        auth, headers, authorization, client_ip = caller
+        return (
+            _owner_of(auth, {}, authorization, client_ip),
+            _owner_of(auth, headers, authorization, client_ip),
+        )
+
+    (main_first, ours_first), (main_second, ours_second) = owners(first), owners(second)
+
+    assert main_first == main_second or ours_first != ours_second
+
+
+@pytest.mark.asyncio
+async def test_one_shared_key_from_two_ips_is_two_callers() -> None:
+    shared: Final = _api_key()
+
+    with _session_table(per_owner=2, per_pool=10) as transports:
+        here: Final = tuple([await _initialize(transports, UserAPIKeyAuth(), shared) for _ in range(2)])
+        there: Final = tuple(
+            [await _initialize(transports, UserAPIKeyAuth(), shared, client_ip="10.0.0.2") for _ in range(2)]
+        )
+
+        assert set(transports) == {*here, *there}
+
+        newest: Final = await _initialize(transports, UserAPIKeyAuth(), shared)
+
+        assert set(transports) == {here[1], newest, *there}
+
+
+@dataclasses.dataclass(frozen=True)
+class _SessionTransport:
+    """Stands in for one live SDK transport, remembering who opened it."""
+
+    opened_by: tuple[str, str] | None
+
+    async def terminate(self) -> None:
+        return None
+
+
+@contextlib.contextmanager
+def _session_table(per_owner: int, per_pool: int) -> Iterator[dict[str, _SessionTransport]]:
+    """The gateway's session tracking, empty and with small limits. Yields the live transports."""
+    from litellm.proxy.mcp_server import server as mcp_server
+
+    transports: Final[dict[str, _SessionTransport]] = {}
+    with (
+        patch.object(mcp_server.session_manager_stateful, "_server_instances", transports),
+        patch.object(mcp_server, "_SESSION_MANAGERS_INITIALIZED", True),
+        patch.object(mcp_server, "_MAX_STATEFUL_SESSIONS_PER_OWNER", per_owner),
+        patch.object(mcp_server, "_MAX_STATEFUL_SESSIONS_PER_API_KEY_POOL", per_pool, create=True),
+        patch.dict(mcp_server._stateful_session_owners, {}, clear=True),
+        patch.dict(getattr(mcp_server, "_stateful_session_pools", {}), {}, clear=True),
+        patch.dict(mcp_server._stateful_session_auth_contexts, {}, clear=True),
+        patch.dict(mcp_server._stateful_session_auth_context_last_seen, {}, clear=True),
+        patch.dict(mcp_server._stateful_session_active_request_counts, {}, clear=True),
+    ):
+        yield transports
+
+
+def _no_server_instructions(*_: object, **__: object) -> contextlib.nullcontext[None]:
+    """Skips the per-server instructions fetch, which refuses a caller with no servers granted."""
+    return contextlib.nullcontext()
+
+
+async def _initialize(
+    transports: dict[str, _SessionTransport],
+    auth: UserAPIKeyAuth,
+    headers: Mapping[str, str],
+    authorization: str | None = None,
+    client_ip: str = "10.0.0.1",
+    opened_by: tuple[str, str] | None = None,
+    busy: bool = False,
+) -> str | None:
+    """Sends ``initialize`` through the gateway's handler. The new session id, or None on a 429."""
+    from litellm.proxy.mcp_server import server as mcp_server
+
+    async def open_transport(scope: Scope, receive: Receive, send: Send) -> None:
+        session_id: Final = uuid.uuid4().hex
+        transports[session_id] = _SessionTransport(opened_by)
+        await send(
+            {"type": "http.response.start", "status": 200, "headers": [(b"mcp-session-id", session_id.encode())]}
+        )
+
+    body: Final = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
+    scope: Final[Scope] = {"type": "http", "method": "POST", "path": "/mcp", "headers": [], "client": (client_ip, 1)}
+    receive: Final = AsyncMock(return_value={"type": "http.request", "body": body, "more_body": False})
+    send: Final = AsyncMock()
+    oauth2_headers: Final = {"Authorization": authorization} if authorization else None
+    extracted: Final = (auth, None, None, None, oauth2_headers, dict(headers))
+    with (
+        patch.object(mcp_server, "extract_mcp_auth_context", AsyncMock(return_value=extracted)),
+        patch.object(mcp_server.session_manager_stateful, "handle_request", open_transport),
+        patch.object(mcp_server, "_gateway_initialize_instructions_request_scope", _no_server_instructions),
+    ):
+        await mcp_server.handle_streamable_http_mcp(scope, receive, send)
+
+    start: Final = send.call_args_list[0].args[0]
+    if start["status"] == 429:
+        return None
+    assert start["status"] == 200, send.call_args_list
+    session: Final = dict(start["headers"])[b"mcp-session-id"].decode()
+    if busy:
+        mcp_server._stateful_session_active_request_counts[session] = 1
+    return session
+
+
+def _api_key() -> dict[str, str]:
+    return {"x-api-key": uuid.uuid4().hex}
+
+
+@pytest.mark.asyncio
+async def test_many_api_keys_behind_one_ip_share_a_session_ceiling() -> None:
+    from litellm.proxy.mcp_server import server as mcp_server
+
+    with _session_table(per_owner=3, per_pool=4) as transports:
+        bystanders: Final = (
+            await _initialize(transports, UserAPIKeyAuth(api_key=uuid.uuid4().hex), _api_key()),
+            await _initialize(transports, UserAPIKeyAuth(), _api_key(), "Bearer " + uuid.uuid4().hex),
+            await _initialize(transports, UserAPIKeyAuth(), _api_key(), client_ip="10.0.0.2"),
+        )
+        busy: Final = await _initialize(transports, UserAPIKeyAuth(), _api_key(), busy=True)
+        idle: Final = tuple([await _initialize(transports, UserAPIKeyAuth(), _api_key()) for _ in range(3)])
+
+        newest: Final = await _initialize(transports, UserAPIKeyAuth(), _api_key())
+
+        assert set(transports) == {*bystanders, busy, *idle[1:], newest}
+
+        mcp_server._stateful_session_active_request_counts.update({held: 1 for held in (*idle[1:], newest)})
+        assert await _initialize(transports, UserAPIKeyAuth(), _api_key()) is None
+        assert set(transports) == {*bystanders, busy, *idle[1:], newest}
+
+
+@pytest.mark.asyncio
+async def test_many_api_keys_behind_one_ip_share_a_subscription_ceiling() -> None:
+    from litellm.proxy.mcp_server import server as mcp_server
+    from litellm.proxy.mcp_server.contracts import OperationContext
+    from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
+
+    async def hold(_: OperationContext) -> tuple[()]:
+        await asyncio.Event().wait()
+        return ()
+
+    def request(auth: UserAPIKeyAuth, headers: Mapping[str, str]) -> SimpleNamespace:
+        context: Final = OperationContext(_caller=auth, raw_headers=headers, client_ip="10.0.0.1")
+
+        async def refresh() -> OperationContext:
+            return context
+
+        authorization: Final = SubscriptionAuthorization(context, refresh, mcp_server._owner_fingerprint_for)
+        return SimpleNamespace(protocol_version="2026-07-28", authorization=authorization)
+
+    async def subscribe(auth: UserAPIKeyAuth, headers: Mapping[str, str]) -> asyncio.Task[object]:
+        task: Final = asyncio.create_task(mcp_server.listen_subscriptions(request(auth, headers), MagicMock()))
+        await asyncio.sleep(0)
+        return task
+
+    with (
+        patch.object(mcp_server, "subscriptions", GatewaySubscriptions(resolve_targets=hold)),
+        patch.object(mcp_server, "_subscription_authorization", lambda ctx: contextlib.nullcontext(ctx.authorization)),
+    ):
+        keys: Final = tuple(_api_key() for _ in range(4))
+        held: Final = tuple([await subscribe(UserAPIKeyAuth(), keys[number // 8]) for number in range(32)])
+        refused: Final = await subscribe(UserAPIKeyAuth(), _api_key())
+        keyed: Final = await subscribe(UserAPIKeyAuth(api_key=uuid.uuid4().hex), _api_key())
+        try:
+            assert refused.done()
+            assert "Caller subscription limit reached" in str(refused.exception())
+            assert not any(task.done() for task in (*held, keyed))
+
+            held[0].cancel()
+            await asyncio.gather(held[0], return_exceptions=True)
+            replacement: Final = await subscribe(UserAPIKeyAuth(), _api_key())
+            assert not replacement.done()
+            replacement.cancel()
+        finally:
+            tasks: Final = (*held, refused, keyed)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+_CALLERS: Final = st.tuples(
+    st.sampled_from(["api_key", "litellm_key", "authorization"]),
+    st.integers(0, 3),
+    st.sampled_from(["10.0.0.1", "10.0.0.2"]),
+    st.booleans(),
+)
+
+
+@given(opens=st.lists(_CALLERS, max_size=20))
+def test_session_limits_hold_for_any_mix_of_callers(opens: list[tuple[str, int, str, bool]]) -> None:
+    async def open_then_check(
+        transports: dict[str, _SessionTransport], kind: str, who: int, client_ip: str, busy: bool
+    ) -> None:
+        credential: Final = f"caller-{who}"
+        await _initialize(
+            transports,
+            UserAPIKeyAuth(api_key=credential) if kind == "litellm_key" else UserAPIKeyAuth(),
+            {"x-api-key": credential} if kind == "api_key" else {},
+            "Bearer " + credential if kind == "authorization" else None,
+            client_ip,
+            opened_by=(f"{kind} {who} {client_ip}", client_ip) if kind == "api_key" else (f"{kind} {who}", ""),
+            busy=busy,
+        )
+        live: Final = tuple(transport.opened_by for transport in transports.values())
+        owners: Final = tuple(owner for owner, _ in live)
+        pools: Final = tuple(pool for _, pool in live if pool)
+        assert all(owners.count(owner) <= 2 for owner in owners)
+        assert all(pools.count(pool) <= 3 for pool in pools)
+
+    async def run() -> None:
+        with _session_table(per_owner=2, per_pool=3) as transports:
+            for caller in opens:
+                await open_then_check(transports, *caller)
+
+    asyncio.run(run())
 
 
 @pytest.mark.asyncio

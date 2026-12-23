@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iter
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from itertools import chain
-from typing import TYPE_CHECKING, Final, NoReturn, Protocol
+from typing import TYPE_CHECKING, Final, NoReturn, Protocol, TypeAlias
 
 import anyio
 import httpx2
@@ -95,20 +95,43 @@ def _unwrap_startup_error(error: BaseExceptionGroup[BaseException]) -> BaseExcep
     return next((item for item in _leaf_exceptions(error) if isinstance(item, (HTTPException, MCPError))), error)
 
 
+_OwnerFingerprint: TypeAlias = Callable[
+    [UserAPIKeyAuth | None, Mapping[str, str] | None, str | None, Mapping[str, str] | None], str
+]
+
+
+def api_key_pool(
+    owner: str,
+    fingerprint: _OwnerFingerprint,
+    user_api_key_auth: UserAPIKeyAuth | None,
+    oauth2_headers: Mapping[str, str] | None,
+    client_ip: str | None,
+) -> str | None:
+    """The limit shared by API-key owners: whoever this caller would be without the key. None for other owners."""
+    if not owner.startswith("apikey:"):
+        return None
+    return fingerprint(user_api_key_auth, oauth2_headers, client_ip, None)
+
+
 class SubscriptionAuthorization:
     def __init__(
         self,
         initial: OperationContext,
         refresh: Callable[[], Awaitable[OperationContext]],
-        fingerprint: Callable[[UserAPIKeyAuth | None, Mapping[str, str] | None, str | None], str],
+        fingerprint: _OwnerFingerprint,
     ) -> None:
         self._refresh = refresh
         self._fingerprint = fingerprint
         self.owner = self._owner(initial)
+        self.pool = api_key_pool(
+            self.owner, fingerprint, initial.user_api_key_auth, initial.oauth2_headers, initial.client_ip
+        )
         self._identity = self._caller(initial)
 
     def _owner(self, context: OperationContext) -> str:
-        return self._fingerprint(context.user_api_key_auth, dict(context.oauth2_headers or {}), context.client_ip)
+        return self._fingerprint(
+            context.user_api_key_auth, dict(context.oauth2_headers or {}), context.client_ip, context.raw_headers
+        )
 
     @staticmethod
     def _caller(context: OperationContext) -> tuple[str | None, str | None, str | None, str | None] | None:
@@ -571,13 +594,15 @@ class GatewaySubscriptions:
         *,
         max_listeners: int = 128,
         max_per_caller: int = 8,
+        max_per_api_key_pool: int = 32,
         resolve_targets: Callable[[OperationContext], Awaitable[tuple[SubscriptionTarget, ...]]] = _targets,
     ) -> None:
         self._resolve_targets = resolve_targets
         self._slots = anyio.CapacityLimiter(max_listeners)
         self._upstream_slots = anyio.CapacityLimiter(max_listeners)
         self._max_per_caller = max_per_caller
-        self._owners: tuple[str, ...] = ()
+        self._max_per_api_key_pool = max_per_api_key_pool
+        self._holders: tuple[tuple[str, str | None], ...] = ()
         self._legacy: Mapping[int, LegacySubscriptionSession] = {}
         self._legacy_started = asyncio.Event()
         self._initializing: Mapping[int, asyncio.Event] = {}
@@ -588,26 +613,30 @@ class GatewaySubscriptions:
         params: SubscriptionsListenRequestParams,
         authorize: Callable[[], Awaitable[OperationContext]],
         owner: str,
+        pool: str | None = None,
     ) -> SubscriptionsListenResult:
         if ctx.protocol_version != "2026-07-28":
             raise MCPError(code=-32601, message="Subscriptions require the modern MCP protocol")
-        async with self._capacity(owner):
+        async with self._capacity(owner, pool):
             return await self._listen(ctx, params, authorize, _enforce_rate_limit)
 
     @asynccontextmanager
-    async def _capacity(self, owner: str) -> AsyncGenerator[None]:
-        if self._owners.count(owner) >= self._max_per_caller:
+    async def _capacity(self, owner: str, pool: str | None) -> AsyncGenerator[None]:
+        owned: Final = sum(held == owner for held, _ in self._holders)
+        pooled: Final = 0 if pool is None else sum(held == pool for _, held in self._holders)
+        if owned >= self._max_per_caller or pooled >= self._max_per_api_key_pool:
             raise MCPError(code=-32603, message="Caller subscription limit reached")
         try:
             self._slots.acquire_nowait()
         except anyio.WouldBlock as error:
             raise MCPError(code=-32603, message="Subscription limit reached") from error
-        self._owners += (owner,)
+        holder: Final = (owner, pool)
+        self._holders += (holder,)
         try:
             yield
         finally:
-            position: Final = self._owners.index(owner)
-            self._owners = self._owners[:position] + self._owners[position + 1 :]
+            position: Final = self._holders.index(holder)
+            self._holders = self._holders[:position] + self._holders[position + 1 :]
             self._slots.release()
 
     @asynccontextmanager
@@ -684,7 +713,7 @@ class GatewaySubscriptions:
                     raise MCPError(code=-32602, message="Upstream does not support this resource subscription")
                 task_status.started()
 
-            async with self._capacity(authorization.owner):
+            async with self._capacity(authorization.owner, authorization.pool):
                 await self._listen(
                     ctx, SubscriptionsListenRequestParams(notifications=notifications), authorization, admit, ready
                 )
