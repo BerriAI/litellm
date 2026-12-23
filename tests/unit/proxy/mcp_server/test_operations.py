@@ -44,7 +44,6 @@ from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
-from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 from litellm.proxy.mcp_server.mcp_context import _mcp_proxy_mode
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_MCPServerTable, LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
@@ -3748,6 +3747,18 @@ class _Stall:
         await self.release.wait()
 
 
+class _StallableLookupManager(MCPServerManager):
+    def __init__(self, upstream_transport: httpx2.AsyncBaseTransport, in_lookup: _Stall) -> None:
+        super().__init__(upstream_transport=upstream_transport)
+        self.in_lookup: Final = in_lookup
+
+    async def get_allowed_mcp_servers(
+        self, user_api_key_auth: UserAPIKeyAuth | None = None, **options: object
+    ) -> list[str]:
+        await self.in_lookup.wait()
+        return await super().get_allowed_mcp_servers(user_api_key_auth, **options)
+
+
 class _StalledPreCallHook(CustomLogger):
     def __init__(self, stall: _Stall) -> None:
         super().__init__()
@@ -3761,6 +3772,7 @@ class _StalledPreCallHook(CustomLogger):
 
 @dataclass(frozen=True)
 class _StallableToolCall:
+    in_lookup: _Stall
     in_hook: _Stall
     in_tool: _Stall
     slack: SlackAlerting
@@ -3812,6 +3824,8 @@ class _StallableToolCall:
 
 @pytest.fixture
 async def stallable_tool_call(monkeypatch: pytest.MonkeyPatch) -> _StallableToolCall:
+    in_lookup: Final = _Stall()
+    in_lookup.release.set()
     in_hook: Final = _Stall()
     in_tool: Final = _Stall()
     results: Final = {
@@ -3832,7 +3846,7 @@ async def stallable_tool_call(monkeypatch: pytest.MonkeyPatch) -> _StallableTool
             await in_tool.wait()
         return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": results[payload["method"]]})
 
-    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager: Final = _StallableLookupManager(httpx2.MockTransport(respond), in_lookup)
     logger: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
     logger.alerting = ["slack"]
     slack: Final = logger.slack_alerting_instance
@@ -3851,6 +3865,7 @@ async def stallable_tool_call(monkeypatch: pytest.MonkeyPatch) -> _StallableTool
     )
     server: Final = next(iter(manager.config_mcp_servers.values()))
     return _StallableToolCall(
+        in_lookup=in_lookup,
         in_hook=in_hook,
         in_tool=in_tool,
         slack=slack,
@@ -3865,6 +3880,7 @@ async def stallable_tool_call(monkeypatch: pytest.MonkeyPatch) -> _StallableTool
 
 
 _TOOL_CALL_ENTRY_POINTS: Final = ("rest", "rest virtual tool", "mcp virtual tool", "mcp proxy call_tool")
+_CALL_START: Final = 1_800_000_000.0
 
 
 @pytest.mark.asyncio
@@ -3873,15 +3889,16 @@ async def test_tool_call_stalled_before_the_tool_runs_raises_one_hanging_alert_u
     stallable_tool_call: _StallableToolCall, entry_point: str
 ) -> None:
     call: Final = stallable_tool_call
-    late: Final = time.time() + call.slack.alerting_threshold + 60
-    running: Final = asyncio.create_task(call.call(entry_point))
-    await asyncio.wait_for(call.in_hook.entered.wait(), timeout=30)
-    assert await call.alerted_at(late) == ("MCP: toy-echo",)
+    late: Final = _CALL_START + call.slack.alerting_threshold + 1
+    with time_machine.travel(_CALL_START, tick=False):
+        running: Final = asyncio.create_task(call.call(entry_point))
+        await asyncio.wait_for(call.in_hook.entered.wait(), timeout=30)
+        assert await call.alerted_at(late) == ("MCP: toy-echo",)
 
-    call.in_hook.release.set()
-    call.in_tool.release.set()
-    assert "done" in str(await running)
-    assert await call.alerted_at(late) == ()
+        call.in_hook.release.set()
+        call.in_tool.release.set()
+        assert "done" in str(await running)
+        assert await call.alerted_at(late) == ()
 
 
 @pytest.mark.asyncio
@@ -3890,38 +3907,31 @@ async def test_tool_call_slow_across_setup_and_tool_run_alerts_on_the_whole_call
     stallable_tool_call: _StallableToolCall, entry_point: str
 ) -> None:
     call: Final = stallable_tool_call
-    start: Final = 1_800_000_000.0
     threshold: Final = call.slack.alerting_threshold
-    with time_machine.travel(start, tick=False) as clock:
+    with time_machine.travel(_CALL_START, tick=False) as clock:
         running: Final = asyncio.create_task(call.call(entry_point))
         await asyncio.wait_for(call.in_hook.entered.wait(), timeout=30)
-        clock.move_to(start + threshold * 0.6)
+        clock.move_to(_CALL_START + threshold * 0.6)
         call.in_hook.release.set()
         await asyncio.wait_for(call.in_tool.entered.wait(), timeout=30)
-        assert await call.alerted_at(start + threshold * 0.9) == ()
-        assert await call.alerted_at(start + threshold * 1.1) == ("MCP: toy-echo",)
+        assert await call.alerted_at(_CALL_START + threshold * 0.9) == ()
+        assert await call.alerted_at(_CALL_START + threshold * 1.1) == ("MCP: toy-echo",)
         call.in_tool.release.set()
         assert "done" in str(await running)
 
 
 @pytest.mark.asyncio
-async def test_rest_tool_call_stalled_in_the_billing_lookup_raises_a_hanging_alert(
-    stallable_tool_call: _StallableToolCall, monkeypatch: pytest.MonkeyPatch
+async def test_rest_tool_call_stalled_in_the_server_lookup_raises_a_hanging_alert(
+    stallable_tool_call: _StallableToolCall,
 ) -> None:
     call: Final = stallable_tool_call
-    lookup: Final = _Stall()
-    billing_auth_for_tool_call: Final = MCPRequestHandler.billing_auth_for_tool_call
+    call.in_lookup.entered.clear()
+    call.in_lookup.release.clear()
+    with time_machine.travel(_CALL_START, tick=False):
+        running: Final = asyncio.create_task(call.call("rest"))
+        await asyncio.wait_for(call.in_lookup.entered.wait(), timeout=30)
+        assert await call.alerted_at(_CALL_START + call.slack.alerting_threshold + 1) == ("MCP: toy-echo",)
 
-    async def slow_lookup(*args: object, **kwargs: object) -> UserAPIKeyAuth:
-        await lookup.wait()
-        return await billing_auth_for_tool_call(*args, **kwargs)
-
-    monkeypatch.setattr(MCPRequestHandler, "billing_auth_for_tool_call", slow_lookup)
-    late: Final = time.time() + call.slack.alerting_threshold + 60
-    running: Final = asyncio.create_task(call.call("rest"))
-    await asyncio.wait_for(lookup.entered.wait(), timeout=30)
-    assert await call.alerted_at(late) == ("MCP: toy-echo",)
-
-    for stall in (lookup, call.in_hook, call.in_tool):
-        stall.release.set()
-    assert "done" in str(await running)
+        for stall in (call.in_lookup, call.in_hook, call.in_tool):
+            stall.release.set()
+        assert "done" in str(await running)
