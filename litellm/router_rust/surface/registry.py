@@ -471,7 +471,6 @@ def _is_own_cache_price_without_batch_rate(
         and not field.endswith("_batches")
         and entry.get(f"{field}_batches") is None
         and entry.get(f"{flat}_batches") is None
-        and entry.get("input_cost_per_token_batches") is None
         and entry.get(field) != backend_entry.get(field)
     )
 
@@ -486,8 +485,8 @@ def _with_own_cache_batch_rates(
     """``prices``, the final rates of a token-priced ``entry`` that sets a flat input rate, with each cache price the
     entry sets billing batches at half of it. A cost map cache batch rate stays only next to the cost map real-time
     rate it discounts, so a cache rate the entry replaces bills batches at the batch rate of the rate standing in for
-    it. A cache price equal to the cost map's keeps the cost map's batch rate, and a batch rate the entry sets, for a
-    cache price or for its whole input direction, stays the one in force."""
+    it. A cache price equal to the cost map's keeps the cost map's batch rate, and a batch rate the entry sets for a
+    cache price, or for the flat cache price it belongs to, stays the one in force."""
     if entry.get("input_cost_per_token") is None or not _is_token_priced(entry):
         return prices
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)

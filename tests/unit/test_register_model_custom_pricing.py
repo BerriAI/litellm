@@ -1832,8 +1832,18 @@ _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE: Final = 2e-8
                 "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
                 "cache_read_input_token_cost_above_272k_tokens": _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
             },
+            20000,
+            lambda _: _CUSTOM_CACHE_READ_RATE / 2,
+            id="own-input-batch-price-short",
+        ),
+        pytest.param(
+            lambda _: {
+                "input_cost_per_token_batches": _CUSTOM_INPUT_RATE / 10,
+                "cache_read_input_token_cost": _CUSTOM_CACHE_READ_RATE,
+                "cache_read_input_token_cost_above_272k_tokens": _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
+            },
             276000,
-            lambda _: _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE,
+            lambda _: _CUSTOM_LONG_CONTEXT_CACHE_READ_RATE / 2,
             id="own-input-batch-price-long",
         ),
         pytest.param(lambda _: {}, 20000, lambda row: row["cache_read_input_token_cost_batches"], id="unset-short"),
@@ -1852,6 +1862,7 @@ def test_batch_bills_cached_tokens_beside_a_custom_input_price_at_the_batch_rate
 ) -> None:
     from litellm import Router
     from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
     from litellm.types.utils import Usage
 
     deployment_id: Final = "batch-input-and-cache-price"
@@ -1883,7 +1894,7 @@ def test_batch_bills_cached_tokens_beside_a_custom_input_price_at_the_batch_rate
             ),
             model=backend_model,
             custom_llm_provider="openai",
-            model_info=litellm.model_cost[deployment_id],
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
         )
         uncached_rate: Final = cache_prices(catalog).get("input_cost_per_token_batches", _CUSTOM_INPUT_RATE / 2)
         assert prompt_cost == pytest.approx(1000 * uncached_rate + cached_tokens * cached_rate(catalog))
@@ -1895,6 +1906,7 @@ def test_batch_bills_cached_tokens_beside_a_custom_input_price_at_the_batch_rate
 def test_batch_keeps_the_cost_map_batch_rate_of_a_long_context_cache_price_equal_to_the_cost_maps() -> None:
     from litellm import Router
     from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
     from litellm.types.utils import Usage
 
     deployment_id: Final = "batch-input-and-cost-map-long-context-cache-price"
@@ -1928,7 +1940,7 @@ def test_batch_keeps_the_cost_map_batch_rate_of_a_long_context_cache_price_equal
             ),
             model=backend_model,
             custom_llm_provider="gemini",
-            model_info=litellm.model_cost[deployment_id],
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
         )
         assert prompt_cost == pytest.approx(
             1000 * _CUSTOM_INPUT_RATE / 2 + 209000 * catalog["cache_read_input_token_cost_above_200k_tokens_batches"]
@@ -1941,6 +1953,7 @@ def test_batch_keeps_the_cost_map_batch_rate_of_a_long_context_cache_price_equal
 def test_batch_bills_long_context_cached_tokens_at_the_batch_rate_of_the_price_real_time_bills() -> None:
     from litellm import Router
     from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
     from litellm.types.utils import ModelResponse, Usage
 
     deployment_id: Final = "batch-gemini-input-and-cache-price"
@@ -1979,7 +1992,10 @@ def test_batch_bills_long_context_cached_tokens_at_the_batch_rate_of_the_price_r
             router_model_id=deployment_id,
         )
         batch_prompt_cost, _ = batch_cost_calculator(
-            usage(), model=backend_model, custom_llm_provider="gemini", model_info=litellm.model_cost[deployment_id]
+            usage(),
+            model=backend_model,
+            custom_llm_provider="gemini",
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
         )
         real_time_cached_rate: Final = (real_time_cost - 1000 * _CUSTOM_INPUT_RATE) / 209000
         batch_cached_rate: Final = (
@@ -1996,6 +2012,7 @@ def test_batch_bills_long_context_cached_tokens_at_the_batch_rate_of_the_price_r
 def test_batch_bills_a_12_hour_cache_write_price_beside_a_custom_input_price_at_half_that_price() -> None:
     from litellm import Router
     from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
     from litellm.types.utils import CacheCreationTokenDetails, PromptTokensDetailsWrapper, Usage
 
     deployment_id: Final = "batch-input-and-12-hour-cache-write-price"
@@ -2030,7 +2047,7 @@ def test_batch_bills_a_12_hour_cache_write_price_beside_a_custom_input_price_at_
             ),
             model=backend_model,
             custom_llm_provider="openai",
-            model_info=litellm.model_cost[deployment_id],
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
         )
         assert prompt_cost == pytest.approx(1000 * _CUSTOM_INPUT_RATE / 2 + 19000 * write_rate / 2)
     finally:
@@ -2041,6 +2058,7 @@ def test_batch_bills_a_12_hour_cache_write_price_beside_a_custom_input_price_at_
 def test_batch_bills_a_cache_write_price_beside_a_custom_input_price_at_half_that_price() -> None:
     from litellm import Router
     from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
     from litellm.types.utils import Usage
 
     deployment_id: Final = "batch-input-and-cache-write-price"
@@ -2073,7 +2091,7 @@ def test_batch_bills_a_cache_write_price_beside_a_custom_input_price_at_half_tha
             ),
             model=backend_model,
             custom_llm_provider="anthropic",
-            model_info=litellm.model_cost[deployment_id],
+            model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
         )
         assert prompt_cost == pytest.approx(
             100 * _CUSTOM_INPUT_RATE / 2
