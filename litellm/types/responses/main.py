@@ -222,7 +222,7 @@ class _ReplayedOtherAction(TypedDict):
 class _ReplayedWebSearchCall(TypedDict):
     type: ReadOnly[Literal["web_search_call"]]
     id: NotRequired[ReadOnly[str]]
-    status: NotRequired[ReadOnly[Literal["in_progress", "searching", "completed", "failed"]]]
+    status: NotRequired[ReadOnly[str]]
     action: NotRequired[
         ReadOnly[
             Annotated[

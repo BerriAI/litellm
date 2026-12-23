@@ -6357,6 +6357,7 @@ class TestHostedWebSearchReplay:
             {"type": "web_search_call", "status": "completed"},
             {"type": "web_search_call", "id": "ws_no_status"},
             {"type": "web_search_call", "status": "in_progress", "action": {"type": "search", "query": "pending"}},
+            {"type": "web_search_call", "id": "ws_1", "status": "open", "action": {"type": "search", "query": "q"}},
             {"type": "web_search_call"},
             {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search"}},
             {
@@ -6387,6 +6388,7 @@ class TestHostedWebSearchReplay:
             "no-id-or-action",
             "no-status-or-action",
             "pending-without-id",
+            "status-outside-openais-four",
             "type-only",
             "search-without-query",
             "search-with-only-queries",
@@ -6420,7 +6422,6 @@ class TestHostedWebSearchReplay:
         "fields",
         (
             {"id": 42, "status": "completed"},
-            {"id": "ws_invalid", "status": "invalid"},
             {"id": "ws_invalid", "status": "completed", "action": None},
             {"id": "ws_invalid", "status": "completed", "action": 42},
             {"id": "ws_invalid", "status": "completed", "action": {"type": "invalid"}},
@@ -6433,7 +6434,6 @@ class TestHostedWebSearchReplay:
         ),
         ids=(
             "invalid-id",
-            "invalid-status",
             "null-action",
             "invalid-action-type",
             "unknown-action",
