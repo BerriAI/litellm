@@ -13,6 +13,7 @@ constructs a ``UserAPIKeyAuth`` from them. The fix has two parts:
    ``"proxy_admin"`` into ``LitellmUserRoles.PROXY_ADMIN``.
 """
 
+from collections.abc import Callable
 
 import pytest
 from fastapi import Request
@@ -78,14 +79,29 @@ async def test_returns_auth_for_simple_user_id_mapping(configure_proxy):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("identity_headers", "logged_key"),
-    [({"x-user-id": "alice"}, "jwt-session-alice"), ({"x-team-id": "team-corp"}, None), ({}, None)],
+    ("identity_headers", "attribution_headers", "logged_key"),
+    [
+        ({"x-user-id": "alice"}, {}, "jwt-session-alice"),
+        ({"x-user-id": "alice"}, {"x-attribution": "bob"}, "jwt-session-bob"),
+        ({"x-team-id": "team-corp"}, {}, None),
+        ({"x-team-id": "team-corp"}, {"x-attribution": "bob"}, "jwt-session-bob"),
+        ({}, {"x-attribution": "bob"}, None),
+    ],
 )
-async def test_only_a_user_the_identity_headers_name_gets_a_session_key(configure_proxy, identity_headers, logged_key):
+async def test_a_header_login_is_logged_under_the_session_key_of_its_rows_user(
+    configure_proxy: Callable[..., None],
+    identity_headers: dict[str, str],
+    attribution_headers: dict[str, str],
+    logged_key: str | None,
+) -> None:
     configure_proxy(mappings={"user_id": "x-user-id", "team_id": "x-team-id"})
     signed_in = await handle_oauth2_proxy_request(_request_with_headers(identity_headers))
 
-    caller = signed_in if signed_in.user_id else signed_in.model_copy(update={"user_id": "a-mapped-user"})
+    caller = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]},
+        signed_in,
+        attribution_headers,
+    )
 
     assert LiteLLMProxyRequestSetup.get_logged_api_key(caller) == logged_key
 

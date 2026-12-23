@@ -202,14 +202,8 @@ def _jwt_proxy(
         yield JwtProxy(owned, signing_key, provider)
 
 
-@pytest.fixture(scope="module")
-def jwt_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[JwtProxy]:
-    with _jwt_proxy(tmp_path_factory, {}) as proxy:
-        yield proxy
-
-
-@pytest.fixture(scope="module")
-def custom_auth_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[CustomAuthProxy]:
+@contextmanager
+def _custom_auth_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[CustomAuthProxy]:
     directory: Final = tmp_path_factory.mktemp("custom-auth-session-key")
     (directory / "session_key_custom_auth.py").write_text(CUSTOM_AUTH_DOUBLE)
     config: Final = _config_with(directory, {"custom_auth": "session_key_custom_auth.user_api_key_auth"})
@@ -226,9 +220,13 @@ def custom_auth_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Cust
         yield CustomAuthProxy(owned, provider)
 
 
-@pytest.fixture(params=["jwt_proxy", "custom_auth_proxy"], ids=["jwt", "custom_auth"])
-def keyless_proxy(request: pytest.FixtureRequest) -> JwtProxy | CustomAuthProxy:
-    return request.getfixturevalue(request.param)
+@pytest.fixture(scope="module", params=["jwt", "custom_auth"])
+def keyless_proxy(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[JwtProxy | CustomAuthProxy]:
+    booted: Final = _jwt_proxy(tmp_path_factory, {}) if request.param == "jwt" else _custom_auth_proxy(tmp_path_factory)
+    with booted as proxy:
+        yield proxy
 
 
 @pytest.fixture(scope="module")
@@ -467,8 +465,9 @@ def test_an_mcp_tool_call_without_a_key_is_logged_under_the_users_session_key(
         assert _logged_callers(proxy, team) == [{"user": user, "api_key": f"jwt-session-{user}"}]
 
 
-def test_request_metadata_cannot_move_a_row_under_another_users_session_key(jwt_proxy: JwtProxy) -> None:
-    proxy: Final = jwt_proxy.gateway
+@pytest.mark.parametrize("keyless_proxy", ["jwt"], indirect=True)
+def test_request_metadata_cannot_move_a_row_under_another_users_session_key(keyless_proxy: JwtProxy) -> None:
+    proxy: Final = keyless_proxy.gateway
     with proxy.scenario() as scenario:
         model: Final = scenario.model()
         alice: Final = scenario.user(user_role="internal_user")
@@ -485,18 +484,19 @@ def test_request_metadata_cannot_move_a_row_under_another_users_session_key(jwt_
         }
 
         by_virtual_key: Final = _logged_key(proxy, _chat(proxy, model, virtual_key, claims_bob))
-        by_jwt: Final = _logged_key(proxy, _chat(proxy, model, jwt_proxy.token(team, alice), claims_bob))
+        by_jwt: Final = _logged_key(proxy, _chat(proxy, model, keyless_proxy.token(team, alice), claims_bob))
 
         assert by_virtual_key == sha256(virtual_key.encode()).hexdigest()
         assert by_jwt == f"jwt-session-{alice}"
         assert proxy.rows('SELECT request_id FROM "LiteLLM_SpendLogs" WHERE "user"=%s', (bob,)) == []
 
 
+@pytest.mark.parametrize("keyless_proxy", ["jwt"], indirect=True)
 def test_callers_that_are_not_a_jwt_user_keep_their_logged_key(
-    jwt_proxy: JwtProxy, monkeypatch: pytest.MonkeyPatch
+    keyless_proxy: JwtProxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
-    proxy: Final = jwt_proxy.gateway
+    proxy: Final = keyless_proxy.gateway
     with proxy.scenario() as scenario:
         model: Final = scenario.model()
         user: Final = scenario.user(user_role="internal_user")
@@ -508,23 +508,24 @@ def test_callers_that_are_not_a_jwt_user_keep_their_logged_key(
             team_alias="cli-team",
         )
 
-        assert _logged_key(proxy, _chat(proxy, model, jwt_proxy.token(team))) == ""
+        assert _logged_key(proxy, _chat(proxy, model, keyless_proxy.token(team))) == ""
         assert _logged_key(proxy, _chat(proxy, model, virtual_key)) == sha256(virtual_key.encode()).hexdigest()
         assert _logged_key(proxy, _chat(proxy, model, cli_session)) == f"cli-session-{user}"
 
 
+@pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
 def test_custom_auth_callers_with_their_own_key_or_no_user_keep_their_logged_key(
-    custom_auth_proxy: CustomAuthProxy,
+    keyless_proxy: CustomAuthProxy,
 ) -> None:
-    proxy: Final = custom_auth_proxy.gateway
+    proxy: Final = keyless_proxy.gateway
     with proxy.scenario() as scenario:
         model: Final = scenario.model()
         user: Final = scenario.user(user_role="internal_user")
         team: Final = scenario.team(models=[model], members_with_roles=[{"role": "user", "user_id": user}])
         own_key: Final = f"partner-{uuid.uuid4().hex}"
 
-        with_a_key: Final = _logged_key(proxy, _chat(proxy, model, custom_auth_proxy.token(team, user, own_key)))
-        without_a_user: Final = _logged_key(proxy, _chat(proxy, model, custom_auth_proxy.token(team)))
+        with_a_key: Final = _logged_key(proxy, _chat(proxy, model, keyless_proxy.token(team, user, own_key)))
+        without_a_user: Final = _logged_key(proxy, _chat(proxy, model, keyless_proxy.token(team)))
 
         assert with_a_key == sha256(own_key.encode()).hexdigest()
         assert without_a_user == ""
