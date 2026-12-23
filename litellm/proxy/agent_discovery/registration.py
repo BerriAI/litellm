@@ -1,36 +1,20 @@
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal
 from urllib.parse import unquote, urlsplit
 
 import httpx
-import psycopg
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm.a2a_protocol.litellm_completion_bridge.handler import bridge_model_name
 from litellm.llms.azure_ai.common_utils import FOUNDRY_ROUTE_SUFFIX, foundry_project_root
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
-from litellm.types.agents import AgentResponse
+from litellm.proxy.agent_endpoints.agent_fields import SECRET_REFERENCES
 
 from .contracts import VERTEX_ENGINE_ID, DiscoverySource
-from .records import Connection
+from .targets import Target, Targets, registrations
 
-
-@dataclass(frozen=True, slots=True)
-class Target:
-    params: Mapping[str, object]
-    card_url: object = None
-    readable: bool = True
-
-    @property
-    def api_base(self) -> object:
-        # completion() lets base_url replace api_base, which the A2A bridge pins ahead of the card URL.
-        base_url: Final = self.params.get("base_url")
-        return base_url if base_url is not None else self.params.get("api_base", self.card_url)
-
-
-Targets: TypeAlias = Mapping[str, Target]
+__all__: Final = ("RegisteredAgent", "Registration", "Target", "Targets", "registration", "registrations")
 
 
 class RegisteredAgent(BaseModel):
@@ -46,39 +30,6 @@ class Registration(BaseModel):
     status: Literal["registered", "not_registered", "unknown"]
     agents: tuple[RegisteredAgent, ...]
     reason: Literal["lookup_unavailable", "unresolved_registration", "stale_source"] | None
-
-
-def _database_target(row: Mapping[str, object]) -> Target:
-    from litellm.proxy.agent_endpoints.agent_registry import parse_agent_litellm_params
-
-    try:
-        agent: Final = AgentResponse.model_validate(row)
-    except ValidationError:
-        card: Final = parse_agent_litellm_params(row.get("agent_card_params"))
-        return Target(parse_agent_litellm_params(row.get("litellm_params")), card.get("url"), readable=False)
-    return Target(agent.litellm_params or {}, agent.agent_card_params.get("url"))
-
-
-async def registrations(db: Connection) -> Targets | None:
-    from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry, parse_agent_litellm_params
-
-    try:
-        async with db.transaction():
-            rows: Final = await (
-                await db.execute(
-                    """SELECT a.*, to_jsonb(i) AS identity FROM "LiteLLM_AgentsTable" a
-                    LEFT JOIN "LiteLLM_AgentIdentity" i USING (agent_id)"""
-                )
-            ).fetchall()
-    except psycopg.Error:
-        return None
-    # The registry uses the first configured name unless the database owns it.
-    configured: Final = {
-        alias: Target(parse_agent_litellm_params(entry.get("litellm_params")), card.get("url"))
-        for entry in reversed(global_agent_registry.config_agents)
-        if (alias := entry.get("agent_name")) and (card := entry.get("agent_card_params"))
-    }
-    return {**configured, **{str(row["agent_name"]): _database_target(row) for row in rows}}
 
 
 def _plain_https(endpoint: object) -> httpx.URL | None:
@@ -118,6 +69,12 @@ def _foundry_scope(source: DiscoverySource, endpoint: object) -> bool | None:
     return target.scope == source.scope
 
 
+_PROVIDERS: Final = {
+    "aws_agentcore": ("bedrock",),
+    "azure_foundry": ("azure", "azure_ai"),
+    "vertex_ai": ("vertex_ai",),
+}
+
 _MODEL_PREFIX: Final = {
     "aws_agentcore": "bedrock/agentcore/",
     "azure_foundry": "azure_ai/agents/",
@@ -146,30 +103,55 @@ def _calls_something_else(
                 return (project.lower(), agent.lower()) != (str(source.project).lower(), name.lower())
             case _:
                 return False
-    # An Azure OpenAI resource has no project agents, unless the request itself names one.
-    names_an_agent: Final = "agents/" in str(params.get("model")) or any(
-        params.get(key) is not None for key in ("agent", "agent_reference", "extra_body")
-    )
+    # An Azure OpenAI resource has no project agents, unless the model names one.
     return (
         url.host == f"{source.account}.openai.azure.com"
-        and not names_an_agent
+        and "agents/" not in str(params.get("model"))
         and segments[:1] in ((), ("openai",))
         and not named & {segment.lower() for segment in segments}
     )
 
 
+def _account_host(source: DiscoverySource) -> str:
+    return rf"(?<![\w.-]){source.account}\.(?:[\w-]+\.)*azure\.com"
+
+
+def _mentions(source: DiscoverySource, external_id: str) -> re.Pattern[str]:
+    """Text that names this cloud agent: its own name or id, and for Foundry its account's host."""
+    name: Final = rf"(?<![\w-]){re.escape(external_id.split('/')[-1])}(?![\w-])"
+    host: Final = (_account_host(source),) if source.provider == "azure_foundry" else ()
+    return re.compile("|".join((name, *host)), re.IGNORECASE)
+
+
+def _may_be_sent_to(source: DiscoverySource, mentions: re.Pattern[str], target: Target) -> bool:
+    """Whether something other than the model and address we compared may take a call to this cloud agent."""
+    if any(mentions.search(text) for text in target.redirects):
+        return True
+    # What cannot be followed counts only for agents that call this kind of cloud.
+    params: Final = target.params
+    provider: Final = params.get("custom_llm_provider") or str(params.get("model") or "").rpartition("/")[0]
+    foreign: Final = bool(provider) and str(provider).split("/")[0] not in _PROVIDERS[source.provider]
+    if foreign and not str(provider).startswith(SECRET_REFERENCES):
+        return False
+    return target.opaque
+
+
 def _url_may_match(source: DiscoverySource, external_id: str, params: Mapping[str, object], endpoint: object) -> bool:
     url: Final = unquote(str(endpoint or ""))
     if source.provider == "azure_foundry":
-        host: Final = rf"(?<![\w.-]){source.account}\.(?:[\w-]+\.)*azure\.com"
-        if re.search(host, url, re.IGNORECASE) is None:
+        if re.search(_account_host(source), url, re.IGNORECASE) is None:
             return False
         return not _calls_something_else(source, external_id, params, endpoint)
     parts: Final = 2 if source.provider == "vertex_ai" else 1
     return "/".join(external_id.split("/")[-parts:]) in url
 
 
-def _match(source: DiscoverySource, external_id: str, target: Target) -> bool | None:
+def _match(source: DiscoverySource, external_id: str, mentions: re.Pattern[str], target: Target) -> bool | None:
+    matched: Final = _direct_match(source, external_id, target)
+    return None if matched is False and _may_be_sent_to(source, mentions, target) else matched
+
+
+def _direct_match(source: DiscoverySource, external_id: str, target: Target) -> bool | None:
     params: Final = target.params
     configured: Final = params.get("model")
     provider: Final = params.get("custom_llm_provider")
@@ -214,9 +196,9 @@ def _model_match(source: DiscoverySource, external_id: str, model: str, register
     return location == source.region
 
 
-def _verdict(source: DiscoverySource, external_id: str, target: Target) -> bool | None:
+def _verdict(source: DiscoverySource, external_id: str, mentions: re.Pattern[str], target: Target) -> bool | None:
     """None means we cannot rule the agent out."""
-    matched: Final = _match(source, external_id, target)
+    matched: Final = _match(source, external_id, mentions, target)
     if not target.readable:
         return False if target.params.get("model") and matched is False else None
     return matched
@@ -225,7 +207,10 @@ def _verdict(source: DiscoverySource, external_id: str, target: Target) -> bool 
 def registration(source: DiscoverySource, external_id: str, targets: Targets | None, fresh: bool) -> Registration:
     if targets is None:
         return Registration(status="unknown", agents=(), reason="lookup_unavailable")
-    verdicts: Final = {alias: _verdict(source, external_id, target) for alias, target in sorted(targets.items())}
+    mentions: Final = _mentions(source, external_id)
+    verdicts: Final = {
+        alias: _verdict(source, external_id, mentions, target) for alias, target in sorted(targets.items())
+    }
     matched: Final = tuple(_pinned(alias, targets[alias].params) for alias, verdict in verdicts.items() if verdict)
     if matched:
         return Registration(status="registered", agents=matched, reason=None)
