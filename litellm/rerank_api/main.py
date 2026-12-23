@@ -641,13 +641,10 @@ def rerank(
             # is handled in the respective transformation configs
 
             # Check if the provider is actually supported
-            # If rerank_provider_config is a default CohereRerankConfig but the provider is not Cohere or litellm_proxy,
-            # it means the provider is not supported
+            # get_provider_rerank_config returns one of the default Cohere configs for providers
+            # without a dedicated rerank config. A subclass is a provider's own config.
             if (
-                (
-                    isinstance(rerank_provider_config, litellm.CohereRerankConfig)
-                    or isinstance(rerank_provider_config, litellm.CohereRerankV2Config)
-                )
+                type(rerank_provider_config) in (litellm.CohereRerankConfig, litellm.CohereRerankV2Config)
                 and _custom_llm_provider != "cohere"
                 and _custom_llm_provider != "litellm_proxy"
             ):

@@ -11474,15 +11474,17 @@ class ProviderConfigManager:
         api_base: str | None,
         present_version_params: list[str],
     ) -> BaseRerankConfig:
-        if litellm.LlmProviders.COHERE == provider or litellm.LlmProviders.COHERE_CHAT == provider:
+        if provider in (litellm.LlmProviders.COHERE, litellm.LlmProviders.COHERE_CHAT):
             if should_use_cohere_v1_client(api_base, present_version_params):
                 return litellm.CohereRerankConfig()
             else:
                 return litellm.CohereRerankV2Config()
-        elif litellm.LlmProviders.AZURE_AI == provider:
-            return litellm.AzureAIRerankConfig()
-        elif litellm.LlmProviders.INFINITY == provider:
-            return litellm.InfinityRerankConfig()
+        elif provider in (litellm.LlmProviders.AZURE_AI, litellm.LlmProviders.INFINITY):
+            return (
+                litellm.AzureAIRerankConfig()
+                if provider == litellm.LlmProviders.AZURE_AI
+                else litellm.InfinityRerankConfig()
+            )
         elif provider in (litellm.LlmProviders.JINA_AI, litellm.LlmProviders.SCALEWAY):
             return (
                 litellm.ScalewayRerankConfig()
@@ -11509,6 +11511,8 @@ class ProviderConfigManager:
             return litellm.VoyageRerankConfig()
         elif litellm.LlmProviders.WATSONX == provider:
             return litellm.IBMWatsonXRerankConfig()
+        elif litellm.LlmProviders.OPENROUTER == provider:
+            return litellm.OpenRouterRerankConfig()
         elif provider in (
             litellm.LlmProviders.DASHSCOPE,
             litellm.LlmProviders.QWENCLOUD,
