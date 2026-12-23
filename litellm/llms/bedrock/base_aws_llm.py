@@ -170,7 +170,7 @@ _AWS_REGION_ENV_VARS: Final = ("AWS_DEFAULT_REGION", "AWS_DEFAULT_PROFILE", "AWS
 
 
 def _file_state(path: str) -> tuple[str, int, int, int] | None:
-    expanded: Final = os.path.expandvars(os.path.expanduser(path))
+    expanded: Final = os.path.expanduser(os.path.expandvars(path))
     try:
         stat: Final = os.stat(expanded)
     except OSError:

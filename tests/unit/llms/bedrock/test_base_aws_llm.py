@@ -683,6 +683,22 @@ def test_region_from_the_aws_config_file_is_read_once_and_follows_every_change(
     assert region() == "ca-central-1"
 
 
+def test_region_follows_an_edit_to_a_config_path_whose_variable_holds_a_tilde(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("AWS_REGION_NAME", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LIT_AWS_DIR", "~")
+    monkeypatch.setenv("AWS_CONFIG_FILE", "$LIT_AWS_DIR/config")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "$LIT_AWS_DIR/credentials")
+
+    for expected in ("eu-west-1", "eu-central-1"):
+        _ = (tmp_path / "config").write_text(f"[default]\nregion = {expected}\n")
+        assert BaseAWSLLM().get_aws_region_name({}) == expected
+
+
 def test_get_aws_region_name_boto3_fallback():
     """
     Test the boto3 session fallback logic in _get_aws_region_name method.
