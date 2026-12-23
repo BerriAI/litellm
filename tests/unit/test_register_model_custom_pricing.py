@@ -2060,6 +2060,55 @@ def test_router_bills_explicit_rates_over_provider_cost_even_when_they_match_the
     assert response._hidden_params["response_cost"] == pytest.approx(expected_cost)
 
 
+def test_router_bills_the_provider_total_when_the_deployment_itself_stores_the_request_price_mark() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "stored-mark",
+                "litellm_params": {
+                    "model": "openrouter/openai/gpt-4o-mini",
+                    "input_cost_per_token": 0.001,
+                    "output_cost_per_token": 0.002,
+                },
+                "model_info": {"_request_set_prices": True},
+            }
+        ]
+    )
+    response: Final = router.completion(
+        model="stored-mark",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response=ModelResponse(
+            model="openrouter/openai/gpt-4o-mini",
+            usage=Usage(prompt_tokens=14, completion_tokens=1, total_tokens=15, cost=0.25),
+        ),
+    )
+    assert response._hidden_params["response_cost"] == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize(
+    ("model_info", "metadata"),
+    [
+        ({"_request_set_prices": True}, None),
+        ({"id": "abc123", "_request_set_prices": True}, None),
+        ({"_request_set_prices": True}, {"tags": ["team-a"]}),
+    ],
+)
+def test_call_no_router_served_bills_the_provider_total_whatever_model_info_it_passes(
+    model_info: dict[str, object], metadata: dict[str, list[str]] | None
+) -> None:
+    response: Final = litellm.completion(
+        model="openrouter/openai/gpt-4o-mini",
+        messages=[{"role": "user", "content": "hello"}],
+        mock_response=ModelResponse(
+            model="openrouter/openai/gpt-4o-mini",
+            usage=Usage(prompt_tokens=14, completion_tokens=1, total_tokens=15, cost=0.25),
+        ),
+        model_info=model_info,
+        metadata=metadata,
+    )
+    assert response._hidden_params["response_cost"] == pytest.approx(0.25)
+
+
 class _LoggedCallRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
