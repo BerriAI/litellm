@@ -73,3 +73,25 @@ class TestAzureServiceTierCostCalculation:
 
         assert abs(none_prompt - standard_prompt) < 1e-10
         assert abs(none_completion - standard_completion) < 1e-10
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "azure/gpt-6-astra",
+        "azure/gpt-6.2-astra",
+        "azure/gpt-6.2-sol",
+        "azure_ai/gpt-6-astra",
+        "azure_ai/gpt-6.2-astra",
+        "azure_ai/gpt-6.2-sol",
+    ],
+)
+@pytest.mark.parametrize("prompt_tokens", [1_000, 300_000])
+def test_flex_request_on_azure_gpt_6_row_costs_less_than_standard(model: str, prompt_tokens: int):
+    usage = Usage(prompt_tokens=prompt_tokens, completion_tokens=100, total_tokens=prompt_tokens + 100)
+
+    standard = litellm.cost_per_token(model=model, usage_object=usage)
+    flex = litellm.cost_per_token(model=model, usage_object=usage, service_tier="flex")
+
+    assert flex[0] < standard[0], f"{model} bills Flex input at the Standard rate"
+    assert flex[1] < standard[1], f"{model} bills Flex output at the Standard rate"
