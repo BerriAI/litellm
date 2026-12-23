@@ -4168,7 +4168,7 @@ async def _execute_mcp_server_tool_call(
                 proxy_config=proxy_config,
             )
         else:
-            data = body_data
+            data = {**body_data, **({"litellm_session_id": chain_id} if chain_id else {})}
 
         response: Final = await call_mcp_tool(
             user_api_key_auth=user_api_key_auth,
