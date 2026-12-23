@@ -1,10 +1,10 @@
 import { Check } from "lucide-react";
-import React from "react";
+import React, { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Alert, AlertDescription } from "@/components/shared/Alert";
 import type { DiscoverableMCPServer, MCPServer } from "@/components/mcp_tools/types";
 import { Button } from "@/components/ui/button";
-import { namesakesOf, useCatalogInstall } from "./CatalogInstall";
+import { isAtCatalogAddress, namesakesOf, useCatalogInstall } from "./CatalogInstall";
 
 interface CatalogServersProps {
   accessToken: string | null;
@@ -29,29 +29,40 @@ interface RowProps {
   children: React.ReactNode;
 }
 
-const Row: React.FC<RowProps> = ({ server, logo, need, problem, onOpenForm, children }) => (
-  <div className="rounded-md px-2.5 py-1.5 hover:bg-accent">
-    <div className="flex min-h-7 min-w-0 items-center">
-      {logo}
-      <div className="mr-3 min-w-0 flex-1">
-        <button
-          type="button"
-          className="block max-w-full cursor-pointer truncate text-left text-sm hover:underline"
-          onClick={onOpenForm}
-        >
-          {server.title || server.name}
-        </button>
-        {need && <span className="block truncate text-xs text-muted-foreground">{need}</span>}
+const Row: React.FC<RowProps> = ({ server, logo, need, problem, onOpenForm, children }) => {
+  const name = useRef<HTMLButtonElement>(null);
+  return (
+    <div className="rounded-md px-2.5 py-1.5 hover:bg-accent">
+      <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-y-1">
+        {logo}
+        <div className="mr-3 min-w-32 flex-1">
+          <button
+            ref={name}
+            type="button"
+            className="block max-w-full cursor-pointer truncate text-left text-sm hover:underline"
+            onClick={onOpenForm}
+          >
+            {server.title || server.name}
+          </button>
+          {need && (
+            <span title={need} className="block truncate text-xs text-muted-foreground">
+              {need}
+            </span>
+          )}
+        </div>
+        {/* A pressed button can go away once its work is done, so the row's name takes the focus */}
+        <div className="contents" onClickCapture={() => name.current?.focus()}>
+          {children}
+        </div>
       </div>
-      {children}
+      {problem && (
+        <p role="alert" className="mt-1 text-xs text-destructive">
+          {problem}
+        </p>
+      )}
     </div>
-    {problem && (
-      <p role="alert" className="mt-1 text-xs text-destructive">
-        {problem}
-      </p>
-    )}
-  </div>
-);
+  );
+};
 
 interface SectionProps {
   title: string;
@@ -99,7 +110,10 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
 
   const row = (server: DiscoverableMCPServer, need?: string) => {
     const title = server.title || server.name;
-    const saved = namesakesOf(server, existing).at(0);
+    const namesakes = namesakesOf(server, existing);
+    const saved = namesakes.at(0);
+    const only = namesakes.length === 1;
+    const change = saved && only && isAtCatalogAddress(server, saved) ? install.changeLabel(saved) : undefined;
     const label = need ? "mcpServers.catalog.setUp" : "mcpServers.catalog.add";
     return (
       <Row
@@ -107,14 +121,28 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
         server={server}
         logo={renderLogo(server)}
         need={isDone(server) ? undefined : need}
-        problem={isDone(server) ? undefined : install.problemOf(server.name)}
+        problem={isDone(server) ? install.changeProblemOf(server.name) : install.problemOf(server.name)}
         onOpenForm={() => onOpenForm(server)}
       >
         {isDone(server) ? (
-          <span className="flex items-center gap-1 text-xs text-muted-foreground">
-            <Check aria-hidden className="size-3.5" />
-            {doneLabel(saved)}
-          </span>
+          <>
+            <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+              <Check aria-hidden className="size-3.5" />
+              {doneLabel(saved)}
+            </span>
+            {saved && change && (
+              <Button
+                size="xs"
+                variant="outline"
+                className="ml-2"
+                aria-label={`${title}: ${change}`}
+                disabled={install.adding !== null}
+                onClick={() => void install.changeAccess(server, saved)}
+              >
+                {install.adding === server.name ? t("mcpServers.catalogInstall.changing") : change}
+              </Button>
+            )}
+          </>
         ) : (
           <Button
             size="xs"
@@ -159,7 +187,11 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
         </Section>
       )}
       {needsSetup.length > 0 && (
-        <Section title={t("mcpServers.catalog.needsSetup")} description={t("mcpServers.catalog.needsSetupDescription")}>
+        <Section
+          title={t("mcpServers.catalog.needsSetup")}
+          description={t("mcpServers.catalog.needsSetupDescription")}
+          options={ready.length === 0 && needsSetup.some(isDone) ? install.accessPicker : undefined}
+        >
           {grouped(needsSetup, (server) => row(server, needOf(server)))}
         </Section>
       )}
