@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import React, { useMemo, useState } from "react";
+import { Controller, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
 import { Artifact, ArtifactRecipient, ArtifactVisibility, searchInvitableUsers } from "../api";
@@ -19,7 +20,11 @@ import {
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
+import { useZodForm } from "@/lib/forms/useZodForm";
+
 import { allowsNewInvites, selectableVisibilities } from "../utils";
+import { toArtifactShareForm, toRecipientIds } from "./artifact-share/mapper";
+import { artifactShareSchema } from "./artifact-share/schema";
 
 interface ArtifactShareDialogProps {
   scope: string;
@@ -49,8 +54,8 @@ export function ArtifactShareDialog({
   onSave,
 }: ArtifactShareDialogProps) {
   const { t } = useTranslation();
-  const [visibility, setVisibility] = useState<ArtifactVisibility>(artifact?.visibility ?? "private");
-  const [recipients, setRecipients] = useState<ArtifactRecipient[]>(artifact?.shared_with ?? []);
+  const form = useZodForm(artifactShareSchema, { defaultValues: toArtifactShareForm(artifact) });
+  const [visibility, recipients] = useWatch({ control: form.control, name: ["visibility", "recipients"] });
   const [search, setSearch] = useState("");
   const invitesOpen = allowsNewInvites(artifact?.max_audience);
   const userSearch = {
@@ -80,6 +85,7 @@ export function ArtifactShareDialog({
   }, [users.data, recipients, invitesOpen, artifact]);
   const options = useMemo(() => Array.from(known.values(), toOption), [known]);
   const searchError = users.isError ? users.error.message : undefined;
+  const submit = form.handleSubmit((values) => onSave(values.visibility, toRecipientIds(values.recipients)));
 
   return (
     <Dialog
@@ -96,42 +102,50 @@ export function ArtifactShareDialog({
         <div className="flex flex-col gap-4">
           <div className="flex flex-col gap-2">
             <Label htmlFor="artifact-visibility">{t("artifacts.shareDialog.visibility")}</Label>
-            <Select
-              items={visibilityItems}
-              value={visibility}
-              onValueChange={(next) => setVisibility(next as ArtifactVisibility)}
-            >
-              <SelectTrigger id="artifact-visibility" className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {visibilityItems.map((item) => (
-                  <SelectItem key={item.value} value={item.value}>
-                    {item.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <Controller
+              control={form.control}
+              name="visibility"
+              render={({ field }) => (
+                <Select items={visibilityItems} value={field.value} onValueChange={field.onChange}>
+                  <SelectTrigger ref={field.ref} id="artifact-visibility" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {visibilityItems.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            />
             <p className="text-xs text-muted-foreground">{t(`artifacts.visibilityHelp.${visibility}`)}</p>
           </div>
           <div className="flex flex-col gap-2">
             <Label htmlFor="artifact-share-with">{t("artifacts.shareDialog.invite")}</Label>
-            <PaginatedMultiSelect
-              inputId="artifact-share-with"
-              options={options}
-              value={recipients.map((user) => user.user_id)}
-              onValueChange={(userIds) =>
-                setRecipients(userIds.map((userId) => known.get(userId) ?? { user_id: userId, user_email: null }))
-              }
-              onSearchChange={setSearch}
-              onLoadMore={() => {}}
-              isLoading={users.isLoading}
-              placeholder={t("artifacts.shareDialog.invitePlaceholder")}
-              emptyText={t("artifacts.shareDialog.inviteEmpty")}
-              errorText={searchError}
-              loadingText={t("artifacts.shareDialog.inviteLoading")}
-              clearAllLabel={t("artifacts.shareDialog.inviteClear")}
-              disabled={isSaving}
+            <Controller
+              control={form.control}
+              name="recipients"
+              render={({ field }) => (
+                <PaginatedMultiSelect
+                  inputId="artifact-share-with"
+                  options={options}
+                  value={toRecipientIds(field.value)}
+                  onValueChange={(userIds) =>
+                    field.onChange(userIds.map((userId) => known.get(userId) ?? { user_id: userId, user_email: null }))
+                  }
+                  onSearchChange={setSearch}
+                  onLoadMore={() => {}}
+                  isLoading={users.isLoading}
+                  placeholder={t("artifacts.shareDialog.invitePlaceholder")}
+                  emptyText={t("artifacts.shareDialog.inviteEmpty")}
+                  errorText={searchError}
+                  loadingText={t("artifacts.shareDialog.inviteLoading")}
+                  clearAllLabel={t("artifacts.shareDialog.inviteClear")}
+                  disabled={isSaving}
+                />
+              )}
             />
             {searchError && (
               <p role="alert" className="text-sm text-destructive">
@@ -147,15 +161,7 @@ export function ArtifactShareDialog({
           <Button variant="outline" onClick={onClose} disabled={isSaving}>
             {t("artifacts.shareDialog.cancel")}
           </Button>
-          <Button
-            onClick={() =>
-              onSave(
-                visibility,
-                recipients.map((user) => user.user_id),
-              )
-            }
-            disabled={isSaving}
-          >
+          <Button onClick={() => void submit()} disabled={isSaving}>
             {t("artifacts.shareDialog.save")}
           </Button>
         </DialogFooter>

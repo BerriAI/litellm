@@ -3,12 +3,16 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useZodForm } from "@/lib/forms/useZodForm";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { Controller, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
+import { initialLensExclusionValues, toExclusion } from "./lens-exclusions/mapper";
+import { lensExclusionSchema } from "./lens-exclusions/schema";
 
 const exclusionsPath = "/lens/admin/privacy/exclusions";
 const exclusionPath = "/lens/admin/privacy/exclusions/{user_id}";
@@ -16,7 +20,8 @@ const exclusionPath = "/lens/admin/privacy/exclusions/{user_id}";
 export function LensExclusions({ adminId }: { adminId: string }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const [userId, setUserId] = useState("");
+  const form = useZodForm(lensExclusionSchema, { defaultValues: initialLensExclusionValues });
+  const userId = useWatch({ control: form.control, name: "userId" });
   const [addedUserId, setAddedUserId] = useState<string | null>(null);
   const queryKey = ["lens-privacy", "exclusions", adminId];
   const loadPage = async ({ pageParam, signal }: { pageParam: string | undefined; signal: AbortSignal }) => {
@@ -43,7 +48,7 @@ export function LensExclusions({ adminId }: { adminId: string }) {
     },
     onSuccess: async (_, { excluded, targetId }) => {
       if (excluded) {
-        setUserId("");
+        form.reset();
         setAddedUserId(targetId);
       }
       await Promise.all([
@@ -54,6 +59,11 @@ export function LensExclusions({ adminId }: { adminId: string }) {
     },
     onError: (error) => toast.fromError(error),
   });
+  const submit = form.handleSubmit((values) => {
+    if (save.isPending) return;
+    setAddedUserId(null);
+    save.mutate(toExclusion(values));
+  });
   const excludedIds = exclusions.data?.pages.flatMap((page) => page.user_ids) ?? [];
 
   return (
@@ -63,23 +73,21 @@ export function LensExclusions({ adminId }: { adminId: string }) {
         <CardDescription>{t("lensPrivacy.exclusionsDescription")}</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <form
-          className="flex flex-wrap items-end gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (userId.trim() && !save.isPending) {
-              setAddedUserId(null);
-              save.mutate({ targetId: userId.trim(), excluded: true });
-            }
-          }}
-        >
+        <form className="flex flex-wrap items-end gap-2" onSubmit={(event) => void submit(event)}>
           <div className="space-y-1">
             <Label htmlFor="lens-exclusion-user-id">{t("lensPrivacy.userId")}</Label>
-            <Input
-              id="lens-exclusion-user-id"
-              value={userId}
-              disabled={save.isPending}
-              onChange={(event) => setUserId(event.target.value)}
+            <Controller
+              control={form.control}
+              name="userId"
+              render={({ field }) => (
+                <Input
+                  id="lens-exclusion-user-id"
+                  ref={field.ref}
+                  value={field.value}
+                  disabled={save.isPending}
+                  onChange={field.onChange}
+                />
+              )}
             />
           </div>
           <Button type="submit" disabled={!userId.trim() || save.isPending}>
