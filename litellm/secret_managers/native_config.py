@@ -63,6 +63,7 @@ _ADAPTERS: Final = (
             ("HCP_VAULT_SECRET_NAMESPACE", "secret_namespace_override"),
             ("HCP_VAULT_MOUNT_NAME", "vault_mount_name"),
             ("HCP_VAULT_PATH_PREFIX", "vault_path_prefix"),
+            ("HCP_VAULT_DATA_KEY", "vault_data_key"),
             ("HCP_VAULT_CLIENT_CERT", "tls_cert_path"),
             ("HCP_VAULT_CLIENT_KEY", "tls_key_path"),
             ("HCP_VAULT_CERT_ROLE", "vault_cert_role"),

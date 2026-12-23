@@ -243,7 +243,8 @@ def test_anthropic_completion_answers_400_when_extra_body_raises_max_tokens_with
     route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(return_value=httpx.Response(500))
 
     with pytest.raises(
-        litellm.BadRequestError, match=re.escape("extra_body can't raise max_tokens above the request's max_tokens (16)")
+        litellm.BadRequestError,
+        match=re.escape("extra_body can't raise max_tokens above the request's max_tokens (16)"),
     ):
         litellm.completion(
             model="anthropic/claude-sonnet-5-5",
@@ -913,6 +914,58 @@ def test_streamed_signed_thinking_round_trips_to_the_next_turn_once():
     assert replayed[2]["content"][0]["type"] == "tool_result"
 
 
+@respx.mock
+def test_streaming_relays_a_chunk_for_each_empty_thinking_delta_sent_while_the_model_thinks():
+    heartbeat: Final = {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        heartbeat,
+        heartbeat,
+        heartbeat,
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Summary."}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "42"}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    )
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode(),
+        )
+    )
+
+    chunks: Final = list(
+        litellm.completion(
+            model="anthropic/claude-opus-5-6",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            api_key="anthropic-test-key",
+        )
+    )
+
+    relayed: Final = [
+        (getattr(chunk.choices[0].delta, "reasoning_content", None), chunk.choices[0].delta.content)
+        for chunk in chunks
+        if chunk.choices[0].finish_reason is None
+    ]
+    assert relayed == [("", ""), ("", ""), ("", ""), ("Summary.", ""), (None, "42")]
+
+
 def test_streaming_unsigned_thinking_deltas_keep_reasoning_content():
     model_response_iterator = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
     chunks = [
@@ -1514,7 +1567,11 @@ async def test_anthropic_chat_stream_skips_a_data_line_it_cannot_read_as_an_obje
         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Blue sky."}},
         {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 2}},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
         {"type": "message_stop"},
     )
     frames: Final = tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
@@ -4928,7 +4985,11 @@ _KIMI_TOOL_ROUND: Final = [
         "role": "assistant",
         "content": None,
         "tool_calls": [
-            {"id": "functions.Bash:0", "type": "function", "function": {"name": "Bash", "arguments": '{"command": "ls"}'}}
+            {
+                "id": "functions.Bash:0",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": '{"command": "ls"}'},
+            }
         ],
     },
     {"role": "tool", "tool_call_id": "functions.Bash:0", "content": "README.md"},
@@ -4948,10 +5009,19 @@ _DONE_MESSAGE: Final = {
 def _done_stream() -> bytes:
     events: Final = (
         ("message_start", {"type": "message_start", "message": {**_DONE_MESSAGE, "content": []}}),
-        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}},
+        ),
         ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+        (
+            "message_delta",
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        ),
         ("message_stop", {"type": "message_stop"}),
     )
     return "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
@@ -4990,7 +5060,9 @@ def test_anthropic_chat_renames_tool_call_ids_only_for_an_upstream_that_enforces
 ) -> None:
     monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
-    route: Final = respx_mock.post(url__regex=r"/v1/messages").mock(return_value=httpx.Response(200, json=_DONE_MESSAGE))
+    route: Final = respx_mock.post(url__regex=r"/v1/messages").mock(
+        return_value=httpx.Response(200, json=_DONE_MESSAGE)
+    )
 
     litellm.completion(
         model="anthropic/kimi-k2", messages=messages, tools=[_BASH_TOOL], api_base=api_base, api_key="sk-test"
@@ -5085,3 +5157,237 @@ async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_u
 
     assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == sent_ids
     assert [_sent_tool_use_ids(call.request)[1] for call in route.calls] == sent_ids
+
+
+_STRICT_TOOL_REPLY: Final = {
+    "id": "msg_strict",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-opus-5",
+    "content": [{"type": "tool_use", "id": "toolu_save", "name": "save", "input": {"code": "foo"}}],
+    "stop_reason": "tool_use",
+    "usage": {"input_tokens": 5, "output_tokens": 3},
+}
+
+
+def _strict_tool_with_pattern(pattern: str) -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "save",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type": "string", "pattern": pattern}},
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def _claude_rejecting_strict_tools(
+    rejection: str, strict_flags_sent: list[tuple[object, ...]]
+) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        flags: Final = tuple(tool.get("strict") for tool in json.loads(request.content)["tools"])
+        strict_flags_sent.append(flags)
+        if True in flags:
+            return httpx.Response(
+                400, json={"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
+            )
+        return httpx.Response(200, json=_STRICT_TOOL_REPLY)
+
+    return reply
+
+
+_CLAUDE_STRICT_TOOL_REJECTIONS: Final = (
+    "tools.0.custom: Unsupported regex feature in pattern field: \\b is not supported.",
+    "Schema is too complex.",
+    "Grammar compilation timed out",
+    "Organization Policy constraint constraints/vertexai.allowedPartnerModelFeatures violated for `projects/1` "
+    "attempting to use a disallowed feature structured_outputs for Partner model claude-opus-5",
+)
+
+
+@pytest.mark.parametrize("rejection", _CLAUDE_STRICT_TOOL_REJECTIONS)
+def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_under_drop_params(rejection: str):
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(_claude_rejecting_strict_tools(rejection, strict_flags_sent))
+    )
+
+    response: Final = litellm.completion(
+        model="anthropic/claude-opus-5",
+        messages=[{"role": "user", "content": "save foo"}],
+        tools=[_strict_tool_with_pattern(r"\bfoo\b")],
+        api_key="anthropic-key",
+        client=client,
+        drop_params=True,
+    )
+
+    assert strict_flags_sent == [(True,), (None,)]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+@pytest.mark.asyncio
+async def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_on_the_async_path():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+        )
+    )
+
+    response: Final = await litellm.acompletion(
+        model="anthropic/claude-opus-5",
+        messages=[{"role": "user", "content": "save foo"}],
+        tools=[_strict_tool_with_pattern(r"\bfoo\b")],
+        api_key="anthropic-key",
+        client=client,
+        drop_params=True,
+    )
+
+    assert strict_flags_sent == [(True,), (None,)]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+def test_a_rejection_that_is_not_about_strict_tools_is_raised_without_a_second_request():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools("max_tokens: must be greater than 0", strict_flags_sent)
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="anthropic/claude-opus-5",
+            messages=[{"role": "user", "content": "save foo"}],
+            tools=[_strict_tool_with_pattern("^foo$")],
+            api_key="anthropic-key",
+            client=client,
+        )
+
+    assert strict_flags_sent == [(True,)]
+
+
+def test_a_rejected_strict_tool_the_caller_wrote_in_anthropic_format_is_raised_with_strict_kept():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+        )
+    )
+    openai_tool: Final = _strict_tool_with_pattern(r"\bfoo\b")["function"]
+
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="anthropic/claude-opus-5",
+            messages=[{"role": "user", "content": "save foo"}],
+            tools=[{"name": "save", "strict": True, "input_schema": openai_tool["parameters"]}],
+            api_key="anthropic-key",
+            client=client,
+        )
+
+    assert strict_flags_sent == [(True,)]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_a_request_claude_rejects_for_tool_use_ids_and_then_for_strict_tools_recovers_from_both(is_async: bool):
+    requests_sent: Final[list[tuple[str, object]]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        sent: Final = (body["messages"][1]["content"][0]["id"], body["tools"][0].get("strict"))
+        requests_sent.append(sent)
+        rejection: Final = (
+            _TOOL_USE_ID_REJECTION
+            if "." in sent[0]
+            else _CLAUDE_STRICT_TOOL_REJECTIONS[0]
+            if sent[1] is True
+            else None
+        )
+        if rejection is None:
+            return httpx.Response(200, json=_STRICT_TOOL_REPLY)
+        return httpx.Response(
+            400, json={"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
+        )
+
+    client: Final = AsyncHTTPHandler() if is_async else HTTPHandler()
+    client.client = (
+        httpx.AsyncClient(transport=httpx.MockTransport(reply))
+        if is_async
+        else httpx.Client(transport=httpx.MockTransport(reply))
+    )
+    request: Final = {
+        "model": "anthropic/claude-opus-5",
+        "messages": _KIMI_TOOL_ROUND,
+        "tools": [{**_BASH_TOOL, "function": {**_BASH_TOOL["function"], "strict": True}}],
+        "api_base": "http://gateway.test",
+        "api_key": "anthropic-key",
+        "client": client,
+        "drop_params": True,
+    }
+
+    response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+
+    assert [strict for _, strict in requests_sent] == [True, True, None]
+    assert ["." in tool_use_id for tool_use_id, _ in requests_sent] == [True, False, False]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+def test_a_rejected_strict_tool_whose_name_anthropic_does_not_accept_is_sent_again_without_strict():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+        )
+    )
+    tool: Final = _strict_tool_with_pattern(r"\bfoo\b")
+
+    litellm.completion(
+        model="anthropic/claude-opus-5",
+        messages=[{"role": "user", "content": "save foo"}],
+        tools=[{**tool, "function": {**tool["function"], "name": "files/save"}}],
+        api_key="anthropic-key",
+        client=client,
+        drop_params=True,
+    )
+
+    assert strict_flags_sent == [(True,), (None,)]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_a_strict_tool_claude_rejects_is_raised_without_a_second_request_when_drop_params_is_off(
+    is_async: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    reply: Final = _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+    client: Final = AsyncHTTPHandler() if is_async else HTTPHandler()
+    client.client = (
+        httpx.AsyncClient(transport=httpx.MockTransport(reply))
+        if is_async
+        else httpx.Client(transport=httpx.MockTransport(reply))
+    )
+    tool: Final = _strict_tool_with_pattern(r"\bfoo\b")
+    request: Final = {
+        "model": "anthropic/claude-opus-5",
+        "messages": [{"role": "user", "content": "save foo"}],
+        "tools": [tool, {**tool, "function": {**tool["function"], "name": "files/save"}}],
+        "api_key": "anthropic-key",
+        "client": client,
+    }
+
+    with pytest.raises(litellm.BadRequestError, match="Unsupported regex feature"):
+        _ = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+
+    assert strict_flags_sent == [(True, True)]
