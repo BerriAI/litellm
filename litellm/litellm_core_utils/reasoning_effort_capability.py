@@ -31,6 +31,7 @@ from typing import Final, Literal, TypeAlias, get_args
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.litellm_core_utils.reasoning_effort_strength import (
@@ -71,6 +72,8 @@ def _bare_model_entry(model_info: Mapping[str, object]) -> Mapping[str, object]:
     key: Final = model_info.get("key")
     provider: Final = model_info.get("litellm_provider")
     if not isinstance(key, str) or not isinstance(provider, str) or not key.startswith(f"{provider}/"):
+        return _EMPTY_ENTRY
+    if provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS:
         return _EMPTY_ENTRY
     entry: Final[Mapping[str, object] | None] = litellm.model_cost.get(key.removeprefix(f"{provider}/"))
     return entry if entry is not None else _EMPTY_ENTRY

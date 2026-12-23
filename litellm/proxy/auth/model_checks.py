@@ -44,10 +44,10 @@ from litellm.utils import (
     get_model_info_for_call,
     get_valid_models,
     looks_up_model_info_at_runtime,
+    ollama_routed_model,
     potential_model_names_in_lookup_order,
     provider_lists_served_model_ids,
     resolve_check_provider_endpoint,
-    runtime_lookup_model,
 )
 
 LLM_PROVIDER_PREFIXES: Final = frozenset(llm_provider.value for llm_provider in LlmProviders)
@@ -1179,7 +1179,11 @@ _OLLAMA_PROVIDERS: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OL
 
 def deployment_model_info(model: str, litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """``get_model_info`` for a deployment, asking the server it is served from when the provider has to be asked."""
-    routed_model: Final = runtime_lookup_model(model, litellm_params.get("custom_llm_provider"))
+    routed_model: Final = (
+        ollama_routed_model(model, litellm_params.get("custom_llm_provider"))
+        if model == litellm_params.get("model")
+        else model
+    )
     if not looks_up_model_info_at_runtime(routed_model, None):
         return litellm.get_model_info(model)
     server: Final = deployment_server(litellm_params)

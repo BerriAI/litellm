@@ -30,12 +30,13 @@ _MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
 )
 _OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
+_STATIC_ROW_PROVIDERS: Final = frozenset({None, *_OLLAMA_PROVIDERS})
 _ROW_IDENTITY_FIELDS: Final = frozenset({"key", "litellm_provider"})
 
 
-def _is_row_of(row: object, providers: frozenset[object]) -> bool:
+def _is_row_of(row: object) -> bool:
     fields: Final = as_str_mapping(row)
-    return fields is not None and fields.get("litellm_provider") in providers
+    return fields is not None and fields.get("litellm_provider") in _STATIC_ROW_PROVIDERS
 
 
 def _holds_a_value(row: object) -> bool:
@@ -244,19 +245,13 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
     @staticmethod
-    def _providers_the_static_lookup_accepts(model: str) -> frozenset[object]:
-        prefix: Final = model.partition("/")[0]
-        return frozenset({None, prefix}) if prefix in _OLLAMA_PROVIDERS else frozenset({None, *_OLLAMA_PROVIDERS})
-
-    @staticmethod
     def _static_rows(model: str) -> tuple[object, ...]:
         stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
         names: Final = frozenset(
             name.lower()
             for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
         )
-        providers: Final = OllamaModelInfo._providers_the_static_lookup_accepts(model)
-        return tuple(row for key, row in (*published().items(),) if key.lower() in names and _is_row_of(row, providers))
+        return tuple(row for key, row in (*published().items(),) if key.lower() in names and _is_row_of(row))
 
     @staticmethod
     def _is_static_ollama_model(model: str) -> bool:

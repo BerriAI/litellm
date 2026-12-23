@@ -4119,7 +4119,7 @@ def supports_factory(model: str, custom_llm_provider: str | None, key: str) -> b
             # field, check the bare model-name entry (e.g. "deepseek-chat")
             # which may carry the complete metadata.  See #20885.
             bare_model_key: Final = get_model_cost_key(model)
-            if bare_model_key is not None:
+            if bare_model_key is not None and custom_llm_provider not in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS:
                 bare_entry: Final = _get_model_info_from_model_cost(bare_model_key)
                 if with_row_configs(bare_entry, registered=_registered_fields(bare_entry)).get(key, False) is True:
                     return True
@@ -4218,7 +4218,7 @@ def is_explicitly_disabled_factory(model: str, custom_llm_provider: str | None, 
             return True
         if val is None:
             bare_model_key: Final = get_model_cost_key(model)
-            if bare_model_key is not None:
+            if bare_model_key is not None and custom_llm_provider not in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS:
                 bare_entry: Final = litellm.model_cost.get(bare_model_key) or {}
                 if bare_entry.get(key) is False:
                     return True
@@ -8257,7 +8257,7 @@ def _look_up_model_info(
             if callable(provider_get_model_info):
                 try:
                     provider_model_info: Final = provider_get_model_info(
-                        model=runtime_lookup_model(model, custom_llm_provider),
+                        model=ollama_routed_model(model, custom_llm_provider),
                         api_base=api_base,
                         api_key=api_key,
                     )
@@ -8782,10 +8782,13 @@ def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str |
     return provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
 
 
-def runtime_lookup_model(model: str, custom_llm_provider: object) -> str:
-    if not isinstance(custom_llm_provider, str) or not looks_up_model_info_at_runtime(None, custom_llm_provider):
+_OLLAMA_ROUTES: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
+
+
+def ollama_routed_model(model: str, custom_llm_provider: object) -> str:
+    if custom_llm_provider not in _OLLAMA_ROUTES or model.partition("/")[0] in _OLLAMA_ROUTES:
         return model
-    return model if looks_up_model_info_at_runtime(model, None) else f"{custom_llm_provider}/{model}"
+    return f"{custom_llm_provider}/{model}"
 
 
 def model_info_lookup_api_key(model: str | None, custom_llm_provider: str | None, api_key: str | None) -> str | None:

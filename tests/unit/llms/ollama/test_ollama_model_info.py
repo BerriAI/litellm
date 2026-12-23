@@ -814,15 +814,6 @@ def _bare_name_another_provider_prices() -> str:
     )
 
 
-def _name_only_an_ollama_row_prices() -> str:
-    ollama_row_names: Final = (
-        name.removeprefix("ollama/")
-        for name, row in litellm.model_cost.items()
-        if row.get("litellm_provider") == "ollama"
-    )
-    return next(name for name in ollama_row_names if "ollama_chat/" + name not in litellm.model_cost)
-
-
 def _config_file_deployment(provider: str, name: str) -> Mapping[str, str]:
     return {"model": f"{provider}/{name}", "api_base": "https://ollama.test"}
 
@@ -836,7 +827,6 @@ def _dashboard_deployment(provider: str, name: str) -> Mapping[str, str]:
     [
         pytest.param("ollama_chat", _bare_name_another_provider_prices, id="ollama_chat-name-another-provider-prices"),
         pytest.param("ollama", _bare_name_another_provider_prices, id="ollama-name-another-provider-prices"),
-        pytest.param("ollama_chat", _name_only_an_ollama_row_prices, id="ollama_chat-name-only-an-ollama-row-prices"),
     ],
 )
 @pytest.mark.parametrize(
@@ -895,7 +885,9 @@ def test_proxy_model_info_reads_the_ollama_server_when_no_row_of_the_model_provi
     assert set(asked) == {name}
 
 
-@pytest.mark.parametrize("deployment", [_config_file_deployment, _dashboard_deployment], ids=["config-file", "dashboard"])
+@pytest.mark.parametrize(
+    "deployment", [_config_file_deployment, _dashboard_deployment], ids=["config-file", "dashboard"]
+)
 def test_a_deployed_ollama_model_asks_the_server_only_for_proxy_model_info_never_on_the_call_path(
     monkeypatch: pytest.MonkeyPatch, deployment: Callable[[str, str], Mapping[str, str]]
 ) -> None:
@@ -971,6 +963,73 @@ def test_an_ollama_model_is_never_priced_at_the_rates_of_another_provider_with_t
     assert foreign_rates
     assert resolved is None or all(resolved[1].get(field) != rate for field, rate in foreign_rates.items())
     assert (model_info["litellm_provider"], model_info["max_input_tokens"]) == (provider, 8192)
+
+
+def _bare_row_of_another_provider(declares: Callable[[Mapping[str, object]], bool]) -> str:
+    ollama_names: Final = frozenset(name.partition("/")[2] for name in litellm.model_cost if name.startswith("ollama"))
+    return next(
+        name
+        for name, row in litellm.model_cost.items()
+        if "/" not in name
+        and row.get("litellm_provider") not in (None, "ollama", "ollama_chat")
+        and name not in ollama_names
+        and declares(row)
+    )
+
+
+def test_an_ollama_model_never_borrows_capabilities_another_provider_declares_under_its_bare_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts
+    from litellm.utils import is_explicitly_disabled_factory, supports_factory
+
+    web_search_name: Final = _bare_row_of_another_provider(lambda row: row.get("supports_web_search") is True)
+    no_sampling_name: Final = _bare_row_of_another_provider(lambda row: row.get("supports_sampling_params") is False)
+    effort_name: Final = _bare_row_of_another_provider(lambda row: bool(row.get("reasoning_effort_levels")))
+    show_response: Final = {"capabilities": ["completion"], "model_info": {"llama.context_length": 8192}}
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None, timeout=None: DummyResponse(show_response, status_code=200),
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        borrowed_web_search: Final = supports_factory(f"ollama_chat/{web_search_name}", None, "supports_web_search")
+        disabled_by_another_row: Final = is_explicitly_disabled_factory(
+            f"ollama_chat/{no_sampling_name}", None, "supports_sampling_params"
+        )
+        borrowed_efforts: Final = declared_reasoning_efforts(
+            litellm.get_model_info(f"ollama_chat/{effort_name}", api_base="https://ollama.test")
+        )
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert (borrowed_web_search, disabled_by_another_row, borrowed_efforts) == (False, False, None)
+
+
+def test_proxy_model_info_for_an_ollama_deployment_priced_as_a_base_model_reads_that_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.auth.model_checks import deployment_model_info
+
+    base_model: Final = _bare_name_another_provider_prices()
+    asked: Final[list[str]] = []  # mutable-ok: the stub records each lookup
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None, timeout=None: asked.append(json["name"]) or DummyResponse({}, status_code=200),
+    )
+    litellm_params: Final = {"model": "my-llama", "custom_llm_provider": "ollama", "api_base": "https://ollama.test"}
+    litellm.Router(model_list=[{"model_name": "priced", "litellm_params": litellm_params}])
+    litellm.get_model_info.cache_clear()
+    try:
+        model_info: Final = deployment_model_info(base_model, litellm_params)
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert (model_info["litellm_provider"], model_info["input_cost_per_token"]) == (
+        litellm.model_cost[base_model]["litellm_provider"],
+        litellm.model_cost[base_model]["input_cost_per_token"],
+    )
+    assert asked == []
 
 
 def test_a_registered_ollama_row_without_a_provider_answers_without_asking_the_server(
