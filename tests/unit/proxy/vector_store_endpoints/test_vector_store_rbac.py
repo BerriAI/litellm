@@ -5,6 +5,7 @@ Verifies that check_feature_access_for_user is called and that a 403 is
 raised when vector stores are disabled for internal users.
 """
 
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -112,7 +113,9 @@ _CREDENTIAL_PLACEMENTS: Final = (
 @pytest.mark.asyncio
 @pytest.mark.parametrize("placement", _CREDENTIAL_PLACEMENTS, ids=["top_level", "litellm_params", "embedding_config"])
 @pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY])
-async def test_new_vector_store_refuses_a_stored_credential_from_a_non_admin(placement: dict, role):
+async def test_new_vector_store_refuses_a_stored_credential_from_a_non_admin(
+    placement: Mapping[str, object], role: LitellmUserRoles
+) -> None:
     """A vector store's credential runs every search on it, and stored credentials are proxy-wide,
     so registering one would let any key search on another team's provider key."""
     import litellm
@@ -137,7 +140,7 @@ async def test_new_vector_store_refuses_a_stored_credential_from_a_non_admin(pla
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("placement", _CREDENTIAL_PLACEMENTS, ids=["top_level", "litellm_params", "embedding_config"])
-async def test_new_vector_store_lets_a_proxy_admin_attach_a_stored_credential(placement: dict):
+async def test_new_vector_store_lets_a_proxy_admin_attach_a_stored_credential(placement: Mapping[str, object]) -> None:
     import litellm
     from litellm.proxy.vector_store_endpoints.management_endpoints import new_vector_store
 
@@ -157,7 +160,27 @@ async def test_new_vector_store_lets_a_proxy_admin_attach_a_stored_credential(pl
 
 
 @pytest.mark.asyncio
-async def test_new_vector_store_without_a_stored_credential_stays_open_to_internal_users():
+async def test_new_vector_store_lets_anyone_attach_a_stored_credential_once_client_side_credentials_are_on() -> None:
+    import litellm
+    from litellm.proxy.vector_store_endpoints.management_endpoints import new_vector_store
+
+    table: Final = _vector_store_table()
+    with (
+        patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_client_side_credentials": True}, clear=True),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock(db=MagicMock(litellm_managedvectorstorestable=table))),
+        patch.object(litellm, "vector_store_registry", None),
+    ):
+        result: Final = await new_vector_store(
+            vector_store={"vector_store_id": "vs-1", "custom_llm_provider": "openai", "litellm_credential_name": "team-b-key"},
+            user_api_key_dict=_make_internal_user(),
+        )
+
+    assert result["status"] == "success"
+    assert "team-b-key" in str(table.create.await_args.kwargs["data"])
+
+
+@pytest.mark.asyncio
+async def test_new_vector_store_without_a_stored_credential_stays_open_to_internal_users() -> None:
     import litellm
     from litellm.proxy.vector_store_endpoints.management_endpoints import new_vector_store
 

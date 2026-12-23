@@ -185,9 +185,13 @@ async def _fetch_and_authorize_vector_store(
 
 
 def _reject_non_admin_credential_attach(
-    vector_store: LiteLLM_ManagedVectorStore, user_api_key_dict: UserAPIKeyAuth
+    vector_store: LiteLLM_ManagedVectorStore,
+    user_api_key_dict: UserAPIKeyAuth,
+    general_settings: Mapping[str, object],
 ) -> None:
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    if general_settings.get("allow_client_side_credentials") is True:
         return
     litellm_params: Final[Mapping[str, object]] = vector_store.get("litellm_params") or {}
     if not names_a_stored_credential(vector_store) and not names_a_stored_credential(litellm_params):
@@ -195,7 +199,8 @@ def _reject_non_admin_credential_attach(
     raise HTTPException(
         status_code=403,
         detail=(
-            "Only a proxy admin can attach a stored credential (litellm_credential_name) to a vector store. "
+            "Only a proxy admin can attach a stored credential (litellm_credential_name) to a vector store, "
+            "unless `general_settings.allow_client_side_credentials` is on. "
             f"Your role={user_api_key_dict.user_role}."
         ),
     )
@@ -334,7 +339,7 @@ async def new_vector_store(
     """
     await check_feature_access_for_user(user_api_key_dict, "vector_stores")
 
-    from litellm.proxy.proxy_server import prisma_client
+    from litellm.proxy.proxy_server import current_general_settings, prisma_client
 
     try:
         vector_store_id: Final = vector_store.get("vector_store_id")
@@ -346,7 +351,7 @@ async def new_vector_store(
                 detail="vector_store_id and custom_llm_provider are required",
             )
         _raise_if_config_owned(vector_store_id)
-        _reject_non_admin_credential_attach(vector_store, user_api_key_dict)
+        _reject_non_admin_credential_attach(vector_store, user_api_key_dict, current_general_settings())
 
         # Extract and validate metadata
         metadata: Final = vector_store.get("vector_store_metadata")

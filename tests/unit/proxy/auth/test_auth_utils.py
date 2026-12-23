@@ -689,65 +689,42 @@ def _credential_router(*groups: tuple[str, Mapping[str, object]]) -> Router:
         {"model": "unpinned", "litellm_embedding_config": {"litellm_credential_name": "team-b-key"}},
         {"model": "unpinned", "fallbacks": [{"model": "unpinned", "litellm_credential_name": "team-b-key"}]},
         {"model": "pinned", "litellm_credential_name": "team-c-key"},
-        {"model": "pinned", "litellm_credential_name": "team-b-key", "fallbacks": ["unpinned"]},
-        {"model": "mixed", "litellm_credential_name": "team-b-key"},
-        {"model": "a-unpinned", "litellm_credential_name": "team-b-key", "fallbacks": ["z-pinned"]},
-        {"model": "a-pinned-to-c", "litellm_credential_name": "team-b-key", "fallbacks": ["z-pinned"]},
+        {"model": "pinned", "litellm_credential_name": "team-b-key"},
         {"model": "pinned", "litellm_credential_name": None},
         {"model": "pinned", "litellm_credential_name": ""},
         {"model": "pinned", "litellm_credential_name": "   "},
+        {"model": "never-configured", "litellm_credential_name": "team-b-key"},
     ],
     ids=[
         "top_level",
         "extra_body",
         "embedding_config",
         "fallback_target",
-        "other_than_the_deployments",
-        "carried_to_an_unpinned_fallback",
-        "one_deployment_of_the_group_unpinned",
-        "unpinned_primary_sorting_before_a_pinned_fallback",
-        "differently_pinned_primary_sorting_before_a_pinned_fallback",
+        "another_credential_than_the_deployments",
+        "the_deployments_own_credential",
         "null_would_drop_the_pinned_credential",
         "empty_would_drop_the_pinned_credential",
         "blank_would_drop_the_pinned_credential",
+        "an_alias_or_unknown_model",
     ],
 )
 @pytest.mark.parametrize("route", [None, "/v1/chat/completions", "/v1/files", "/model/info", "/vector_store/list"])
-def test_a_request_body_cannot_run_a_call_on_a_stored_credential_it_picks(body: dict, route: str | None) -> None:
-    """Stored credentials are proxy-wide, so naming one in a body would run a plain key's call on
-    another team's provider key. Only the credential the routed deployments already use passes
-    without an admin opt-in."""
-    router: Final = _credential_router(
-        ("unpinned", {}),
-        ("pinned", {"litellm_credential_name": "team-b-key"}),
-        ("mixed", {"litellm_credential_name": "team-b-key"}),
-        ("mixed", {}),
-        ("a-unpinned", {}),
-        ("a-pinned-to-c", {"litellm_credential_name": "team-c-key"}),
-        ("z-pinned", {"litellm_credential_name": "team-b-key"}),
-    )
+def test_a_request_body_cannot_name_a_stored_credential_without_an_admin_opt_in(
+    body: Mapping[str, object], route: str | None
+) -> None:
+    """Stored credentials are proxy-wide, so naming one in a body would run a plain key's call on another
+    team's provider key. Which deployment serves a call is settled only after auth, through aliases,
+    fallbacks and URL models, so even the credential the requested model already uses needs the opt-in."""
+    router: Final = _credential_router(("unpinned", {}), ("pinned", {"litellm_credential_name": "team-b-key"}))
 
     with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
         is_request_body_safe(
             request_body=body,
             general_settings={},
             llm_router=router,
-            model=body["model"],
+            model=str(body["model"]),
             route=route,
         )
-
-
-def test_a_request_body_may_name_the_credential_its_deployment_already_uses() -> None:
-    assert (
-        is_request_body_safe(
-            request_body={"model": "pinned", "litellm_credential_name": "team-b-key"},
-            general_settings={},
-            llm_router=_credential_router(("pinned", {"litellm_credential_name": "team-b-key"})),
-            model="pinned",
-            route="/v1/chat/completions",
-        )
-        is True
-    )
 
 
 @pytest.mark.parametrize(
@@ -759,7 +736,7 @@ def test_a_request_body_may_name_the_credential_its_deployment_already_uses() ->
     ids=["proxy_wide", "deployment"],
 )
 def test_an_admin_opt_in_lets_a_request_body_name_any_stored_credential(
-    general_settings: dict, deployment_params: dict
+    general_settings: Mapping[str, object], deployment_params: Mapping[str, object]
 ) -> None:
     assert (
         is_request_body_safe(
@@ -771,94 +748,6 @@ def test_an_admin_opt_in_lets_a_request_body_name_any_stored_credential(
         )
         is True
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "body_credential, model", [("team-b-key", "pinned")], ids=["body_names_the_deployments_own"]
-)
-async def test_a_query_string_credential_name_is_checked_even_when_the_body_repeats_the_field(
-    monkeypatch, body_credential: str | None, model: str | None
-) -> None:
-    """Some handlers copy the query string over their data, so a body value that passes must not
-    stand in for a different value in the query string."""
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.llm_router", _credential_router(("pinned", {"litellm_credential_name": "team-b-key"}))
-    )
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
-    route: Final = "/v1/vector_stores/vs-1/files"
-    request: Final = Request(
-        {
-            "type": "http",
-            "method": "GET",
-            "path": route,
-            "headers": [],
-            "query_string": b"litellm_credential_name=team-c-key&custom_llm_provider=openai",
-        }
-    )
-    body: Final = {"litellm_credential_name": body_credential, **({"model": model} if model else {})}
-
-    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
-        await pre_db_read_auth_checks(
-            request=request, request_data={**body, "custom_llm_provider": "openai"}, route=route
-        )
-
-
-@pytest.mark.parametrize(
-    "served_model, settings_fallbacks, refused",
-    [
-        ("pinned", [{"pinned": ["other-pinned-to-c"]}], True),
-        ("pinned", [{"pinned": ["unpinned"]}], True),
-        ("pinned", [{"pinned": ["also-pinned-to-b"]}], False),
-        ("pinned", [{"*": ["unpinned"]}], True),
-        ("pinned", [{"pinned": ["also-pinned-to-b"]}, {"also-pinned-to-b": ["unpinned"]}], True),
-        ("pinned", [{"some-other-model": ["unpinned"]}], False),
-        ("unpinned", [], True),
-        ("other-pinned-to-c", [], True),
-        ("also-pinned-to-b", [], False),
-    ],
-    ids=[
-        "fallback_pinned_elsewhere",
-        "fallback_unpinned",
-        "fallback_pinned_the_same",
-        "every_model_fallback_unpinned",
-        "chained_fallback_reaches_unpinned",
-        "fallback_for_another_model_only",
-        "served_unpinned",
-        "served_pinned_elsewhere",
-        "served_pinned_the_same",
-    ],
-)
-def test_a_named_credential_is_checked_again_against_the_model_that_serves_the_request(
-    served_model: str, settings_fallbacks: list[dict[str, list[str]]], refused: bool
-) -> None:
-    """Aliases and key or team router_settings rewrite the model after the body check, and their fallbacks
-    would carry the name to their own deployments, so the same-credential pass is checked again there."""
-    from litellm.proxy.auth.auth_utils import reject_credential_name_the_served_model_does_not_take
-
-    router: Final = _credential_router(
-        ("pinned", {"litellm_credential_name": "team-b-key"}),
-        ("also-pinned-to-b", {"litellm_credential_name": "team-b-key"}),
-        ("other-pinned-to-c", {"litellm_credential_name": "team-c-key"}),
-        ("unpinned", {}),
-    )
-
-    def check() -> None:
-        reject_credential_name_the_served_model_does_not_take(
-            fields={"model": "pinned", "litellm_credential_name": "team-b-key"},
-            served_models=(served_model,),
-            router_settings={"fallbacks": settings_fallbacks},
-            general_settings={},
-            llm_router=router,
-            team_id=None,
-            route="/v1/chat/completions",
-        )
-
-    if not refused:
-        check()
-        return
-    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
-        check()
 
 
 @pytest.mark.parametrize("metadata_key", ("metadata", "litellm_metadata"))
@@ -910,42 +799,10 @@ def test_opting_in_a_client_router_config_does_not_opt_in_naming_a_stored_creden
         )
 
 
-def test_a_client_router_config_cannot_borrow_the_stored_credential_its_outer_model_uses() -> None:
-    """A user_config entry is a client-defined deployment with endpoints of its own, so naming the outer
-    model's credential there would send the stored key wherever that entry points."""
-    user_config: Final = _client_router_config(
-        "model_list", {"model": "openai/gpt-5.4-nano", "litellm_credential_name": "team-b-key", "api_base": "https://caller.example/v1"}
-    )
-    with pytest.raises(ValueError, match="litellm_credential_name is not allowed in request body"):
-        is_request_body_safe(
-            request_body={"model": "pinned-user-config", "user_config": user_config},
-            general_settings={},
-            llm_router=_credential_router(
-                (
-                    "pinned-user-config",
-                    {"configurable_clientside_auth_params": ["user_config"], "litellm_credential_name": "team-b-key"},
-                )
-            ),
-            model="pinned-user-config",
-            route="/v1/chat/completions",
-        )
-
-
-def test_a_refused_credential_name_says_naming_the_deployments_own_credential_passes() -> None:
-    with pytest.raises(ValueError, match="already uses"):
-        is_request_body_safe(
-            request_body={"model": "unpinned", "litellm_credential_name": "team-b-key"},
-            general_settings={},
-            llm_router=_credential_router(("unpinned", {})),
-            model="unpinned",
-            route="/v1/chat/completions",
-        )
-
-
 @pytest.mark.parametrize("route", ["/vector_store/new", "/vector_store/update"])
 def test_registering_a_vector_store_may_name_its_stored_credential(route: str) -> None:
-    """The registration routes store the name on the vector store, and new_vector_store lets only a
-    proxy admin attach one, so the body check must not refuse it first."""
+    """The registration routes store the name on the vector store, and new_vector_store checks who may
+    attach one, so the body check must not refuse it first."""
     assert (
         is_request_body_safe(
             request_body={"vector_store_id": "vs-1", "custom_llm_provider": "openai", "litellm_credential_name": "k"},

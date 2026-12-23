@@ -121,7 +121,6 @@ from litellm.proxy.auth.auth_object_prefetch import (
 )
 from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
-    STORED_CREDENTIAL_PARAM,
     abbreviate_api_key,
     bearer_credential,
     checks_team_s3_buckets_in_handler,
@@ -141,13 +140,10 @@ from litellm.proxy.auth.auth_utils import (
     pass_through_request_is_open,
     pass_through_serving_entries,
     pre_db_read_auth_checks,
-    query_fields_for_body_check,
     refusals_fail_authentication,
-    reject_credential_name_the_served_model_does_not_take,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
     request_fields_for_body_check,
-    requested_model_for_body_check,
     route_in_additonal_public_routes,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import (
@@ -444,50 +440,6 @@ async def budget_served_model(
     )
     group_alias: Final[object] = settings.get("model_group_alias") if isinstance(settings, Mapping) else None
     return request_served_model(model, valid_token, group_alias, llm_router)
-
-
-async def _reject_credential_name_the_served_model_does_not_take(
-    request: Request,
-    request_data: Mapping[str, object],
-    route: str,
-    valid_token: UserAPIKeyAuth,
-    llm_router: litellm.Router | None,
-) -> None:
-    named: Final = tuple(
-        fields
-        for fields in (request_fields_for_body_check(request, request_data), query_fields_for_body_check(request))
-        if STORED_CREDENTIAL_PARAM in fields
-    )
-    if not named or llm_router is None:
-        return
-    models: Final = _models_the_request_can_name(request, request_data, route, llm_router, valid_token.team_id) or ("",)
-    from litellm.proxy.proxy_server import current_general_settings, prisma_client, proxy_config, proxy_logging_obj
-
-    settings: Final = await proxy_config.get_hierarchical_router_settings(
-        user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
-    )
-    router_settings: Final[Mapping[str, object]] = settings if isinstance(settings, Mapping) else MappingProxyType({})
-    group_alias: Final = router_settings.get("model_group_alias")
-    served_models: Final = tuple(request_served_model(model, valid_token, group_alias, llm_router) for model in models)
-    settings_view: Final = current_general_settings()
-    for fields in named:
-        reject_credential_name_the_served_model_does_not_take(
-            fields, served_models, router_settings, settings_view, llm_router, valid_token.team_id, route
-        )
-
-
-def _models_the_request_can_name(
-    request: Request,
-    request_data: Mapping[str, object],
-    route: str,
-    llm_router: litellm.Router,
-    team_id: str | None,
-) -> tuple[str, ...]:
-    """A route that serves the model in its path still carries a body model beside it, so both are judged."""
-    resolved: Final = get_model_from_request_context(request_data, route, request, llm_router, team_id)
-    listed: Final = (resolved,) if isinstance(resolved, str) else tuple(resolved or ())
-    candidates: Final = (*listed, requested_model_for_body_check(request_data, route))
-    return tuple(dict.fromkeys(model for model in candidates if isinstance(model, str) and model))
 
 
 async def _persistent_chat_budget_model(
@@ -3106,20 +3058,14 @@ async def run_centralized_common_checks(
 
     if not sub_call and getattr(request.state, "deferred_model_body_check", False) is True:
         body_model: Final = request_data.get("model")
-        for fields in (request_fields_for_body_check(request, request_data), query_fields_for_body_check(request)):
-            is_request_body_safe(
-                request_body=fields,
-                general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
-                llm_router=llm_router,
-                model=body_model if isinstance(body_model, str) else "",
-                route=route,
-                team_id=user_api_key_auth_obj.team_id,
-                defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
-                defer_credential_name_on_unknown_model=True,
-            )
-    if not sub_call:
-        await _reject_credential_name_the_served_model_does_not_take(
-            request, request_data, route, user_api_key_auth_obj, llm_router
+        is_request_body_safe(
+            request_body=request_fields_for_body_check(request, request_data),
+            general_settings=_GENERAL_SETTINGS_ADAPTER.validate_python(general_settings),
+            llm_router=llm_router,
+            model=body_model if isinstance(body_model, str) else "",
+            route=route,
+            team_id=user_api_key_auth_obj.team_id,
+            defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
         )
 
     # Public routes (e.g. /health/liveness) are exempt from
