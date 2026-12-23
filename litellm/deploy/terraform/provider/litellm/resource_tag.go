@@ -241,28 +241,22 @@ func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
 		d.Set("models", entry.Models)
 	}
 
-	budgetID, modelMaxBudget := "", ""
-	if bt := entry.LitellmBudgetTable; bt != nil {
-		modelMaxBudget, _ = budgetModelMaxBudgetString(bt.ModelMaxBudget)
-		budgetID = GetStringValue(bt.BudgetID, d.Get("budget_id").(string))
-		if bt.MaxBudget != nil {
-			d.Set("max_budget", *bt.MaxBudget)
-		}
-		if bt.SoftBudget != nil {
-			d.Set("soft_budget", *bt.SoftBudget)
-		}
-		if bt.MaxParallelRequests != nil {
-			d.Set("max_parallel_requests", *bt.MaxParallelRequests)
-		}
-		if bt.TPMLimit != nil {
-			d.Set("tpm_limit", *bt.TPMLimit)
-		}
-		if bt.RPMLimit != nil {
-			d.Set("rpm_limit", *bt.RPMLimit)
-		}
-		d.Set("budget_duration", GetStringValue(bt.BudgetDuration, d.Get("budget_duration").(string)))
+	bt := entry.LitellmBudgetTable
+	if bt == nil {
+		bt = &tagBudgetTable{}
 	}
+	budgetID := ""
+	if entry.LitellmBudgetTable != nil {
+		budgetID = GetStringValue(bt.BudgetID, d.Get("budget_id").(string))
+	}
+	modelMaxBudget, _ := budgetModelMaxBudgetString(bt.ModelMaxBudget)
 	d.Set("budget_id", budgetID)
+	d.Set("max_budget", bt.MaxBudget)
+	d.Set("soft_budget", bt.SoftBudget)
+	d.Set("max_parallel_requests", bt.MaxParallelRequests)
+	d.Set("tpm_limit", bt.TPMLimit)
+	d.Set("rpm_limit", bt.RPMLimit)
+	d.Set("budget_duration", bt.BudgetDuration)
 	d.Set("model_max_budget", modelMaxBudget)
 
 	log.Printf("[INFO] Successfully read tag with name: %s", d.Id())

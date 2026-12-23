@@ -224,6 +224,44 @@ func TestResourceLiteLLMTagRead_BudgetID(t *testing.T) {
 	}
 }
 
+func TestResourceLiteLLMTagRead_InlineLimitsRemovedOutsideTerraform(t *testing.T) {
+	for _, tc := range []struct {
+		name, budgetTable string
+	}{
+		{"limits cleared on the budget", `{"budget_id":"proxy-created-budget","max_budget":null,"soft_budget":null,"max_parallel_requests":null,"tpm_limit":null,"rpm_limit":null,"budget_duration":null}`},
+		{"budget deleted", `null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"prod":{"name":"prod","litellm_budget_table":%s}}`, tc.budgetTable)
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMTag()
+			config := map[string]interface{}{
+				"name": "prod", "max_budget": 10.0, "soft_budget": 5.0, "max_parallel_requests": 3,
+				"tpm_limit": 1000, "rpm_limit": 7, "budget_duration": "30d",
+			}
+			d := schema.TestResourceDataRaw(t, res.Schema, config)
+			d.SetId("prod")
+			d.Set("budget_id", "proxy-created-budget")
+
+			if err := resourceLiteLLMTagRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			diff, err := res.Diff(context.Background(), d.State(), terraform.NewResourceConfigRaw(config), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			for _, key := range []string{"max_budget", "soft_budget", "max_parallel_requests", "tpm_limit", "rpm_limit", "budget_duration"} {
+				if diff == nil || diff.Attributes[key] == nil {
+					t.Errorf("%s was removed on the proxy and is still configured, want a planned change", key)
+				}
+			}
+		})
+	}
+}
+
 func TestResourceLiteLLMTag_PlanAfterRead(t *testing.T) {
 	const configured = `{"gpt-4":{"max_budget":10.0,"budget_duration":"1d"}}`
 	for _, tc := range []struct {
