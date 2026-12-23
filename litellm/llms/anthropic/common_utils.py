@@ -1401,12 +1401,12 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return (
             any(isinstance(deployment.get(key), bool) for key in _EFFORT_CAPABILITY_KEYS)
             or any(
-                AnthropicModelInfo._get_provider_resolved_capability(model, key, custom_llm_provider) is not None
-                for key in _EFFORT_CAPABILITY_KEYS
-            )
-            or any(
                 AnthropicModelInfo._get_model_capability(name, key) is not None
                 for name, key in product(names, _EFFORT_CAPABILITY_KEYS)
+            )
+            or any(
+                AnthropicModelInfo._get_provider_resolved_capability(model, key, custom_llm_provider) is not None
+                for key in _EFFORT_CAPABILITY_KEYS
             )
         )
 

@@ -412,7 +412,10 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             ),
         )
         strip_unsupported_bedrock_invoke_output_config_keys(
-            model=self._effort_capability_model(model, litellm_params) or model,
+            model=(
+                self._effort_capability_model(model, litellm_params) if "output_config" in anthropic_request else None
+            )
+            or model,
             request_body=anthropic_request,
         )
         if "anthropic_version" not in anthropic_request:

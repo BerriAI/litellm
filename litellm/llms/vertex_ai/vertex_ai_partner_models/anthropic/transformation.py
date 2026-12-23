@@ -188,7 +188,9 @@ class VertexAIAnthropicConfig(AnthropicConfig):
 
         data.pop("model", None)  # vertex anthropic doesn't accept 'model' parameter
 
-        sanitize_vertex_anthropic_output_params(data, model, self._effort_capability_model(model, litellm_params))
+        sanitize_vertex_anthropic_output_params(
+            data, model, self._effort_capability_model(model, litellm_params) if "output_config" in data else None
+        )
 
         tools: Final = optional_params.get("tools")
         tool_search_used: Final = self.is_tool_search_used(tools)

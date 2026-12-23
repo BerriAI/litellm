@@ -3316,10 +3316,12 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         provider: Final = self._resolved_provider
         if (
             AnthropicModelInfo.is_catalog_model(model, provider)
-            or self._model_supports_effort_param(model, provider)
             or AnthropicModelInfo.states_effort_support(model, provider, litellm_params)
+            or self._model_supports_effort_param(model, provider)
         ):
             return model
+        if self._is_adaptive_thinking_model(model, provider):
+            return None
         base_model: Final = litellm_params.get("base_model")
         declared: Final = base_model.rpartition("/")[2] if isinstance(base_model, str) else None
         if declared is not None and AnthropicModelInfo.is_mapped_model(declared):

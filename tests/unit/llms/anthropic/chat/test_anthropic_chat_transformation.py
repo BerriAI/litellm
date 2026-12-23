@@ -2757,6 +2757,44 @@ def test_anthropic_chat_request_drop_params_drops_an_effort_the_name_disables_de
     assert result.get("output_config") is None
 
 
+@pytest.mark.parametrize(
+    ("model", "registrations"),
+    [
+        pytest.param("claude-house-4-6", {"claude-house-4-6": _PRICES_ONLY_ROW}, id="adaptive_name_rule"),
+        pytest.param(
+            "claude-house-adaptive",
+            {"anthropic/claude-house-adaptive": {**_PRICES_ONLY_ROW, "supports_adaptive_thinking": True}},
+            id="deployment_model_info_row",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param({"base_model": "claude-opus-4-5"}, id="no_drop_params"),
+        pytest.param({"drop_params": True, "base_model": "claude-opus-4-5"}, id="drop_params"),
+    ],
+)
+def test_anthropic_chat_request_keeps_max_effort_on_an_adaptive_name_over_an_older_base_model(
+    model: str,
+    registrations: dict[str, dict[str, object]],
+    litellm_params: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.register_model(registrations)
+
+    result: Final = AnthropicConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "max"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "max"}
+
+
 def test_vertex_anthropic_request_strips_an_effort_the_deployment_disables_despite_a_capable_base_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
