@@ -3245,13 +3245,17 @@ class _ResponsesWsTurn:
     """The lane the client put the frame on. The provider answers each lane's frames in order and independently
     of the other lanes, and echoes the lane on every event."""
 
+    held: bool = False
+    """True once an ``error`` arrived that this turn or another frame could have caused. The turn keeps its
+    estimate charged and can still take its own response."""
+
     @property
     def unanswered(self) -> bool:
-        return self.response_id is None and self.unmatched_error is None
+        return self.response_id is None and not self.held
 
     @property
     def held_on_an_error(self) -> bool:
-        return self.starts_response and self.response_id is None and self.unmatched_error is not None
+        return self.starts_response and self.response_id is None and self.held
 
     def with_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
         return replace(self, events=(*self.events, event), response_id=self.response_id or _ws_event_response_id(event))
@@ -3285,26 +3289,15 @@ def _lane_indexes(turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object]
 
 
 def _turn_index_for_event(turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object]) -> int | None:
-    """The open turn a backend event belongs to, or None when no open turn can take it.
+    """The open turn a response event belongs to, or None when no open turn can take it.
 
-    A socket ``error`` carries no response id. The provider answers a lane's client frames in the order it got
-    them, so the error answers the oldest frame on its lane that has no answer yet. An ``error`` with no
-    ``stream_id`` may also reject a frame for its ``stream_id``, so it can answer a frame on any lane. A response
-    nobody is waiting for goes to a turn whose ``error`` may have been about another frame."""
+    A response nobody is waiting for goes to a turn held on an ``error`` that another frame may have caused."""
     lane: Final = _lane_indexes(turns, event)
-    unanswered: Final = tuple(index for index in lane if turns[index].unanswered)
-    if event.get("type") == "error":
-        return next(
-            (index for index, turn in enumerate(turns) if turn.unanswered)
-            if _ws_stream_id(event) is None
-            else iter(unanswered),
-            None,
-        )
-    response_id: Final = _ws_event_response_id(event)
     waiting: Final = (
-        *(index for index in unanswered if turns[index].starts_response),
+        *(index for index in lane if turns[index].unanswered and turns[index].starts_response),
         *(index for index in lane if turns[index].held_on_an_error),
     )
+    response_id: Final = _ws_event_response_id(event)
     if response_id is None:
         return next((index for index in lane if turns[index].response_id is not None), next(iter(waiting), None))
     return next(
@@ -3312,27 +3305,61 @@ def _turn_index_for_event(turns: Sequence[_ResponsesWsTurn], event: Mapping[str,
     )
 
 
-def _turn_index_holding_error(
-    turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object], matched: int | None
-) -> int | None:
-    """The turn that keeps its estimate charged for an ``error`` that more than one frame could have caused, or
-    None when the error can close what it matched.
+@dataclass(frozen=True, slots=True)
+class _WsErrorPlacement:
+    """What a socket ``error``, which carries no response id, does to the open turns."""
 
-    An ``error`` that arrives while a turn is running on its lane may be about that turn or about a frame queued
-    behind it. An ``error`` with no ``stream_id`` that arrives while a frame on a ``stream_id`` lane has no answer
-    may be about that frame or about one on the default lane, and lanes are not answered in order of each other.
-    No turn is settled at zero tokens on either."""
+    turns: tuple[_ResponsesWsTurn, ...]
+    closed: _ResponsesWsTurn | None = None
+    """The turn in ``turns`` the error ends at zero tokens, when only that turn could have caused it."""
+    logged_alone: bool = False
+    """True when no turn in ``turns`` carries the error, so it is logged as its own failed call."""
+
+
+def _place_ws_error(turns: tuple[_ResponsesWsTurn, ...], event: Mapping[str, object]) -> _WsErrorPlacement:
+    """Decide which open turn a socket ``error`` ends, if any.
+
+    The frames that could have caused it are those with no answer yet on its lane, and on any lane when it has no
+    ``stream_id``, since a frame rejected for its ``stream_id`` is answered that way. The provider answers the
+    ``response.create`` frames of one lane in order, so the oldest of them caused the error when nothing else
+    could have. It answers other frames, such as ``content_part_buffer.append``, and ``stream_id`` rejections
+    without waiting for the turns sent before them, and an ``error`` during a running turn may be about that
+    turn. In those cases every turn that could have caused it keeps its estimate charged and none is ended at
+    zero tokens."""
+    stream_id: Final = _ws_stream_id(event)
     running: Final = next(
         (index for index in _lane_indexes(turns, event) if turns[index].response_id is not None), None
     )
-    if matched is None:
-        return running
-    may_reject_a_stream_id: Final = _ws_stream_id(event) is None and any(
-        turn.unanswered and turn.stream_id is not None for turn in turns
+    suspects: Final = tuple(
+        index for index, turn in enumerate(turns) if turn.unanswered and stream_id in (None, turn.stream_id)
     )
-    if running is None and not may_reject_a_stream_id:
-        return None
-    return matched if turns[matched].starts_response else None
+    if not suspects:
+        if running is None:
+            return _WsErrorPlacement(turns, logged_alone=True)
+        kept: Final = replace(turns[running], unmatched_error=event)
+        return _WsErrorPlacement((*turns[:running], kept, *turns[running + 1 :]))
+    oldest: Final = suspects[0]
+    answered_in_order: Final = all(
+        turns[index].starts_response and turns[index].stream_id == stream_id for index in suspects
+    )
+    only_suspect: Final = len(suspects) == 1 and turns[oldest].stream_id == stream_id
+    if running is None and (answered_in_order or only_suspect):
+        if not turns[oldest].starts_response:
+            return _WsErrorPlacement((*turns[:oldest], *turns[oldest + 1 :]), logged_alone=True)
+        closed: Final = turns[oldest].with_event(event)
+        return _WsErrorPlacement((*turns[:oldest], closed, *turns[oldest + 1 :]), closed=closed)
+    other_frame: Final = next((index for index in suspects if not turns[index].starts_response), None)
+    keeps_error: Final = oldest if other_frame is None else None
+    return _WsErrorPlacement(
+        tuple(
+            replace(turn, held=True, unmatched_error=event if index == keeps_error else turn.unmatched_error)
+            if index in suspects and turn.starts_response
+            else turn
+            for index, turn in enumerate(turns)
+            if index != other_frame
+        ),
+        logged_alone=other_frame is not None,
+    )
 
 
 _BUFFER_EVENT_TYPE_PREFIX: Final = "content_part_buffer."
@@ -3578,36 +3605,13 @@ class ResponsesWebSocketStreaming:
             return
         if event_obj is None or event_obj.get("type") not in RESPONSES_WS_LOGGED_EVENT_TYPES:
             return
-        stream_id: Final = _ws_stream_id(event_obj)
-        if not self._open_turns:
-            self._start_turn(None, stream_id=stream_id)
-        matched: Final = _turn_index_for_event(self._open_turns, event_obj)
-        holding: Final = (
-            _turn_index_holding_error(self._open_turns, event_obj, matched)
+        turn: Final = (
+            self._turn_ended_by_error(event_obj)
             if event_obj.get("type") == "error"
-            else None
+            else self._turn_taking_response_event(event_obj)
         )
-        if holding is not None:
-            held: Final = replace(self._open_turns[holding], unmatched_error=event_obj)
-            self._open_turns = (*self._open_turns[:holding], held, *self._open_turns[holding + 1 :])
+        if turn is None:
             return
-        answers_other_frame: Final = matched is not None and not self._open_turns[matched].starts_response
-        if matched is not None and answers_other_frame:
-            self._open_turns = (*self._open_turns[:matched], *self._open_turns[matched + 1 :])
-        if matched is None or answers_other_frame:
-            self._start_turn(None, stream_id=stream_id)
-        index: Final = len(self._open_turns) - 1 if matched is None or answers_other_frame else matched
-        turn: Final = self._open_turns[index].with_event(event_obj)
-        passed_over: Final = event_obj.get("type") != "error"
-        self._open_turns = (
-            *(
-                earlier
-                for earlier in self._open_turns[:index]
-                if earlier.starts_response or not passed_over or earlier.stream_id != turn.stream_id
-            ),
-            turn,
-            *self._open_turns[index + 1 :],
-        )
         if event_obj.get("type") not in _RESPONSES_WS_TERMINAL_EVENT_TYPES:
             return
         await _finish_even_if_cancelled(_settle_frame_quota(turn.quota_settlements, turn.events))
@@ -3623,9 +3627,34 @@ class ResponsesWebSocketStreaming:
         if turn.unmatched_error is not None:
             self._log_error_alone(turn.unmatched_error)
 
+    def _turn_taking_response_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
+        matched: Final = _turn_index_for_event(self._open_turns, event)
+        if matched is None:
+            self._start_turn(None, stream_id=_ws_stream_id(event))
+        index: Final = len(self._open_turns) - 1 if matched is None else matched
+        turn: Final = self._open_turns[index].with_event(event)
+        self._open_turns = (
+            *(
+                earlier
+                for earlier in self._open_turns[:index]
+                if earlier.starts_response or earlier.stream_id != turn.stream_id
+            ),
+            turn,
+            *self._open_turns[index + 1 :],
+        )
+        return turn
+
+    def _turn_ended_by_error(self, error: Mapping[str, object]) -> _ResponsesWsTurn | None:
+        placement: Final = _place_ws_error(self._open_turns, error)
+        self._open_turns = placement.turns
+        if placement.logged_alone:
+            self._log_error_alone(error)
+        return placement.closed
+
     def _log_error_alone(self, error: Mapping[str, object]) -> None:
-        """Log as its own failed call an ``error`` that arrived while a turn was running, once that turn has
-        closed on its own result."""
+        """Log as its own failed call an ``error`` no open turn is ended by: one about a frame that is not a
+        ``response.create``, or one that arrived while a turn was running, once that turn has closed on its own
+        result."""
         self._start_turn(None)
         errored: Final = self._open_turns[-1].with_event(error)
         self._open_turns = self._open_turns[:-1]

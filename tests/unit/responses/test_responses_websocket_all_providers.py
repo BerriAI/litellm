@@ -4314,6 +4314,34 @@ class TestWebSocketTurnAdmission:
         assert settled == [("turn:valid", 90, 90)]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("client_frames", "settled_turns"),
+        [
+            pytest.param(("turn:large", "content_part_buffer.append"), [("turn:large", 90, 90)], id="one-turn"),
+            pytest.param(
+                ("turn:large", "content_part_buffer.append", "turn:small"),
+                [("turn:large", 90, 90), ("turn:small", 5, 5)],
+                id="a-second-turn-queued",
+            ),
+        ],
+    )
+    async def test_the_error_for_a_buffer_frame_that_arrives_before_the_turn_starts_never_settles_the_turn(
+        self, client_frames: tuple[str, ...], settled_turns: list[tuple[str, int, int]]
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                *(("client", frame) for frame in client_frames),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_large")),
+                ("backend", self._backend_event("response.completed", "resp_large", 90)),
+                ("backend", self._backend_event("response.created", "resp_small")),
+                ("backend", self._backend_event("response.completed", "resp_small", 5)),
+            )
+        )
+
+        assert settled == settled_turns
+
+    @pytest.mark.asyncio
     async def test_a_response_event_with_no_id_goes_to_the_turn_and_not_to_a_frame_that_is_not_a_turn(self) -> None:
         settled: Final = await self._settled_turns(
             (
