@@ -1,5 +1,6 @@
 #### What this does ####
 #   identifies lowest tpm deployment
+import asyncio
 import random
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -14,7 +15,10 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger, verbose_router_logger
-from litellm.constants import USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY
+from litellm.constants import (
+    USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
+    USAGE_BASED_ROUTING_TPM_RESERVATION_METADATA_KEY,
+)
 from litellm.exceptions import (
     RateLimitErrorCategory,
     RateLimitType,
@@ -22,6 +26,7 @@ from litellm.exceptions import (
     SyncRequestOverDeploymentTpmError,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.attempt_settlement import release_in_background
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens, deployment_input_tokens_async
@@ -37,7 +42,10 @@ from litellm.redis.stores.router_usage import (
     UsageCounter,
 )
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import deployment_tpm_tokens
-from litellm.router_utils.router_callbacks.track_deployment_metrics import get_counted_usage_tokens
+from litellm.router_utils.router_callbacks.track_deployment_metrics import (
+    find_deployment_metadata,
+    get_counted_usage_tokens,
+)
 from litellm.types.router import RouterErrors
 from litellm.types.utils import LiteLLMPydanticObjectBase, StandardLoggingPayload
 from litellm.utils import get_utc_datetime, print_verbose
@@ -107,6 +115,21 @@ def _largest_when_none_fit(
     return max((*healthy, *routable), key=deployment_tpm_limit)
 
 
+@dataclass(frozen=True, slots=True)
+class TpmReservation:
+    """The estimated input tokens a pick holds on its deployment's tpm counter until the attempt ends."""
+
+    counter: UsageCounter
+    tokens: int
+
+
+def tpm_hold_id(kwargs: Mapping[str, object]) -> str | None:
+    """The attempt whose tpm hold a call's (possibly copied) metadata names."""
+    metadata: Final = find_deployment_metadata(kwargs)
+    hold: Final = None if metadata is None else metadata.get(USAGE_BASED_ROUTING_TPM_RESERVATION_METADATA_KEY)
+    return hold if isinstance(hold, str) else None
+
+
 def deployment_tpm_limit(deployment: object) -> float:
     fields: Final = as_str_mapping(deployment) or {}
     candidates: Final = (
@@ -170,6 +193,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
 
     def __init__(self, usage: RouterUsage, routing_args: Mapping[str, object] = {}):
         self.routing_args = RoutingArgs.model_validate(routing_args)
+        self._tpm_holds: Final[dict[str, TpmReservation]] = {}  # mutable-ok: a hold leaves when it is claimed
         BaseRoutingStrategy.__init__(
             self,
             usage=usage,
@@ -384,6 +408,8 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             """
             Update TPM usage on success
             """
+            _ = self.release_tpm_hold(tpm_hold_id(as_str_mapping(kwargs.get("litellm_params")) or {}))
+            litellm_params: Final = _SUCCESS_KWARGS_ADAPTER.validate_python(kwargs).get("litellm_params") or {}
             standard_logging_object: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object")
             if standard_logging_object is None:
                 raise ValueError("standard_logging_object not passed in.")
@@ -397,8 +423,7 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
                 kwargs, response_obj, max(0, total_tokens - tokens_of_image_answers_billed_on_failure(kwargs))
             )
             counted_tokens: Final = get_counted_usage_tokens(
-                _SUCCESS_KWARGS_ADAPTER.validate_python(kwargs).get("litellm_params") or {},
-                USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
+                litellm_params, USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY
             )
             await self.async_increment_tpm(
                 deployment_id=str(model_id),
@@ -447,6 +472,69 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
         current_minute: Final = get_utc_datetime().strftime("%H-%M")
         counter: Final = UsageCounter.for_deployment(deployment_id, f"{deployment_name}", "tpm", current_minute)
         await self.usage.increment_post_call((CounterIncrement(counter, tokens, self.routing_args.ttl),))
+
+    @with_service_target(ROUTER_USAGE_TARGET)
+    async def async_reserve_tpm(
+        self, deployment: Mapping[str, object], request_kwargs: Mapping[str, object], hold_id: str
+    ) -> None:
+        """Holds the request's estimated input tokens on the picked deployment's tpm, as its rpm is counted at pick
+        time, so concurrent picks cannot overshoot the limit. Fails open, as ``pre_call_check`` does."""
+        try:
+            await self._reserve_tpm(deployment, request_kwargs, hold_id)
+        except litellm.RateLimitError:
+            raise
+        except Exception as e:  # noqa: BLE001  # a token count or store error must not refuse the call
+            verbose_router_logger.debug("usage-based-routing-v2 tpm hold skipped: %s", e)
+
+    async def _reserve_tpm(
+        self, deployment: Mapping[str, object], request_kwargs: Mapping[str, object], hold_id: str
+    ) -> None:
+        metadata: Final = find_deployment_metadata(request_kwargs)
+        if metadata is None:
+            return
+        estimate: Final = (
+            await deployment_input_tokens_async(
+                request_kwargs.get("messages"),  # pyright: ignore[reportArgumentType]  # the request's messages, as the pick counts them
+                request_kwargs.get("input"),  # pyright: ignore[reportArgumentType]  # see above
+                (deployment,),
+            )
+        )(deployment)
+        if estimate <= 0:
+            return
+        model_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("id")
+        model: Final = (as_str_mapping(deployment.get("litellm_params")) or {}).get("model")
+        window: Final = get_utc_datetime().strftime("%H-%M")
+        for stale in [key for key, hold in self._tpm_holds.items() if hold.counter.window != window]:
+            del self._tpm_holds[stale]
+        counter: Final = UsageCounter.for_deployment(f"{model_id}", f"{model}", "tpm", window)
+        limit: Final = deployment_tpm_limit(deployment)
+        current: Final = await self.usage.increment(counter, estimate, self.routing_args.ttl)
+        self._tpm_holds[hold_id] = TpmReservation(counter, estimate)
+        metadata[USAGE_BASED_ROUTING_TPM_RESERVATION_METADATA_KEY] = hold_id
+        if current is not None and current > limit:
+            _ = self._tpm_holds.pop(hold_id, None)
+            _ = await self.usage.increment(counter, -estimate, self.routing_args.ttl)
+            raise litellm.RateLimitError(
+                message=f"Deployment over defined tpm limit={limit}. current usage={current - estimate}",
+                llm_provider="",
+                model=f"{model}",
+                response=httpx.Response(
+                    status_code=429,
+                    content=f"{RouterErrors.user_defined_ratelimit_error.value} tpm limit={limit}. "
+                    f"current usage={current - estimate}. estimated request tokens={estimate}",
+                    headers={"retry-after": str(60)},
+                    request=httpx.Request(method="tpm_rpm_limits", url="https://github.com/BerriAI/litellm"),
+                ),
+            )
+
+    def release_tpm_hold(self, hold_id: str | None) -> "asyncio.Task[None] | None":
+        """Hands back an attempt's tpm hold once, however many of its callbacks or copies ask."""
+        hold: Final = None if hold_id is None else self._tpm_holds.pop(hold_id, None)
+        if hold is None:
+            return None
+        return release_in_background(
+            self.usage.increment_post_call((CounterIncrement(hold.counter, -hold.tokens, self.routing_args.ttl),))
+        )
 
     def _return_potential_deployments(
         self,
@@ -770,3 +858,15 @@ class LowestTPMLoggingHandler_v2(BaseRoutingStrategy, CustomLogger):
             raise ValueError(
                 f"{RouterErrors.no_deployments_available.value}. Passed model={model_group}. Deployments={deployment_dict}"
             )
+
+
+async def reserve_tpm(
+    selector: object, deployment: Mapping[str, object], request_kwargs: Mapping[str, object], hold_id: str
+) -> None:
+    """Holds tpm only when this step routes with usage-based-routing-v2, on that step's own selector."""
+    if isinstance(selector, LowestTPMLoggingHandler_v2):
+        await selector.async_reserve_tpm(deployment, request_kwargs, hold_id)
+
+
+def release_tpm_hold(selector: object, hold_id: str | None) -> "asyncio.Task[None] | None":
+    return selector.release_tpm_hold(hold_id) if isinstance(selector, LowestTPMLoggingHandler_v2) else None

@@ -5820,22 +5820,35 @@ class _Driver:
             model if isinstance(model, str) else call.group,
         )
 
-    async def _routing_refusal(self, step: Mapping[str, object]) -> Exception | None:
+    async def _routing_refusal(
+        self, step: Mapping[str, object], call: "AttemptCall", attempt: RoutedAttempt
+    ) -> Exception | None:
+        from litellm.router_strategy.lowest_tpm_rpm_v2 import reserve_tpm
+
         # A search tool is no deployment: nothing to check; Python's `_arerank` and
         # `amoderation` run no routing pre-call checks either.
         if self._plan.kind in _NO_ROUTING_PRE_CALL_CHECKS:
             return None
+        deployment: Final = as_str_mapping(step.get("deployment")) or {}
         try:
             await routing_pre_call_checks(
                 self._core._checks.routing_callbacks(),  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
-                as_str_mapping(step.get("deployment")) or {},
+                deployment,
             )
+            await reserve_tpm(self._tpm_selector(call), deployment, call.kwargs, attempt.attempt_id)
         except Exception as refused:  # noqa: BLE001  # handed to the Rust call loop as the attempt's failure
             # Only `_acompletion` hands the check its logging object.
             if self._plan.kind == "chat":
                 _log_refused_pick(self._request, refused)
             return refused
         return None
+
+    def _tpm_selector(self, call: "AttemptCall") -> object:
+        """The usage-based-routing-v2 selector this attempt's pick used, if it used one."""
+        try:
+            return self._core._prefetch_usage_selector(call.group, self._request)  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
+        except Exception:  # noqa: BLE001  # no selector, no hold: the call is never refused for it
+            return None
 
     async def _refused(
         self,
@@ -5952,6 +5965,8 @@ class _Driver:
     ) -> "tuple[asyncio.Task[None], ...]":
         """What a failed or cancelled attempt still holds, whatever its logging object (shared across
         attempts, it logs only the first failure). Tokens a provider already spent are kept counted."""
+        from litellm.router_strategy.lowest_tpm_rpm_v2 import release_tpm_hold
+
         core: Final = self._core
         releases: Final = (
             release_started_attempt(core._selectors.reservations, core._cache, attempt.attempt_id),  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
@@ -5961,6 +5976,7 @@ class _Driver:
             )
             if refund_io_tokens
             else None,
+            release_tpm_hold(self._tpm_selector(call), attempt.attempt_id),
         )
         return tuple(release for release in releases if release is not None)
 
@@ -6126,7 +6142,7 @@ class _Driver:
             admission = await self._admit(request, deployment, call)  # rebind-ok: see above
             port = self._core._port  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core  # rebind-ok: the same port on every attempt
             with await self._slot_or_turn_back(port, deployment, call, admission) as slot:
-                refused_pick: Final = await self._routing_refusal(step)
+                refused_pick: Final = await self._routing_refusal(step, call, attempt)
                 if refused_pick is not None:
                     await self._give_turn_back(admission)
                     return await self._refused(step, deployment, call, refused_pick)

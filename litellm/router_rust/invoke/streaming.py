@@ -220,6 +220,16 @@ class StreamAttempt:
         if self.pod_lease is not None:
             self.pod_lease.close()
 
+    def release_tpm_hold(self) -> None:
+        """Hands back the attempt's usage-based-routing-v2 tpm hold once its stream ends, however it ends."""
+        from litellm.router_strategy.lowest_tpm_rpm_v2 import release_tpm_hold, tpm_hold_id
+
+        try:
+            selector: Final = self.core._prefetch_usage_selector(self.group, self.request)  # pyright: ignore[reportPrivateUsage]  # the attempt serves its own core
+        except Exception:  # noqa: BLE001  # no selector, no hold
+            return
+        _ = release_tpm_hold(selector, tpm_hold_id(self.kwargs))
+
     async def aclose_pod_lease(self) -> None:
         if self.pod_lease is not None:
             with anyio.CancelScope(shield=True):
@@ -490,6 +500,8 @@ async def _areported(
         else:
             attempt.outcome_reported = True  # rebind-ok: a stream that never opened counts nothing
         raise
+    finally:
+        attempt.release_tpm_hold()
     attempt.report_success(total_tokens(last), last, None if cache_read_tokens is None else cache_read_tokens(last))
 
 
@@ -1633,6 +1645,7 @@ def wrap_chat_stream(  # noqa: C901  # one function per Python wrapper it ports
             await close_model_response()
         finally:
             slot.close()
+            attempt.release_tpm_hold()
             await attempt.aclose_pod_lease()
 
     async def stream_with_fallbacks() -> AsyncGenerator[object, None]:

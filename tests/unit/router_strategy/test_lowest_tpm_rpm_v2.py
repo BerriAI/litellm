@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from typing import Dict, Final, Iterator
 
@@ -33,8 +33,12 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
+from litellm.router_rust import core as router_core
+from litellm.router_strategy import lowest_tpm_rpm_v2
 from litellm.router_strategy.lowest_tpm_rpm_v2 import (
     LowestTPMLoggingHandler_v2 as LowestTPMLoggingHandler,
+    release_tpm_hold,
+    tpm_hold_id,
 )
 from litellm.litellm_core_utils.core_helpers import subscript
 from litellm.types.litellm_params import RoutingStrategyName
@@ -1464,3 +1468,340 @@ async def test_v2_routes_to_a_deployment_whose_id_contains_a_colon() -> None:
     response: Final = await router.acompletion(model="group", messages=[{"role": "user", "content": "hi"}])
 
     assert response.choices[0].message.content == "served"
+
+
+_BURST_MESSAGES: Final = [{"role": "user", "content": "word " * 90}]
+_BURST_MINUTE: Final = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def _burst_router(tpm: int, routing_strategy: RoutingStrategyName = "usage-based-routing-v2") -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "burst",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "fake-key",
+                    "api_base": "https://only.example.com/v1",
+                    "tpm": tpm,
+                    "rpm": 1000,
+                },
+                "model_info": {"id": "only"},
+            }
+        ],
+        routing_strategy=routing_strategy,
+        num_retries=0,
+    )
+
+
+def _burst_minute_tpm(router: Router) -> float | None:
+    return router.lowesttpm_logger_v2.usage.get_local(
+        UsageCounter.for_deployment("only", "openai/gpt-4o-mini", "tpm", "12-00")
+    )
+
+
+async def _settled(router: Router, tokens: int) -> None:
+    """Waits for the success callbacks, which run after the call returns, to bring the minute's tpm to ``tokens``."""
+
+    async def counted() -> None:
+        while _burst_minute_tpm(router) != tokens:
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(counted(), timeout=10)
+
+
+def _chat_answer(prompt_tokens: int, completion_tokens: int) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-burst",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        },
+    )
+
+
+async def test_a_concurrent_burst_is_refused_once_reserved_and_used_tokens_reach_the_tpm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    estimate: Final = litellm.token_counter(messages=_BURST_MESSAGES)
+    router: Final = _burst_router(3 * estimate + estimate // 2)
+    reached_provider: Final[list[httpx.Request]] = []
+    answered: Final = asyncio.Event()
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        reached_provider.append(request)
+        await answered.wait()
+        return _chat_answer(estimate - 7, 5)
+
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_BURST_MINUTE),
+        respx.mock(assert_all_called=False) as upstream,
+    ):
+        _ = upstream.post(url__startswith="https://only.example.com").mock(side_effect=answer)
+        burst: Final = [
+            asyncio.create_task(router.acompletion(model="burst", messages=_BURST_MESSAGES)) for _ in range(6)
+        ]
+        while len(reached_provider) + sum(call.done() for call in burst) < len(burst):
+            await asyncio.sleep(0)
+        answered.set()
+        outcomes: Final = await asyncio.gather(*burst, return_exceptions=True)
+        assert len(reached_provider) == 3
+        assert sum(isinstance(outcome, litellm.RateLimitError) for outcome in outcomes) == 3
+        await _settled(router, 3 * (estimate - 2))
+
+
+@pytest.mark.parametrize("ending", ["provider error", "cancelled"])
+async def test_an_attempt_that_ends_without_an_answer_hands_back_its_tpm_reservation(
+    ending: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    estimate: Final = litellm.token_counter(messages=_BURST_MESSAGES)
+    router: Final = _burst_router(estimate + estimate // 2)
+    first_call: Final = asyncio.Event()
+    never: Final = asyncio.Event()
+
+    async def answer(_request: httpx.Request) -> httpx.Response:
+        if first_call.is_set():
+            return _chat_answer(estimate, 1)
+        first_call.set()
+        if ending == "provider error":
+            return httpx.Response(500, json={"error": {"message": "upstream failed"}})
+        await never.wait()
+        return _chat_answer(estimate, 1)
+
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_BURST_MINUTE),
+        respx.mock(assert_all_called=False) as upstream,
+    ):
+        _ = upstream.post(url__startswith="https://only.example.com").mock(side_effect=answer)
+        first: Final = asyncio.create_task(router.acompletion(model="burst", messages=_BURST_MESSAGES))
+        await first_call.wait()
+        if ending == "cancelled":
+            _ = first.cancel()
+        _ = await asyncio.gather(first, return_exceptions=True)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        response: Final = await router.acompletion(model="burst", messages=_BURST_MESSAGES)
+        await _settled(router, estimate + 1)
+
+    assert response.usage.total_tokens == estimate + 1
+
+
+class _StreamThatBreaksAfterItsFirstChunk(httpx.AsyncByteStream):
+    async def __aiter__(self):  # noqa: ANN204  # httpx's AsyncByteStream protocol
+        yield (
+            b'data: {"id":"chatcmpl-burst","object":"chat.completion.chunk","created":0,"model":"gpt-4o",'
+            b'"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}\n\n'
+        )
+        raise httpx.ReadError("upstream dropped the stream")
+
+
+async def test_a_stream_that_fails_after_its_first_chunk_hands_back_its_tpm_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    estimate: Final = litellm.token_counter(messages=_BURST_MESSAGES)
+    router: Final = _burst_router(estimate + estimate // 2)
+    answers: Final = iter(
+        (
+            httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=_StreamThatBreaksAfterItsFirstChunk()
+            ),
+            _chat_answer(estimate, 1),
+        )
+    )
+
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_BURST_MINUTE),
+        respx.mock(assert_all_called=False) as upstream,
+    ):
+        _ = upstream.post(url__startswith="https://only.example.com").mock(side_effect=lambda _request: next(answers))
+        stream: Final = await router.acompletion(model="burst", messages=_BURST_MESSAGES, stream=True)
+        with pytest.raises(Exception, match="upstream dropped the stream"):
+            async for _ in stream:
+                pass
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        response: Final = await router.acompletion(model="burst", messages=_BURST_MESSAGES)
+        await _settled(router, estimate + 1)
+
+    assert response.usage.total_tokens == estimate + 1
+
+
+@pytest.mark.parametrize("routing", ["another router strategy", "request strategy override"])
+async def test_a_step_that_does_not_route_with_usage_based_routing_v2_holds_no_tpm(
+    routing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    estimate: Final = litellm.token_counter(messages=_BURST_MESSAGES)
+    v2_router: Final = _burst_router(estimate // 2)
+    router: Final = _burst_router(estimate // 2, "simple-shuffle") if routing == "another router strategy" else v2_router
+    override: Final = {"routing_strategy": "simple-shuffle"} if routing == "request strategy override" else {}
+    holds_in_flight: Final[list[int]] = []
+
+    def answer(_request: httpx.Request) -> httpx.Response:
+        holds_in_flight.append(len(v2_router.lowesttpm_logger_v2._tpm_holds))
+        return _chat_answer(estimate, 1)
+
+    with respx.mock(assert_all_called=False) as upstream:
+        _ = upstream.post(url__startswith="https://only.example.com").mock(side_effect=answer)
+        outcomes: Final = await asyncio.gather(
+            *(router.acompletion(model="burst", messages=_BURST_MESSAGES, **override) for _ in range(3)),
+            return_exceptions=True,
+        )
+
+    assert [type(outcome).__name__ for outcome in outcomes] == ["ModelResponse"] * 3
+    assert holds_in_flight == [0, 0, 0]
+
+
+@pytest.mark.parametrize("failing", ["token count", "usage store"])
+async def test_a_tpm_hold_that_cannot_be_taken_lets_the_call_through_without_a_cooldown(
+    failing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    estimate: Final = litellm.token_counter(messages=_BURST_MESSAGES)
+    router: Final = _burst_router(10 * estimate)
+    handler: Final = router.lowesttpm_logger_v2
+    if failing == "token count":
+        pick_count: Final = lowest_tpm_rpm_v2.deployment_input_tokens_async
+
+        async def count_failing_for_the_hold(
+            messages: object, text: object, deployments: Sequence[object]
+        ) -> Callable[[object], int]:
+            if isinstance(deployments, tuple):
+                raise ValueError("tokenizer failed")
+            return await pick_count(messages, text, deployments)  # pyright: ignore[reportArgumentType]
+
+        monkeypatch.setattr(lowest_tpm_rpm_v2, "deployment_input_tokens_async", count_failing_for_the_hold)
+    else:
+        real_usage: Final = handler.usage
+
+        class _RedisDown:
+            def __getattr__(self, name: str) -> object:
+                return getattr(real_usage, name)
+
+            async def increment(self, *_args: object) -> float | None:
+                raise ConnectionError("Error 61 connecting to 127.0.0.1:6379. Connection refused.")
+
+        monkeypatch.setattr(handler, "usage", _RedisDown())
+
+    with respx.mock(assert_all_called=False) as upstream:
+        _ = upstream.post(url__startswith="https://only.example.com").mock(return_value=_chat_answer(estimate, 1))
+        for _ in range(3):
+            response = await router.acompletion(model="burst", messages=_BURST_MESSAGES)
+            assert response.usage.total_tokens == estimate + 1
+
+    assert handler._tpm_holds == {}
+
+
+async def test_a_tpm_hold_is_handed_back_once_however_many_copies_of_its_metadata_claim_it() -> None:
+    estimate: Final = litellm.token_counter(messages=_BURST_MESSAGES)
+    router: Final = _burst_router(10 * estimate)
+    handler: Final = router.lowesttpm_logger_v2
+    deployment: Final = router.get_model_list()[0]
+    metadata: Final[dict[str, object]] = {"model_info": {"id": "only"}}
+
+    with patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_BURST_MINUTE):
+        await handler.async_reserve_tpm(deployment, {"messages": _BURST_MESSAGES, "metadata": metadata}, "attempt")
+        assert _burst_minute_tpm(router) == estimate
+        logged: Final = [{"litellm_params": {"metadata": {**metadata}}} for _ in range(2)]
+        await handler.async_log_success_event(logged[0], None, None, None)  # pyright: ignore[reportArgumentType]
+        await handler.async_log_failure_event(logged[1], None, None, None)
+        _ = release_tpm_hold(handler, tpm_hold_id(logged[1]["litellm_params"]))
+        await asyncio.sleep(0.1)
+
+    assert _burst_minute_tpm(router) == 0
+
+
+class _StreamThatNeverSendsItsSecondChunk(httpx.AsyncByteStream):
+    def __init__(self, first_chunks: int) -> None:
+        self._first_chunks: Final = first_chunks
+
+    async def __aiter__(self):  # noqa: ANN204  # httpx's AsyncByteStream protocol
+        for _ in range(self._first_chunks):
+            yield (
+                b'data: {"id":"chatcmpl-burst","object":"chat.completion.chunk","created":0,"model":"gpt-4o",'
+                b'"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}\n\n'
+            )
+        await asyncio.Event().wait()
+        yield b""
+
+
+@pytest.mark.parametrize("ending", ["client stops reading", "cancelled before its first chunk"])
+async def test_a_stream_that_is_abandoned_hands_back_its_tpm_reservation(
+    ending: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    estimate: Final = litellm.token_counter(messages=_BURST_MESSAGES)
+    router: Final = _burst_router(estimate + estimate // 2)
+    answered: Final = asyncio.Event()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if answered.is_set():
+            return _chat_answer(estimate, 1)
+        answered.set()
+        chunks: Final = 1 if ending == "client stops reading" else 0
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=_StreamThatNeverSendsItsSecondChunk(chunks)
+        )
+
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_BURST_MINUTE),
+        respx.mock(assert_all_called=False) as upstream,
+    ):
+        _ = upstream.post(url__startswith="https://only.example.com").mock(side_effect=answer)
+        if ending == "client stops reading":
+            stream: Final = await router.acompletion(model="burst", messages=_BURST_MESSAGES, stream=True)
+            _ = await stream.__anext__()
+            await stream.aclose()
+        else:
+            opening: Final = asyncio.create_task(
+                router.acompletion(model="burst", messages=_BURST_MESSAGES, stream=True)
+            )
+            await answered.wait()
+            await asyncio.sleep(0.05)
+            _ = opening.cancel()
+            _ = await asyncio.gather(opening, return_exceptions=True)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        response: Final = await router.acompletion(model="burst", messages=_BURST_MESSAGES)
+
+    assert response.usage.total_tokens == estimate + 1
+
+
+async def test_an_answered_non_stream_attempt_that_is_then_cancelled_is_not_refunded_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    estimate: Final = litellm.token_counter(messages=_BURST_MESSAGES)
+    router: Final = _burst_router(3 * estimate)
+    answered: Final = asyncio.Event()
+    opening: Final = router_core.open_attempt_stream
+
+    async def stalls_once(*args: object) -> object:
+        if not answered.is_set():
+            answered.set()
+            await asyncio.Event().wait()
+        return await opening(*args)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(router_core, "open_attempt_stream", stalls_once)
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_BURST_MINUTE),
+        respx.mock(assert_all_called=False) as upstream,
+    ):
+        _ = upstream.post(url__startswith="https://only.example.com").mock(return_value=_chat_answer(estimate, 1))
+        first: Final = asyncio.create_task(router.acompletion(model="burst", messages=_BURST_MESSAGES))
+        await answered.wait()
+        _ = first.cancel()
+        _ = await asyncio.gather(first, return_exceptions=True)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        response: Final = await router.acompletion(model="burst", messages=_BURST_MESSAGES)
+        await _settled(router, 2 * (estimate + 1))
+
+    assert response.usage.total_tokens == estimate + 1
