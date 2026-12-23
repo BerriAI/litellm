@@ -753,3 +753,80 @@ class TestRecommendationSources:
         assert info.successor_model == "b-next"
         assert info.successor_model_source == "model_cost_map"
         assert info.deprecation_source == "https://provider.example/b"
+
+
+_REGIONAL_COST_MAP: Final[Mapping[str, Mapping[str, str]]] = {
+    "moonshotai.kimi-k3": {
+        "deprecation_date": "2027-01-30",
+        "successor_model": "moonshotai.kimi-k3.1",
+        "litellm_provider": "bedrock_converse",
+    },
+    "bedrock/us-gov-west-1/moonshotai.kimi-k3": {"litellm_provider": "bedrock_converse"},
+    "bedrock/us-gov-east-1/moonshotai.kimi-k3": {
+        "deprecation_date": "2027-06-30",
+        "litellm_provider": "bedrock_converse",
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("litellm_params", "model_info", "expected"),
+    [
+        pytest.param(
+            {"model": "bedrock/moonshotai.kimi-k3", "aws_region_name": "us-gov-west-1"},
+            {},
+            [],
+            id="region-row-without-a-date-is-not-dated-by-the-commercial-row",
+        ),
+        pytest.param(
+            {"model": "bedrock/converse/moonshotai.kimi-k3", "aws_region_name": "us-gov-west-1"},
+            {},
+            [],
+            id="converse-route-reads-the-region-row-too",
+        ),
+        pytest.param(
+            {"model": "bedrock/custom-profile", "aws_region_name": "us-gov-west-1"},
+            {"base_model": "moonshotai.kimi-k3"},
+            [],
+            id="base-model-reads-the-region-row-too",
+        ),
+        pytest.param(
+            {"model": "bedrock/moonshotai.kimi-k3", "aws_region_name": "us-gov-east-1"},
+            {},
+            [("bedrock/us-gov-east-1/moonshotai.kimi-k3", date(2027, 6, 30), None)],
+            id="region-row-with-its-own-date-wins",
+        ),
+        pytest.param(
+            {"model": "bedrock/moonshotai.kimi-k3", "aws_region_name": "us-east-1"},
+            {},
+            [("moonshotai.kimi-k3", date(2027, 1, 30), "moonshotai.kimi-k3.1")],
+            id="region-with-no-row-keeps-the-commercial-date",
+        ),
+        pytest.param(
+            {"model": "bedrock/moonshotai.kimi-k3"},
+            {},
+            [("moonshotai.kimi-k3", date(2027, 1, 30), "moonshotai.kimi-k3.1")],
+            id="no-region-keeps-the-commercial-date",
+        ),
+    ],
+)
+def test_bedrock_deployment_reads_the_retirement_date_of_its_own_aws_region(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: Mapping[str, str],
+    model_info: Mapping[str, str],
+    expected: list[tuple[str, date, str | None]],
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", _REGIONAL_COST_MAP)
+    router: Final = _make_router(
+        [{"model_name": "kimi", "litellm_params": litellm_params, "model_info": {"id": "1", **model_info}}]
+    )
+
+    snapshot: Final = collect_model_deprecations(
+        llm_router=router, warn_within_days=30, today=date(2026, 12, 23), loaded_catalog=lambda: _REGIONAL_COST_MAP
+    )
+
+    listed: Final = [
+        (m.litellm_model, m.deprecation_date, m.successor_model)
+        for m in (*snapshot.deprecated, *snapshot.imminent, *snapshot.upcoming)
+    ]
+    assert listed == expected, snapshot.model_dump_json()

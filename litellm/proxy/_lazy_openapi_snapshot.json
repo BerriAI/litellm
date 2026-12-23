@@ -11329,7 +11329,15 @@
           "additionalProperties": true,
           "properties": {
             "box": {
-              "$ref": "#/components/schemas/DecisionsBox"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionsBox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Null when the model finds no such object in the image"
             },
             "confidence": {
               "anyOf": [
@@ -11342,6 +11350,18 @@
               ],
               "title": "Confidence"
             },
+            "found": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How likely the object is in the image at all",
+              "title": "Found"
+            },
             "type": {
               "const": "box",
               "title": "Type",
@@ -11350,8 +11370,7 @@
           },
           "required": [
             "type",
-            "box",
-            "confidence"
+            "box"
           ],
           "title": "BoxAnswer",
           "type": "object"
@@ -11432,7 +11451,7 @@
                 "discriminator": {
                   "mapping": {
                     "box": "#/components/schemas/BoxAnswer",
-                    "choice": "#/components/schemas/ChoiceAnswer",
+                    "choice": "#/components/schemas/SingleOrMultiChoiceAnswer",
                     "noul": "#/components/schemas/NoulAnswer",
                     "score": "#/components/schemas/ScoreAnswer"
                   },
@@ -11443,7 +11462,7 @@
                     "$ref": "#/components/schemas/NoulAnswer"
                   },
                   {
-                    "$ref": "#/components/schemas/ChoiceAnswer"
+                    "$ref": "#/components/schemas/SingleOrMultiChoiceAnswer"
                   },
                   {
                     "$ref": "#/components/schemas/ScoreAnswer"
@@ -11744,6 +11763,45 @@
           "type": "object"
         },
         "JsonValue": {},
+        "MultiChoiceAnswer": {
+          "additionalProperties": true,
+          "properties": {
+            "choices": {
+              "description": "The choices at 0.5 or above, in the question's order",
+              "items": {
+                "type": "string"
+              },
+              "title": "Choices",
+              "type": "array"
+            },
+            "multiple": {
+              "const": true,
+              "title": "Multiple",
+              "type": "boolean"
+            },
+            "probabilities": {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "description": "Each choice's own probability, which need not add up to 1",
+              "title": "Probabilities",
+              "type": "object"
+            },
+            "type": {
+              "const": "choice",
+              "title": "Type",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "multiple",
+            "choices",
+            "probabilities"
+          ],
+          "title": "MultiChoiceAnswer",
+          "type": "object"
+        },
         "NoulAnswer": {
           "additionalProperties": true,
           "properties": {
@@ -11767,7 +11825,15 @@
         "OpenAIBoxAnswer": {
           "properties": {
             "box": {
-              "$ref": "#/components/schemas/DecisionsBox"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/DecisionsBox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Null when the model finds no such object in the image"
             },
             "confidence": {
               "anyOf": [
@@ -11779,6 +11845,18 @@
                 }
               ],
               "title": "Confidence"
+            },
+            "found": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How likely the object is in the image at all",
+              "title": "Found"
             },
             "name": {
               "anyOf": [
@@ -12218,13 +12296,23 @@
           ],
           "title": "ScoreAnswer",
           "type": "object"
+        },
+        "SingleOrMultiChoiceAnswer": {
+          "oneOf": [
+            {
+              "$ref": "#/components/schemas/ChoiceAnswer"
+            },
+            {
+              "$ref": "#/components/schemas/MultiChoiceAnswer"
+            }
+          ]
         }
       }
     },
     "paths": {
       "/decisions": {
         "post": {
-          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`\nscore when the provider sends one). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_decisions_post",
           "requestBody": {
             "content": {
@@ -12310,6 +12398,43 @@
                       },
                       "maxItems": 4,
                       "title": "Audio",
+                      "type": "array"
+                    },
+                    "documents": {
+                      "default": [],
+                      "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                            "type": "string"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "base64": {
+                                "description": "Base64-encoded PDF bytes",
+                                "minLength": 1,
+                                "title": "Base64",
+                                "type": "string"
+                              },
+                              "content_type": {
+                                "description": "A PDF media type (application/pdf)",
+                                "pattern": "^application/pdf$",
+                                "title": "Content Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "content_type",
+                              "base64"
+                            ],
+                            "title": "DecisionsBase64Document",
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "title": "Documents",
                       "type": "array"
                     },
                     "input": {
@@ -12452,6 +12577,58 @@
                                         {
                                           "additionalProperties": false,
                                           "properties": {
+                                            "file_data": {
+                                              "anyOf": [
+                                                {
+                                                  "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2})$",
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "description": "A base64-encoded application/pdf data URL",
+                                              "title": "File Data"
+                                            },
+                                            "file_url": {
+                                              "anyOf": [
+                                                {
+                                                  "pattern": "^(?i:https?://\\S+)$",
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "description": "An http(s) URL pointing to a PDF document",
+                                              "title": "File Url"
+                                            },
+                                            "filename": {
+                                              "anyOf": [
+                                                {
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "title": "Filename"
+                                            },
+                                            "type": {
+                                              "const": "input_file",
+                                              "title": "Type",
+                                              "type": "string"
+                                            }
+                                          },
+                                          "required": [
+                                            "type"
+                                          ],
+                                          "title": "OpenAIDecisionInputFile",
+                                          "type": "object"
+                                        },
+                                        {
+                                          "additionalProperties": false,
+                                          "properties": {
                                             "data": {
                                               "anyOf": [
                                                 {
@@ -12514,7 +12691,7 @@
                           "type": "array"
                         }
                       ],
-                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.",
+                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.",
                       "title": "Input"
                     },
                     "model": {
@@ -12753,7 +12930,7 @@
                             "additionalProperties": false,
                             "properties": {
                               "instructions": {
-                                "description": "What to find in the input's image",
+                                "description": "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions",
                                 "type": "string"
                               },
@@ -13274,7 +13451,7 @@
       },
       "/systemone": {
         "post": {
-          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe and Bivia models also take images in `assets`, each one referenced by its key in `state`. A\n`multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,\nand each asset names the file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's\nprobability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)\nand `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds\nno such object, plus a `found` score when the provider sends one).\nTypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A\n`multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,\nand each asset names the file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "systemone_systemone_post",
           "requestBody": {
             "content": {
@@ -13359,7 +13536,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "TypeSafe and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
+                      "description": "TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
                       "title": "Assets"
                     },
                     "audio": {
@@ -13398,6 +13575,43 @@
                       },
                       "maxItems": 4,
                       "title": "Audio",
+                      "type": "array"
+                    },
+                    "documents": {
+                      "default": [],
+                      "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                            "type": "string"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "base64": {
+                                "description": "Base64-encoded PDF bytes",
+                                "minLength": 1,
+                                "title": "Base64",
+                                "type": "string"
+                              },
+                              "content_type": {
+                                "description": "A PDF media type (application/pdf)",
+                                "pattern": "^application/pdf$",
+                                "title": "Content Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "content_type",
+                              "base64"
+                            ],
+                            "title": "DecisionsBase64Document",
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "title": "Documents",
                       "type": "array"
                     },
                     "images": {
@@ -13661,7 +13875,7 @@
                                     "type": "array"
                                   }
                                 ],
-                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions"
                               },
                               "type": {
@@ -13865,7 +14079,7 @@
                               "type": "null"
                             }
                           ],
-                          "description": "TypeSafe and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
+                          "description": "TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
                           "title": "Assets"
                         },
                         "audio": {
@@ -13904,6 +14118,43 @@
                           },
                           "maxItems": 4,
                           "title": "Audio",
+                          "type": "array"
+                        },
+                        "documents": {
+                          "default": [],
+                          "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded PDF bytes",
+                                    "minLength": 1,
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "description": "A PDF media type (application/pdf)",
+                                    "pattern": "^application/pdf$",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "DecisionsBase64Document",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "title": "Documents",
                           "type": "array"
                         },
                         "images": {
@@ -14167,7 +14418,7 @@
                                         "type": "array"
                                       }
                                     ],
-                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                     "title": "Instructions"
                                   },
                                   "type": {
@@ -14292,7 +14543,7 @@
       },
       "/v1/decisions": {
         "post": {
-          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe, with `confidence`). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge an `input` against 1 to 128 `questions` and get the answers back in the same order.\n\nQuestion types are `predicate` (yes/no with `probability`), `choice` (one of the `choices`, with\n`probabilities`), `score` (an index into `levels`, with `probabilities`) and `box` (the image region the\n`instructions` describe with its `confidence`, or null when the model finds no such object, plus a `found`\nscore when the provider sends one). Requests that break these rules are rejected with a 400 before\nany provider is called. `model` is any decision model in the proxy\nmodel list. System One decision models accept this format too, LiteLLM translates the request and the\nanswers. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "decisions_v1_decisions_post",
           "requestBody": {
             "content": {
@@ -14378,6 +14629,43 @@
                       },
                       "maxItems": 4,
                       "title": "Audio",
+                      "type": "array"
+                    },
+                    "documents": {
+                      "default": [],
+                      "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                            "type": "string"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "base64": {
+                                "description": "Base64-encoded PDF bytes",
+                                "minLength": 1,
+                                "title": "Base64",
+                                "type": "string"
+                              },
+                              "content_type": {
+                                "description": "A PDF media type (application/pdf)",
+                                "pattern": "^application/pdf$",
+                                "title": "Content Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "content_type",
+                              "base64"
+                            ],
+                            "title": "DecisionsBase64Document",
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "title": "Documents",
                       "type": "array"
                     },
                     "input": {
@@ -14520,6 +14808,58 @@
                                         {
                                           "additionalProperties": false,
                                           "properties": {
+                                            "file_data": {
+                                              "anyOf": [
+                                                {
+                                                  "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2})$",
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "description": "A base64-encoded application/pdf data URL",
+                                              "title": "File Data"
+                                            },
+                                            "file_url": {
+                                              "anyOf": [
+                                                {
+                                                  "pattern": "^(?i:https?://\\S+)$",
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "description": "An http(s) URL pointing to a PDF document",
+                                              "title": "File Url"
+                                            },
+                                            "filename": {
+                                              "anyOf": [
+                                                {
+                                                  "type": "string"
+                                                },
+                                                {
+                                                  "type": "null"
+                                                }
+                                              ],
+                                              "title": "Filename"
+                                            },
+                                            "type": {
+                                              "const": "input_file",
+                                              "title": "Type",
+                                              "type": "string"
+                                            }
+                                          },
+                                          "required": [
+                                            "type"
+                                          ],
+                                          "title": "OpenAIDecisionInputFile",
+                                          "type": "object"
+                                        },
+                                        {
+                                          "additionalProperties": false,
+                                          "properties": {
                                             "data": {
                                               "anyOf": [
                                                 {
@@ -14582,7 +14922,7 @@
                           "type": "array"
                         }
                       ],
-                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, and JSON.",
+                      "description": "The text being judged, or user, developer, and system messages. Developer and system messages are input text. User messages can mix input text, images, files, and JSON.",
                       "title": "Input"
                     },
                     "model": {
@@ -14821,7 +15161,7 @@
                             "additionalProperties": false,
                             "properties": {
                               "instructions": {
-                                "description": "What to find in the input's image",
+                                "description": "What to find, and in which image when there are several. On Eevo and TypeSafe, input_image parts are named litellm_image_1, litellm_image_2 and so on, in the order they appear, and a question can use those names. From 10 images the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions",
                                 "type": "string"
                               },
@@ -15342,7 +15682,7 @@
       },
       "/v1/systemone": {
         "post": {
-          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`), `score` (an index into the `criteria` levels, with `confidence`,\n`legend` and `probabilities`) and `box` (the image region the `instructions` describe, with `confidence`).\nTypeSafe and Bivia models also take images in `assets`, each one referenced by its key in `state`. A\n`multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,\nand each asset names the file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
+          "description": "Judge a `state` against one or more named `questions` and get one calibrated answer per question name.\n\nQuestion types are `noul` (probability the answer is yes), `choice` (one label out of `criteria`, with\n`confidence` and `probabilities`, or with `multiple` set the `choices` at 0.5 or above and each one's\nprobability), `score` (an index into the `criteria` levels, with `confidence`, `legend` and `probabilities`)\nand `box` (the image region the `instructions` describe with its `confidence`, or null when the model finds\nno such object, plus a `found` score when the provider sends one).\nTypeSafe, Eevo and Bivia models also take images in `assets`, each one referenced by its key in `state`. A\n`multipart/form-data` body works too, the way the TypeSafe SDK sends images: the JSON goes in a `request` part,\nand each asset names the file part holding its image in `part`. Requests that break\nthese rules are rejected with a 400 before any provider is called. `model` is any decision model in the proxy model list. OpenAI decision models accept this format\ntoo, LiteLLM translates it and keeps the answers keyed by question name. Streaming is not supported.\n\n[Docs](https://docs.litellm.ai/docs/decisions)",
           "operationId": "systemone_v1_systemone_post",
           "requestBody": {
             "content": {
@@ -15427,7 +15767,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "TypeSafe and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
+                      "description": "TypeSafe, Eevo and Bivia only. Images keyed by a reference string. Write the reference in state, instructions or criteria where the image belongs",
                       "title": "Assets"
                     },
                     "audio": {
@@ -15466,6 +15806,43 @@
                       },
                       "maxItems": 4,
                       "title": "Audio",
+                      "type": "array"
+                    },
+                    "documents": {
+                      "default": [],
+                      "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                      "items": {
+                        "anyOf": [
+                          {
+                            "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                            "type": "string"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "base64": {
+                                "description": "Base64-encoded PDF bytes",
+                                "minLength": 1,
+                                "title": "Base64",
+                                "type": "string"
+                              },
+                              "content_type": {
+                                "description": "A PDF media type (application/pdf)",
+                                "pattern": "^application/pdf$",
+                                "title": "Content Type",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "content_type",
+                              "base64"
+                            ],
+                            "title": "DecisionsBase64Document",
+                            "type": "object"
+                          }
+                        ]
+                      },
+                      "title": "Documents",
                       "type": "array"
                     },
                     "images": {
@@ -15729,7 +16106,7 @@
                                     "type": "array"
                                   }
                                 ],
-                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                 "title": "Instructions"
                               },
                               "type": {
@@ -15933,7 +16310,7 @@
                               "type": "null"
                             }
                           ],
-                          "description": "TypeSafe and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
+                          "description": "TypeSafe, Eevo and Bivia only. Images keyed by a reference string, each sent as the multipart part its `part` names or inline. Write the reference in state, instructions or criteria where the image belongs",
                           "title": "Assets"
                         },
                         "audio": {
@@ -15972,6 +16349,43 @@
                           },
                           "maxItems": 4,
                           "title": "Audio",
+                          "type": "array"
+                        },
+                        "documents": {
+                          "default": [],
+                          "description": "PDF documents for providers that accept PDF input, each a base64 application/pdf data URL, an http(s) URL, or {content_type, base64}",
+                          "items": {
+                            "anyOf": [
+                              {
+                                "pattern": "^(?i:data:application/pdf(?:;[^;,\\s]+)*;base64,[A-Za-z0-9+/_-]+={0,2}|https?://\\S+)$",
+                                "type": "string"
+                              },
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "base64": {
+                                    "description": "Base64-encoded PDF bytes",
+                                    "minLength": 1,
+                                    "title": "Base64",
+                                    "type": "string"
+                                  },
+                                  "content_type": {
+                                    "description": "A PDF media type (application/pdf)",
+                                    "pattern": "^application/pdf$",
+                                    "title": "Content Type",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "content_type",
+                                  "base64"
+                                ],
+                                "title": "DecisionsBase64Document",
+                                "type": "object"
+                              }
+                            ]
+                          },
+                          "title": "Documents",
                           "type": "array"
                         },
                         "images": {
@@ -16235,7 +16649,7 @@
                                         "type": "array"
                                       }
                                     ],
-                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'",
+                                    "description": "What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position",
                                     "title": "Instructions"
                                   },
                                   "type": {
@@ -31655,10 +32069,7 @@
               "type": "string"
             },
             "tools": {
-              "items": {
-                "additionalProperties": true,
-                "type": "object"
-              },
+              "items": {},
               "title": "Tools",
               "type": "array"
             },
@@ -42323,6 +42734,18 @@
               ],
               "title": "Mcp Info"
             },
+            "needs_oauth_client": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The catalog entry of a server whose OAuth client an admin still has to add. Admins only.",
+              "title": "Needs Oauth Client"
+            },
             "oauth2_flow": {
               "anyOf": [
                 {
@@ -46223,6 +46646,18 @@
               ],
               "title": "Mcp Info"
             },
+            "needs_oauth_client": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The catalog entry of a server whose OAuth client an admin still has to add. Admins only.",
+              "title": "Needs Oauth Client"
+            },
             "oauth2_flow": {
               "anyOf": [
                 {
@@ -46559,6 +46994,38 @@
             "transport"
           ],
           "title": "LiteLLM_MCPServerTable",
+          "type": "object"
+        },
+        "MCPCatalogInstallRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "access_groups": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Access Groups",
+              "type": "array"
+            },
+            "allow_all_keys": {
+              "default": false,
+              "title": "Allow All Keys",
+              "type": "boolean"
+            },
+            "servers": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 200,
+              "minItems": 1,
+              "title": "Servers",
+              "type": "array"
+            }
+          },
+          "required": [
+            "servers"
+          ],
+          "title": "MCPCatalogInstallRequest",
           "type": "object"
         },
         "MCPConnectorEntry": {
@@ -49114,6 +49581,28 @@
                 "description": "Filter by category",
                 "title": "Category"
               }
+            },
+            {
+              "description": "Filter by deployment mode ('remote' or 'self_hosted')",
+              "in": "query",
+              "name": "deployment_mode",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "remote",
+                      "self_hosted"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Filter by deployment mode ('remote' or 'self_hosted')",
+                "title": "Deployment Mode"
+              }
             }
           ],
           "responses": {
@@ -49596,6 +50085,53 @@
             }
           ],
           "summary": "Import Mcp Servers",
+          "tags": [
+            "mcp_management"
+          ]
+        }
+      },
+      "/v1/mcp/server/install": {
+        "post": {
+          "description": "Add servers from the MCP catalog by name",
+          "operationId": "install_mcp_servers_v1_mcp_server_install_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MCPCatalogInstallRequest"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/MCPConnectorImportResponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "APIKeyHeader": []
+            }
+          ],
+          "summary": "Install Mcp Servers",
           "tags": [
             "mcp_management"
           ]

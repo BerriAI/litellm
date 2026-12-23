@@ -469,6 +469,7 @@ mod tests {
     use litellm_config::{JwtAuthSettings, JwtIssuerConfig};
     use rstest::rstest;
     use serde_json::json;
+    use spiffe::TrustDomain;
 
     use super::*;
     use crate::{
@@ -495,6 +496,7 @@ mod tests {
     }
 
     const FIELD: &str = "client_id";
+    const WORKLOAD: &str = "spiffe://poc.example/agents/research-bot";
 
     fn identity() -> JwtIdentity<Labels> {
         JwtIdentity {
@@ -728,6 +730,57 @@ mod tests {
                 "key_by_hash global",
             ]
         );
+    }
+
+    #[rstest]
+    #[case::no_mapping(json!({"sub": WORKLOAD}), Err(JwtDenial::NoMapping { claim_field: "sub".to_owned(), claim_value: WORKLOAD.to_owned() }.into()))]
+    #[case::global_claim_field_does_not_pick_the_key(
+        json!({"sub": WORKLOAD, "client_id": "app"}),
+        Err(JwtDenial::NoMapping { claim_field: "sub".to_owned(), claim_value: WORKLOAD.to_owned() }.into())
+    )]
+    #[case::mapped(json!({"sub": "spiffe://poc.example/mapped"}), Ok(Resolved::Key(mapped("h1"))))]
+    #[tokio::test]
+    async fn a_spiffe_issuer_admits_only_mapped_workloads_by_default(
+        #[case] token_claims: Value,
+        #[case] expected: Result<Resolved<String>, Error>,
+        #[values(None, Some(FIELD))] global_field: Option<&str>,
+    ) {
+        let host = ScriptedHost {
+            mappings: HashMap::from([
+                (
+                    "sub=spiffe://poc.example/mapped spire".to_owned(),
+                    "h1".to_owned(),
+                ),
+                ("client_id=app spire".to_owned(), "h1".to_owned()),
+            ]),
+            keys: HashMap::from([("h1", mapped("h1"))]),
+            ..ScriptedHost::default()
+        };
+        let settings = JwtSettings {
+            config: JwtAuthSettings {
+                virtual_key_claim_field: global_field.map(Into::into),
+                issuers: Some(Box::new([JwtIssuerConfig {
+                    issuer: "spire".to_owned(),
+                    spiffe_trust_domain: Some(TrustDomain::new("poc.example").unwrap()),
+                    ..JwtIssuerConfig::default()
+                }])),
+                ..JwtAuthSettings::default()
+            },
+            has_db: true,
+            ..JwtSettings::default()
+        };
+        let Value::Object(token_claims) = token_claims else {
+            unreachable!()
+        };
+        let claims = Claims(
+            token_claims
+                .into_iter()
+                .chain([("_litellm_jwt_issuer".to_owned(), json!("spire"))])
+                .collect(),
+        );
+
+        assert!(settings.config.is_virtual_key_mapping_configured());
+        assert_eq!(resolve(&host, &claims, &settings).await, expected);
     }
 
     fn registering(behavior: Behavior) -> Pending {

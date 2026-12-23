@@ -1,7 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, Literal, TypeAlias
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 from .base import GuardrailConfigModel
 
@@ -17,6 +17,9 @@ class HeadroomRequestContext:
     issued_hashes: frozenset[str]
     affinity: str | None
     expires_at: float
+    owner: str = field(repr=False)
+    api_base: str = field(repr=False)
+    api_key: SecretStr | None = field(repr=False)
 
 
 class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):

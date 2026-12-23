@@ -1360,6 +1360,23 @@ def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(mo
     }
 
 
+@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
+@pytest.mark.parametrize("blank_tail", ["\n", "\n\n", "\n   ", "\n\t\n "])
+def test_chat_translation_sends_no_blank_block_after_a_kept_billing_header_line(model: str, blank_tail: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": f"{billing}{blank_tail}",
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider="bedrock"
+    )
+
+    assert translated["messages"][0] == {"role": "system", "content": f"{billing}{blank_tail}"}
+
+
 @pytest.mark.parametrize(
     "system",
     [
@@ -4862,6 +4879,30 @@ def test_translate_anthropic_tool_choice_none():
 
     result = adapter.translate_anthropic_tool_choice_to_openai({"type": "none"})
     assert result == "none"
+
+
+_OVERSIZED_TOOL_CHOICE_TYPE = "x" * 5000
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "expected_message"),
+    [
+        ({"name": "get_weather"}, "tool_choice.type: Field required"),
+        ({"type": "web_search"}, "Input tag 'web_search' found using 'type'"),
+        ({"type": _OVERSIZED_TOOL_CHOICE_TYPE}, "Input tag <str> found using 'type'"),
+        ({"type": ["tool"]}, "Input tag <list> found using 'type'"),
+        ("auto", "tool_choice: Input should be a valid dictionary"),
+        ({"type": "tool", "name": 5}, "tool_choice.tool.name: Input should be a valid string"),
+        ({"type": "tool", "name": None}, "tool_choice.tool.name: Input should be a valid string"),
+    ],
+)
+def test_translate_anthropic_tool_choice_rejects_malformed_choice_with_400(tool_choice, expected_message):
+    with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(tool_choice)
+
+    assert raised.value.status_code == 400
+    assert expected_message in raised.value.message
+    assert _OVERSIZED_TOOL_CHOICE_TYPE not in raised.value.message
 
 
 # ---------------------------------------------------------------------------
