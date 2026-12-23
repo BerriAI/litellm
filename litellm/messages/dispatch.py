@@ -263,12 +263,27 @@ def _subscription_credentials(request: Mapping[str, object], *, refused_by_logge
     except (BadRequestError, AuthenticationError):
         if not refused_by_logged_call:
             raise
-        # The logged call refuses it with refuse_unusable_subscription, so the failure is recorded
+        # The logged call refuses it with refuse_unusable_subscription before its deployment hooks and cache
+        # lookup run, so the failure is recorded
         return request
 
 
 def refuse_unusable_subscription(request: Mapping[str, object]) -> None:
-    _subscription_request(request)
+    try:
+        _ = _subscription_request(request)
+    except (BadRequestError, AuthenticationError):
+        _record_refused_target(request)
+        raise
+
+
+def _record_refused_target(request: Mapping[str, object]) -> None:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logger: Final = request.get("litellm_logging_obj")
+    if not isinstance(logger, Logging):
+        return
+    _, provider = _resolved_model(str(request.get("model")), optional_str(request.get("custom_llm_provider")))
+    logger.record_refused_target(provider, optional_str(request.get("api_base")))
 
 
 def _subscription_request(request: Mapping[str, object]) -> Mapping[str, object]:

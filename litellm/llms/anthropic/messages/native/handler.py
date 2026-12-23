@@ -637,11 +637,6 @@ async def anthropic_messages(
 
     Runs the empty-content-block sanitizer before any backend dispatch.
     """
-    from litellm.messages.dispatch import refuse_unusable_subscription
-
-    refuse_unusable_subscription(
-        {**kwargs, "model": model, "custom_llm_provider": custom_llm_provider, "api_key": api_key, "api_base": api_base}
-    )
     messages, system = prepare_native_messages(
         messages, system, kwargs, model=model, custom_llm_provider=custom_llm_provider, tools=tools, api_base=api_base
     )
