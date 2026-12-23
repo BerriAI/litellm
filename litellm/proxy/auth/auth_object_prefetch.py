@@ -236,12 +236,14 @@ async def prefetch_auth_objects(
     """Best effort: any failure leaves the per-object getters to fetch as before. ``before_read`` runs right before
     a Redis read goes out, so a caller can declare other reads into the same round trip."""
     try:
-        missing: Final = _not_known_absent(_missing_in_memory(_entries(refs, user_api_key_cache), user_api_key_cache))
+        missing: Final = _missing_in_memory(_entries(refs, user_api_key_cache), user_api_key_cache)
         if user_api_key_cache.has_redis:
             await _fill_from_redis(missing, user_api_key_cache, before_read)
         if prisma_client is None:
             return
-        await _fill_from_db(refs, _missing_in_memory(missing, user_api_key_cache), user_api_key_cache)
+        await _fill_from_db(
+            refs, _not_known_absent(_missing_in_memory(missing, user_api_key_cache)), user_api_key_cache
+        )
     except Exception as e:  # noqa: BLE001  # warm-up only; the getters enforce and fail closed on their own
         verbose_proxy_logger.warning("auth prefetch skipped, falling back to per-object lookups: %s", e)
 

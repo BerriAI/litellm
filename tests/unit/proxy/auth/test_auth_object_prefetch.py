@@ -1,6 +1,7 @@
 """Counts the Redis round trips and DB queries auth object reads cost per cache regime, and checks that the
 per-object getters still enforce on their own when the prefetch cannot help."""
 
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
@@ -80,12 +81,22 @@ def stores(monkeypatch: pytest.MonkeyPatch) -> RustAuthStores:
     return install_rust_auth_stores(monkeypatch, RustAuthStores(key_owners=FakeKeyOwnersStore(rows=ALL_ROWS)))
 
 
+class FakeClock:
+    def __init__(self) -> None:
+        self.now: float = 1_800_000_000.0
+
+    def read(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 @pytest.fixture(autouse=True)
-def absent_rows_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """A one-item list holding the time the prefetch's memory of absent rows reads, so a test can move it."""
-    now = [1_800_000_000.0]
-    monkeypatch.setattr(auth_object_prefetch, "_absent_rows", auth_object_prefetch._AbsentRows(clock=lambda: now[0]))
-    return now
+def absent_rows_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    clock: Final = FakeClock()
+    monkeypatch.setattr(auth_object_prefetch, "_absent_rows", auth_object_prefetch._AbsentRows(clock=clock.read))
+    return clock
 
 
 @pytest.fixture
@@ -315,18 +326,36 @@ async def test_a_row_the_database_does_not_have_is_not_queried_again_on_the_next
 
 
 @pytest.mark.asyncio
+async def test_a_row_the_database_does_not_have_is_still_read_from_redis_in_one_round_trip_on_the_next_request(
+    owners: FakeKeyOwnersStore,
+):
+    owners.rows = {"user_row": USER_ROW, "team_row": TEAM_ROW, "organization_row": ORG_ROW}
+    redis = FakeAuthCache()
+    cache = _cache(redis)
+    await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma())
+    redis.commands.clear()
+    armed: Final[list[str]] = []
+
+    await prefetch_auth_objects(
+        refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma(), before_read=lambda: armed.append("armed")
+    )
+
+    assert ([command[0] for command in redis.commands], armed, len(owners.lookups)) == (["MGET"], ["armed"], 1)
+
+
+@pytest.mark.asyncio
 async def test_an_absent_row_is_looked_up_again_after_five_seconds_and_cached_once_it_exists(
-    owners: FakeKeyOwnersStore, absent_rows_clock: list[float]
+    owners: FakeKeyOwnersStore, absent_rows_clock: FakeClock
 ):
     owners.rows = {"user_row": USER_ROW, "team_row": TEAM_ROW, "organization_row": ORG_ROW}
     cache = _cache(None)
     await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma())
 
     owners.rows = ALL_ROWS
-    absent_rows_clock[0] += 4.9
+    absent_rows_clock.advance(4.9)
     await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma())
     lookups_inside_the_window = len(owners.lookups)
-    absent_rows_clock[0] += 0.2
+    absent_rows_clock.advance(0.2)
     await prefetch_auth_objects(refs=_refs(), user_api_key_cache=cache, prisma_client=_prisma())
 
     assert (lookups_inside_the_window, owners.lookups[1:]) == (1, [(None, TEAM_ID, USER_ID, None, None)])
