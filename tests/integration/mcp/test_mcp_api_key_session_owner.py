@@ -191,15 +191,19 @@ def test_another_key_cannot_post_to_the_sse_session(gateway: Gateway, alias: str
 @pytest.mark.parametrize("keyed", (True, False), ids=("one_key", "no_key"))
 @pytest.mark.parametrize("transport", ("streamable_http", "sse"))
 def test_a_session_keeps_the_key_it_was_opened_with(gateway: Gateway, alias: str, transport: str, keyed: bool) -> None:
+    """A session opened without a key has none to keep, so anyone on its IP may still use it, with a key or without."""
     opener: Final = _caller() if keyed else {}
+    posters: Final = (_caller(), opener)
 
     if transport == "sse":
         with _sse_session(gateway, alias, opener) as post:
-            assert post(_caller()) == 404
+            statuses: Final = tuple(post(poster) for poster in posters)
+        assert statuses == ((404, 202) if keyed else (202, 202))
     else:
         with _sessions(gateway, alias) as open_session:
             session: Final = open_session(opener)
-            assert _rpc(gateway, alias, _caller(), "tools/list", session).status_code == 403
+            listed: Final = tuple(_rpc(gateway, alias, poster, "tools/list", session).status_code for poster in posters)
+        assert listed == ((403, 200) if keyed else (200, 200))
 
 
 @contextmanager

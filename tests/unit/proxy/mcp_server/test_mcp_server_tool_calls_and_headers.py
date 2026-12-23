@@ -3925,6 +3925,8 @@ def test_api_key_owner_depends_only_on_the_api_keys_and_the_ip(
 def test_api_key_owner_follows_the_ip() -> None:
     headers: Final = {"x-api-key": uuid.uuid4().hex}
 
+    assert _owner_of(UserAPIKeyAuth(), headers, client_ip=None) != "anonymous"
+
     assert _owner_of(UserAPIKeyAuth(), headers, client_ip="10.0.0.1") != _owner_of(
         UserAPIKeyAuth(), headers, client_ip="10.0.0.2"
     )
@@ -4207,7 +4209,7 @@ _SESSION_STEPS: Final = st.lists(
 def test_sessions_are_closed_and_refused_as_on_main_except_for_another_key(
     steps: list[tuple[str, int, int, bool]],
 ) -> None:
-    """A model of main's limit, oldest first, beside the gateway. Only who may use a session knows the key."""
+    """A model of main's limit, oldest first, beside the gateway. Only a session opened with a key knows the key."""
     limit: Final = 2
 
     async def run() -> None:
@@ -4229,7 +4231,10 @@ def test_sessions_are_closed_and_refused_as_on_main_except_for_another_key(
                 elif model:
                     target = model[pick % len(model)]
                     status = await _send(transports, target.session, action, auth, headers, authorization, client_ip)
-                    assert status == (200 if used_by == target.used_by else 403)
+                    # A session opened without a key is checked as on main; one opened with a key knows it.
+                    keyless: Final = target.used_by == target.counted_as
+                    allowed: Final = counted_as == target.counted_as if keyless else used_by == target.used_by
+                    assert status == (200 if allowed else 403)
                     if status == 200:
                         model = tuple(kept for kept in model if kept is not target)
                         model = model if action == "DELETE" else (*model, target)

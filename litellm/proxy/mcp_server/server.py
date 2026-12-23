@@ -19,10 +19,12 @@ from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
+from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, HTTPException
 from pydantic import ConfigDict, TypeAdapter, ValidationError
+from starlette.datastructures import QueryParams
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -576,7 +578,7 @@ if MCP_AVAILABLE:
         AuthContextMiddleware,
         auth_context_var,
     )
-    from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+    from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser, AuthorizationContext
     from mcp.server.auth.provider import AccessToken
     from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
     from mcp.server.lowlevel.server import NotificationOptions
@@ -2873,10 +2875,12 @@ if MCP_AVAILABLE:
             # force-clean another caller's residual tracking entries via a
             # stale DELETE.
             if session_id:
-                expected_owner: Final = _stateful_session_key_holders.get(
-                    session_id, _stateful_session_owners.get(session_id)
+                key_holder: Final = _stateful_session_key_holders.get(session_id)
+                expected_owner: Final = key_holder or _stateful_session_owners.get(session_id)
+                # A session opened without a key is checked as if the request carried none.
+                request_owner = _owner_fingerprint_for(
+                    user_api_key_auth, oauth2_headers, _client_ip, raw_headers if key_holder else None
                 )
-                request_owner = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip, raw_headers)
                 if expected_owner is not None and expected_owner != request_owner:
                     verbose_logger.warning(
                         "Rejecting MCP request: session '%s' owner mismatch.",
@@ -3159,6 +3163,15 @@ if MCP_AVAILABLE:
                 # If we can't send a proper response, re-raise the original error
                 raise e
 
+    def _sse_session_owner(session_id: str) -> str | None:
+        """The owner that opened this SSE session, if it is open."""
+        owners: Final[Mapping[UUID, AuthorizationContext]] = getattr(sse, "_session_owners", {})
+        try:
+            opened_by: Final = owners.get(UUID(hex=session_id))
+        except ValueError:
+            return None
+        return None if opened_by is None else opened_by["client_id"]
+
     async def handle_sse_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through SSE."""
         try:
@@ -3256,7 +3269,15 @@ if MCP_AVAILABLE:
                 client_ip=_sse_client_ip,
             )
 
-            owner: Final = _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _sse_client_ip, raw_headers)
+            caller: Final = (user_api_key_auth, oauth2_headers, _sse_client_ip)
+            keyless: Final = _owner_fingerprint_for(*caller)
+            posted_to: Final = QueryParams(StarletteRequest(scope).url.query).get("session_id", "")
+            # As above: a message to a session opened without a key is checked as if it carried none.
+            owner: Final = (
+                keyless
+                if scope["method"] == "POST" and _sse_session_owner(posted_to) == keyless
+                else _owner_fingerprint_for(*caller, raw_headers)
+            )
             transport_scope: Final[Scope] = {
                 **scope,
                 "user": AuthenticatedUser(AccessToken(token=owner, client_id=owner, scopes=[])),
