@@ -41,6 +41,8 @@ _ADDRESSING: Final = (
 )
 # What a call takes from a named credential that decides where it goes, never a key.
 _FROM_CREDENTIAL: Final = frozenset((*_ADDRESSING, *_REDIRECTS, "prompt_id"))
+# The A2A bridge passes these to completion() itself, so a credential never fills them in.
+_ALWAYS_PASSED: Final = frozenset(("model", "api_base"))
 Credentials: TypeAlias = Mapping[str, Mapping[str, object]]
 _NO_CREDENTIALS: Final[Credentials] = MappingProxyType({})
 _MAPPING: Final = TypeAdapter(Mapping[object, object])
@@ -49,7 +51,7 @@ _ITEMS: Final = TypeAdapter(tuple[object, ...])
 
 def _walk(value: object) -> Iterator[Mapping[object, object] | str]:
     """Every mapping, key and value held anywhere in `value`."""
-    pending: Final = [value]
+    pending: Final = [value]  # mutable-ok: a stack, since params can nest deeper than Python recurses
     while pending:
         item = pending.pop()
         if isinstance(item, Mapping):
@@ -64,7 +66,7 @@ def _walk(value: object) -> Iterator[Mapping[object, object] | str]:
 
 
 def _credential(params: Mapping[object, object], credentials: Credentials) -> Mapping[str, object] | None:
-    """What the credential `params` names sets over them, or None if this replica does not have it."""
+    """What the credential `params` names holds, or None if this replica does not have it."""
     name: Final = params.get("litellm_credential_name")
     if not isinstance(name, str) or not name:
         return {}
@@ -78,11 +80,11 @@ def _credential(params: Mapping[object, object], credentials: Credentials) -> Ma
 class Target:
     """A LiteLLM agent as a call to it would be made."""
 
-    params: Mapping[str, object]  # with its credential applied, as completion() applies it
+    params: Mapping[str, object]  # with what its credential fills in
     card_url: object = None
     readable: bool = True
     credentials: InitVar[Credentials] = _NO_CREDENTIALS
-    redirects: tuple[str, ...] = field(init=False)  # text that may name another place a call goes
+    redirects: str = field(init=False)  # lowercased text that may name another place a call goes
     opaque: bool = field(init=False)  # whether something here cannot be followed
 
     def __post_init__(self, credentials: Credentials) -> None:
@@ -92,8 +94,15 @@ class Target:
         own: Final[Mapping[str, object] | None] = (
             _credential(_MAPPING.validate_python(self.params), known) if provider else {}
         )
-        params: Final = {**self.params, **(own or {})}
-        nodes: Final = tuple(_walk(tuple(params.get(key) for key in _REDIRECTS)))
+        # completion() takes from a credential only the keys a call lacks, even one holding None. The bridge
+        # leaves custom_llm_provider out of what it passes, so a credential's provider wins.
+        passed: Final = _ALWAYS_PASSED | (self.params.keys() - {"custom_llm_provider"})
+        filled: Final = {key: item for key, item in (own or {}).items() if key not in passed}
+        params: Final = {**self.params, **filled}
+        # A `responses/` model reads the credential a second time, after completion() has used up some of these
+        # keys, so what the agent's own value beat here can still be sent. Search it too.
+        again: Final = tuple(own[key] for key in (*_REDIRECTS, "base_url") if own and key in own and key not in filled)
+        nodes: Final = tuple(_walk((*(params.get(key) for key in _REDIRECTS), *again)))
         # A credential named in there is read once, so credentials that name each other end.
         named: Final = tuple(_credential(node, known) for node in nodes if isinstance(node, Mapping))
         held: Final = tuple(tuple(stored.values()) for stored in named if stored)
@@ -106,7 +115,8 @@ class Target:
             or any(isinstance(text, str) and text.startswith(SECRET_REFERENCES) for text in (*addressing, *texts))
         )
         object.__setattr__(self, "params", params)
-        object.__setattr__(self, "redirects", tuple(map(unquote, texts)))
+        # Joined so that each cloud agent searches it once. A newline cannot be part of a name.
+        object.__setattr__(self, "redirects", "\n".join(map(unquote, texts)).lower())
         object.__setattr__(self, "opaque", opaque)
 
     @property
