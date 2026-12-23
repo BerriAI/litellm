@@ -555,6 +555,27 @@ def test_github_copilot_messages_claude_rows_keep_their_anthropic_thinking_capab
     }
 
 
+def _claude_thinking_capabilities(row: Mapping[str, JsonValue]) -> tuple[bool, ...]:
+    nested: Final = row.get("anthropic_chat_model_config")
+    nested_between_tools: Final = isinstance(nested, dict) and nested.get("supports_between_tools_thinking") is True
+    return (*(row.get(key) is True for key in _THINKING_KEYS), nested_between_tools)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_every_sonnet_5_6_row_thinks_like_the_anthropic_row(path: Path) -> None:
+    prices: Final = TypeAdapter(dict[str, dict[str, JsonValue]]).validate_json(path.read_bytes())
+    sonnet_5_6_rows: Final = {
+        key: row
+        for key, row in prices.items()
+        if key.replace(".", "-").removesuffix("@default").endswith("claude-sonnet-5-6") and key != "claude-sonnet-5-6"
+    }
+    assert sonnet_5_6_rows
+    expected: Final = _claude_thinking_capabilities(prices["claude-sonnet-5-6"])
+    assert {key: _claude_thinking_capabilities(row) for key, row in sonnet_5_6_rows.items()} == dict.fromkeys(
+        sonnet_5_6_rows, expected
+    )
+
+
 def find_duplicate_keys(path: Path) -> list[str]:
     duplicates: list[str] = []
 
