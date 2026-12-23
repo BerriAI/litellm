@@ -46,6 +46,7 @@ from litellm.integrations.otel.model.config import (
 from litellm.integrations.otel.model.metadata import (
     LLMCallEvent,
     RequestIdentity,
+    allowlisted_metadata,
     auth_metadata,
     metadata_from_request_data,
     model_from_request_data,
@@ -939,6 +940,8 @@ class OpenTelemetryV2(CustomLogger):
         reads a nested value. A request that turned this logger off, such as with ``no-log``, gets none. A failure
         here is logged and never fails the request.
         """
+        if not self.config.server_span_metadata_keys:
+            return
         try:
             self._stamp_server_span_metadata(as_str_mapping(request_data) or {})
         except Exception:  # noqa: BLE001  # telemetry must not turn a served request into an error
@@ -949,7 +952,7 @@ class OpenTelemetryV2(CustomLogger):
 
         keys: Final = self.config.server_span_metadata_keys
         span: Final = request_root_span()
-        if not keys or span is None or not span.is_recording():
+        if span is None or not span.is_recording():
             return
         logging_obj: Final = data.get("litellm_logging_obj")
         if isinstance(logging_obj, Logging) and not logging_obj.should_run_callback(
@@ -959,12 +962,11 @@ class OpenTelemetryV2(CustomLogger):
         logged: Final = as_str_mapping(data.get(get_metadata_variable_name_from_kwargs(data))) or {}
         scope: Final[Mapping[str, object]] = {"spend_logs_metadata": logged.get("spend_logs_metadata")}
         resolved: Final[Mapping[str, object]] = {key: get_nested_value(scope, key) for key in keys}
+        values: Final = {
+            key: str(value) for key, value in resolved.items() if isinstance(value, (str, bool, int, float))
+        }
         span.set_attributes(
-            {
-                f"{SERVER_SPAN_METADATA_PREFIX}{key}": str(value)
-                for key, value in resolved.items()
-                if isinstance(value, (str, bool, int, float))
-            }
+            {f"{SERVER_SPAN_METADATA_PREFIX}{key}": value for key, value in allowlisted_metadata(values, keys).items()}
         )
 
     def set_phase_attributes(self, attributes: Mapping[str, str | int | float | bool]) -> None:
