@@ -2073,6 +2073,159 @@
   },
   {
    "kind": "chat",
+   "name": "openai_cached_prompt",
+   "row_key": "gpt-4o-mini",
+   "row": {
+    "cache_read_input_token_cost": 7.5e-08,
+    "cache_read_input_token_cost_priority": 1.25e-07,
+    "deprecation_date": "2027-01-14",
+    "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+    "successor_model": "gpt-6-luna",
+    "input_cost_per_token": 1.5e-07,
+    "input_cost_per_token_batches": 7.5e-08,
+    "input_cost_per_token_priority": 2.5e-07,
+    "litellm_provider": "openai",
+    "max_input_tokens": 128000,
+    "max_output_tokens": 16384,
+    "mode": "chat",
+    "output_cost_per_token": 6e-07,
+    "fedramp_uplift_multiplier": 1.1,
+    "output_cost_per_token_batches": 3e-07,
+    "output_cost_per_token_priority": 1e-06,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.025,
+     "search_context_size_low": 0.025,
+     "search_context_size_medium": 0.025
+    },
+    "source": "https://developers.openai.com/api/docs/pricing",
+    "openai_provider_config": {
+     "fedramp_uplift_multiplier": 1.1
+    }
+   },
+   "provider": "openai",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.000243375,
+    "completion": 0.0003402,
+    "total": 0.000583575
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "openai_plain",
+   "row_key": "gpt-5",
+   "row": {
+    "cache_read_input_token_cost": 1.25e-07,
+    "cache_read_input_token_cost_batches": 6.25e-08,
+    "cache_read_input_token_cost_flex": 6.25e-08,
+    "cache_read_input_token_cost_priority": 2.5e-07,
+    "deprecation_date": "2026-12-11",
+    "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
+    "successor_model": "gpt-6.2-sol",
+    "input_cost_per_token": 1.25e-06,
+    "input_cost_per_token_batches": 6.25e-07,
+    "input_cost_per_token_flex": 6.25e-07,
+    "input_cost_per_token_priority": 2.5e-06,
+    "litellm_provider": "openai",
+    "max_input_tokens": 272000,
+    "max_output_tokens": 128000,
+    "mode": "chat",
+    "output_cost_per_token": 1e-05,
+    "fedramp_uplift_multiplier": 1.1,
+    "output_cost_per_token_batches": 5e-06,
+    "output_cost_per_token_flex": 5e-06,
+    "output_cost_per_token_priority": 2e-05,
+    "reasoning_contexts": [
+     "auto",
+     "current_turn"
+    ],
+    "reasoning_modes": [
+     "standard"
+    ],
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.01,
+     "search_context_size_low": 0.01,
+     "search_context_size_medium": 0.01
+    },
+    "source": "https://developers.openai.com/api/docs/pricing",
+    "supported_endpoints": [
+     "/v1/chat/completions",
+     "/v1/batch",
+     "/v1/responses"
+    ],
+    "supported_modalities": [
+     "text",
+     "image"
+    ],
+    "supported_output_modalities": [
+     "text"
+    ],
+    "openai_chat_model_config": {
+     "reasoning_contexts": [
+      "auto",
+      "current_turn"
+     ],
+     "reasoning_modes": [
+      "standard"
+     ]
+    },
+    "openai_provider_config": {
+     "fedramp_uplift_multiplier": 1.1
+    }
+   },
+   "provider": "openai",
+   "usage": {
+    "text": 1234,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.0015425,
+    "completion": 0.0056700000000000006,
+    "total": 0.0072125
+   }
+  },
+  {
+   "kind": "chat",
+   "name": "azure_cached_prompt",
+   "row_key": "azure/gpt-4o-mini",
+   "row": {
+    "successor_model": "azure/gpt-6-luna",
+    "deprecation_date": "2027-04-14",
+    "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/model-retirement-schedule",
+    "cache_read_input_token_cost": 7.5e-08,
+    "input_cost_per_token": 1.5e-07,
+    "input_cost_per_token_batches": 7.5e-08,
+    "litellm_provider": "azure",
+    "max_input_tokens": 128000,
+    "max_output_tokens": 16384,
+    "mode": "chat",
+    "output_cost_per_token": 6e-07,
+    "output_cost_per_token_batches": 3e-07,
+    "search_context_cost_per_query": {
+     "search_context_size_high": 0.014,
+     "search_context_size_low": 0.014,
+     "search_context_size_medium": 0.014
+    },
+    "source": "https://azure.microsoft.com/en-us/pricing/details/cognitive-services/openai-service/"
+   },
+   "provider": "azure",
+   "usage": {
+    "text": 1234,
+    "cache_read": 777,
+    "output_text": 567
+   },
+   "expected": {
+    "prompt": 0.000243375,
+    "completion": 0.0003402,
+    "total": 0.000583575
+   }
+  },
+  {
+   "kind": "chat",
    "name": "xai_reasoning_inside_completion",
    "row_key": "xai/grok-4.5",
    "row": {

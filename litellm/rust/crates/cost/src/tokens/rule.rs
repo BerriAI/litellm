@@ -35,6 +35,8 @@ pub(super) enum Rule {
     AzureAi,
     /// A provider whose calculator is `generic_cost_per_token` on the row and nothing else
     Generic,
+    /// `chat/providers/openai.py`: the generic token math with the call's data residency
+    OpenAi,
     /// `chat/providers/xai.py` token math: the completion details are dropped, so reasoning and every output
     /// modality bill at the output text price
     Xai,
@@ -97,6 +99,18 @@ impl Rule {
             Provider::Other(name) if !web_search && GENERIC_PROVIDERS.contains(&name.as_str()) => {
                 Ok(Self::Generic)
             }
+            Provider::Other(name) if name == "openai" && !web_search => Ok(Self::OpenAi),
+            Provider::Other(name)
+                if name == "azure"
+                    && !web_search
+                    && !is_model_router(model)
+                    && !query
+                        .requested_model
+                        .as_deref()
+                        .is_some_and(is_model_router) =>
+            {
+                Ok(Self::Generic)
+            }
             Provider::Other(name)
                 if name == "xai" && !web_search && query.header.reported.is_none() =>
             {
@@ -121,7 +135,8 @@ impl Rule {
             | Self::Bedrock { .. }
             | Self::Vertex
             | Self::AzureAi
-            | Self::Generic => usage.clone(),
+            | Self::Generic
+            | Self::OpenAi => usage.clone(),
         }
     }
 
@@ -162,6 +177,11 @@ impl Rule {
                 ..base
             }),
             Self::Bedrock { geo: false } | Self::AzureAi | Self::Generic | Self::Xai => Some(base),
+            Self::OpenAi => Some(CallContext {
+                residency: basis.residency(),
+                fedramp_endpoint: basis.fedramp(),
+                ..base
+            }),
             Self::Vertex => Some(CallContext {
                 non_global_endpoint: basis.non_global_endpoint(),
                 ..base
@@ -181,7 +201,7 @@ impl Rule {
                 .map(|rate| rate.unit_price)
         };
         match self {
-            Self::Generic | Self::Xai => Err(Kind::Tokens),
+            Self::Generic | Self::OpenAi | Self::Xai => Err(Kind::Tokens),
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
                 Ok(rate(size).map_or(Usd::ZERO, |rate| rate * Quantity::Count(used.requests)))
@@ -371,7 +391,11 @@ mod tests {
     #[case::web_search_is_priced_elsewhere("deepseek", search(1, None), Err(Kind::Tokens))]
     #[case::xai("xai", TokenUsage::default(), Ok(Rule::Xai))]
     #[case::xai_web_search_is_priced_elsewhere("xai", search(1, None), Err(Kind::Tokens))]
-    #[case::a_provider_with_its_own_rules("openai", TokenUsage::default(), Err(Kind::Tokens))]
+    #[case::openai("openai", TokenUsage::default(), Ok(Rule::OpenAi))]
+    #[case::openai_web_search_is_priced_elsewhere("openai", search(1, None), Err(Kind::Tokens))]
+    #[case::azure("azure", TokenUsage::default(), Ok(Rule::Generic))]
+    #[case::azure_web_search_is_priced_elsewhere("azure", search(1, None), Err(Kind::Tokens))]
+    #[case::a_provider_with_its_own_rules("gemini", TokenUsage::default(), Err(Kind::Tokens))]
     fn a_provider_priced_by_the_row_alone(
         #[case] provider: &str,
         #[case] usage: TokenUsage,
