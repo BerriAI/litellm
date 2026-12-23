@@ -127,6 +127,7 @@ class ElevenLabsRealtimeBackend:
         self._closed: bool = False
         self._opening: bool = False
         self._failure: Close | None = None
+        self._channels: int = 1
 
     async def __aenter__(self) -> Self:
         return self
@@ -158,13 +159,14 @@ class ElevenLabsRealtimeBackend:
                 encoded: Final = chunk.audio_base_64
                 audio_bytes: Final = len(encoded) // 4 * 3 - (len(encoded) - len(encoded.rstrip("=")))
                 if chunk.sample_rate > 0:
-                    self._on_audio_sent(audio_bytes / (chunk.sample_rate * 2))
+                    self._on_audio_sent(audio_bytes / (chunk.sample_rate * 2 * self._channels))
             return
         if self._closed or self._failure is not None:
             raise self._closure()
         if self._opening:
             raise RuntimeError("the ElevenLabs realtime session is already being configured")
         configure: Final = _parse_configure(message)
+        self._channels = configure.channels
         self._opening = True
         try:
             opened: Final = await self._connect(f"{self._url}?{configure.query}", self._headers)

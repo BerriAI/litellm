@@ -38,7 +38,12 @@ from litellm.llms.elevenlabs.realtime.transformation import (
     session_config_or_raise,
     session_created_event,
 )
-from litellm.types.llms.elevenlabs import ElevenLabsErrorType, ElevenLabsRealtimeConfigure, ElevenLabsRealtimeOptions
+from litellm.types.llms.elevenlabs import (
+    ElevenLabsErrorType,
+    ElevenLabsProviderEvent,
+    ElevenLabsRealtimeConfigure,
+    ElevenLabsRealtimeOptions,
+)
 from litellm.types.realtime import RealtimeResponseTransformInput
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
@@ -54,9 +59,15 @@ def _session_update(
     model: str = SCRIBE_REALTIME_MODEL,
     audio_type: str = "audio/pcm",
     channels: int | None = None,
+    use_multi_channel: bool = False,
+    commit_strategy: str | None = None,
 ) -> str:
     audio_format: Final = {"type": audio_type, "rate": rate} | ({} if channels is None else {"channels": channels})
-    transcription: Final = {"model": model} | ({} if language is None else {"language": language})
+    transcription: Final = (
+        {"model": model}
+        | ({} if language is None else {"language": language})
+        | ({} if commit_strategy is None else {"commit_strategy": commit_strategy})
+    )
     return json.dumps(
         {
             "type": "session.update",
@@ -65,6 +76,7 @@ def _session_update(
                 "audio": {
                     "input": {
                         "format": audio_format,
+                        **({"use_multi_channel": True, "num_channels": channels} if use_multi_channel else {}),
                         "turn_detection": None if turn_detection is None else {"type": turn_detection},
                         "transcription": transcription,
                     }
@@ -115,7 +127,7 @@ def test_query_pins_the_scribe_realtime_model(model: str):
     assert _query(_config(_session_update(model=model)))["model_id"] == [SCRIBE_REALTIME_MODEL]
 
 
-def test_beta_pcm16_session_uses_the_default_rate_and_vad():
+def test_beta_pcm16_session_uses_the_default_rate_and_manual_commit():
     beta: Final = json.dumps(
         {
             "type": "session.update",
@@ -125,7 +137,7 @@ def test_beta_pcm16_session_uses_the_default_rate_and_vad():
     query: Final = _query(_config(beta))
 
     assert query["audio_format"] == ["pcm_24000"]
-    assert query["commit_strategy"] == ["vad"]
+    assert query["commit_strategy"] == ["manual"]
 
 
 @pytest.mark.parametrize(("source", "expected"), [("en", "en"), ("EN-us", "en"), ("pt_BR", "pt"), ("fil", "fil")])
@@ -156,7 +168,6 @@ def test_a_session_update_naming_a_proxy_alias_is_refused_with_the_model_to_send
     ("update", "message"),
     [
         (_session_update(audio_type="audio/pcmu"), "audio/pcm"),
-        (_session_update(channels=2), "mono"),
         (_session_update(rate=11_025), "8000, 16000"),
         (_session_update(model="gpt-4o-transcribe"), "cannot be changed"),
         (json.dumps({"type": "session.update", "session": {"type": "conversation"}}), "transcription sessions only"),
@@ -194,6 +205,71 @@ def test_options_are_appended_to_the_query():
     assert query["min_speech_duration_ms"] == ["100"]
     assert query["min_silence_duration_ms"] == ["250"]
     assert query["enable_logging"] == ["false"]
+
+
+def test_scribe_live_options_map_to_query_parameters():
+    options: Final = ElevenLabsRealtimeOptions(
+        end_of_turn_threshold=0.8,
+        eager_end_of_turn_threshold=0.7,
+        use_multi_channel=True,
+        num_channels=2,
+        include_timestamps=True,
+        include_language_detection=True,
+        multilang_mode=True,
+        diarize=True,
+        transcript_edit="normalize punctuation",
+        keepalive_interval_ms=1_000,
+    )
+    query: Final = _query(
+        _config(_session_update(channels=2, use_multi_channel=True, commit_strategy="turn_prediction"), options)
+    )
+
+    assert query["commit_strategy"] == ["turn_prediction"]
+    assert query["end_of_turn_threshold"] == ["0.8"]
+    assert query["eager_end_of_turn_threshold"] == ["0.7"]
+    assert query["use_multi_channel"] == ["true"]
+    assert query["num_channels"] == ["2"]
+    assert query["include_timestamps"] == ["true"]
+    assert query["include_language_detection"] == ["true"]
+    assert query["multilang_mode"] == ["true"]
+    assert query["diarize"] == ["true"]
+    assert query["transcript_edit"] == ["normalize punctuation"]
+    assert query["keepalive_interval_ms"] == ["1000"]
+    entity_query: Final = _query(
+        _config(
+            _session_update(),
+            ElevenLabsRealtimeOptions(
+                entity_detection=("phone_number", "email_address"),
+                entity_redaction=("phone_number",),
+                entity_redaction_mode="redacted",
+            ),
+        )
+    )
+    assert entity_query["entity_detection"] == ["phone_number", "email_address"]
+    assert entity_query["entity_redaction"] == ["phone_number"]
+    assert entity_query["entity_redaction_mode"] == ["redacted"]
+
+
+def test_session_options_override_deployment_defaults():
+    defaults: Final = ElevenLabsRealtimeOptions(keyterms=("default",), no_verbatim=True)
+    update: Final = json.dumps(
+        {
+            "type": "session.update",
+            "session": {
+                "type": "transcription",
+                "audio": {
+                    "input": {
+                        "transcription": {"model": SCRIBE_REALTIME_MODEL, "keyterms": ["session"]},
+                    }
+                },
+            },
+        }
+    )
+
+    query: Final = _query(_config(update, defaults))
+
+    assert query["keyterms"] == ["session"]
+    assert query["no_verbatim"] == ["true"]
 
 
 def test_unset_options_are_not_sent():
@@ -556,7 +632,13 @@ def test_live_chinese_partials_with_provisional_trailing_punctuation_stream_only
     )
     committed: Final = "今天天气很好，我们一起去公园散步吧，下午我们再回来喝茶。"
 
-    assert _streamed_deltas(partials, committed) == ("今天天气", "很好", "，我们一起去公园", "散步吧", "，下午我们再回来喝茶。")
+    assert _streamed_deltas(partials, committed) == (
+        "今天天气",
+        "很好",
+        "，我们一起去公园",
+        "散步吧",
+        "，下午我们再回来喝茶。",
+    )
 
 
 @pytest.mark.parametrize(
@@ -577,9 +659,35 @@ def test_a_repeated_or_growing_partial_never_emits_its_unconfirmed_last_characte
     assert _streamed_deltas(partials, committed) == expected
 
 
-def test_warnings_and_unknown_messages_are_not_forwarded():
-    assert _events(ElevenLabsEventTransformer(), _frame("warning", warning="slow down")) == []
-    assert parse_server_message(_frame("committed_transcript_with_timestamps", text="x")) is None
+def test_unstable_partials_are_opted_in_as_elevenlabs_extension_events():
+    options: Final = ElevenLabsRealtimeOptions(include_unstable_partials=True)
+    transformer: Final = ElevenLabsEventTransformer(new_item_id=_item_ids())
+    session: Final = default_session_config(options, SCRIBE_REALTIME_MODEL)
+    message: Final = parse_server_message(_frame("partial_transcript", text="Hello"))
+    assert message is not None
+
+    events: Final = transformer.transform(message, session)
+
+    assert events[0]["type"] == "elevenlabs.event"
+    assert events[0]["event_type"] == "partial_transcript"
+    assert events[0]["data"] == {"text": "Hello"}
+    assert all(event["type"] != "conversation.item.input_audio_transcription.delta" for event in events)
+
+
+def test_warnings_and_unknown_messages_are_forwarded_as_provider_events():
+    transformer: Final = ElevenLabsEventTransformer()
+    warning: Final = _events(transformer, _frame("warning", warning="slow down"))
+    timestamped: Final = parse_server_message(_frame("committed_transcript_with_timestamps", text="x"))
+    assert timestamped is not None
+    extended: Final = transformer.transform(
+        timestamped, default_session_config(ElevenLabsRealtimeOptions(), SCRIBE_REALTIME_MODEL)
+    )
+
+    assert warning[0]["type"] == "elevenlabs.event"
+    assert warning[0]["event_type"] == "warning"
+    assert isinstance(timestamped, ElevenLabsProviderEvent)
+    assert timestamped.message_type == "committed_transcript_with_timestamps"
+    assert json.loads(json.dumps(extended[0]))["event_type"] == "committed_transcript_with_timestamps"
     assert parse_server_message(json.dumps({"message_type": ["not", "a", "string"]})) is None
 
 
@@ -593,6 +701,7 @@ def test_malformed_server_messages_raise_the_protocol_error(payload: str | bytes
 
 def test_bytes_payloads_are_decoded():
     assert parse_server_message(_frame("partial_transcript", text="hi").encode()) is not None
+
 
 EMPTY_TRANSFORM_INPUT: Final[RealtimeResponseTransformInput] = {
     "session_configuration_request": None,
@@ -616,15 +725,19 @@ def _configured(update: str | None = None) -> ElevenLabsRealtimeConfig:
 
 
 def _response(config: ElevenLabsRealtimeConfig, payload: str) -> list[dict[str, object]]:
-    response: Final = config.transform_realtime_response(payload, SCRIBE_REALTIME_MODEL, MagicMock(), EMPTY_TRANSFORM_INPUT)
+    response: Final = config.transform_realtime_response(
+        payload, SCRIBE_REALTIME_MODEL, MagicMock(), EMPTY_TRANSFORM_INPUT
+    )
     events: Final = response["response"]
     assert isinstance(events, list)
     return [dict(event) for event in events]
 
 
-def test_session_update_becomes_one_configure_message_and_later_updates_are_ignored():
+def test_session_update_becomes_one_configure_message_and_later_updates_are_rejected():
     config: Final = ElevenLabsRealtimeConfig(options=ElevenLabsRealtimeOptions(keyterms=("keyword",)))
-    sent: Final = config.transform_realtime_request(_session_update(rate=16_000, turn_detection=None), SCRIBE_REALTIME_MODEL)
+    sent: Final = config.transform_realtime_request(
+        _session_update(rate=16_000, turn_detection=None), SCRIBE_REALTIME_MODEL
+    )
 
     assert len(sent) == 1
     assert isinstance(sent[0], str)
@@ -634,7 +747,31 @@ def test_session_update_becomes_one_configure_message_and_later_updates_are_igno
     assert query["audio_format"] == ["pcm_16000"]
     assert query["commit_strategy"] == ["manual"]
     assert query["keyterms"] == ["keyword"]
-    assert config.transform_realtime_request(_session_update(rate=48_000), SCRIBE_REALTIME_MODEL) == ()
+    with pytest.raises(ElevenLabsProtocolError, match=r"session\.update was not applied"):
+        config.transform_realtime_request(_session_update(rate=48_000), SCRIBE_REALTIME_MODEL)
+
+
+def test_upstream_session_started_acknowledges_the_effective_session_update():
+    config: Final = ElevenLabsRealtimeConfig()
+    config.transform_session_created_event(SCRIBE_REALTIME_MODEL, "trace")
+    config.transform_realtime_request(_session_update(rate=16_000), SCRIBE_REALTIME_MODEL)
+
+    events: Final = _response(config, _frame("session_started", session_id="upstream"))
+
+    assert events[0]["type"] == "session.updated"
+    session: Final = events[0]["session"]
+    assert session["audio"]["input"]["format"]["rate"] == 16_000
+
+
+def test_a_later_session_update_is_rejected_by_the_realtime_session_contract():
+    config: Final = ElevenLabsRealtimeConfig()
+    assert config.setup_session_update_rejection(SCRIBE_REALTIME_MODEL, {}, setup_sent=False) is None
+    config.transform_realtime_request(_session_update(), SCRIBE_REALTIME_MODEL)
+    rejection: Final = config.setup_session_update_rejection(SCRIBE_REALTIME_MODEL, {}, setup_sent=True)
+
+    assert rejection is not None
+    assert rejection.code == "session_update_not_applied"
+    assert "already sent its configuration" in rejection.message
 
 
 def test_audio_before_session_update_is_rejected():
@@ -645,7 +782,9 @@ def test_audio_before_session_update_is_rejected():
 def test_append_becomes_input_audio_chunks_that_reassemble_the_audio():
     config: Final = _configured(_session_update(rate=16_000))
     audio: Final = bytes(range(256)) * ((MAX_AUDIO_CHUNK_BYTES // 256) + 1)
-    chunks: Final = [json.loads(sent) for sent in config.transform_realtime_request(_append(audio), SCRIBE_REALTIME_MODEL)]
+    chunks: Final = [
+        json.loads(sent) for sent in config.transform_realtime_request(_append(audio), SCRIBE_REALTIME_MODEL)
+    ]
 
     assert len(chunks) == 2
     assert all(chunk["message_type"] == "input_audio_chunk" for chunk in chunks)
@@ -654,8 +793,79 @@ def test_append_becomes_input_audio_chunks_that_reassemble_the_audio():
     assert b"".join(base64.b64decode(chunk["audio_base_64"]) for chunk in chunks) == audio
 
 
+def test_stereo_session_sends_channel_options_and_tracks_audio_duration_per_channel():
+    update: Final = _session_update(channels=2)
+    config: Final = _configured(update)
+    audio: Final = b"\x00\x00" * (48_000 * 2)
+    chunks: Final = [
+        json.loads(message) for message in config.transform_realtime_request(_append(audio), SCRIBE_REALTIME_MODEL)
+    ]
+
+    assert sum(len(base64.b64decode(chunk["audio_base_64"])) for chunk in chunks) == 48_000 * 4
+    assert config._config is not None
+    assert config._config.bytes_per_second == 24_000 * 4
+    assert config._config.usage_multiplier == 1
+
+
+def test_update_keyterms_is_forwarded_to_the_provider():
+    config: Final = _configured()
+    request: Final = json.dumps({"type": "update_keyterms", "keyterms": ["weather", "Paris"]})
+
+    sent: Final = config.transform_realtime_request(request, SCRIBE_REALTIME_MODEL)
+
+    assert [json.loads(message) for message in sent] == [
+        {"message_type": "update_keyterms", "keyterms": ["weather", "Paris"]}
+    ]
+    assert config.transcription_addon_pricing_models() == ()
+    assert config.transcription_addon_usage() == ()
+
+
+def test_update_keyterms_rejects_non_string_values():
+    config: Final = _configured()
+
+    with pytest.raises(ElevenLabsProtocolError, match="requires a list of strings"):
+        config.transform_realtime_request(
+            json.dumps({"type": "update_keyterms", "keyterms": ["weather", 7]}), SCRIBE_REALTIME_MODEL
+        )
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_dynamic_keyterm_usage_is_metered_only_after_provider_acknowledgement(acknowledged: bool):
+    upstream: Final = MagicMock(spec=RealtimeBackend)
+    upstream.send = AsyncMock()
+    config, backend = await _billing_session(24_000, upstream)
+    update: Final = config.transform_realtime_request(
+        json.dumps({"type": "update_keyterms", "keyterms": ["weather"]}), SCRIBE_REALTIME_MODEL
+    )
+    await backend.send(update[0])
+    event_type: Final = "keyterms_updated" if acknowledged else "keyterms_update_rejected"
+    _response(config, _frame(event_type, keyterm_count=1))
+    await _send_audio(config, backend, b"\x00\x00" * 24_000)
+    usage: Final = config.transcription_addon_usage()
+
+    assert usage == ((("elevenlabs/scribe_v2_realtime/keyterms", 1.0),) if acknowledged else ())
+    await backend.close()
+
+
+def test_transcript_edit_addon_uses_ten_seconds_per_commit_minimum():
+    transformer: Final = ElevenLabsEventTransformer()
+    config: Final = ElevenLabsRealtimeConfig(
+        options=ElevenLabsRealtimeOptions(transcript_edit="normalize numbers"),
+        transformer=transformer,
+    )
+    config.transform_realtime_request(_session_update(), SCRIBE_REALTIME_MODEL)
+    transformer.record_audio(2.0)
+    _response(config, _frame("committed_transcript", text="There are 5."))
+    transformer.record_audio(12.0)
+    _response(config, _frame("committed_transcript", text="It costs 5 dollars."))
+
+    assert config.transcription_addon_usage() == (("elevenlabs/scribe_v2_realtime/transcript_edit", 22.0),)
+
+
 def test_response_create_has_no_elevenlabs_equivalent_and_is_dropped():
-    assert _configured().transform_realtime_request(json.dumps({"type": "response.create"}), SCRIBE_REALTIME_MODEL) == ()
+    assert (
+        _configured().transform_realtime_request(json.dumps({"type": "response.create"}), SCRIBE_REALTIME_MODEL) == ()
+    )
 
 
 def test_clear_without_uncommitted_audio_sends_nothing_and_keeps_the_next_turn():
@@ -670,30 +880,37 @@ def test_clear_without_uncommitted_audio_sends_nothing_and_keeps_the_next_turn()
 
 
 @pytest.mark.parametrize("model", [SCRIBE_REALTIME_MODEL, "scribe_v3_live"])
-@pytest.mark.parametrize(("options", "addon_count"), [(ElevenLabsRealtimeOptions(keyterms=("LiteLLM",)), 1), (NO_OPTIONS, 0)])
-def test_keyterms_add_a_priced_addon_model_to_the_session(options: ElevenLabsRealtimeOptions, addon_count: int, model: str):
-    config: Final = ElevenLabsRealtimeConfig(options=options)
+def test_keyterms_addon_rate_exists_for_the_supported_realtime_model(model: str):
+    config: Final = ElevenLabsRealtimeConfig(options=ElevenLabsRealtimeOptions(keyterms=("LiteLLM",)))
     config.transform_realtime_request(_session_update(model=model), model)
-    addons: Final = config.transcription_addon_pricing_models()
+    addon_model: Final = f"elevenlabs/{config._config.model}/keyterms"
 
     assert config.get_complete_url(None, f"elevenlabs/{model}") == DEFAULT_ELEVENLABS_REALTIME_URL
-    assert len(addons) == addon_count
-    assert all((litellm.get_model_info(addon)["input_cost_per_second"] or 0) > 0 for addon in addons)
+    assert (litellm.get_model_info(addon_model)["input_cost_per_second"] or 0) > 0
 
 
-async def _billing_session(rate: int, upstream: RealtimeBackend) -> tuple[ElevenLabsRealtimeConfig, RealtimeBackend]:
+async def _billing_session(
+    rate: int,
+    upstream: RealtimeBackend,
+    *,
+    channels: int | None = None,
+    use_multi_channel: bool = False,
+) -> tuple[ElevenLabsRealtimeConfig, RealtimeBackend]:
     async def connect(url: str, headers: Mapping[str, str]) -> RealtimeBackend:
         return upstream
 
-    def factory(
-        url: str, headers: Mapping[str, str], on_audio_sent: Callable[[float], None]
-    ) -> RealtimeBackend:
+    def factory(url: str, headers: Mapping[str, str], on_audio_sent: Callable[[float], None]) -> RealtimeBackend:
         return ElevenLabsRealtimeBackend(url, headers, connect=connect, on_audio_sent=on_audio_sent)
 
     config: Final = ElevenLabsRealtimeConfig(backend_factory=factory)
     backend: Final = await config.open_backend("wss://h/p", {"xi-api-key": "k"})
     assert backend is not None
-    for message in config.transform_realtime_request(_session_update(rate=rate), SCRIBE_REALTIME_MODEL):
+    update: Final = _session_update(
+        rate=rate,
+        channels=channels,
+        use_multi_channel=use_multi_channel,
+    )
+    for message in config.transform_realtime_request(update, SCRIBE_REALTIME_MODEL):
         await backend.send(message)
     return config, backend
 
@@ -707,6 +924,18 @@ async def _audio_session() -> tuple[ElevenLabsRealtimeConfig, RealtimeBackend]:
     upstream: Final = MagicMock(spec=RealtimeBackend)
     upstream.send = AsyncMock()
     return await _billing_session(24_000, upstream)
+
+
+@pytest.mark.parametrize(("use_multi_channel", "expected_seconds"), [(False, 1.0), (True, 2.0)])
+async def test_stereo_billing_matches_elevenlabs_channel_metering(use_multi_channel: bool, expected_seconds: float):
+    upstream: Final = MagicMock(spec=RealtimeBackend)
+    upstream.send = AsyncMock()
+    config, backend = await _billing_session(24_000, upstream, channels=2, use_multi_channel=use_multi_channel)
+    await _send_audio(config, backend, b"\x00\x00" * (24_000 * 2))
+    completed: Final = _response(config, _frame("committed_transcript", text="Hello."))[-1]
+
+    assert completed["usage"] == {"type": "duration", "seconds": expected_seconds}
+    await backend.close()
 
 
 @pytest.mark.parametrize("event_type", ["input_audio_buffer.commit", "input_audio_buffer.end"])
@@ -1045,7 +1274,9 @@ async def test_open_backend_returns_the_injected_backend_for_the_url_and_headers
         calls.append((url, headers))
         return sentinel
 
-    backend: Final = await ElevenLabsRealtimeConfig(backend_factory=factory).open_backend("wss://h/p", {"xi-api-key": "k"})
+    backend: Final = await ElevenLabsRealtimeConfig(backend_factory=factory).open_backend(
+        "wss://h/p", {"xi-api-key": "k"}
+    )
 
     assert backend is sentinel
     assert calls == [("wss://h/p", {"xi-api-key": "k"})]

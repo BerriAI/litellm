@@ -2543,6 +2543,12 @@ class OpenAIRealtimeInputAudioTranscriptionCompleted(TypedDict):
     usage: NotRequired[ReadOnly[Mapping[str, object]]]
 
 
+class OpenAIRealtimeElevenLabsExtensionEvent(TypedDict):
+    type: ReadOnly[Literal["elevenlabs.event"]]
+    event_type: ReadOnly[str]
+    data: ReadOnly[Mapping[str, object]]
+
+
 class OpenAIRealtimeCachedTokensDetails(TypedDict, total=False):
     text_tokens: ReadOnly[int]
     audio_tokens: ReadOnly[int]
@@ -2618,6 +2624,7 @@ OpenAIRealtimeEvents = (
     | OpenAIRealtimeOutputVideoDelta
     | OpenAIRealtimeInputAudioTranscriptionDelta
     | OpenAIRealtimeInputAudioTranscriptionCompleted
+    | OpenAIRealtimeElevenLabsExtensionEvent
     | OpenAIRealtimeTranscriptionSessionCreated
     | OpenAIRealtimeTranscriptionSessionUpdated
     | OpenAIRealtimeInputAudioBufferCommitted

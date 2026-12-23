@@ -2099,6 +2099,33 @@ def test_realtime_transcription_prices_each_clip_at_the_transcription_model_set_
     assert cost == pytest.approx(5 * first_rate + 5 * second_rate, rel=1e-9)
 
 
+def test_realtime_transcription_prices_addon_usage_separately_from_base_clips(monkeypatch):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+
+    from litellm.cost.realtime.calculator import handle_realtime_transcription_cost_calculation
+
+    base_model = "elevenlabs/scribe_v3_live"
+    edit_addon = f"{base_model}/transcript_edit"
+    base_rate = litellm.model_cost[base_model]["input_cost_per_second"]
+    premium_fraction = litellm.model_cost[edit_addon]["metadata"]["premium_fraction"]
+    assert premium_fraction == 0.3
+    cost = handle_realtime_transcription_cost_calculation(
+        results=[
+            {"type": "session.created", "session": {"model": base_model}},
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 2.0},
+            },
+        ],
+        custom_llm_provider="elevenlabs",
+        litellm_model_name=base_model,
+        addon_usage=((edit_addon, 10.0),),
+    )
+
+    assert cost == pytest.approx((2.0 * base_rate) + (10.0 * base_rate * premium_fraction))
+
+
 def test_get_transcription_model_falls_back_to_session_model(monkeypatch):
     """session.model is used when transcription-specific model fields are absent."""
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")

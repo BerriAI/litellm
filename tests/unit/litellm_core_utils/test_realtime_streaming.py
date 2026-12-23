@@ -20,7 +20,6 @@ from websockets.frames import Close
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
-from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
     REALTIME_GUARDRAIL_EVENT_ID_PREFIX,
@@ -31,32 +30,32 @@ from litellm.constants import (
     REALTIME_SESSION_REFUSAL_KEY,
     REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
-    REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    REALTIME_TRANSCRIPTION_ADDON_USAGE_KEY,
 )
+from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.realtime_streaming import (
     RealTimeStreaming,
     _merge_session_fields,
     client_sent_openai_beta_realtime_header,
 )
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
-from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
 from litellm.llms.elevenlabs.common_utils import ElevenLabsException
 from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
-from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
 from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
-
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
 from litellm.proxy.hooks.parallel_request_limiter_v3 import TagRateLimit
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.types.llms.xai import RealtimeMeteredUsage
 from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, Usage
@@ -1144,7 +1143,9 @@ async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_it
     client_ws.close = AsyncMock()
     client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
     backend_ws: Final = MagicMock()
-    backend_ws.recv = AsyncMock(side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own"))
+    backend_ws.recv = AsyncMock(
+        side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own")
+    )
     backend_ws.send = AsyncMock()
     backend_ws.close = AsyncMock()
     logging_obj: Final = _mock_logging()
@@ -1154,7 +1155,10 @@ async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_it
 
     sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
     assert sent == [
-        {"type": "error", "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"}}
+        {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"},
+        }
     ]
     assert client_ws.close.await_args.kwargs["code"] == 1008
 
@@ -1201,9 +1205,7 @@ async def test_a_blocked_spoken_turn_still_reaches_the_client_and_the_log_when_t
 
     verbose_logger.addHandler(caplog.handler)
     try:
-        await asyncio.wait_for(
-            RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5
-        )
+        await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
     finally:
         verbose_logger.removeHandler(caplog.handler)
 
@@ -3286,14 +3288,23 @@ _AUDIO_COMMIT: Final = json.dumps({"type": "input_audio_buffer.commit"})
 
 def _audio_mime_types_sent_to_backend(backend_ws: MagicMock) -> list[str]:
     frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
-    return [frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})]
+    return [
+        frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})
+    ]
 
 
 @pytest.mark.asyncio
 async def test_default_mode_applies_an_input_rate_declared_after_the_setup_but_before_the_first_audio(monkeypatch):
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
-        [_input_rate_update(16000), _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _input_rate_update(8000), _AUDIO_APPEND, _AUDIO_COMMIT],
+        [
+            _input_rate_update(16000),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+            _input_rate_update(8000),
+            _AUDIO_APPEND,
+            _AUDIO_COMMIT,
+        ],
         model="gemini-live-2.5-flash",
     )
 
@@ -5606,6 +5617,7 @@ async def test_an_elevenlabs_keyterm_session_records_its_priced_addon_for_cost_t
         json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}}),
         "scribe_v2_realtime",
     )
+    provider_config._transformer.record_audio(2.0)
     session: Final = _relay_session(
         _client_ws_that_never_sends(),
         _backend_ws_closing_with(
@@ -5617,10 +5629,50 @@ async def test_an_elevenlabs_keyterm_session_records_its_priced_addon_for_cost_t
 
     await session.run()
 
-    addons: Final = session.logging.model_call_details[REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY]
+    addons: Final = session.logging.model_call_details[REALTIME_TRANSCRIPTION_ADDON_USAGE_KEY]
     assert len(session.logging.logged_sessions) == 1
     assert isinstance(addons, tuple) and len(addons) == 1
-    assert (litellm.get_model_info(addons[0])["input_cost_per_second"] or 0) > 0
+    assert addons == (("elevenlabs/scribe_v2_realtime/keyterms", 2.0),)
+    assert (litellm.get_model_info(addons[0][0])["input_cost_per_second"] or 0) > 0
+
+
+@pytest.mark.asyncio
+async def test_session_updated_releases_audio_buffered_during_deferred_provider_setup():
+    provider_config: Final = ElevenLabsRealtimeConfig()
+    backend_ws: Final = MagicMock(send=AsyncMock(), recv=AsyncMock())
+    session: Final = _relay_session(
+        _client_ws_that_never_sends(),
+        backend_ws,
+        provider_config,
+    )
+    await session.streaming._forward_to_backend(
+        json.dumps({"type": "session.update", "session": {"type": "transcription"}})
+    )
+    buffered_event: Final = json.dumps({"type": "input_audio_buffer.append", "audio": "AAA="})
+    session.streaming._buffer_pending_message_until_setup(buffered_event)
+
+    await session.streaming._relay_transformed_response(
+        {
+            "response": [{"type": "session.updated"}],
+            "current_output_item_id": None,
+            "current_response_id": None,
+            "current_delta_chunks": None,
+            "current_conversation_id": None,
+            "current_item_chunks": None,
+            "current_delta_type": None,
+            "session_configuration_request": None,
+        }
+    )
+
+    assert session.streaming._backend_setup_complete is True
+    assert session.streaming._pending_messages_until_setup == []
+    backend_events: Final = tuple(json.loads(call.args[0]) for call in session.streaming.backend_ws.send.call_args_list)
+    assert tuple(event.get("kind", event.get("message_type", event.get("type"))) for event in backend_events) == (
+        "configure",
+        "input_audio_chunk",
+    )
+    assert session.streaming._backend_setup_complete is True
+    assert session.streaming._pending_messages_until_setup == []
 
 
 @pytest.mark.asyncio

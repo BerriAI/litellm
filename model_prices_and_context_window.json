@@ -86749,6 +86749,16 @@
         "output_cost_per_second": 0.0,
         "source": "https://elevenlabs.io/pricing/api"
     },
+    "elevenlabs/scribe_v2_realtime/transcript_edit": {
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "30% premium applied to at least 10 seconds per committed transcript",
+            "premium_fraction": 0.3
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime"
+    },
     "elevenlabs/scribe_v3_live": {
         "input_cost_per_second": 6.1111e-05,
         "litellm_provider": "elevenlabs",
@@ -86781,6 +86791,16 @@
         "mode": "audio_transcription",
         "output_cost_per_second": 0.0,
         "source": "https://elevenlabs.io/pricing/api"
+    },
+    "elevenlabs/scribe_v3_live/transcript_edit": {
+        "litellm_provider": "elevenlabs",
+        "metadata": {
+            "calculation": "30% premium applied to at least 10 seconds per committed transcript",
+            "premium_fraction": 0.3
+        },
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime"
     },
     "scaleway/glm-5.2": {
         "deprecation_source": "https://www.scaleway.com/en/docs/generative-apis/reference-content/supported-models/",

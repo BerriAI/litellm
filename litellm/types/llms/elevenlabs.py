@@ -1,11 +1,15 @@
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Annotated, Literal, TypeAlias
 
-from pydantic import ConfigDict, Field, StrictBool, StrictStr
+from pydantic import ConfigDict, Field, JsonValue, StrictBool, StrictStr
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
-ElevenLabsCommitStrategy: TypeAlias = Literal["vad", "manual"]
+ElevenLabsCommitStrategy: TypeAlias = Literal["vad", "manual", "turn_prediction"]
+ElevenLabsEntityFilter: TypeAlias = StrictStr | tuple[StrictStr, ...]
+ElevenLabsEntityRedactionMode: TypeAlias = Literal["entity_type", "enumerated_entity_type", "redacted"]
 ElevenLabsErrorType: TypeAlias = Literal[
     "error",
     "auth_error",
@@ -26,15 +30,31 @@ ElevenLabsErrorType: TypeAlias = Literal[
 
 class ElevenLabsRealtimeOptions(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+    commit_strategy: ElevenLabsCommitStrategy | None = None
+    end_of_turn_threshold: float | None = Field(default=None, ge=0.7, le=0.95, allow_inf_nan=False)
+    eager_end_of_turn_threshold: float | None = Field(default=None, ge=0.3, le=0.95, allow_inf_nan=False)
     keyterms: tuple[StrictStr, ...] | None = None
     secondary_languages: tuple[StrictStr, ...] | None = None
+    num_channels: int | None = Field(default=None, ge=1)
+    use_multi_channel: StrictBool | None = None
     no_verbatim: StrictBool | None = None
+    multilang_mode: StrictBool | None = None
+    include_timestamps: StrictBool | None = None
+    include_language_detection: StrictBool | None = None
+    diarize: StrictBool | None = None
+    infer_speaker_names: StrictBool | None = None
+    entity_detection: ElevenLabsEntityFilter | None = None
+    entity_redaction: ElevenLabsEntityFilter | None = None
+    entity_redaction_mode: ElevenLabsEntityRedactionMode | None = None
+    transcript_edit: StrictStr | None = Field(default=None, max_length=2000)
     filter_background_audio: StrictBool | None = None
     vad_threshold: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     vad_silence_threshold_secs: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     min_speech_duration_ms: int | None = Field(default=None, ge=0)
     min_silence_duration_ms: int | None = Field(default=None, ge=0)
+    keepalive_interval_ms: int | None = Field(default=None, ge=500, le=10_000)
     enable_logging: StrictBool | None = None
+    include_unstable_partials: StrictBool | None = None
 
 
 class ElevenLabsRealtimeConfigure(LiteLLMBaseModel):
@@ -42,6 +62,7 @@ class ElevenLabsRealtimeConfigure(LiteLLMBaseModel):
     kind: Literal["configure"] = "configure"
     query: str
     sample_rate: int
+    channels: int = 1
 
 
 class ElevenLabsInputAudioChunk(TypedDict):
@@ -81,6 +102,12 @@ class ElevenLabsErrorMessage(LiteLLMBaseModel):
     error: str
 
 
+@dataclass(frozen=True, slots=True)
+class ElevenLabsProviderEvent:
+    message_type: str
+    data: Mapping[str, JsonValue]
+
+
 ElevenLabsServerMessageUnion: TypeAlias = (
     ElevenLabsSessionStarted
     | ElevenLabsPartialTranscript
@@ -89,3 +116,4 @@ ElevenLabsServerMessageUnion: TypeAlias = (
     | ElevenLabsErrorMessage
 )
 ElevenLabsServerMessage: TypeAlias = Annotated[ElevenLabsServerMessageUnion, Field(discriminator="message_type")]
+ElevenLabsParsedServerMessage: TypeAlias = ElevenLabsServerMessageUnion | ElevenLabsProviderEvent
