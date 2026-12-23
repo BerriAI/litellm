@@ -805,9 +805,6 @@ class GenericGuardrailAPI(CustomGuardrail):
                 sent_tool_calls=_SENT_TOOL_CALLS.validate_python(guardrail_request_body.get("tool_calls")),
                 guardrail_response=guardrail_response,
             )
-            if token_map is not None:
-                token_maps.keep(self.guardrail_name, token_map)
-            return return_inputs
 
         except GuardrailRaisedException:
             raise
@@ -823,6 +820,10 @@ class GenericGuardrailAPI(CustomGuardrail):
             return self._handle_guardrail_request_error(e, inputs, input_type, logging_obj)
         except Exception as e:
             return self._handle_guardrail_request_error(e, inputs, input_type, logging_obj, is_unreachable=False)
+
+        if token_map is not None:
+            token_maps.keep(self.guardrail_name, token_map)
+        return return_inputs
 
     def supports_token_map(self) -> bool:
         return True
