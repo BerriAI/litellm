@@ -1,6 +1,6 @@
 [project]
 name = "litellm"
-version = "1.115.0"
+version = "1.115.1"
 description = "Library to easily interface with LLM API providers"
 readme = "README.md"
 requires-python = ">=3.10, <3.16"
@@ -365,7 +365,7 @@ include = [
     { path = "litellm/rust/rust-toolchain.toml", format = "sdist" },
     { path = "litellm/rust/.cargo/config.toml", format = "sdist" },
     "litellm/integrations/prometheus_helpers/grafana_dashboards/**",
-    "litellm/proxy/_experimental/out/**",
+    "litellm/proxy/_experimental/out/**/*",
     "litellm/router_strategy/complexity_router/artifacts/*.json",
     "litellm/router_strategy/complexity_router/fuse_presets.json",
     "litellm/proxy/model_insights_tasks.json",
@@ -460,7 +460,7 @@ litellm-enterprise = { workspace = true }
 members = ["litellm/enterprise", "litellm/proxy-extras", "litellm/packaging/litellm-proxy"]
 
 [tool.commitizen]
-version = "1.115.0"
+version = "1.115.1"
 version_files = [
     "pyproject.toml:^version",
     "litellm/packaging/litellm-proxy/pyproject.toml:^version",

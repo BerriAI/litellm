@@ -424,6 +424,18 @@ def _is_single_content(contents: object) -> bool:
     return isinstance(contents, dict)
 
 
+class GoogleGenAISSEStream(AsyncIterator[bytes]):
+    def __init__(self, byte_stream: AsyncIterator[bytes], bridged: Mapping[str, object]) -> None:
+        self._byte_stream: Final = byte_stream
+        self._hidden_params: Final[dict[str, object]] = dict(bridged)  # mutable-ok: the proxy tags it
+
+    async def __anext__(self) -> bytes:
+        return await self._byte_stream.__anext__()
+
+    async def aclose(self) -> None:
+        await aclose_if_supported(self._byte_stream)
+
+
 class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
     """
     Wrapper for streaming Google GenAI generate_content responses.
