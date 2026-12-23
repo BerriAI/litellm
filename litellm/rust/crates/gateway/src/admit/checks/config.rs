@@ -354,7 +354,7 @@ fn general(
         additional_fields,
         database_url: _,
     } = &config.general_settings;
-    // `false` reads as unset: the gateway settles what it serves from deliveries either way.
+    // `false` reads as unset: the gateway applies what it serves itself either way.
     let ledger_written_off = use_spend_logs_ledger
         .as_ref()
         .is_some_and(|written| written.valid() == Some(&false));

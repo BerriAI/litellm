@@ -1,8 +1,8 @@
-# Ledger accounting
+# Writing spend logs with their charges
 
-- Ledger is the default accounting mode. Each request writes one spend log row, and balances and the daily tables are derived from those rows later.
-- `use_spend_logs_ledger` in config.yaml picks the mode for the Python proxy's own requests: only `true` puts them on the ledger. A request the Rust gateway serves is on the ledger whatever the flag says.
-- Legacy accounting stays in Python and will not be ported to Rust. A config that asks for it is served by Python.
-- This module queues ledger rows and delivers them to Postgres. It hands a failed write back to its caller, which parks it in Redis when the Redis transaction buffer is on.
-- Row formats are built elsewhere. This module only delivers them.
-- What it writes must match what the Python host writes in ledger mode.
+- Each request writes one spend log row and one charge, in one Postgres transaction
+- `Charges::Applied` is what the Rust gateway uses unless `use_spend_logs_ledger` is `true`. The charge is added to the balances, the daily tables, and the budget windows in the transaction that writes the row, and no `LiteLLM_SpendLogDelivery` row is stored. A request whose log was already stored is not charged again, so a replayed pass charges a logged request once
+- `Charges::Delivered` is the spend logs ledger, which `use_spend_logs_ledger: true` asks for. The charge is stored as a pending delivery, and the Python accounting worker applies it later. The Python proxy's own writer uses it too
+- This module queues rows and delivers them to Postgres. It hands a failed write back to its caller. Only a failed ledger pass may be parked in Redis, since a Python pod can write a delivery and cannot apply a charge the gateway holds
+- Row formats and the projection of a charge are built in `spend-log-row`. The statements that apply a charge are in `repositories`. This module only delivers them
+- What it writes must match what the Python host writes: the delivery in ledger mode, and the same rows `apply_deliveries` in `litellm/accounting/application.py` writes otherwise

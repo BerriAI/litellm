@@ -1,14 +1,14 @@
 # spend-log-writer
 
-This crate carries queued requests and writes them to the ledger. It decides no column, key, or count
+This crate carries queued requests and writes them to Postgres with their charges. It decides no column, key, or count
 
 - `entry` holds one queued request (`QueuedSpendLog`): its row and its ledger charge
 - `queue` bounds the queue by bytes
-- `ledger` writes rows and pending deliveries to Postgres, with batching, poison-row isolation, retries, and requeue
+- `ledger` writes rows to Postgres with their charges, with batching, poison-row isolation, retries, and requeue. `Charges` says what becomes of a charge. `Applied` writes it to the spend tables in the transaction that writes the row, and `Delivered` stores it as a pending delivery for the Python accounting worker
 
 Rules
 
 - Formats come from `spend-log-row`. Do not add a row or payload type here, and do not read a row's metadata to derive one
-- The ledger is the only accounting this crate serves. Legacy accounting stays in the Python proxy, so there is no legacy charge, mode enum, or second delivery path here
+- A charge is projected by `spend-log-row` and applied by `repositories`. This crate only picks between the two `Charges` its host asked for, so there is no balance, daily row, or SQL here
 - Delivery to Redis is not here. Parking a failed write in the transaction buffer belongs to `redis-store` and to the host that wires the callback
 - Whoever flushes decides when. This crate exposes one pass (`flush`) and a wake callback

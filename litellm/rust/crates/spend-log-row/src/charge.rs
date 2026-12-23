@@ -470,12 +470,7 @@ fn entity_contributions(
             }
         }
     }
-    let scopes: [(
-        Option<&str>,
-        &'static str,
-        ChargedTable,
-        &[(ChargedTable, &'static str, Option<&str>)],
-    ); 2] = [
+    let scopes: [Scope<'_>; 2] = [
         (
             string(entities, "app_id"),
             "app_id",
@@ -1120,6 +1115,17 @@ pub fn totals(contributions: impl IntoIterator<Item = Contribution>) -> Vec<Cont
         })
         .collect()
 }
+
+/// A customer's table under an app or an app group, the column naming the customer, and its id.
+type Association<'a> = (ChargedTable, &'static str, Option<&'a str>);
+
+/// An app or app group id, its column, its table, and the customer tables charged under it.
+type Scope<'a> = (
+    Option<&'a str>,
+    &'static str,
+    ChargedTable,
+    &'a [Association<'a>],
+);
 
 #[cfg(test)]
 mod tests {

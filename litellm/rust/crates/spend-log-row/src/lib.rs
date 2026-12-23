@@ -1,5 +1,5 @@
-//! The `LiteLLM_SpendLogs` row, and the accounting payload the spend logs ledger stores with it,
-//! built in Rust for the proxy's ledger path.
+//! The `LiteLLM_SpendLogs` row, the accounting payload stored or applied with it, and the rows
+//! that payload is charged to, built in Rust for the gateway and the proxy's ledger path.
 //!
 //! The Python glue (`litellm/proxy/spend_tracking/rust_spend_log_rows.py`) turns the logging
 //! kwargs and response into one JSON input document, bounded with `safe_json_structure` and

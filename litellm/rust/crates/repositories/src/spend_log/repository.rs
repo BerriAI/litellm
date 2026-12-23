@@ -1,14 +1,18 @@
 //! The spend log repository: the spend a key, team or user logged since a window start, read when a budget window
 //! counter is cold and the maintained `LiteLLM_BudgetWindowSpend` row cannot answer
 //!
-//! It also writes the logs: one ledger commit records each request's accounting delivery in
-//! `LiteLLM_SpendLogDelivery` and its request log in `LiteLLM_SpendLogs`, so a replayed flush
-//! can neither charge a request twice nor lose its log.
+//! It also writes the logs. A request the gateway charges itself commits its request log and
+//! its charge together (`insert_with_charges`): the logs go in first, and only a request whose
+//! log was new, or that keeps no log, is charged, so a replayed flush charges a logged request
+//! once and stores no `LiteLLM_SpendLogDelivery` row.
 //!
-//! The policy mirrors `SpendLogsRepository.insert_with_deliveries`: logs with no charge go in
-//! on their own; deliveries go in first with `ON CONFLICT DO NOTHING`, a batch or video job
-//! that a pre-ledger cost row already charged loses its delivery again, and only the logs whose
-//! delivery this commit accepted are written, all inside one transaction with its own deadline.
+//! On the spend logs ledger one commit records each request's accounting delivery in
+//! `LiteLLM_SpendLogDelivery` and its request log in `LiteLLM_SpendLogs`, so a replayed flush
+//! can neither charge a request twice nor lose its log. That policy mirrors
+//! `SpendLogsRepository.insert_with_deliveries`: logs with no charge go in on their own;
+//! deliveries go in first with `ON CONFLICT DO NOTHING`, a batch or video job that a pre-ledger
+//! cost row already charged loses its delivery again, and only the logs whose delivery this
+//! commit accepted are written, all inside one transaction with its own deadline.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -51,7 +55,7 @@ pub enum SpendLogOwner {
 
 /// Reads `LiteLLM_SpendLogs`.
 ///
-/// Also writes request logs and their ledger deliveries on the writer.
+/// Also writes request logs with their charges or their ledger deliveries on the writer.
 pub struct SpendLogRepository {
     database: Database,
 }
