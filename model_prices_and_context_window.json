@@ -107778,7 +107778,7 @@
         "max_output_tokens": 393216,
         "input_cost_per_token": 2e-07,
         "output_cost_per_token": 8e-07,
-        "cache_read_input_token_cost": 2e-08,
+        "cache_read_input_token_cost": 6e-09,
         "supports_system_messages": true,
         "supports_vision": true,
         "supports_reasoning": true,
@@ -107919,6 +107919,36 @@
         "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/deepseek-v4-pro"
     },
+    "empiriolabs/ernie-5-5-flash-preview": {
+        "litellm_provider": "empiriolabs",
+        "mode": "chat",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 1048576,
+        "input_cost_per_token": 2.1e-07,
+        "output_cost_per_token": 8.475e-07,
+        "cache_read_input_token_cost": 2.1e-08,
+        "supports_system_messages": true,
+        "supports_reasoning": true,
+        "supports_prompt_caching": true,
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "source": "https://empiriolabs.ai/models/ernie-5-5-flash-preview"
+    },
+    "empiriolabs/ernie-light-dt-1-0": {
+        "litellm_provider": "empiriolabs",
+        "mode": "chat",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "input_cost_per_token": 8.475e-07,
+        "output_cost_per_token": 2.955e-06,
+        "cache_read_input_token_cost": 8.475e-08,
+        "supports_system_messages": true,
+        "supports_reasoning": true,
+        "supports_prompt_caching": true,
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "source": "https://empiriolabs.ai/models/ernie-light-dt-1-0"
+    },
     "empiriolabs/fugu-max": {
         "litellm_provider": "empiriolabs",
         "mode": "chat",
@@ -107940,6 +107970,28 @@
         "supports_function_calling": true,
         "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/fugu-max"
+    },
+    "empiriolabs/fugu-max-v2-0": {
+        "litellm_provider": "empiriolabs",
+        "mode": "chat",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 131072,
+        "input_cost_per_token": 1e-06,
+        "output_cost_per_token": 4.5e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "supports_system_messages": true,
+        "supports_vision": true,
+        "supports_reasoning": true,
+        "supports_web_search": true,
+        "search_context_cost_per_query": {
+            "search_context_size_low": 0.007,
+            "search_context_size_medium": 0.007,
+            "search_context_size_high": 0.007
+        },
+        "supports_prompt_caching": true,
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "source": "https://empiriolabs.ai/models/fugu-max-v2-0"
     },
     "empiriolabs/fugu-ultra-v1-0": {
         "litellm_provider": "empiriolabs",
@@ -108527,16 +108579,27 @@
         "supports_vision": true,
         "supports_reasoning": true,
         "supports_web_search": true,
-        "search_context_cost_per_query": {
-            "search_context_size_low": 0.00825,
-            "search_context_size_medium": 0.00825,
-            "search_context_size_high": 0.00825
-        },
         "supports_prompt_caching": true,
         "supports_function_calling": true,
         "supports_response_schema": true,
         "supports_audio_input": true,
         "source": "https://empiriolabs.ai/models/muse-ember-1-1"
+    },
+    "empiriolabs/muse-glimmer-1-5-30b": {
+        "litellm_provider": "empiriolabs",
+        "mode": "chat",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "input_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 6e-07,
+        "cache_read_input_token_cost": 1.2e-08,
+        "supports_system_messages": true,
+        "supports_vision": true,
+        "supports_reasoning": true,
+        "supports_prompt_caching": true,
+        "supports_function_calling": true,
+        "supports_response_schema": true,
+        "source": "https://empiriolabs.ai/models/muse-glimmer-1-5-30b"
     },
     "empiriolabs/muse-glimmer-30b": {
         "litellm_provider": "empiriolabs",
@@ -108667,29 +108730,38 @@
         "litellm_provider": "empiriolabs",
         "mode": "chat",
         "max_output_tokens": 16000,
-        "input_cost_per_token": 1.2e-05,
-        "output_cost_per_token": 6e-05,
+        "input_cost_per_token": 3e-06,
+        "output_cost_per_token": 1.2e-05,
+        "cache_read_input_token_cost": 1.5e-07,
         "supports_system_messages": true,
         "supports_vision": true,
         "supports_reasoning": true,
         "supports_web_search": true,
         "search_context_cost_per_query": {
-            "search_context_size_low": 0.012,
-            "search_context_size_medium": 0.012,
-            "search_context_size_high": 0.012
+            "search_context_size_low": 0.006,
+            "search_context_size_medium": 0.006,
+            "search_context_size_high": 0.006
         },
+        "supports_prompt_caching": true,
         "source": "https://empiriolabs.ai/models/perplexity-advanced-deep-research"
     },
     "empiriolabs/perplexity-deep-research": {
         "litellm_provider": "empiriolabs",
         "mode": "chat",
         "max_input_tokens": 919327,
-        "input_cost_per_token": 4.8e-06,
-        "output_cost_per_token": 1.9e-05,
+        "input_cost_per_token": 3e-06,
+        "output_cost_per_token": 1.2e-05,
+        "cache_read_input_token_cost": 1.5e-07,
         "supports_system_messages": true,
         "supports_vision": true,
         "supports_reasoning": true,
         "supports_web_search": true,
+        "search_context_cost_per_query": {
+            "search_context_size_low": 0.006,
+            "search_context_size_medium": 0.006,
+            "search_context_size_high": 0.006
+        },
+        "supports_prompt_caching": true,
         "source": "https://empiriolabs.ai/models/perplexity-deep-research"
     },
     "empiriolabs/perplexity-pro-search": {
@@ -109617,22 +109689,6 @@
         "supports_response_schema": true,
         "source": "https://empiriolabs.ai/models/step-5"
     },
-    "empiriolabs/step-5-preview": {
-        "litellm_provider": "empiriolabs",
-        "mode": "chat",
-        "max_input_tokens": 1024000,
-        "max_output_tokens": 64000,
-        "input_cost_per_token": 1e-06,
-        "output_cost_per_token": 2.7e-06,
-        "cache_read_input_token_cost": 1e-07,
-        "supports_system_messages": true,
-        "supports_vision": true,
-        "supports_reasoning": true,
-        "supports_prompt_caching": true,
-        "supports_function_calling": true,
-        "supports_response_schema": true,
-        "source": "https://empiriolabs.ai/models/step-5-preview"
-    },
     "empiriolabs/stepaudio-2-5-chat": {
         "litellm_provider": "empiriolabs",
         "mode": "chat",
@@ -109692,6 +109748,25 @@
         "input_cost_per_token": 1.13e-07,
         "supports_embedding_image_input": true,
         "source": "https://empiriolabs.ai/models/tongyi-embedding-vision-plus"
+    },
+    "empiriolabs/unlimited-ocr-2": {
+        "litellm_provider": "empiriolabs",
+        "mode": "chat",
+        "max_output_tokens": 10000000,
+        "input_cost_per_token": 1.5e-07,
+        "output_cost_per_token": 6e-07,
+        "supports_vision": true,
+        "source": "https://empiriolabs.ai/models/unlimited-ocr-2"
+    },
+    "empiriolabs/unlimited-svg": {
+        "litellm_provider": "empiriolabs",
+        "mode": "chat",
+        "max_input_tokens": 32768,
+        "max_output_tokens": 32768,
+        "input_cost_per_token": 3e-07,
+        "output_cost_per_token": 1.2e-06,
+        "supports_vision": true,
+        "source": "https://empiriolabs.ai/models/unlimited-svg"
     },
     "wally/glm-5.3-flash": {
         "cache_read_input_token_cost": 7.6e-08,
