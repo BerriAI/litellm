@@ -127,7 +127,7 @@ class CachingHandlerResponse(LiteLLMBaseModel):
     embedding_uncached_extra_body: SkipValidation[object] = None
 
 
-in_memory_cache_obj: Final = InMemoryCache()
+in_memory_cache_obj: Final = InMemoryCache.for_responses()
 _CACHE_READS: Final = TypeAdapter(tuple[object, ...])
 
 

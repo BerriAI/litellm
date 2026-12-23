@@ -37,8 +37,9 @@ from litellm.integrations.otel.mappers.utils import MessageToolCall, drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
 from litellm.integrations.otel.model.metadata import flatten_metadata
-from litellm.integrations.otel.model.semconv import LiteLLM, Metric
+from litellm.integrations.otel.model.semconv import LiteLLM, Metric, MetricBuckets
 from litellm.integrations.otel.model.utils import as_str
+from litellm.integrations.otel.plumbing.histograms import create_histogram
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
 from litellm.integrations.otel.routing import routed_model_name, routing_decision_attributes
 from litellm.litellm_core_utils.batch_utils import defers_batch_cost
@@ -889,35 +890,47 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         meter: Final = require_attributes(meter_provider, _MeterSource, "get_meter").get_meter(__name__)
 
-        self._operation_duration_histogram = meter.create_histogram(
+        self._operation_duration_histogram = create_histogram(
+            meter,
             name=Metric.OPERATION_DURATION,
             description="GenAI operation duration",
             unit="s",
+            boundaries=MetricBuckets.OPERATION_DURATION,
         )
-        self._token_usage_histogram = meter.create_histogram(
+        self._token_usage_histogram = create_histogram(
+            meter,
             name=Metric.TOKEN_USAGE,
             description="GenAI token usage",
             unit="{token}",
+            boundaries=MetricBuckets.TOKEN_USAGE,
         )
-        self._cost_histogram = meter.create_histogram(
+        self._cost_histogram = create_histogram(
+            meter,
             name=Metric.TOKEN_COST,
             description="GenAI request cost",
             unit="USD",
+            boundaries=MetricBuckets.TOKEN_COST,
         )
-        self._time_to_first_token_histogram = meter.create_histogram(
+        self._time_to_first_token_histogram = create_histogram(
+            meter,
             name=Metric.TIME_TO_FIRST_TOKEN,
             description="Time to first token for streaming requests",
             unit="s",
+            boundaries=MetricBuckets.TIME_TO_FIRST_TOKEN,
         )
-        self._time_per_output_token_histogram = meter.create_histogram(
+        self._time_per_output_token_histogram = create_histogram(
+            meter,
             name=Metric.TIME_PER_OUTPUT_TOKEN,
             description="Average time per output token (generation time / completion tokens)",
             unit="s",
+            boundaries=MetricBuckets.TIME_PER_OUTPUT_TOKEN,
         )
-        self._response_duration_histogram = meter.create_histogram(
+        self._response_duration_histogram = create_histogram(
+            meter,
             name=Metric.RESPONSE_DURATION,
             description="Total LLM API generation time (excludes LiteLLM overhead)",
             unit="s",
+            boundaries=MetricBuckets.RESPONSE_DURATION,
         )
 
     def _init_logs(self, logger_provider: object) -> None:
@@ -2730,7 +2743,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     LangfuseOtelLogger,
                 )
 
-                LangfuseOtelLogger.set_langfuse_otel_attributes(span, kwargs, response_obj)
+                LangfuseOtelLogger.set_langfuse_otel_attributes(
+                    span, kwargs, response_obj, capture_decision_answers=self._capture_in_span()
+                )
                 return
             elif self.callback_name == "weave_otel":
                 from litellm.integrations.weave.weave_otel import (

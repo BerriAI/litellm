@@ -388,6 +388,76 @@
         "modified": "已更改"
       }
     },
+    "discovery": {
+      "title": "已发现",
+      "registered": "已注册",
+      "source": "来源",
+      "all": "所有来源",
+      "status": "状态",
+      "listed": "已列出",
+      "missing": "不再列出",
+      "refresh": "刷新",
+      "sync": "同步",
+      "next": "下一页",
+      "agent": "智能体",
+      "registration": "LiteLLM 注册",
+      "revoked": "无法访问",
+      "loading": "正在加载清单",
+      "empty": "此视图中没有智能体",
+      "scanning": "正在扫描",
+      "queued": "可用时间 {{time}}",
+      "lastSuccess": "上次成功时间 {{time}}",
+      "retry": "提供商允许重试的时间为 {{time}}",
+      "noFreshResults": "暂无最新扫描结果。",
+      "unknown": "未知。请刷新清单以查看注册状态。",
+      "staleInventory": "所有来源的数据均已过期。正在显示上次获取的清单。",
+      "previous": "正在显示{{source}}（{{state}}）的上次查询结果。",
+      "missingCoverage_one": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
+      "missingCoverage_other": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
+      "coverage_one": "最新结果中有 {{count}} 个智能体（{{total}} 个来源中的 {{covered}} 个）",
+      "coverage_other": "最新结果中有 {{count}} 个智能体（{{total}} 个来源中的 {{covered}} 个）",
+      "seen": "观察时间 {{start}} 至 {{end}}",
+      "since": "自 {{time}} 起缺失",
+      "retiredSource": "{{name}}（已停用）",
+      "registeredAs": "已注册为 {{names}}",
+      "versioned": "{{name}}（版本 {{version}}）",
+      "listSeparator": "、",
+      "notRegistered": "没有匹配的注册",
+      "reason": {
+        "lookup_unavailable": "未知。无法查询注册信息",
+        "unresolved_registration": "未知。无法排除以下注册：{{names}}",
+        "stale_source": "未知。来源数据已过期"
+      },
+      "stale": {
+        "stopped": "已停止",
+        "paused": "已暂停",
+        "retired": "已停用",
+        "never_scanned": "等待首次扫描",
+        "failed": "上次扫描失败",
+        "cancelled": "上次扫描已取消",
+        "overdue": "扫描已逾期",
+        "awaiting_resume": "等待恢复后的扫描"
+      },
+      "failure": {
+        "denied": "云提供商拒绝访问",
+        "throttled": "云提供商限制了请求频率",
+        "timeout": "扫描超时",
+        "invalid": "云提供商返回了无效响应",
+        "scope": "响应与配置的账号或项目不匹配",
+        "limit": "扫描超出大小限制",
+        "crash": "扫描意外中止",
+        "internal": "代理无法完成扫描",
+        "transient": "云服务暂时不可用"
+      },
+      "errors": {
+        "invalid_input": "请求无效。请刷新后重新开始。",
+        "scanning_stopped": "扫描已停止。",
+        "source_inactive": "此来源未启用。",
+        "unknown_source": "未知来源。请刷新以查看所有来源。",
+        "inventory_changed": "清单已更改，请刷新。",
+        "unavailable": "发现服务不可用，请刷新重试。"
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "无",
@@ -13804,6 +13874,9 @@
     },
     "serverEdit": {
       "toasts": {
+        "conflict": "你编辑的设置已被其他人更改。请重新打开服务器，查看最新设置后再保存。",
+        "hiddenValue": "{{names}} 的值已隐藏，此次编辑无法保留该值。请重新输入后再保存。",
+        "noChanges": "没有需要保存的更改",
         "browserTokenHeld": "令牌仅保留在当前浏览器会话中，现可加载和配置工具，不会保存到 LiteLLM。",
         "oauthAuthorized": "OAuth 授权成功！请点击“更新 MCP 服务器”以保存凭据。",
         "persistTokenFailed": "MCP 服务器已更新，但未能保存 OAuth 令牌",
@@ -13812,6 +13885,7 @@
         "updateFailed": "更新 MCP 服务器失败",
         "updateFailedWithReason": "更新 MCP 服务器失败：{{reason}}"
       },
+      "authorizeElsewhere": "能看到完整服务器配置的用户可以为其授权。",
       "tools": {
         "incompleteSettings": "请填写完整的 URL、认证和请求头设置以加载工具。",
         "loadFailed": "工具加载失败",
@@ -14517,7 +14591,8 @@
         "cloud": "云服务",
         "system": "系统",
         "finance": "金融",
-        "eCommerce": "电子商务"
+        "eCommerce": "电子商务",
+        "googleWorkspace": "Google 工作区"
       },
       "searchPlaceholder": "搜索服务器…",
       "errors": {
@@ -15237,6 +15312,46 @@
         "callAgain": "再次调用",
         "call": "调用工具"
       }
+    },
+    "catalogInstall": {
+      "adding": "正在安装...",
+      "requestFailed": "无法确认 {{servers}} 的安装结果。请先检查服务器列表和代理日志再重试。",
+      "addedServer": "已安装 {{server}}",
+      "access": {
+        "label": "安装给",
+        "admins": "仅管理员",
+        "everyone": "所有人",
+        "groups": "MCP 访问组",
+        "groupsPlaceholder": "选择或输入 MCP 访问组"
+      },
+      "proxyUrlWarning": "此代理未设置 PROXY_BASE_URL，用户可能需要反复登录，部分供应商会拒绝登录。请将其设置为用户访问的 HTTPS URL。",
+      "changing": "正在更改...",
+      "changed": "已更改 {{server}} 的使用权限",
+      "changeUnconfirmed": "无法确认对 {{server}} 的更改。此列表显示当前的使用权限。"
+    },
+    "catalog": {
+      "ready": "一键安装",
+      "readyDescription": "无需设置。大多数服务器会在用户首次使用时要求其使用自己的账户登录。",
+      "needsSetup": "需要先设置",
+      "needsSetupDescription": "以下服务器需要您先提供一些信息，其他人才能使用。",
+      "add": "安装",
+      "setUp": "设置",
+      "added": "已安装",
+      "needs": {
+        "client": "需要客户端 ID",
+        "url": "需要您的服务器 URL",
+        "keys": "需要密钥或连接信息",
+        "command": "在您的网关上运行命令",
+        "localhost": "仅支持在 localhost 网关上登录"
+      },
+      "addedForEveryone": "已为所有人安装",
+      "addedForAdmins": "已为管理员安装",
+      "addedForGroups_one": "已为 {{count}} 个组安装",
+      "addedForGroups_other": "已为 {{count}} 个组安装",
+      "changeToAdmins": "改为管理员",
+      "changeToEveryone": "改为所有人",
+      "changeToGroups_one": "改为 {{count}} 个组",
+      "changeToGroups_other": "改为 {{count}} 个组"
     }
   },
   "mcpTools": {
@@ -19906,6 +20021,7 @@
       "teamSelectionRequiredDescription": "团队管理员需要先选择自己的团队，再添加模型。",
       "provider": "提供商",
       "providerHint": "例如 OpenAI、Azure OpenAI、Anthropic、Bedrock 等。",
+      "browseProviderPlugins": "在提供商目录中浏览社区插件",
       "required": "必填",
       "noProvidersFound": "未找到提供商",
       "loadingProviders": "正在加载提供商…",

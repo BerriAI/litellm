@@ -63,7 +63,13 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler, ResponsesWsTurnAdmission
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.responses.streaming_iterator import (
+        ManagedResponsesWebSocketHandler,
+        ResponsesWebSocketStreaming,
+        ResponsesWsFrameGuard,
+        ResponsesWsTurnAdmission,
+    )
     from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 
 
@@ -2436,6 +2442,205 @@ class TestWebSocketProjectQuotaEnforcement:
         assert allowed is not None
         quota_callback.enforce_project_io_token_quota_for_frame.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("litellm_metadata", "limited_model"),
+        [
+            ({"model_group": "codex-model"}, "codex-model"),
+            ({"deployment_model_name": "codex-model"}, "codex-model"),
+            ({}, "gpt-6.1-sol"),
+        ],
+        ids=["model_group", "deployment_model_name", "authorized_model"],
+    )
+    async def test_native_handler_refuses_a_frame_over_the_project_itpm_limit_of_its_model_group(
+        self, litellm_metadata: Mapping[str, str], limited_model: str
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_itpm_limit": {limited_model: 100}}, litellm_metadata
+        )
+
+        quota_settlements: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "long " * 400})
+        )
+
+        assert quota_settlements is None
+        error_event: Final = json.loads(websocket.send_text.call_args[0][0])
+        assert (error_event["status"], error_event["error"]["type"]) == (429, "rate_limit_exceeded")
+        assert f"ws-project:{limited_model}" in error_event["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("frame", "refused"),
+        [
+            ({"type": "response.create", "input": "hi", "generate": False}, False),
+            ({"type": "response.create", "response": {"input": "hi", "generate": False}}, False),
+            ({"type": "response.create", "input": "hi"}, True),
+        ],
+        ids=["flat-warmup", "nested-warmup", "generating-turn"],
+    )
+    async def test_a_native_warmup_frame_holds_none_of_the_project_otpm_limit(
+        self, frame: Mapping[str, object], refused: bool
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}
+        )
+
+        quota_settlements: Final = await handler._enforce_or_reject_frame(json.dumps(frame))
+
+        assert (quota_settlements is None) is refused
+        assert websocket.send_text.await_count == (1 if refused else 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_output_tokens", [-200000, 0], ids=["negative", "zero"])
+    async def test_a_frame_without_a_positive_max_output_tokens_holds_what_an_uncapped_frame_holds(
+        self, max_output_tokens: int
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}
+        )
+
+        uncapped: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "hi"})
+        )
+        capped: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "hi", "max_output_tokens": max_output_tokens})
+        )
+
+        assert (uncapped, capped) == (None, None)
+        assert websocket.send_text.await_count == 2
+
+
+def _native_handler_on_a_project_limit(
+    project_metadata: Mapping[str, Mapping[str, int]], litellm_metadata: Mapping[str, str]
+) -> "tuple[ResponsesWebSocketStreaming, MagicMock]":
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.responses.streaming_iterator import ResponsesWebSocketStreaming
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), model_group_resolver=lambda _: None
+    )
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    websocket: Final = MagicMock()
+    websocket.send_text = AsyncMock()
+    handler: Final = ResponsesWebSocketStreaming(
+        websocket=websocket,
+        backend_ws=backend_ws,
+        logging_obj=MagicMock(),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-ws-project-key",
+            project_id="ws-project",
+            project_metadata={name: dict(limits) for name, limits in project_metadata.items()},
+        ),
+        request_data={"litellm_metadata": dict(litellm_metadata)},
+        authorized_model="gpt-6.1-sol",
+        quota_callbacks=[limiter],
+    )
+    return handler, websocket
+
+
+async def _project_session(
+    monkeypatch: pytest.MonkeyPatch,
+    relay: str,
+    project_metadata: Mapping[str, Mapping[str, int]],
+    client: "_ClientSocket",
+    first_message: str,
+    frame_guard: "ResponsesWsFrameGuard | None" = None,
+) -> None:
+    from unittest.mock import patch
+
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    if relay == "native":
+        provider: Final = _ProviderResponsesSocket()
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                "openai/gpt-6.3-astra",
+                project_metadata,
+                client,
+                first_message,
+                responses_ws_frame_guard=frame_guard,
+            )
+        return
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "ws-turn-llm", "custom_handler": _TwoOutputTokenTurns()}]
+    )
+    await ManagedResponsesWebSocketHandler(
+        websocket=client,
+        model="ws-turn-llm/turns",
+        logging_obj=Logging(
+            model="ws-turn-llm/turns",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        user_api_key_dict=_project_key(project_metadata),
+        litellm_metadata={"model_group": "codex-model"},
+        first_message=first_message,
+        quota_callbacks=[_project_limiter()],
+        frame_guard=frame_guard,
+    ).run()
+
+
+async def _routed_project_session(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_model: str,
+    project_metadata: Mapping[str, Mapping[str, int]],
+    client: "_ClientSocket",
+    first_message: str,
+    **connection: object,
+) -> None:
+    import litellm
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    monkeypatch.setattr(litellm, "callbacks", [_project_limiter()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "codex-model",
+                "litellm_params": {"model": provider_model, "api_key": "sk-fake"},
+                "model_info": {"id": "ws-codex-dep"},
+            }
+        ],
+    )
+    await router._aresponses_websocket(
+        model="codex-model",
+        websocket=client,
+        first_message=first_message,
+        user_api_key_dict=_project_key(project_metadata),
+        **connection,
+    )
+
+
+def _project_limiter() -> "_PROXY_MaxParallelRequestsHandler_v3":
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+
+    return _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), model_group_resolver=lambda _: None
+    )
+
+
+def _project_key(project_metadata: Mapping[str, Mapping[str, int]]) -> "UserAPIKeyAuth":
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    return UserAPIKeyAuth(
+        api_key="hashed-ws-project-key",
+        project_id="ws-project",
+        project_metadata={name: dict(limits) for name, limits in project_metadata.items()},
+    )
+
 
 _TURN_USAGE: Final = {"input_tokens": 20, "output_tokens": 15, "total_tokens": 35}
 
@@ -2909,7 +3114,7 @@ def _refund_noting_errors_heard(
 ) -> tuple[AsyncMock, asyncio.Future[int]]:
     errors_heard: Final[asyncio.Future[int]] = asyncio.get_running_loop().create_future()
 
-    def note_errors_heard() -> None:
+    def note_errors_heard(_input_tokens: int, _output_tokens: int) -> None:
         errors_heard.set_result(len(_errors(websocket)))
         if failure is not None:
             raise failure
@@ -3860,6 +4065,103 @@ class TestWebSocketTurnAdmission:
         assert [frame.get("input") for frame in provider.sent] == ["one"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider_model", ["openai/gpt-6.3-astra", "anthropic/claude-sonnet-5-5"])
+    async def test_routed_relay_checks_frames_against_the_project_cap_of_its_model_group(
+        self, monkeypatch: pytest.MonkeyPatch, provider_model: str
+    ) -> None:
+        from unittest.mock import patch
+
+        provider: Final = _ProviderResponsesSocket()
+        client: Final = _ClientSocket()
+
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                provider_model,
+                {"model_itpm_limit": {"codex-model": 100}},
+                client,
+                json.dumps({"type": "response.create", "input": "long " * 400}),
+            )
+
+        assert provider.sent == []
+        assert [(status, error["type"]) for status, error in _errors(client)] == [(429, "rate_limit_exceeded")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("relay", ["native", "managed"])
+    @pytest.mark.parametrize(
+        ("project_metadata", "answered_turns"),
+        [
+            ({"model_otpm_limit": {"codex-model": 1500}}, 4),
+            ({"model_itpm_limit": {"codex-model": 12}}, 3),
+        ],
+        ids=["output-hold-given-back", "reported-input-charged"],
+    )
+    async def test_relay_settles_each_turns_project_hold_to_the_usage_the_provider_reports(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        relay: str,
+        project_metadata: Mapping[str, Mapping[str, int]],
+        answered_turns: int,
+    ) -> None:
+        later_turn: Final = json.dumps({"type": "response.create", "input": "two"})
+        client: Final = _ClientChainingOnEachReply(*(lambda _answer: later_turn,) * 3)
+
+        await _project_session(
+            monkeypatch, relay, project_metadata, client, json.dumps({"type": "response.create", "input": "one"})
+        )
+
+        assert [frame["type"] for frame in client.sent].count("response.completed") == answered_turns
+        assert [(status, error["type"]) for status, error in _errors(client)] == [(429, "rate_limit_exceeded")] * (
+            4 - answered_turns
+        )
+
+    @pytest.mark.asyncio
+    async def test_native_relay_leaves_cached_input_out_of_a_turns_project_input_charge(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        later_turn: Final = json.dumps({"type": "response.create", "input": "two"})
+        client: Final = _ClientChainingOnEachReply(*(lambda _answer: later_turn,) * 3)
+        provider: Final = _ProviderResponsesSocket(lambda: _turn_completed(input_tokens=5, cached_tokens=4))
+
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                "openai/gpt-6.3-astra",
+                {"model_itpm_limit": {"codex-model": 12}},
+                client,
+                json.dumps({"type": "response.create", "input": "one"}),
+            )
+
+        assert [frame["type"] for frame in client.sent].count("response.completed") == 4
+        assert _errors(client) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("relay", ["native", "managed"])
+    async def test_relay_gives_back_the_project_hold_of_a_frame_a_guardrail_blocks(
+        self, monkeypatch: pytest.MonkeyPatch, relay: str
+    ) -> None:
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
+
+        async def block_every_frame(_frame: str) -> GuardedResponsesWsFrame:
+            raise ValueError("blocked by a guardrail")
+
+        five_hundred_token_frame: Final = json.dumps({"type": "response.create", "input": "long " * 400})
+        client: Final = _ClientChainingOnEachReply(lambda _answer: five_hundred_token_frame)
+
+        await _project_session(
+            monkeypatch,
+            relay,
+            {"model_itpm_limit": {"codex-model": 600}},
+            client,
+            five_hundred_token_frame,
+            frame_guard=block_every_frame,
+        )
+
+        assert [status for status, _ in _errors(client)] == [400, 400]
+
+    @pytest.mark.asyncio
     @_LATER_TURN_SHAPES
     async def test_native_relay_refuses_a_later_turn_whose_input_would_pass_the_itpm_limit_like_http(
         self, monkeypatch: pytest.MonkeyPatch, later_turn: str
@@ -4649,7 +4951,7 @@ class TestWebSocketTurnAdmission:
 
         await handler.client_to_backend()
 
-        assert refund.await_count == 1
+        refund.assert_awaited_once_with(0, 0)
         assert errors_heard_before_refund.result() == 1
         assert [json.loads(call.args[0])["input"] for call in backend_ws.send.await_args_list] == ["one", "three"]
         assert [status for status, _ in _errors(websocket)] == [429]
@@ -4707,7 +5009,7 @@ class TestWebSocketTurnAdmission:
 
         await handler.run()
 
-        assert refund.await_count == 1
+        refund.assert_awaited_once_with(0, 0)
         assert errors_heard_before_refund.result() == 1
         assert [status for status, _ in _errors(websocket)] == [429]
 

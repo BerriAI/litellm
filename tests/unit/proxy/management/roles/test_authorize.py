@@ -44,7 +44,12 @@ class FakeDatabase:
 
 
 def _caller(**fields: object) -> UserAPIKeyAuth:
-    return UserAPIKeyAuth(**{"user_id": "someone", "user_role": LitellmUserRoles.INTERNAL_USER, **fields})
+    person: Final = {
+        "user_id": "someone",
+        "user_role": LitellmUserRoles.INTERNAL_USER,
+        "jwt_claims": {"sub": "someone"},
+    }
+    return UserAPIKeyAuth(**{**person, **fields})
 
 
 def _held(
@@ -67,7 +72,10 @@ def _held(
         ([{"role_id": "custom", "permissions": ["guardrail.test"]}], {Permission.GUARDRAIL_TEST}),
         ([{"role_id": "mcp-viewer", "permissions": ["guardrail.test"]}], {Permission.MCP_SERVER_READ}),
         ([{"role_id": "deleted", "permissions": None}], set()),
-        ([{"role_id": "newer", "permissions": ["from.a.newer.release", "guardrail.read"]}], {Permission.GUARDRAIL_READ}),
+        (
+            [{"role_id": "newer", "permissions": ["from.a.newer.release", "guardrail.read"]}],
+            {Permission.GUARDRAIL_READ},
+        ),
     ],
     ids=["no_role", "built_in", "overlapping", "custom", "built_in_row_ignored", "deleted", "unknown_name"],
 )
@@ -80,14 +88,15 @@ def test_what_the_stored_roles_grant(
 @pytest.mark.parametrize(
     "credential, carries_roles",
     [
-        ({"token": "hash"}, True),
-        ({"token": "hash", "team_id": "litellm-dashboard"}, True),
+        ({"token": "hash", "jwt_claims": None}, False),
+        ({"token": "hash", "team_id": "litellm-dashboard", "jwt_claims": None}, True),
         ({"team_id": "team", "jwt_claims": {"sub": "someone"}}, True),
-        ({"token": "hash", "team_id": "team"}, False),
+        ({"token": "hash", "team_id": "team", "jwt_claims": None}, False),
+        ({"token": "hash"}, False),
         ({"token": "hash", "agent_id": "agent"}, False),
         ({"agent_id": "agent", "jwt_claims": {"sub": "someone"}}, False),
     ],
-    ids=["personal", "dashboard", "jwt", "team_key", "agent_key", "agent_token"],
+    ids=["personal_key", "dashboard_login", "jwt", "team_key", "jwt_mapped_to_key", "agent_key", "agent_token"],
 )
 def test_only_a_credential_that_is_the_person_carries_their_roles(
     monkeypatch: pytest.MonkeyPatch, credential: dict[str, object], carries_roles: bool
@@ -101,6 +110,22 @@ def test_an_introspected_token_on_a_team_is_the_person(monkeypatch: pytest.Monke
     caller: Final = _caller(token="hash", team_id="team")
     caller.via_oauth2_introspection = True
     assert _held(monkeypatch, FakeDatabase([VIEWER_ROW]), caller) == {Permission.MCP_SERVER_READ}
+
+
+def test_a_person_an_admin_acts_for_carries_their_roles(monkeypatch: pytest.MonkeyPatch) -> None:
+    caller: Final = _caller(token="admin-key-hash", jwt_claims=None)
+    caller.impersonated_by = "admin"
+    assert _held(monkeypatch, FakeDatabase([VIEWER_ROW]), caller) == {Permission.MCP_SERVER_READ}
+
+
+def test_a_short_lived_dashboard_token_is_a_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "session-salt-for-this-test")
+    person: Final = LiteLLM_UserTable(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER.value)
+    session: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(
+        ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(person)
+    )
+    assert session is not None
+    assert _held(monkeypatch, FakeDatabase([VIEWER_ROW]), session) == {Permission.MCP_SERVER_READ}
 
 
 def test_a_login_session_attributed_to_a_team_keeps_the_persons_roles(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,7 +205,12 @@ def test_a_route_limited_key_does_not_get_what_would_add_to_a_route_it_can_reach
     assert set(Permission) - held == {
         Permission.MCP_SERVER_READ,
         Permission.MCP_SERVER_HEALTH_RUN,
+        Permission.MCP_SERVER_LIMITS_UPDATE,
+        Permission.MCP_SERVER_METADATA_UPDATE,
         Permission.MCP_SUBMISSION_READ,
+        Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
+        Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
+        Permission.GUARDRAIL_APPROVE,
     }

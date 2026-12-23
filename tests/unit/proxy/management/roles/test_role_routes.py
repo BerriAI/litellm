@@ -13,8 +13,8 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.guardrails import guardrail_endpoints
 from litellm.proxy.management.roles.authorize import may, role_route, widened_by_roles, with_role_permissions
 from litellm.proxy.management.roles.permissions import Permission
-from litellm.proxy.mcp_server.catalog import catalog_operation
 from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
+from litellm.proxy.mcp_server.catalog import catalog_operation
 
 TESTER_ROW: Final = {"role_id": "tester", "permissions": ["guardrail.test"]}
 TEST_ROUTE: Final = "/guardrails/test_custom_code"
@@ -75,7 +75,12 @@ def _request(endpoint: object = _marked, path: str = TEST_ROUTE) -> Request:
 
 
 def _caller(**fields: object) -> UserAPIKeyAuth:
-    return UserAPIKeyAuth(**{"user_id": "someone", "user_role": LitellmUserRoles.INTERNAL_USER, **fields})
+    person: Final = {
+        "user_id": "someone",
+        "user_role": LitellmUserRoles.INTERNAL_USER,
+        "jwt_claims": {"sub": "someone"},
+    }
+    return UserAPIKeyAuth(**{**person, **fields})
 
 
 def _attached(caller: UserAPIKeyAuth, request: Request | None = None) -> UserAPIKeyAuth:
@@ -88,13 +93,20 @@ def _rule(answer: object = "main's answer", failure: Exception | None = None) ->
     return answer
 
 
-def test_the_two_guardrail_test_endpoints_are_the_marked_ones() -> None:
+def test_only_the_guardrail_test_and_read_endpoints_are_marked() -> None:
     marked: Final = {
         name: sorted(permission.value for permission in endpoint.litellm_opened_by.permissions)
         for name, endpoint in vars(guardrail_endpoints).items()
         if hasattr(endpoint, "litellm_opened_by")
     }
-    assert marked == {"apply_guardrail": ["guardrail.test"], "test_custom_code_guardrail": ["guardrail.test"]}
+    assert marked == {
+        "apply_guardrail": ["guardrail.test"],
+        "test_custom_code_guardrail": ["guardrail.test"],
+        "get_guardrail_info": ["guardrail.read"],
+        "get_guardrail_submission": ["guardrail.read"],
+        "list_guardrail_submissions": ["guardrail.read"],
+        "list_guardrails_v2": ["guardrail.read"],
+    }
 
 
 @pytest.mark.parametrize("wrapper", [management_endpoint_wrapper, catalog_operation(lambda: None)])
