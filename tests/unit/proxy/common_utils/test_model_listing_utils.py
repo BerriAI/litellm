@@ -245,7 +245,7 @@ def test_team_public_name_uses_the_same_scope_at_list_and_request():
     assert claude_code_requested_group(shown, router, "team-b") is None
 
 
-def test_a_wildcard_routes_description_is_not_repeated_on_the_names_it_expands_to() -> None:
+def test_a_wildcard_route_keeps_its_description_and_the_names_it_expands_to_do_not_repeat_it() -> None:
     router: Final = Router(
         model_list=[
             {
@@ -263,6 +263,8 @@ def test_a_wildcard_routes_description_is_not_repeated_on_the_names_it_expands_t
 
     assert dict(
         configured_descriptions(
-        (("openai/gpt-5.4-nano", "openai/gpt-5.4-nano"), ("in-house-coder", "in-house-coder")), router, team_id=None
+            (("openai/*", "openai/*"), ("openai/gpt-5.4-nano", "openai/gpt-5.4-nano"), ("in-house-coder", "in-house-coder")),
+            router,
+            team_id=None,
         )
-    ) == {"in-house-coder": "Fast default for code review"}
+    ) == {"openai/*": "Any OpenAI model through the gateway", "in-house-coder": "Fast default for code review"}

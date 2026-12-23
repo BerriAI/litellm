@@ -91,9 +91,12 @@ def _deployment_id(deployment: Mapping[str, object]) -> object:
 def _described_deployments(
     registry: RouterRegistry, lookup_id: str, team_id: str | None, include_all_teams: bool
 ) -> tuple[Mapping[str, object], ...]:
-    wildcard_ids: Final = frozenset(
-        _deployment_id(deployment) for deployment in registry.deployments(lookup_id, source="wildcard") or ()
+    expanded_from: Final = (
+        deployment
+        for deployment in registry.deployments(lookup_id, source="wildcard") or ()
+        if deployment.get("model_name") != lookup_id
     )
+    wildcard_ids: Final = frozenset(_deployment_id(deployment) for deployment in expanded_from)
     routed: Final = tuple(
         deployment
         for deployment in registry.deployments(lookup_id, source="group", team_id=team_id) or ()
