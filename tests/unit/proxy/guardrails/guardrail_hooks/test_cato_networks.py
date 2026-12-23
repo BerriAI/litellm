@@ -2426,17 +2426,15 @@ async def test_post_call_success_hook_redacts_responses_api_custom_tool_call_inp
         }
     )
     call: Final = {"type": "custom_tool_call", "id": "ctc-1", "call_id": "call-1", "name": "exec", "input": "mail Brian"}
-    with patch(
-        "litellm.llms.custom_httpx.http_handler.AsyncHTTPHandler.post",
-        new_callable=AsyncMock,
-        return_value=anonymize_response,
-    ) as mock_post:
-        result: Final = await guard.async_post_call_success_hook(
-            data={"messages": [{"role": "user", "content": "email my doctor"}]},
-            response=_make_responses_api_response([call]),
-            user_api_key_dict=UserAPIKeyAuth(),
-        )
-    assert mock_post.call_args.kwargs["json"]["messages"][-1] == {"role": "assistant", "content": "mail Brian"}
+    guard.async_handler = AsyncMock()
+    guard.async_handler.post.return_value = anonymize_response
+    result: Final = await guard.async_post_call_success_hook(
+        data={"messages": [{"role": "user", "content": "email my doctor"}]},
+        response=_make_responses_api_response([call]),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    posted: Final = guard.async_handler.post.call_args.kwargs["json"]["messages"]
+    assert posted[-1] == {"role": "assistant", "content": "mail Brian"}
     assert result.model_dump()["output"][0]["input"] == "mail [NAME_1]"
 
 
