@@ -1,10 +1,16 @@
-use litellm_python_compat::truthy::json_truthy;
+use litellm_python_compat::{scalar::value_type_name, truthy::json_truthy};
 use litellm_redis_store::rate_limits::Scope;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub const PROJECT_ITPM: &str = "model_per_project_itpm";
 pub const PROJECT_OTPM: &str = "model_per_project_otpm";
+pub const KEY_ITPM: &str = "model_per_key_itpm";
+pub const KEY_OTPM: &str = "model_per_key_otpm";
+pub const TEAM_ITPM: &str = "model_per_team_itpm";
+pub const TEAM_OTPM: &str = "model_per_team_otpm";
+pub const ITPM_KEYS: [&str; 3] = [PROJECT_ITPM, KEY_ITPM, TEAM_ITPM];
+pub const OTPM_KEYS: [&str; 3] = [PROJECT_OTPM, KEY_OTPM, TEAM_OTPM];
 pub const PTU_TEAM: &str = "model_per_team_ptu";
 
 fn int_text(text: &str) -> Option<i64> {
@@ -21,7 +27,7 @@ fn int_text(text: &str) -> Option<i64> {
     trimmed.replace('_', "").parse().ok()
 }
 
-fn truncated(negative: bool, digits: &str, exponent: i64) -> i64 {
+fn truncate_decimal(negative: bool, digits: &str, exponent: i64) -> i64 {
     let whole = if exponent >= 0 {
         let padding = usize::try_from(exponent).unwrap_or(usize::MAX);
         if digits.trim_start_matches('0').len().saturating_add(padding) > 19 {
@@ -57,7 +63,7 @@ fn decimal_int(text: &str) -> Result<i64, (&'static str, String)> {
     };
     let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     let shift = i64::try_from(fraction.len()).unwrap_or(i64::MAX);
-    Ok(truncated(
+    Ok(truncate_decimal(
         negative,
         &format!("{whole}{fraction}"),
         exponent.saturating_sub(shift),
@@ -87,12 +93,12 @@ fn int_value<E: serde::de::Error>(value: Value) -> Result<i64, E> {
         Value::String(text) => {
             int_text(&text).ok_or_else(|| E::custom(format!("{INVALID_INT_LITERAL}'{text}'")))
         }
-        Value::Object(_) if let Some(found) = crate::python::stringified(&value) => {
+        Value::Object(_) if let Some(found) = crate::python::as_stringified(&value) => {
             stringified_int(found.type_name.unwrap_or("object"), found.text)
         }
         other => Err(E::custom(format!(
             "{INT_ARGUMENT}'{}'",
-            crate::python::type_name(&other)
+            value_type_name(&other)
         ))),
     }
 }
@@ -122,27 +128,11 @@ fn truthy_int<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>,
 }
 
 pub(crate) fn python_text(value: &Value) -> Option<String> {
-    if let Some(found) = crate::python::stringified(value) {
-        return Some(found.text.to_owned());
+    match value {
+        Value::Array(_) => None,
+        Value::Object(_) if crate::python::as_stringified(value).is_none() => None,
+        _ => Some(crate::python::python_str(value)),
     }
-    Some(match value {
-        Value::String(text) => text.clone(),
-        Value::Null => "None".to_owned(),
-        Value::Bool(true) => "True".to_owned(),
-        Value::Bool(false) => "False".to_owned(),
-        Value::Number(number) => match number.as_f64() {
-            Some(float)
-                if !number.is_i64()
-                    && !number.is_u64()
-                    && float.fract() == 0.0
-                    && float.abs() < 1e16 =>
-            {
-                format!("{float:.1}")
-            }
-            _ => number.to_string(),
-        },
-        Value::Array(_) | Value::Object(_) => return None,
-    })
 }
 
 fn python_str<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -269,8 +259,16 @@ impl Descriptor {
         self.limits().window_size.unwrap_or(default)
     }
 
-    pub fn is_project_io(&self) -> bool {
-        self.key == PROJECT_ITPM || self.key == PROJECT_OTPM
+    pub fn is_itpm(&self) -> bool {
+        ITPM_KEYS.contains(&self.key.as_str())
+    }
+
+    pub fn is_otpm(&self) -> bool {
+        OTPM_KEYS.contains(&self.key.as_str())
+    }
+
+    pub fn is_io(&self) -> bool {
+        self.is_itpm() || self.is_otpm()
     }
 }
 
@@ -280,6 +278,25 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest]
+    #[case::project_input("model_per_project_itpm", (true, false))]
+    #[case::project_output("model_per_project_otpm", (false, true))]
+    #[case::key_input("model_per_key_itpm", (true, false))]
+    #[case::key_output("model_per_key_otpm", (false, true))]
+    #[case::team_input("model_per_team_itpm", (true, false))]
+    #[case::team_output("model_per_team_otpm", (false, true))]
+    #[case::key_total("model_per_key", (false, false))]
+    #[case::team_ptu("model_per_team_ptu", (false, false))]
+    fn a_descriptor_knows_whether_it_counts_input_or_output_tokens(
+        #[case] key: &str,
+        #[case] expected: (bool, bool),
+    ) {
+        let descriptor: Descriptor =
+            serde_json::from_value(json!({"key": key, "value": "v"})).unwrap();
+        assert_eq!((descriptor.is_itpm(), descriptor.is_otpm()), expected);
+        assert_eq!(descriptor.is_io(), expected.0 || expected.1);
+    }
 
     #[rstest]
     fn a_descriptor_reads_the_python_typed_dict_with_float_and_missing_limits() {

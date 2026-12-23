@@ -9,6 +9,7 @@ import { KeyResponse, Team } from "../key_team_helpers/key_list";
 import { useKeyInfo } from "@/app/(dashboard)/hooks/keys/useKeyInfo";
 import { KeysResponse, useKeys } from "@/app/(dashboard)/hooks/keys/useKeys";
 import useTeams from "@/app/(dashboard)/hooks/useTeams";
+import { fetchTeamMembersByUserId } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { regenerateKeyCall, teamInfoCall } from "../networking";
 
 // Resolve debounced values synchronously so an applied filter lands in the useKeys query within the test tick.
@@ -48,6 +49,8 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", () => ({
   teamKeys: { all: ["teams"] },
+  fetchTeamMembersByUserId: vi.fn(),
+  useTeam: vi.fn(() => ({ data: undefined, isPending: false, isError: false })),
   useAllTeams: vi.fn(() => ({
     data: [{ team_id: "team-1", team_alias: "Test Team" }],
     isLoading: false,
@@ -265,16 +268,23 @@ it("shows the team-member budget for a key without its own budget", async () => 
       team_alias: "Test Team",
       team_member_budget_table: { max_budget: 50, budget_duration: "30d" },
     },
-    team_memberships: [{ user_id: "user-1", litellm_budget_table: null }],
+    team_memberships: [],
   } as never);
+  vi.mocked(fetchTeamMembersByUserId).mockResolvedValue([
+    { user_id: "user-1", spend: 12, litellm_budget_table: null } as never,
+  ]);
   mockUseKeys.mockReturnValue(
     keysResult([{ ...mockKey, team_id: "member-budget-table-team", max_budget: null } as unknown as KeyResponse]),
   );
 
   renderWithProviders(<VirtualKeysTable />);
 
-  expect(await screen.findByText("· $0.00 of $50 (team member)")).toBeInTheDocument();
-  expect(teamInfoCall).toHaveBeenCalledWith("test-token", "member-budget-table-team", { keyLimit: 1 });
+  expect(await screen.findByText("· $12.0000 of $50 (team member)")).toBeInTheDocument();
+  expect(teamInfoCall).toHaveBeenCalledWith("test-token", "member-budget-table-team", {
+    includeMembers: false,
+    keyLimit: 1,
+  });
+  expect(fetchTeamMembersByUserId).toHaveBeenCalledWith("test-token", "member-budget-table-team", ["user-1"]);
 
   await act(async () => {
     await testQueryClient.invalidateQueries({ queryKey: ["teams"] });
@@ -481,24 +491,45 @@ it.each([
   });
 });
 
-it("clicking the key cell deep-links via ?key=", async () => {
+it("clicking a plain key cell opens the key details", async () => {
+  const user = userEvent.setup();
   const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
   renderWithProviders(<VirtualKeysTable />, {
     onUrlUpdate,
     searchParams: { detail_tab: "activity", activity_from: "2026-01-01", activity_to: "2026-01-08" },
   });
 
-  await waitFor(() => {
-    expect(screen.getByText("Test Key Alias")).toBeInTheDocument();
-  });
-
-  fireEvent.click(screen.getByText("Test Key Alias"));
+  const row = await screen.findByRole("row", { name: "Open key Test Key Alias" });
+  await user.click(within(row).getByText("Test Key Alias"));
 
   await waitFor(() => {
     expect(lastKeyParam(onUrlUpdate)).toBe(mockKey.token);
   });
   expect(Object.fromEntries(onUrlUpdate.mock.calls.at(-1)![0].searchParams)).toEqual({ key: mockKey.token });
   expect(lastHistoryMode(onUrlUpdate)).toBe("push");
+  expect(screen.getByText("Back to Keys")).toBeInTheDocument();
+});
+
+it("falls back to the token in the accessible row name when the alias is empty", () => {
+  mockUseKeys.mockReturnValue(keysResult([{ ...mockKey, key_alias: "", key_name: "" }]));
+
+  renderWithProviders(<VirtualKeysTable />);
+
+  expect(screen.getByRole("row", { name: `Open key ${mockKey.token}` })).toBeInTheDocument();
+});
+
+it("opens a focused key row with Enter", async () => {
+  const user = userEvent.setup();
+  const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
+  renderWithProviders(<VirtualKeysTable />, { onUrlUpdate });
+
+  const row = await screen.findByRole("row", { name: "Open key Test Key Alias" });
+  row.focus();
+  expect(row).toHaveFocus();
+  await user.keyboard("{Enter}");
+
+  await waitFor(() => expect(lastKeyParam(onUrlUpdate)).toBe(mockKey.token));
+  expect(screen.getByText("Back to Keys")).toBeInTheDocument();
 });
 
 it("renders KeyInfoView when the URL has ?key= for a key on the current page, without refetching it", async () => {
@@ -568,7 +599,8 @@ it("fetches the key by id when the URL has ?key= for a key not in the loaded pag
 it("shows a loading state while a deep-linked key is being fetched", () => {
   renderWithProviders(<VirtualKeysTable />, { searchParams: { key: "other-key-hash" } });
 
-  expect(screen.getByText("Loading key...")).toBeInTheDocument();
+  expect(screen.getByTestId("key-detail-skeleton")).toHaveAttribute("aria-busy", "true");
+  expect(screen.getByText("Back to Keys")).toBeInTheDocument();
   expect(screen.queryByTestId("pagination-range")).not.toBeInTheDocument();
 });
 
@@ -642,6 +674,18 @@ describe("entity links out of the key rows", () => {
       "/ui/users?user=user-1",
     );
     expect(within(row).getByRole("link", { name: "Test Team" })).toHaveAttribute("href", "/ui/teams?team=team-1");
+  });
+
+  it("does not open key details when the Team link is clicked", async () => {
+    const user = userEvent.setup();
+    const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
+    renderWithProviders(<VirtualKeysTable />, { onUrlUpdate });
+
+    const row = await keyRow();
+    await user.click(within(row).getByRole("link", { name: "Test Team" }));
+
+    expect(onUrlUpdate).not.toHaveBeenCalled();
+    expect(screen.queryByText("Back to Keys")).not.toBeInTheDocument();
   });
 
   it("points the Organization cell at the org's detail page", async () => {

@@ -38,19 +38,24 @@ pub struct Stash {
     pub rate_limit_response: Option<Response>,
     pub parallel_slot: Option<SlotAcquisition>,
     pub reserved_tokens: i64,
+    pub reservation_counts_unpriced_media: bool,
     pub reserved_model: Option<RateLimitedModel>,
     pub reserved_scopes: BTreeSet<(String, String)>,
+    /// The team model scopes that count cache-read prompt tokens against their TPM limit.
+    pub cached_counting_scopes: BTreeSet<(String, String)>,
     pub fallback_models: BTreeSet<String>,
     pub reservation_released: bool,
     pub tpm_limited_tags: BTreeSet<String>,
     pub ptu_ceiling: Option<Ceiling>,
     pub ptu_reserved_tokens: i64,
     pub ptu_windows: Vec<WindowIdentity>,
+    pub reserved_windows: Vec<WindowIdentity>,
     pub itpm: IoReservation,
     pub otpm: IoReservation,
     pub io_reservation_released: bool,
     pub batch_tpd_refunds: Vec<Op>,
     pub batch_enqueued: Option<EnqueuedReservation>,
+    pub settles_at_close: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,11 +107,52 @@ pub struct LimiterState {
     stash: Mutex<Stash>,
     request: Mutex<Option<RequestRedis>>,
     pub(crate) release: tokio::sync::Mutex<()>,
+    lending: Mutex<Lending>,
+}
+
+/// Calls running on this request's parallel slot, and whether the slot's release waits for them.
+#[derive(Default)]
+struct Lending {
+    borrowers: usize,
+    release_deferred: bool,
 }
 
 impl LimiterState {
     pub fn stash(&self) -> MutexGuard<'_, Stash> {
         self.stash.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lending(&self) -> MutexGuard<'_, Lending> {
+        self.lending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts one more call running on this request's slot, when it holds one.
+    pub fn lend_slot(&self) -> bool {
+        let mut lending = self.lending();
+        let held = self.stash().parallel_slot.is_some();
+        if held {
+            lending.borrowers += 1;
+        }
+        held
+    }
+
+    /// Whether the slot stays held because a borrower is still running on it.
+    pub(crate) fn defers_release_to_borrowers(&self) -> bool {
+        let mut lending = self.lending();
+        let deferred = lending.borrowers > 0 && self.stash().parallel_slot.is_some();
+        lending.release_deferred |= deferred;
+        deferred
+    }
+
+    /// Whether the last borrower just left a slot whose release was waiting for it.
+    pub(crate) fn last_borrower_returns_released_slot(&self) -> bool {
+        let mut lending = self.lending();
+        lending.borrowers = lending.borrowers.saturating_sub(1);
+        let due = lending.borrowers == 0 && lending.release_deferred;
+        if due {
+            lending.release_deferred = false;
+        }
+        due
     }
 
     pub fn snapshot(&self) -> Stash {
@@ -122,5 +168,62 @@ impl LimiterState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn state_holding_a_slot() -> LimiterState {
+        let state = LimiterState::default();
+        state.stash().parallel_slot = Some(SlotAcquisition {
+            slot_id: "slot".to_owned(),
+            gauges: Vec::new(),
+        });
+        state
+    }
+
+    #[rstest]
+    #[case::one_borrower(1)]
+    #[case::three_borrowers(3)]
+    fn a_lent_slot_is_released_only_when_its_last_borrower_returns(#[case] borrowers: usize) {
+        let state = state_holding_a_slot();
+        let lent: Vec<bool> = (0..borrowers).map(|_| state.lend_slot()).collect();
+        let deferred = state.defers_release_to_borrowers();
+        let returns: Vec<bool> = (0..borrowers)
+            .map(|_| state.last_borrower_returns_released_slot())
+            .collect();
+
+        let mut last_only = vec![false; borrowers];
+        last_only[borrowers - 1] = true;
+        assert_eq!(
+            (lent, deferred, returns, state.defers_release_to_borrowers()),
+            (vec![true; borrowers], true, last_only, false)
+        );
+    }
+
+    #[test]
+    fn a_borrower_that_returns_before_the_owner_lets_go_leaves_the_release_to_the_owner() {
+        let state = state_holding_a_slot();
+        let lent = state.lend_slot();
+        let due_on_return = state.last_borrower_returns_released_slot();
+
+        assert_eq!(
+            (lent, due_on_return, state.defers_release_to_borrowers()),
+            (true, false, false)
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_slot_lends_nothing() {
+        let state = LimiterState::default();
+
+        assert_eq!(
+            (state.lend_slot(), state.defers_release_to_borrowers()),
+            (false, false)
+        );
     }
 }

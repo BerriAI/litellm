@@ -1,14 +1,26 @@
 import json
 import math
+import re
 from collections.abc import Callable
-from typing import Any, Final
+from typing import Final, Protocol
 
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
+from typing_extensions import Never
 
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.litellm_core_utils.attribute_shapes import require_attributes
 
 UNSERIALIZABLE_OBJECT: Final = "Unserializable Object"
+_SURROGATE: Final = re.compile("[\ud800-\udfff]")
+
+
+class _Orderable(Protocol):
+    def __lt__(self, other: Never, /) -> bool: ...
+
+
+def _orderable(value: object) -> _Orderable:
+    return require_attributes(value, _Orderable, "__lt__")
 
 
 def strip_null_bytes(value: str) -> str:
@@ -83,8 +95,8 @@ def safe_json_structure(
             seen.remove(id(obj))
             return tuple_result
         elif isinstance(obj, set):
-            members: Final[list[Any]] = [_serialize(item, seen, depth + 1, key) for item in obj]
-            present: Final = sorted(member for member in members if member is not None)
+            members: Final = [_serialize(item, seen, depth + 1, key) for item in obj]
+            present: Final = sorted(_orderable(member) for member in members if member is not None)
             set_result: Final = present + [None] * members.count(None)
             seen.remove(id(obj))
             return set_result
@@ -109,11 +121,29 @@ def safe_dumps(
     value_transform: Callable[[str | None, str], str] | None = None,
     *,
     non_finite_as_null: bool = False,
+    ensure_ascii: bool = True,
 ) -> str:
-    """Serialize data to JSON text through safe_json_structure."""
-    return json.dumps(
-        safe_json_structure(data, max_depth, value_transform, non_finite_as_null=non_finite_as_null), default=str
+    """
+    Serialize data to JSON text through safe_json_structure.
+
+    With ensure_ascii=False, non-ASCII text is written as is. Surrogate code points stay
+    escaped because they cannot be encoded as UTF-8.
+    """
+    text: Final = json.dumps(
+        safe_json_structure(data, max_depth, value_transform, non_finite_as_null=non_finite_as_null),
+        default=str,
+        ensure_ascii=ensure_ascii,
     )
+    return text if ensure_ascii else escape_surrogates(text)
+
+
+def escape_surrogates(json_text: str) -> str:
+    """Write surrogate code points in JSON text as \\uXXXX escapes, since they cannot be encoded as UTF-8."""
+    return _SURROGATE.sub(_escape_code_point, json_text)
+
+
+def _escape_code_point(match: re.Match[str]) -> str:
+    return f"\\u{ord(match.group()):04x}"
 
 
 _JSONABLE: Final = TypeAdapter(object)

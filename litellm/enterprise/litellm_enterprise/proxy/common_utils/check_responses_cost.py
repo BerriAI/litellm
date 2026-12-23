@@ -36,6 +36,7 @@ from litellm_enterprise.proxy.common_utils.managed_object_attribution import (
     ManagedObjectCreatorAttribution,
     ManagedObjectRow,
     ResponseCreator,
+    creator_billing_started_at,
 )
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -101,6 +102,8 @@ class BilledBackgroundResponse:
     litellm_params: Mapping[str, object]
     metadata: Mapping[str, object]
     creator_logging: Mapping[str, object]
+    started_at: datetime | None = None
+    background_options: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +171,7 @@ def _billed_logging_obj(billed: BilledBackgroundResponse, creator_logging: Mappi
         messages=[{"role": "user", "content": "<retrieve_response>"}],
         stream=False,
         call_type=_RETRIEVE_RESPONSE_CALL_TYPE,
-        start_time=datetime.now(),
+        start_time=billed.started_at or datetime.now(),
         litellm_call_id=str(uuid.uuid4()),
         function_id=str(uuid.uuid4()),
         dynamic_success_callbacks=list(sync_callbacks),
@@ -194,7 +197,11 @@ async def log_billed_background_response(billed: BilledBackgroundResponse) -> Bi
     logging_obj: Final = _creator_or_proxy_logging_obj(billed)
     logging_obj.update_environment_variables(
         litellm_params={**billed.litellm_params, "metadata": dict(billed.metadata)},
-        optional_params={},
+        optional_params=(
+            {"background": True, "background_options": dict(billed.background_options)}
+            if billed.background_options is not None
+            else {}
+        ),
         custom_llm_provider=billed.custom_llm_provider,
     )
     unpriced: Final = _without_read_price(billed.response)
@@ -203,7 +210,8 @@ async def log_billed_background_response(billed: BilledBackgroundResponse) -> Bi
     GLOBAL_LOGGING_WORKER.ensure_initialized_and_enqueue(
         async_coroutine=logging_obj.async_success_handler(
             result=unpriced, start_time=logging_obj.start_time, end_time=end_time
-        )
+        ),
+        on_discard=logging_obj.release_held_sync_success,
     )
     logging_obj.handle_sync_success_callbacks_for_async_calls(
         result=unpriced, start_time=logging_obj.start_time, end_time=end_time
@@ -238,6 +246,13 @@ def _deployment_metadata(deployment: Deployment) -> Mapping[str, object]:
             "deployment": deployment.litellm_params.model,
         }
     )
+
+
+def _stored_background_options(job: ManagedObjectRow) -> Mapping[str, object] | None:
+    """The `background_options` the create request sent, which the provider never reports back and which pick
+    the completion window the response is billed at."""
+    stored: Final = _STORED_RESPONSE_ADAPTER.validate_python(job.file_object).get("background_options")
+    return _STORED_RESPONSE_ADAPTER.validate_python(stored) if isinstance(stored, dict) else None
 
 
 def _managed_object_table(prisma_client: "PrismaClient") -> "TableActions[ManagedObjectRow]":
@@ -408,6 +423,8 @@ class CheckResponsesCost:
                 }
             ),
             creator_logging=creator_logging_fields(creator, self._proxy_config),
+            started_at=creator_billing_started_at(job),
+            background_options=_stored_background_options(job),
         )
 
     def _requested_model_group(self, target: _PollTarget, team_id: str | None) -> Mapping[str, object]:

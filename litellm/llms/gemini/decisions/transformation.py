@@ -1,9 +1,11 @@
 from collections.abc import Mapping
+from dataclasses import replace
 from itertools import chain
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict, Field
-from typing_extensions import assert_never
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing_extensions import Self, assert_never
 
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
@@ -13,8 +15,10 @@ from litellm.llms.base_llm.decisions.transformation import (
 )
 from litellm.types.decisions import (
     DecisionsBase64Audio,
+    DecisionsBase64Document,
     DecisionsBase64Image,
     DecisionsBase64Video,
+    DecisionsDocument,
     DecisionsIRBoxQuestion,
     DecisionsIRChoiceQuestion,
     DecisionsIRMessages,
@@ -24,8 +28,9 @@ from litellm.types.decisions import (
     DecisionsIRResponse,
     DecisionsIRScoreQuestion,
     DecisionsIRState,
-    OpenAIDecisionContentPart,
+    OpenAIDecisionInputFile,
     OpenAIDecisionInputImage,
+    OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
     OpenAIDecisionInputText,
     UnsupportedDecisionsRequest,
@@ -39,10 +44,22 @@ class _GeminiUsage(BaseModel):
     total_output_tokens: int = Field(default=0, ge=0)
 
 
+class _GeminiPromptFeedback(BaseModel):
+    model_config = ConfigDict(extra="allow", frozen=True)
+    block_reason: str | None = None
+
+
 class _GeminiResponse(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
-    answers: Mapping[str, object]
+    answers: Mapping[str, object] | None = None
+    prompt_feedback: _GeminiPromptFeedback | None = None
     usage: _GeminiUsage | None = None
+
+    @model_validator(mode="after")
+    def _answered_or_blocked(self) -> Self:
+        if self.answers is None and (self.prompt_feedback is None or self.prompt_feedback.block_reason is None):
+            raise ValueError("the response has neither answers nor a prompt_feedback block_reason")
+        return self
 
 
 def _instructions(question: DecisionsIRQuestion, default: str) -> str:
@@ -103,12 +120,32 @@ def _media(
     return {"type": kind, "data": data, "mime_type": header.removeprefix("data:").split(";", 1)[0]}
 
 
-def _part(part: OpenAIDecisionContentPart) -> Mapping[str, object]:
+def _document(document: DecisionsDocument) -> Mapping[str, object]:
+    if isinstance(document, DecisionsBase64Document):
+        return {"type": "document", "data": document.base64, "mime_type": document.content_type}
+    if document.lower().startswith(("http://", "https://")):
+        return {"type": "document", "uri": document, "mime_type": "application/pdf"}
+    header, data = document.split(",", 1)
+    return {"type": "document", "data": data, "mime_type": header.lower().removeprefix("data:").split(";", 1)[0]}
+
+
+def _input_file(part: OpenAIDecisionInputFile) -> Mapping[str, object]:
+    if part.file_url is not None:
+        return {"type": "document", "uri": part.file_url, "mime_type": "application/pdf"}
+    if part.file_data is None:
+        raise ValueError("input_file requires file_data or file_url")
+    header, data = part.file_data.split(",", 1)
+    return {"type": "document", "data": data, "mime_type": header.lower().removeprefix("data:").split(";", 1)[0]}
+
+
+def _part(part: OpenAIDecisionInputText | OpenAIDecisionInputImage | OpenAIDecisionInputFile) -> Mapping[str, object]:
     match part:
         case OpenAIDecisionInputText():
             return {"type": "text", "text": part.text}
         case OpenAIDecisionInputImage():
             return _media(part.image_url, "image")
+        case OpenAIDecisionInputFile():
+            return _input_file(part)
         case _:
             assert_never(part)
 
@@ -116,7 +153,7 @@ def _part(part: OpenAIDecisionContentPart) -> Mapping[str, object]:
 def _message_parts(message: OpenAIDecisionInputMessage) -> tuple[Mapping[str, object], ...]:
     if isinstance(message.content, str):
         return ({"type": "text", "text": message.content},)
-    return tuple(_part(part) for part in message.content)
+    return tuple(_part(part) for part in message.content if not isinstance(part, OpenAIDecisionInputJSON))
 
 
 def _input_parts(input_: DecisionsIRState | DecisionsIRMessages) -> tuple[Mapping[str, object], ...]:
@@ -139,6 +176,9 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
     inlines_remote_images = True
     max_images = 16
     max_total_image_bytes = 20 * 1024 * 1024
+
+    def systemone_config(self) -> BaseDecisionsConfig:
+        return GeminiSystemOneConfig()
 
     def get_default_api_base(self) -> str | None:
         return "https://generativelanguage.googleapis.com"
@@ -180,6 +220,7 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
             return UnsupportedDecisionsRequest("Gemini Decisions does not support box questions")
         parts: Final = (
             _input_parts(request.input)
+            + tuple(_document(document) for document in request.documents)
             + tuple(_media(audio, "audio") for audio in request.audio)
             + tuple(_media(video, "video") for video in request.videos)
         )
@@ -197,7 +238,8 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
         usage: Final = response.usage
         return parse_systemone_response(
             {
-                **response.model_dump(exclude={"usage"}),
+                **response.model_dump(exclude={"usage"}, exclude_unset=True),
+                "answers": response.answers or {},
                 **(
                     {
                         "usage": {
@@ -212,3 +254,17 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
             },
             request,
         )
+
+
+class GeminiSystemOneConfig(GeminiDecisionsConfig):
+    def transform_decisions_response(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        raw_response: httpx.Response,
+        request: DecisionsIRRequest,
+    ) -> DecisionsIRResponse:
+        response: Final = super().transform_decisions_response(model, custom_llm_provider, raw_response, request)
+        if response.model is not None:
+            return response
+        return replace(response, model=f"{custom_llm_provider}/{model}")

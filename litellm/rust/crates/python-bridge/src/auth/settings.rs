@@ -35,6 +35,21 @@ fn role_permissions(general: &Bound<'_, PyAny>) -> PyResult<Option<Box<[RolePerm
         .map(|permissions| Some(permissions.into()))
 }
 
+/// `model_dump` spells every unset field as null, and the core refuses a null trust domain. Python has already refused
+/// one the operator wrote, so any null left here is an issuer that never set the key.
+fn omit_unset_trust_domains(dumped: &Bound<'_, PyAny>) -> PyResult<()> {
+    let Some(issuers) = get(dumped, "issuers")? else {
+        return Ok(());
+    };
+    issuers.try_iter()?.try_for_each(|issuer| {
+        let issuer = issuer?;
+        if get(&issuer, "spiffe_trust_domain")?.is_none() {
+            issuer.call_method1("pop", ("spiffe_trust_domain", issuer.py().None()))?;
+        }
+        Ok(())
+    })
+}
+
 /// The validated `LiteLLM_JWTAuth`. `custom_validate` is a callable only Python can run, so the
 /// core only learns that one is set.
 pub(crate) fn jwt_auth(litellm_jwtauth: &Bound<'_, PyAny>) -> PyResult<JwtAuthSettings> {
@@ -46,6 +61,7 @@ pub(crate) fn jwt_auth(litellm_jwtauth: &Bound<'_, PyAny>) -> PyResult<JwtAuthSe
         PySet::new(py, [PyString::new(py, "custom_validate")])?,
     )?;
     let dumped = litellm_jwtauth.call_method("model_dump", (), Some(&kwargs))?;
+    omit_unset_trust_domains(&dumped)?;
     let custom_validate = litellm_jwtauth.getattr("custom_validate")?;
     Ok(JwtAuthSettings {
         custom_validate: (!custom_validate.is_none())
@@ -94,7 +110,7 @@ fn general_settings(
 #[pyclass(
     frozen,
     name = "RustAuthSettings",
-    module = "litellm.rust_bridge._native"
+    module = "litellm.rust_bridge._rust"
 )]
 pub(crate) struct AuthSettings(pub(crate) Settings);
 
@@ -108,6 +124,8 @@ struct Facts {
     premium: bool,
     #[pyo3(attribute)]
     has_db: bool,
+    #[pyo3(attribute)]
+    db_configured: bool,
     #[pyo3(attribute)]
     ui_login: bool,
     #[pyo3(attribute)]
@@ -130,6 +148,7 @@ impl AuthSettings {
             master_key: facts.master_key.map(MasterKey::new),
             premium: facts.premium,
             has_db: facts.has_db,
+            db_configured: facts.db_configured,
             ui_login: facts.ui_login,
             proxy_budget: facts.proxy_budget,
             metrics_require_auth: facts.metrics_require_auth,

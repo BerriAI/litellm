@@ -398,22 +398,22 @@ async def test_invalidate_clears_every_identity_for_a_server():
 @pytest.mark.asyncio
 async def test_per_user_token_delete_evicts_locally_and_broadcasts_to_peer_workers():
     """Revoking a user's OAuth token must not leave peer workers serving it from their in-memory layer."""
+    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.mcp_server.oauth2_token_cache import MCPPerUserTokenCache
 
-    local_cache = UserApiKeyCache()
+    local_cache = DualCache()
     publish = AsyncMock()
     token_cache = MCPPerUserTokenCache()
     key = token_cache._cache_key("mallory", "srv-oauth")  # pyright: ignore[reportPrivateUsage]  # asserting the broadcast names the stored key
     local_cache.in_memory_cache.set_cache(key, "encrypted-token")
 
     with (
-        patch.object(  # test-quality-ok: the token cache reads the module-level user_api_key_cache singleton; the suite's only seam
-            proxy_server, "user_api_key_cache", local_cache
+        patch.object(  # test-quality-ok: the token cache reads the module-level mcp_state_cache singleton; the suite's only seam
+            proxy_server, "mcp_state_cache", local_cache
         ),
         patch(  # test-quality-ok: the redis publisher is module-level; asserting the broadcast without a redis
-            "litellm.proxy.common_utils.auth_cache_invalidation_pubsub.publish_auth_cache_invalidation",
+            "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
             new=publish,
         ),
     ):
@@ -487,3 +487,49 @@ def test_the_header_and_the_value_agree_on_which_branch_they_took():
     caller = "Bearer caller-token"
     assert asyncio.run(resolve_mcp_auth(server, caller)) == caller
     assert resolved_token_header(server, caller) is None
+
+
+@pytest.mark.asyncio
+async def test_oauth2_token_cache_blocks_ssrf_token_url_without_http_post():
+    from litellm.litellm_core_utils.url_utils import SSRFError
+
+    cache = MCPOAuth2TokenCache()
+    server = _m2m_server(
+        server_id="ssrf-srv",
+        token_url="http://169.254.169.254/latest/meta-data/",
+        client_id="cid",
+        client_secret="sec",
+    )
+    mock_client = AsyncMock()
+    with patch(
+        "litellm.proxy.mcp_server.oauth2_token_cache.get_async_httpx_client",
+        return_value=mock_client,
+    ):
+        with pytest.raises(SSRFError):
+            await cache.async_get_token(server)
+    mock_client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_oauth2_token_cache_disables_redirects_on_token_post():
+    cache = MCPOAuth2TokenCache()
+    server = _m2m_server(
+        server_id="pub-srv",
+        token_url="https://idp.example.com/oauth/token",
+        client_id="cid",
+        client_secret="sec",
+    )
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {"access_token": "tok-123", "expires_in": 300}
+    mock_client = AsyncMock()
+    mock_client.post.return_value = mock_resp
+
+    with patch(
+        "litellm.proxy.mcp_server.oauth2_token_cache.get_async_httpx_client",
+        return_value=mock_client,
+    ):
+        token = await cache.async_get_token(server)
+
+    assert token == "tok-123"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False

@@ -77,6 +77,10 @@ vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useAllProxyModels: vi.fn(),
   useModelAccessGroupNames: vi.fn(() => new Set<string>()),
+  useModelAccessGroupMembers: vi.fn(() => ({
+    data: { membersByGroup: new Map<string, ReadonlySet<string>>(), deployedModelNames: new Set<string>() },
+    isLoading: false,
+  })),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", async (importOriginal) => ({
@@ -127,9 +131,18 @@ vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({
 }));
 
 vi.mock("@/components/team/TeamMemberTab", () => ({
-  default: vi.fn(({ setIsAddMemberModalVisible }) => (
+  default: vi.fn(({ setIsAddMemberModalVisible, setSelectedEditMember, setIsEditMemberModalVisible }) => (
     <div>
       <button onClick={() => setIsAddMemberModalVisible(true)}>Add Member</button>
+      <button
+        type="button"
+        onClick={() => {
+          setSelectedEditMember({ user_id: "dev-example", user_email: "dev@example.com", role: "user" });
+          setIsEditMemberModalVisible(true);
+        }}
+      >
+        Edit dev@example.com
+      </button>
     </div>
   )),
 }));
@@ -140,19 +153,6 @@ vi.mock("@/components/common_components/user_search_modal", () => ({
       <div>
         <button onClick={onCancel}>Cancel</button>
         <button onClick={() => onSubmit({ user_email: "new@test.com", user_id: "new-user", role: "user" })}>
-          Submit
-        </button>
-      </div>
-    ) : null,
-  ),
-}));
-
-vi.mock("@/components/team/EditMembership", () => ({
-  default: vi.fn(({ visible, onCancel, onSubmit }) =>
-    visible ? (
-      <div>
-        <button onClick={onCancel}>Cancel</button>
-        <button onClick={() => onSubmit({ user_email: "edit@test.com", user_id: "edit-user", role: "admin" })}>
           Submit
         </button>
       </div>
@@ -225,7 +225,6 @@ vi.mock("../key_team_helpers/filter_helpers", () => ({
     userIds: [],
   }),
   fetchAllKeyAliases: vi.fn().mockResolvedValue([]),
-  fetchAllOrganizations: vi.fn().mockResolvedValue([]),
 }));
 
 import { useAllProxyModels } from "@/app/(dashboard)/hooks/models/useModels";
@@ -410,9 +409,8 @@ describe("TeamInfoView - member budget reset prompt", () => {
 
     renderWithProviders(<TeamInfoView {...props} />);
     await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-    await user.click(screen.getByText("Team Member Settings"));
+    await user.click(await screen.findByRole("tab", { name: "Member Defaults" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Defaults" }));
     return await screen.findByLabelText("Default Budget (USD)");
   };
 
@@ -432,6 +430,8 @@ describe("TeamInfoView - member budget reset prompt", () => {
 
   it.each([
     ["members", "Members", true],
+    ["member-defaults", "Member Defaults", true],
+    ["member-defaults", "Member Defaults", false],
     ["member-permissions", "Member Permissions", true],
     ["settings", "Settings", true],
     ["settings", "Settings", false],
@@ -492,6 +492,44 @@ describe("TeamInfoView - member budget reset prompt", () => {
     expect(within(keyPanel).getByRole("tab", { name: "Settings" })).toHaveAttribute("aria-selected", "true");
     await user.click(screen.getByRole("button", { name: "Back to Keys" }));
     expect(await screen.findByRole("button", { name: "example-key" })).toBeInTheDocument();
+  });
+
+  it("opens the inherited member's team keys without updating their model scope", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(createMockTeamData() as TeamData);
+    renderWithProviders(<TeamInfoView {...props} />, { searchParams: { detail_tab: "members" } });
+
+    await user.click(await screen.findByRole("button", { name: "Edit dev@example.com" }));
+    await user.click(await screen.findByRole("button", { name: "View member’s keys" }));
+
+    expect(screen.getByRole("tab", { name: "Virtual Keys" })).toHaveAttribute("aria-selected", "true");
+    expect(mockUseKeys).toHaveBeenCalledWith(
+      1,
+      50,
+      expect.objectContaining({ teamID: "123", ownerUserID: "dev-example" }),
+    );
+    expect(networking.teamMemberUpdateCall).not.toHaveBeenCalled();
+  });
+
+  it("offers access-group models alongside the team's own models in a member's Allowed Models", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: ["gpt-4o", "claude-haiku-4-5"],
+        access_group_models: ["claude-haiku-4-5", "gemini-2.5-pro"],
+      }) as TeamData,
+    );
+    renderWithProviders(<TeamInfoView {...props} />, { searchParams: { detail_tab: "members" } });
+
+    await user.click(await screen.findByRole("button", { name: "Edit dev@example.com" }));
+    await user.click(await screen.findByPlaceholderText("Leave empty to inherit all team models"));
+
+    expect(await screen.findByRole("option", { name: "gemini-2.5-pro" })).toBeInTheDocument();
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "gpt-4o",
+      "claude-haiku-4-5",
+      "gemini-2.5-pro",
+    ]);
   });
 
   it("holds the save behind the prompt when the default changes while a member has a custom budget", async () => {
@@ -719,9 +757,8 @@ describe("TeamInfoView - member budget reset prompt", () => {
 
     const { rerender } = renderWithProviders(<TeamInfoView {...props} />);
     await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-    await user.click(screen.getByText("Team Member Settings"));
+    await user.click(await screen.findByRole("tab", { name: "Member Defaults" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Defaults" }));
     const input = await screen.findByLabelText("Default Budget (USD)");
 
     await submitNewDefault(user, input, "20");
@@ -748,9 +785,8 @@ describe("TeamInfoView - member budget reset prompt", () => {
 
     const { rerender } = renderWithProviders(<TeamInfoView {...props} />);
     await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-    await user.click(screen.getByText("Team Member Settings"));
+    await user.click(await screen.findByRole("tab", { name: "Member Defaults" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Defaults" }));
     const input = await screen.findByLabelText("Default Budget (USD)");
 
     await submitNewDefault(user, input, "20");
@@ -805,10 +841,9 @@ describe("TeamInfoView - member budget reset prompt", () => {
 
     renderWithProviders(<TeamInfoView {...props} premiumUser />);
     await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-    await user.click(screen.getByText("Team Member Settings"));
-    await screen.findByPlaceholderText("Max spend ($)");
+    await user.click(await screen.findByRole("tab", { name: "Member Defaults" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Defaults" }));
+    await screen.findByPlaceholderText("Max Budget");
     await user.click(screen.getByRole("button", { name: /save changes/i }));
 
     await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalled());
@@ -833,10 +868,9 @@ describe("TeamInfoView - member budget reset prompt", () => {
 
     renderWithProviders(<TeamInfoView {...props} premiumUser />);
     await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-    await user.click(screen.getByText("Team Member Settings"));
-    fireEvent.change(await screen.findByPlaceholderText("Max spend ($)"), { target: { value: "7" } });
+    await user.click(await screen.findByRole("tab", { name: "Member Defaults" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Defaults" }));
+    fireEvent.change(await screen.findByPlaceholderText("Max Budget"), { target: { value: "7" } });
     await user.click(screen.getByRole("button", { name: /save changes/i }));
 
     await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalled());
@@ -856,9 +890,8 @@ describe("TeamInfoView - member budget reset prompt", () => {
 
     renderWithProviders(<TeamInfoView {...props} userModels={["gpt-4o", "claude-haiku-4-5"]} premiumUser />);
     await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-    await user.click(screen.getByText("Team Member Settings"));
+    await user.click(await screen.findByRole("tab", { name: "Member Defaults" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Defaults" }));
     await user.click(screen.getAllByRole("button", { name: /add model budget/i })[0]);
     await user.click(screen.getByPlaceholderText("Select model"));
 
@@ -871,9 +904,8 @@ describe("TeamInfoView - member budget reset prompt", () => {
 
     renderWithProviders(<TeamInfoView {...props} userModels={["gpt-4o", "claude-haiku-4-5"]} premiumUser />);
     await waitFor(() => expect(screen.queryAllByText("Test Team").length).toBeGreaterThan(0));
-    await user.click(screen.getByRole("tab", { name: "Settings" }));
-    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-    await user.click(screen.getByText("Team Member Settings"));
+    await user.click(await screen.findByRole("tab", { name: "Member Defaults" }));
+    await user.click(await screen.findByRole("button", { name: "Edit Defaults" }));
     await user.click(screen.getAllByRole("button", { name: /add model budget/i })[0]);
     await user.click(screen.getByPlaceholderText("Select model"));
 
@@ -882,7 +914,7 @@ describe("TeamInfoView - member budget reset prompt", () => {
   });
 });
 
-describe("TeamInfoView - model settings", () => {
+describe("TeamInfoView - team settings", () => {
   const props = {
     teamId: "123",
     onUpdate: vi.fn(),
@@ -895,6 +927,39 @@ describe("TeamInfoView - model settings", () => {
 
   beforeEach(() => {
     seedDefaultMocks();
+  });
+
+  it("shows custom team metadata without opening the settings editor", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        caller_edit_access: {
+          kind: "team_admin",
+          editable_fields: ["metadata"],
+          proxy_controlled_metadata_keys: ["internal_setting"],
+        },
+        metadata: {
+          region: "us",
+          review_required: true,
+          tags: ["dev"],
+          require_trace_id: true,
+          internal_setting: "enabled",
+        },
+      }),
+    );
+    renderWithProviders(<TeamInfoView {...props} is_proxy_admin={false} userModels={[]} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+
+    const settings = within(screen.getByRole("tabpanel", { name: "Settings" }));
+    expect(settings.getByRole("heading", { name: "Metadata" })).toBeVisible();
+    expect(settings.getByText("region")).toBeVisible();
+    expect(settings.getByText("us")).toBeVisible();
+    expect(settings.getByText("review_required")).toBeVisible();
+    expect(settings.getByText("true")).toBeVisible();
+    expect(settings.getByText("tags")).toBeVisible();
+    expect(settings.getByText('["dev"]')).toBeVisible();
+    expect(settings.queryByText("require_trace_id")).not.toBeInTheDocument();
+    expect(settings.queryByText("internal_setting")).not.toBeInTheDocument();
   });
 
   it("submits the prompt storage restriction in team metadata", async () => {
@@ -910,6 +975,55 @@ describe("TeamInfoView - model settings", () => {
     expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1]).toEqual(
       expect.objectContaining({ metadata: expect.objectContaining({ store_prompts_in_spend_logs: false }) }),
     );
+  });
+
+  it("displays stored budget_limits in read-only Settings and sends updates or [] when cleared", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: [],
+        budget_limits: [{ budget_duration: "24h", max_budget: 15, reset_at: "2026-12-12T00:00:00Z" }],
+        budget_limits_usage: { "24h": { current_spend: 2.5 } },
+      }),
+    );
+    renderWithProviders(<TeamInfoView {...props} userModels={["gpt-4"]} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+
+    const settings = within(screen.getByRole("tabpanel", { name: "Settings" }));
+    expect(settings.getByText(/Budget Window \(24h\): \$15.*spent \$2\.5/i)).toBeVisible();
+
+    await user.click(settings.getByRole("button", { name: /edit settings/i }));
+    const windowInput = await screen.findByPlaceholderText("Max Budget");
+    expect(windowInput).toHaveValue(15);
+
+    fireEvent.change(windowInput, { target: { value: "40" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1].budget_limits).toStrictEqual([
+      { budget_duration: "24h", max_budget: 40 },
+    ]);
+
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    await user.click(await screen.findByRole("button", { name: "✕" }));
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[1][1].budget_limits).toStrictEqual([]);
+  });
+
+  it("omits budget_limits when stored windows are left untouched", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        models: [],
+        budget_limits: [{ budget_duration: "24h", max_budget: 15, reset_at: "2026-12-12T00:00:00Z" }],
+      }),
+    );
+    renderWithProviders(<TeamInfoView {...props} userModels={["gpt-4"]} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1]).not.toHaveProperty("budget_limits");
   });
 
   afterEach(() => {
@@ -945,6 +1059,27 @@ describe("TeamInfoView - model settings", () => {
     const payload = vi.mocked(networking.teamUpdateCall).mock.calls[0][1];
     expect(payload).toMatchObject({ team_id: "123", max_budget: 100 });
     expect(payload).not.toHaveProperty("models");
+  });
+
+  it("submits a semantic cache threshold in team metadata", async () => {
+    const user = userEvent.setup({ delay: null });
+    mockUseUISettings.mockReturnValue({
+      data: { values: {}, supports_similarity_threshold: true },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useUISettings>);
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(createMockTeamData({ metadata: { region: "us" } }));
+    renderWithProviders(<TeamInfoView {...props} userModels={[]} />);
+
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    fireEvent.change(await screen.findByLabelText("Similarity threshold"), { target: { value: "0" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1].metadata).toMatchObject({
+      region: "us",
+      cache_params: { similarity_threshold: 0 },
+    });
   });
 
   it("discards a cancelled model clear but saves an intentional clear of unrestricted access", async () => {
@@ -1031,8 +1166,10 @@ describe("TeamInfoView - vector stores from access groups", () => {
       />,
     );
 
-    expect(await screen.findByTitle("Granted via access group kb-readers. Full ID: store-a")).toHaveTextContent(
-      "Parks knowledge base (store-a) (access group)",
+    await waitFor(() =>
+      expect(screen.getByTitle("Granted via access group kb-readers. Full ID: store-a")).toHaveTextContent(
+        "Parks knowledge base (store-a) (access group)",
+      ),
     );
     expect(screen.queryByText("No vector stores configured")).not.toBeInTheDocument();
 

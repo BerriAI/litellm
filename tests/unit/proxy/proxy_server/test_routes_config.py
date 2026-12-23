@@ -24,6 +24,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from .conftest import VOLATILE_KEYS, normalize
 
 
@@ -100,6 +101,23 @@ def test_config_update_persists_optional_pre_call_checks(client, auth_as, mock_p
     assert response.status_code == 200
     persisted = json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"])
     assert persisted["optional_pre_call_checks"] == ["prompt_caching"]
+
+
+def test_config_update_persists_request_log_flags(client, auth_as, mock_prisma, monkeypatch):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    config = ps.ProxyConfig()
+    monkeypatch.setattr(config, "add_deployment", AsyncMock())
+    monkeypatch.setattr(ps, "proxy_config", config)
+    flags = {"disable_spend_logs": True, "disable_error_logs": False}
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post("/config/update", json={"general_settings": flags})
+
+    assert response.status_code == 200, response.text
+    assert json.loads(table.upsert.await_args.kwargs["data"]["update"]["param_value"]) == flags
 
 
 def test_config_update_persists_model_group_affinity_config(client, auth_as, mock_prisma, monkeypatch):
@@ -247,7 +265,14 @@ def test_config_update_accepts_a_config_owned_success_callback_the_file_spells_i
     assert persisted["success_callback"] == ["langfuse"]
 
 
-def test_config_update_rejects_assistants_config(client, auth_as, mock_prisma, monkeypatch):
+@pytest.mark.parametrize("payload,field", [
+    ({"router_settings": {"assistants_config": {"enabled": True}}}, "assistants_config"),
+    *[({"general_settings": {"required_customer_headers": value}}, "required_customer_headers")
+      for value in ([], ["X-Tenant-ID"])],
+    *[({"general_settings": {"fail_startup_on_invalid_guardrail": value}}, "fail_startup_on_invalid_guardrail")
+      for value in (True, False)],
+])
+def test_config_update_rejects_assistants_config(client, auth_as, mock_prisma, monkeypatch, payload, field):
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
@@ -257,11 +282,11 @@ def test_config_update_rejects_assistants_config(client, auth_as, mock_prisma, m
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
         response = client.post(
             "/config/update",
-            json={"router_settings": {"assistants_config": {"enabled": True}}},
+            json=payload,
         )
 
     assert response.status_code == 400
-    assert "assistants_config" in response.json()["error"]["message"]
+    assert field in response.text
     table.upsert.assert_not_called()
 
 
@@ -393,6 +418,70 @@ def test_config_field_update_happy_admin(client, auth_as, mock_prisma, monkeypat
     }
 
 
+@pytest.mark.parametrize("flag", ["disable_spend_logs", "disable_error_logs"])
+def test_config_field_update_persists_request_log_flags(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _install_litellm_config(mock_prisma)
+    table.find_first = AsyncMock(return_value=None)
+    table.upsert = AsyncMock(return_value={"param_value": {flag: True}})
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    _seed_settings_store(monkeypatch, {})
+    monkeypatch.setattr(ps, "general_settings", {})
+    monkeypatch.setattr(ps, "disable_spend_logs", False)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post(
+            "/config/field/update",
+            json={"field_name": flag, "field_value": True, "config_type": "general_settings"},
+        )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(table.upsert.await_args.kwargs["data"]["update"]["param_value"]) == {flag: True}
+    assert ps.current_general_settings().get(flag) is True
+    assert ps.disable_spend_logs is (flag == "disable_spend_logs")
+
+
+@pytest.mark.parametrize("saved", [0.3, "0.3"])
+def test_config_field_update_saves_a_safeguards_threshold_the_classifier_then_uses(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    saved: float | str,
+) -> None:
+    from litellm.llms.anthropic.messages.safeguards import read_flag_threshold_setting
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _install_litellm_config(mock_prisma)
+    table.find_first = AsyncMock(return_value=None)
+    table.upsert = AsyncMock(return_value={})
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    _seed_settings_store(monkeypatch, {})
+    monkeypatch.setattr(ps, "general_settings", {})
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.post(
+            "/config/field/update",
+            json={
+                "field_name": "safeguards_classifier_threshold",
+                "field_value": saved,
+                "config_type": "general_settings",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert read_flag_threshold_setting() == 0.3
+
+
 def test_config_field_update_non_admin_rejected(client, auth_as, mock_prisma, monkeypatch):
     """Non-admin cannot update config fields — returns 400 with not-allowed
     detail (handler uses 400 for the auth gate, not 403)."""
@@ -415,25 +504,35 @@ def test_config_field_update_non_admin_rejected(client, auth_as, mock_prisma, mo
     assert "error" in response.json().get("detail", {})
 
 
-def test_config_field_update_invalid_field(client, auth_as, mock_prisma, monkeypatch):
+@pytest.mark.parametrize("field,value,message", [
+    ("not_a_real_field_xyz", 1, "Invalid field"),
+    ("required_customer_headers", ["X-Tenant-ID"], "can only be set in the YAML config file"),
+    (
+        "fail_startup_on_invalid_guardrail",
+        True,
+        "general_settings.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
+    ),
+])
+def test_config_field_update_invalid_field(client, auth_as, mock_prisma, monkeypatch, field, value, message):
     """Unknown field_name is rejected with 400 + 'Invalid field=' detail."""
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
-    _install_litellm_config(mock_prisma)
+    table = _install_litellm_config(mock_prisma)
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
         response = client.post(
             "/config/field/update",
             json={
-                "field_name": "not_a_real_field_xyz",
-                "field_value": 1,
+                "field_name": field,
+                "field_value": value,
                 "config_type": "general_settings",
             },
         )
     assert response.status_code == 400
-    assert "Invalid field" in response.json().get("detail", {}).get("error", "")
+    assert message in response.text
+    table.upsert.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -660,17 +759,27 @@ def test_config_list_redacts_pass_through_secret_for_view_only(client, auth_as, 
 # ---------------------------------------------------------------------------
 
 
-def test_config_list_happy_admin(client, auth_as, mock_prisma, monkeypatch):
+def test_config_list_happy_admin(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Admin gets a non-empty list of ConfigList rows for general_settings
     (one entry per known allowed_arg). Each row has the documented schema."""
+    from pydantic import TypeAdapter
+
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
     table = _install_litellm_config(mock_prisma)
     row = MagicMock()
-    row.param_value = {"max_parallel_requests": 3}
+    db_values: Final = {"max_parallel_requests": 3, "disable_spend_logs": True, "disable_error_logs": True}
+    row.param_value = db_values
     table.find_first = AsyncMock(return_value=row)
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    _seed_settings_store(monkeypatch, db_values)
+    monkeypatch.setattr(ps, "general_settings", ps.proxy_config.settings)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
         response = client.get("/config/list", params={"config_type": "general_settings"})
@@ -690,6 +799,15 @@ def test_config_list_happy_admin(client, auth_as, mock_prisma, monkeypatch):
         "has_field_type": True,
         "has_field_value": True,
         "has_stored_in_db": True,
+    }
+    flags: Final = {
+        entry["field_name"]: (entry["field_type"], entry["field_value"] is True, entry["stored_in_db"], entry["source"])
+        for entry in TypeAdapter(list[dict[str, object]]).validate_json(response.content)
+        if entry["field_name"] in ("disable_spend_logs", "disable_error_logs")
+    }
+    assert flags == {
+        "disable_spend_logs": ("Boolean", True, True, "db"),
+        "disable_error_logs": ("Boolean", True, True, "db"),
     }
 
 
@@ -1266,6 +1384,102 @@ def test_get_config_callbacks_happy(client, auth_as, mock_prisma, monkeypatch):
     }
 
 
+def _callbacks_answer(client, auth_as, monkeypatch, *, alert_types: list[str], on: bool | None) -> bytes:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    switch_change_requests(monkeypatch, on)
+    monkeypatch.setattr(
+        ps.proxy_config, "get_config", AsyncMock(return_value={"general_settings": {"alerting": ["slack"]}})
+    )
+    monkeypatch.setattr(ps.proxy_logging_obj.slack_alerting_instance, "alert_types", alert_types)
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response: Final = client.get("/get/config/callbacks")
+    assert response.status_code == 200
+    return response.content
+
+
+def test_get_config_callbacks_only_mentions_change_alerts_while_change_requests_are_on(
+    client, auth_as, mock_prisma, monkeypatch
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.types.integrations.slack_alerting import DEFAULT_ALERT_TYPES
+
+    _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "llm_router", None)
+
+    unset, off, on = (
+        _callbacks_answer(client, auth_as, monkeypatch, alert_types=DEFAULT_ALERT_TYPES, on=flag)
+        for flag in (None, False, True)
+    )
+
+    defaults: Final = [alert.value for alert in DEFAULT_ALERT_TYPES]
+    assert unset == off
+    assert b"agent_change" not in off
+    assert json.loads(off)["alerts"][0]["active_alerts"] == defaults
+    assert json.loads(on)["agent_change_alerts"] is True
+    assert json.loads(on)["alerts"][0]["active_alerts"] == [*defaults, "agent_change_proposed", "agent_change_decided"]
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_get_config_callbacks_returns_a_stored_alert_list_as_stored(
+    client, auth_as, mock_prisma, monkeypatch, on: bool
+) -> None:
+    from litellm.proxy import proxy_server as ps
+
+    _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    stored: Final = ["llm_exceptions", "agent_change_proposed"]
+
+    answer: Final = _callbacks_answer(client, auth_as, monkeypatch, alert_types=stored, on=on)
+
+    assert json.loads(answer)["alerts"][0]["active_alerts"] == stored
+
+
+def test_settings_accept_change_alerts_while_on_without_listing_them_in_the_schema(monkeypatch) -> None:
+    from litellm.proxy._types import ConfigGeneralSettings
+
+    switch_change_requests(monkeypatch, True)
+    stored: Final = {"alert_types": ["llm_exceptions", "agent_change_decided"]}
+
+    settings: Final = ConfigGeneralSettings.model_validate(stored)
+
+    assert settings.model_dump(mode="json", exclude_unset=True) == stored
+    assert "agent_change" not in json.dumps(ConfigGeneralSettings.model_json_schema())
+
+
+@pytest.mark.parametrize("on", [None, False])
+@pytest.mark.parametrize("name", ["agent_change_proposed", "agent_change_decided"])
+@pytest.mark.parametrize(
+    "path, body",
+    [
+        ("/config/update", lambda name: {"general_settings": {"alert_types": ["llm_exceptions", name]}}),
+        (
+            "/config/field/update",
+            lambda name: {"field_name": "alert_types", "field_value": [name], "config_type": "general_settings"},
+        ),
+    ],
+)
+def test_change_alerts_are_refused_like_any_unknown_name_while_change_requests_are_off(
+    client, auth_as, mock_prisma, monkeypatch, on: bool | None, name: str, path: str, body
+) -> None:
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    switch_change_requests(monkeypatch, on)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "store_model_in_db", True)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        refused: Final = client.post(path, json=body(name))
+        unknown: Final = client.post(path, json=body("no_such_alert"))
+
+    assert refused.status_code == unknown.status_code >= 400
+    assert refused.text == unknown.text.replace("no_such_alert", name)
+    mock_prisma.db.litellm_config.upsert.assert_not_called()
+
+
 def test_get_config_callbacks_internal_error(client, auth_as, mock_prisma, monkeypatch):
     """If proxy_config.get_config() raises, the handler wraps the failure in
     a ProxyException → non-2xx response with an error body."""
@@ -1570,6 +1784,58 @@ def test_get_config_callbacks_accepts_scalar_and_null_yaml_callbacks(client, aut
     assert [(cb["name"], cb["type"], cb.get("read_only", False)) for cb in response.json()["callbacks"]] == [
         ("langfuse", "success", False),
         ("langsmith", "success", True),
+    ]
+
+
+@pytest.mark.parametrize(
+    "config_owned_list, expected_sources",
+    [
+        ("success_callback", ("config", None, None)),
+        ("failure_callback", (None, "config", None)),
+        ("callbacks", (None, None, "config")),
+    ],
+)
+def test_get_config_callbacks_marks_rows_from_lists_the_config_file_sets(
+    client, auth_as, mock_prisma, monkeypatch, config_owned_list, expected_sources
+):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "llm_router", None)
+
+    fake_proxy_config = MagicMock()
+    fake_proxy_config.get_config = AsyncMock(
+        return_value={
+            "litellm_settings": {
+                "success_callback": ["langfuse"],
+                "failure_callback": ["langfuse"],
+                "callbacks": ["generic_api"],
+            },
+            "general_settings": {},
+            "environment_variables": dict(_CALLBACK_ENV_FIXTURE),
+        }
+    )
+    fake_proxy_config.litellm_settings.owned_by_config = frozenset({config_owned_list}).__contains__
+    monkeypatch.setattr(ps, "proxy_config", fake_proxy_config)
+
+    import litellm
+
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response = client.get("/get/config/callbacks")
+    assert response.status_code == 200
+
+    assert [(cb["name"], cb["type"], cb.get("source")) for cb in response.json()["callbacks"]] == [
+        ("langfuse", "success", expected_sources[0]),
+        ("langfuse", "failure", expected_sources[1]),
+        ("generic_api", "success_and_failure", expected_sources[2]),
     ]
 
 

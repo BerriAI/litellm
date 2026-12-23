@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -78,8 +79,8 @@ class FalAIBaseConfig(BaseImageGenerationConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
         """
@@ -88,9 +89,11 @@ class FalAIBaseConfig(BaseImageGenerationConfig):
         Some providers need `model` in `api_base`
         """
         base_url: Final = api_base or get_secret_str("FAL_AI_API_BASE") or self.DEFAULT_BASE_URL
-        if not self.IMAGE_GENERATION_ENDPOINT:
+        if self.IMAGE_GENERATION_ENDPOINT:
+            return join_api_base(base_url, self._endpoint_for_model(model))
+        if urlsplit(base_url).path.strip("/"):
             return base_url.rstrip("/")
-        return join_api_base(base_url, self._endpoint_for_model(model))
+        return join_api_base(base_url, encode_url_path_segments(model, field_name="model"))
 
     def _endpoint_for_model(self, model: str) -> str:
         path: Final = encode_url_path_segments(model.strip("/"), field_name="model")
@@ -103,14 +106,14 @@ class FalAIBaseConfig(BaseImageGenerationConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         final_api_key: Final[str | None] = api_key or get_secret_str("FAL_AI_API_KEY")
         if not final_api_key:
             raise ValueError("FAL_AI_API_KEY is not set")
@@ -124,9 +127,9 @@ class FalAIBaseConfig(BaseImageGenerationConfig):
         raw_response: httpx.Response,
         model_response: ImageResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
-        optional_params: dict,
-        litellm_params: dict,
+        request_data: dict[str, object],
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
         json_mode: bool | None = None,
@@ -145,9 +148,12 @@ class FalAIBaseConfig(BaseImageGenerationConfig):
         if not model_response.data:
             model_response.data = []
 
-        model_response.data.extend(
-            fal_images_to_image_objects(_JSON_OBJECT.validate_python(response_data).get("images", ()))
+        response_object: Final = _JSON_OBJECT.validate_python(response_data)
+        single_image: Final = response_object.get("image")
+        images: Final[object] = response_object.get("images") or (
+            [_FAL_IMAGE_DATA.validate_python(single_image)] if isinstance(single_image, Mapping) else ()
         )
+        model_response.data.extend(fal_images_to_image_objects(images))
         return model_response
 
 
@@ -168,11 +174,11 @@ class FalAIImageGenerationConfig(FalAIBaseConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         supported_params: Final = self.get_supported_openai_params(model)
         for k in non_default_params:
             if k not in optional_params:
@@ -191,10 +197,10 @@ class FalAIImageGenerationConfig(FalAIBaseConfig):
         self,
         model: str,
         prompt: str,
-        optional_params: dict,
-        litellm_params: dict,
-        headers: dict,
-    ) -> dict:
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> dict[str, object]:
         """
         Transform the image generation request to the fal.ai image generation request body
         """
