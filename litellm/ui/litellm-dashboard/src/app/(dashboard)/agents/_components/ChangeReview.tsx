@@ -33,6 +33,7 @@ type ReviewProps = {
   teams?: readonly TeamName[];
   onAgentChanged: (agentId: string) => void;
   onOpen: (id: string) => void;
+  onEdit: (change: ChangeDetail) => void;
 };
 
 export function ChangeReview(props: ReviewProps) {
@@ -103,7 +104,7 @@ function useSavedVersions(resourceId: string, enabled: boolean) {
   return { versions, listed };
 }
 
-function ReviewBody({ row, admin, agents, teams, onAgentChanged, onOpen }: BodyProps) {
+function ReviewBody({ row, admin, agents, teams, onAgentChanged, onOpen, onEdit }: BodyProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const [note, setNote] = useState("");
   const action = useChangeAction(() => onAgentChanged(row.resource_id));
@@ -156,10 +157,23 @@ function ReviewBody({ row, admin, agents, teams, onAgentChanged, onOpen }: BodyP
           {action.busy ? t("sending") : t("withdraw")}
         </Button>
       )}
+      <SendAgain row={row} blocked={blocked} onEdit={onEdit} />
       {restorable !== null && (
         <Restore versions={versions} current={listed} version={restorable} blocked={blocked} onRestore={restore} />
       )}
     </div>
+  );
+}
+
+function SendAgain({ row, blocked, onEdit }: { row: ChangeDetail; blocked: boolean; onEdit: ReviewProps["onEdit"] }) {
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  // Nothing is left to edit once the agent is deleted.
+  const deleted = row.made_from !== null && row.current_version === null;
+  if (row.suggested_change === null || deleted) return null;
+  return (
+    <Button className="w-fit" disabled={blocked} onClick={() => onEdit(row)}>
+      {t("revise")}
+    </Button>
   );
 }
 

@@ -49,7 +49,14 @@ function proxy(row: object, ...writes: (() => Response | Promise<Response>)[]) {
 
 const show = (admin = true, onAgentChanged = vi.fn()) =>
   renderWithProviders(
-    <ChangeReview id="p1" admin={admin} agents={agents} onAgentChanged={onAgentChanged} onOpen={vi.fn()} />,
+    <ChangeReview
+      id="p1"
+      admin={admin}
+      agents={agents}
+      onAgentChanged={onAgentChanged}
+      onOpen={vi.fn()}
+      onEdit={vi.fn()}
+    />,
   );
 
 beforeEach(() => {
@@ -95,7 +102,15 @@ describe("ChangeReview", () => {
     proxy(change({ status: "deployed", version: 1, actions: [] }));
     const teams = [{ team_id: "team-1", team_alias: "Finance" }];
     renderWithProviders(
-      <ChangeReview id="p1" admin agents={agents} teams={teams} onAgentChanged={vi.fn()} onOpen={vi.fn()} />,
+      <ChangeReview
+        id="p1"
+        admin
+        agents={agents}
+        teams={teams}
+        onAgentChanged={vi.fn()}
+        onOpen={vi.fn()}
+        onEdit={vi.fn()}
+      />,
     );
 
     expect(await screen.findByText("Team Finance")).toBeInTheDocument();
