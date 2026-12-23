@@ -16,9 +16,12 @@ vi.mock("@/components/networking", () => ({
   fetchMCPServers: vi.fn(),
   fetchMCPServerHealth: vi.fn(),
   deleteMCPServer: vi.fn(),
+  fetchDiscoverableMCPServers: vi.fn(),
+  installMCPServers: vi.fn(),
   getProxyBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   getGatewayBaseUrl: vi.fn().mockReturnValue("http://localhost:4000"),
   fetchMCPClientIp: vi.fn().mockResolvedValue(null),
+  getProxyUISettings: vi.fn().mockResolvedValue({}),
   getGeneralSettingsCall: vi.fn().mockResolvedValue([]),
   updateConfigFieldSetting: vi.fn().mockResolvedValue(undefined),
   deleteConfigFieldSetting: vi.fn().mockResolvedValue(undefined),
@@ -436,4 +439,67 @@ describe("MCPServers URL state", () => {
       expect(onUrlUpdate.mock.calls.some(([update]) => update.searchParams.has("server"))).toBe(false);
     },
   );
+});
+
+describe("MCPServers catalog install", () => {
+  const notion = {
+    name: "notion",
+    title: "Notion",
+    description: "Notion",
+    category: "Productivity",
+    transport: "http",
+    url: "https://notion.example/mcp",
+    one_click: true,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    stubUiConfig({});
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([urlServers[0]]);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.fetchDiscoverableMCPServers).mockResolvedValue({
+      servers: [notion],
+      categories: [],
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("shows newly added servers without a reload", async () => {
+    vi.mocked(networking.installMCPServers).mockResolvedValue({
+      imported: [{ name: "notion", alias: "notion", server_id: "1" }],
+      skipped: [],
+      errors: [],
+    });
+    renderPage("");
+    expect(await screen.findByText("Alpha")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /Add New MCP Server/ }));
+    const install = await screen.findByRole("button", { name: "Install Notion" });
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    await userEvent.click(install);
+    expect(await screen.findByText("Bravo")).toBeInTheDocument();
+  });
+
+  const offersNoInstall = async (userRole: string, opener: string, then?: string) => {
+    renderPage("", { userRole });
+    await userEvent.click(await screen.findByRole("button", { name: new RegExp(opener) }));
+    if (then) await userEvent.click(await screen.findByRole("button", { name: then }));
+    expect(await screen.findByRole("button", { name: "Notion" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Install Notion" })).not.toBeInTheDocument();
+  };
+
+  it.each(["Internal User", "Internal Viewer", "Org Admin"])(
+    "shows %s the plain list behind the submit form's back arrow",
+    (userRole) => offersNoInstall(userRole, "Submit MCP Server", "←"),
+  );
+
+  it.each(["org_admin", "Admin Viewer"])("shows %s the plain list when adding a server", (userRole) =>
+    offersNoInstall(userRole, "Add New MCP Server"),
+  );
+
+  it("offers one click install to proxy_admin", async () => {
+    renderPage("", { userRole: "proxy_admin" });
+    await userEvent.click(await screen.findByRole("button", { name: /Add New MCP Server/ }));
+    expect(await screen.findByRole("button", { name: "Install Notion" })).toBeInTheDocument();
+  });
 });

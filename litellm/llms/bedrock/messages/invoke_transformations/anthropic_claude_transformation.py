@@ -108,7 +108,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         ``_ensure_thinking_for_clear_thinking_context_management`` add thinking back,
         and ``_filter_context_management_for_bedrock_invoke`` strips it before sending."""
 
-    def should_strip_billing_metadata(self) -> bool:
+    def should_strip_malformed_billing_metadata(self) -> bool:
         return True
 
     def tools_for_upstream(self, tools: Sequence[object], model: str, drop_params: object) -> Sequence[object]:
@@ -183,7 +183,9 @@ class AmazonAnthropicClaudeMessagesConfig(
             stream=stream,
         )
 
-    def _remove_ttl_from_cache_control(self, anthropic_messages_request: dict, model: str | None = None) -> None:
+    def _remove_ttl_from_cache_control(
+        self, anthropic_messages_request: Mapping[str, object], model: str | None = None
+    ) -> None:
         """
         Remove unsupported fields from cache_control for Bedrock.
 
@@ -219,8 +221,9 @@ class AmazonAnthropicClaudeMessagesConfig(
                     _sanitize_cache_control(item["cache_control"])
 
         # Process tools
-        if "tools" in anthropic_messages_request:
-            for tool in anthropic_messages_request["tools"]:
+        tools: Final = anthropic_messages_request.get("tools")
+        if isinstance(tools, list):
+            for tool in tools:
                 if isinstance(tool, dict) and "cache_control" in tool:
                     _sanitize_cache_control(tool["cache_control"])
 
@@ -231,8 +234,9 @@ class AmazonAnthropicClaudeMessagesConfig(
                 _process_content_list(system)
 
         # Process messages
-        if "messages" in anthropic_messages_request:
-            for message in anthropic_messages_request["messages"]:
+        messages: Final = anthropic_messages_request.get("messages")
+        if isinstance(messages, list):
+            for message in messages:
                 if isinstance(message, dict) and "content" in message:
                     content = message["content"]
                     if isinstance(content, list):

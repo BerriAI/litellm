@@ -40,6 +40,8 @@ class LiteLLM_ObjectPermissionTable(LiteLLMPydanticObjectBase):
     blocked_tools: list[str] | None = []
     search_tools: list[str] | None = []
     mcp_tool_search_enabled: bool | None = None
+    mcp_tool_search_ranking: str | None = None
+    mcp_tool_search_embedding_model: str | None = None
     skills: list[str] | None = None
     apps: Sequence[str] | None = None
     mcp_auth_profiles: Mapping[str, str] | StoredProfileGrantError | None = Field(default=None, exclude_if=_no_grants)

@@ -1,3 +1,4 @@
+import { ApiError } from "@/lib/http/client";
 import type { ParseKeys, TFunction } from "i18next";
 
 /** A single MCP tool event emitted by the LiteLLM proxy during a Responses API turn. */
@@ -203,6 +204,18 @@ export const preservedAdminCredentials = (
   return { ...(strings ?? {}), scopes };
 };
 
+// What the form keeps when a token arrives or is discarded. Client-forwarded modes send
+// preservedAdminCredentials instead: they can run with no client, and this method requires one.
+export const preservedFormCredentials = (
+  credentials: Record<string, unknown> | null | undefined,
+): Record<string, string | string[]> | undefined => {
+  const kept = {
+    ...preservedAdminCredentials(credentials),
+    ...pickStringCredentials(credentials, ["token_endpoint_auth_method"]),
+  };
+  return Object.keys(kept).length > 0 ? kept : undefined;
+};
+
 // Drop minted token keys, keeping everything else (the declared app plus any non-token config).
 export const withoutMintedTokenCredentials = (
   credentials: Record<string, unknown> | null | undefined,
@@ -338,6 +351,7 @@ export interface MCPServerCostInfo {
 // Define MCP provider info
 export interface MCPInfo {
   server_name: string;
+  display_name?: string;
   is_public?: boolean;
   is_public_explicit?: boolean;
   description?: string;
@@ -507,6 +521,13 @@ export interface MCPServer {
   env_vars?: MCPEnvVar[] | null;
 }
 
+export function mcpServerDisplayName(server: MCPServer): string {
+  const title = server.mcp_info?.display_name;
+  const displayName = typeof title === "string" ? title.trim() : "";
+  if (displayName) return displayName;
+  return server.server_name || server.alias || server.server_id;
+}
+
 /** One environment variable entry on an MCP server. */
 export type MCPEnvVarScope = "global" | "user";
 
@@ -568,12 +589,22 @@ export interface DiscoverableMCPServer {
   transport: string;
   url?: string | null;
   auth_type?: string | null;
+  upstream_resource?: string;
+  self_hosted?: boolean;
+  one_click?: boolean;
+  oauth_client?: {
+    vendor?: string;
+    setup_url: string;
+    scopes: string[];
+    token_endpoint_auth_method?: string;
+  };
   command?: string | null;
   args?: string[] | null;
   env_vars?: Array<{ name: string; description?: string; secret?: boolean }> | null;
 }
 
 export interface DiscoverMCPServersResponse {
+  proxy_base_url_configured?: boolean;
   servers: DiscoverableMCPServer[];
   categories: string[];
 }
@@ -632,3 +663,6 @@ export interface MCPServerUserCredentialListItem {
   connected_at: string | null;
   updated_at: string;
 }
+
+export const isRefusal = (error: unknown): error is ApiError =>
+  error instanceof ApiError && [400, 401, 403, 404, 422].includes(error.status);

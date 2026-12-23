@@ -116,9 +116,6 @@ INPUTS_BY_BUILDER: Final[Mapping[str, BuilderInputs]] = MappingProxyType(
 UNCALLABLE_BUILDERS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "base_llm.search.transformation.BaseSearchConfig": "raises-NotImplementedError-for-providers-to-override",
-        "bedrock.image_edit.amazon_nova_canvas_image_edit_transformation.BedrockAmazonNovaCanvasImageEditConfig": (
-            "raises-because-BedrockImageEdit-builds-the-url"
-        ),
         "sap.chat.transformation.GenAIHubOrchestrationConfig": "url-comes-from-a-live-SAP-deployment-lookup",
         "sap.embed.transformation.GenAIHubEmbeddingConfig": "url-comes-from-a-live-SAP-deployment-lookup",
         "triton.completion.transformation.TritonConfig": "api_base-must-be-the-full-generate-or-infer-url",
@@ -138,6 +135,7 @@ API_BASE_IS_THE_FULL_URL: Final[Mapping[str, str]] = MappingProxyType(
             "base_llm.image_generation.transformation.BaseImageGenerationConfig",
             "base_llm.image_variations.transformation.BaseImageVariationConfig",
             "base_llm.vector_store.transformation.BaseDirectVectorStoreConfig",
+            "bedrock.chat.converse_transformation.AmazonConverseConfig",
             "bedrock.realtime.transformation.BedrockRealtimeConfig",
             "bedrock.search.transformation.AgentCoreSearchConfig",
             "brave.search.transformation.BraveSearchConfig",
@@ -149,6 +147,7 @@ API_BASE_IS_THE_FULL_URL: Final[Mapping[str, str]] = MappingProxyType(
             "datarobot.chat.transformation.DataRobotConfig",
             "duckduckgo.search.transformation.DuckDuckGoSearchConfig",
             "google_pse.search.transformation.GooglePSESearchConfig",
+            "sagemaker.rerank.transformation.SagemakerRerankConfig",
             "searchapi.search.transformation.SearchAPIConfig",
             "soniox.realtime.transformation.SonioxRealtimeConfig",
             "tinyfish.search.transformation.TinyfishSearchConfig",

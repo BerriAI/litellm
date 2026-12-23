@@ -655,6 +655,80 @@ def test_chat_completion_claude_platform_override_kwarg_is_honoured_and_not_sent
     assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "context_management": context_management}
 
 
+@pytest.mark.parametrize(
+    "nested",
+    [
+        {"aws_probe": 1},
+        {"workspace_id": "wrkspc_other"},
+        {"claude_platform_unsupported_params": []},
+    ],
+    ids=["aws_param", "workspace_alias", "override_key"],
+)
+def test_chat_completion_claude_platform_drops_rejected_keys_nested_under_extra_body(
+    nested: Mapping[str, object],
+) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        extra_body={**nested, "top_k": 5},
+        client=_sync_gateway_client(requests),
+        **API_KEY_KWARGS,
+    )
+
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "top_k": 5}
+    assert requests[0]["headers"]["anthropic-workspace-id"] == "wrkspc_test"
+
+
+@pytest.mark.parametrize("override", [None, ["context_management"], []], ids=["default", "listed", "empty"])
+def test_chat_completion_claude_platform_passes_context_management_nested_under_extra_body_through(
+    override: list[str] | None,
+) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+    context_management: Final = {"edits": [{"type": "clear_tool_uses_20250919"}]}
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        workspace_id="wrkspc_test",
+        extra_body={"context_management": context_management, "aws_probe": 1},
+        client=_sync_gateway_client(requests, respond=lambda url, headers, data: _anthropic_response(url)),
+        **({} if override is None else {"claude_platform_unsupported_params": override}),
+        **API_KEY_KWARGS,
+    )
+
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "context_management": context_management}
+
+
+@pytest.mark.parametrize("malformed", ["not-an-object", ["context_management"]], ids=["string", "list"])
+def test_chat_completion_claude_platform_rejects_non_object_extra_body_with_a_400(malformed: object) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body': expected an object") as raised:
+        litellm.completion(
+            model="bedrock/claude_platform/claude-sonnet-4-6",
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=10,
+            workspace_id="wrkspc_test",
+            extra_body=malformed,
+            client=_sync_gateway_client(requests),
+            **API_KEY_KWARGS,
+        )
+
+    assert raised.value.status_code == 400
+    assert requests == []
+
+
 _RISK_ANSWER: Final = {"tier": 2, "summary": "ok"}
 _JSON_SCHEMA_STREAM_KWARGS: Final = {
     "model": "bedrock/claude_platform/claude-scripted-9",

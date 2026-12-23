@@ -364,31 +364,48 @@ class _ThinkingSignatureRetry(TypedDict):
     kind: ReadOnly[Literal["thinking_signature"]]
 
 
+class _ToolUseIdRenameRetry(TypedDict):
+    kind: ReadOnly[Literal["tool_use_id_rename"]]
+
+
 class _StrictToolsRetry(TypedDict):
     kind: ReadOnly[Literal["strict_tools"]]
     dropped: ReadOnly[int]
 
 
-_RETRY_REASONS: Final = TypeAdapter(tuple[_ThinkingSignatureRetry | _StrictToolsRetry, ...])
+_RETRY_REASONS: Final = TypeAdapter(tuple[_ThinkingSignatureRetry | _ToolUseIdRenameRetry | _StrictToolsRetry, ...])
 
 
 async def retried_request(
     logger: Logging,
-    logged_body: dict[str, object],  # mutable-ok: the retry rewrites the body pre_call logged, as Python's loop does
+    logged_body: Mapping[str, object],
     body: Mapping[str, object],
     reasons: Sequence[Mapping[str, object]],
+    recovered_error: Mapping[str, object] | None = None,
 ) -> None:
+    from litellm._logging import redact_string
     from litellm.llms.anthropic.common_utils import warn_claude_strict_tools_dropped
+    from litellm.types.utils import StandardLoggingRecoveredProviderError
 
+    _ = logged_body
     if logger.baseline_cache_context is not None:
         await logger.invalidate_baseline_cache_estimate("retried_request")
     for reason in _RETRY_REASONS.validate_python(reasons):
         if reason["kind"] == "strict_tools":
             warn_claude_strict_tools_dropped(reason["dropped"])
-    for name in logged_body.keys() - body.keys():
-        del logged_body[name]  # rebind-ok: the logged body is the one logging already holds
-    logged_body.update({name: value for name, value in body.items() if logged_body.get(name) != value})
-    logger.model_call_details.update(logged_body)
+    existing: Final = list(logger.recovered_provider_errors or ())
+    if recovered_error is not None:
+        validated: Final = TypeAdapter(StandardLoggingRecoveredProviderError).validate_python(recovered_error)
+        redacted_entry: Final = StandardLoggingRecoveredProviderError(
+            attempt=validated["attempt"],
+            status_code=validated["status_code"],
+            trigger=validated["trigger"],
+            error_type=validated["error_type"],
+            error_message=redact_string(validated["error_message"])[:1000],
+        )
+        logger.record_recovered_provider_errors((*existing, redacted_entry), retried_request_body=body)
+    else:
+        logger.record_recovered_provider_errors(existing, retried_request_body=body)
 
 
 def record_api_window(logger: Logging, start: float, end: float) -> None:

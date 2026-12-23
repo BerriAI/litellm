@@ -1302,7 +1302,9 @@ async def test_bedrock_converse_lets_modify_params_continue_an_empty_trailing_us
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
-    "content", ["", "   ", [{"type": "text", "text": ""}]], ids=["empty-string", "whitespace-string", "empty-text-block"]
+    "content",
+    ["", "   ", [{"type": "text", "text": ""}]],
+    ids=["empty-string", "whitespace-string", "empty-text-block"],
 )
 async def test_bedrock_converse_fills_a_blank_trailing_user_turn_under_a_guardrail(
     use_async: bool, content: object
@@ -2376,24 +2378,30 @@ def test_bedrock_get_document_format_mimetypes_success():
 #     assert result["images"] == ["http://example.com/image.jpg"]
 
 
-def test_vertex_ai_transform_empty_function_call_arguments():
-    """
-    Test that the _transform_parts method handles empty function call arguments correctly
-    """
+@pytest.mark.parametrize(
+    "function",
+    [{"name": "list_directory", "arguments": ""}, {"name": "list_directory"}],
+    ids=["empty_string_arguments", "missing_arguments"],
+)
+@pytest.mark.parametrize("legacy_function_call", [False, True], ids=["tool_calls", "function_call"])
+def test_convert_to_gemini_tool_call_invoke_sends_empty_args_for_a_call_without_arguments(
+    function: dict[str, str], legacy_function_call: bool
+) -> None:
     from litellm.litellm_core_utils.prompt_templates.factory import (
-        VertexFunctionCall,
-        _gemini_tool_call_invoke_helper,
+        convert_to_gemini_tool_call_invoke,
     )
 
-    function_call = {
-        "name": "get_weather",
-        "arguments": "",
-    }
-    result: VertexFunctionCall = _gemini_tool_call_invoke_helper(function_call)
-    print(result)
-    assert result["args"] == {
-        "type": "object",
-    }
+    message: Final = (
+        {"role": "assistant", "content": None, "function_call": function}
+        if legacy_function_call
+        else {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": function}],
+        }
+    )
+    parts: Final = convert_to_gemini_tool_call_invoke(message)
+    assert [part["function_call"] for part in parts] == [{"name": "list_directory", "args": {}}]
 
 
 @pytest.mark.parametrize(
@@ -2516,7 +2524,9 @@ async def test_bedrock_process_image_async_factory():
     image_url = "data:application/pdf; qs=0.001;base64,JVBERi0xLjQKJcOkw7zDtsOfCjIgMCBvYmoKPDwvTGVuZ3RoIDMgMCBSL0ZpbHRlci9GbGF0ZURlY29kZT4"
 
     content_block = await BedrockImageProcessor.process_image_async(image_url=image_url, format=None)
-    print(f"content_block: {content_block}")
+
+    assert content_block["document"]["format"] == "pdf"
+    assert content_block["document"]["source"] == {"bytes": image_url.partition("base64,")[2]}
 
 
 def test_unpack_defs_resolves_nested_ref_inside_anyof_items():
@@ -3199,7 +3209,9 @@ def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(
         {
             "role": "tool",
             "name": "find_clip",
-            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}}],
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}}
+            ],
         },
         None,
         custom_llm_provider="gemini",
@@ -3755,7 +3767,10 @@ def test_bedrock_tools_pt_resolves_a_root_ref_for_claude_and_keeps_its_defs() ->
 def test_bedrock_tools_pt_follows_a_chain_of_root_refs_for_claude() -> None:
     defs: Final = {"Alias": {"$ref": "#/$defs/Address"}, "Address": _ADDRESS_SCHEMA}
     tools: Final = [
-        {"type": "function", "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias", "$defs": defs}}}
+        {
+            "type": "function",
+            "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias", "$defs": defs}},
+        }
     ]
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
@@ -3768,7 +3783,10 @@ def test_bedrock_tools_pt_keeps_the_arguments_of_a_root_ref_chain_past_the_hop_l
     aliases: Final = {f"Alias{i}": {"$ref": f"#/$defs/Alias{i + 1}"} for i in range(hops)}
     defs: Final = {**aliases, f"Alias{hops}": _ADDRESS_SCHEMA}
     tools: Final = [
-        {"type": "function", "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias0", "$defs": defs}}}
+        {
+            "type": "function",
+            "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias0", "$defs": defs}},
+        }
     ]
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
@@ -4112,7 +4130,11 @@ def test_bedrock_tools_pt_sends_no_defs_to_models_that_need_inlining() -> None:
 
 def test_bedrock_tools_pt_inlines_legacy_refs_under_a_root_defs_ref_for_claude() -> None:
     defs: Final = {
-        "Home": {"type": "object", "properties": {"address": {"$ref": "#/definitions/Address"}}, "required": ["address"]}
+        "Home": {
+            "type": "object",
+            "properties": {"address": {"$ref": "#/definitions/Address"}},
+            "required": ["address"],
+        }
     }
     parameters: Final = {"$ref": "#/$defs/Home", "$defs": defs, "definitions": {"Address": _ADDRESS_SCHEMA}}
     tools: Final = [{"type": "function", "function": {"name": "save_home", "parameters": parameters}}]
@@ -4145,11 +4167,19 @@ def test_bedrock_tools_pt_inlines_only_legacy_refs_for_claude() -> None:
 def test_bedrock_tools_pt_keeps_claude_defs_refs_beside_an_empty_definitions_block() -> None:
     depth: Final = 17
     branches: Final = {
-        f"L{i}": {"type": "object", "properties": {"left": {"$ref": f"#/$defs/L{i + 1}"}, "right": {"$ref": f"#/$defs/L{i + 1}"}}}
+        f"L{i}": {
+            "type": "object",
+            "properties": {"left": {"$ref": f"#/$defs/L{i + 1}"}, "right": {"$ref": f"#/$defs/L{i + 1}"}},
+        }
         for i in range(depth)
     }
     defs: Final = {**branches, f"L{depth}": {"type": "string"}}
-    parameters: Final = {"type": "object", "properties": {"root": {"$ref": "#/$defs/L0"}}, "$defs": defs, "definitions": {}}
+    parameters: Final = {
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/L0"}},
+        "$defs": defs,
+        "definitions": {},
+    }
     tools: Final = [{"type": "function", "function": {"name": "tree", "parameters": parameters}}]
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
@@ -8130,6 +8160,63 @@ def test_thought_signatures_are_kept_for_a_gemini_target(model, custom_llm_provi
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/1234567890", "vertex_ai/gemini-3.8-flash"),
+        ("vertex_ai/1234567890", None),
+        ("vertex_ai/claude-sonnet-4-5", "vertex_ai/gemini-3.8-flash"),
+    ],
+)
+def test_thought_signatures_are_kept_for_a_vertex_target_on_the_gemini_api_without_gemini_in_its_name(
+    model: str, base_model: str | None
+) -> None:
+    assert (
+        messages_without_foreign_thought_signatures(
+            "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model"),
+    [
+        ("vertex_ai/claude-sonnet-4-5", None),
+        ("openai/1234567890", "gemini/gemini-3.8-flash"),
+        ("litellm_proxy/g38flash", None),
+    ],
+)
+def test_thought_signatures_are_cut_for_a_target_not_known_to_reach_gemini(model: str, base_model: str | None) -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", model, _signed_tool_turn("call_1"), None, base_model=base_model
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+
+
+def test_thought_signatures_are_cut_from_tool_calls_sent_as_a_tuple() -> None:
+    user, assistant, tool = _signed_tool_turn("call_1")
+    messages: Final = [user, {**assistant, "tool_calls": tuple(assistant["tool_calls"])}, tool]
+
+    stripped: Final = messages_without_foreign_thought_signatures("acompletion", "gpt-4", messages, "openai")
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
+def test_thought_signatures_are_cut_from_messages_sent_as_a_tuple() -> None:
+    stripped: Final = messages_without_foreign_thought_signatures(
+        "acompletion", "gpt-4", tuple(_signed_tool_turn("call_1")), "openai"
+    )
+
+    assert stripped is not None
+    assert [call["id"] for call in stripped[1]["tool_calls"]] == ["call_1"]
+    assert stripped[2]["tool_call_id"] == "call_1"
+
+
 def test_messages_without_signed_tool_call_ids_are_left_alone_for_a_non_gemini_target():
     messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi there!"}]
 
@@ -10752,9 +10839,7 @@ def _merged_assistant_run_seconds(run_length: int) -> float:
 def test_anthropic_messages_pt_merges_a_long_assistant_run_in_linear_time():
     _merged_assistant_run_seconds(1000)
     _merged_assistant_run_seconds(4000)
-    growth: Final = min(
-        _merged_assistant_run_seconds(4000) / _merged_assistant_run_seconds(1000) for _ in range(5)
-    )
+    growth: Final = min(_merged_assistant_run_seconds(4000) / _merged_assistant_run_seconds(1000) for _ in range(5))
 
     assert growth < 8.0, f"cost grew {growth:.1f}x for 4x the assistant run"
 
@@ -11304,3 +11389,125 @@ def test_custom_prompt_keeps_every_text_part_including_bare_strings():
     )
 
     assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"
+
+
+_DOUBLE_ENCODED_TOOL_INPUT: Final = {"method": "POST", "path": "/studies/test/scenarios", "body": {"title": "SC1"}}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_input"),
+    [
+        pytest.param(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-once"),
+        pytest.param(
+            json.dumps(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT)), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-twice"
+        ),
+        pytest.param(json.dumps("plain text"), "plain text", id="plain-string-kept"),
+        pytest.param(json.dumps(json.dumps([1, 2])), json.dumps([1, 2]), id="string-holding-a-list-kept"),
+    ],
+)
+def test_anthropic_messages_pt_replays_tool_call_arguments_as_tool_use_input(
+    arguments: str, expected_input: object
+) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Create scenario SC1"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "toolu_test", "type": "function", "function": {"name": "execute", "arguments": arguments}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "toolu_test", "content": "done"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=messages, model="claude-haiku-4-5", llm_provider="azure_ai")
+
+    assert [block["input"] for block in replayed[1]["content"] if block["type"] == "tool_use"] == [expected_input]
+
+
+_LATE_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_late",
+    "content": [
+        {"type": "web_search_result", "url": "https://rates.example", "title": "Rates", "encrypted_content": "e"}
+    ],
+}
+
+
+def _search_beside_a_client_tool_then_a_turn_holding(
+    search_results: Sequence[object], later_content: object
+) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Search the rate and run both stages."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "toolu_one", "type": "function", "function": {"name": "exec_command", "arguments": "{}"}}
+            ],
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_late",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": '{"query": "usd to php"}'},
+                    }
+                ]
+            },
+        },
+        {"role": "tool", "tool_call_id": "toolu_one", "content": "one"},
+        {
+            "role": "assistant",
+            "content": later_content,
+            "provider_specific_fields": {"web_search_results": list(search_results)},
+        },
+        {"role": "user", "content": "Summarize."},
+    ]
+
+
+def _assistant_blocks(messages: Sequence[Mapping[str, object]]) -> list[list[tuple[object, object]]]:
+    return [
+        [
+            (block["type"], block.get("id") or block.get("tool_use_id") or block.get("text"))
+            for block in message["content"]
+        ]
+        for message in messages
+        if message["role"] == "assistant"
+    ]
+
+
+_LATE_RESULT_THEN_TEXT: Final = [("web_search_tool_result", "srvtoolu_late"), ("text", "Stage two.")]
+
+
+@pytest.mark.parametrize(
+    ("search_results", "later_content", "second_assistant_turn"),
+    [
+        ([_LATE_SEARCH_RESULT], "Stage two.", _LATE_RESULT_THEN_TEXT),
+        ([{**_LATE_SEARCH_RESULT, "tool_use_id": "srvtoolu_never_sent"}], "Stage two.", [("text", "Stage two.")]),
+        ([{**_LATE_SEARCH_RESULT, "tool_use_id": ["srvtoolu_late"]}], "Stage two.", [("text", "Stage two.")]),
+        (
+            [_LATE_SEARCH_RESULT],
+            [_LATE_SEARCH_RESULT, {"type": "text", "text": "Stage two."}],
+            _LATE_RESULT_THEN_TEXT,
+        ),
+    ],
+    ids=[
+        "answers_the_earlier_search",
+        "has_no_search_to_answer",
+        "has_a_malformed_tool_use_id",
+        "already_answers_it_in_its_content",
+    ],
+)
+def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that_received_it(
+    search_results: Sequence[object], later_content: object, second_assistant_turn: list[tuple[str, str]]
+) -> None:
+    sent: Final = anthropic_messages_pt(
+        messages=_search_beside_a_client_tool_then_a_turn_holding(search_results, later_content),
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert _assistant_blocks(sent) == [
+        [("server_tool_use", "srvtoolu_late"), ("tool_use", "toolu_one")],
+        second_assistant_turn,
+    ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"

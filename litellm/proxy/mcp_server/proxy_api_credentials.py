@@ -105,6 +105,8 @@ async def mint_proxy_credential(
         user_id=user.user_id,
         team_id=team_id,
         user_role=role,
+        user_email=user.user_email,
+        user_alias=user.user_alias,
     )
 
 

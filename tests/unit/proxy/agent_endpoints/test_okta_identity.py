@@ -1,5 +1,5 @@
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -18,6 +18,7 @@ from litellm.proxy._types import (
     ScopeMapping,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth import auth_checks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.types.agents import AgentResponse
@@ -208,8 +209,10 @@ class Gateway:
 
 
 @pytest.fixture
-def gateway(monkeypatch: pytest.MonkeyPatch) -> Gateway:
-    return Gateway(monkeypatch, install_rust_auth_stores(monkeypatch))
+def gateway(monkeypatch: pytest.MonkeyPatch) -> Iterator[Gateway]:
+    auth_checks.last_db_access_time.clear()
+    yield Gateway(monkeypatch, install_rust_auth_stores(monkeypatch))
+    auth_checks.last_db_access_time.clear()
 
 
 CLIENT_CREDENTIALS: Final = {"sub": APP, "cid": APP, "scp": ["invoices.read"]}
@@ -647,6 +650,18 @@ async def test_person_token_refusals(
 
     assert outcome[:2] == ("refused", code)
     assert message in str(outcome[2])
+
+
+@pytest.mark.asyncio
+async def test_row_16_a_person_refused_for_having_no_user_is_admitted_as_soon_as_their_user_exists(
+    gateway: Gateway,
+) -> None:
+    _delegated_without_user(gateway)
+    refused: Final = await gateway.outcome(SIGN_IN)
+    _person(gateway)
+
+    assert refused[:2] == ("refused", "403")
+    assert await gateway.outcome(SIGN_IN) == ("admitted", "invoice-bot", "delegated", MARIA)
 
 
 @pytest.mark.asyncio

@@ -59,6 +59,14 @@ export const AgentIdentityDetails = ({
             {t("agents.identityDetails.okta.clientId")} <span className="font-mono">{identity.client_id}</span>
           </p>
           <p className="text-sm">
+            {t("agents.identityDetails.okta.workloadPrincipalId")}{" "}
+            {identity.workload_principal_id ? (
+              <span className="font-mono">{identity.workload_principal_id}</span>
+            ) : (
+              t("agents.identityDetails.notConfigured")
+            )}
+          </p>
+          <p className="text-sm">
             {t("agents.identityDetails.okta.requiredScopes")}{" "}
             {identity.required_scopes?.join(", ") || t("agents.identityDetails.okta.anyScope")}
           </p>
