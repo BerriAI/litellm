@@ -4,6 +4,7 @@ from urllib.parse import quote
 
 import pytest
 
+from litellm.proxy.agent_discovery import targets as targets_module
 from litellm.proxy.agent_discovery.contracts import DiscoverySource
 from litellm.proxy.agent_discovery.registration import RegisteredAgent, Registration, Target, registration
 
@@ -264,7 +265,10 @@ def test_a_model_on_the_azure_openai_resource_is_not_a_foundry_agent(path: str) 
         {"api_base": FOUNDRY_URL + "/agents/Support"},
         {"api_base": FOUNDRY_URL + A2A_PATH.format("Support") + "/api/projects/Azure.Project/agents/Billing"},
         {"api_base": FOUNDRY_URL + A2A_PATH.format("Support") + "#"},
-        {"api_base": "https://finance.services.ai.azure.com:443/api/projects/Azure.Project" + A2A_PATH.format("Support")},
+        {
+            "api_base": "https://finance.services.ai.azure.com:443/api/projects/Azure.Project"
+            + A2A_PATH.format("Support")
+        },
         {"api_base": "http://finance.openai.azure.com"},
         {"api_base": RESOURCE_URL + "/api/projects/Azure.Project"},
         {"api_base": RESOURCE_URL + "/openai/agents/Billing"},
@@ -277,6 +281,102 @@ def test_a_model_on_the_azure_openai_resource_is_not_a_foundry_agent(path: str) 
 )
 def test_an_address_that_may_reach_the_agent_stays_unresolved(params: Mapping[str, object]) -> None:
     assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"Support": params}) == unresolved("Support")
+
+
+CLOUDS: Final = (
+    (AWS, ARN, "bedrock/agentcore/" + ARN),
+    (FOUNDRY, FOUNDRY.scope + "/Billing", "azure_ai/agents/Billing"),
+    (VERTEX, ENGINE, "vertex_ai/agent_engine/" + ENGINE),
+)
+OPENAI: Final = {"model": "openai/gpt-4o", "custom_llm_provider": "openai", "api_base": "https://api.openai.com"}
+
+
+@pytest.mark.parametrize(("source", "external_id", "model"), CLOUDS)
+@pytest.mark.parametrize(
+    "key", ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks", "context_window_fallback_dict"]
+)
+def test_a_fallback_that_reaches_the_agent_withholds_a_negative(
+    source: DiscoverySource, external_id: str, model: str, key: str
+) -> None:
+    for value in ([model], [{"model": model}], [{"gpt-4o": [model]}]):
+        assert match(source, external_id, {"a": {**OPENAI, key: value}}) == unresolved("a")
+
+
+@pytest.mark.parametrize(("source", "external_id", "model"), CLOUDS)
+def test_fallbacks_to_ordinary_models_stay_a_negative(source: DiscoverySource, external_id: str, model: str) -> None:
+    params: Final = {
+        **OPENAI,
+        "fallbacks": ["gpt-4o-mini", {"model": "anthropic/claude", "api_key": "os.environ/KEY"}],
+        "model_list": [{"model_name": "a", "litellm_params": {"model": "openai/gpt-4o"}}],
+        "extra_body": {"metadata": {"team": "support"}},
+    }
+    assert match(source, external_id, {"a": params}) == NOT_REGISTERED
+
+
+@pytest.mark.parametrize("key", ["agent", "agent_reference"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_request_naming_the_agent_at_another_agents_address_stays_unresolved(key: str, nested: bool) -> None:
+    named: Final = {key: {"type": "agent_reference", "name": "Billing"}}
+    params: Final = {
+        "api_base": FOUNDRY_URL + A2A_PATH.format("Support"),
+        **({"extra_body": named} if nested else named),
+    }
+    assert match(FOUNDRY, FOUNDRY.scope + "/Billing", {"a": params}) == unresolved("a")
+
+
+@pytest.mark.parametrize(("source", "external_id", "model"), CLOUDS)
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"fallbacks": "os.environ/FALLBACKS"},
+        {"api_base": "os.environ/BASE"},
+        {"prompt_id": "stored"},
+    ],
+)
+def test_what_cannot_be_followed_is_unknown_only_for_that_cloud(
+    source: DiscoverySource, external_id: str, model: str, extra: Mapping[str, object]
+) -> None:
+    provider: Final = model.split("/")[0]
+    params: Final = {"model": provider + "/another", "custom_llm_provider": provider, **extra}
+    assert match(source, external_id, {"a": params}).status == "unknown"
+    assert (
+        match(source, external_id, {"a": {**OPENAI, **extra, "api_base": "https://api.openai.com"}}) == NOT_REGISTERED
+    )
+
+
+def _calls_openai(**extra: object) -> Mapping[str, object]:
+    return {"model": "gpt-4o", "custom_llm_provider": "openai", **extra}
+
+
+@pytest.mark.parametrize(
+    ("credentials", "expected"),
+    [
+        ({"self": {"fallbacks": [_calls_openai(litellm_credential_name="self")]}}, NOT_REGISTERED),
+        (
+            {
+                "self": {"fallbacks": [_calls_openai(litellm_credential_name="other")]},
+                "other": {"fallbacks": [_calls_openai(litellm_credential_name="self")], "api_base": FOUNDRY_URL},
+            },
+            unresolved("a"),
+        ),
+    ],
+)
+def test_credentials_that_name_each_other_are_read_once(
+    credentials: Mapping[str, Mapping[str, object]], expected: Registration
+) -> None:
+    target: Final = Target(_calls_openai(litellm_credential_name="self"), credentials=credentials)
+    assert registration(FOUNDRY, FOUNDRY.scope + "/Billing", {"a": target}, True) == expected
+
+
+def test_each_agent_is_walked_once_however_many_cloud_agents_are_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    walk: Final = targets_module._walk
+    walked: Final[list[object]] = []
+    monkeypatch.setattr(targets_module, "_walk", lambda value: walked.append(value) or walk(value))
+    agents: Final = {name: Target(_calls_openai(fallbacks=["gpt-4o-mini"])) for name in ("a", "b", "c")}
+    built: Final = len(walked)
+    for number in range(100):
+        assert registration(FOUNDRY, FOUNDRY.scope + f"/agent{number}", agents, True) == NOT_REGISTERED
+    assert built and len(walked) == built
 
 
 def test_registered_foundry_agent_does_not_hide_its_neighbors() -> None:

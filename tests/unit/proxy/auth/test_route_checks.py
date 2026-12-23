@@ -5772,13 +5772,16 @@ def test_a_viewer_learns_nothing_about_a_change_it_cannot_decide(
         assert refused.value.status_code == 403
 
 
-@pytest.mark.parametrize("action", ["decide", "withdraw"])
+@pytest.mark.parametrize(
+    "route",
+    ["/v1/change_requests/any-id/decide", "/v1/change_requests/any-id/withdraw", "/v1/agents/any-id/rollback"],
+    ids=["decide", "withdraw", "rollback"],
+)
 @pytest.mark.parametrize("switch", ["true", "false"])
 def test_an_internal_viewer_learns_nothing_about_a_change_it_cannot_decide(
-    monkeypatch: pytest.MonkeyPatch, action: str, switch: str
+    monkeypatch: pytest.MonkeyPatch, route: str, switch: str
 ) -> None:
     monkeypatch.setenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS", switch)
-    route: Final = f"/v1/change_requests/any-id/{action}"
 
     def check() -> None:
         RouteChecks.non_proxy_admin_allowed_routes_check(
