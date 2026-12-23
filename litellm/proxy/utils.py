@@ -278,7 +278,7 @@ from litellm.proxy.common_utils.config_sync_pubsub import publish_config_param_c
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_settings
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db import tool_registry_writer
-from litellm.proxy.db.applied_budget_writer import KEY_BUDGET_ID_PREFIX
+from litellm.proxy.db.applied_budget_writer import COPIED_BUDGET_AUTHOR
 from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.create_views import (
     create_missing_views,
@@ -8201,7 +8201,7 @@ class PrismaClient:
                         where={
                             "NOT": [
                                 {"budget_duration": None},
-                                {"budget_id": {"startswith": KEY_BUDGET_ID_PREFIX}},
+                                {"created_by": COPIED_BUDGET_AUTHOR},
                             ],
                             "OR": [
                                 {"budget_reset_at": None},

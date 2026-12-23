@@ -12,6 +12,7 @@ from typing_extensions import LiteralString
 from litellm._logging import verbose_proxy_logger
 
 KEY_BUDGET_ID_PREFIX: Final = "applied:key:"
+COPIED_BUDGET_AUTHOR: Final = "litellm:applied-budget-copy"
 
 _COPY_KEY_BUDGETS_SQL: Final = """
 WITH effective AS (
@@ -34,14 +35,14 @@ WITH effective AS (
         tpm_limit, rpm_limit, tpd_limit, model_max_budget, budget_duration, created_at, created_by, updated_at,
         updated_by)
     SELECT applied_budget_id, max_budget, soft_budget, max_parallel_requests, tpm_limit, rpm_limit, tpd_limit,
-        model_max_budget, budget_duration, NOW() AT TIME ZONE 'UTC', 'litellm', NOW() AT TIME ZONE 'UTC', 'litellm'
+        model_max_budget, budget_duration, NOW() AT TIME ZONE 'UTC', $3::text, NOW() AT TIME ZONE 'UTC', $3::text
     FROM effective WHERE applied_budget_id = $2::text || token ORDER BY token
     ON CONFLICT (budget_id) DO UPDATE SET max_budget = EXCLUDED.max_budget, soft_budget = EXCLUDED.soft_budget,
         max_parallel_requests = EXCLUDED.max_parallel_requests, tpm_limit = EXCLUDED.tpm_limit,
         rpm_limit = EXCLUDED.rpm_limit, tpd_limit = EXCLUDED.tpd_limit,
         model_max_budget = EXCLUDED.model_max_budget, budget_duration = EXCLUDED.budget_duration,
         updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by
-    WHERE (stored.max_budget, stored.soft_budget, stored.max_parallel_requests, stored.tpm_limit, stored.rpm_limit,
+    WHERE stored.created_by = EXCLUDED.created_by AND (stored.max_budget, stored.soft_budget, stored.max_parallel_requests, stored.tpm_limit, stored.rpm_limit,
         stored.tpd_limit, stored.model_max_budget, stored.budget_duration)
         IS DISTINCT FROM (EXCLUDED.max_budget, EXCLUDED.soft_budget, EXCLUDED.max_parallel_requests,
         EXCLUDED.tpm_limit, EXCLUDED.rpm_limit, EXCLUDED.tpd_limit, EXCLUDED.model_max_budget,
@@ -74,7 +75,9 @@ async def copy_key_budgets(transaction: _RawExecutor, tokens: Iterable[str]) -> 
     """Runs in the transaction that charged ``tokens``, whose row locks keep two pods from copying out of order."""
     _ = await transaction.execute_raw("SAVEPOINT applied_budgets")
     try:
-        _ = await transaction.execute_raw(_COPY_KEY_BUDGETS_SQL, sorted(tokens), KEY_BUDGET_ID_PREFIX)
+        _ = await transaction.execute_raw(
+            _COPY_KEY_BUDGETS_SQL, sorted(tokens), KEY_BUDGET_ID_PREFIX, COPIED_BUDGET_AUTHOR
+        )
     except Exception:  # noqa: BLE001  # nothing reads the copy yet, so it must never cost the key its charge
         _ = await transaction.execute_raw("ROLLBACK TO SAVEPOINT applied_budgets")
         verbose_proxy_logger.exception("Could not copy key budgets to LiteLLM_AppliedBudget")

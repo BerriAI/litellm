@@ -18,7 +18,7 @@ from litellm.proxy._types import (
     user_api_key_has_admin_view,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.db.applied_budget_writer import KEY_BUDGET_ID_PREFIX
+from litellm.proxy.db.applied_budget_writer import COPIED_BUDGET_AUTHOR
 from litellm.proxy.list_api.common import (
     PROBLEM_TYPE_BASE,
     ManagementProblem,
@@ -108,7 +108,7 @@ _BUDGET_DURATION_SECONDS: Final = f"""(
 
 def _listed(clauses: str) -> str:
     """Leaves out the rows that only mirror one key's own limits."""
-    created_by_people: Final = f"budget_id NOT LIKE '{KEY_BUDGET_ID_PREFIX}%'"
+    created_by_people: Final = f"created_by <> '{COPIED_BUDGET_AUTHOR}'"
     return f"{clauses} AND {created_by_people}" if clauses else created_by_people
 
 

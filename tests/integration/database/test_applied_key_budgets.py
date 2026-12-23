@@ -227,6 +227,12 @@ async def test_a_failed_copy_still_saves_a_charge_applied_from_the_ledger(databa
 async def test_copied_key_limits_stay_out_of_budget_lists_and_the_reset_job(
     database: str, client: PrismaClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _run(
+        database,
+        'INSERT INTO "LiteLLM_BudgetTable" (budget_id, budget_duration, created_by, updated_by) '
+        f"VALUES ('{KEY_BUDGET_ID_PREFIX}mine', '1d', 'admin', 'admin')",
+    )
+    visible: Final = {"tier", f"{KEY_BUDGET_ID_PREFIX}mine"}
     await _charge(client, own=1.0, both=1.0)
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     admin: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -238,7 +244,7 @@ async def test_copied_key_limits_stay_out_of_budget_lists_and_the_reset_job(
         table_name="budget", query_type="find_all", reset_at=datetime(2040, 1, 1, tzinfo=timezone.utc)
     )
 
-    assert [row["budget_id"] if isinstance(row, dict) else row.budget_id for row in listed] == ["tier"]
-    assert [row.budget_id for row in paged] == ["tier"]
-    assert await executor.count(()) == 1
-    assert [row.budget_id for row in due] == ["tier"]
+    assert {row["budget_id"] if isinstance(row, dict) else row.budget_id for row in listed} == visible
+    assert {row.budget_id for row in paged} == visible
+    assert await executor.count(()) == 2
+    assert {row.budget_id for row in due} == visible

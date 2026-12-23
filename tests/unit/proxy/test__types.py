@@ -931,6 +931,6 @@ def test_config_update_keeps_the_request_parser_setting() -> None:
 
 @pytest.mark.parametrize(("written", "read"), [("off", "off"), ("'off'", "off"), ("copy", "copy"), ("null", None)])
 def test_applied_budgets_mode_reads_what_an_operator_writes_in_yaml(written: str, read: str | None):
-    settings = yaml.safe_load(f"applied_budgets_mode: {written}")
+    settings: Final = yaml.safe_load(f"applied_budgets_mode: {written}")
 
     assert ConfigGeneralSettings(**settings).applied_budgets_mode == read
