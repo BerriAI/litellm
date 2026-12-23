@@ -67,7 +67,7 @@ The chat keeps your conversation and shows what happened in plain words, and a n
 
 When the gateway rejects the extension's own sign-in, the extension forgets it and the status bar goes back to `LiteLLM: Sign in`. A provider group added by hand keeps showing the gateway's raw message, since its key lives in the Language Models editor. Pick a model lists the models again before it opens the picker. Try again first checks that the gateway answers at `/health/liveliness`, and only then lists the models again, so the LiteLLM models stay put while the gateway is still down. Anything else shows the gateway's own error message
 
-When the gateway answers from a fallback model because your Copilot seat is not connected, you get the answer plus a warning with a Connect Copilot seat button, so a fallback never hides a seat problem. The extension asks the gateway for the errors a fallback hid, and the gateway sends the exact reason when an admin turns it on
+When the gateway answers from a fallback model because your Copilot seat is not connected, you get the answer plus a warning with a Connect Copilot seat button, so a fallback never hides a seat problem. When you signed in with SSO, the extension asks the gateway for the errors a fallback hid, and the gateway sends the exact reason when an admin turns it on
 
 ```yaml
 general_settings:

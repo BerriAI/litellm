@@ -206,17 +206,17 @@ export const fixedKeyAccess = (apiKey: string): SessionAccess => ({
 export const callWithSession = async <T>(
   sessions: SessionAccess,
   root: string,
-  call: (apiKey: string) => Promise<T>,
+  call: (apiKey: string, mode: StoredSession["kind"]) => Promise<T>,
   rejectedAsExpired: (value: T) => boolean,
 ): Promise<SessionCall<T>> => {
   const first = await sessions.credential(root);
   if (first.kind !== "ok") {
     return { kind: "signed_out" };
   }
-  const value = await call(first.apiKey);
+  const value = await call(first.apiKey, first.mode);
   if (first.mode !== "sso" || !rejectedAsExpired(value)) {
     return { kind: "done", value, apiKey: first.apiKey };
   }
   const renewed = await sessions.renewAfterRejection(root, first.apiKey);
-  return renewed.kind === "ok" ? { kind: "done", value: await call(renewed.apiKey), apiKey: renewed.apiKey } : { kind: "signed_out" };
+  return renewed.kind === "ok" ? { kind: "done", value: await call(renewed.apiKey, renewed.mode), apiKey: renewed.apiKey } : { kind: "signed_out" };
 };

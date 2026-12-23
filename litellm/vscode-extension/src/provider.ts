@@ -302,7 +302,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
         const called = await callWithSession(
           this.deps.sessions,
           route.gatewayRoot,
-          (apiKey) => openWith({ baseUrl: route.gatewayRoot, apiKey }, sessionParams),
+          (apiKey, mode) => openWith({ baseUrl: route.gatewayRoot, apiKey }, mode === "sso" ? sessionParams : params),
           (opening) => opening.kind === "rejected" && isExpiredSession(classifyThrown(opening.error)),
         );
         if (called.kind === "signed_out") {

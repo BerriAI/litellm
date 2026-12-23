@@ -107,6 +107,7 @@ class FakeSessions implements SessionAccess {
   constructor(
     private token: string | undefined,
     private readonly renewedToken: string | undefined = undefined,
+    private readonly mode: "sso" | "key" = "sso",
   ) {}
 
   rotate(token: string): void {
@@ -115,7 +116,7 @@ class FakeSessions implements SessionAccess {
 
   async credential(): Promise<CredentialLookup> {
     this.credentialCalls += 1;
-    return this.token === undefined ? { kind: "signed_out" } : { kind: "ok", apiKey: this.token, mode: "sso" };
+    return this.token === undefined ? { kind: "signed_out" } : { kind: "ok", apiKey: this.token, mode: this.mode };
   }
 
   async renewAfterRejection(_root: string, rejected: string): Promise<CredentialLookup> {
@@ -639,6 +640,13 @@ describe("fallback errors on the extension's own session", () => {
     expect(sessionRequest?.params).toMatchObject({ include_fallback_errors: true });
     expect(manualRequest?.params).not.toHaveProperty("include_fallback_errors");
     expect(Object.keys(manualRequest?.params ?? {}).sort()).toEqual(["messages", "model", "stream", "stream_options"]);
+  });
+
+  it("leaves the flag off a signed-in virtual key, whose gateway may predate it and pass it to the provider", async () => {
+    const client = fakeGateway();
+    const { provider } = harness({ gateway: client, sessions: new FakeSessions("sk-virtual", undefined, "key") });
+    await collect(provider, model({ route: sessionRoute })).run;
+    expect(client.streamRequests[0]?.params).not.toHaveProperty("include_fallback_errors");
   });
 
   it("warns from the gateway's fallback metadata chunk when it names a Copilot error", async () => {
