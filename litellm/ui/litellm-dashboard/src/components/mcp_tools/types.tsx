@@ -443,6 +443,7 @@ export const MCP_REACHABLE_DESCRIPTION: ParseKeys = "mcpTools.reachableDescripti
 export interface MCPServer {
   server_id: string;
   is_config?: boolean;
+  needs_oauth_client?: string | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;
@@ -666,3 +667,11 @@ export interface MCPServerUserCredentialListItem {
 
 export const isRefusal = (error: unknown): error is ApiError =>
   error instanceof ApiError && [400, 401, 403, 404, 422].includes(error.status);
+
+export class OAuthClientMissingError extends Error {}
+
+export const oauthClientMissingError = (body: unknown): OAuthClientMissingError | null => {
+  const detail = (body as { detail?: { error?: unknown; error_description?: unknown } } | null)?.detail;
+  if (detail?.error !== "oauth_client_missing") return null;
+  return new OAuthClientMissingError(String(detail.error_description));
+};

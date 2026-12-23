@@ -15309,6 +15309,10 @@
         "connected": "Connected",
         "update": "Update",
         "connect": "Connect"
+      },
+      "oauthClient": {
+        "missing": "Client ID needed",
+        "configHint": "Set client_id for this server in config.yaml"
       }
     },
     "userEnvVarsModal": {

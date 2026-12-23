@@ -68,7 +68,9 @@ _CONFIG_AS_STORED: Final = frozenset({"extra_headers", "audience", "subject_toke
 _CONFIG_NAMES_ONLY: Final = frozenset({"static_headers", "env_vars"})
 CONFIG: Final = _ADDRESSES | _CONFIG_AS_STORED | _CONFIG_NAMES_ONLY
 _REWRITTEN: Final = frozenset({"mcp_info", "health_check_error"})
-NEVER: Final = frozenset({"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding"})
+NEVER: Final = frozenset(
+    {"credentials", "command", "args", "env", "pinned_tools", "oauth_identity_binding", "needs_oauth_client"}
+)
 _SHOWN_INFO: Final = frozenset(
     {
         "server_name",

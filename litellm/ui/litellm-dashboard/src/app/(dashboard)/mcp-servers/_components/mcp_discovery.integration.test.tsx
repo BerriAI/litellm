@@ -430,6 +430,30 @@ describe("MCPDiscovery", () => {
       expect(screen.getByRole("button", { name: "Gmail: Change to everyone" })).toBeInTheDocument();
     });
 
+    it("says what a server needs until its client is saved", async () => {
+      serves([gmail]);
+      const waiting = [onGateway("gmail", { needs_oauth_client: "gmail" })];
+      const { rerender } = render(<MCPDiscovery {...defaultProps} existing={waiting} />);
+      expect(await screen.findByText(/^Needs a client ID/)).toBeInTheDocument();
+      expect(screen.queryByText(/^Installed/)).not.toBeInTheDocument();
+
+      rerender(<MCPDiscovery {...defaultProps} existing={[onGateway("gmail", { needs_oauth_client: null })]} />);
+      expect(screen.getByText(/^Installed/)).toBeInTheDocument();
+      expect(screen.queryByText(/^Needs a client ID/)).not.toBeInTheDocument();
+    });
+
+    it("sends a config server without a client to config.yaml, with no Set up", async () => {
+      serves([gmail]);
+      const waiting = onGateway("gmail", { needs_oauth_client: "gmail", is_config: true });
+      const { rerender } = render(<MCPDiscovery {...defaultProps} existing={[waiting]} />);
+      expect(await screen.findByText("Set client_id for this server in config.yaml")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Set up Gmail" })).not.toBeInTheDocument();
+
+      rerender(<MCPDiscovery {...defaultProps} existing={[{ ...waiting, needs_oauth_client: null }]} />);
+      expect(screen.getByText(/^Installed/)).toBeInTheDocument();
+      expect(screen.queryByText(/config\.yaml/)).not.toBeInTheDocument();
+    });
+
     it("offers the access choice when only installed setup rows are shown", async () => {
       serves([gmail]);
       render(<MCPDiscovery {...defaultProps} existing={[onGateway("gmail")]} />);
@@ -515,6 +539,14 @@ describe("MCPDiscovery", () => {
 
       expect(defaultProps.onSelectServer).toHaveBeenCalledExactlyOnceWith(gmail);
       expect(installMCPServers).not.toHaveBeenCalled();
+    });
+
+    it("does not call a server installed while it still needs a client ID", async () => {
+      serves([gmail]);
+      render(<MCPDiscovery {...defaultProps} existing={[onGateway("gmail", { needs_oauth_client: "gmail" })]} />);
+
+      expect(await setUp("Gmail")).toBeDisabled();
+      expect(screen.queryByText(/^Installed/)).not.toBeInTheDocument();
     });
 
     it.each([

@@ -275,8 +275,10 @@ if MCP_AVAILABLE:
     )
     from litellm.proxy.mcp_server.mcp_catalog import (
         CatalogPreset,
+        echoes_discovered_issuer,
         load_mcp_catalog,
         mcp_url_key,
+        missing_client_detail,
         one_click_refusal,
     )
     from litellm.proxy.mcp_server.mcp_server_manager import (
@@ -732,13 +734,15 @@ if MCP_AVAILABLE:
             setattr(redacted_server, "credentials", _preserved_admin_config_credentials(redacted_server.credentials))
 
         is_public: Final = global_mcp_server_manager.is_mcp_server_public(redacted_server.server_id)
+        missing: Final = missing_client_detail(global_mcp_server_manager.get_registry().get(redacted_server.server_id))
         return redacted_server.model_copy(
             update={
+                "needs_oauth_client": missing["catalog_name"] if missing else None,
                 "mcp_info": {
                     **(strip_admin_oauth_url_trust(redacted_server.mcp_info) or {}),
                     "is_public": is_public,
                     "is_public_explicit": is_public and redacted_server.server_id in (litellm.public_mcp_servers or ()),
-                }
+                },
             }
         )
 
@@ -847,6 +851,7 @@ if MCP_AVAILABLE:
         """
         sanitized: Final = _redact_mcp_credentials(mcp_server)
         sanitized.credentials = None
+        sanitized.needs_oauth_client = None
         sanitized.pinned_tools = None
         # URL is the highest-impact vector: many MCP integrations embed
         # the upstream API key directly in the path. spec_path can carry
@@ -893,6 +898,7 @@ if MCP_AVAILABLE:
 
         sanitized: Final = _redact_mcp_credentials(mcp_server)
         sanitized.credentials = None
+        sanitized.needs_oauth_client = None
         sanitized.pinned_tools = None
 
         # Remove potentially sensitive config + identity fields.
@@ -3499,6 +3505,13 @@ if MCP_AVAILABLE:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    def _drop_echoed_issuer(payload: UpdateMCPServerRequest) -> None:
+        """The edit form, and any client that reads a server and writes it back, sends the discovered issuer. A caller
+        that asks to have what it sends kept means it."""
+        registered: Final = global_mcp_server_manager.get_registry().get(payload.server_id)
+        if not payload.preserve_explicit_oauth_settings and echoes_discovered_issuer(registered, payload.issuer):
+            payload.model_fields_set.discard("issuer")
+
     @router.put(
         "/server",
         description="Allows deleting mcp serves in the db",
@@ -3532,6 +3545,7 @@ if MCP_AVAILABLE:
             "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
         )
 
+        _drop_echoed_issuer(payload)
         payload_fields_set: Final = set(payload.fields_set())
 
         # Validate and normalize payload fields
