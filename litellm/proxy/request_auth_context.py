@@ -1,3 +1,5 @@
+from collections.abc import Generator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final
 
@@ -15,4 +17,14 @@ def log_destination_auth() -> "UserAPIKeyAuth | None":
     return LOG_DESTINATION_AUTH.get(REQUEST_AUTH.get())
 
 
-__all__ = ["LOG_DESTINATION_AUTH", "REQUEST_AUTH", "log_destination_auth"]
+@contextmanager
+def logging_for(auth: "UserAPIKeyAuth | None") -> Generator[None, None, None]:
+    """Send the logs set up inside to the organization of ``auth``, whoever's request is being served."""
+    token: Final = LOG_DESTINATION_AUTH.set(auth)
+    try:
+        yield
+    finally:
+        LOG_DESTINATION_AUTH.reset(token)
+
+
+__all__ = ["LOG_DESTINATION_AUTH", "REQUEST_AUTH", "log_destination_auth", "logging_for"]

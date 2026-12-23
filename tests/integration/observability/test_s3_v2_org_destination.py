@@ -36,6 +36,9 @@ SHORT_LIVED_ROLE: Final = "arn:aws:iam::123456789012:role/short-lived"
 DENIED_ROLE: Final = "arn:aws:iam::123456789012:role/denied"
 ASSUMED_KEY_PREFIX: Final = "EXAMPLE-ASSUMED-"
 DESTINATION_CACHE_SECONDS: Final = 3
+FAL_MODEL: Final = "tripo3d/h3.1/text-to-3d"
+FAL_JOBS: Final = "/tripo3d/h3.1/requests"
+STILL_RUNNING: Final = "still-running"
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,24 +182,40 @@ def _provider(request: Request) -> Reply:
     return replace(reply, abort_after=1) if UPSTREAM_ABORT.encode() in request.body else reply
 
 
+def _fal(request: Request) -> Reply:
+    """A job queue where every job is named by its prompt, and a ``STILL_RUNNING`` one never says it has finished."""
+    if request.method == "POST":
+        job: Final = object_value(json.loads(request.body))["prompt"]
+        return Reply(body=json.dumps({"request_id": job, "status": "IN_QUEUE"}).encode())
+    if request.target.endswith("/status"):
+        status: Final = "IN_PROGRESS" if STILL_RUNNING in request.target else "COMPLETED"
+        return Reply(body=json.dumps({"status": status}).encode())
+    return Reply(
+        body=json.dumps({"model_mesh": {"url": "https://fal.media/model.glb"}}).encode(),
+        headers={"x-fal-billable-units": "10"},
+    )
+
+
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
     directory: Final = tmp_path_factory.mktemp("org-s3")
     sink: Final = BucketSink()
     sts: Final = RoleSts()
-    overrides: Final = {
-        "DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "1",
-        "S3_TEST_PREFIX": "resolved-prefix",
-    }
     with (
         gateway_from_environment() as shared,
         wire_server(_provider) as provider,
+        wire_server(_fal) as fal,
         wire_server(sink.respond) as store,
         wire_server(sts.respond) as sts_server,
         owned_proxy(
             shared,
             directory,
-            overrides,
+            {
+                "DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "1",
+                "S3_TEST_PREFIX": "resolved-prefix",
+                "FAL_AI_QUEUE_API_BASE": fal.url,
+                "FAL_AI_API_KEY": "synthetic-fal-key",
+            },
             config=s3_config(
                 directory,
                 store.url,
@@ -750,6 +769,58 @@ def test_a_refused_request_logs_to_the_bucket_of_the_organization_its_log_names(
         assert status == refusal, answer
         log: Final = rig.lands_only_in("org-bucket", marker)
         assert object_value(log.payload["metadata"])["user_api_key_org_id"] == org
+
+
+@pytest.mark.parametrize("settled_by", ("the proxy's poll", "another organization's read"))
+def test_the_bill_of_a_background_job_logs_to_the_bucket_of_its_submitters_organization(
+    rig: Rig, settled_by: str
+) -> None:
+    routes: Final[dict[str, JsonValue]] = {"allowed_passthrough_routes": ["/fal_ai"]}
+    with rig.proxy.scenario() as scenario:
+        owner, other = (
+            scenario.organization(metadata={"logging": [_s3_entry(bucket)]})
+            for bucket in ("org-owner-bucket", "org-other-bucket")
+        )
+        team: Final = scenario.team()
+        submitters: Final = (
+            ("org-owner-bucket", scenario.key(organization_id=owner, **routes)),
+            ("org-owner-bucket", scenario.key(team_id=team, **routes)),
+            (BUCKET, scenario.key(**routes)),
+        )
+        joined: Final = rig.proxy.request("POST", "/team/update", {"team_id": team, "organization_id": owner})
+        assert joined.status_code == 200, joined.text
+        reader: Final = scenario.key(organization_id=other, **routes)
+        read: Final = settled_by == "another organization's read"
+
+        def submitted(key: str) -> str:
+            job: Final = f"{_marker()}-{STILL_RUNNING}" if read else _marker()
+            answer: Final = rig.proxy.request(
+                "POST", f"/fal_ai/{FAL_MODEL}", {"prompt": job, "texture": False}, key=key
+            )
+            assert answer.status_code == 200, answer.text
+            if read:
+                result: Final = rig.proxy.request("GET", f"/fal_ai{FAL_JOBS}/{job}", key=reader)
+                assert result.status_code == 200, result.text
+            return answer.headers["x-litellm-call-id"]
+
+        def bill_of(call: str) -> float:
+            (row,) = eventually(
+                lambda: rig.proxy.rows(
+                    'SELECT spend FROM "LiteLLM_SpendLogs" WHERE request_id = %s', (f"{call}_background_cost",)
+                ),
+                bool,
+                seconds=90,
+            )
+            return float(str(row["spend"]))
+
+        def logs_of(call: str) -> tuple[tuple[str, JsonValue], ...]:
+            found: Final = eventually(lambda: rig.sink.logs_of(call), lambda logs: len(logs) == 2, seconds=30)
+            return tuple((log.path.split("/", 1)[0], log.payload["response_cost"]) for log in found)
+
+        for bucket, call in tuple((bucket, submitted(key)) for bucket, key in submitters):
+            bill = bill_of(call)
+            assert bill > 0
+            assert sorted(logs_of(call)) == [(bucket, 0), (bucket, pytest.approx(bill))]
 
 
 def _advised(rig: Rig, executor: str, advisor: str, key: str, text: str, **extra: JsonValue) -> int:

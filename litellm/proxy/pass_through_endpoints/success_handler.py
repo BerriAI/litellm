@@ -26,7 +26,12 @@ from litellm.litellm_core_utils.core_helpers import (
     proxy_request_headers,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.proxy._types import PassThroughEndpointLoggingResultValues, PassThroughEndpointLoggingTypedDict
+from litellm.proxy._types import (
+    PassThroughEndpointLoggingResultValues,
+    PassThroughEndpointLoggingTypedDict,
+    UserAPIKeyAuth,
+)
+from litellm.proxy.request_auth_context import logging_for
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
     BackgroundResponseSettlement,
@@ -234,7 +239,26 @@ async def proxy_creator_logging_wiring(
     except Exception as e:  # noqa: BLE001  # an unresolved creator key bills spend only instead of failing the bill
         verbose_proxy_logger.warning("Could not load the key that created a background response: %s", e)
         return None
-    return resolve_team_callback_wiring(creator_key, proxy_config, "background response creator bill")
+    key_and_team_only: Final = creator_key.model_copy(update={"organization_metadata": None})
+    return resolve_team_callback_wiring(key_and_team_only, proxy_config, "background response creator bill")
+
+
+async def _creator_log_destination(context: BackgroundResponseCreateContext) -> UserAPIKeyAuth | None:
+    """The organization on the creator's spend row, whose S3 destination gets the bill whoever reads the response."""
+    from litellm.proxy.auth.user_api_key_auth import (
+        _inherit_org_identity,  # pyright: ignore[reportPrivateUsage]  # the lookup that answered requests use
+    )
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    org_id: Final = context.metadata.get("user_api_key_org_id")
+    if not isinstance(org_id, str):
+        return None
+    creator: Final = UserAPIKeyAuth(org_id=org_id)
+    await asyncio.wait_for(
+        _inherit_org_identity(creator, None, prisma_client, user_api_key_cache, None, None),
+        timeout=BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
+    )
+    return creator
 
 
 async def complete_despite_cancellation(work: Coroutine[object, object, None]) -> None:
@@ -651,19 +675,20 @@ class PassThroughEndpointLogging:
         litellm_params: Final = _creator_litellm_params(
             context, spend_only=context.no_log or (context.key_or_team_logging and not rewired)
         )
-        logging_obj: Final = rebuild_logging_obj(
-            model=context.model,
-            custom_llm_provider=context.custom_llm_provider,
-            call_type="pass_through_endpoint",
-            litellm_call_id=context.litellm_call_id,
-            function_id=context.litellm_call_id,
-            litellm_trace_id=context.litellm_trace_id,
-            start_time=run_started_at,
-            litellm_params=litellm_params,
-            dynamic_success_callbacks=None if wiring is None else wiring.success_callbacks,
-            dynamic_failure_callbacks=None if wiring is None else wiring.failure_callbacks,
-            logging_kwargs=None if wiring is None else wiring.logging_kwargs,
-        )
+        with logging_for(await _creator_log_destination(context)):
+            logging_obj: Final = rebuild_logging_obj(
+                model=context.model,
+                custom_llm_provider=context.custom_llm_provider,
+                call_type="pass_through_endpoint",
+                litellm_call_id=context.litellm_call_id,
+                function_id=context.litellm_call_id,
+                litellm_trace_id=context.litellm_trace_id,
+                start_time=run_started_at,
+                litellm_params=litellm_params,
+                dynamic_success_callbacks=None if wiring is None else wiring.success_callbacks,
+                dynamic_failure_callbacks=None if wiring is None else wiring.failure_callbacks,
+                logging_kwargs=None if wiring is None else wiring.logging_kwargs,
+            )
         if context.disabled_callbacks:
             logging_obj.standard_callback_dynamic_params["litellm_disabled_callbacks"] = list(
                 context.disabled_callbacks

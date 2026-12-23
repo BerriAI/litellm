@@ -30,13 +30,21 @@ from litellm.integrations.custom_logger_v2.legacy import KwargsFields
 from litellm.integrations.custom_logger_v2.field_sources import HookArgs, with_sources
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.integrations.s3_v2 import S3Logger
+from litellm.interactions.background_cost_polling import (
+    BackgroundInteractionCreateContext,
+    BackgroundInteractionPollContext,
+    InMemoryBackgroundSettlementStore,
+    PendingBackgroundInteraction,
+    maybe_settle_background_interaction_before_delete,
+)
 from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.litellm_logging import LOGGING_KEYS, V2_ASYNC_LOGGING_LINE
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.bedrock import base_aws_llm
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.request_auth_context import LOG_DESTINATION_AUTH, REQUEST_AUTH
+from litellm.proxy.request_auth_context import LOG_DESTINATION_AUTH, REQUEST_AUTH, log_destination_auth
 from litellm.types.integrations.custom_logger_v2 import Outcome
+from litellm.types.interactions import InteractionsAPIResponse
 
 COMPARED_HEADERS: Final = (
     "content-type",
@@ -1753,6 +1761,63 @@ async def _buckets_of_a_nested_and_a_later_call(
     puts: Final = {json.loads(put.body)["messages"][0]["content"]: put.path.split("/")[1] for put in bucket.puts()}
     assert len(bucket.puts()) == 2
     return puts["nested"], puts["later"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("created_in", "expected"), [("org-1", "org-bucket"), ("org-2", "logs"), (None, "logs")])
+async def test_a_delete_logs_the_background_interaction_it_settles_for_the_org_that_created_it(
+    bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch, created_in: str | None, expected: str
+) -> None:
+    proxy_wide: Final = await _logger(monkeypatch, bucket, {})
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [proxy_wide])
+    monkeypatch.setattr(litellm, "success_callback", [proxy_wide])
+    monkeypatch.setattr(litellm, "_async_success_callback", [proxy_wide])
+    created_at: Final = datetime.now(timezone.utc)
+    store: Final = InMemoryBackgroundSettlementStore()
+    await store.register(
+        PendingBackgroundInteraction(
+            interaction_id="interactions/background",
+            custom_llm_provider="gemini",
+            created_at=created_at,
+            create_context=BackgroundInteractionCreateContext(
+                model="gemini-2.5-flash",
+                call_type="acreate_interaction",
+                litellm_call_id="background-call",
+                function_id="background-function",
+                litellm_trace_id="background-trace",
+                start_time=created_at,
+                custom_llm_provider="gemini",
+                metadata={"user_api_key_org_id": created_in},
+                custom_pricing={},
+            ),
+        )
+    )
+
+    async def finished(context: BackgroundInteractionPollContext) -> InteractionsAPIResponse:
+        return InteractionsAPIResponse(
+            id=context.interaction_id,
+            model="gemini-2.5-flash",
+            status="completed",
+            steps=[],
+            usage={"total_input_tokens": 10, "total_output_tokens": 5, "total_tokens": 15},
+        )
+
+    async def written() -> None:
+        while not bucket.puts():
+            await asyncio.sleep(0.01)
+            await GLOBAL_LOGGING_WORKER.flush()
+            for logger in tuple(cb for cb in litellm_logging._in_memory_loggers if isinstance(cb, S3Logger)):
+                await logger.flush_queue()
+
+    deleter: Final = _org_caller()
+    with _serving(deleter):
+        settled: Final = await maybe_settle_background_interaction_before_delete(
+            "interactions/background", {}, fetch_interaction=finished, store=store
+        )
+        assert log_destination_auth() is deleter
+    assert settled == "billed"
+    await asyncio.wait_for(written(), timeout=20)
+    assert [put.path.split("/")[1] for put in bucket.puts()] == [expected]
 
 
 @pytest.mark.asyncio

@@ -404,16 +404,21 @@ def rebuild_logging_obj(
 
 
 def _rebuild_logging_obj(create_context: BackgroundInteractionCreateContext) -> "LiteLLMLoggingObj":
-    return rebuild_logging_obj(
-        model=create_context.model,
-        custom_llm_provider=create_context.custom_llm_provider,
-        call_type=create_context.call_type,
-        litellm_call_id=create_context.litellm_call_id,
-        function_id=create_context.function_id,
-        litellm_trace_id=create_context.litellm_trace_id,
-        start_time=create_context.start_time,
-        litellm_params={"metadata": dict(create_context.metadata), **create_context.custom_pricing},
-    )
+    from litellm.proxy.request_auth_context import log_destination_auth, logging_for
+
+    served: Final = log_destination_auth()
+    same_org: Final = served is not None and served.org_id == create_context.metadata.get("user_api_key_org_id")
+    with logging_for(served if same_org else None):
+        return rebuild_logging_obj(
+            model=create_context.model,
+            custom_llm_provider=create_context.custom_llm_provider,
+            call_type=create_context.call_type,
+            litellm_call_id=create_context.litellm_call_id,
+            function_id=create_context.function_id,
+            litellm_trace_id=create_context.litellm_trace_id,
+            start_time=create_context.start_time,
+            litellm_params={"metadata": dict(create_context.metadata), **create_context.custom_pricing},
+        )
 
 
 async def _settled_elsewhere(context: BackgroundInteractionPollContext) -> bool:

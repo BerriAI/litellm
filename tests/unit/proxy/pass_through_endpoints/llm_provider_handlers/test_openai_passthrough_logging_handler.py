@@ -4562,6 +4562,10 @@ class TestOpenAIPassthroughBackgroundResponseCreatorBilling:
                         }
                     ]
                 },
+                org_id="org-the-key-is-in-now",
+                organization_metadata={
+                    "logging": [{"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "its-bucket"}}]
+                },
             ),
         )
         monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace())
