@@ -5733,12 +5733,49 @@ def _litellm_params_of(entry: object) -> Mapping[str, object]:
 def _unresolved_env_reference_params(raw_entry: object, entry: object, served: Deployment) -> frozenset[str]:
     params: Final = _litellm_params_of(entry)
     return frozenset(
-        key
-        for key, raw_value in _litellm_params_of(raw_entry).items()
-        if _is_env_reference(raw_value)
-        and _is_missing(params.get(key))
-        and not _is_missing(served.litellm_params.get(key))
+        chain.from_iterable(
+            _unresolved_env_references(raw_value, params.get(key), served.litellm_params.get(key), path=key)
+            for key, raw_value in _litellm_params_of(raw_entry).items()
+        )
     )
+
+
+def _unresolved_env_references(
+    raw: object, resolved: object, served: object, *, path: str, depth: int = 0
+) -> Iterator[str]:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return
+    if _is_env_reference(raw):
+        if _is_missing(resolved) and not _is_missing(served):
+            yield path
+        return
+    raw_mapping: Final = _str_keyed(raw)
+    if raw_mapping is not None:
+        resolved_mapping: Final = _str_keyed(resolved) or {}
+        served_mapping: Final = _str_keyed(served) or {}
+        for key, value in raw_mapping.items():
+            yield from _unresolved_env_references(
+                value, resolved_mapping.get(key), served_mapping.get(key), path=f"{path}.{key}", depth=depth + 1
+            )
+        return
+    resolved_items: Final = _list_items(resolved)
+    served_items: Final = _list_items(served)
+    for index, value in enumerate(_list_items(raw)):
+        yield from _unresolved_env_references(
+            value,
+            _item_at(resolved_items, index),
+            _item_at(served_items, index),
+            path=f"{path}[{index}]",
+            depth=depth + 1,
+        )
+
+
+def _list_items(value: object) -> tuple[object, ...]:
+    return _CONFIG_MODEL_ENTRIES.validate_python(value) if isinstance(value, list) else ()
+
+
+def _item_at(items: tuple[object, ...], index: int) -> object:
+    return items[index] if index < len(items) else None
 
 
 def _is_env_reference(value: object) -> bool:

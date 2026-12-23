@@ -453,20 +453,28 @@ async def test_a_config_model_keeps_its_values_when_its_changed_ones_are_rejecte
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_info", ["", "    model_info: {id: luna-pinned}\n"], ids=["hashed-id", "own-id"])
 @pytest.mark.parametrize("left_value", [None, ""], ids=["deleted", "blanked"])
-async def test_a_config_model_keeps_its_key_when_the_env_var_holding_it_stops_resolving(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_info: str, left_value: str | None
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "      api_key: os.environ/QA_LUNA_KEY\n",
+        "      extra_headers: {X-Token: os.environ/QA_LUNA_KEY}\n",
+        "      extra_body: {plugins: [{id: web, token: os.environ/QA_LUNA_KEY}]}\n",
+    ],
+    ids=["top-level", "nested", "in-a-list"],
+)
+async def test_a_config_model_keeps_its_values_when_an_env_var_it_reads_stops_resolving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_info: str, left_value: str | None, reference: str
 ) -> None:
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text(
-        "model_list:\n"
-        "  - model_name: luna\n"
-        "    litellm_params:\n"
-        "      model: openai/gpt-chat\n"
-        "      api_key: os.environ/QA_LUNA_KEY\n" + model_info
+        "model_list:\n  - model_name: luna\n    litellm_params:\n      model: openai/gpt-chat\n" + reference + model_info
     )
     monkeypatch.setenv("QA_LUNA_KEY", "key-from-the-secret-store")
     proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
     (served_id,) = router.registry().names(kind="ids")
+    loaded: Final = router.registry().deployment(served_id)
+    assert loaded is not None
+    assert "key-from-the-secret-store" in loaded.litellm_params.model_dump_json()
 
     if left_value is None:
         monkeypatch.delenv("QA_LUNA_KEY")
@@ -478,7 +486,7 @@ async def test_a_config_model_keeps_its_key_when_the_env_var_holding_it_stops_re
     assert desired == frozenset({served_id})
     kept: Final = router.registry().deployment(served_id)
     assert kept is not None
-    assert kept.litellm_params.api_key == "key-from-the-secret-store"
+    assert kept.litellm_params == loaded.litellm_params
 
 
 @pytest.mark.asyncio
