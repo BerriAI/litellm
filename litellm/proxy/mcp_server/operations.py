@@ -69,6 +69,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     publish_cache_invalidation,
 )
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
+from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer.mcp_jwt_signer import signing_listings_as_tool_call
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     get_chain_id_from_headers,
@@ -2352,7 +2353,8 @@ async def execute_mcp_tool(
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     async with proxy_logging_obj.alert_if_hanging(f"{MCP_SPEND_LOG_MODEL_PREFIX}{name}", user_api_key_auth):
-        return await GatewayOperations().execute(operation, context)
+        with signing_listings_as_tool_call(name):
+            return await GatewayOperations().execute(operation, context)
 
 
 async def _execute_mcp_tool(
@@ -2514,6 +2516,7 @@ async def _execute_mcp_tool(
         name=original_tool_name,  # Use original name for logging
         arguments=arguments,
         server_name=server_name,
+        resolved_server=mcp_server,
         session_id=_mcp_session_id_from_headers(raw_headers),
     )
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
@@ -3756,8 +3759,9 @@ def _get_standard_logging_mcp_tool_call(
     arguments: dict[str, object],
     server_name: str | None,
     session_id: str | None = None,
+    resolved_server: MCPServer | None = None,
 ) -> StandardLoggingMCPToolCall:
-    mcp_server: Final = global_mcp_server_manager.get_mcp_server_from_tool_name(
+    mcp_server: Final = resolved_server or global_mcp_server_manager.get_mcp_server_from_tool_name(
         add_server_prefix_to_name(name, server_name) if server_name else name
     )
     namespaced_tool_name: Final = f"{server_name}/{name}" if server_name else name

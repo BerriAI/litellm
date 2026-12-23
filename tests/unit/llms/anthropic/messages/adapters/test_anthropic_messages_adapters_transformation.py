@@ -1360,6 +1360,23 @@ def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(mo
     }
 
 
+@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
+@pytest.mark.parametrize("blank_tail", ["\n", "\n\n", "\n   ", "\n\t\n "])
+def test_chat_translation_sends_no_blank_block_after_a_kept_billing_header_line(model: str, blank_tail: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": f"{billing}{blank_tail}",
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider="bedrock"
+    )
+
+    assert translated["messages"][0] == {"role": "system", "content": f"{billing}{blank_tail}"}
+
+
 @pytest.mark.parametrize(
     "system",
     [
