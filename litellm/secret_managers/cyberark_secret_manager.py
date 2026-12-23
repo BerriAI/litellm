@@ -11,7 +11,6 @@ import yaml
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.constants import CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -59,9 +58,7 @@ class CyberArkSecretManager(BaseSecretManager):
 
         # Tokens expire after ~8 minutes, so we cache for 5 minutes to be safe
         _refresh_interval: Final = int(os.environ.get("CYBERARK_REFRESH_INTERVAL", "300"))
-        self.cache = InMemoryCache(
-            max_size_in_memory=CREDENTIAL_CACHE_MAX_SIZE_IN_MEMORY, default_ttl=_refresh_interval
-        )
+        self.cache = InMemoryCache(default_ttl=_refresh_interval)
         self._cache_guard: Final = CacheWriteGuard()
 
         if premium_user is not True:
