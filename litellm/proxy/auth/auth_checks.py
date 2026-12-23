@@ -140,6 +140,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.guardrails.tool_name_extraction import (
     TOOL_CAPABLE_CALL_TYPES,
     extract_request_tool_names,
@@ -495,6 +496,9 @@ email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 
 _TEAM_MEMBERSHIP_INFLIGHT_MAX: Final = 10000
 _team_membership_inflight: Final = LimitedSizeOrderedDict(max_size=_TEAM_MEMBERSHIP_INFLIGHT_MAX)
+
+_TEAMS_SEEN_ON_THE_WRITER_MAX: Final = 10000
+_teams_seen_on_the_writer: Final = LimitedSizeOrderedDict(max_size=_TEAMS_SEEN_ON_THE_WRITER_MAX)
 
 
 class _TeamMembershipCacheMiss:
@@ -3769,6 +3773,13 @@ class TeamNotFoundError(HTTPException):
         super().__init__(status_code=404, detail=detail)
 
 
+class ObjectPermissionNotFoundError(HTTPException):
+    """The object permission row is provably absent, as opposed to merely unreadable."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=403, detail="Referenced object permission does not exist")
+
+
 class AccessGroupNotFoundError(HTTPException):
     """The access group row is provably absent, as opposed to merely unreadable. ``get_access_object``
     reports every failure as a 404, so a group that was never created and a database that would not
@@ -3795,28 +3806,91 @@ async def _find_team_retrying_a_lost_connection(
     return await teams.find_with_model_aliases(team_id, use_writer=use_writer)
 
 
+def _remember_the_writer_has_team(team_id: str) -> None:
+    if team_id in _teams_seen_on_the_writer:
+        del _teams_seen_on_the_writer[team_id]
+    _teams_seen_on_the_writer[team_id] = time.monotonic_ns()
+
+
+def _forget_a_team_the_writer_lacked_when_asked(team_id: str, asked_at: int) -> None:
+    if team_id in _teams_seen_on_the_writer and _teams_seen_on_the_writer[team_id] < asked_at:
+        del _teams_seen_on_the_writer[team_id]
+
+
+async def _find_team(
+    team_id: str, prisma_client: PrismaClient, *, use_writer: bool
+) -> LiteLLM_TeamTableCachedObj | None:
+    asked_at: Final = time.monotonic_ns()
+    stored: Final = await bounded_db_lookup(
+        _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
+    )
+    if stored is not None:
+        _remember_the_writer_has_team(team_id)
+    elif use_writer:
+        _forget_a_team_the_writer_lacked_when_asked(team_id, asked_at)
+    return stored
+
+
+def _the_replica_may_lag_on_a_team_the_writer_had(team_id: str, prisma_client: PrismaClient) -> bool:
+    return team_id in _teams_seen_on_the_writer and isinstance(prisma_client.db, RoutingPrismaWrapper)
+
+
+async def _find_team_on_the_writer_when_the_replica_misses_one_it_had(
+    team_id: str, prisma_client: PrismaClient, *, use_writer: bool
+) -> LiteLLM_TeamTableCachedObj | None:
+    stored: Final = await _find_team(team_id, prisma_client, use_writer=use_writer)
+    if stored is not None or use_writer or not _the_replica_may_lag_on_a_team_the_writer_had(team_id, prisma_client):
+        return stored
+    return await _find_team(team_id, prisma_client, use_writer=True)
+
+
 async def _get_team_db_check(
     team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None, *, use_writer: bool = False
 ) -> LiteLLM_TeamTableCachedObj | None:
-    response: LiteLLM_TeamTableCachedObj | None = await bounded_db_lookup(
-        _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
+    stored: Final = await _find_team_on_the_writer_when_the_replica_misses_one_it_had(
+        team_id, prisma_client, use_writer=use_writer
     )
+    if stored is not None or not team_id_upsert:
+        return stored
+    return await _create_team_or_read_it_from_the_writer(team_id, prisma_client)
 
-    if response is None and team_id_upsert:
-        from litellm.proxy.management_endpoints.team_endpoints import new_team
 
-        new_team_data: Final = NewTeamRequest(team_id=team_id)
+async def _create_team_or_read_it_from_the_writer(
+    team_id: str, prisma_client: PrismaClient
+) -> LiteLLM_TeamTableCachedObj:
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
 
-        mock_request: Final = Request(scope={"type": "http"})
-        system_admin_user: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-
+    try:
         created_team_dict: Final = await new_team(
-            data=new_team_data,
-            http_request=mock_request,
-            user_api_key_dict=system_admin_user,
+            data=NewTeamRequest(team_id=team_id),
+            http_request=Request(scope={"type": "http"}),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
-        response = LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
-    return response
+    except Exception as error:
+        on_writer: Final = await _find_team_on_the_writer_after_a_failed_create(team_id, prisma_client, error)
+        if on_writer is None:
+            raise
+        return on_writer
+    _remember_the_writer_has_team(team_id)
+    return LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
+
+
+async def _find_team_on_the_writer_after_a_failed_create(
+    team_id: str, prisma_client: PrismaClient, create_error: Exception
+) -> LiteLLM_TeamTableCachedObj | None:
+    try:
+        on_writer: Final = await _find_team(team_id, prisma_client, use_writer=True)
+    except Exception as read_error:  # noqa: BLE001  # best-effort read: its failure must not hide the create error
+        verbose_proxy_logger.warning(
+            "Could not create claimed team %s: %s, and could not read it on the writer: %s",
+            team_id,
+            create_error,
+            read_error,
+        )
+        return None
+    if on_writer is None:
+        verbose_proxy_logger.warning("Could not create claimed team %s: %s", team_id, create_error)
+    return on_writer
 
 
 async def _get_team_object_from_user_api_key_cache(
@@ -4724,7 +4798,7 @@ async def get_object_permission(
 
         if _perm_obj is None:
             if use_writer:
-                raise HTTPException(status_code=403, detail="Referenced object permission does not exist")
+                raise ObjectPermissionNotFoundError()
             return None
         payload: Final = _dump_keeping_grant_read(_perm_obj)
         ttl: Final = get_management_object_ttl(user_api_key_cache)

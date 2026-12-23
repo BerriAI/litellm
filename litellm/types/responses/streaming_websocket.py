@@ -12,6 +12,10 @@ if TYPE_CHECKING:
 ResponsesWsQuotaRefund: TypeAlias = Callable[[], Awaitable[None]]
 
 
+class ResponsesWsFrameQuotaSettlement(Protocol):
+    async def __call__(self, input_tokens: int, output_tokens: int) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ResponsesWsTurnHistory:
     uncached_tokens: int = 0

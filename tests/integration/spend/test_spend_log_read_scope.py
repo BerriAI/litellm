@@ -308,6 +308,11 @@ def _delete_session(session_id: str, database_url: str | None = None) -> None:
         connection.execute('DELETE FROM "LiteLLM_SpendLogs" WHERE session_id = %s', (session_id,))
 
 
+def _delete_daily_team_spend(api_key: str, database_url: str) -> None:
+    with psycopg.connect(database_url) as connection:
+        connection.execute('DELETE FROM "LiteLLM_DailyTeamSpend" WHERE api_key = %s', (api_key,))
+
+
 @pytest.mark.parametrize(
     ("member_role", "permissions", "team_access"),
     [
@@ -489,6 +494,127 @@ def test_spend_log_key_alias_is_exact_includes_deleted_keys_and_preserves_scope(
                 )
                 assert foreign_alias.status_code == 200, foreign_alias.text
                 assert foreign_alias.json()["data"] == [], foreign_alias.text
+
+
+def test_spend_log_project_id_matches_project_keys_includes_deleted_keys_and_preserves_scope(
+    tmp_path: Path,
+) -> None:
+    with httpx.Client(base_url="http://127.0.0.1:1", timeout=15, trust_env=False) as source_client:
+        source_gateway: Final = Gateway(source_client, "sk-integration-master", "http://127.0.0.1:8190")
+        with owned_proxy_process(source_gateway, tmp_path, {}) as owned:
+            gateway: Final = owned.gateway
+            with gateway.scenario() as scenario:
+                assert gateway.database_url is not None
+                database_url: Final = gateway.database_url
+                owner: Final = scenario.user(user_role="internal_user")
+                other_owner: Final = scenario.user(user_role="internal_user")
+                team: Final = scenario.team()
+                project: Final = scenario.project(team)
+                other_project: Final = scenario.project(team)
+                key_alias: Final = f"project-key-{uuid.uuid4().hex}"
+                other_key_alias: Final = f"other-project-key-{uuid.uuid4().hex}"
+                deleted_key_alias: Final = f"deleted-project-key-{uuid.uuid4().hex}"
+                key: Final = scenario.key(user_id=owner, team_id=team, project_id=project, key_alias=key_alias)
+                other_key: Final = scenario.key(
+                    user_id=other_owner,
+                    team_id=team,
+                    project_id=other_project,
+                    key_alias=other_key_alias,
+                )
+                deleted_key_response: Final = gateway.post(
+                    "/key/generate",
+                    {"team_id": team, "project_id": project, "key_alias": deleted_key_alias},
+                )
+                deleted_key: Final = string_value(deleted_key_response["key"])
+                scenario.cleanups.callback(delete_key_if_present, gateway, deleted_key)
+                request_ids: Final = tuple(f"project-{uuid.uuid4().hex}" for _ in range(3))
+                session_id: Final = f"project-filter-{uuid.uuid4().hex}"
+                started: Final = datetime.now(timezone.utc) - timedelta(hours=1)
+                scenario.cleanups.callback(_delete_session, session_id, database_url)
+                with psycopg.connect(database_url) as connection:
+                    _seed_alias_rows(
+                        connection,
+                        (
+                            (request_ids[0], sha256(key.encode()).hexdigest(), owner, key_alias),
+                            (request_ids[1], sha256(other_key.encode()).hexdigest(), other_owner, other_key_alias),
+                            (request_ids[2], sha256(deleted_key.encode()).hexdigest(), other_owner, deleted_key_alias),
+                        ),
+                        session_id,
+                        started,
+                    )
+                gateway.post("/key/delete", {"keys": [deleted_key]})
+                date_filters: Final = {
+                    "start_date": started.strftime("%Y-%m-%d %H:%M:%S"),
+                    "end_date": (started + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                }
+
+                for path in ("/spend/logs/ui", "/spend/logs/v2"):
+                    unfiltered: Final = gateway.request("GET", path, params={**date_filters, "session_id": session_id})
+                    assert unfiltered.status_code == 200, unfiltered.text
+                    assert {row["request_id"] for row in unfiltered.json()["data"]} == set(request_ids), unfiltered.text
+
+                    in_project: Final = gateway.request("GET", path, params={**date_filters, "project_id": project})
+                    assert in_project.status_code == 200, in_project.text
+                    assert in_project.json()["total"] == 2, in_project.text
+                    assert {row["request_id"] for row in in_project.json()["data"]} == {
+                        request_ids[0],
+                        request_ids[2],
+                    }, in_project.text
+
+                    absent: Final = gateway.request(
+                        "GET",
+                        path,
+                        params={**date_filters, "project_id": f"absent-{uuid.uuid4().hex}"},
+                    )
+                    assert absent.status_code == 200, absent.text
+                    assert absent.json()["total"] == 0, absent.text
+                    assert absent.json()["data"] == [], absent.text
+
+                    scoped: Final = gateway.request(
+                        "GET",
+                        path,
+                        params={**date_filters, "project_id": project},
+                        key=key,
+                    )
+                    assert scoped.status_code == 200, scoped.text
+                    assert [row["request_id"] for row in scoped.json()["data"]] == [request_ids[0]], scoped.text
+
+                grouped: Final = gateway.request(
+                    "GET",
+                    "/spend/logs/ui",
+                    params={**date_filters, "group_by_session": "true", "project_id": project},
+                )
+                assert grouped.status_code == 200, grouped.text
+                assert grouped.json()["total"] == 2, grouped.text
+                assert {row["request_id"] for row in grouped.json()["data"]} == {request_ids[0], request_ids[2]}, (
+                    grouped.text
+                )
+
+                deleted_token: Final = sha256(deleted_key.encode()).hexdigest()
+                scenario.cleanups.callback(_delete_daily_team_spend, deleted_token, database_url)
+                with psycopg.connect(database_url) as connection:
+                    connection.execute(
+                        'UPDATE "LiteLLM_SpendLogs" SET team_id = %s WHERE session_id = %s', (team, session_id)
+                    )
+                    connection.execute(
+                        'INSERT INTO "LiteLLM_DailyTeamSpend" (id, team_id, date, api_key, updated_at) '
+                        "VALUES (gen_random_uuid()::text, %s, %s, %s, now())",
+                        (team, f"{started.astimezone(timezone.utc):%Y-%m-%d}", deleted_token),
+                    )
+                team_admin_key: Final = scenario.key(user_id=scenario.member(team, role="admin"))
+                for team_project, expected in (
+                    (project, {request_ids[0], request_ids[2]}),
+                    (other_project, {request_ids[1]}),
+                ):
+                    team_view: Final = gateway.request(
+                        "GET",
+                        "/spend/logs/v2",
+                        params={**date_filters, "team_id": team, "project_id": team_project},
+                        key=team_admin_key,
+                    )
+                    assert team_view.status_code == 200, team_view.text
+                    assert team_view.json()["total"] == len(expected), team_view.text
+                    assert {row["request_id"] for row in team_view.json()["data"]} == expected, team_view.text
 
 
 def _legacy_spend_rows(gateway: Gateway, key: str, params: dict[str, str]) -> list[dict[str, object]]:
