@@ -83,10 +83,12 @@ export function useDiscovery(token: string) {
   const [conflict, setConflict] = useState<string>();
   const [unknownSource, setUnknownSource] = useState<string>();
   const [revoked, setRevoked] = useState(false);
+  const refusals = useRef(0);
   const selectionKey = JSON.stringify([source, state, cursor, refresh]);
   const healthOnly = conflict === selectionKey;
 
   const revoke = useCallback(() => {
+    refusals.current += 1;
     setPage(undefined);
     setConflict(undefined);
     setRevoked(true);
@@ -114,6 +116,9 @@ export function useDiscovery(token: string) {
     async function load(poll = false) {
       if (loading || signal.aborted) return;
       loading = true;
+      // A read sent before access was refused must not undo the refusal.
+      const sent = refusals.current;
+      const outdated = () => signal.aborted || refusals.current !== sent;
       try {
         const observe = beginRead();
         const readRecently = shown && Date.now() - readAt < 60000;
@@ -121,7 +126,7 @@ export function useDiscovery(token: string) {
         const inventoryCurrent = healthFirst && (await refreshHealth(observe));
         if (inventoryCurrent) return;
         const data = await client.get<Inventory>(base + "/inventory", { accessToken: token, signal, query });
-        if (!signal.aborted) {
+        if (!outdated()) {
           shown = version(data);
           readAt = Date.now();
           setPage({ ...data, source, state });
@@ -132,7 +137,7 @@ export function useDiscovery(token: string) {
           observe(data);
         }
       } catch (error) {
-        if (signal.aborted) return;
+        if (outdated()) return;
         const refused = refusal(error);
         if (refused === "access_lost") return revoke();
         // Any other refusal the proxy names shows access is back, and the user needs Refresh to get past it.
