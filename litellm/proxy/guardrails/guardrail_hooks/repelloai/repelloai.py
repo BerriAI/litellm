@@ -562,7 +562,7 @@ class RepelloAIGuardrail(CustomGuardrail):
                 text = content_item.get("text")
                 if isinstance(text, str) and text:
                     texts.append(text)
-        return "".join(texts) if texts else None
+        return "\n".join(texts) if texts else None
 
     @staticmethod
     def get_config_model() -> type[GuardrailConfigModel[BaseModel]] | None:

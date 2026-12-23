@@ -754,7 +754,7 @@ class TestRepelloAIPostCall:
             "id": "msg_1",
             "status": "completed",
             "role": "assistant",
-            "content": [{"type": "output_text", "text": "Running it. ", "annotations": []}],
+            "content": [{"type": "output_text", "text": "Running it.", "annotations": []}],
         }
         call: Final = {"id": "call_item", "call_id": "call_1", "name": "exec", "status": "completed", **tool_call}
         post: Final = AsyncMock(return_value=_verdict_response("passed", "https://argus.test/analyze/response"))
@@ -766,7 +766,7 @@ class TestRepelloAIPostCall:
             response=ResponsesAPIResponse(id="resp_1", created_at=0, output=[message, call]),
         )
 
-        assert post.call_args.kwargs["json"]["scan_data"] == {"response": "Running it. blocked tool text"}
+        assert post.call_args.kwargs["json"]["scan_data"] == {"response": "Running it.\nblocked tool text"}
 
     @pytest.mark.asyncio
     async def test_multi_choice_joined(self, monkeypatch):
