@@ -3278,7 +3278,8 @@ class StandardLoggingMCPToolCall(TypedDict, total=False):
 
     mcp_server_id: ReadOnly[str | None]
     """
-    Id of the MCP server that the tool call was made to. Unlike the name, it never changes
+    Id of the MCP server that the tool call was made to. Unlike the name, it survives a rename, except
+    for a config.yaml server with no pinned server_id, whose id is derived from its name and url
     """
 
     mcp_server_logo_url: str | None

@@ -2514,6 +2514,7 @@ async def _execute_mcp_tool(
         name=original_tool_name,  # Use original name for logging
         arguments=arguments,
         server_name=server_name,
+        resolved_server=mcp_server,
         session_id=_mcp_session_id_from_headers(raw_headers),
     )
     litellm_logging_obj: Final[LiteLLMLoggingObj | None] = kwargs.get("litellm_logging_obj", None)
@@ -3756,8 +3757,9 @@ def _get_standard_logging_mcp_tool_call(
     arguments: dict[str, object],
     server_name: str | None,
     session_id: str | None = None,
+    resolved_server: MCPServer | None = None,
 ) -> StandardLoggingMCPToolCall:
-    mcp_server: Final = global_mcp_server_manager.get_mcp_server_from_tool_name(
+    mcp_server: Final = resolved_server or global_mcp_server_manager.get_mcp_server_from_tool_name(
         add_server_prefix_to_name(name, server_name) if server_name else name
     )
     namespaced_tool_name: Final = f"{server_name}/{name}" if server_name else name
