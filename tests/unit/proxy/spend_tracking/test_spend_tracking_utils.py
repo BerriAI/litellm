@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import timezone
 from decimal import Decimal
 from enum import Enum
+from functools import reduce
 from types import MappingProxyType
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -5022,27 +5023,103 @@ def test_redact_prompt_leaks_combined_quoted_key_and_pydantic_assignment():
             "1 validation error, INPUT_VALUE='secret', xinput_value='kept'",
             "1 validation error, INPUT_VALUE=\"REDACTED_BY_LITELM\", xinput_value='kept'",
         ),
+        (
+            r'{"error": "{\"input\\\": \": \"v\"}"}',
+            r'{"error": "{\"input\\\": \": \"v\"}"}',
+        ),
+        (r'upstream said "input": \"secret\"', r'upstream said "input": \"REDACTED_BY_LITELM\"'),
     ],
-    ids=["every_prompt_key_in_any_case", "enum_values_named_like_keys", "escaped_json_body", "input_value_in_any_case"],
+    ids=[
+        "every_prompt_key_in_any_case",
+        "enum_values_named_like_keys",
+        "escaped_json_body",
+        "input_value_in_any_case",
+        "escaped_key_text_holding_a_quote_and_colon",
+        "escaped_value_after_a_plain_key",
+    ],
 )
 def test_redact_prompt_leaks_redacts_the_value_after_every_prompt_key(error_text: str, redacted: str) -> None:
     assert _redact_prompt_leaks_in_error_string(error_text) == redacted
 
 
-def test_redact_prompt_leaks_keeps_an_escaped_json_body_valid() -> None:
-    upstream_body: Final = json.dumps(
-        {"messages": [{"role": "user", "content": 'secret "quoted" ] prompt'}], "Input": "secret", "model": "m"}
-    )
-    error_text: Final = json.dumps({"error": {"message": "bad request", "body": upstream_body}})
+def _in_json_string(text: str) -> str:
+    return json.dumps({"error": text})
 
-    redacted: Final = json.loads(_redact_prompt_leaks_in_error_string(error_text))
 
-    assert redacted["error"]["message"] == "bad request"
-    assert json.loads(redacted["error"]["body"]) == {
-        "messages": REDACTED_BY_LITELM_STRING,
-        "Input": REDACTED_BY_LITELM_STRING,
+def _in_python_repr(text: str) -> str:
+    return str({"raw": text})
+
+
+@pytest.mark.parametrize(
+    "wrappers",
+    [
+        (),
+        (_in_json_string,),
+        (_in_json_string, _in_json_string),
+        (_in_json_string, _in_json_string, _in_json_string),
+        (_in_json_string, _in_python_repr),
+    ],
+    ids=["plain", "escaped_once", "escaped_twice", "escaped_three_times", "python_repr_of_escaped"],
+)
+def test_redact_prompt_leaks_keeps_an_escaped_json_body_valid_at_every_depth(
+    wrappers: tuple[Callable[[str], str], ...],
+) -> None:
+    body: Final = {
+        "messages": [{"role": "user", "content": 'secret "quoted" ] \\" prompt ending in \\'}],
+        "Input": "secret",
         "model": "m",
     }
+    kept: Final = {"messages": REDACTED_BY_LITELM_STRING, "Input": REDACTED_BY_LITELM_STRING, "model": "m"}
+
+    def wrapped(text: str) -> str:
+        return reduce(lambda inner, wrap: wrap(inner), wrappers, text)
+
+    assert _redact_prompt_leaks_in_error_string(wrapped(json.dumps(body))) == wrapped(json.dumps(kept))
+
+
+@pytest.mark.parametrize(
+    ("error_text", "redacted"),
+    [
+        (
+            '{"input": "secret prompt cut\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None',
+            '{"input": "REDACTED_BY_LITELM"\nReceived Model Group=openrouter-mistral\n'
+            "Available Model Group Fallbacks=None",
+        ),
+        (
+            '{"error": "{\\"input\\": \\"secret prompt cut\nReceived Model Group=openrouter-mistral\n'
+            "Available Model Group Fallbacks=None",
+            '{"error": "{\\"input\\": \\"REDACTED_BY_LITELM\\"\nReceived Model Group=openrouter-mistral\n'
+            "Available Model Group Fallbacks=None",
+        ),
+        (
+            "{'system': 'secret prompt cut\r\nReceived Model Group=m\r\nAvailable Model Group Fallbacks=['fallback']",
+            "{'system': \"REDACTED_BY_LITELM\"\r\nReceived Model Group=m\r\nAvailable Model Group Fallbacks=['fallback']",
+        ),
+        (
+            '{"messages": [{"role": "user", "content": "secret prompt cut\nReceived Model Group=m\n'
+            "Available Model Group Fallbacks=None",
+            '{"messages": "REDACTED_BY_LITELM"\nReceived Model Group=m\nAvailable Model Group Fallbacks=None',
+        ),
+        (
+            '{"error": "{\\"messages\\": [{\\"content\\": \\"secret prompt\\"},\nReceived Model Group=m',
+            '{"error": "{\\"messages\\": \\"REDACTED_BY_LITELM\\"\nReceived Model Group=m',
+        ),
+        (
+            '{"messages": [\n  {"content": "secret prompt"},\n  {"content": "secret prompt"',
+            '{"messages": "REDACTED_BY_LITELM"',
+        ),
+    ],
+    ids=[
+        "string_before_litellm_lines",
+        "escaped_string_before_litellm_lines",
+        "repr_string_before_a_later_quote",
+        "array_cut_inside_a_string",
+        "escaped_array_cut_between_items",
+        "pretty_printed_array_cut_between_items_runs_to_the_end",
+    ],
+)
+def test_redact_prompt_leaks_ends_a_cut_off_value_at_its_line_break(error_text: str, redacted: str) -> None:
+    assert _redact_prompt_leaks_in_error_string(error_text) == redacted
 
 
 def test_sanitize_error_information_redacts_every_prompt_key_in_error_text() -> None:

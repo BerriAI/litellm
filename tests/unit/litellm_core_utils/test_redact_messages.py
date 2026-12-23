@@ -5189,8 +5189,14 @@ def test_redact_standard_logging_payload_redacts_echoed_prompt_in_error_fields_i
             'Provider returned error {"messages": "redacted-by-litellm"',
         ),
         ('Provider returned error {"input": ', 'Provider returned error {"input": '),
+        (
+            'Provider returned error {"messages": [{"role": "user", "content": "secret prompt cut\n'
+            "Received Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None",
+            'Provider returned error {"messages": "redacted-by-litellm"\n'
+            "Received Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None",
+        ),
     ],
-    ids=["unterminated_value", "key_at_end"],
+    ids=["unterminated_value", "key_at_end", "cut_before_litellm_lines"],
 )
 def test_redaction_handles_a_provider_error_cut_off_inside_the_echoed_prompt(echoed: str, kept: str) -> None:
     payload: Final[dict[str, object]] = {

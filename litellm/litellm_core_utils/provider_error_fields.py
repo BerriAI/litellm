@@ -2,7 +2,7 @@ import json
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from itertools import product
+from functools import lru_cache
 from types import MappingProxyType
 from typing import Final
 
@@ -26,7 +26,7 @@ PROMPT_BEARING_PROVIDER_ERROR_KEYS: Final = frozenset(
 
 _PROMPT_KEYS: Final = "|".join(sorted(PROMPT_BEARING_PROVIDER_ERROR_KEYS))
 _PROMPT_KEY: Final = re.compile(
-    r"\\[\"'](?i:" + _PROMPT_KEYS + r")\\[\"']\s*:\s*"
+    r"(\\(?<!\\\\)\\*)[\"'](?i:" + _PROMPT_KEYS + r")(\\+)[\"']\s*:\s*"
     r"|\"(?i:" + _PROMPT_KEYS + r")[\"']\s*:\s*"
     r"|'(?i:" + _PROMPT_KEYS + r")[\"']\s*:\s*"
     r"|i(?<!\wi)(?i:nput_value)\s*=\s*"
@@ -34,51 +34,54 @@ _PROMPT_KEY: Final = re.compile(
 )
 _QUOTES: Final = ('"', "'")
 _CLOSING_BRACKETS: Final = MappingProxyType({"[": "]", "{": "}"})
+_BACKSLASH_RUN: Final = re.compile(r"\\*")
+_LINE_BREAK: Final = re.compile(r"[\n\r]")
 
 
-def _string_body(quote: str) -> str:
-    return "[^" + quote + r"\\]*(?:\\.[^" + quote + r"\\]*)*"
+def _backslashes(count: int) -> str:
+    return r"\\{" + str(count) + "}"
 
 
-def _backslashed(quote: str) -> str:
-    return r"\\" + quote
+def _string_body(quote: str, run: int) -> str:
+    other: Final = "[^" + quote + r"\\\n\r]"
+    return other + "*(?:" + _escape(other, quote, run) + other + "*)*"
 
 
-def _escaped_string_body(quote: str) -> str:
-    plain: Final = "[^" + quote + r"\\]"
-    return plain + "*(?:(?:" + r"\\" + plain + r"|\\\\(?:\\.|" + plain + "))" + plain + "*)*"
+def _escape(other: str, quote: str, run: int) -> str:
+    if not run:
+        return r"\\[^\n\r]"
+    period: Final = 2 << run.bit_length()
+    escaped_quote: Final = _backslashes(run + period // 2) + quote
+    partial_period: Final = r"\\{1," + str(period - 1) + "}" + other
+    return "(?:" + "|".join((escaped_quote, _backslashes(period), partial_period)) + ")"
 
 
-def _bracket_skip(opening: str, escaped_quote: str) -> re.Pattern[str]:
+def _quoted_string(quote: str, run: int) -> str:
+    return _backslashes(run) + quote + _string_body(quote, run) + _backslashes(run) + quote
+
+
+@lru_cache(maxsize=64)
+def _string_end(quote: str, run: int) -> re.Pattern[str]:
+    return re.compile(_string_body(quote, run) + _backslashes(run) + quote)
+
+
+@lru_cache(maxsize=64)
+def _bracket_skip(opening: str, quote: str, run: int) -> re.Pattern[str]:
     brackets: Final = re.escape(opening + _CLOSING_BRACKETS[opening])
-    plain: Final = "[^" + brackets + (_backslashed(escaped_quote) if escaped_quote else "\"'") + "]*"
-    escaped_string: Final = (
-        _backslashed(escaped_quote) + _escaped_string_body(escaped_quote) + _backslashed(escaped_quote)
+    plain: Final = "[^" + brackets + (r"\\" + quote + r"\n\r" if run else "\"'") + "]*"
+    tokens: Final = (
+        _quoted_string(quote, run) + r"|\\+[^" + quote + r"\\\n\r]"
+        if run
+        else "|".join(_quoted_string(plain_quote, 0) for plain_quote in _QUOTES)
     )
-    strings: Final = (
-        escaped_string + r"|\\[^" + escaped_quote + "]"
-        if escaped_quote
-        else "|".join(quote + _string_body(quote) + quote for quote in _QUOTES)
-    )
-    return re.compile(plain + "(?:(?:" + strings + ")" + plain + ")*", re.DOTALL)
-
-
-_STRING_END: Final = MappingProxyType({quote: re.compile(_string_body(quote) + quote, re.DOTALL) for quote in _QUOTES})
-_ESCAPED_STRING_END: Final = MappingProxyType(
-    {quote: re.compile(_escaped_string_body(quote) + _backslashed(quote), re.DOTALL) for quote in _QUOTES}
-)
-_BRACKET_SKIP: Final = MappingProxyType(
-    {
-        (opening, escaped_quote): _bracket_skip(opening, escaped_quote)
-        for opening, escaped_quote in product(_CLOSING_BRACKETS, ("", *_QUOTES))
-    }
-)
+    return re.compile(plain + "(?:(?:" + tokens + ")" + plain + ")*")
 
 
 @dataclass(frozen=True, slots=True)
 class _PromptValue:
     end: int
-    escaped_quote: str
+    run: int
+    quote: str
 
 
 def redact_prompt_leaks_in_error_string(text: str, marker: str = REDACTED_BY_LITELM_STRING) -> str:
@@ -87,7 +90,8 @@ def redact_prompt_leaks_in_error_string(text: str, marker: str = REDACTED_BY_LIT
 
     The value after every quoted prompt-bearing key (``"input": ...``, ``'Messages': [...]``, any case) and after
     Pydantic's ``input_value=`` is replaced in place. A key written with backslash-escaped quotes (a JSON body
-    embedded in a JSON string) gets a replacement escaped the same way, so the surrounding text stays valid.
+    embedded in a JSON string, at any depth) gets a replacement escaped the same way, so the surrounding text stays
+    valid. A value cut off before its closing quote ends at the next line break, since a quoted string never holds one.
     """
     if not text:
         return text
@@ -100,35 +104,46 @@ def _pieces_with_prompt_values_redacted(text: str, marker: str) -> Iterator[str]
         value = _prompt_value(text, key)
         yield text[position : key.end()]
         if value is not None:
-            yield _redaction(marker, value.escaped_quote)
+            yield _redaction(marker, value.run, value.quote)
         position = key.end() if value is None else value.end
     yield text[position:]
 
 
-def _redaction(marker: str, escaped_quote: str) -> str:
-    if escaped_quote:
-        return f"\\{escaped_quote}{marker}\\{escaped_quote}"
+def _redaction(marker: str, run: int, quote: str) -> str:
+    if run:
+        escaped_quote: Final = "\\" * run + quote
+        return f"{escaped_quote}{marker}{escaped_quote}"
     return f'"{marker}"'
 
 
 def _prompt_value(text: str, key: re.Match[str]) -> _PromptValue | None:
+    key_run: Final = key.end(1) - key.start(1)
+    if key_run != key.end(2) - key.start(2):
+        return None
     start: Final = key.end()
-    first: Final = text[start : start + 1]
-    escaped_value_quote: Final = text[start + 1 : start + 2] if first == "\\" else ""
-    key_quote: Final = text[key.start() + 1] if text[key.start()] == "\\" else ""
-    if escaped_value_quote in _QUOTES:
-        string_end: Final = _ESCAPED_STRING_END[escaped_value_quote].match(text, start + 2)
-        return _PromptValue(len(text) if string_end is None else string_end.end(), escaped_value_quote)
-    if first in _CLOSING_BRACKETS:
-        bracket_end: Final = _bracket_value_end(text, start, first, _BRACKET_SKIP[first, key_quote])
-        return _PromptValue(len(text) if bracket_end is None else bracket_end, key_quote)
-    if first in _QUOTES and not key_quote:
-        quoted_end: Final = _STRING_END[first].match(text, start + 1)
-        return _PromptValue(len(text) if quoted_end is None else quoted_end.end(), "")
+    value_run: Final = _backslash_run(text, start)
+    first: Final = text[start + value_run : start + value_run + 1]
+    if first in _QUOTES and value_run >= key_run:
+        string_end: Final = _string_end(first, value_run).match(text, start + value_run + 1)
+        return _PromptValue(_line_end(text, start) if string_end is None else string_end.end(), value_run, first)
+    if first in _CLOSING_BRACKETS and not value_run:
+        key_quote: Final = text[key.start() + key_run] if key_run else ""
+        skip: Final = _bracket_skip(first, key_quote, key_run)
+        return _PromptValue(_bracket_value_end(text, start, first, skip), key_run, key_quote)
     return None
 
 
-def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str]) -> int | None:
+def _backslash_run(text: str, position: int) -> int:
+    run: Final = _BACKSLASH_RUN.match(text, position)
+    return 0 if run is None else run.end() - position
+
+
+def _line_end(text: str, position: int) -> int:
+    line_break: Final = _LINE_BREAK.search(text, position)
+    return len(text) if line_break is None else line_break.start()
+
+
+def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str]) -> int:
     closing: Final = _CLOSING_BRACKETS[opening]
     depth = 0  # rebind-ok: nesting depth of the bracket being matched
     position = start  # rebind-ok: scan cursor that jumps from one bracket to the next
@@ -140,9 +155,9 @@ def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str
         elif text[stop] == closing:
             return stop + 1
         else:
-            return None
+            return _line_end(text, stop)
         position = stop + 1
-    return None
+    return len(text)
 
 
 def _skipped_to(text: str, position: int, skip: re.Pattern[str]) -> int:

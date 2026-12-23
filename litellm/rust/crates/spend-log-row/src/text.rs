@@ -21,7 +21,7 @@ static PROMPT_KEY: LazyLock<Regex> = LazyLock::new(|| {
     keys.sort_unstable();
     let keys = keys.join("|");
     Regex::new(&format!(
-        r#"\\["'](?i:{keys})\\["']\s*:\s*|["'](?i:{keys})["']\s*:\s*|\b(?i:input_value)\s*=\s*"#
+        r#"\\+["'](?i:{keys})\\+["']\s*:\s*|["'](?i:{keys})["']\s*:\s*|\b(?i:input_value)\s*=\s*"#
     ))
     .expect("prompt key pattern compiles")
 });
@@ -46,47 +46,69 @@ static IPV6_ADDRESS_CANDIDATE: LazyLock<FancyRegex> = LazyLock::new(|| {
     .expect("ipv6 pattern compiles")
 });
 
-const QUOTES: &[u8] = b"\"'";
+#[derive(Clone, Copy)]
+struct Quoting {
+    run: usize,
+    quote: u8,
+}
 
 struct PromptValue {
-    end: Option<usize>,
-    escaped_quote: Option<u8>,
+    end: usize,
+    quoting: Quoting,
 }
 
-fn string_end(text: &[u8], from: usize, quote: u8) -> Option<usize> {
+fn backslash_run(text: &[u8], from: usize) -> usize {
+    text[from..]
+        .iter()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+}
+
+fn line_end(text: &[u8], from: usize) -> usize {
+    text[from..]
+        .iter()
+        .position(|&byte| matches!(byte, b'\n' | b'\r'))
+        .map_or(text.len(), |offset| from + offset)
+}
+
+fn string_end(text: &[u8], from: usize, quoting: Quoting) -> Option<usize> {
+    let period = 2 * (quoting.run + 1).next_power_of_two();
     let mut index = from;
-    while let Some(&byte) = text.get(index) {
-        index = match byte {
-            b'\\' => index + 2,
-            _ if byte == quote => return Some(index + 1),
-            _ => index + 1,
+    loop {
+        let after = index + backslash_run(text, index);
+        let run = (after - index) % period;
+        index = match *text.get(after)? {
+            b'\n' | b'\r' => return None,
+            byte if byte != quoting.quote => after + 1,
+            _ if run == quoting.run => return Some(after + 1),
+            _ if run == quoting.run + period / 2 => after + 1,
+            _ => return None,
         };
     }
-    None
 }
 
-fn escaped_string_end(text: &[u8], from: usize, quote: u8) -> Option<usize> {
-    let mut index = from;
-    while let Some(&byte) = text.get(index) {
-        index = match (byte, text.get(index + 1), text.get(index + 2)) {
-            _ if byte == quote => return None,
-            (b'\\', Some(&next), _) if next == quote => return Some(index + 2),
-            (b'\\', Some(b'\\'), Some(b'\\')) if index + 3 < text.len() => index + 4,
-            (b'\\', Some(b'\\'), Some(&after)) if after != quote && after != b'\\' => index + 3,
-            (b'\\', Some(b'\\') | None, _) => return None,
-            (b'\\', Some(_), _) => index + 2,
-            _ => index + 1,
+fn token_end(text: &[u8], index: usize, quoting: Quoting) -> Option<usize> {
+    if quoting.run == 0 {
+        return match text[index] {
+            quote @ (b'"' | b'\'') => string_end(text, index + 1, Quoting { run: 0, quote }),
+            _ => Some(index + 1),
         };
     }
-    None
+    let after = index + backslash_run(text, index);
+    match *text.get(after)? {
+        b'\n' | b'\r' => None,
+        byte if byte != quoting.quote => Some(after + 1),
+        _ if after - index == quoting.run => string_end(text, after + 1, quoting),
+        _ => None,
+    }
 }
 
-fn bracket_end(text: &[u8], start: usize, opening: u8, escaped_quote: Option<u8>) -> Option<usize> {
+fn bracket_end(text: &[u8], start: usize, opening: u8, quoting: Quoting) -> usize {
     let closing = if opening == b'[' { b']' } else { b'}' };
     let mut depth = 0usize;
     let mut index = start;
     while let Some(&byte) = text.get(index) {
-        index = match (byte, escaped_quote) {
+        index = match byte {
             _ if byte == opening => {
                 depth += 1;
                 index + 1
@@ -95,48 +117,62 @@ fn bracket_end(text: &[u8], start: usize, opening: u8, escaped_quote: Option<u8>
                 depth -= 1;
                 index + 1
             }
-            _ if byte == closing => return Some(index + 1),
-            (b'"' | b'\'', None) => string_end(text, index + 1, byte)?,
-            (_, Some(quote)) if byte == quote => return None,
-            (b'\\', Some(quote)) if text.get(index + 1)? == &quote => {
-                escaped_string_end(text, index + 2, quote)?
-            }
-            (b'\\', Some(_)) => index + 2,
-            _ => index + 1,
+            _ if byte == closing => return index + 1,
+            _ => match token_end(text, index, quoting) {
+                Some(end) => end,
+                None => return line_end(text, index),
+            },
         };
     }
-    None
+    text.len()
+}
+
+fn key_quoting(key: &[u8]) -> Option<Quoting> {
+    let run = backslash_run(key, 0);
+    let name_and_closing = &key[run + 1..];
+    let closing_run = name_and_closing
+        .iter()
+        .position(|&byte| byte == b'\\')
+        .map_or(0, |at| backslash_run(name_and_closing, at));
+    (closing_run == run).then(|| Quoting {
+        run,
+        quote: key[run],
+    })
 }
 
 fn prompt_value(text: &[u8], key_start: usize, start: usize) -> Option<PromptValue> {
-    let key_quote = (text[key_start] == b'\\').then(|| text[key_start + 1]);
-    match (text.get(start), text.get(start + 1)) {
-        (Some(b'\\'), Some(&quote)) if QUOTES.contains(&quote) => Some(PromptValue {
-            end: escaped_string_end(text, start + 2, quote),
-            escaped_quote: Some(quote),
-        }),
-        (Some(&opening @ (b'[' | b'{')), _) => Some(PromptValue {
-            end: bracket_end(text, start, opening, key_quote),
-            escaped_quote: key_quote,
-        }),
-        (Some(&quote), _) if QUOTES.contains(&quote) && key_quote.is_none() => Some(PromptValue {
-            end: string_end(text, start + 1, quote),
-            escaped_quote: None,
+    let key = key_quoting(&text[key_start..start])?;
+    let value_run = backslash_run(text, start);
+    match *text.get(start + value_run)? {
+        quote @ (b'"' | b'\'') if value_run >= key.run => {
+            let quoting = Quoting {
+                run: value_run,
+                quote,
+            };
+            let end = string_end(text, start + value_run + 1, quoting)
+                .unwrap_or_else(|| line_end(text, start));
+            Some(PromptValue { end, quoting })
+        }
+        opening @ (b'[' | b'{') if value_run == 0 => Some(PromptValue {
+            end: bracket_end(text, start, opening, key),
+            quoting: key,
         }),
         _ => None,
     }
 }
 
-fn redaction(escaped_quote: Option<u8>) -> String {
-    match escaped_quote.map(char::from) {
-        Some(quote) => format!("\\{quote}{REDACTED}\\{quote}"),
-        None => format!("\"{REDACTED}\""),
+fn redaction(quoting: Quoting) -> String {
+    if quoting.run == 0 {
+        return format!("\"{REDACTED}\"");
     }
+    let escaped_quote = format!("{}{}", "\\".repeat(quoting.run), char::from(quoting.quote));
+    format!("{escaped_quote}{REDACTED}{escaped_quote}")
 }
 
 /// `redact_prompt_leaks_in_error_string(text)`: error text, or a string inside a provider error's
 /// fields such as a raw upstream body, with the value after every prompt-bearing key (any case,
-/// quoted or backslash-escaped) and after `input_value=` redacted in place.
+/// quoted or backslash-escaped at any depth) and after `input_value=` redacted in place. A value cut
+/// off before its closing quote ends at the next line break.
 pub(crate) fn redact_prompt_leaks_in_error_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut position = 0;
@@ -146,11 +182,8 @@ pub(crate) fn redact_prompt_leaks_in_error_string(text: &str) -> String {
             position = key.end();
             continue;
         };
-        out.push_str(&redaction(value.escaped_quote));
-        let Some(end) = value.end else {
-            return out;
-        };
-        position = end;
+        out.push_str(&redaction(value.quoting));
+        position = value.end;
     }
     out.push_str(&text[position..]);
     out
@@ -380,7 +413,60 @@ mod tests {
         "1 validation error, INPUT_VALUE='secret', xinput_value='kept'",
         "1 validation error, INPUT_VALUE=\"REDACTED_BY_LITELM\", xinput_value='kept'"
     )]
+    #[case::escaped_key_text_holding_a_quote_and_colon(
+        r#"{"error": "{\"input\\\": \": \"v\"}"}"#,
+        r#"{"error": "{\"input\\\": \": \"v\"}"}"#
+    )]
+    #[case::escaped_value_after_a_plain_key(
+        r#"upstream said "input": \"secret\""#,
+        r#"upstream said "input": \"REDACTED_BY_LITELM\""#
+    )]
+    #[case::json_body_escaped_once(
+        r#"{"error": "{\"messages\": [{\"role\": \"user\", \"content\": \"secret \\\"quoted\\\" ] \\\\\\\" prompt ending in \\\\\"}], \"Input\": \"secret\", \"model\": \"m\"}"}"#,
+        r#"{"error": "{\"messages\": \"REDACTED_BY_LITELM\", \"Input\": \"REDACTED_BY_LITELM\", \"model\": \"m\"}"}"#
+    )]
+    #[case::json_body_escaped_twice(
+        r#"{"error": "{\"error\": \"{\\\"messages\\\": [{\\\"role\\\": \\\"user\\\", \\\"content\\\": \\\"secret \\\\\\\"quoted\\\\\\\" ] \\\\\\\\\\\\\\\" prompt ending in \\\\\\\\\\\"}], \\\"Input\\\": \\\"secret\\\", \\\"model\\\": \\\"m\\\"}\"}"}"#,
+        r#"{"error": "{\"error\": \"{\\\"messages\\\": \\\"REDACTED_BY_LITELM\\\", \\\"Input\\\": \\\"REDACTED_BY_LITELM\\\", \\\"model\\\": \\\"m\\\"}\"}"}"#
+    )]
+    #[case::json_body_escaped_three_times(
+        r#"{"error": "{\"error\": \"{\\\"error\\\": \\\"{\\\\\\\"messages\\\\\\\": [{\\\\\\\"role\\\\\\\": \\\\\\\"user\\\\\\\", \\\\\\\"content\\\\\\\": \\\\\\\"secret \\\\\\\\\\\\\\\"quoted\\\\\\\\\\\\\\\" ] \\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\" prompt ending in \\\\\\\\\\\\\\\\\\\\\\\"}], \\\\\\\"Input\\\\\\\": \\\\\\\"secret\\\\\\\", \\\\\\\"model\\\\\\\": \\\\\\\"m\\\\\\\"}\\\"}\"}"}"#,
+        r#"{"error": "{\"error\": \"{\\\"error\\\": \\\"{\\\\\\\"messages\\\\\\\": \\\\\\\"REDACTED_BY_LITELM\\\\\\\", \\\\\\\"Input\\\\\\\": \\\\\\\"REDACTED_BY_LITELM\\\\\\\", \\\\\\\"model\\\\\\\": \\\\\\\"m\\\\\\\"}\\\"}\"}"}"#
+    )]
+    #[case::python_repr_of_an_escaped_json_body(
+        r#"{'raw': '{"error": "{\\"messages\\": [{\\"role\\": \\"user\\", \\"content\\": \\"secret \\\\\\"quoted\\\\\\" ] \\\\\\\\\\\\\\" prompt ending in \\\\\\\\\\"}], \\"Input\\": \\"secret\\", \\"model\\": \\"m\\"}"}'}"#,
+        r#"{'raw': '{"error": "{\\"messages\\": \\"REDACTED_BY_LITELM\\", \\"Input\\": \\"REDACTED_BY_LITELM\\", \\"model\\": \\"m\\"}"}'}"#
+    )]
     fn redacts_the_value_after_every_prompt_key(#[case] text: &str, #[case] redacted: &str) {
+        assert_eq!(redact_prompt_leaks_in_error_string(text), redacted);
+    }
+
+    #[rstest]
+    #[case::string_before_litellm_lines(
+        "{\"input\": \"secret prompt cut\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None",
+        "{\"input\": \"REDACTED_BY_LITELM\"\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None"
+    )]
+    #[case::escaped_string_before_litellm_lines(
+        "{\"error\": \"{\\\"input\\\": \\\"secret prompt cut\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None",
+        "{\"error\": \"{\\\"input\\\": \\\"REDACTED_BY_LITELM\\\"\nReceived Model Group=openrouter-mistral\nAvailable Model Group Fallbacks=None"
+    )]
+    #[case::repr_string_before_a_later_quote(
+        "{'system': 'secret prompt cut\r\nReceived Model Group=m\r\nAvailable Model Group Fallbacks=['fallback']",
+        "{'system': \"REDACTED_BY_LITELM\"\r\nReceived Model Group=m\r\nAvailable Model Group Fallbacks=['fallback']"
+    )]
+    #[case::array_cut_inside_a_string(
+        "{\"messages\": [{\"role\": \"user\", \"content\": \"secret prompt cut\nReceived Model Group=m\nAvailable Model Group Fallbacks=None",
+        "{\"messages\": \"REDACTED_BY_LITELM\"\nReceived Model Group=m\nAvailable Model Group Fallbacks=None"
+    )]
+    #[case::escaped_array_cut_between_items(
+        "{\"error\": \"{\\\"messages\\\": [{\\\"content\\\": \\\"secret prompt\\\"},\nReceived Model Group=m",
+        "{\"error\": \"{\\\"messages\\\": \\\"REDACTED_BY_LITELM\\\"\nReceived Model Group=m"
+    )]
+    #[case::pretty_printed_array_cut_between_items_runs_to_the_end(
+        "{\"messages\": [\n  {\"content\": \"secret prompt\"},\n  {\"content\": \"secret prompt\"",
+        "{\"messages\": \"REDACTED_BY_LITELM\""
+    )]
+    fn ends_a_cut_off_value_at_its_line_break(#[case] text: &str, #[case] redacted: &str) {
         assert_eq!(redact_prompt_leaks_in_error_string(text), redacted);
     }
 
