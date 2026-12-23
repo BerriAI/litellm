@@ -12,6 +12,8 @@ from psycopg.rows import dict_row
 from typing_extensions import LiteralString
 
 from litellm.proxy.applied_budgets.entities import (
+    END_USER,
+    MODEL_ACCESS_GROUP,
     ORGANIZATION,
     ORGANIZATION_MEMBER,
     PROJECT,
@@ -25,6 +27,7 @@ from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_appli
 from litellm.proxy.applied_budgets.spend import (
     USER_SPEND_SQL,
     add_linked_spend,
+    charge_linked,
     entity_period_spend,
     record_total_spends,
     user_period_spend,
@@ -704,6 +707,24 @@ class Flush:
             """SELECT spend, total_spend FROM "LiteLLM_TagTable" WHERE tag_name = 'flush-tag'""",
             id="tag",
         ),
+        pytest.param(
+            MODEL_ACCESS_GROUP,
+            """INSERT INTO "LiteLLM_ModelAccessGroupBudgetTable" (access_group_name, budget_id, updated_at)
+               VALUES ('flush-group', 'flush-rule', NOW())""",
+            ("flush-group",),
+            "flush-group",
+            """SELECT spend, total_spend FROM "LiteLLM_ModelAccessGroupBudgetTable"
+               WHERE access_group_name = 'flush-group'""",
+            id="model_access_group",
+        ),
+        pytest.param(
+            END_USER,
+            """INSERT INTO "LiteLLM_EndUserTable" (user_id, budget_id) VALUES ('flush-end-user', 'flush-rule')""",
+            ("flush-end-user",),
+            "flush-end-user",
+            """SELECT spend, total_spend FROM "LiteLLM_EndUserTable" WHERE user_id = 'flush-end-user'""",
+            id="end_user",
+        ),
     ],
 )
 async def test_a_flush_charges_a_linked_entity_the_job_never_saw_on_its_shared_budget(
@@ -767,3 +788,37 @@ async def test_a_flush_after_the_link_is_removed_returns_the_spend_to_the_row_an
         await database.rows(LINKED_ROWS, "tag", "unlink-tag"),
         await database.rows("""SELECT spend, total_spend FROM "LiteLLM_TagTable" WHERE tag_name = 'unlink-tag'"""),
     ) == ([], [{"spend": 1.75, "total_spend": 1.75}])
+
+
+@pytest.mark.parametrize(
+    ("mode", "phase", "applied", "legacy"),
+    [
+        ("on", "copying_limits", 0.0, {"spend": 4.5, "total_spend": 4.5}),
+        ("on", "done", 0.5, {"spend": 4.0, "total_spend": 3.0}),
+    ],
+    ids=["legacy side", "applied side"],
+)
+async def test_a_team_member_cost_starts_its_lifetime_spend_at_the_period_spend_only_on_the_legacy_side(
+    database: Database, mode: Literal["on"], phase: Literal["copying_limits", "done"], applied: float, legacy: object
+) -> None:
+    await database.enter(mode, phase)
+    _ = await database.connection.execute(
+        """WITH rule AS (
+               INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+               VALUES ('member-rule', 50, 'test', 'test', NOW())
+           )
+           INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id, budget_id, spend, total_spend)
+           VALUES ('member:user', 'member-team', 'member-rule', 4, 3)"""
+    )
+
+    await charge_linked(database, TEAM_MEMBER, [(("member-team", "member:user"), 0.5)])
+
+    assert (
+        await database.rows(
+            """SELECT spend AS applied FROM "LiteLLM_AppliedBudget" WHERE entity_type = 'team_member'"""
+        ),
+        await database.rows(
+            """SELECT spend, total_spend FROM "LiteLLM_TeamMembership"
+               WHERE user_id = 'member:user' AND team_id = 'member-team'"""
+        ),
+    ) == ([{"applied": applied}], [legacy])

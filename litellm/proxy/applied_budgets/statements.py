@@ -200,7 +200,10 @@ def add_spend(spec: EntitySpec, legacy_extra: LiteralString = "") -> LiteralStri
         if spec.has_total_spend
         else ""
     )
-    total: Final[LiteralString] = ", total_spend = e.total_spend + costs.cost" if spec.has_total_spend else ""
+    lifetime: Final[LiteralString] = (
+        "GREATEST(e.total_spend, COALESCE(e.spend, 0))" if spec.total_spend_starts_at_spend else "e.total_spend"
+    )
+    total: Final[LiteralString] = f", total_spend = {lifetime} + costs.cost" if spec.has_total_spend else ""
     return f"""
 WITH {_STATE}, costs AS (
     SELECT {_columns(spec.keys, "c.")}, {_entity_id(spec, "c")} AS entity_id, c.cost

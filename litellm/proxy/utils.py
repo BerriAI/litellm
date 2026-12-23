@@ -56,7 +56,7 @@ from typing import (
 
 import anyio
 import httpx
-from typing_extensions import Never, ReadOnly, TypedDict, Unpack
+from typing_extensions import LiteralString, Never, ReadOnly, TypedDict, Unpack
 
 from litellm import _custom_logger_compatible_callbacks_literal
 from litellm.constants import (
@@ -98,7 +98,9 @@ from litellm.proxy._types import (
     SpendLogsMetadata,
     SpendLogsPayload,
 )
+from litellm.proxy.applied_budgets.entities import END_USER
 from litellm.proxy.applied_budgets.limits import apply_user_limits
+from litellm.proxy.applied_budgets.spend import add_linked_spend, flush_decides_destination
 from litellm.proxy.auth.auth_utils import model_name_holds_a_newline
 from litellm.proxy.auth.password_policy import MIN_ALLOWED_LENGTH
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -487,6 +489,15 @@ class _EndUserBatchTable(Protocol):
 class _EndUserSpendBatch(Protocol):
     @property
     def litellm_endusertable(self) -> _EndUserBatchTable: ...
+
+    def execute_raw(self, query: LiteralString, *args: object) -> None: ...
+
+
+_END_USER_ROWS_SQL: Final = """
+INSERT INTO "LiteLLM_EndUserTable" (user_id, blocked)
+SELECT end_user_id, FALSE FROM unnest($1::text[]) AS end_user_id ORDER BY end_user_id
+ON CONFLICT (user_id) DO NOTHING
+"""
 
 
 class _BatchUpdateTable(Protocol):
@@ -10453,8 +10464,17 @@ class ProxyUpdateSpend:
                 ):
                     batcher: _EndUserSpendBatch
                     async with transaction.batch_() as batcher:
+                        if flush_decides_destination():
+                            batcher.execute_raw(_END_USER_ROWS_SQL, sorted(end_user_list_transactions))
+                            add_linked_spend(
+                                batcher,
+                                END_USER,
+                                [((end_user_id,), cost) for end_user_id, cost in end_user_list_transactions.items()],
+                            )
                         # Sort by end_user_id for consistent lock ordering across pods to prevent deadlocks.
-                        for end_user_id, response_cost in sorted(end_user_list_transactions.items()):
+                        for end_user_id, response_cost in (
+                            () if flush_decides_destination() else sorted(end_user_list_transactions.items())
+                        ):
                             if litellm.max_end_user_budget is not None:
                                 pass
                             batcher.litellm_endusertable.upsert(

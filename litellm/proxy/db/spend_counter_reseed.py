@@ -25,7 +25,15 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType
-from litellm.proxy.applied_budgets.entities import ORGANIZATION, PROJECT, USER, EntitySpec
+from litellm.proxy.applied_budgets.entities import (
+    END_USER,
+    ORGANIZATION,
+    PROJECT,
+    TEAM_MEMBER,
+    USER,
+    EntitySpec,
+    compound_entity_id,
+)
 from litellm.proxy.applied_budgets.spend import entity_period_spend, flush_decides_destination
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.management_helpers.customer_hierarchy import customer_row_reset_at
@@ -103,6 +111,24 @@ def recorded_window_spend(
 _APPLIED_COUNTERS: Final[Mapping[str, EntitySpec]] = MappingProxyType(
     {"spend:user:": USER, "spend:org:": ORGANIZATION, "spend:project:": PROJECT}
 )
+
+
+def _applied_counter(counter_key: str) -> tuple[EntitySpec, tuple[str, ...], str] | None:
+    """The entity a primary counter stands for, with its key values and the id its applied budgets carry."""
+    member: Final = parse_team_member_counter(counter_key)
+    if member is not None:
+        user_id, team_id = member
+        return TEAM_MEMBER, (team_id, user_id), compound_entity_id(user_id, team_id)
+    return next(
+        (
+            (spec, (counter_key[len(prefix) :],), counter_key[len(prefix) :])
+            for prefix, spec in _APPLIED_COUNTERS.items()
+            if counter_key.startswith(prefix)
+        ),
+        None,
+    )
+
+
 _CUSTOMER_OVERRIDE_INCLUDE: Final = MappingProxyType({"budget": True, "budget_override": True})
 _CUSTOMER_COUNTER: Final = re.compile(
     r"spend:(customer_org|customer_team|customer_member|app|app_customer_org|app_customer_member|app_group|app_group_customer_org):(.+):"
@@ -194,19 +220,12 @@ class SpendCounterReseed:
         # or tag names that merely contain ":window:".
         if SpendCounterReseed._is_key_or_team_window_counter(counter_key):
             return None
-        applied: Final = next(
-            (
-                (spec, counter_key[len(prefix) :])
-                for prefix, spec in _APPLIED_COUNTERS.items()
-                if counter_key.startswith(prefix)
-            ),
-            None,
-        )
+        applied: Final = _applied_counter(counter_key)
         if applied is not None and flush_decides_destination():
-            spec, applied_id = applied
+            spec, entity_keys, applied_id = applied
             try:
                 both_sides: Final = await bounded_db_lookup(
-                    entity_period_spend(prisma_client.db, spec, ((applied_id,),)), name="spend_counter"
+                    entity_period_spend(prisma_client.db, spec, (entity_keys,)), name="spend_counter"
                 )
             except Exception:  # noqa: BLE001  # a failed read falls back to the caller's source, like the row read below
                 verbose_proxy_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
@@ -319,7 +338,17 @@ class SpendCounterReseed:
     async def end_user_from_db(prisma_client: Optional["PrismaClient"], counter_key: str) -> float | None:
         if prisma_client is None or not counter_key.startswith(END_USER_COUNTER_PREFIX):
             return None
-        where: Final[LiteLLM_EndUserTableWhereUniqueInput] = {"user_id": counter_key[len(END_USER_COUNTER_PREFIX) :]}
+        end_user_id: Final = counter_key[len(END_USER_COUNTER_PREFIX) :]
+        where: Final[LiteLLM_EndUserTableWhereUniqueInput] = {"user_id": end_user_id}
+        if flush_decides_destination():
+            try:
+                both_sides: Final = await bounded_db_lookup(
+                    entity_period_spend(prisma_client.db, END_USER, ((end_user_id,),)), name="end_user_spend"
+                )
+            except Exception:  # noqa: BLE001  # a failed floor read falls back to the cached spend, like from_db
+                verbose_proxy_logger.exception("SpendCounterReseed.end_user_from_db: failed for %s", counter_key)
+                return None
+            return both_sides.get(end_user_id)
         try:
             row: Final = await bounded_db_lookup(
                 EndUserRepository(prisma_client).table.find_unique(where=where), name="end_user_spend"

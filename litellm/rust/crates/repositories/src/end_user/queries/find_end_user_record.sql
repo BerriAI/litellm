@@ -1,6 +1,9 @@
 SELECT e.user_id,
        e.alias,
-       e.spend,
+       e.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:end_user:' || e.user_id
+       ), 0) AS "spend!",
        e.allowed_model_region,
        e.default_model,
        COALESCE(e.models, '{}') AS "models!",

@@ -89,6 +89,10 @@ SELECT
   ) AS "team_row: RawJson",
   (
     SELECT to_jsonb(tm) || jsonb_build_object(
+      'spend', tm.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:team_member:' || length(tm.user_id) || ':' || tm.user_id || ':' || tm.team_id
+       ), 0),
       'litellm_budget_table', (
         SELECT to_jsonb(b) || jsonb_build_object(
           'allowed_models', COALESCE(to_jsonb(b.allowed_models), '[]'::jsonb),

@@ -84,6 +84,16 @@ async def return_spend_of_due_budgets(database: SpendDatabase, now: datetime) ->
         _ = await database.execute_raw(return_due_spend(spec), now)
 
 
+async def charge_linked(
+    transaction: SpendDatabase, spec: EntitySpec, costs: Sequence[tuple[tuple[str, ...], float]]
+) -> None:
+    """``add_linked_spend`` for a caller that runs its statements one by one inside its own transaction."""
+    ordered: Final = sorted(costs)
+    key_arrays: Final = [[keys[at] for keys, _cost in ordered] for at in range(len(spec.keys))]
+    _ = await transaction.execute_raw(apply_limits(spec), *key_arrays)
+    _ = await transaction.execute_raw(add_spend(spec), *key_arrays, [cost for _keys, cost in ordered])
+
+
 async def entity_period_spend(
     database: SpendReader, spec: EntitySpec, keys: Sequence[tuple[str, ...]]
 ) -> Mapping[str, float]:

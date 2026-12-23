@@ -1,7 +1,10 @@
 SELECT tm.user_id,
        tm.team_id,
        tm.budget_id,
-       tm.spend,
+       tm.spend + COALESCE((
+           SELECT a.spend FROM "LiteLLM_AppliedBudget" AS a
+           WHERE a.id = 'legacy-link:team_member:' || length(tm.user_id) || ':' || tm.user_id || ':' || tm.team_id
+       ), 0) AS "spend!",
        tm.rollover_credit,
        tm.total_spend,
        to_jsonb(b) AS "litellm_budget_table?: Json<Budget>"

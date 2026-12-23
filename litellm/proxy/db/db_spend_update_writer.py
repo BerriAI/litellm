@@ -59,8 +59,21 @@ from litellm.proxy._types import (
     SpendUpdateQueueItem,
     ToolDiscoveryQueueItem,
 )
-from litellm.proxy.applied_budgets.entities import ORGANIZATION, ORGANIZATION_MEMBER, PROJECT, TAG, EntitySpec
-from litellm.proxy.applied_budgets.spend import add_linked_spend, add_user_spend, flush_decides_destination
+from litellm.proxy.applied_budgets.entities import (
+    MODEL_ACCESS_GROUP,
+    ORGANIZATION,
+    ORGANIZATION_MEMBER,
+    PROJECT,
+    TAG,
+    TEAM_MEMBER,
+    EntitySpec,
+)
+from litellm.proxy.applied_budgets.spend import (
+    add_linked_spend,
+    add_user_spend,
+    charge_linked,
+    flush_decides_destination,
+)
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
@@ -660,7 +673,11 @@ _ENTITY_SPEND_MODELS: Final[Mapping[_EntitySpendTable, str]] = MappingProxyType(
 
 
 _LINKED_SPEND_SPECS: Final[Mapping[_EntitySpendTable, EntitySpec]] = MappingProxyType(
-    {"litellm_tagtable": TAG, "litellm_projecttable": PROJECT}
+    {
+        "litellm_tagtable": TAG,
+        "litellm_projecttable": PROJECT,
+        "litellm_modelaccessgroupbudgettable": MODEL_ACCESS_GROUP,
+    }
 )
 
 
@@ -784,6 +801,18 @@ SET spend = "LiteLLM_TeamMembership".spend + EXCLUDED.spend,
     total_spend = GREATEST("LiteLLM_TeamMembership".total_spend, "LiteLLM_TeamMembership".spend) + EXCLUDED.total_spend
 """
 
+_TEAM_MEMBER_ROWS_SQL: Final = """
+INSERT INTO "LiteLLM_TeamMembership" (user_id, team_id, spend, total_spend)
+SELECT member.user_id, member.team_id, 0, 0
+FROM jsonb_to_recordset($1::jsonb) AS member(user_id text, team_id text, cost float8)
+WHERE EXISTS (
+    SELECT 1 FROM "LiteLLM_TeamTable" t
+    WHERE t.team_id = member.team_id
+      AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', member.user_id))
+)
+ON CONFLICT (user_id, team_id) DO NOTHING
+"""
+
 
 def _org_members_in_key_order(spend_by_member_key: Mapping[str, float]) -> tuple[tuple[tuple[str, str], float], ...]:
     """Sorted by the decoded (organization_id, user_id), the order every other writer locks these rows in, since
@@ -821,6 +850,10 @@ async def _write_team_member_spend(transaction: _SpendTransaction, spend_by_memb
     members: Final = tuple(
         _MemberSpendRow(user_id=user_id, team_id=team_id, cost=cost) for team_id, user_id, cost in rows
     )
+    if flush_decides_destination():
+        _ = await transaction.execute_raw(_TEAM_MEMBER_ROWS_SQL, json.dumps(members))
+        await charge_linked(transaction, TEAM_MEMBER, [((team_id, user_id), cost) for team_id, user_id, cost in rows])
+        return
     _ = await transaction.execute_raw(_TEAM_MEMBER_SPEND_SQL, json.dumps(members))
 
 
