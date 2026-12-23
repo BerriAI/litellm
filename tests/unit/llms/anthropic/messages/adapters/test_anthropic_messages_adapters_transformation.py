@@ -7749,6 +7749,11 @@ def _deploy_turns(tool_result_fields: Mapping[str, object]) -> list[dict[str, ob
             id="text_blocks",
         ),
         pytest.param("", "[tool error]", id="empty"),
+        pytest.param(
+            '{"code": 42, "message": "quota exceeded"}',
+            '{"error": {"code": 42, "message": "quota exceeded"}}',
+            id="json_object",
+        ),
     ],
 )
 async def test_a_failed_tool_result_reaches_a_chat_target_marked_in_its_text(
@@ -7811,6 +7816,40 @@ async def test_a_failed_tool_result_reaches_gemini_under_function_response_error
     assert [part["function_response"]["response"] for part in contents[-1]["parts"]] == [response]
 
 
+_COHERE_V1_CHAT_URL: Final = "https://api.cohere.ai/v1/chat"
+_COHERE_V1_REPLY: Final = {
+    "response_id": "cohere-reply",
+    "text": "The deploy failed.",
+    "generation_id": "cohere-generation",
+    "finish_reason": "COMPLETE",
+    "meta": {"api_version": {"version": "1"}, "billed_units": {"input_tokens": 30, "output_tokens": 5}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_chat_bridge_httpx")
+@pytest.mark.parametrize(
+    ("is_error", "outputs"),
+    [
+        pytest.param(True, [{"error": {"code": 42, "message": "quota exceeded"}}], id="failed"),
+        pytest.param(False, [{"code": 42, "message": "quota exceeded"}], id="succeeded"),
+    ],
+)
+async def test_a_failed_json_tool_result_keeps_its_structure_on_cohere(
+    respx_mock: respx.MockRouter, is_error: bool, outputs: list[object]
+) -> None:
+    route: Final = respx_mock.post(_COHERE_V1_CHAT_URL).mock(return_value=httpx.Response(200, json=_COHERE_V1_REPLY))
+
+    await litellm.anthropic.messages.acreate(
+        model="cohere_chat/v1/command-r-plus",
+        api_key="cohere-test-key",
+        max_tokens=64,
+        messages=_deploy_turns({"content": '{"code": 42, "message": "quota exceeded"}', "is_error": is_error}),
+    )
+
+    assert [result["outputs"] for result in json.loads(route.calls.last.request.read())["tool_results"]] == [outputs]
+
+
 def _translated_tool_messages(
     model: str,
     custom_llm_provider: str,
@@ -7843,6 +7882,13 @@ def _translated_tool_messages(
         pytest.param("us.amazon.nova-2-lite-v1:0", "bedrock", None, None, id="bedrock_converse_nova"),
         pytest.param(
             "bedrock/converse/us.anthropic.claude-haiku-5-5", "bedrock", None, None, id="bedrock_converse_claude"
+        ),
+        pytest.param(
+            "converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/deploy",
+            "bedrock",
+            None,
+            {"base_model": "anthropic.claude-haiku-5-5"},
+            id="bedrock_application_inference_profile_claude",
         ),
     ],
 )
@@ -7891,10 +7937,22 @@ def test_a_target_without_a_failure_field_gets_the_failure_in_the_text(model: st
             {"role": "tool", "tool_call_id": "toolu_deploy", "content": _FAILED_DEPLOY, "is_error": True},
             id="gemini",
         ),
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            None,
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": _FAILED_DEPLOY, "is_error": True},
+            id="gemini_named_in_the_model",
+        ),
+        pytest.param(
+            "groq/openai/gpt-oss-120b",
+            None,
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"},
+            id="groq_named_in_the_model",
+        ),
     ],
 )
 def test_the_adapter_called_directly_keeps_the_failure_for_its_target(
-    model: str, custom_llm_provider: str, tool_message: Mapping[str, object]
+    model: str, custom_llm_provider: str | None, tool_message: Mapping[str, object]
 ) -> None:
     request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
         AnthropicMessagesRequest(

@@ -10,7 +10,7 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, loads_json_object
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.factory import sanitize_anthropic_tool_use_id
 from litellm.types.utils import TokenCountMessagesFormat
@@ -168,6 +168,9 @@ TOOL_ERROR_MARKER: Final = "[tool error]"
 
 
 def tool_error_text(text: str) -> str:
+    json_object: Final = loads_json_object(text)
+    if json_object is not None:
+        return json.dumps({"error": json_object})
     return f"{TOOL_ERROR_MARKER} {text}" if text else TOOL_ERROR_MARKER
 
 

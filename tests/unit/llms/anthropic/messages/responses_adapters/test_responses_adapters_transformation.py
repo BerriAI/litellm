@@ -3699,3 +3699,20 @@ def test_a_failed_tool_result_with_no_text_still_says_it_failed() -> None:
     assert _translate_messages([{"role": "user", "content": [tool_result]}]) == [
         {"type": "function_call_output", "call_id": "call_deploy", "output": "[tool error]"}
     ]
+
+
+def test_a_failed_json_tool_result_reaches_responses_under_an_error_key() -> None:
+    tool_result: Final = {
+        "type": "tool_result",
+        "tool_use_id": "call_deploy",
+        "content": '{"code": 42, "message": "quota exceeded"}',
+        "is_error": True,
+    }
+
+    assert _translate_messages([{"role": "user", "content": [tool_result]}]) == [
+        {
+            "type": "function_call_output",
+            "call_id": "call_deploy",
+            "output": '{"error": {"code": 42, "message": "quota exceeded"}}',
+        }
+    ]

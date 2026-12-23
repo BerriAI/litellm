@@ -361,6 +361,12 @@ def _inferred_provider(model: str) -> str | None:
         return None
 
 
+def _named_or_inferred_provider(model: str | None, custom_llm_provider: str | None) -> str | None:
+    if custom_llm_provider is not None or model is None:
+        return custom_llm_provider
+    return _inferred_provider(model)
+
+
 def _registered_model_info(model: str, custom_llm_provider: str) -> Mapping[str, object] | None:
     try:
         return litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
@@ -651,15 +657,15 @@ def _reads_tool_error_flag(
             return model is not None and go_endpoint(model) == "/v1beta/models"
         case "bedrock":
             return model is not None and _bedrock_converse_reads_tool_result_status(
-                local_model_name(model, custom_llm_provider)
+                local_model_name(model, custom_llm_provider), base_model
             )
         case _:
             return False
 
 
-def _bedrock_converse_reads_tool_result_status(model: str) -> bool:
+def _bedrock_converse_reads_tool_result_status(model: str, base_model: str | None) -> bool:
     return BedrockModelInfo.get_bedrock_route(model) == "converse" and bedrock_converse_reads_tool_result_status(
-        model, None
+        model, base_model
     )
 
 
@@ -1926,7 +1932,10 @@ class LiteLLMAnthropicMessagesAdapter:
                 return (
                     "flag"
                     if _reads_tool_error_flag(
-                        model, custom_llm_provider, deployment_base_model(deployment_model_info), api_base
+                        model,
+                        _named_or_inferred_provider(model, custom_llm_provider),
+                        deployment_base_model(deployment_model_info),
+                        api_base,
                     )
                     else "text"
                 )
