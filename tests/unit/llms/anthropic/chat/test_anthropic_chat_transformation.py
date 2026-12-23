@@ -29,6 +29,11 @@ from litellm.constants import (
     RESPONSE_FORMAT_TOOL_NAME,
     RESPONSE_FORMAT_UNFORCED_TOOL_DESCRIPTION,
 )
+from litellm.litellm_core_utils.get_model_cost_map import (
+    GetModelCostMap,
+    ModelCostMapReloaded,
+    install_model_cost_map,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
@@ -2624,6 +2629,24 @@ def test_anthropic_chat_request_on_a_mapped_model_name_ignores_the_deployment_ba
     assert result.get("output_config") == {"effort": effort}
 
 
+def _install_cost_map_with(rows: Mapping[str, object]) -> None:
+    document: Final = GetModelCostMap.load_local_model_cost_map()
+    xhigh_row: Final = next(
+        row
+        for name, row in document.items()
+        if name.startswith("claude-") and isinstance(row, dict) and row.get("supports_xhigh_reasoning_effort") is True
+    )
+    installed: Final = {**document, **{name: {**xhigh_row, **overrides} for name, overrides in rows.items()}}
+    assert isinstance(install_model_cost_map(json.dumps(installed).encode()), ModelCostMapReloaded)
+
+
+@pytest.mark.parametrize(
+    ("config", "catalog_key", "provider"),
+    [
+        pytest.param(AnthropicConfig(), "claude-remote-opus", "anthropic", id="anthropic"),
+        pytest.param(AzureAnthropicConfig(), "azure_ai/claude-remote-opus", "azure_ai", id="azure_ai_provider_key"),
+    ],
+)
 @pytest.mark.parametrize(
     ("litellm_params", "effort"),
     [
@@ -2631,16 +2654,20 @@ def test_anthropic_chat_request_on_a_mapped_model_name_ignores_the_deployment_ba
         pytest.param({"base_model": "claude-sonnet-4-6"}, "xhigh", id="no_drop_params"),
     ],
 )
-def test_anthropic_chat_request_on_a_model_only_the_runtime_map_declares_ignores_the_deployment_base_model(
-    litellm_params: dict[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
+def test_anthropic_chat_request_on_a_model_the_loaded_cost_map_lists_ignores_the_deployment_base_model(
+    config: AnthropicConfig,
+    catalog_key: str,
+    provider: str,
+    litellm_params: dict[str, object],
+    effort: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    monkeypatch.setitem(
-        litellm.model_cost, "claude-runtime-only-opus", dict(litellm.model_cost[_claude_model_with_xhigh()])
-    )
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    _install_cost_map_with({catalog_key: {"litellm_provider": provider}})
 
-    result: Final = AnthropicConfig().transform_request(
-        model="claude-runtime-only-opus",
+    result: Final = config.transform_request(
+        model="claude-remote-opus",
         messages=[{"role": "user", "content": "Hello"}],
         optional_params={"output_config": {"effort": effort}},
         litellm_params=litellm_params,
@@ -2648,6 +2675,32 @@ def test_anthropic_chat_request_on_a_model_only_the_runtime_map_declares_ignores
     )
 
     assert result.get("output_config") == {"effort": effort}
+
+
+def test_anthropic_chat_request_on_a_prices_only_registered_name_matching_a_capability_rule_follows_base_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    litellm.register_model(
+        {
+            "claude-qa-5": {
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 2e-06,
+                "litellm_provider": "anthropic",
+                "mode": "chat",
+            }
+        }
+    )
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-qa-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params={"drop_params": True, "base_model": "claude-haiku-4-5"},
+        headers={},
+    )
+
+    assert result.get("output_config") is None
 
 
 def test_anthropic_drop_params_strips_output_config_for_pre_4_5_models():

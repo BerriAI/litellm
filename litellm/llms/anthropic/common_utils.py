@@ -175,12 +175,6 @@ _BEDROCK_VERSION_SUFFIX_RE: Final = re.compile(r"-v\d+(?::\d+)?$")
 _INFERENCE_PROFILE_MINOR_RE: Final = re.compile(r":\d+$")
 _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
-_EFFORT_CAPABILITY_KEYS: Final = frozenset(
-    (
-        "supports_output_config",
-        *(f"supports_{level}_reasoning_effort" for level in ("low", "minimal", "medium", "high", "xhigh", "max")),
-    )
-)
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
 _CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,6}")
@@ -1384,13 +1378,15 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
-    def declares_effort_support(model: str) -> bool:
+    def is_catalog_model(model: str, custom_llm_provider: str) -> bool:
+        from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
         from litellm.utils import get_bundled_model_cost_map
 
         bundled: Final = get_bundled_model_cost_map()
-        return any(cand in bundled for cand in AnthropicModelInfo._model_map_lookup_candidates(model)) or any(
-            AnthropicModelInfo._get_model_capability(model, key) is not None for key in _EFFORT_CAPABILITY_KEYS
-        )
+        loaded: Final = GetModelCostMap.loaded_model_cost_map()
+        bare: Final = AnthropicModelInfo._model_map_lookup_candidates(model)
+        keys: Final = (*bare, *(AnthropicModelInfo._host_model_map_key(cand, custom_llm_provider) for cand in bare))
+        return any(key in bundled or key in loaded for key in keys)
 
     @staticmethod
     def is_mapped_model(model: str) -> bool:
