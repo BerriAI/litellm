@@ -3,11 +3,12 @@
 import asyncio, dataclasses, importlib, itertools, json
 from datetime import datetime
 from types import MappingProxyType
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 
 import httpx
 import pytest
 import respx
+from prometheus_client import REGISTRY
 
 import litellm
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
@@ -17,7 +18,10 @@ from pydantic import BaseModel, ConfigDict
 from litellm.constants import STREAM_SSE_DONE_STRING
 from litellm.integrations.clickhouse.clickhouse_spend_logger import spend_log_row_from_payload
 from litellm.integrations.clickhouse.spend_log_types import SpendLogRecord
+from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.prometheus import PrometheusLogger
+from litellm.proxy import proxy_server
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
@@ -1812,6 +1816,12 @@ def _deepseek_completed_stream(request: httpx.Request) -> httpx.Response:
     )
 
 
+_REGISTERED_CALLBACK_LISTS: Final = (
+    "success_callback", "failure_callback", "input_callback",
+    "_async_success_callback", "_async_failure_callback", "_async_input_callback",
+)
+
+
 async def _cut_then_fall_back(
     upstream: Callable[[httpx.Request], httpx.Response],
     groups: Mapping[str, str],
@@ -1820,11 +1830,14 @@ async def _cut_then_fall_back(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     exporter_factory: Callable[[], _ExportedRows] = _ExportedRows,
+    observers: tuple[CustomLogger, ...] = (),
 ) -> _FallbackRun:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     spend_rows: Final = _SuccessPayloads()
     exporter: Final = exporter_factory()
-    monkeypatch.setattr(litellm, "callbacks", [spend_rows, exporter])
+    for registered_callbacks in _REGISTERED_CALLBACK_LISTS:
+        monkeypatch.setattr(litellm, registered_callbacks, [])
+    monkeypatch.setattr(litellm, "callbacks", [spend_rows, *observers, exporter])
     respx_mock.post("https://api.openai.com/v1/responses").mock(side_effect=upstream)
     respx_mock.post("https://deepseek.example/beta/chat/completions").mock(side_effect=_deepseek_completed_stream)
     router: Final = Router(
@@ -1936,6 +1949,109 @@ async def test_responses_fallback_exported_rows_sum_to_the_bill(
 
     failure_costs: Final = run.exports.failure_costs()
     assert failure_costs and all(cost > 0 for cost in failure_costs)
+    _assert_exports_sum_to(
+        run.exports, run.billed["response_cost"], run.billed["prompt_tokens"], run.billed["completion_tokens"]
+    )
+
+
+def _billing_of(payload: StandardLoggingPayload) -> tuple[object, ...]:
+    return (
+        payload["response_cost"],
+        payload["cost_breakdown"],
+        payload["prompt_tokens"],
+        payload["completion_tokens"],
+        payload["total_tokens"],
+        payload["metadata"]["usage_object"],
+    )
+
+
+def _success_export(exports: _Exports) -> StandardLoggingPayload:
+    return next(payload for payload in exports.payloads if payload["status"] == "success")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cut_models", "reported_usage", "groups", "shares_logging"),
+    [
+        pytest.param(_ONE_CUT, False, _OPENAI_FALLBACK, False, id="estimated_partial-sdk_logging"),
+        pytest.param(_ONE_CUT, False, _OPENAI_FALLBACK, True, id="estimated_partial-proxy_logging"),
+        pytest.param(_ONE_CUT, True, _OPENAI_FALLBACK, False, id="provider_reported_partial-sdk_logging"),
+        pytest.param(_ONE_CUT, True, _OPENAI_FALLBACK, True, id="provider_reported_partial-proxy_logging"),
+        pytest.param(_TWO_CUTS, False, _OPENAI_CHAIN, False, id="estimated_chain-sdk_logging"),
+        pytest.param(_ONE_CUT, False, _BRIDGED_FALLBACK, False, id="chat_bridge_fallback-sdk_logging"),
+        pytest.param(_ONE_CUT, False, _BRIDGED_FALLBACK, True, id="chat_bridge_fallback-proxy_logging"),
+    ],
+)
+async def test_responses_fallback_success_record_of_a_logger_that_saw_every_cut_matches_an_uncut_answer(
+    cut_models: frozenset[str],
+    reported_usage: bool,
+    groups: Mapping[str, str],
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uncut: Final = await _cut_then_fall_back(
+        _cut_openai_upstream(frozenset(), reported_usage), {"primary": groups["fallback"]}, 0, False, respx_mock,
+        monkeypatch,
+    )
+    run: Final = await _cut_then_fall_back(
+        _cut_openai_upstream(cut_models, reported_usage), groups, 0, shares_logging, respx_mock, monkeypatch
+    )
+
+    assert len(run.exports.failure_costs()) == len(cut_models)
+    assert _billing_of(_success_export(run.exports)) == _billing_of(_success_export(uncut.exports))
+
+
+def _prometheus_counted(metric: str) -> float:
+    samples: Final = itertools.chain.from_iterable(collected.samples for collected in REGISTRY.collect())
+    return sum(sample.value for sample in samples if sample.name == f"{metric}_total")
+
+
+@pytest.fixture
+def prometheus_logger(monkeypatch: pytest.MonkeyPatch) -> Iterator[PrometheusLogger]:
+    def clear_registry() -> None:
+        registered: Final = tuple(REGISTRY._collector_to_names)  # pyright: ignore[reportPrivateUsage]  # no public list
+        for collector in registered:
+            REGISTRY.unregister(collector)
+
+    clear_registry()
+    monkeypatch.setattr(proxy_server.proxy_logging_obj.internal_usage_cache, "dual_cache", DualCache())
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    yield PrometheusLogger()
+    clear_registry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+@pytest.mark.parametrize(("cut_models", "reported_usage", "groups"), _CUT_SCENARIOS)
+async def test_responses_fallback_prometheus_counts_the_cut_once_alongside_an_exporter_that_logs_failures(
+    cut_models: frozenset[str],
+    reported_usage: bool,
+    groups: Mapping[str, str],
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    prometheus_logger: PrometheusLogger,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run: Final = await _cut_then_fall_back(
+        _cut_openai_upstream(cut_models, reported_usage), groups, 0, shares_logging, respx_mock, monkeypatch,
+        observers=(prometheus_logger,),
+    )
+
+    assert run.billed["prompt_tokens"] > _FALLBACK_USAGE[0]
+    assert (
+        _prometheus_counted("litellm_spend_metric"),
+        _prometheus_counted("litellm_input_tokens_metric"),
+        _prometheus_counted("litellm_output_tokens_metric"),
+        _prometheus_counted("litellm_total_tokens_metric"),
+    ) == (
+        pytest.approx(run.billed["response_cost"]),
+        run.billed["prompt_tokens"],
+        run.billed["completion_tokens"],
+        run.billed["total_tokens"],
+    )
     _assert_exports_sum_to(
         run.exports, run.billed["response_cost"], run.billed["prompt_tokens"], run.billed["completion_tokens"]
     )
@@ -2417,7 +2533,13 @@ def _usage_with_details(tokens: tuple[int, int], details: Mapping[str, object]) 
 
 
 _CUT_TOKEN_DETAILS: Final = MappingProxyType({
-    "input_tokens_details": {"cached_tokens": 5}, "output_tokens_details": {"reasoning_tokens": 3},
+    "input_tokens_details": {
+        "cached_tokens": 5,
+        "cached_tokens_details": {"text_tokens": 3},
+        "cache_write_tokens": 4,
+        "audio_tokens": 2,
+    },
+    "output_tokens_details": {"reasoning_tokens": 3, "audio_tokens": 1},
 })
 
 
@@ -2451,19 +2573,44 @@ def _cut_and_fallback_with_token_details(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
 @pytest.mark.parametrize(
-    ("fallback_details", "cached_and_reasoning_tokens"),
+    ("fallback_details", "input_details_sum", "output_details_sum"),
     [
-        pytest.param({}, (5, 3), id="fallback_without_details"),
         pytest.param(
-            {"input_tokens_details": {"cached_tokens": 10}, "output_tokens_details": {"reasoning_tokens": 2}},
-            (15, 5),
+            {},
+            {
+                "cached_tokens": 5,
+                "cached_tokens_details": {"text_tokens": 3},
+                "cache_write_tokens": 4,
+                "audio_tokens": 2,
+            },
+            {"reasoning_tokens": 3, "audio_tokens": 1},
+            id="fallback_without_details",
+        ),
+        pytest.param(
+            {
+                "input_tokens_details": {
+                    "cached_tokens": 10,
+                    "cached_tokens_details": {"text_tokens": 7},
+                    "cache_write_tokens": 6,
+                    "audio_tokens": 3,
+                },
+                "output_tokens_details": {"reasoning_tokens": 2, "audio_tokens": 4},
+            },
+            {
+                "cached_tokens": 15,
+                "cached_tokens_details": {"text_tokens": 10},
+                "cache_write_tokens": 10,
+                "audio_tokens": 5,
+            },
+            {"reasoning_tokens": 5, "audio_tokens": 5},
             id="fallback_with_details",
         ),
     ],
 )
-async def test_responses_fallback_client_usage_details_add_the_cut_streams_cached_and_reasoning_tokens(
+async def test_responses_fallback_client_usage_details_add_every_token_detail_the_cut_stream_reported(
     fallback_details: Mapping[str, object],
-    cached_and_reasoning_tokens: tuple[int, int],
+    input_details_sum: Mapping[str, object],
+    output_details_sum: Mapping[str, int],
     shares_logging: bool,
     priced_cut_and_fallback: None,
     respx_mock: respx.MockRouter,
@@ -2477,4 +2624,7 @@ async def test_responses_fallback_client_usage_details_add_the_cut_streams_cache
     input_details: Final = run.client_usage.input_tokens_details
     output_details: Final = run.client_usage.output_tokens_details
     assert input_details is not None and output_details is not None
-    assert (input_details.cached_tokens, output_details.reasoning_tokens) == cached_and_reasoning_tokens
+    assert (
+        input_details.model_dump(include=set(input_details_sum), exclude_none=True),
+        output_details.model_dump(include=set(output_details_sum), exclude_none=True),
+    ) == (input_details_sum, output_details_sum)

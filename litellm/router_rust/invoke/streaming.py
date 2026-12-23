@@ -2325,6 +2325,7 @@ def _mid_stream_error_before_output(error: MidStreamFallbackError) -> bool:
 
 
 def _add_cut_leg_usage(item: object, cut_spend: "ServedRound") -> None:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
     from litellm.types.llms.openai import ResponseCompletedEvent, ResponseFailedEvent, ResponseIncompleteEvent
 
     if not isinstance(item, (ResponseCompletedEvent, ResponseFailedEvent, ResponseIncompleteEvent)):
@@ -2334,40 +2335,56 @@ def _add_cut_leg_usage(item: object, cut_spend: "ServedRound") -> None:
     if usage is None:
         return
     cut_usage, cut_cost = cut_spend
+    cut: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_usage_to_responses_usage(cut_usage)
     response.usage = usage.model_copy(
         update={
-            "input_tokens": usage.input_tokens + cut_usage.prompt_tokens,
-            "output_tokens": usage.output_tokens + cut_usage.completion_tokens,
-            "total_tokens": usage.total_tokens + cut_usage.total_tokens,
-            "input_tokens_details": _with_cut_cached_tokens(usage.input_tokens_details, cut_usage),
-            "output_tokens_details": _with_cut_reasoning_tokens(usage.output_tokens_details, cut_usage),
+            "input_tokens": usage.input_tokens + cut.input_tokens,
+            "output_tokens": usage.output_tokens + cut.output_tokens,
+            "total_tokens": usage.total_tokens + cut.total_tokens,
+            "input_tokens_details": _with_cut_details(usage.input_tokens_details, cut.input_tokens_details),
+            "output_tokens_details": _with_cut_details(usage.output_tokens_details, cut.output_tokens_details),
             **({} if usage.cost is None else {"cost": usage.cost + cut_cost}),
         }
     )
 
 
-def _with_cut_cached_tokens(details: "InputTokensDetails | None", cut_usage: Usage) -> "InputTokensDetails | None":
-    from litellm.types.llms.openai import InputTokensDetails
+_TokenDetailsT = TypeVar("_TokenDetailsT", "InputTokensDetails", "OutputTokensDetails")
 
-    prompt_details: Final = cut_usage.prompt_tokens_details
-    cut_cached: Final = (prompt_details.cached_tokens if prompt_details is not None else None) or 0
-    if not cut_cached:
+
+def _with_cut_details(details: _TokenDetailsT | None, cut: _TokenDetailsT | None) -> _TokenDetailsT | None:
+    reported: Final[Mapping[str, object]] = {} if cut is None else _reported_counts(cut.model_dump())
+    if not reported:
         return details
     if details is None:
-        return InputTokensDetails(cached_tokens=cut_cached)
-    return details.model_copy(update={"cached_tokens": details.cached_tokens + cut_cached})
+        return cut
+    return type(details).model_validate(_summed_counts(details.model_dump(exclude_none=True), reported))
 
 
-def _with_cut_reasoning_tokens(details: "OutputTokensDetails | None", cut_usage: Usage) -> "OutputTokensDetails | None":
-    from litellm.types.llms.openai import OutputTokensDetails
+def _reported_counts(counts: Mapping[str, object]) -> Mapping[str, object]:
+    return {name: count for name, count in counts.items() if _is_reported(count)}
 
-    completion_details: Final = cut_usage.completion_tokens_details
-    cut_reasoning: Final = (completion_details.reasoning_tokens if completion_details is not None else None) or 0
-    if not cut_reasoning:
-        return details
-    if details is None:
-        return OutputTokensDetails(reasoning_tokens=cut_reasoning)
-    return details.model_copy(update={"reasoning_tokens": (details.reasoning_tokens or 0) + cut_reasoning})
+
+def _is_reported(count: object) -> bool:
+    match count:
+        case int() | float():
+            return count != 0
+        case _:
+            nested: Final = as_str_mapping(count)
+            return nested is not None and bool(_reported_counts(nested))
+
+
+def _summed_counts(own: Mapping[str, object], cut: Mapping[str, object]) -> Mapping[str, object]:
+    return {**own, **{name: _summed_count(own.get(name), count) for name, count in _reported_counts(cut).items()}}
+
+
+def _summed_count(own: object, cut: object) -> object:
+    match own, cut:
+        case int() | float(), int() | float():
+            return own + cut
+        case _:
+            own_counts: Final = as_str_mapping(own)
+            cut_counts: Final = as_str_mapping(cut)
+            return cut if own_counts is None or cut_counts is None else _summed_counts(own_counts, cut_counts)
 
 
 def _stream_logging(stream: object) -> "LiteLLMLogging | None":

@@ -49,7 +49,7 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Final, Literal, Protocol, overload
+from typing import ClassVar, Final, Literal, Protocol, overload
 
 import litellm
 from litellm._logging import verbose_logger
@@ -103,6 +103,8 @@ class NewRelicLogger(CustomLogger):
     1. LlmChatCompletionSummary - One per completion request
     2. LlmChatCompletionMessage - One per message (request and response)
     """
+
+    counts_failed_attempt_spend: ClassVar[bool] = False
 
     # Class-level state for supportability metric emission, shared across all instances.
     # Protected by _metric_lock to ensure thread-safe access.

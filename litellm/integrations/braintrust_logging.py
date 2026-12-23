@@ -4,7 +4,7 @@
 import os
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final, Protocol
+from typing import ClassVar, Final, Protocol
 
 import httpx
 from typing_extensions import ReadOnly, TypedDict
@@ -53,6 +53,8 @@ def _dict_or_none(value: object) -> Mapping[object, object] | None:
 
 
 class BraintrustLogger(CustomLogger):
+    counts_failed_attempt_spend: ClassVar[bool] = False
+
     def __init__(self, api_key: str | None = None, api_base: str | None = None) -> None:
         super().__init__()
         self.is_mock_mode = should_use_braintrust_mock()

@@ -6,7 +6,7 @@ import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone, tzinfo
-from typing import Final, Protocol, cast
+from typing import ClassVar, Final, Protocol, cast
 
 import httpx
 from pydantic import ConfigDict, Field, TypeAdapter
@@ -174,6 +174,8 @@ def _galileo_record(response: LLMResponse, messages: object) -> _GalileoRecord:
 
 
 class GalileoObserve(CustomLogger):
+    counts_failed_attempt_spend: ClassVar[bool] = False
+
     def __init__(self) -> None:
         self.in_memory_records: list[_GalileoRecord] = []
         self.batch_size = 1

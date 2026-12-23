@@ -18458,6 +18458,82 @@ async def test_a_recovered_attempt_bills_a_failed_agentic_follow_up_but_not_a_fa
     assert after_a_failed_follow_up == pytest.approx(own_cost + _FAILED_ATTEMPT[1])
 
 
+_CUT_SPEND: Final = (Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6), 0.00002)
+
+
+class _BillingRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows = []
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        row: Final = kwargs["standard_logging_object"]
+        self.rows.append(
+            (
+                row["response_cost"],
+                row["cost_breakdown"],
+                row["prompt_tokens"],
+                row["completion_tokens"],
+                row["total_tokens"],
+            )
+        )
+
+    def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        return None
+
+
+def _rows_after_an_owed_failed_attempt(
+    record_cut: Callable[[LitellmLogging, CustomLogger], None],
+) -> tuple[list, list]:
+    saw_cut: Final = _BillingRecorder()
+    missed_cut: Final = _BillingRecorder()
+    logging_obj: Final = LitellmLogging(
+        model="openai/gpt-5.4-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="aresponses",
+        start_time=time.time(),
+        litellm_call_id="owed-attempt-and-cut",
+        function_id="test-fn",
+    )
+    logging_obj.update_environment_variables(
+        model="openai/gpt-5.4-mini", user="", optional_params={}, litellm_params={"api_base": ""}
+    )
+    logging_obj.dynamic_success_callbacks = [saw_cut, missed_cut]
+    logging_obj.record_served_rounds_for_failure((_FAILED_ATTEMPT,))
+    logging_obj.carry_failed_attempt_usage()
+    record_cut(logging_obj, saw_cut)
+    answer: Final = _completed_responses_event(ResponseAPIUsage(input_tokens=3, output_tokens=2, total_tokens=5))
+    now: Final = datetime.datetime.now()
+    logging_obj.success_handler(
+        result=answer.model_copy(update={"response": answer.response.model_copy(update={"model": "gpt-5.4-mini"})}),
+        start_time=now,
+        end_time=now,
+        cache_hit=False,
+    )
+    return saw_cut.rows, missed_cut.rows
+
+
+def test_success_row_of_a_logger_that_saw_the_cut_still_bills_the_failed_attempt_the_request_owes() -> None:
+    uncut_rows, _ = _rows_after_an_owed_failed_attempt(lambda logging_obj, saw_cut: None)
+    saw_rows, missed_rows = _rows_after_an_owed_failed_attempt(
+        lambda logging_obj, saw_cut: logging_obj.record_continued_cuts(
+            (CarriedSpend(_CUT_SPEND, frozenset({id(saw_cut)})),)
+        )
+    )
+
+    ((uncut_cost, _, uncut_prompt, uncut_completion, _),) = uncut_rows
+    ((missed_cost, missed_breakdown, missed_prompt, missed_completion, _),) = missed_rows
+    assert uncut_cost > _FAILED_ATTEMPT[1]
+    assert saw_rows == uncut_rows
+    assert missed_cost == pytest.approx(uncut_cost + _CUT_SPEND[1])
+    assert missed_breakdown["additional_costs"]["mid_stream_partial_cost"] == _CUT_SPEND[1]
+    assert (missed_prompt, missed_completion) == (
+        uncut_prompt + _CUT_SPEND[0].prompt_tokens,
+        uncut_completion + _CUT_SPEND[0].completion_tokens,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("call_type", "stream", "before_logging"),

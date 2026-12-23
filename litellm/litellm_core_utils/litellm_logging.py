@@ -19,7 +19,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime as dt_object
 from enum import Enum
 from functools import lru_cache
@@ -500,7 +500,7 @@ _CONTINUED_PARTIAL_COST_KEY: Final = "mid_stream_partial_cost"
 _FAILURE_EVENT_HOOKS: Final = ("async_log_failure_event",)
 _SYNC_FAILURE_EVENT_HOOKS: Final = ("log_failure_event",)
 _FAILED_ATTEMPT_HOOKS: Final = ("async_log_failed_attempt", "async_log_failure_event")
-_STRING_FAILURE_LOGGERS: Final = frozenset({"lunary", "sentry", "langfuse", "traceloop", "logfire"})
+_STRING_FAILURE_LOGGERS: Final = frozenset({"langfuse", "logfire"})
 
 
 def _audience_key(callback: object) -> int | str:
@@ -514,7 +514,9 @@ def _hears_failure(callback: object, hooks: tuple[str, ...], reaches_v2: bool) -
         case CustomLoggerV2():
             return reaches_v2 and callback.counts_failed_attempt_spend
         case CustomLogger():
-            return any(subclass_overrides_hook(type(callback), hook) for hook in hooks)
+            return callback.counts_failed_attempt_spend and any(
+                subclass_overrides_hook(type(callback), hook) for hook in hooks
+            )
         case _:
             return callable(callback)
 
@@ -534,27 +536,31 @@ def _failed_attempt_recipients(callbacks: Iterable[object], exception: BaseExcep
     )
 
 
-def _breakdown_without_seen_cuts(breakdown: Mapping[str, object], seen_cost: float) -> Mapping[str, object]:
-    additional: Final = _METADATA_MAPPING.validate_python(breakdown.get("additional_costs") or {})
-    partial_cost: Final = additional.get(_CONTINUED_PARTIAL_COST_KEY)
-    total: Final = breakdown.get("total_cost")
-    return {
-        **breakdown,
-        **({"total_cost": total - seen_cost} if isinstance(total, int | float) else {}),
-        **(
-            {"additional_costs": {**additional, _CONTINUED_PARTIAL_COST_KEY: partial_cost - seen_cost}}
-            if isinstance(partial_cost, int | float)
-            else {}
-        ),
-    }
+def _with_partial_cost(breakdown: CostBreakdown, own_cost: float, partial_cost: float) -> CostBreakdown:
+    return breakdown | CostBreakdown(
+        total_cost=own_cost + partial_cost,
+        additional_costs={**breakdown.get("additional_costs", {}), _CONTINUED_PARTIAL_COST_KEY: partial_cost},
+    )
 
 
-def _payload_without_seen_cuts(
-    payload: Mapping[str, object], usage: Usage, seen_cost: float | None
+def _guardrail_cost_of(breakdown: object) -> float:
+    cost: Final = (
+        _METADATA_MAPPING.validate_python(breakdown).get("guardrail_cost") if isinstance(breakdown, dict) else None
+    )
+    return float(cost) if isinstance(cost, int | float) else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class _BilledCost:
+    cost: float | None
+    breakdown: CostBreakdown | None
+
+
+def _payload_billing(
+    payload: Mapping[str, object], usage: Usage, billed: _BilledCost
 ) -> dict[str, object]:  # mutable-ok: loggers take a dict
     metadata: Final = payload.get("metadata")
-    breakdown: Final = payload.get("cost_breakdown")
-    cost: Final = payload.get("response_cost")
+    guardrail_cost: Final = _guardrail_cost_of(payload.get("cost_breakdown"))
     return {
         **payload,
         "prompt_tokens": usage.prompt_tokens,
@@ -565,12 +571,8 @@ def _payload_without_seen_cuts(
             if isinstance(metadata, dict)
             else {}
         ),
-        **({"response_cost": cost - seen_cost} if seen_cost is not None and isinstance(cost, int | float) else {}),
-        **(
-            {"cost_breakdown": _breakdown_without_seen_cuts(_METADATA_MAPPING.validate_python(breakdown), seen_cost)}
-            if seen_cost is not None and isinstance(breakdown, dict)
-            else {}
-        ),
+        "response_cost": (finite_cost(billed.cost) or 0.0) + guardrail_cost,
+        "cost_breakdown": cost_breakdown_with_guardrail(billed.breakdown, guardrail_cost),
     }
 
 
@@ -580,11 +582,36 @@ class _ContinuedCuts:
     owes. A logger whose failure hook already received a cut gets a success log without it."""
 
     own_usage: Usage
+    own_cost: float | None
+    own_breakdown: CostBreakdown | None
     cuts: tuple[CarriedSpend, ...]
     owed: tuple[ServedRound, ...] = ()
 
     def seen_by(self, logger_key: int | str) -> tuple[bool, ...]:
         return tuple(logger_key in cut.failure_logged_by for cut in self.cuts)
+
+    def _billed(self, kept: tuple[ServedRound, ...]) -> _BilledCost:
+        partial_cost: Final = sum((cost for _, cost in kept), 0.0)
+        carried: Final = (
+            _BilledCost(None, self.own_breakdown)
+            if self.own_cost is None
+            else _BilledCost(
+                self.own_cost + partial_cost,
+                _with_partial_cost(self.own_breakdown, self.own_cost, partial_cost)
+                if self.own_breakdown is not None and partial_cost
+                else self.own_breakdown,
+            )
+        )
+        if not self.owed:
+            return carried
+        carried_cost: Final = 0.0 if carried.cost is None else carried.cost
+        owed_cost: Final = sum(cost for _, cost in self.owed)
+        return _BilledCost(
+            carried_cost + owed_cost,
+            None
+            if carried.breakdown is None
+            else _with_failed_attempts_cost(carried.breakdown, carried_cost, owed_cost),
+        )
 
     def details_without(
         self,
@@ -593,24 +620,21 @@ class _ContinuedCuts:
     ) -> dict[str, object]:  # mutable-ok: loggers take a dict
         if not any(seen):
             return details
-        unseen: Final = tuple(cut.spend[0] for cut, was_seen in zip(self.cuts, seen, strict=True) if not was_seen)
-        seen_cost: Final = sum((cut.spend[1] for cut, was_seen in zip(self.cuts, seen, strict=True) if was_seen), 0.0)
-        usage: Final = BaseTokenUsageProcessor.combine_usage_objects(
-            usage_objects=[self.own_usage, *unseen, *(attempt_usage for attempt_usage, _ in self.owed)]
+        kept: Final = tuple(cut.spend for cut, was_seen in zip(self.cuts, seen, strict=True) if not was_seen)
+        added: Final = (*(usage for usage, _ in kept), *(usage for usage, _ in self.owed))
+        usage: Final = (
+            BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[self.own_usage, *added])
+            if added
+            else self.own_usage
         )
-        cost: Final = details.get("response_cost")
-        cost_billed: Final = isinstance(cost, int | float)
+        billed: Final = self._billed(kept)
         payload: Final = details.get("standard_logging_object")
         return {
             **details,
             "combined_usage_object": usage,
-            **({"response_cost": cost - seen_cost} if isinstance(cost, int | float) else {}),
+            **({} if billed.cost is None else {"response_cost": billed.cost}),
             **(
-                {
-                    "standard_logging_object": _payload_without_seen_cuts(
-                        _METADATA_MAPPING.validate_python(payload), usage, seen_cost if cost_billed else None
-                    )
-                }
+                {"standard_logging_object": _payload_billing(_METADATA_MAPPING.validate_python(payload), usage, billed)}
                 if isinstance(payload, dict)
                 else {}
             ),
@@ -4393,7 +4417,13 @@ class Logging(LiteLLMLoggingBaseClass):
         if not (isinstance(partial_usage, Usage) and isinstance(partial_cost, float) and isinstance(own_usage, Usage)):
             return _BilledUsage(own_usage)
         cuts: Final = self.recorded_cuts
-        continued_cuts: Final = _ContinuedCuts(own_usage, cuts) if cuts else None
+        continued_cuts: Final = (
+            _ContinuedCuts(
+                own_usage, own_cost if isinstance(own_cost, (int, float)) else None, self.cost_breakdown, cuts
+            )
+            if cuts
+            else None
+        )
         combined_usage: Final = BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[own_usage, partial_usage])
         self.model_call_details["combined_usage_object"] = combined_usage
         if not isinstance(own_cost, (int, float)):
@@ -4401,25 +4431,15 @@ class Logging(LiteLLMLoggingBaseClass):
         self.model_call_details["response_cost"] = own_cost + partial_cost
         if continued_cuts is None:
             self.model_call_details["failure_logged_cost_billed_on_success"] = FailureLoggedCost(partial_cost)
-        if self.cost_breakdown is not None:
-            self.cost_breakdown = self.cost_breakdown | CostBreakdown(
-                total_cost=own_cost + partial_cost,
-                additional_costs={
-                    **self.cost_breakdown.get("additional_costs", {}),
-                    _CONTINUED_PARTIAL_COST_KEY: partial_cost,
-                },
-            )
+        if self.cost_breakdown is not None and (continued_cuts is None or partial_cost):
+            self.cost_breakdown = _with_partial_cost(self.cost_breakdown, own_cost, partial_cost)
         return _BilledUsage(combined_usage, continued_cuts)
 
     def _add_failed_attempts_spend(self, billed_usage: _BilledUsage) -> None:
         own_usage: Final = billed_usage.usage
         failed_attempts: Final = self._failed_attempts_owed_on_success if own_usage is not None else ()
         continued_cuts: Final = billed_usage.continued_cuts
-        self._continued_cuts = (
-            None
-            if continued_cuts is None
-            else _ContinuedCuts(continued_cuts.own_usage, continued_cuts.cuts, failed_attempts)
-        )
+        self._continued_cuts = None if continued_cuts is None else replace(continued_cuts, owed=failed_attempts)
         if own_usage is None or not failed_attempts:
             return
         stored_cost: Final = self.model_call_details.get("response_cost")

@@ -3402,7 +3402,7 @@ async def test_responses_fallback_sharing_the_proxy_logging_object_bills_the_cut
     exporter.assert_sums_to(success)
     exported_breakdown: Final = exporter.payloads[-1]["cost_breakdown"]
     assert exported_breakdown["total_cost"] == pytest.approx(exporter.payloads[-1]["response_cost"])
-    assert exported_breakdown["additional_costs"]["mid_stream_partial_cost"] == pytest.approx(0.0)
+    assert "mid_stream_partial_cost" not in exported_breakdown.get("additional_costs", {})
 
 
 class _AttemptExporter(CustomLoggerV2):
