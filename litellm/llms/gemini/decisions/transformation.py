@@ -15,8 +15,10 @@ from litellm.llms.base_llm.decisions.transformation import (
 )
 from litellm.types.decisions import (
     DecisionsBase64Audio,
+    DecisionsBase64Document,
     DecisionsBase64Image,
     DecisionsBase64Video,
+    DecisionsDocument,
     DecisionsIRBoxQuestion,
     DecisionsIRChoiceQuestion,
     DecisionsIRMessages,
@@ -26,6 +28,7 @@ from litellm.types.decisions import (
     DecisionsIRResponse,
     DecisionsIRScoreQuestion,
     DecisionsIRState,
+    OpenAIDecisionInputFile,
     OpenAIDecisionInputImage,
     OpenAIDecisionInputJSON,
     OpenAIDecisionInputMessage,
@@ -117,12 +120,32 @@ def _media(
     return {"type": kind, "data": data, "mime_type": header.removeprefix("data:").split(";", 1)[0]}
 
 
-def _part(part: OpenAIDecisionInputText | OpenAIDecisionInputImage) -> Mapping[str, object]:
+def _document(document: DecisionsDocument) -> Mapping[str, object]:
+    if isinstance(document, DecisionsBase64Document):
+        return {"type": "document", "data": document.base64, "mime_type": document.content_type}
+    if document.lower().startswith(("http://", "https://")):
+        return {"type": "document", "uri": document, "mime_type": "application/pdf"}
+    header, data = document.split(",", 1)
+    return {"type": "document", "data": data, "mime_type": header.lower().removeprefix("data:").split(";", 1)[0]}
+
+
+def _input_file(part: OpenAIDecisionInputFile) -> Mapping[str, object]:
+    if part.file_url is not None:
+        return {"type": "document", "uri": part.file_url, "mime_type": "application/pdf"}
+    if part.file_data is None:
+        raise ValueError("input_file requires file_data or file_url")
+    header, data = part.file_data.split(",", 1)
+    return {"type": "document", "data": data, "mime_type": header.lower().removeprefix("data:").split(";", 1)[0]}
+
+
+def _part(part: OpenAIDecisionInputText | OpenAIDecisionInputImage | OpenAIDecisionInputFile) -> Mapping[str, object]:
     match part:
         case OpenAIDecisionInputText():
             return {"type": "text", "text": part.text}
         case OpenAIDecisionInputImage():
             return _media(part.image_url, "image")
+        case OpenAIDecisionInputFile():
+            return _input_file(part)
         case _:
             assert_never(part)
 
@@ -197,6 +220,7 @@ class GeminiDecisionsConfig(BaseDecisionsConfig):
             return UnsupportedDecisionsRequest("Gemini Decisions does not support box questions")
         parts: Final = (
             _input_parts(request.input)
+            + tuple(_document(document) for document in request.documents)
             + tuple(_media(audio, "audio") for audio in request.audio)
             + tuple(_media(video, "video") for video in request.videos)
         )
