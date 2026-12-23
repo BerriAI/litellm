@@ -108,11 +108,11 @@ def test_a_client_language_cannot_widen_strict_deployment_language_hints():
 
 
 def test_session_transcription_settings_override_deployment_flags_and_prompt_adds_to_deployment_context():
-    config = SonioxRealtimeConfig(
+    config: Final = SonioxRealtimeConfig(
         options=SonioxRealtimeOptions(enable_speaker_diarization=False, context={"terms": ["Gaza"], "text": "old"})
     )
 
-    frames = config.transform_realtime_request(
+    frames: Final = config.transform_realtime_request(
         _session_update(
             {
                 "transcription": {
@@ -125,21 +125,21 @@ def test_session_transcription_settings_override_deployment_flags_and_prompt_add
         MODEL,
     )
 
-    start = _start_request(frames)
+    start: Final = _start_request(frames)
     assert start["context"] == {"terms": ["Gaza"], "text": "old\n\nUN Security Council briefing"}
     assert start["enable_speaker_diarization"] is True
     assert start["enable_language_identification"] is True
 
 
 def test_a_session_context_object_and_prompt_add_to_every_deployment_context_section_without_duplicates():
-    config = SonioxRealtimeConfig(
+    config: Final = SonioxRealtimeConfig(
         options=SonioxRealtimeOptions(
             context={"terms": ["Gaza"], "translation_terms": [{"source": "Mr. Smith", "target": "Sr. Smith"}]}
         )
     )
-    general = [{"key": "domain", "value": "diplomacy"}]
+    general: Final = [{"key": "domain", "value": "diplomacy"}]
 
-    frames = config.transform_realtime_request(
+    frames: Final = config.transform_realtime_request(
         _session_update(
             {
                 "transcription": {
@@ -166,10 +166,12 @@ def test_a_session_context_object_and_prompt_add_to_every_deployment_context_sec
         ("operator text", {"text": "operator text\n\nUN briefing"}),
     ],
 )
-def test_a_plain_string_session_context_is_sent_as_context_text(deployment_context, expected):
-    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
+def test_a_plain_string_session_context_is_sent_as_context_text(
+    deployment_context: str | None, expected: dict[str, str]
+):
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
 
-    frames = config.transform_realtime_request(
+    frames: Final = config.transform_realtime_request(
         _session_update({"transcription": {"context": "UN briefing"}}), MODEL
     )
 
@@ -177,30 +179,40 @@ def test_a_plain_string_session_context_is_sent_as_context_text(deployment_conte
 
 
 @pytest.mark.parametrize(
-    "transcription",
+    ("transcription", "malformed"),
     [
-        {"context": ["UN briefing"]},
-        {"context": {"terms": "Rafah"}},
-        {"context": {"term": ["Rafah"]}},
-        {"enable_speaker_diarization": "yes"},
-        {"enable_language_identification": 1},
+        ({"context": ["UN briefing"]}, "context"),
+        ({"context": {"terms": "Rafah"}}, "context"),
+        ({"context": {"term": ["Rafah"]}}, "context"),
+        ({"enable_speaker_diarization": "yes"}, "enable_speaker_diarization"),
+        ({"enable_language_identification": 1}, "enable_language_identification"),
     ],
 )
-def test_malformed_session_transcription_settings_are_rejected_without_starting_the_stream(transcription):
-    config = SonioxRealtimeConfig()
+def test_a_malformed_session_setting_is_left_out_the_rest_applies_and_the_client_is_told(
+    transcription: dict[str, object], malformed: str
+):
+    config: Final = SonioxRealtimeConfig()
 
-    with pytest.raises(SonioxProtocolError, match="boolean enable_"):
-        config.transform_realtime_request(_session_update({"transcription": transcription}), MODEL)
-    start = _start_request(config.transform_realtime_request(_append(), MODEL))
-    assert "context" not in start
-    assert "enable_speaker_diarization" not in start
-    assert "enable_language_identification" not in start
+    frames: Final = config.transform_realtime_request(
+        _session_update(
+            {"format": {"type": "audio/pcm", "rate": 16_000}, "transcription": {"language": "es", **transcription}}
+        ),
+        MODEL,
+    )
+
+    start: Final = _start_request(frames)
+    assert malformed not in start
+    assert start["sample_rate"] == 16_000
+    assert start["language_hints"] == ["es"]
+    events: Final = _started_events(config)
+    assert _types(tuple(events)) == ["session.created", "error"]
+    assert malformed in events[1]["error"]["message"]
 
 
-def test_drop_params_drops_only_the_malformed_session_transcription_setting():
-    config = SonioxRealtimeConfig(drop_params=True)
+def test_drop_params_drops_only_the_malformed_session_transcription_setting_without_an_error():
+    config: Final = SonioxRealtimeConfig(drop_params=True)
 
-    frames = config.transform_realtime_request(
+    frames: Final = config.transform_realtime_request(
         _session_update(
             {
                 "format": {"type": "audio/pcm", "rate": 16000},
@@ -210,15 +222,26 @@ def test_drop_params_drops_only_the_malformed_session_transcription_setting():
         MODEL,
     )
 
-    start = _start_request(frames)
+    start: Final = _start_request(frames)
     assert "context" not in start
     assert start["enable_speaker_diarization"] is True
     assert start["sample_rate"] == 16000
+    assert _types(tuple(_started_events(config))) == ["session.created"]
+
+
+def test_a_malformed_setting_in_a_later_session_update_answers_an_error():
+    config: Final = SonioxRealtimeConfig()
+    config.transform_realtime_request(_session_update({"transcription": {"enable_speaker_diarization": True}}), MODEL)
+
+    with pytest.raises(SonioxProtocolError, match="left out enable_speaker_diarization"):
+        config.transform_realtime_request(
+            _session_update({"transcription": {"enable_speaker_diarization": "no"}}), MODEL
+        )
 
 
 def test_session_transcription_settings_cannot_change_once_the_stream_has_started():
-    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"terms": ["Gaza"], "text": "old"}))
-    diarized = _session_update({"transcription": {"enable_speaker_diarization": True, "prompt": "UN briefing"}})
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"terms": ["Gaza"], "text": "old"}))
+    diarized: Final = _session_update({"transcription": {"enable_speaker_diarization": True, "prompt": "UN briefing"}})
 
     config.transform_realtime_request(diarized, MODEL)
 
@@ -235,7 +258,7 @@ _TOO_LONG_FOR_SONIOX: Final = pytest.mark.parametrize(
     ("deployment_context", "prompt"),
     [
         (None, "p" * 60_000),
-        (None, "中" * 9_500),
+        (None, "中" * 3_000),
         (None, "\U0001f600" * 1_900),
         ({"terms": ["Gaza"], "text": "d" * 9_000}, "UN briefing"),
     ],
@@ -260,25 +283,27 @@ def _labelled_16k_update(prompt: str) -> str:
 
 @_TOO_LONG_FOR_SONIOX
 def test_a_session_context_too_long_for_soniox_is_left_out_the_rest_applies_and_the_client_is_told(
-    deployment_context, prompt
+    deployment_context: dict[str, object] | None, prompt: str
 ):
-    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
 
-    start = _start_request(config.transform_realtime_request(_labelled_16k_update(prompt), MODEL))
+    start: Final = _start_request(config.transform_realtime_request(_labelled_16k_update(prompt), MODEL))
 
     assert start.get("context") == deployment_context
     assert start["enable_speaker_diarization"] is True
     assert start["sample_rate"] == 16_000
-    events = _started_events(config)
+    events: Final = _started_events(config)
     assert _types(tuple(events)) == ["session.created", "error"]
     assert events[1]["error"]["type"] == "invalid_request_error"
 
 
 @_TOO_LONG_FOR_SONIOX
-def test_drop_params_leaves_out_a_session_context_too_long_for_soniox_without_an_error(deployment_context, prompt):
-    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context), drop_params=True)
+def test_drop_params_leaves_out_a_session_context_too_long_for_soniox_without_an_error(
+    deployment_context: dict[str, object] | None, prompt: str
+):
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context), drop_params=True)
 
-    start = _start_request(config.transform_realtime_request(_labelled_16k_update(prompt), MODEL))
+    start: Final = _start_request(config.transform_realtime_request(_labelled_16k_update(prompt), MODEL))
 
     assert start.get("context") == deployment_context
     assert start["enable_speaker_diarization"] is True
@@ -290,14 +315,15 @@ def test_drop_params_leaves_out_a_session_context_too_long_for_soniox_without_an
     [
         {"terms": [f"term{index:04d}" for index in range(700)]},
         {"general": [{"key": "domain", "value": f"topic {index:04d}"} for index in range(300)]},
-        {"text": "中" * 7_900},
+        {"text": "中" * 2_600},
+        {"text": "я" * 3_900},
     ],
-    ids=["700_terms", "300_general_entries", "dense_script_text_under_the_cap"],
+    ids=["700_terms", "300_general_entries", "chinese_text_under_the_cap", "cyrillic_text_under_the_cap"],
 )
-def test_a_session_context_within_soniox_limit_is_sent_however_long_its_json(context):
-    config = SonioxRealtimeConfig()
+def test_a_session_context_within_soniox_limit_is_sent_however_long_its_json(context: dict[str, object]):
+    config: Final = SonioxRealtimeConfig()
 
-    frames = config.transform_realtime_request(_session_update({"transcription": {"context": context}}), MODEL)
+    frames: Final = config.transform_realtime_request(_session_update({"transcription": {"context": context}}), MODEL)
 
     assert _start_request(frames)["context"] == context
 
@@ -310,10 +336,10 @@ def test_a_session_context_within_soniox_limit_is_sent_however_long_its_json(con
     ],
     ids=["1600_short_terms", "1000_short_general_entries"],
 )
-def test_a_session_context_of_many_short_items_counts_a_token_per_item(context):
-    config = SonioxRealtimeConfig()
+def test_a_session_context_of_many_short_items_counts_a_token_per_item(context: dict[str, object]):
+    config: Final = SonioxRealtimeConfig()
 
-    start = _start_request(
+    start: Final = _start_request(
         config.transform_realtime_request(_session_update({"transcription": {"context": context}}), MODEL)
     )
 
@@ -322,16 +348,16 @@ def test_a_session_context_of_many_short_items_counts_a_token_per_item(context):
 
 
 def test_a_deployment_context_past_the_limit_is_still_sent_when_the_session_adds_none():
-    deployment_context = {"text": "d" * 20_000}
-    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
+    deployment_context: Final = {"text": "d" * 20_000}
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
 
-    frames = config.transform_realtime_request(_session_update({"transcription": {"model": MODEL}}), MODEL)
+    frames: Final = config.transform_realtime_request(_session_update({"transcription": {"model": MODEL}}), MODEL)
 
     assert _start_request(frames)["context"] == deployment_context
 
 
 def test_a_later_session_update_with_a_prompt_too_long_for_soniox_is_still_a_change():
-    config = SonioxRealtimeConfig()
+    config: Final = SonioxRealtimeConfig()
     config.transform_realtime_request(_session_update({"transcription": {"prompt": "UN briefing"}}), MODEL)
 
     with pytest.raises(SonioxProtocolError, match="once the stream has started"):
@@ -339,7 +365,7 @@ def test_a_later_session_update_with_a_prompt_too_long_for_soniox_is_still_a_cha
 
 
 def test_resending_a_prompt_that_was_left_out_for_its_size_is_not_a_change():
-    config = SonioxRealtimeConfig()
+    config: Final = SonioxRealtimeConfig()
     too_long: Final = _session_update({"transcription": {"prompt": "p" * 60_000}})
     config.transform_realtime_request(too_long, MODEL)
 
@@ -347,7 +373,7 @@ def test_resending_a_prompt_that_was_left_out_for_its_size_is_not_a_change():
 
 
 def test_a_later_session_update_leaves_the_settings_it_omits_unchanged():
-    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"text": "deployment"}))
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"text": "deployment"}))
     config.transform_realtime_request(
         _session_update(
             {
@@ -373,7 +399,7 @@ def test_a_later_session_update_leaves_the_settings_it_omits_unchanged():
 
 
 def test_a_later_session_update_that_restates_an_unset_flag_as_false_is_not_a_change():
-    config = SonioxRealtimeConfig()
+    config: Final = SonioxRealtimeConfig()
 
     config.transform_realtime_request(_session_update({"transcription": {"model": MODEL}}), MODEL)
 
@@ -389,7 +415,7 @@ def test_a_later_session_update_that_restates_an_unset_flag_as_false_is_not_a_ch
 
 
 def test_drop_params_drops_session_settings_changed_after_the_stream_started():
-    config = SonioxRealtimeConfig(drop_params=True)
+    config: Final = SonioxRealtimeConfig(drop_params=True)
     config.transform_realtime_request(_session_update({"transcription": {"model": MODEL}}), MODEL)
 
     later: Final = _session_update({"transcription": {"prompt": "UN briefing", "enable_speaker_diarization": True}})
