@@ -14784,7 +14784,10 @@ def test_an_undeclared_sibling_of_a_declaring_deployment_gets_the_request_untouc
 
 
 def _anthropic_chat_body_sent(
-    respx_mock: respx.MockRouter, model_info: Mapping[str, object] | None, **params: object
+    respx_mock: respx.MockRouter,
+    model_info: Mapping[str, object] | None,
+    model: str = "anthropic/claude-opus-5-5",
+    **params: object,
 ) -> Mapping[str, object]:
     route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
         return_value=httpx.Response(
@@ -14800,8 +14803,298 @@ def _anthropic_chat_body_sent(
             },
         )
     )
-    completion(model="anthropic/claude-opus-5-5", messages=_HELLO, model_info=model_info, max_tokens=4096, **params)
+    completion(model=model, messages=_HELLO, model_info=model_info, max_tokens=4096, **params)
     return json.loads(route.calls.last.request.content)
+
+
+@pytest.fixture
+def thinking_rows(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str, str]:
+    from litellm.litellm_core_utils.get_model_cost_map import (
+        GetModelCostMap,
+        ModelCostMapReloaded,
+        install_model_cost_map,
+    )
+
+    row: Final = {
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        "max_input_tokens": 200000,
+        "max_output_tokens": 64000,
+        "supports_reasoning": True,
+    }
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    local_map: Final = GetModelCostMap.load_local_model_cost_map()
+    default_thinker_on_every_route: Final = {
+        key.replace("claude-opus-5", "claude-thinks-by-default"): {
+            **value,
+            "thinking_on_by_default": True,
+            "thinking_always_on": False,
+        }
+        for key, value in local_map.items()
+        if key.endswith("claude-opus-5")
+    }
+    catalog: Final = {
+        **local_map,
+        **default_thinker_on_every_route,
+        "claude-thinks-by-default": {**row, "thinking_on_by_default": True},
+        "claude-thinks-on-request": row,
+        "openrouter/anthropic/claude-thinks-by-default": {
+            **row,
+            "litellm_provider": "openrouter",
+            "thinking_on_by_default": True,
+        },
+        "openrouter/anthropic/claude-thinks-on-request": {**row, "litellm_provider": "openrouter"},
+        "databricks/databricks-always-thinks": {
+            **row,
+            "litellm_provider": "databricks",
+            "thinking_always_on": True,
+            "thinking_on_by_default": True,
+        },
+        "a-model-the-cost-map-says-nothing-about-thinking-for": {
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            "max_input_tokens": 200000,
+            "max_output_tokens": 64000,
+        },
+    }
+    assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
+    return "claude-thinks-by-default", "claude-thinks-on-request", "databricks-always-thinks"
+
+
+def test_thinking_false_turns_off_the_thinking_a_claude_model_does_by_default(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"anthropic/{thinking_rows[0]}"
+
+    turned_off: Final = _anthropic_chat_body_sent(respx_mock, None, model, thinking=False)
+
+    assert turned_off["thinking"] == {"type": "disabled"}
+    assert turned_off == _anthropic_chat_body_sent(respx_mock, None, model, thinking={"type": "disabled"})
+
+
+def test_thinking_false_sends_no_thinking_to_a_claude_model_that_thinks_only_on_request(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"anthropic/{thinking_rows[1]}"
+
+    assert _anthropic_chat_body_sent(respx_mock, None, model, thinking=False) == _anthropic_chat_body_sent(
+        respx_mock, None, model
+    )
+
+
+def test_thinking_false_sends_no_thinking_where_the_route_has_no_way_to_turn_it_off(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openai/{thinking_rows[0]}"
+
+    assert _chat_body_sent(respx_mock, model, None, None, thinking=False) == _chat_body_sent(
+        respx_mock, model, None, None
+    )
+
+
+def test_thinking_false_turns_off_default_thinking_on_openrouter_with_reasoning_effort_none(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    turned_off: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False)
+
+    assert turned_off["reasoning_effort"] == "none"
+    assert turned_off == _chat_body_sent(respx_mock, model, "none", None)
+
+
+@pytest.mark.parametrize(
+    "row, reasoning_effort", [(1, None), (0, "high")], ids=["model-thinks-only-on-request", "level-set"]
+)
+def test_thinking_false_leaves_openrouter_alone_unless_the_model_thinks_by_default_and_no_level_is_set(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, row: int, reasoning_effort: str | None
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[row]}"
+
+    assert _chat_body_sent(respx_mock, model, reasoning_effort, None, thinking=False) == _chat_body_sent(
+        respx_mock, model, reasoning_effort, None
+    )
+
+
+@pytest.mark.parametrize(
+    "model, reasoning_effort",
+    [
+        ("claude-thinks-by-default", None),
+        ("claude-thinks-on-request", None),
+        ("claude-thinks-by-default", "high"),
+        ("an-alias-only-the-proxy-knows", None),
+    ],
+    ids=["model-thinks-by-default", "model-thinks-only-on-request", "level-set", "unmapped-alias"],
+)
+def test_thinking_false_sends_no_thinking_to_a_downstream_litellm_proxy(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, model: str, reasoning_effort: str | None
+) -> None:
+    proxy_model: Final = f"litellm_proxy/{model}"
+
+    assert _chat_body_sent(respx_mock, proxy_model, reasoning_effort, None, thinking=False) == _chat_body_sent(
+        respx_mock, proxy_model, reasoning_effort, None
+    )
+
+
+def test_thinking_false_beside_a_reasoning_effort_level_keeps_the_level_on_a_model_that_thinks_by_default(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"anthropic/{thinking_rows[0]}"
+
+    assert _anthropic_chat_body_sent(
+        respx_mock, None, model, thinking=False, reasoning_effort="high"
+    ) == _anthropic_chat_body_sent(respx_mock, None, model, reasoning_effort="high")
+
+
+@pytest.mark.parametrize(
+    "deployed, base_row",
+    [("my-deployment", 0), ("claude-thinks-by-default", 1)],
+    ids=["unmapped-deployment-uses-base-model", "mapped-model-overrides-base-model"],
+)
+def test_thinking_false_turns_off_thinking_when_the_model_that_runs_thinks_by_default(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, deployed: str, base_row: int
+) -> None:
+    sent: Final = _anthropic_chat_body_sent(
+        respx_mock, {"base_model": thinking_rows[base_row]}, f"anthropic/{deployed}", thinking=False
+    )
+
+    assert sent["thinking"] == {"type": "disabled"}
+
+
+def test_thinking_false_sends_no_thinking_when_a_mapped_model_does_not_think_by_default_but_its_base_model_does(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    base_model_thinks_by_default: Final = {"base_model": thinking_rows[0]}
+    on_request: Final = f"anthropic/{thinking_rows[1]}"
+    always_thinks: Final = f"databricks/{thinking_rows[2]}"
+
+    assert _anthropic_chat_body_sent(
+        respx_mock, base_model_thinks_by_default, on_request, thinking=False
+    ) == _anthropic_chat_body_sent(respx_mock, base_model_thinks_by_default, on_request)
+    assert _chat_body_sent(
+        respx_mock, always_thinks, None, base_model_thinks_by_default, thinking=False
+    ) == _chat_body_sent(respx_mock, always_thinks, None, base_model_thinks_by_default)
+
+
+def test_thinking_false_beside_an_output_config_effort_still_turns_off_default_thinking(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    sent: Final = _anthropic_chat_body_sent(
+        respx_mock, None, f"anthropic/{thinking_rows[0]}", thinking=False, output_config={"effort": "high"}
+    )
+
+    assert sent["thinking"] == {"type": "disabled"}
+
+
+def test_thinking_false_sends_no_thinking_to_a_model_that_always_thinks(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"databricks/{thinking_rows[2]}"
+
+    assert _chat_body_sent(respx_mock, model, None, None, thinking=False) == _chat_body_sent(
+        respx_mock, model, None, None
+    )
+
+
+_AWS_TEST_CREDENTIALS: Final = MappingProxyType(
+    {"aws_access_key_id": "test-key-id", "aws_secret_access_key": "test-secret", "aws_region_name": "us-east-1"}
+)
+_FAKE_ENDPOINT: Final = MappingProxyType({"api_base": "https://thinking-route.example.com", "api_key": "fake-key"})
+
+
+def _thinking_sent(respx_mock: respx.MockRouter, send: Callable[[], object]) -> object:
+    route: Final = respx_mock.route(method="POST").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "request captured"}})
+    )
+    with pytest.raises(litellm.BadRequestError):
+        send()
+    body: Final = json.loads(route.calls.last.request.content)
+    return body.get("thinking", body.get("additionalModelRequestFields", {}).get("thinking"))
+
+
+def _thinking_sent_on_route(respx_mock: respx.MockRouter, model: str, **params: object) -> object:
+    return _thinking_sent(
+        respx_mock,
+        lambda: completion(model=model, messages=_HELLO, max_tokens=4096, num_retries=0, thinking=False, **params),
+    )
+
+
+@pytest.mark.parametrize(
+    "route, params",
+    [
+        ("anthropic/{}", {"api_key": "fake-key"}),
+        ("azure_ai/{}", _FAKE_ENDPOINT),
+        ("bedrock/converse/us.anthropic.{}", _AWS_TEST_CREDENTIALS),
+        ("bedrock/invoke/us.anthropic.{}", _AWS_TEST_CREDENTIALS),
+        ("bedrock_mantle/anthropic.{}", _AWS_TEST_CREDENTIALS),
+        ("databricks/databricks-{}", _FAKE_ENDPOINT),
+    ],
+)
+def test_thinking_false_turns_off_default_thinking_on_every_route_that_builds_anthropic_thinking(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, route: str, params: Mapping[str, object]
+) -> None:
+    assert _thinking_sent_on_route(respx_mock, route.format(thinking_rows[0]), **params) == {"type": "disabled"}
+
+
+@pytest.mark.parametrize(
+    "deployed, model_info, sent",
+    [
+        ("anthropic/an-alias-only-the-deployment-knows", {}, {"type": "disabled"}),
+        ("anthropic/an-alias-only-the-deployment-knows", {"supports_reasoning": True}, {"type": "disabled"}),
+        ("anthropic/an-alias-only-the-deployment-knows", {"thinking_on_by_default": False}, None),
+        ("litellm_proxy/an-alias-only-the-proxy-knows", {}, None),
+        ("anthropic/a-model-the-cost-map-says-nothing-about-thinking-for", {}, None),
+    ],
+    ids=[
+        "unmapped-alias",
+        "unmapped-alias-that-says-it-can-reason",
+        "unmapped-alias-that-says-it-does-not-think-by-default",
+        "litellm-proxy",
+        "mapped-model-without-thinking-flags",
+    ],
+)
+def test_thinking_false_on_a_router_deployment_whose_base_model_thinks_by_default(
+    thinking_rows: tuple[str, str, str],
+    respx_mock: respx.MockRouter,
+    deployed: str,
+    model_info: Mapping[str, object],
+    sent: object,
+) -> None:
+    from litellm.router import Router
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "aliased-opus",
+                "litellm_params": {"model": deployed, **_FAKE_ENDPOINT},
+                "model_info": {"base_model": thinking_rows[0], **model_info},
+            }
+        ],
+        num_retries=0,
+    )
+
+    assert (
+        _thinking_sent(
+            respx_mock,
+            lambda: router.completion(model="aliased-opus", messages=_HELLO, max_tokens=4096, thinking=False),
+        )
+        == sent
+    )
+
+
+def test_thinking_false_turns_off_default_thinking_on_vertex_ai(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    with patch.object(
+        litellm_main.vertex_partner_models_chat_completion,
+        "_ensure_access_token",
+        return_value=("test-token", "test-project"),
+    ):
+        sent: Final = _thinking_sent_on_route(
+            respx_mock, f"vertex_ai/{thinking_rows[0]}", vertex_project="test-project", vertex_location="global"
+        )
+
+    assert sent == {"type": "disabled"}
 
 
 _OPUS_DECLARING_LOW_AND_HIGH: Final = {"id": "opus-1", "reasoning_effort_levels": ["low", "high"]}
@@ -17950,3 +18243,196 @@ def test_caller_authorization_header_replaces_the_openai_key_on_another_provider
     )
 
     assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+_OTHER_PROVIDER_MODERATION_BASE: Final = "https://other-provider.unit-test/v1"
+_MODERATION_RESPONSE: Final = MappingProxyType({"id": "modr_1", "model": "some-model", "results": [{"flagged": False}]})
+
+
+def _moderate_sync(model: str) -> object:
+    return litellm.moderation(input="hi", model=model, api_base=_OTHER_PROVIDER_MODERATION_BASE)
+
+
+def _moderate_async(model: str) -> object:
+    return asyncio.run(litellm.amoderation(input="hi", model=model, api_base=_OTHER_PROVIDER_MODERATION_BASE))
+
+
+@pytest.fixture
+def only_the_openai_key_is_set(monkeypatch: pytest.MonkeyPatch) -> str:
+    for name in ("CEREBRAS_API_KEY", "HOSTED_VLLM_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    return "openai-canary"
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+def test_moderation_for_another_provider_without_its_key_never_sends_the_openai_key(
+    only_the_openai_key_is_set: str, moderate: Callable[[str], object]
+):
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
+        with pytest.raises(litellm.AuthenticationError, match="No API key found for cerebras"):
+            moderate("cerebras/some-model")
+
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+@pytest.mark.parametrize(
+    ("model", "provider_key_env", "expected_authorization"),
+    (
+        ("cerebras/some-model", "CEREBRAS_API_KEY", "Bearer cerebras-own-key"),
+        ("openai/omni-moderation-latest", "CEREBRAS_API_KEY", "Bearer openai-canary"),
+    ),
+    ids=("other-provider-sends-its-own-key", "openai-keeps-the-openai-key"),
+)
+def test_moderation_sends_each_provider_its_own_key(
+    monkeypatch: pytest.MonkeyPatch,
+    only_the_openai_key_is_set: str,
+    moderate: Callable[[str], object],
+    model: str,
+    provider_key_env: str,
+    expected_authorization: str,
+):
+    monkeypatch.setenv(provider_key_env, "cerebras-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        moderate(model)
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+def test_async_moderation_sends_a_provider_key_only_to_that_providers_base(
+    monkeypatch: pytest.MonkeyPatch, only_the_openai_key_is_set: str
+):
+    monkeypatch.delenv("CEREBRAS_API_BASE", raising=False)
+    monkeypatch.setenv("CEREBRAS_API_KEY", "cerebras-own-key")
+
+    with respx.mock(assert_all_called=False) as upstream:
+        cerebras: Final = upstream.post(url__regex=r"https://api\.cerebras\.ai/.*moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        elsewhere: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
+        asyncio.run(litellm.amoderation(input="hi", model="cerebras/some-model"))
+
+    assert elsewhere.call_count == 0
+    assert cerebras.calls.last.request.headers["authorization"] == "Bearer cerebras-own-key"
+
+
+@pytest.mark.parametrize(
+    ("moderate_without_a_base", "model", "provider_key_env"),
+    (
+        (litellm.moderation, "cerebras/some-model", "CEREBRAS_API_KEY"),
+        (litellm.moderation, "hosted_vllm/some-model", "HOSTED_VLLM_API_KEY"),
+        (litellm.amoderation, "hosted_vllm/some-model", "HOSTED_VLLM_API_KEY"),
+        (litellm.amoderation, "lm_studio/some-model", "LM_STUDIO_API_KEY"),
+    ),
+    ids=("sync-cerebras", "sync-hosted_vllm", "async-hosted_vllm", "async-lm_studio"),
+)
+def test_moderation_without_a_provider_base_stays_an_openai_call_and_never_sends_the_provider_key(
+    monkeypatch: pytest.MonkeyPatch,
+    only_the_openai_key_is_set: str,
+    moderate_without_a_base: Callable[..., object],
+    model: str,
+    provider_key_env: str,
+):
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "HOSTED_VLLM_API_BASE", "LM_STUDIO_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    monkeypatch.setenv(provider_key_env, "provider-own-key")
+
+    with respx.mock(assert_all_called=False) as upstream:
+        openai_host: Final = upstream.post("https://api.openai.com/v1/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        elsewhere: Final = upstream.route().respond(200, json=dict(_MODERATION_RESPONSE))
+        result: Final = moderate_without_a_base(input="hi", model=model)
+        _ = asyncio.run(result) if asyncio.iscoroutine(result) else result
+
+    assert elsewhere.call_count == 0
+    assert openai_host.calls.last.request.headers["authorization"] == "Bearer openai-canary"
+
+
+def test_sync_moderation_sends_the_callers_model_name_unchanged(only_the_openai_key_is_set: str):
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        litellm.moderation(
+            input="hi",
+            model="openai/omni-moderation-latest",
+            api_base=_OTHER_PROVIDER_MODERATION_BASE,
+            api_key="caller-own-key",
+        )
+
+    assert json.loads(route.calls.last.request.content)["model"] == "openai/omni-moderation-latest"
+    assert route.calls.last.request.headers["authorization"] == "Bearer caller-own-key"
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+def test_xinference_moderation_without_a_key_sends_its_stub_key_and_never_the_openai_key(
+    monkeypatch: pytest.MonkeyPatch, only_the_openai_key_is_set: str, moderate: Callable[[str], object]
+):
+    monkeypatch.delenv("XINFERENCE_API_KEY", raising=False)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        moderate("xinference/some-model")
+
+    authorization: Final = route.calls.last.request.headers["authorization"]
+    assert authorization.startswith("Bearer ")
+    assert only_the_openai_key_is_set not in authorization
+
+
+@pytest.mark.parametrize("moderate", (_moderate_sync, _moderate_async), ids=("sync", "async"))
+@pytest.mark.parametrize(
+    ("model", "provider_key_env"),
+    (
+        ("hosted_vllm/some-model", None),
+        ("lm_studio/some-model", None),
+        ("cerebras/some-model", "CEREBRAS_API_KEY"),
+    ),
+    ids=("hosted_vllm-stub-key", "lm_studio-stub-key", "cerebras-env-key"),
+)
+def test_moderation_keeps_sending_the_global_key_ahead_of_a_provider_env_or_stub_key(
+    monkeypatch: pytest.MonkeyPatch,
+    only_the_openai_key_is_set: str,
+    moderate: Callable[[str], object],
+    model: str,
+    provider_key_env: str | None,
+):
+    monkeypatch.setattr(litellm, "api_key", "global-own-key")
+    if provider_key_env is not None:
+        monkeypatch.setenv(provider_key_env, "provider-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        moderate(model)
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer global-own-key"
+
+
+def test_sync_moderation_with_an_explicit_provider_never_sends_the_openai_key(only_the_openai_key_is_set: str):
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_OTHER_PROVIDER_MODERATION_BASE}/moderations").respond(
+            200, json=dict(_MODERATION_RESPONSE)
+        )
+        litellm.moderation(
+            input="hi",
+            model="some-model",
+            custom_llm_provider="hosted_vllm",
+            api_base=_OTHER_PROVIDER_MODERATION_BASE,
+        )
+
+    assert only_the_openai_key_is_set not in route.calls.last.request.headers["authorization"]
+    assert json.loads(route.calls.last.request.content)["model"] == "some-model"

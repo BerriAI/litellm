@@ -112,6 +112,7 @@ from litellm.cost.shared.zero_cost_diagnostic import (
     zero_cost_warning,
 )
 from litellm.exceptions import (
+    CONTEXT_LENGTH_EXCEEDED_CODE,
     BudgetExceededError,
     logged_class_name,
     validate_rate_limit_category,
@@ -1434,6 +1435,7 @@ class Logging(LiteLLMLoggingBaseClass):
     custom_cost_per_second: float | None = None
     custom_model_info: ModelInfo | None = None
     prices_set_by_request: bool = False
+    per_call_pricing_beats_provider_total: bool = True
     price_region: str | None = None
     a2a_agent_billing: A2AAgentBilling | None = None
     a2a_agent_cost_per_query: object = None
@@ -3493,7 +3495,9 @@ class Logging(LiteLLMLoggingBaseClass):
                     custom_pricing=custom_pricing,
                     custom_cost_per_token=self.custom_cost_per_token if custom_pricing else None,
                     custom_cost_per_second=self.custom_cost_per_second if custom_pricing else None,
-                    requested_model_info_override=self.custom_model_info if custom_pricing else None,
+                    requested_model_info_override=self.custom_model_info
+                    if custom_pricing and self.per_call_pricing_beats_provider_total
+                    else None,
                     request_set_prices=self.prices_set_by_request,
                     router_model_id=router_model_id if isinstance(router_model_id, str) else None,
                     call_type=str(self.call_type),
@@ -3738,11 +3742,19 @@ class Logging(LiteLLMLoggingBaseClass):
             additional_headers=additional_headers_of(result),
         )
 
-    def set_per_call_pricing(self, custom_model_info: ModelInfo | None, prices_set_by_request: bool) -> None:
+    def set_per_call_pricing(
+        self,
+        custom_model_info: ModelInfo | None,
+        prices_set_by_request: bool,
+        *,
+        beats_provider_total: bool = True,
+    ) -> None:
         """Price this call from its own full price entry instead of ``litellm.model_cost``. A route that applies request
-        prices also says whether the request sent any, since that price beats the provider's total."""
+        prices also says whether the request sent any, since that price beats the provider's total. An entry that only
+        carries a request's uplift or vector size is passed with ``beats_provider_total`` off."""
         self.custom_model_info = custom_model_info
         self.prices_set_by_request = prices_set_by_request
+        self.per_call_pricing_beats_provider_total = beats_provider_total
 
     def set_price_region(self, region: str | None) -> None:
         self.price_region = region
@@ -9659,9 +9671,11 @@ class StandardLoggingPayloadSetup:
 
         # ProxyException uses .code, LiteLLM exceptions use .status_code,
         # httpx.HTTPStatusError exposes status only as .response.status_code.
+        # ContextWindowExceededError's .code is the "context_length_exceeded" clients
+        # read, not a status, so it logs its HTTP status like it did before it had one.
         # Stringified for Prisma JSON compatibility.
         error_code_attr: Final[object] = getattr(original_exception, "code", None)
-        if error_code_attr is not None and str(error_code_attr) not in ("", "None"):
+        if error_code_attr is not None and str(error_code_attr) not in ("", "None", CONTEXT_LENGTH_EXCEEDED_CODE):
             error_status: str = str(error_code_attr)
         else:
             status_code_attr: object = getattr(original_exception, "status_code", None)

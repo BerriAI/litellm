@@ -177,6 +177,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
+from litellm.llms.bedrock.chat.profile_thinking_retry import complete_with_profile_thinking_retry
 from litellm.llms.bedrock.chat.signed_thinking_retry import call_with_signed_thinking_retry
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
@@ -813,7 +814,7 @@ async def acompletion(
     model_list: Sequence[object] | None = None,  # pass in a list of api_base,keys, etc.
     extra_headers: Mapping[str, object] | None = None,
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     web_search_options: OpenAIWebSearchOptions | None = None,
     include_server_side_tool_invocations: bool | None = None,
     # Session management
@@ -3776,7 +3777,7 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     converse_params: Final = as_str_mapping(params.get("serviceTier"))
     requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
     if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
-        return _complete_bedrock_with_signed_thinking_retry(ctx)
+        return complete_with_profile_thinking_retry(ctx, _complete_bedrock_with_signed_thinking_retry)
 
     def retry() -> _CompletionDispatchResult:
         verbose_logger.warning(
@@ -3785,21 +3786,28 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         ctx.logging.record_dropped_service_tier()
         without_tier: Final = without(params, "service_tier", "serviceTier")
 
-        def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
-            return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
+        def remap_without_tier(
+            model_info: Mapping[str, object] | None, /, *, profile_model: str | None = None
+        ) -> dict[str, object]:
+            return without(
+                ctx.optional_params_for_model_info(model_info, profile_model=profile_model),
+                "service_tier",
+                "serviceTier",
+            )
 
-        return _complete_bedrock_with_signed_thinking_retry(
+        return complete_with_profile_thinking_retry(
             replace(
                 ctx,
                 optional_params=without_tier,
                 unnarrowed_optional_params=without_tier,
                 optional_params_for_model_info=remap_without_tier,
-            )
+            ),
+            _complete_bedrock_with_signed_thinking_retry,
         )
 
     try:
-        initial: Final = _complete_bedrock_with_signed_thinking_retry(
-            replace(ctx, unnarrowed_optional_params=dict(params))
+        initial: Final = complete_with_profile_thinking_retry(
+            replace(ctx, unnarrowed_optional_params=dict(params)), _complete_bedrock_with_signed_thinking_retry
         )
     except BedrockError as error:
         if not is_bedrock_service_tier_rejection(error, requested_tier):
@@ -4823,7 +4831,7 @@ def completion(
     api_key: str | None = None,
     model_list: Sequence[object] | None = None,  # pass in a list of api_base,keys, etc.
     # Optional liteLLM function params
-    thinking: AnthropicThinkingParam | None = None,
+    thinking: AnthropicThinkingParam | bool | None = None,
     # Session management
     shared_session: Optional["ClientSession"] = None,
     # Per-request JSON schema validation (overrides litellm.enable_json_schema_validation)
@@ -5234,6 +5242,7 @@ def completion(
             thinking,
             requested_output_config,
             model=model,
+            base_model=deployment_base_model,
             custom_llm_provider=custom_llm_provider,
             deployment_model_info=routing_kwargs.get("model_info"),
             model_group=reasoning_model_group,
@@ -5437,9 +5446,11 @@ def completion(
         def optional_params_for_model_info(
             deployment_info: Mapping[str, object] | None,
             reasoning_drop_logger: WarningLogger = verbose_logger,
+            *,
+            profile_model: str | None = None,
         ) -> dict[str, object]:
             return get_optional_params(
-                **mapping_args,  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
+                **(mapping_args if profile_model is None else {**mapping_args, "base_model": profile_model}),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 api_base=api_base,
@@ -6828,6 +6839,7 @@ def embedding(
                 optional_params=optional_params,
                 model_response=EmbeddingResponse(),
                 print_verbose=print_verbose,
+                additional_drop_params=request_kwargs.get("additional_drop_params"),
             )
         elif custom_llm_provider == "mistral":
             api_key = api_key or litellm.api_key or get_secret_str("MISTRAL_API_KEY")
@@ -7667,11 +7679,29 @@ def adapter_completion(*, adapter_id: str, **kwargs: object) -> BaseModel | Adap
 ##### Moderation #######################
 
 
-def moderation(input: str, model: str | None = None, api_key: str | None = None, **kwargs) -> OpenAIModerationResponse:
-    static_api_key: Final = api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
-    api_base: Final = kwargs.get("api_base", None)
+def moderation(
+    input: str,
+    model: str | None = None,
+    api_key: str | None = None,
+    custom_llm_provider: str | None = None,
+    **kwargs,
+) -> OpenAIModerationResponse:
+    api_base: Final = _text_or_none(kwargs.get("api_base", None))
+    caller_client: Final = kwargs.get("client", None)
+    key_provider, dynamic_api_key = (
+        _sync_moderation_key_provider(model, custom_llm_provider, api_key, api_base)
+        if api_base and caller_client is None
+        else (None, None)
+    )
+    static_api_key: Final = _moderation_api_key(key_provider, api_key, dynamic_api_key)
+    if (
+        no_moderation_key_error := missing_openai_compatible_provider_key_error(
+            key_provider, model or "", static_api_key, False
+        )
+    ) is not None:
+        raise no_moderation_key_error
 
-    openai_client: Final = kwargs.get("client", None) or build_openai_client(
+    openai_client: Final = caller_client or build_openai_client(
         api_key=static_api_key,
         api_base=api_base,
         litellm_params=kwargs,
@@ -7702,6 +7732,25 @@ def _moderation_provider_route(
         return model, custom_llm_provider, None, None
 
 
+def _text_or_none(value: object) -> str | None:
+    return str(value) if value else None
+
+
+def _sync_moderation_key_provider(
+    model: str | None, custom_llm_provider: str | None, api_key: str | None, api_base: str
+) -> tuple[str | None, str | None]:
+    _, routed_provider, dynamic_api_key, _ = _moderation_provider_route(
+        model, custom_llm_provider, GenericLiteLLMParams(api_base=api_base, api_key=api_key)
+    )
+    return routed_provider, dynamic_api_key
+
+
+def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_api_key: str | None) -> str | None:
+    if accepts_openai_key(key_provider):
+        return api_key or litellm.api_key or _openai_key_fallback(key_provider)
+    return api_key or litellm.api_key or dynamic_api_key or _openai_key_fallback(key_provider)
+
+
 @client
 async def amoderation(
     input: str,
@@ -7725,9 +7774,14 @@ async def amoderation(
         custom_llm_provider, model or "", provider_api_key, isinstance(openai_client, AsyncOpenAI)
     ):
         raise missing_key_error
-    static_api_key: Final = (
-        provider_api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
-    )
+    key_provider: Final = custom_llm_provider if optional_params.api_base or _dynamic_api_base else None
+    static_api_key: Final = _moderation_api_key(key_provider, provider_api_key, _dynamic_api_key)
+    if (
+        no_moderation_key_error := missing_openai_compatible_provider_key_error(
+            key_provider, model or "", static_api_key, isinstance(openai_client, AsyncOpenAI)
+        )
+    ) is not None:
+        raise no_moderation_key_error
     if openai_client is None or not isinstance(openai_client, AsyncOpenAI):
         # call helper to get OpenAI client
         # _get_openai_client maintains in-memory caching logic for OpenAI clients

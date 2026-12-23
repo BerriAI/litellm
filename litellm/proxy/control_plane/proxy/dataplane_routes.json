@@ -943,6 +943,7 @@
 {"path": "/v1/mcp/server", "methods": ["PUT"], "category": "management"},
 {"path": "/v1/mcp/server/health", "methods": ["GET"], "category": "management"},
 {"path": "/v1/mcp/server/import", "methods": ["POST"], "category": "management"},
+{"path": "/v1/mcp/server/install", "methods": ["POST"], "category": "management"},
 {"path": "/v1/mcp/server/oauth/session", "methods": ["POST"], "category": "auth"},
 {"path": "/v1/mcp/server/oauth/{server_id}/authorize", "methods": ["GET"], "category": "auth"},
 {"path": "/v1/mcp/server/oauth/{server_id}/register", "methods": ["POST"], "category": "auth"},

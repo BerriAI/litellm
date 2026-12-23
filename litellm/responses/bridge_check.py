@@ -38,6 +38,7 @@ from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.anthropic import AnthropicThinkingParam
 from litellm.types.llms.openai import ChatCompletionUserMessage, OpenAIWebSearchOptions
+from litellm.litellm_core_utils.model_cost_table import FailedLookup
 from litellm.types.utils import LlmProviders
 from litellm.utils import (
     ProviderConfigManager,
@@ -514,7 +515,8 @@ def responses_api_bridge_check(
         return model_info, model
 
     try:
-        model_info = {**cached_catalog_model_info_base(model=model, custom_llm_provider=custom_llm_provider)}
+        looked_up: Final = cached_catalog_model_info_base(model=model, custom_llm_provider=custom_llm_provider)
+        model_info = {**(looked_up.value if isinstance(looked_up, FailedLookup) else looked_up)}
     except Exception as e:
         verbose_logger.debug("Error getting model info: %s", e)
 
