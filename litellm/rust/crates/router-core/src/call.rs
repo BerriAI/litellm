@@ -35,7 +35,7 @@ use crate::{
 
 mod stream;
 
-pub use self::stream::{NoResponse, StreamOrigin, StreamPolicy, TakeOver};
+pub use self::stream::{NoResponse, StreamOrigin, StreamPolicy, StreamRetryError, TakeOver};
 
 #[derive(Clone, Debug)]
 pub struct RouterResponse<R> {
@@ -115,12 +115,21 @@ struct Target {
     params: Option<Arc<Map<String, Value>>>,
     /// `_excluded_deployment_ids` a weighted failover hop put on the request: never picked.
     excluded: Arc<[String]>,
-    /// `_failover_excluded_ids` in the level's metadata: the deployments weighted failover
-    /// already excluded on the way here.
+    /// `_failover_excluded_ids` in the level's metadata: the deployments weighted failover leaves
+    /// out, those it already excluded on the way here and, with it on, every one an attempt of
+    /// the level failed on.
     failover_excluded: Arc<[String]>,
     /// The group a pre-routing hook selected for the level's failed attempt, if it rewrote it.
     routed: Option<String>,
     last_resort: bool,
+}
+
+/// Adds a deployment an attempt failed on to a level's `failover_excluded`, which only weighted
+/// failover reads.
+fn exclude_from_failover(snapshot: &RouterStateSnapshot, excluded: &mut Arc<[String]>, id: &str) {
+    if snapshot.settings.enable_weighted_failover && !excluded.iter().any(|known| known == id) {
+        *excluded = excluded.iter().cloned().chain([id.to_owned()]).collect();
+    }
 }
 
 /// One level of the fallback chain as every step of it sees it: the call it belongs to, the
@@ -793,7 +802,14 @@ impl<H: RouterHost> Call<'_, H> {
                     order,
                     params: params.clone(),
                     excluded,
-                    failover_excluded: target.failover_excluded.clone(),
+                    // `failover_excluded` names deployments of this model group the request tried.
+                    // A fallback to another group starts fresh: an id of this group names a
+                    // different deployment there (the registry allows a shared id on distinct rows).
+                    failover_excluded: if group == target.group {
+                        target.failover_excluded.clone()
+                    } else {
+                        Arc::from([])
+                    },
                     routed: None,
                     last_resort: false,
                 };
@@ -1185,13 +1201,17 @@ impl<H: RouterHost> Call<'_, H> {
                 && !inputs.failed_ids.contains(id)
             {
                 inputs.failed_ids.push(id.clone());
+                exclude_from_failover(snapshot, &mut level.target.failover_excluded, id);
             }
             let provider_refused_window =
                 failure.is_a("ContextWindowExceededError") && failed.error.attempt().is_some();
             inputs.refuse_uncertain |= provider_refused_window;
             let untried = match refused_by {
                 Some(refused) if !policy_applies && failure.is_a("ContextWindowExceededError") => {
-                    let group = failed.routed.as_deref().unwrap_or(target.group.as_str());
+                    let group = failed
+                        .routed
+                        .as_deref()
+                        .unwrap_or(level.target.group.as_str());
                     self.refuse(level, group, refused, &mut inputs).await
                 }
                 _ => 0,
@@ -1200,14 +1220,15 @@ impl<H: RouterHost> Call<'_, H> {
                 snapshot,
                 failed.routed.as_deref(),
                 failed.served_as.as_deref(),
-                target,
+                &level.target,
                 request,
             );
             let budget = (num_retries, policy_applies);
             let step = level.retry_step(&failure, budget, retry, (healthy, untried), all, &lookup);
             let backoff = match step {
                 RetryStep::Raise => return Err(refused_or(refusal, failed)),
-                RetryStep::Retry { backoff } | RetryStep::Exhausted { backoff } => backoff,
+                RetryStep::Retry { backoff } => Some(backoff),
+                RetryStep::Exhausted => None,
             };
             let uncounted = request.uncounted_retries.filter(|_| !policy_applies);
             if retry == 0 && uncounted.is_none() {
@@ -1222,7 +1243,7 @@ impl<H: RouterHost> Call<'_, H> {
                 }
                 self.host.observe(&RouterEvent::RetryCountRaised {
                     level: at.level,
-                    model: target.group.clone(),
+                    model: level.target.group.clone(),
                     cause: RetryCause::of(&failed.error),
                 });
                 return Err(Failed::from(Error::from(AttemptError::host_raised(&[
@@ -1250,21 +1271,21 @@ impl<H: RouterHost> Call<'_, H> {
             {
                 return Err(refused_or(refusal, failed));
             }
-            let delay = backoff.delay(|| self.rng.next_f64());
-            self.host.sleep(delay).await;
-            if matches!(step, RetryStep::Exhausted { .. }) {
+            let Some(backoff) = backoff else {
                 let raised = refused_or(refusal, failed);
                 self.host.observe(&RouterEvent::RetriesExhausted {
-                    model_group: target.group.clone(),
+                    model_group: level.target.group.clone(),
                     attempted: num_retries,
                     max: num_retries,
                     level: at.level,
                     picked: raised.error.attempt().is_none(),
                 });
                 return Err(raised);
-            }
+            };
+            let delay = backoff.delay(|| self.rng.next_f64());
+            self.host.sleep(delay).await;
             self.host.observe(&RouterEvent::Retry {
-                model_group: target.group.clone(),
+                model_group: level.target.group.clone(),
                 retry: retry + 1,
                 delay,
             });
@@ -1527,6 +1548,8 @@ impl<H: RouterHost> Call<'_, H> {
             max_retries,
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
+            excluded: target.excluded.clone(),
+            failover_excluded: target.failover_excluded.clone(),
             provider_refused_window: level.chain.provider_refused_window,
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
@@ -1812,6 +1835,8 @@ impl<H: RouterHost> Call<'_, H> {
             max_retries,
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: Vec::new(),
+            excluded: target.excluded.clone(),
+            failover_excluded: target.failover_excluded.clone(),
             provider_refused_window: level.chain.provider_refused_window,
         };
         match self.host.attempt(&attempt).await {

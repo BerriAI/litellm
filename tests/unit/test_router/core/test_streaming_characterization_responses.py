@@ -22,6 +22,7 @@ from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError,
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_core import RouterCore
+from litellm.rust_bridge.host import randomness
 from litellm.types.llms.openai import (
     OutputTextDeltaEvent,
     ResponseAPIUsage,
@@ -858,6 +859,24 @@ async def test_a_primary_cut_whose_fallback_fails_to_open_carries_the_outcome(
     with pytest.raises(litellm.RateLimitError) as raised:
         await collect_event_types(await open_stream(core))
     assert raised.value.message == f"litellm.RateLimitError: stream cut{OUTCOME}{FALLBACK_BOOM}"
+
+
+async def test_weighted_failover_excludes_the_failed_stream_and_retry_deployments(
+    make_core: MakeCore, host: ScriptedHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    picks: Final = iter((0, 1))
+    monkeypatch.setattr(randomness, "index_below", lambda length: min(next(picks, 0), length - 1))
+    host.answer("openai/a1", responses_stream(Event(CREATED), error=cut(original=server_error())), fallback_ok())
+    host.answer("openai/a2", server_error())
+    core: Final = make_core(
+        model_list=[deployment("a", "a1"), deployment("a", "a2")],
+        num_retries=1,
+        enable_weighted_failover=True,
+        disable_cooldowns=True,
+    )
+    with pytest.raises(litellm.InternalServerError):
+        await collect_event_types(await open_stream(core))
+    assert host.deployments_called() == ["a1", "a2"]
 
 
 async def test_a_precontent_error_and_failed_order_fallback_open_report_each_provider_error_once(

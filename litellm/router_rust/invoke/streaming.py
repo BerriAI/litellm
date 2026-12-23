@@ -182,6 +182,9 @@ class StreamAttempt:
     # The group a pre-routing hook selected for ``group``, which a fallback lookup keys on first.
     routed: str | None = None
     refused_ids: tuple[str, ...] = ()
+    # A weighted failover hop's hard ``_excluded_deployment_ids``, kept so a stream it opened stays off them.
+    excluded: tuple[str, ...] = ()
+    failover_excluded: tuple[str, ...] = ()
     provider_refused_window: bool = False
     slot: contextlib.ExitStack | None = None
     explain_failure: "Callable[[BaseException], tuple[str, str] | None] | None" = None
@@ -241,6 +244,8 @@ class StreamAttempt:
             "committed_budget": self.committed_budget,
             "routed": self.routed,
             "refused_ids": list(self.refused_ids),
+            "excluded": list(self.excluded),
+            "failover_excluded": list(self.failover_excluded),
             "provider_refused_window": self.provider_refused_window,
         }
 
@@ -289,9 +294,11 @@ class StreamAttempt:
     async def retry(self, trigger: BaseException) -> "tuple[object, int, int] | BaseException":
         """A same-group retry: the retried response with the retry count and budget, or the newest failure."""
         await self.release_stream_resources()
-        return await self.core.retry_stream(
+        result, excluded = await self.core.retry_stream(
             self.op, self.request, self.origin(), trigger, caller_key_origin=self.caller_key_origin
         )
+        self.failover_excluded = excluded
+        return result
 
     # -- the stream's outcome, reported once when it ends --------------------------------------
 

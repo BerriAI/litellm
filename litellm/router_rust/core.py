@@ -3463,10 +3463,11 @@ class RustCore(
         failure: BaseException,
         *,
         caller_key_origin: str | None = None,
-    ) -> "tuple[object, int, int] | BaseException":
-        """A same-group retry of a stream that failed before content: the retried response (without the
-        router's headers) with the retry count and budget, or the newest failure (``failure`` itself
-        when no retry ran)."""
+    ) -> "tuple[tuple[object, int, int] | BaseException, tuple[str, ...]]":
+        """A same-group stream retry. Returns ``(result, failover_excluded)``: ``result`` is
+        ``(response, attempted_retries, committed_budget)`` when a retry answered, or the newest
+        failure when the budget is spent; ``failover_excluded`` names the deployments the retries
+        failed on, for the fallback's weighted failover (empty when a retry answered)."""
         call: Final = self._recovery_call("retry", op, request, origin, failure)
         driver, step = await self._run(
             plan_for(op), call, request, origin.get("deployment_id"), caller_key_origin=caller_key_origin
@@ -3474,15 +3475,19 @@ class RustCore(
         try:
             await await_all(driver.outcomes.take_pending())
             if step["kind"] == "failed":
-                return (
+                error: Final = (
                     driver.last_error if driver.last_error is not None and not driver.raises_stream_origin else failure
                 )
+                return error, _strings(step.get("failover_excluded"))
             attempted: Final = step.get("attempted_retries")
             budget: Final = step.get("max_retries")
             return (
-                driver.take_response(),
-                attempted if isinstance(attempted, int) else 0,
-                budget if isinstance(budget, int) else 0,
+                (
+                    driver.take_response(),
+                    attempted if isinstance(attempted, int) else 0,
+                    budget if isinstance(budget, int) else 0,
+                ),
+                (),
             )
         except BaseException:
             await driver.discard_pending_pod_stream()
@@ -5654,6 +5659,8 @@ class _Driver:
             attempted_retries=number("retry"),
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
+            excluded=_strings(step.get("excluded")),
+            failover_excluded=_strings(step.get("failover_excluded")),
             provider_refused_window=step.get("provider_refused_window") is True,
             slot=slot,
             pod_lease=pod_lease,

@@ -173,9 +173,8 @@ pub(crate) enum RetryStep {
     Raise,
     /// The budget has a retry left: sleep the backoff, then attempt again.
     Retry { backoff: Backoff },
-    /// Every retry the budget grants was made. The backoff is the sleep Python's unary loop still
-    /// takes after its last failed retry. A stream's retries end without it.
-    Exhausted { backoff: Backoff },
+    /// Every retry the budget grants was made. No retry follows, so the loop ends without a sleep.
+    Exhausted,
 }
 
 /// The one decision the unary retry loop and the stream retry loop share. How each resolves its
@@ -184,11 +183,12 @@ pub(crate) fn retry_step(state: RetryState<'_>) -> RetryStep {
     if !state.policy_applies && !should_retry(state.failure, state.context) {
         return RetryStep::Raise;
     }
-    let backoff = Backoff::of(&state);
     if state.attempted >= state.budget {
-        return RetryStep::Exhausted { backoff };
+        return RetryStep::Exhausted;
     }
-    RetryStep::Retry { backoff }
+    RetryStep::Retry {
+        backoff: Backoff::of(&state),
+    }
 }
 
 /// `ContentPolicyViolationError`'s classes, most specific first.
@@ -353,9 +353,7 @@ mod tests {
             Some(false) => RetryStep::Retry {
                 backoff: Backoff::Exponential(INITIAL_RETRY_DELAY * 2f64.powi(attempted as i32)),
             },
-            Some(true) => RetryStep::Exhausted {
-                backoff: Backoff::Exponential(INITIAL_RETRY_DELAY * 2f64.powi(attempted as i32)),
-            },
+            Some(true) => RetryStep::Exhausted,
         };
         assert_eq!(step, expected);
     }

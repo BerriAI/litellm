@@ -3114,6 +3114,8 @@ class _AttemptStep(_Step):
     scope: int
     max_retries: int
     model_group_size: int
+    excluded: NotRequired[list[str]]
+    failover_excluded: NotRequired[list[str]]
     shape: AttemptShape
 
 class _SleepStep(_Step):
@@ -3273,6 +3275,7 @@ class _FailedStep(_Step):
     attempt_failed: bool
     status: int | None
     failure_kind: _FailureKind | None
+    failover_excluded: NotRequired[list[str]]
     error_model: NotRequired[str]
     error_detail: NotRequired[str]
     error_params: NotRequired[list[str]]

@@ -84,18 +84,22 @@ pub(super) fn recover(
     };
     let router = router.clone();
     Ok(RouterCall::new(async move {
-        let response = match recovery {
-            Recovery::Retry => {
-                router
-                    .retry_stream(&PythonRouterHost, op, request, stream_origin, failure)
-                    .await
-            }
-            Recovery::Fallback => {
-                router
-                    .fallback_stream(&PythonRouterHost, op, request, stream_origin, failure)
-                    .await
-            }
-        };
-        response.map(Finish::Call).map_err(|ended| ended.error)
+        match recovery {
+            Recovery::Retry => match router
+                .retry_stream_recorded(&PythonRouterHost, op, request, stream_origin, failure)
+                .await
+            {
+                Ok(response) => Ok(Finish::Call(response)),
+                Err(spent) => Ok(Finish::StreamRetryFailed {
+                    error: spent.error.error,
+                    failover_excluded: spent.failover_excluded,
+                }),
+            },
+            Recovery::Fallback => router
+                .fallback_stream(&PythonRouterHost, op, request, stream_origin, failure)
+                .await
+                .map(Finish::Call)
+                .map_err(|ended| ended.error),
+        }
     }))
 }

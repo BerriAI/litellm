@@ -59,10 +59,8 @@ async def test_retry_backoff_uses_current_exception_headers(monkeypatch: pytest.
                 )
     litellm.in_memory_llm_clients_cache.flush_cache()
 
-    # Router backs off once after the initial failure, then once per failed retry.
-    # Each backoff honours that attempt's retry-after (plus jitter), so each sleep
-    # sits between its own header value and the next one.
-    assert len(slept) == router.num_retries + 1
+    # Router backs off before each retry, by the retry-after of the attempt that just failed (plus jitter).
+    # The last attempt's retry-after is never waited, since no retry follows it.
+    assert len(slept) == router.num_retries
     assert retry_after_values[0] <= slept[0] < retry_after_values[1]
     assert retry_after_values[1] <= slept[1] < retry_after_values[2]
-    assert retry_after_values[2] <= slept[2]

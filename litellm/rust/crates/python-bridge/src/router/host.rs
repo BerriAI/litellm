@@ -260,6 +260,9 @@ pub(crate) enum HostCall {
         model_group_size: usize,
         shape: AttemptShape,
         refused_ids: Vec<String>,
+        /// A weighted failover hop's hard `_excluded_deployment_ids`, for a stream it opened to keep.
+        excluded: Arc<[String]>,
+        failover_excluded: Arc<[String]>,
         provider_refused_window: bool,
     },
     Sleep {
@@ -470,6 +473,11 @@ impl HostCallResponse {
 pub(crate) enum Finish {
     /// `start`: the call's response.
     Call(RouterResponse<()>),
+    /// A stream retry failed, retaining the deployments for its fallback.
+    StreamRetryFailed {
+        error: Error,
+        failover_excluded: Arc<[String]>,
+    },
     /// `select`: the deployment picked and the model group it serves.
     Selected {
         deployment_id: String,
@@ -890,6 +898,8 @@ impl RouterHost for PythonRouterHost {
             model_group_size: attempt.model_group_size,
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
+            excluded: attempt.excluded.clone(),
+            failover_excluded: attempt.failover_excluded.clone(),
             provider_refused_window: attempt.provider_refused_window,
         };
         let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {

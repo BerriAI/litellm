@@ -325,6 +325,11 @@ pub struct Attempt {
     /// How many deployments `get_model_list` lists for the level's group (`model_group_size`).
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
+    /// A weighted failover hop's hard `_excluded_deployment_ids`, kept so a stream the hop opened
+    /// stays off them when it recovers through the host.
+    pub excluded: Arc<[String]>,
+    /// Deployments already tried before this attempt, for a stream's weighted failover.
+    pub failover_excluded: Arc<[String]>,
     pub provider_refused_window: bool,
 }
 
