@@ -485,6 +485,7 @@ class RealtimeUsageMeter(Protocol):
     def snapshot(self) -> object: ...
 
 
+_UNDECODED_CLIENT_EVENT: Final[Mapping[str, object]] = MappingProxyType({})
 _UNLOGGED_CLIENT_AUDIO_EVENT_TYPES: Final = frozenset(
     {"input_audio_buffer.append", "session.input_audio_buffer.append"}
 )
@@ -788,14 +789,10 @@ class RealTimeStreaming:
             return
         self.messages.append(typed_obj)
 
-    def _collect_user_input_from_client_event(
-        self, message: str | dict, event: Mapping[str, object] | None = None
-    ) -> None:
+    def _collect_user_input_from_client_event(self, message: str | dict) -> None:
         """Extract user text content from client WebSocket events for spend logging."""
         try:
-            if event is not None:
-                msg_obj = event
-            elif isinstance(message, str):
+            if isinstance(message, str):
                 msg_obj = _DECODED_JSON.validate_python(json.loads(message))
             elif isinstance(message, dict):
                 msg_obj = message
@@ -931,7 +928,7 @@ class RealTimeStreaming:
     def store_input(self, message: str | dict, event: Mapping[str, object] | None = None):
         """Store input message. ``event`` is ``message`` already decoded, when the caller has it."""
         self.input_message = message if isinstance(message, dict) else {}
-        self._collect_user_input_from_client_event(message, event)
+        self._collect_user_input_from_client_event(message if event is None else dict(event))
         if event is not None and event.get("type") in _UNLOGGED_CLIENT_AUDIO_EVENT_TYPES:
             return
         if self.logging_obj:
@@ -2378,9 +2375,7 @@ class RealTimeStreaming:
                 if not self._client_wants_beta:
                     outgoing = self._without_refused_turn_output(event)
                     await self.websocket.send_text(
-                        raw_response
-                        if outgoing is event and self._event_normalizer is None
-                        else json.dumps(outgoing)
+                        raw_response if outgoing is event and self._event_normalizer is None else json.dumps(outgoing)
                     )
                     continue
 
@@ -2838,10 +2833,9 @@ class RealTimeStreaming:
                 guardrail_turn_detection_injected = False
                 msg_type: object = None
                 starts_response = False
-                decoded = False
+                client_event = _UNDECODED_CLIENT_EVENT
                 try:
                     client_event = _decode_json_object(message)
-                    decoded = True
                     msg_type = client_event.get("type")
                     starts_response = self._client_event_starts_response(client_event)
                     if msg_type == "conversation.item.create":
@@ -2998,7 +2992,9 @@ class RealTimeStreaming:
                 # Log after any in-place modifications (GA remap, guardrail
                 # turn_detection injection) so audit logs reflect what we
                 # actually forward to the backend.
-                self.store_input(message=message, event=client_event if decoded else None)
+                self.store_input(
+                    message=message, event=None if client_event is _UNDECODED_CLIENT_EVENT else client_event
+                )
 
                 if self._holds_client_content(msg_type, message):
                     self._hold_client_content(message)
