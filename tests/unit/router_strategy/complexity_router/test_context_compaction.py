@@ -11,7 +11,7 @@ import pytest
 import respx
 
 import litellm
-from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
+from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, SESSION_ID_GENERATED_METADATA_KEY
 from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.llms import compaction as native
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
@@ -284,11 +284,14 @@ async def test_compaction_counts_the_parents_session_as_the_callers_only_when_th
 
 
 @pytest.mark.parametrize("surface", ["chat", "messages", "responses"])
-async def test_compaction_does_not_pass_the_parents_trace_id_header_on_as_a_session(
-    wire: tuple[respx.Route, respx.Route], surface: Surface
+@pytest.mark.parametrize(
+    ("sent", "session"), [({}, None), ({CALLER_SESSION_ID_METADATA_KEY: "sent"}, "sent")], ids=["trace-only", "both"]
+)
+async def test_compaction_passes_on_a_session_the_caller_sent_and_never_the_trace_id_header(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, sent: Mapping[str, object], session: str | None
 ) -> None:
-    _, child = await _compaction_child(surface, {"headers": {"x-litellm-trace-id": "parent-session"}})
-    assert get_caller_session_id(child) is None
+    _, child = await _compaction_child(surface, {"headers": {"x-litellm-trace-id": "parent-session"}, **sent})
+    assert get_caller_session_id(child) == session
 
 
 @pytest.mark.parametrize("surface", ["chat", "messages", "responses"])

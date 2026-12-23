@@ -22,7 +22,7 @@ import litellm
 from litellm._internal_context import billed_separately
 from litellm._logging import verbose_logger
 from litellm.anthropic_interface import messages as anthropic_messages
-from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.tools import (
     get_litellm_web_search_tool,
@@ -375,6 +375,7 @@ class _ParentRequestCorrelation:
     trace_id: str | None
     parent_request_id: str | None
     parent_otel_span: object | None
+    session_beside_trace: str | None = None
 
     def as_search_metadata(self) -> Mapping[str, object]:
         return MappingProxyType(
@@ -385,6 +386,7 @@ class _ParentRequestCorrelation:
                     ("trace_id", self.trace_id),
                     ("parent_request_id", self.parent_request_id),
                     ("litellm_parent_otel_span", self.parent_otel_span),
+                    (CALLER_SESSION_ID_METADATA_KEY, self.session_beside_trace),
                 )
                 if value is not None
             }
@@ -2240,11 +2242,13 @@ class WebSearchInterceptionLogger(CustomLogger):
             None if user_api_key_auth is None else user_api_key_auth.parent_otel_span,
         )
         session_id: Final = first_str("litellm_session_id", "session_id")
+        caller_session: Final = next(filter(None, map(get_caller_session_id, scopes)), None)
         return _ParentRequestCorrelation(
-            session_id=session_id if session_id in map(get_caller_session_id, scopes) else None,
+            session_id=session_id if session_id == caller_session else None,
             trace_id=first_str("litellm_trace_id", "trace_id"),
             parent_request_id=first_str("litellm_call_id", None),
             parent_otel_span=parent_otel_span,
+            session_beside_trace=caller_session if caller_session != session_id else None,
         )
 
     @staticmethod

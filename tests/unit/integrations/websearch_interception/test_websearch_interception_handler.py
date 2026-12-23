@@ -14,7 +14,7 @@ import httpx
 import pytest
 import respx
 
-from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
@@ -410,21 +410,28 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
     )
 
 
+TRACE_HEADER_METADATA = {"session_id": "trace-abc", "headers": {"x-litellm-trace-id": "trace-abc"}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "parent_kwargs",
+    ("parent_kwargs", "session"),
     [
-        {
-            "litellm_session_id": "trace-abc",
-            "litellm_trace_id": "trace-abc",
-            "metadata": {"session_id": "trace-abc", "headers": {"x-litellm-trace-id": "trace-abc"}},
-        },
-        {"litellm_params": get_litellm_params(metadata={"trace_id": "trace-abc"})},
+        ({"litellm_session_id": "trace-abc", "litellm_trace_id": "trace-abc", "metadata": TRACE_HEADER_METADATA}, None),
+        (
+            {
+                "litellm_session_id": "trace-abc",
+                "litellm_trace_id": "trace-abc",
+                "metadata": {**TRACE_HEADER_METADATA, CALLER_SESSION_ID_METADATA_KEY: "session-abc"},
+            },
+            "session-abc",
+        ),
+        ({"litellm_params": get_litellm_params(metadata={"trace_id": "trace-abc"})}, None),
     ],
-    ids=["trace-id-header", "sdk-trace-id"],
+    ids=["trace-id-header", "session-beside-a-trace-id-header", "sdk-trace-id"],
 )
-async def test_execute_search_keeps_the_trace_of_a_parent_without_a_session_and_reports_no_session(
-    monkeypatch: pytest.MonkeyPatch, parent_kwargs: dict[str, object]
+async def test_execute_search_keeps_the_parents_trace_and_only_a_session_the_caller_sent(
+    monkeypatch: pytest.MonkeyPatch, parent_kwargs: dict[str, object], session: str | None
 ):
     import litellm
     from litellm.proxy import proxy_server
@@ -438,7 +445,7 @@ async def test_execute_search_keeps_the_trace_of_a_parent_without_a_session_and_
 
     forwarded = mock_asearch.await_args.kwargs
     assert forwarded["litellm_trace_id"] == "trace-abc"
-    assert get_caller_session_id(forwarded) is None
+    assert get_caller_session_id(forwarded) == session
 
 
 @pytest.mark.asyncio
