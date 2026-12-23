@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from openai import OpenAIError
 from pydantic import ConfigDict
 
+from litellm.constants import ROUTING_REQUEST_TAGS_METADATA_KEY
 from litellm.exceptions import BudgetExceededError, ContextWindowExceededError
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -84,7 +85,7 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
 
     tags: Final = LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
     return {
-        **({"tags": list(tags)} if tags else {}),
+        **({"tags": list(tags), ROUTING_REQUEST_TAGS_METADATA_KEY: ()} if tags else {}),
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
