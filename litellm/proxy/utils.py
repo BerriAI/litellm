@@ -845,7 +845,7 @@ def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
 def _drop_token_ids_ahead_of_chunk_check(
     callback: CustomLogger, chunk: object, request_data: Mapping[str, object]
 ) -> object:
-    if not _overrides_hook(callback, "async_post_call_streaming_hook"):
+    if not _overrides_stream_chunk_hook(callback):
         return chunk
     kept: Final = _without_token_id_only_choices(chunk)
     _drop_stream_chunk_token_ids(chunk)
@@ -2592,6 +2592,11 @@ class _CallbackCapabilities:
 
 def _overrides_hook(callback: object, hook_name: str) -> bool:
     return subclass_overrides_hook(type(callback), hook_name)
+
+
+def _overrides_stream_chunk_hook(callback: object) -> bool:
+    hook_name: Final = "async_post_call_streaming_hook"
+    return _overrides_hook(callback, hook_name) or hook_name in getattr(callback, "__dict__", {})
 
 
 def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
@@ -4930,7 +4935,7 @@ class ProxyLogging:
                 iterator_overrides.append((resolved, "override"))
             elif isinstance(resolved, CustomGuardrail) and routes_through_apply_guardrail(resolved):
                 iterator_overrides.append((resolved, "apply_guardrail"))
-            if _overrides_hook(resolved, "async_post_call_streaming_hook"):
+            if _overrides_stream_chunk_hook(resolved):
                 has_streaming_chunk_override = True
             if _overrides_hook(resolved, "async_pre_call_hook"):
                 has_pre_call_override = True
