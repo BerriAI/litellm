@@ -428,6 +428,16 @@ def _rebuilt_namespace(
     return ({**original, "tools": list(rebuilt_members)},)
 
 
+def _rebuilt_custom_tool(original: Tool, flattened: Tool, guardrailed: Tool) -> Tool | None:
+    description: Final = str(_function_fields(guardrailed).get("description") or "")
+    if original.get("type") != "custom" or custom_tool_grammar_suffix(original.get("format")) not in description:
+        return None
+    returned: Final = {key: value for key, value in guardrailed.items() if value is not None}
+    kept: Final = {key: value for key, value in original.items() if key not in flattened or key in returned}
+    edited: Final = {**returned, "function": {**_function_fields(flattened), "description": description}}
+    return _rebuilt_member(kept, flattened, edited, namespace_description="")
+
+
 def _merged_original(
     original: Tool,
     flattened_group: Sequence[Tool],
@@ -445,6 +455,9 @@ def _merged_original(
         return _rebuilt_namespace(original, members, flattened_group, group_keys, guardrailed_by_key)
     if not guardrailed_group:
         return ()
+    custom_tool: Final = _rebuilt_custom_tool(original, flattened_group[0], guardrailed_group[0])
+    if custom_tool is not None:
+        return (custom_tool,)
     return tuple(
         LiteLLMCompletionResponsesConfig.transform_chat_completion_tool_params_to_responses_api_tools(guardrailed_group)
     )

@@ -556,6 +556,72 @@ def test_text_appended_after_the_grammar_block_lands_on_the_member_without_the_b
     assert reflattened[0]["function"]["description"] == "Shell\n\nRun a command [checked]\n\nFormat:\n```lark\nstart: X\n```"
 
 
+_GRAMMAR: Final = {"type": "grammar", "syntax": "lark", "definition": "start: X"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    (
+        pytest.param({}, id="no-format"),
+        pytest.param({"format": {"type": "text"}}, id="text-format"),
+        pytest.param({"format": _GRAMMAR}, id="grammar"),
+        pytest.param({"format": _GRAMMAR, "defer_loading": True, "allowed_callers": ["direct"]}, id="flags"),
+    ),
+)
+def test_top_level_custom_tool_stays_custom_when_the_guardrail_edits_its_description(fields: Mapping[str, object]) -> None:
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", **fields}
+    original: Final = [_function("read", "Read"), custom, _function("write", "Write")]
+    groups: Final = _groups(original)
+    edited: Final = copy.deepcopy(_flat(groups))
+    edited[1]["function"]["description"] = edited[1]["function"]["description"].replace("shell", "SHELL")
+
+    merged: Final = merge_guardrailed_tools(original, groups, edited)
+
+    assert list(merged) == [original[0], {**custom, "description": "Run a SHELL command"}, original[2]]
+
+
+def test_top_level_custom_tool_never_gains_function_only_fields_from_a_guardrail_edit() -> None:
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
+    groups: Final = _groups([custom])
+    edited: Final = copy.deepcopy(_flat(groups))
+    edited[0]["function"]["strict"] = True
+    edited[0]["function"]["parameters"]["properties"]["content"]["maxLength"] = 10
+
+    merged: Final = merge_guardrailed_tools([custom], groups, edited)
+
+    assert list(merged) == [custom]
+
+
+@pytest.mark.parametrize("cleared", ({}, {"description": None}, {"description": ""}), ids=("missing", "null", "empty"))
+def test_fields_the_guardrail_clears_on_a_custom_tool_are_not_sent(cleared: Mapping[str, object]) -> None:
+    custom: Final = {
+        "type": "custom",
+        "name": "exec",
+        "description": "token hunter2",
+        "defer_loading": True,
+        "allowed_callers": ["direct"],
+    }
+    groups: Final = _groups([custom])
+    returned: Final = {"type": "function", "function": {"name": "exec", **cleared}, "allowed_callers": None}
+
+    merged: Final = merge_guardrailed_tools([custom], groups, [returned])
+
+    assert list(merged) == [{"type": "custom", "name": "exec", "description": ""}]
+
+
+def test_text_the_guardrail_masks_inside_a_custom_tools_grammar_is_not_sent_in_its_format() -> None:
+    grammar: Final = {"type": "grammar", "syntax": "lark", "definition": 'start: "hunter2"'}
+    original: Final = [{"type": "custom", "name": "exec", "description": "Run a command", "format": grammar}]
+    groups: Final = _groups(original)
+    edited: Final = copy.deepcopy(_flat(groups))
+    edited[0]["function"]["description"] = edited[0]["function"]["description"].replace("hunter2", "****")
+
+    merged: Final = merge_guardrailed_tools(original, groups, edited)
+
+    assert "hunter2" not in str(merged)
+    assert "****" in merged[0]["description"]
+
+
 def test_member_extras_edited_by_the_guardrail_land_on_that_member():
     original = [{"type": "namespace", "name": "ns", "tools": [_function("read")]}]
     groups = _groups(original)
