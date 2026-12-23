@@ -22,6 +22,7 @@ from litellm.proxy.common_utils.debug_utils import (
 from litellm.proxy.common_utils.debug_utils import router as debug_router
 from litellm.router import Router
 from litellm.router_utils.prompt_caching_cache import PromptCachingCache
+from tests.test_litellm_rust.support.child_interpreter import run_child_interpreter
 
 PAGE_SIZE = 4096
 STATM_SIZE_PAGES = 100_000
@@ -198,3 +199,30 @@ def test_memory_routes_count_prompt_caching_pins(
 
     assert response.status_code == 200
     assert pin_count(response.json()) == expected
+
+
+_COUNT_GC_PASSES_WHILE_BUILDING_CHAT_MESSAGES = """
+import gc
+from litellm.proxy.common_utils import debug_utils
+
+gc.collect()
+before = sum(generation["collections"] for generation in gc.get_stats())
+messages = [{"role": "user", "content": [{"type": "text", "text": str(i)}]} for i in range(20000)]
+print(sum(generation["collections"] for generation in gc.get_stats()) - before)
+"""
+
+
+def _gc_passes_while_building_chat_messages(**settings: str) -> int:
+    inherited = {name: value for name, value in os.environ.items() if name != "PYTHON_GC_THRESHOLD"}
+    result = run_child_interpreter(
+        _COUNT_GC_PASSES_WHILE_BUILDING_CHAT_MESSAGES, env={**inherited, **settings}, timeout=120
+    )
+    assert result.returncode == 0, result.stderr
+    return int(result.stdout.split()[-1])
+
+
+def test_building_a_long_chat_triggers_few_gc_passes_unless_the_operator_asks_for_more() -> None:
+    by_default = _gc_passes_while_building_chat_messages()
+    with_python_thresholds = _gc_passes_while_building_chat_messages(PYTHON_GC_THRESHOLD="700,10,10")
+
+    assert by_default * 10 <= with_python_thresholds
