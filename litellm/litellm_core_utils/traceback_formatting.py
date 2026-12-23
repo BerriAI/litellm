@@ -38,7 +38,7 @@ def _tracebacks(tb: TracebackType) -> Iterator[TracebackType]:
 def format_stack_of(tb: TracebackType, limit: int | None = None) -> str:
     """The first ``limit`` frames of ``tb`` as ``traceback.format_tb`` renders them, joined."""
     if hasattr(sys, "tracebacklimit"):
-        return "".join(traceback.format_tb(tb, limit))
+        return "".join(traceback.format_tb(tb)[:limit])
     key: Final = tuple(
         (entry.tb_frame.f_code, entry.tb_frame.f_code.co_filename, entry.tb_lasti) for entry in _tracebacks(tb)
     )

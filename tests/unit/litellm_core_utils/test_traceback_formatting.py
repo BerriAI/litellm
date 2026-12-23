@@ -2,6 +2,7 @@ import logging
 import sys
 import traceback
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -81,6 +82,10 @@ _RAISERS = (
 )
 
 
+def _name_of(raiser: Callable[..., None]) -> str:
+    return raiser.__name__
+
+
 def _raised(raiser: Callable[..., None], message: object) -> BaseException:
     try:
         raiser(message)
@@ -89,8 +94,10 @@ def _raised(raiser: Callable[..., None], message: object) -> BaseException:
     raise AssertionError(f"{raiser.__name__} did not raise")
 
 
-@pytest.mark.parametrize("raiser", _RAISERS, ids=lambda raiser: raiser.__name__)
-def test_format_exception_matches_the_standard_formatter_on_first_and_repeated_stacks(raiser):
+@pytest.mark.parametrize("raiser", _RAISERS, ids=_name_of)
+def test_format_exception_matches_the_standard_formatter_on_first_and_repeated_stacks(
+    raiser: Callable[..., None],
+) -> None:
     first = _raised(raiser, "request 1")
     repeated = _raised(raiser, "request 2")
 
@@ -98,7 +105,7 @@ def test_format_exception_matches_the_standard_formatter_on_first_and_repeated_s
     assert format_exception(repeated) == "".join(traceback.format_exception(repeated))
 
 
-def test_format_exception_keeps_stacks_from_different_lines_apart():
+def test_format_exception_keeps_stacks_from_different_lines_apart() -> None:
     def fails_on_one_of_two_lines(second: bool) -> None:
         if second:
             raise ValueError("second line")
@@ -111,7 +118,7 @@ def test_format_exception_keeps_stacks_from_different_lines_apart():
     assert format_exception(second) == "".join(traceback.format_exception(second))
 
 
-def test_format_stack_of_limits_to_the_first_frames():
+def test_format_stack_of_limits_to_the_first_frames() -> None:
     error = _raised(_raised_while_handling, "request")
     tb = error.__traceback__
     assert tb is not None
@@ -122,15 +129,15 @@ def test_format_stack_of_limits_to_the_first_frames():
     assert format_stack_of(tb, 1) == frames[0]
 
 
-@pytest.mark.parametrize("raiser", _RAISERS, ids=lambda raiser: raiser.__name__)
-def test_format_exc_info_matches_the_logging_formatter(raiser):
+@pytest.mark.parametrize("raiser", _RAISERS, ids=_name_of)
+def test_format_exc_info_matches_the_logging_formatter(raiser: Callable[..., None]) -> None:
     error = _raised(raiser, "request")
     exc_info = (type(error), error, error.__traceback__)
 
     assert format_exc_info(exc_info) == logging.Formatter().formatException(exc_info)
 
 
-def test_format_exc_info_formats_the_traceback_it_is_given_when_it_is_not_the_exceptions_own():
+def test_format_exc_info_formats_the_traceback_it_is_given_when_it_is_not_the_exceptions_own() -> None:
     error = _raised(_mapped_from_cause, "request")
     other = _raised(_provider_failure, "other")
     exc_info = (type(error), error, other.__traceback__)
@@ -139,7 +146,7 @@ def test_format_exc_info_formats_the_traceback_it_is_given_when_it_is_not_the_ex
     assert format_exc_info((None, None, None)) == logging.Formatter().formatException((None, None, None))
 
 
-def test_format_exception_keeps_identical_code_from_two_files_apart(tmp_path):
+def test_format_exception_keeps_identical_code_from_two_files_apart(tmp_path: Path) -> None:
     source = "def fails(message):\n    raise ValueError(message)\n"
 
     def loaded_from(name: str) -> Callable[..., None]:
@@ -157,15 +164,16 @@ def test_format_exception_keeps_identical_code_from_two_files_apart(tmp_path):
 
 
 @pytest.mark.parametrize("tracebacklimit", [0, 1, -1])
-def test_a_host_set_tracebacklimit_applies_to_stacks_formatted_before_it_was_set(monkeypatch, tracebacklimit: int):
+def test_a_host_set_tracebacklimit_applies_to_stacks_formatted_before_it_was_set(
+    monkeypatch: pytest.MonkeyPatch, tracebacklimit: int
+) -> None:
     error = _raised(_raised_while_handling, "request")
     tb = error.__traceback__
     assert tb is not None
     format_exception(error)
-    explicit_limit = traceback.format_tb(tb, 1)
 
     monkeypatch.setattr(sys, "tracebacklimit", tracebacklimit, raising=False)
 
     assert format_exception(error) == "".join(traceback.format_exception(error))
     assert format_stack_of(tb) == "".join(traceback.format_tb(tb))
-    assert format_stack_of(tb, 1) == "".join(explicit_limit)
+    assert format_stack_of(tb, 1) == "".join(traceback.format_tb(tb)[:1])
