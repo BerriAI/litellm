@@ -8,7 +8,8 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/cva.config";
 import { fetchDiscoverableMCPServers } from "@/components/networking";
-import { DiscoverableMCPServer, DiscoverMCPServersResponse } from "@/components/mcp_tools/types";
+import { DiscoverableMCPServer, DiscoverMCPServersResponse, MCPServer } from "@/components/mcp_tools/types";
+import { CatalogServers } from "./CatalogInstall/CatalogServers";
 import { mcpLogoImg } from "./CreateMCPServer";
 import { resolveLogoSrc } from "@/lib/assetPaths";
 
@@ -24,6 +25,7 @@ const CATEGORY_LABELS = new Map<string, ParseKeys>([
   ["System", "mcpServers.discovery.categories.system"],
   ["Finance", "mcpServers.discovery.categories.finance"],
   ["E-Commerce", "mcpServers.discovery.categories.eCommerce"],
+  ["Google Workspace", "mcpServers.discovery.categories.googleWorkspace"],
   ["Other", "mcpServers.discovery.otherCategory"],
 ]);
 
@@ -33,6 +35,11 @@ interface MCPDiscoveryProps {
   onSelectServer: (server: DiscoverableMCPServer) => void;
   onCustomServer: () => void;
   accessToken: string | null;
+  canInstall: boolean;
+  existing: MCPServer[];
+  accessGroups: string[];
+  onInstalled: () => Promise<{ data?: MCPServer[] } | undefined>;
+  onAddClient: (client: NonNullable<DiscoverableMCPServer["oauth_client"]>) => void;
 }
 
 const INITIAL_COLORS = [
@@ -52,7 +59,7 @@ function getInitialAvatar(name: string) {
   return { initial, backgroundClass: INITIAL_COLORS[colorIndex] };
 }
 
-const ServerLabel: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) => {
+const ServerLogo: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) => {
   const avatar = getInitialAvatar(server.title || server.name);
   return (
     <>
@@ -78,10 +85,16 @@ const ServerLabel: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) =>
       >
         {avatar.initial}
       </div>
-      <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
     </>
   );
 };
+
+const ServerLabel: React.FC<{ server: DiscoverableMCPServer }> = ({ server }) => (
+  <>
+    <ServerLogo server={server} />
+    <span className="flex-1 truncate text-sm">{server.title || server.name}</span>
+  </>
+);
 
 const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   isVisible,
@@ -89,6 +102,11 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   onSelectServer,
   onCustomServer,
   accessToken,
+  canInstall,
+  existing,
+  accessGroups,
+  onInstalled,
+  onAddClient,
 }) => {
   const { t } = useTranslation();
   const categoryLabel = (category: string) => {
@@ -97,6 +115,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   };
   const [servers, setServers] = useState<DiscoverableMCPServer[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
+  const [showProxyUrlWarning, setShowProxyUrlWarning] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -110,6 +129,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
         .then((data: DiscoverMCPServersResponse) => {
           setServers(data.servers || []);
           setCategories(data.categories || []);
+          setShowProxyUrlWarning(data.proxy_base_url_configured === false);
         })
         .catch((err: Error) => {
           setError(err.message || t("mcpServers.discovery.errors.loadFailed"));
@@ -153,6 +173,9 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
     }
     return groups;
   }, [filteredServers]);
+
+  const offersInstall = canInstall && servers.some((server) => server.one_click);
+  const loaded = !loading && !error;
 
   return (
     <Dialog open={isVisible} onOpenChange={(open) => !open && onClose()}>
@@ -229,9 +252,24 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
             </div>
           )}
 
+          {loaded && offersInstall && (
+            <CatalogServers
+              accessToken={accessToken}
+              servers={filteredServers}
+              existing={existing}
+              accessGroups={accessGroups}
+              showProxyUrlWarning={showProxyUrlWarning}
+              renderLogo={(server) => <ServerLogo server={server} />}
+              categoryLabel={categoryLabel}
+              onInstalled={onInstalled}
+              onOpenForm={onSelectServer}
+              onAddClient={onAddClient}
+            />
+          )}
+
           {/* Server list grouped by category — 2 columns */}
-          {!loading &&
-            !error &&
+          {loaded &&
+            !offersInstall &&
             Object.entries(groupedServers).map(([category, categoryServers]) => (
               <div key={category} className="mb-4">
                 <div className="mb-1 border-b border-border py-1.5 text-[11px] font-medium tracking-wider text-muted-foreground uppercase">

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/go-cty/cty"
@@ -1520,7 +1521,7 @@ func TestResourceLiteLLMModelHighPrecisionTokenCostNoSpuriousDiff(t *testing.T) 
 	}
 }
 
-func modelInfoBodyWithGroups(groups []string) string {
+func modelInfoBodyWithGroups(groups interface{}) string {
 	var body map[string]interface{}
 	_ = json.Unmarshal([]byte(modelInfoBody("")), &body)
 	body["model_info"].(map[string]interface{})["access_groups"] = groups
@@ -1699,5 +1700,172 @@ func TestResourceLiteLLMModelUpdateOmittedAccessGroupsNoPatchNoDiff(t *testing.T
 	}
 	if got := d.Get("access_groups").(*schema.Set).List(); !reflect.DeepEqual(got, []interface{}{"from-access-group-resource"}) {
 		t.Errorf("state groups %v", got)
+	}
+}
+
+func TestResourceLiteLLMModelReadToleratesNonListAccessGroups(t *testing.T) {
+	cases := map[string]struct {
+		stored interface{}
+		want   []interface{}
+	}{
+		"text":            {stored: "ab", want: []interface{}{"a", "b"}},
+		"empty text":      {stored: "", want: []interface{}{}},
+		"object":          {stored: map[string]interface{}{"team-a": true}, want: []interface{}{}},
+		"number":          {stored: 5, want: []interface{}{}},
+		"non-string item": {stored: []interface{}{"team-a", 1, 1.5}, want: []interface{}{"team-a", "1", "1.5"}},
+		"constant items":  {stored: []interface{}{true, false, nil}, want: []interface{}{"True", "False", "None"}},
+		"nested items":    {stored: []interface{}{[]string{"n"}, map[string]int{"k": 1}}, want: []interface{}{`["n"]`, `{"k":1}`}},
+		"null":            {stored: nil, want: []interface{}{}},
+		"list":            {stored: []interface{}{"team-a"}, want: []interface{}{"team-a"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(`{"data": [` + modelInfoBodyWithGroups(tc.stored) + `]}`))
+			}))
+			defer srv.Close()
+
+			d := schema.TestResourceDataRaw(t, resourceLiteLLMModel().Schema, map[string]interface{}{})
+			d.SetId("model-123")
+			if err := resourceLiteLLMModelRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("read failed: %v", err)
+			}
+			if got := d.Get("access_groups").(*schema.Set); !got.Equal(schema.NewSet(got.F, tc.want)) {
+				t.Errorf("access_groups in state %v, want %v", got.List(), tc.want)
+			}
+			if got := d.Get("mode").(string); got != "chat" {
+				t.Errorf("mode in state %q, want the rest of the model to be read", got)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelRecreateSendsOnlyConfiguredAccessGroups(t *testing.T) {
+	cases := map[string]struct {
+		config cty.Value
+		want   interface{}
+	}{
+		"omitted":    {config: cty.NullVal(cty.Set(cty.String)), want: nil},
+		"configured": {config: cty.SetVal([]cty.Value{cty.StringVal("stored")}), want: []interface{}{"stored"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var created map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/model/update":
+					w.WriteHeader(http.StatusBadRequest)
+					w.Write([]byte(`{"error": {"message": "model not found"}}`))
+				case "/model/new":
+					_ = json.NewDecoder(r.Body).Decode(&created)
+					w.Write([]byte(modelInfoBody("")))
+				default:
+					w.Write([]byte(modelInfoDataEnvelope("")))
+				}
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMModel()
+			state := &terraform.InstanceState{ID: "model-123", Attributes: map[string]string{
+				"model_name":          "sonnet-4-5-anthropic",
+				"custom_llm_provider": "anthropic",
+				"base_model":          "claude-sonnet-4-5",
+				"access_groups.#":     "1",
+				"access_groups." + strconv.Itoa(schema.HashSchema(&schema.Schema{Type: schema.TypeString})("stored")): "stored",
+			}}
+			diff := &terraform.InstanceDiff{RawConfig: cty.ObjectVal(map[string]cty.Value{"access_groups": tc.config})}
+			d, err := schema.InternalMap(res.Schema).Data(state, diff)
+			if err != nil {
+				t.Fatalf("data failed: %v", err)
+			}
+			if err := resourceLiteLLMModelUpdate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("update failed: %v", err)
+			}
+			if created == nil {
+				t.Fatal("expected the missing model to be recreated")
+			}
+			if got := created["model_info"].(map[string]interface{})["access_groups"]; !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("recreate sent access_groups %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelPlansAccessGroupsOnStateWrittenBeforeTheAttribute(t *testing.T) {
+	groupsType := cty.Set(cty.String)
+	unset, teamA := cty.NullVal(groupsType), cty.SetVal([]cty.Value{cty.StringVal("team-a")})
+	cases := map[string]struct {
+		state, config cty.Value
+		tpm           int64
+		secret        bool
+		wantChanged   []string
+	}{
+		"omitted, nothing else changed": {state: unset, config: unset, tpm: 1000, wantChanged: []string{}},
+		"omitted, write-only key set":   {state: unset, config: unset, tpm: 1000, secret: true, wantChanged: []string{"model_api_key_wo"}},
+		"omitted, tpm changed":          {state: unset, config: unset, tpm: 2000, wantChanged: []string{"access_groups", "tpm"}},
+		"omitted, groups already read":  {state: teamA, config: unset, tpm: 1000, wantChanged: []string{}},
+		"configured":                    {state: unset, config: teamA, tpm: 1000, wantChanged: []string{"access_groups"}},
+		"configured, not known yet":     {state: unset, config: cty.UnknownVal(groupsType), tpm: 1000, wantChanged: []string{"access_groups"}},
+	}
+
+	res := resourceLiteLLMModel()
+	block := res.CoreConfigSchema()
+	model := func(tpm int64, groups cty.Value) cty.Value {
+		vals := map[string]cty.Value{}
+		for name, attrType := range block.ImpliedType().AttributeTypes() {
+			vals[name] = cty.NullVal(attrType)
+		}
+		maps.Copy(vals, map[string]cty.Value{
+			"id":                     cty.StringVal("model-123"),
+			"model_name":             cty.StringVal("sonnet-4-5-anthropic"),
+			"custom_llm_provider":    cty.StringVal("anthropic"),
+			"base_model":             cty.StringVal("claude-sonnet-4-5"),
+			"tier":                   cty.StringVal("free"),
+			"thinking_enabled":       cty.False,
+			"thinking_budget_tokens": cty.NumberIntVal(1024),
+			"tpm":                    cty.NumberIntVal(tpm),
+			"access_groups":          groups,
+		})
+		return cty.ObjectVal(vals)
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			prior, config := model(1000, tc.state), model(tc.tpm, tc.config)
+			proposed := config
+			if tc.config.IsKnown() && tc.config.IsNull() {
+				proposed = model(tc.tpm, tc.state)
+			}
+			if tc.secret {
+				withSecret := func(v cty.Value) cty.Value {
+					vals := v.AsValueMap()
+					vals["model_api_key_wo"] = cty.StringVal("<API_KEY>")
+					vals["model_api_key_wo_version"] = cty.NumberIntVal(1)
+					return cty.ObjectVal(vals)
+				}
+				vals := prior.AsValueMap()
+				vals["model_api_key_wo_version"] = cty.NumberIntVal(1)
+				prior, config, proposed = cty.ObjectVal(vals), withSecret(config), withSecret(proposed)
+			}
+			state, err := res.ShimInstanceStateFromValue(prior)
+			if err != nil {
+				t.Fatalf("state failed: %v", err)
+			}
+			state.RawState, state.RawConfig, state.RawPlan = prior, config, proposed
+
+			diff, err := res.SimpleDiff(context.Background(), state, terraform.NewResourceConfigShimmed(proposed, block), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			changed := map[string]bool{}
+			if diff != nil {
+				for key := range diff.Attributes {
+					attr, _, _ := strings.Cut(key, ".")
+					changed[attr] = true
+				}
+			}
+			if got := slices.Sorted(maps.Keys(changed)); !slices.Equal(got, tc.wantChanged) {
+				t.Errorf("planned changes %v, want %v", got, tc.wantChanged)
+			}
+		})
 	}
 }

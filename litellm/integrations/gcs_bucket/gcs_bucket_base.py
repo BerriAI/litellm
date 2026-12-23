@@ -1,6 +1,6 @@
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import TypeAdapter
@@ -182,7 +182,9 @@ class GCSBucketBase(CustomBatchLogger):
         """
         return credentials or IAM_AUTH_KEY
 
-    async def download_gcs_object(self, object_name: str, **kwargs: object):
+    async def download_gcs_object(
+        self, object_name: str, log_error: Callable[[str, str], None] | None = None, **kwargs: object
+    ):
         """
         Download an object from GCS.
 
@@ -207,7 +209,7 @@ class GCSBucketBase(CustomBatchLogger):
             response: Final = await self.async_httpx_client.get(url=url, headers=headers)
 
             if response.status_code != 200:
-                verbose_logger.error("GCS object download error: %s", str(response.text))
+                (log_error or verbose_logger.error)("GCS object download error: %s", str(response.text))
                 return None
 
             verbose_logger.debug("GCS object download response status code: %s", response.status_code)
@@ -216,7 +218,7 @@ class GCSBucketBase(CustomBatchLogger):
             return response.content
 
         except Exception as e:
-            verbose_logger.error("GCS object download error: %s", str(e))
+            (log_error or verbose_logger.error)("GCS object download error: %s", str(e))
             return None
 
     async def delete_gcs_object(self, object_name: str, **kwargs: object):

@@ -54,3 +54,16 @@ def test_seconds_left_is_what_remains_of_the_cooldown_and_never_under_a_second(e
     )
 
     assert cache.seconds_left(cooldown) == left
+
+
+def test_cooling_a_deployment_again_keeps_it_out_past_the_first_deadline() -> None:
+    store: Final = RouterCooldownStore(connect(None).router_cooldowns())
+    cache: Final = CooldownCache(store, default_cooldown_time=60.0)
+    cache.add_deployment_to_cooldown("dep", Exception("first"), 429, 0.2)
+    cache.add_deployment_to_cooldown("dep", Exception("second"), 429, 60.0)
+
+    time.sleep(0.4)
+
+    assert [
+        (model_id, value["exception_received"]) for model_id, value in cache.get_active_cooldowns(["dep"], None)
+    ] == [("dep", "second")]
