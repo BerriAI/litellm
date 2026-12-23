@@ -10521,6 +10521,21 @@ def test_get_error_information_proxy_exception_preserves_message():
     assert info["error_code"] == "401"
 
 
+def test_get_error_information_logs_http_status_for_context_window_overflow():
+    """The overflow error answers clients with code context_length_exceeded, but logs,
+    Usage errors, OTel and Datadog read error_code as the HTTP status."""
+    from litellm.exceptions import ContextWindowExceededError
+    from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+
+    overflow = ContextWindowExceededError(
+        message="prompt is too long: 1350057 tokens > 1000000 maximum", model="claude", llm_provider="anthropic"
+    )
+
+    info = StandardLoggingPayloadSetup.get_error_information(original_exception=overflow)
+
+    assert (overflow.code, info["error_code"]) == ("context_length_exceeded", "400")
+
+
 def test_get_error_information_prefers_message_attribute_over_empty_str():
     """error_message must come from a populated ``.message`` even when the
     exception's __str__ is empty — guards classes that store the text on
