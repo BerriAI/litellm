@@ -77,24 +77,24 @@ def test_native_structured_output_support_prefers_the_bedrock_default_flag() -> 
 @pytest.mark.parametrize(
     ("row", "native"),
     [
-        ({"supports_bedrock_native_structured_output_by_default_v2": True}, True),
+        ({"bedrock_supports_native_structured_output_by_default_v2": True}, True),
         (
             {
                 "supports_bedrock_native_structured_output_by_default": False,
-                "supports_bedrock_native_structured_output_by_default_v2": True,
+                "bedrock_supports_native_structured_output_by_default_v2": True,
             },
             False,
         ),
         (
             {
                 "supports_bedrock_native_structured_output_by_default": True,
-                "supports_bedrock_native_structured_output_by_default_v2": False,
+                "bedrock_supports_native_structured_output_by_default_v2": False,
             },
             True,
         ),
         (
             {
-                "supports_bedrock_native_structured_output_by_default_v2": True,
+                "bedrock_supports_native_structured_output_by_default_v2": True,
                 "supports_bedrock_native_structured_output": False,
             },
             False,
@@ -366,11 +366,7 @@ BEDROCK_NATIVE_OUTPUT_DEFAULT: Final = "supports_bedrock_native_structured_outpu
 
 
 def _capabilities(row: Mapping[str, object]) -> dict[str, object]:
-    capabilities: Final = {
-        key: value
-        for key, value in row.items()
-        if key.startswith("supports_") and key != "supports_bedrock_native_structured_output_by_default_v2"
-    }
+    capabilities: Final = {key: value for key, value in row.items() if key.startswith("supports_")}
     default: Final = bedrock_native_output_default(row)
     return capabilities if default is None else {**capabilities, BEDROCK_NATIVE_OUTPUT_DEFAULT: default}
 
@@ -732,7 +728,7 @@ _UNCHECKED_CAPABILITY_KEYS: Final = frozenset(
     {
         "supports_native_structured_output",
         "supports_sampling_params",
-        "supports_bedrock_native_structured_output_by_default_v2",
+        "bedrock_supports_native_structured_output_by_default_v2",
     }
 )
 

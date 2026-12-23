@@ -4974,7 +4974,7 @@ def bedrock_native_output_default(model_info: Mapping[str, object]) -> bool | No
     legacy: Final = model_info.get("supports_bedrock_native_structured_output_by_default")
     if isinstance(legacy, bool):
         return legacy
-    current: Final = model_info.get("supports_bedrock_native_structured_output_by_default_v2")
+    current: Final = model_info.get("bedrock_supports_native_structured_output_by_default_v2")
     return current if isinstance(current, bool) else None
 
 

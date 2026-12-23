@@ -64,6 +64,8 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`. Released versions do not read it.
+    bedrock_supports_native_structured_output_by_default_v2: bool,
     bedrock_supports_tool_call_streaming: bool,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.

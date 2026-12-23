@@ -26,7 +26,7 @@ const BEDROCK: &str = "bedrock";
 const NATIVE_OUTPUT: &str = "supports_native_structured_output";
 const BEDROCK_NATIVE_OUTPUT: &str = "supports_bedrock_native_structured_output";
 const NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_bedrock_native_structured_output_by_default";
-const NATIVE_OUTPUT_BY_DEFAULT_V2: &str = "supports_bedrock_native_structured_output_by_default_v2";
+const NATIVE_OUTPUT_BY_DEFAULT_V2: &str = "bedrock_supports_native_structured_output_by_default_v2";
 const BEDROCK_PROVIDER_CONFIG: &str = "bedrock_provider_config";
 const CONFIG_NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_native_structured_output_by_default";
 const OUTPUT_CONFIG: &str = "supports_output_config";
@@ -525,19 +525,19 @@ mod tests {
         "anthropic.claude-native-v2-5": {
             "litellm_provider": "bedrock",
             "mode": "chat",
-            "supports_bedrock_native_structured_output_by_default_v2": true
+            "bedrock_supports_native_structured_output_by_default_v2": true
         },
         "anthropic.claude-native-legacy-off-5": {
             "litellm_provider": "bedrock",
             "mode": "chat",
             "supports_bedrock_native_structured_output_by_default": false,
-            "supports_bedrock_native_structured_output_by_default_v2": true
+            "bedrock_supports_native_structured_output_by_default_v2": true
         },
         "anthropic.claude-native-legacy-on-5": {
             "litellm_provider": "bedrock",
             "mode": "chat",
             "supports_bedrock_native_structured_output_by_default": true,
-            "supports_bedrock_native_structured_output_by_default_v2": false
+            "bedrock_supports_native_structured_output_by_default_v2": false
         },
         "anthropic.claude-native-config-on-5": {
             "litellm_provider": "bedrock",

@@ -1219,7 +1219,7 @@ def test_should_not_pollute_shared_key_with_custom_nonzero_pricing():
             "supports_bedrock_native_structured_output_by_default",
         ),
         (
-            "supports_bedrock_native_structured_output_by_default_v2",
+            "bedrock_supports_native_structured_output_by_default_v2",
             "supports_bedrock_native_structured_output_by_default",
         ),
     ],
@@ -1416,7 +1416,7 @@ def test_a_bedrock_deployment_leaves_the_batch_native_output_choice_of_its_model
         "litellm_provider": "bedrock",
         "mode": "chat",
         "supports_native_structured_output": False,
-        "supports_bedrock_native_structured_output_by_default_v2": True,
+        "bedrock_supports_native_structured_output_by_default_v2": True,
     }
     publish(litellm.model_cost)
     try:

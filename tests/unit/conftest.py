@@ -606,7 +606,7 @@ def set_native_structured_output(
             return
         for flat_key in (
             "supports_bedrock_native_structured_output_by_default",
-            "supports_bedrock_native_structured_output_by_default_v2",
+            "bedrock_supports_native_structured_output_by_default_v2",
         ):
             if flat_key in litellm.model_cost[model_cost_key]:
                 remove_cost_map_field(monkeypatch, model_cost_key, flat_key)

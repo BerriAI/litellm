@@ -2681,7 +2681,7 @@ def test_a_model_without_a_native_output_flag_that_cannot_force_a_tool_still_goe
     [
         (
             {
-                "supports_bedrock_native_structured_output_by_default_v2": True,
+                "bedrock_supports_native_structured_output_by_default_v2": True,
                 "supports_bedrock_native_structured_output": False,
             },
             False,
@@ -2798,7 +2798,7 @@ def test_bedrock_claude_model_maps_preserve_legacy_flags_and_match(local_model_c
             "supports_native_structured_output",
             "supports_bedrock_native_structured_output",
             "supports_bedrock_native_structured_output_by_default",
-            "supports_bedrock_native_structured_output_by_default_v2",
+            "bedrock_supports_native_structured_output_by_default_v2",
         ):
             assert row.get(flag) == backup_row.get(flag), key
         legacy_flag: Final = row.get("supports_bedrock_native_structured_output")
