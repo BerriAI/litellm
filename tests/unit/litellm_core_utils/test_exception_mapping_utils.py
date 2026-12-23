@@ -3589,9 +3589,13 @@ async def test_exception_with_headers(
     streaming: bool | None,
 ) -> None:
     error_body: Final = b'{"error":{"message":"Too many requests","type":"rate_limit_error"}}'
-    transport: Final = httpx.MockTransport(
-        lambda request: _provider_error_response(request, status_code=429, body=error_body)
-    )
+    sent: Final[list[httpx.Request]] = []
+
+    def rate_limited(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return _provider_error_response(request, status_code=429, body=error_body)
+
+    transport: Final = httpx.MockTransport(rate_limited)
 
     if sync_mode:
         sync_http_client: Final = httpx.Client(transport=transport)
@@ -3618,6 +3622,7 @@ async def test_exception_with_headers(
                     _assert_sync_rate_limit(
                         lambda: _call_openai_api_sync(model, call_type, streaming, sync_azure_client)
                     )
+        assert len(sent) == 1, f"zero retries still sent {len(sent)} requests"
         return
 
     async_http_client: Final = httpx.AsyncClient(transport=transport)
@@ -3644,6 +3649,7 @@ async def test_exception_with_headers(
                 await _assert_async_rate_limit(
                     lambda: _call_openai_api_async(model, call_type, streaming, async_azure_client)
                 )
+    assert len(sent) == 1, f"zero retries still sent {len(sent)} requests"
 
 
 @pytest.mark.parametrize(
