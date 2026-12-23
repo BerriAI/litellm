@@ -7,8 +7,10 @@ Tests the flow: create_audit_log_for_update -> _dispatch_audit_log_to_callbacks 
 import asyncio
 import json
 import os
+import queue
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -165,9 +167,7 @@ class TestDispatchAuditLogToCallbacks:
     async def test_nonblocking_on_callback_failure(self, monkeypatch: pytest.MonkeyPatch):
         """Callback errors should not propagate."""
         mock_logger = MagicMock(spec=CustomLogger)
-        mock_logger.async_log_audit_log_event = AsyncMock(
-            side_effect=RuntimeError("boom")
-        )
+        mock_logger.async_log_audit_log_event = AsyncMock(side_effect=RuntimeError("boom"))
         monkeypatch.setattr(litellm, "audit_log_callbacks", [mock_logger])
 
         audit_log = _make_audit_log()
@@ -273,9 +273,7 @@ class TestCreateAuditLogForUpdateWithCallbacks:
             patch("litellm.store_audit_logs", True),
             patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
         ):
-            mock_prisma.db.litellm_auditlog.create = AsyncMock(
-                side_effect=RuntimeError("DB connection lost")
-            )
+            mock_prisma.db.litellm_auditlog.create = AsyncMock(side_effect=RuntimeError("DB connection lost"))
 
             audit_log = _make_audit_log()
             await create_audit_log_for_update(audit_log)
@@ -291,9 +289,7 @@ class TestAuditLogTaskDoneCallback:
         mock_task = MagicMock(spec=asyncio.Task)
         mock_task.exception.return_value = RuntimeError("callback failed")
 
-        with patch(
-            "litellm.proxy.management_helpers.audit_logs.verbose_proxy_logger"
-        ) as mock_logger:
+        with patch("litellm.proxy.management_helpers.audit_logs.verbose_proxy_logger") as mock_logger:
             _audit_log_task_done_callback(mock_task)
             mock_logger.error.assert_called_once()
             assert "callback failed" in str(mock_logger.error.call_args)
@@ -303,9 +299,7 @@ class TestAuditLogTaskDoneCallback:
         mock_task = MagicMock(spec=asyncio.Task)
         mock_task.exception.return_value = None
 
-        with patch(
-            "litellm.proxy.management_helpers.audit_logs.verbose_proxy_logger"
-        ) as mock_logger:
+        with patch("litellm.proxy.management_helpers.audit_logs.verbose_proxy_logger") as mock_logger:
             _audit_log_task_done_callback(mock_task)
             mock_logger.error.assert_not_called()
 
@@ -314,9 +308,7 @@ class TestAuditLogTaskDoneCallback:
         mock_task = MagicMock(spec=asyncio.Task)
         mock_task.exception.side_effect = asyncio.CancelledError()
 
-        with patch(
-            "litellm.proxy.management_helpers.audit_logs.verbose_proxy_logger"
-        ) as mock_logger:
+        with patch("litellm.proxy.management_helpers.audit_logs.verbose_proxy_logger") as mock_logger:
             _audit_log_task_done_callback(mock_task)
             mock_logger.error.assert_not_called()
 
@@ -407,9 +399,7 @@ class TestS3AuditCallbackParamsDecoupling:
         from litellm.proxy.management_helpers import audit_logs as ll_audit_logs
 
         monkeypatch.setattr(litellm, "s3_callback_params", litellm.s3_callback_params)
-        monkeypatch.setattr(
-            litellm, "s3_audit_callback_params", getattr(litellm, "s3_audit_callback_params", None)
-        )
+        monkeypatch.setattr(litellm, "s3_audit_callback_params", getattr(litellm, "s3_audit_callback_params", None))
         ll_audit_logs._audit_log_callback_cache.clear()
         ll_logging._in_memory_loggers.clear()
         yield
@@ -632,9 +622,7 @@ async def test_stdout_audit_callback_prints_events_in_dispatch_order(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stdout_kind", ("working", "broken"))
-async def test_stdout_audit_callback_composes_with_another_sink(
-    monkeypatch: pytest.MonkeyPatch, stdout_kind: str
-):
+async def test_stdout_audit_callback_composes_with_another_sink(monkeypatch: pytest.MonkeyPatch, stdout_kind: str):
     stdout = _FlushedStdout() if stdout_kind == "working" else _BrokenStdout()
     sibling = _RecordingAuditLogger()
 
@@ -677,7 +665,9 @@ async def test_stdout_audit_callback_keeps_the_event_loop_running_while_stdout_i
 @pytest.mark.asyncio
 async def test_stdout_audit_callback_redacts_passwords_in_audited_rows(monkeypatch: pytest.MonkeyPatch):
     stdout = _FlushedStdout()
-    before_value = json.dumps({"user_id": "user-1", "password": "scrypt$hash", "nested": [{"db_password": "pw", "client_secret": "cs"}]})
+    before_value = json.dumps(
+        {"user_id": "user-1", "password": "scrypt$hash", "nested": [{"db_password": "pw", "client_secret": "cs"}]}
+    )
 
     updated_values = json.dumps({"user_email": "alice@example.com", "password": "scrypt$new-hash"})
     audit_log = _stdout_audit_log("audit-1", updated_values).model_copy(update={"before_value": before_value})
@@ -747,7 +737,10 @@ async def test_stdout_audit_callback_redacts_malformed_json_metadata_that_mentio
     updated_values = json.dumps({"team_id": "team-1", "metadata": metadata})
     await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
 
-    assert json.loads(json.loads(stdout.flushed)["updated_values"]) == {"team_id": "team-1", "metadata": printed_metadata}
+    assert json.loads(json.loads(stdout.flushed)["updated_values"]) == {
+        "team_id": "team-1",
+        "metadata": printed_metadata,
+    }
 
 
 @pytest.mark.asyncio
@@ -824,11 +817,50 @@ async def test_stdout_audit_callback_drops_lines_once_the_queue_is_full(
         await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log(audit_id, None)))
     release.set()
     await asyncio.to_thread(writer.join)
+    for _ in range(500):
+        if caplog.records:
+            break
+        await asyncio.sleep(0.01)
 
     assert [json.loads(line)["id"] for line in sys.stdout.flushed.splitlines()] == ["audit-0", "audit-1"]
     assert [r.getMessage() for r in caplog.records] == [
-        "stdout audit log queue is full (1 lines), dropping audit log audit-2"
+        "stdout audit log queue is full (1 lines), dropped 1 audit logs, latest audit-2"
     ]
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_does_not_block_the_event_loop_on_the_drop_warning(monkeypatch: pytest.MonkeyPatch):
+    entered = threading.Event()
+    release = threading.Event()
+    warned = threading.Event()
+
+    class _StuckStdout(_FlushedStdout):
+        def write(self, text: str) -> int:
+            entered.set()
+            _ = release.wait(timeout=5)
+            return super().write(text)
+
+    def _stuck_warning(*_args: object) -> None:
+        warned.set()
+        _ = release.wait(timeout=5)
+
+    monkeypatch.setattr(audit_logs_module, "_STDOUT_AUDIT_LOG_QUEUE_SIZE", 1)
+    writer = audit_logs_module._StdoutAuditLogWriter()
+    monkeypatch.setattr(audit_logs_module, "_STDOUT_AUDIT_LOG_WRITER", writer)
+    monkeypatch.setattr(sys, "stdout", _StuckStdout())
+    monkeypatch.setattr(audit_logs_module.verbose_proxy_logger, "warning", _stuck_warning)
+    logger = audit_logs_module._StdoutAuditLogger()
+    try:
+        await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log("audit-0", None)))
+        assert await asyncio.to_thread(entered.wait, 5)
+        await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log("audit-1", None)))
+        started = time.monotonic()
+        await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log("audit-2", None)))
+        assert time.monotonic() - started < 1
+        assert await asyncio.to_thread(warned.wait, 5)
+    finally:
+        release.set()
+    await asyncio.to_thread(writer.join)
 
 
 @pytest.mark.asyncio
@@ -845,7 +877,7 @@ async def test_stdout_audit_writer_writes_a_whole_line_to_a_non_blocking_stdout_
     writer = audit_logs_module._StdoutAuditLogWriter()
     reading = asyncio.ensure_future(asyncio.to_thread(lambda: b"".join(iter(lambda: os.read(read_end, 65536), b""))))
     try:
-        assert writer.submit(line)
+        writer.submit(line, "audit-1")
         await asyncio.wait_for(asyncio.to_thread(writer.join), 5)
     finally:
         os.close(write_end)
@@ -877,8 +909,8 @@ async def test_stdout_audit_writer_logs_a_failed_write_and_starts_the_next_line_
     stdout = _FailsOnceStdout()
     monkeypatch.setattr(sys, "stdout", stdout)
 
-    assert writer.submit("lost\n")
-    assert writer.submit("kept\n")
+    writer.submit("lost\n", "audit-1")
+    writer.submit("kept\n", "audit-2")
     await asyncio.wait_for(asyncio.to_thread(writer.join), 5)
 
     assert stdout.flushed == f"{written_before_error}\nkept\n"

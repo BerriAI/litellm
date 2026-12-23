@@ -71,20 +71,37 @@ def _write_stdout_line(line: str) -> None:
 class _StdoutAuditLogWriter:
     """Writes queued lines from one daemon thread, so a stuck stdout neither blocks the event loop nor process exit."""
 
-    __slots__ = ("_lines", "_start_lock", "_thread")
+    __slots__ = (
+        "_drop_lock",
+        "_dropped",
+        "_drops_pending",
+        "_last_dropped_id",
+        "_lines",
+        "_reporter",
+        "_start_lock",
+        "_thread",
+    )
 
     def __init__(self) -> None:
         self._lines: Final[queue.Queue[str]] = queue.Queue(maxsize=_STDOUT_AUDIT_LOG_QUEUE_SIZE)
         self._start_lock: Final = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._reporter: threading.Thread | None = None
+        self._drop_lock: Final = threading.Lock()
+        self._drops_pending: Final = threading.Event()
+        self._dropped = 0
+        self._last_dropped_id = ""
 
-    def submit(self, line: str) -> bool:
+    def submit(self, line: str, audit_id: str) -> None:
+        """Drops the line when the queue is full. The warning is logged from a reporter thread, since stderr often shares the stuck stdout pipe."""
         self._ensure_started()
         try:
             self._lines.put_nowait(line)
         except queue.Full:
-            return False
-        return True
+            with self._drop_lock:
+                self._dropped += 1
+                self._last_dropped_id = audit_id
+            self._drops_pending.set()
 
     def join(self) -> None:
         self._lines.join()
@@ -94,6 +111,26 @@ class _StdoutAuditLogWriter:
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, name="litellm-audit-log-stdout", daemon=True)
                 self._thread.start()
+            if self._reporter is None or not self._reporter.is_alive():
+                self._reporter = threading.Thread(
+                    target=self._report_drops, name="litellm-audit-log-stdout-drops", daemon=True
+                )
+                self._reporter.start()
+
+    def _report_drops(self) -> None:
+        while True:
+            _ = self._drops_pending.wait()
+            self._drops_pending.clear()
+            with self._drop_lock:
+                dropped, last_dropped_id = self._dropped, self._last_dropped_id
+                self._dropped = 0
+            if dropped:
+                verbose_proxy_logger.warning(
+                    "stdout audit log queue is full (%d lines), dropped %d audit logs, latest %s",
+                    _STDOUT_AUDIT_LOG_QUEUE_SIZE,
+                    dropped,
+                    last_dropped_id,
+                )
 
     def _run(self) -> None:
         previous_write_failed = False
@@ -163,12 +200,7 @@ class _StdoutAuditLogger(CustomLogger):
             )
             + "\n"
         )
-        if not _STDOUT_AUDIT_LOG_WRITER.submit(line):
-            verbose_proxy_logger.warning(
-                "stdout audit log queue is full (%d lines), dropping audit log %s",
-                _STDOUT_AUDIT_LOG_QUEUE_SIZE,
-                audit_log["id"],
-            )
+        _STDOUT_AUDIT_LOG_WRITER.submit(line, audit_log["id"])
 
 
 class _AuditValues(BaseModel):
