@@ -89,7 +89,7 @@ class ObjectPermissionUpsert:
 async def prepare_object_permission_upsert(
     new_object_permission: Mapping[str, object],
     existing_object_permission_id: str | None,
-    prisma_client: PrismaClient,
+    prisma_client: DatabaseClient,
     can_grant_apps: bool = False,
 ) -> ObjectPermissionUpsert:
     """
@@ -122,10 +122,11 @@ async def prepare_object_permission_upsert(
         existing_mcp_tool_permissions=existing_fields.get("mcp_tool_permissions"),
         prisma_client=prisma_client,
     )
+    # An empty list read back and rewritten changes nothing, and can undo what another edit just put there.
     merged: Final[dict[str, object]] = {
         key: value
         for key, value in (
-            *existing_fields.items(),
+            *((name, held) for name, held in existing_fields.items() if held != []),
             *new_object_permission.items(),
             ("object_permission_id", object_permission_id),
         )
