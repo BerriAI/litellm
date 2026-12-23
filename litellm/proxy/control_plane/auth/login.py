@@ -1,6 +1,7 @@
 """Username and password login for the admin configured through UI_USERNAME / UI_PASSWORD."""
 
 import secrets
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import ceil
@@ -37,7 +38,9 @@ class LoginThrottle:
         self._now = now
         self._failures = failures
         self._lockout_seconds = lockout_seconds
-        self._misses: dict[tuple[str, str], tuple[float, ...]] = {}  # mutable-ok: a rebuild per miss is O(tracked keys)
+        self._misses: OrderedDict[tuple[str, str], tuple[float, ...]] = (
+            OrderedDict()
+        )  # mutable-ok: a rebuild per miss is O(tracked keys)
 
     def _recent(self, key: tuple[str, str]) -> tuple[float, ...]:
         cutoff: Final = self._now() - self._lockout_seconds
@@ -58,7 +61,7 @@ class LoginThrottle:
         while (oldest := next(iter(self._misses))) != key and (
             self._misses[oldest][-1] <= cutoff or len(self._misses) > MAX_TRACKED_LOGIN_KEYS
         ):
-            del self._misses[oldest]
+            _ = self._misses.popitem(last=False)
 
     def tracked(self) -> int:
         return len(self._misses)
