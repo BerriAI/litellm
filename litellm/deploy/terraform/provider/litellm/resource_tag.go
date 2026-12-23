@@ -171,9 +171,16 @@ func customizeLiteLLMTagDiff(_ context.Context, d *schema.ResourceDiff, _ interf
 	}
 	for _, key := range []string{"max_budget", "soft_budget", "max_parallel_requests", "tpm_limit",
 		"rpm_limit", "budget_duration", "model_max_budget"} {
-		if _, set := d.GetOk(key); set && d.HasChange(key) {
-			return d.SetNewComputed("budget_id")
+		if _, set := d.GetOk(key); !set || !d.HasChange(key) {
+			continue
 		}
+		if key == "model_max_budget" {
+			oldValue, newValue := d.GetChange(key)
+			if tagSuppressEquivalentModelMaxBudget(key, oldValue.(string), newValue.(string), nil) {
+				continue
+			}
+		}
+		return d.SetNewComputed("budget_id")
 	}
 	return nil
 }

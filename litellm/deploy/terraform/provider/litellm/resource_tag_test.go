@@ -495,6 +495,8 @@ func TestResourceLiteLLMTag_FirstBudgetFieldPlansUnknownBudgetID(t *testing.T) {
 		{"first inline limit on a tag without a budget", "", map[string]interface{}{"name": "prod", "max_budget": 5.0}, true},
 		{"limit changed on a tag that has a budget", "proxy-created-budget", map[string]interface{}{"name": "prod", "max_budget": 5.0}, false},
 		{"no budget field configured", "", map[string]interface{}{"name": "prod", "description": "changed"}, false},
+		{"empty per-model budget on a tag without a budget", "", map[string]interface{}{"name": "prod", "model_max_budget": "{}"}, false},
+		{"first per-model budget on a tag without a budget", "", map[string]interface{}{"name": "prod", "model_max_budget": `{"gpt-4":{"max_budget":10}}`}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := resourceLiteLLMTag()
