@@ -3138,11 +3138,13 @@ def _forget_db_access(key: str, last_db_access_time: LimitedSizeOrderedDict) -> 
     last_db_access_time.pop(key, None)
 
 
-def _update_last_db_access_time(key: str, value: object | None, last_db_access_time: LimitedSizeOrderedDict):
+def _update_last_db_access_time(
+    key: str, value: object | None, last_db_access_time: LimitedSizeOrderedDict, asked_at: float | None = None
+):
     if value is not None:
         _forget_db_access(key=key, last_db_access_time=last_db_access_time)
         return
-    last_db_access_time[key] = (None, time.time())
+    last_db_access_time[key] = (None, time.time() if asked_at is None else asked_at)
 
 
 ROLE_BASED_PERMISSIONS_ADAPTER: Final[TypeAdapter[list[RoleBasedPermissions]]] = TypeAdapter(list[RoleBasedPermissions])
@@ -3924,6 +3926,7 @@ async def _get_team_object_from_user_api_key_cache(
     if not should_check_db:
         raise TeamNotFoundError(team_id=team_id)
 
+    asked_at: Final = time.time()
     _response: Final = await _get_team_db_check(
         team_id=team_id,
         prisma_client=prisma_client,
@@ -3934,7 +3937,9 @@ async def _get_team_object_from_user_api_key_cache(
     # other failure here, which leaves the team's grant unknown.
     if _response is None:
         if team_id not in _teams_seen_on_the_writer:
-            _update_last_db_access_time(key=db_access_time_key, value=None, last_db_access_time=last_db_access_time)
+            _update_last_db_access_time(
+                key=db_access_time_key, value=None, last_db_access_time=last_db_access_time, asked_at=asked_at
+            )
         raise TeamNotFoundError(team_id=team_id)
 
     # Load object_permission if object_permission_id exists but object_permission is not loaded

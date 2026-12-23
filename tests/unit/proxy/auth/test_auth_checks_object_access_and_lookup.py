@@ -5516,6 +5516,31 @@ async def test_unknown_teams_are_read_from_the_database_once_per_window(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answered_after",
+    [auth_checks.db_cache_expiry - 1, auth_checks.db_cache_expiry + 4],
+    ids=["within-the-window", "past-the-window"],
+)
+async def test_a_team_created_elsewhere_during_a_slow_read_is_found_one_window_after_that_read_was_asked(
+    monkeypatch: pytest.MonkeyPatch, team_miss_clock: _Clock, answered_after: float
+) -> None:
+    asked_at: Final = team_miss_clock.now
+    rows: Final = iter((None, _team_json(team_id="team-a")))
+
+    async def read(*_args: object, **_kwargs: object) -> str | None:
+        row: Final = next(rows)
+        team_miss_clock.now = max(team_miss_clock.now, asked_at + answered_after)
+        return row
+
+    _install_store(monkeypatch, RustTeamRepository, AsyncMock(side_effect=read))
+    assert await _team_read_outcome("team-a") == "absent"
+
+    team_miss_clock.now = max(team_miss_clock.now, asked_at + auth_checks.db_cache_expiry)
+
+    assert await _team_read_outcome("team-a") == "found"
+
+
+@pytest.mark.asyncio
 async def test_a_team_deleted_after_it_was_served_is_read_from_a_single_database_once_per_window(
     rust_auth_stores: RustAuthStores, team_miss_clock: _Clock
 ) -> None:
