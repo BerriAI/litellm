@@ -143,7 +143,12 @@ def _redact_json_values(value: JsonValue, depth: int = 0) -> object:
 
 
 def _stdout_audit_value(value: str | None) -> str | None:
-    return None if value is None else _redact_json_string(value, 0)
+    if value is None:
+        return None
+    try:
+        return _redact_json_string(value, 0)
+    except RecursionError:
+        return REDACTED
 
 
 class _StdoutAuditLogger(CustomLogger):

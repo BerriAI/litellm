@@ -750,6 +750,22 @@ async def test_stdout_audit_callback_redacts_malformed_json_metadata_that_mentio
     assert json.loads(json.loads(stdout.flushed)["updated_values"]) == {"team_id": "team-1", "metadata": printed_metadata}
 
 
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_redacts_a_value_too_deep_for_the_interpreter_when_the_depth_limit_is_raised(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    depth = sys.getrecursionlimit() * 3 // 2
+    before_value = '{"a": ' * depth + '{"password": "p-too-deep"}' + "}" * depth
+    monkeypatch.setattr(audit_logs_module, "DEFAULT_MAX_RECURSE_DEPTH", depth * 10)
+    stdout = _FlushedStdout()
+    audit_log = _stdout_audit_log("audit-1", json.dumps({"team_id": "team-1"}))
+    audit_log.before_value = before_value
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [audit_log])
+
+    printed = json.loads(stdout.flushed)
+    assert (printed["before_value"], printed["updated_values"]) == ("REDACTED", json.dumps({"team_id": "team-1"}))
+
+
 @pytest.fixture
 def default_int_max_str_digits():
     previous = sys.get_int_max_str_digits()
