@@ -142,7 +142,7 @@ pub struct Engine {
     now: Now,
     relabel: Option<Relabel>,
     /// Slots this worker admitted from memory because Redis was unreachable, by gauge. Redis never
-    /// counted them, so while any is held the worker's own count refuses before Redis is asked.
+    /// counted them, so they are added to the count Redis gives until they are released.
     admitted_in_memory: Mutex<HashMap<Scope, Vec<(String, f64)>>>,
 }
 
@@ -830,21 +830,22 @@ impl Engine {
                 windows: None,
             });
         }
-        for (gauge, in_flight) in gauges.iter().zip(self.local_gauge_counts(&scopes)) {
-            if in_flight >= gauge.limit && self.holds_slots_admitted_in_memory(&gauge.scope) {
-                return Ok(Response::over(gauge_status(
-                    gauge,
-                    in_flight,
-                    Code::OverLimit,
-                )));
-            }
-        }
         if self.store.has_redis() {
+            let unshared: Vec<i64> = scopes
+                .iter()
+                .map(|scope| self.slots_admitted_in_memory(scope))
+                .collect();
+            for (gauge, held) in gauges.iter().zip(&unshared) {
+                if *held >= gauge.limit {
+                    return Ok(Response::over(gauge_status(gauge, *held, Code::OverLimit)));
+                }
+            }
             let specs: Vec<Gauge> = gauges
                 .iter()
-                .map(|gauge| Gauge {
+                .zip(&unshared)
+                .map(|(gauge, held)| Gauge {
                     scope: gauge.scope.clone(),
-                    limit: gauge.limit,
+                    limit: gauge.limit - held,
                 })
                 .collect();
             let reply = match self
@@ -859,6 +860,15 @@ impl Engine {
             };
             return match reply {
                 Err(error) => {
+                    for (gauge, in_flight) in gauges.iter().zip(self.local_gauge_counts(&scopes)) {
+                        if in_flight >= gauge.limit {
+                            return Ok(Response::over(gauge_status(
+                                gauge,
+                                in_flight,
+                                Code::OverLimit,
+                            )));
+                        }
+                    }
                     self.unverifiable(ctx.policy, "parallel_acquire_script", &error)?;
                     tracing::warn!(
                         "parallel_acquire_script failed, falling back to in-memory gauge: {error}"
@@ -871,14 +881,16 @@ impl Engine {
                     index, in_flight, ..
                 }) => Ok(Response::over(gauge_status(
                     &gauges[index],
-                    in_flight,
+                    in_flight + unshared[index],
                     Code::OverLimit,
                 ))),
                 Ok(AcquireReply::Acquired(counts)) => {
                     let statuses = gauges
                         .iter()
                         .zip(counts)
-                        .map(|(gauge, in_flight)| {
+                        .zip(&unshared)
+                        .map(|((gauge, shared), held)| {
+                            let in_flight = shared + held;
                             self.set_local(
                                 Entry::Gauge(gauge.scope.clone()),
                                 Local::Number(Number::Int(in_flight)),
@@ -948,13 +960,15 @@ impl Engine {
         Response::ok(statuses)
     }
 
-    fn holds_slots_admitted_in_memory(&self, scope: &Scope) -> bool {
+    fn slots_admitted_in_memory(&self, scope: &Scope) -> i64 {
         let cutoff = self.now() - SLOT_TTL_SECONDS as f64;
         self.admitted_in_memory
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(scope)
-            .is_some_and(|slots| slots.iter().any(|(_, at)| *at >= cutoff))
+            .map_or(0, |slots| {
+                slots.iter().filter(|(_, at)| *at >= cutoff).count() as i64
+            })
     }
 
     fn forget_slots_admitted_in_memory(&self, acquisition: &SlotAcquisition) {
@@ -993,9 +1007,10 @@ impl Engine {
                 Ok(remaining) => {
                     let ttl = Some(Duration::from_secs(SLOT_TTL_SECONDS as u64));
                     for (scope, remaining) in acquisition.gauges.iter().zip(remaining) {
+                        let in_flight = remaining.max(0) + self.slots_admitted_in_memory(scope);
                         self.set_local(
                             Entry::Gauge(scope.clone()),
-                            Local::Number(Number::Int(remaining.max(0))),
+                            Local::Number(Number::Int(in_flight)),
                             ttl,
                         );
                     }
