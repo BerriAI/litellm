@@ -367,6 +367,60 @@ async def test_instance_assigned_per_chunk_hook_runs_exactly_when_a_guardrail_is
     }
 
 
+class _GuardrailDelegatingToWrappedCheck(CustomGuardrail):
+    def __init__(self, seen: list[str]) -> None:
+        super().__init__(guardrail_name="delegates-each-chunk", default_on=True, event_hook="post_call")
+        self._seen = seen
+
+    async def _record_chunk(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> str:
+        self._seen.append(response)
+        return response
+
+    def __getattribute__(self, name: str) -> object:
+        if name == "async_post_call_streaming_hook":
+            return object.__getattribute__(self, "_record_chunk")
+        return object.__getattribute__(self, name)
+
+
+class _GuardrailPatchedAfterFirstChunk(CustomGuardrail):
+    pass
+
+
+@pytest.mark.asyncio
+async def test_guardrail_per_chunk_hook_resolved_outside_the_class_body_gets_each_chunk(
+    proxy_logging, monkeypatch, mock_callbacks_disabled
+):
+    delegated: list[str] = []
+    monkeypatch.setattr(litellm, "callbacks", [_GuardrailDelegatingToWrappedCheck(delegated)])
+    ProxyLogging._callback_capabilities_cache.clear()
+    await proxy_logging.async_post_call_streaming_hook(
+        data={}, response=_stream_chunk("hello"), user_api_key_dict=UserAPIKeyAuth()
+    )
+
+    patched: list[str] = []
+
+    async def record_chunk(self: CustomGuardrail, user_api_key_dict: UserAPIKeyAuth, response: str) -> str:
+        patched.append(response)
+        return response
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_GuardrailPatchedAfterFirstChunk(guardrail_name="patched-late", default_on=True, event_hook="post_call")],
+    )
+    ProxyLogging._callback_capabilities_cache.clear()
+    await proxy_logging.async_post_call_streaming_hook(
+        data={}, response=_stream_chunk("early"), user_api_key_dict=UserAPIKeyAuth()
+    )
+    monkeypatch.setattr(_GuardrailPatchedAfterFirstChunk, "async_post_call_streaming_hook", record_chunk, raising=False)
+    await proxy_logging.async_post_call_streaming_hook(
+        data={}, response=_stream_chunk("late"), user_api_key_dict=UserAPIKeyAuth()
+    )
+    ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (delegated, patched) == (["hello"], ["late"])
+
+
 @pytest.mark.asyncio
 async def test_guardrail_without_per_chunk_hook_never_builds_the_chunk_text(
     proxy_logging, monkeypatch, mock_callbacks_disabled

@@ -2594,8 +2594,9 @@ def _overrides_hook(callback: object, hook_name: str) -> bool:
     return subclass_overrides_hook(type(callback), hook_name)
 
 
-def _has_instance_stream_chunk_hook(callback: object) -> bool:
-    return "async_post_call_streaming_hook" in getattr(callback, "__dict__", {})
+def _resolves_own_stream_chunk_hook(callback: object) -> bool:
+    hook: Final = getattr(callback, "async_post_call_streaming_hook", None)
+    return getattr(hook, "__func__", None) is not CustomLogger.async_post_call_streaming_hook
 
 
 def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
@@ -4992,7 +4993,7 @@ class ProxyLogging:
         (the per-chunk hook, distinct from the iterator wrapper)."""
         caps: Final = ProxyLogging.callback_capabilities()
         return caps.has_streaming_chunk_override or (
-            caps.has_guardrail and any(_has_instance_stream_chunk_hook(cb) for cb in caps.resolved_callbacks)
+            caps.has_guardrail and any(_resolves_own_stream_chunk_hook(cb) for cb in caps.resolved_callbacks)
         )
 
     def needs_iterator_wrap(self) -> bool:
