@@ -898,6 +898,59 @@ def _upstream(provider: str, model: str) -> dict[str, object]:
     return {"model": f"{provider}/{model}", "api_base": _UPSTREAM_BASE, "api_key": "transport-only", "num_retries": 0}
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.asyncio
+async def test_request_options_do_not_change_the_supplied_client(use_async: bool) -> None:
+    organizations: Final[list[str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        organizations.append(request.headers["OpenAI-Organization"])
+        return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+    transport: Final = httpx.MockTransport(respond)
+    if use_async:
+        async with AsyncOpenAI(
+            api_key="transport-only",
+            organization="org-original",
+            max_retries=1,
+            http_client=httpx.AsyncClient(transport=transport),
+        ) as async_client:
+            with pytest.raises(litellm.RateLimitError):
+                await litellm.acompletion(
+                    messages=_MESSAGES, client=async_client, organization="org-once", **_upstream("openai", "gpt-4o")
+                )
+            assert (async_client.organization, async_client.max_retries) == ("org-original", 1)
+    else:
+        with OpenAI(
+            api_key="transport-only",
+            organization="org-original",
+            max_retries=1,
+            http_client=httpx.Client(transport=transport),
+        ) as sync_client:
+            with pytest.raises(litellm.RateLimitError):
+                litellm.completion(
+                    messages=_MESSAGES, client=sync_client, organization="org-once", **_upstream("openai", "gpt-4o")
+                )
+            assert (sync_client.organization, sync_client.max_retries) == ("org-original", 1)
+    assert organizations == ["org-once"]
+
+
+@pytest.mark.parametrize(
+    ("organization", "retries", "expected"),
+    [(None, 0, ("org-original", 0)), ("org-once", None, ("org-once", 1)), (None, None, ("org-original", 1))],
+)
+def test_openai_call_inherits_unspecified_client_options(
+    organization: str | None, retries: int | None, expected: tuple[str, int]
+) -> None:
+    with OpenAI(api_key="transport-only", organization="org-original", max_retries=1) as client:
+        scoped: Final = OpenAIChatCompletion().get_openai_client(
+            is_async=False, client=client, organization=organization, max_retries=retries
+        )
+        assert scoped is not None
+        assert (scoped.organization, scoped.max_retries) == expected
+        assert (client.organization, client.max_retries) == ("org-original", 1)
+
+
 async def _completion(provider: str) -> None:
     litellm.completion(messages=_MESSAGES, client=_rejecting_client(), **_upstream(provider, "gpt-5.6"))
 

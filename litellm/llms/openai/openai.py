@@ -560,17 +560,6 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
     def __init__(self) -> None:
         super().__init__()
 
-    def _set_dynamic_params_on_client(
-        self,
-        client: OpenAI | AsyncOpenAI,
-        organization: str | None = None,
-        max_retries: int | None = None,
-    ):
-        if organization is not None:
-            client.organization = organization
-        if max_retries is not None:
-            client.max_retries = max_retries
-
     def _get_openai_client(
         self,
         is_async: bool,
@@ -662,13 +651,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             )
             return _new_client
 
-        else:
-            self._set_dynamic_params_on_client(
-                client=client,
-                organization=organization,
-                max_retries=max_retries,
-            )
+        call_organization: Final = client.organization if organization is None else organization
+        call_retries: Final = client.max_retries if max_retries is None else max_retries
+        if call_organization == client.organization and call_retries == client.max_retries:
             return client
+        return client.with_options(organization=call_organization, max_retries=call_retries)
 
     def get_openai_client(
         self,
