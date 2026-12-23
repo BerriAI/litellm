@@ -151,6 +151,55 @@ async def test_context_copied_inside_operation_releases_server_copies_on_close(
 
 
 @pytest.mark.asyncio
+async def test_operation_sees_registry_edits_made_since_the_previous_operation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    manager: Final = MCPServerManager()
+    for server_id in ("catalog-a", "catalog-b"):
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id, name=server_id, url=f"https://{server_id}.test/mcp", transport=MCPTransport.http
+        )
+    snapshots: Final = manager.catalog
+
+    async with snapshots.operation() as first:
+        first_identity: Final = first.identity
+        first.servers["catalog-a"].url = "https://operation-local.test/mcp"
+        assert await asyncio.create_task(snapshots.list(), context=contextvars.Context()) == {
+            "catalog-a": manager.registry["catalog-a"],
+            "catalog-b": manager.registry["catalog-b"],
+        }
+        manager.registry["catalog-b"].url = "https://edited-during-operation.test/mcp"
+        assert first.servers["catalog-b"].url == "https://catalog-b.test/mcp"
+    async with snapshots.operation() as unchanged_config:
+        assert unchanged_config.servers["catalog-a"].url == "https://catalog-a.test/mcp"
+        assert unchanged_config.servers["catalog-b"].url == "https://edited-during-operation.test/mcp"
+
+    manager.registry["catalog-a"].allowed_tools = ["read_item"]
+    manager.config_mcp_servers["catalog-c"] = MCPServer(
+        server_id="catalog-c", name="catalog-c", url="https://catalog-c.test/mcp", transport=MCPTransport.http
+    )
+    async with snapshots.operation() as edited:
+        assert edited.servers["catalog-a"].allowed_tools == ["read_item"]
+        assert set(edited.servers) == {"catalog-a", "catalog-b", "catalog-c"}
+        assert edited.identity != first_identity
+        edited_identity: Final = edited.identity
+    del manager.config_mcp_servers["catalog-c"]
+    manager.config_mcp_servers["catalog-a"] = MCPServer(
+        server_id="catalog-a", name="catalog-a", url="https://shadowed.test/mcp", transport=MCPTransport.http
+    )
+    async with snapshots.operation() as shadowed:
+        assert set(shadowed.servers) == {"catalog-a", "catalog-b"}
+        assert shadowed.identity not in (first_identity, edited_identity)
+    manager.config_mcp_servers["catalog-a"].url = "https://shadowed-again.test/mcp"
+    async with snapshots.operation() as shadowed_again:
+        assert shadowed_again.servers["catalog-a"].allowed_tools == ["read_item"]
+        assert shadowed_again.identity != shadowed.identity
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "selected,revoked,expected",
     [

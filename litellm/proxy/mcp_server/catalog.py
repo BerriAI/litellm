@@ -8,7 +8,7 @@ import hashlib
 import json
 import time
 from collections import UserDict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -58,6 +58,29 @@ class _OperationRoutes(UserDict[str, str]):
         self.written_names.add(name)
 
 
+class _DetachedServers(Mapping[str, "MCPServer"]):
+    def __init__(self, pristine: Mapping[str, MCPServer]) -> None:
+        self._pristine = pristine
+        self._detached: dict[str, MCPServer] = {}  # mutable-ok: copy a server only when the operation reads it
+
+    def __getitem__(self, key: str) -> MCPServer:
+        if key not in self._detached:
+            self._detached[key] = self._pristine[key].model_copy(deep=True)
+        return self._detached[key]
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._pristine
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._pristine)
+
+    def __len__(self) -> int:
+        return len(self._pristine)
+
+    def read(self) -> Mapping[str, MCPServer]:
+        return MappingProxyType(self._detached)
+
+
 @dataclass(frozen=True, slots=True)
 class CatalogSnapshot:
     servers: Mapping[str, MCPServer]
@@ -69,6 +92,13 @@ class CatalogSnapshot:
 @dataclass(slots=True)
 class _OperationScope:
     snapshot: CatalogSnapshot | None
+
+
+@dataclass(frozen=True, slots=True)
+class _LocalSnapshot:
+    sources: tuple[str, tuple[str, ...]]
+    config_servers: Mapping[str, MCPServer]
+    snapshot: CatalogSnapshot
 
 
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
@@ -147,6 +177,7 @@ class CatalogSnapshots:
         self._arrival_ticket = 0
         self._completed_ticket = 0
         self._shared_snapshot: CatalogSnapshot | None = None
+        self._local: _LocalSnapshot | None = None
         self._applied_revision: int | None = None
         self._refresh_complete = False
         self._warned_shadowed_config_server_ids: frozenset[str] = frozenset()
@@ -158,6 +189,7 @@ class CatalogSnapshots:
 
     def invalidate_snapshot(self) -> None:
         self._shared_snapshot = None
+        self._local = None
         self._refresh_complete = False
 
     def current(self) -> CatalogSnapshot | None:
@@ -175,17 +207,40 @@ class CatalogSnapshots:
         snapshot: Final = self.current()
         return snapshot.servers if snapshot is not None else self.manager.live_registry()
 
+    def _local_snapshot(self) -> CatalogSnapshot:
+        from litellm.proxy.mcp_server.tool_registry import global_mcp_tool_registry
+
+        sources: Final = (self._database_identity, tuple(sorted(self.manager.registry)))
+        previous: Final = self._local
+        if previous is not None and (previous.sources, previous.config_servers, previous.snapshot.servers) == (
+            sources,
+            self.manager.config_mcp_servers,
+            self.manager.live_registry(),
+        ):
+            return replace(
+                previous.snapshot,
+                tools=MappingProxyType(dict(global_mcp_tool_registry.published_tools)),
+                routing=dict(self.manager.published_tool_routes),
+            )
+        snapshot: Final = _snapshot(self.manager, self._database_identity)
+        self._local = _LocalSnapshot(
+            sources,
+            {key: value.model_copy(deep=True) for key, value in self.manager.config_mcp_servers.items()},
+            snapshot,
+        )
+        return snapshot
+
     async def _fresh_snapshot(self) -> CatalogSnapshot:
         from fastapi import HTTPException
 
         from litellm.proxy.proxy_server import prisma_client
 
         if prisma_client is None:
-            return _snapshot(self.manager, self._database_identity)
+            return self._local_snapshot()
         from litellm.proxy.proxy_server import should_load_db_object
 
         if not should_load_db_object("mcp"):
-            return _snapshot(self.manager, self._database_identity)
+            return self._local_snapshot()
         from litellm.proxy.mcp_server.db import get_mcp_catalog_revision
 
         try:
@@ -238,11 +293,8 @@ class CatalogSnapshots:
         shared: Final = await self._fresh_snapshot()
         initial_routing: Final = self._unchanged_routing(shared.servers, self.manager.published_tool_routes)
         routing: Final = _OperationRoutes(initial_routing)
-        snapshot: Final = replace(
-            shared,
-            servers=MappingProxyType({key: value.model_copy(deep=True) for key, value in shared.servers.items()}),
-            routing=routing,
-        )
+        servers: Final = _DetachedServers(shared.servers)
+        snapshot: Final = replace(shared, servers=servers, routing=routing)
         scope: Final = _OperationScope(snapshot)
         token: Final = self._operation.set(scope)
         try:
@@ -251,9 +303,13 @@ class CatalogSnapshots:
         finally:
             scope.snapshot = None
             self._operation.reset(token)
-            self._retain_discovered_routing(snapshot, frozenset(routing.written_names))
+            self._retain_discovered_routing(
+                replace(snapshot, servers={**shared.servers, **servers.read()}), frozenset(routing.written_names)
+            )
 
     def _retain_discovered_routing(self, snapshot: CatalogSnapshot, written_names: frozenset[str]) -> None:
+        if not written_names:
+            return
         self.manager.published_tool_routes = self.manager.published_tool_routes | self._unchanged_routing(
             snapshot.servers,
             {name: owner for name, owner in snapshot.routing.items() if name in written_names},
@@ -269,7 +325,7 @@ class CatalogSnapshots:
             server
             for key, server in servers.items()
             if (candidate := current.get(key)) is not None
-            and _configuration_identity(candidate) == _configuration_identity(server)
+            and (candidate == server or _configuration_identity(candidate) == _configuration_identity(server))
         )
         unchanged_owners: Final = frozenset(chain.from_iterable(map(self.manager.owned_mapping_values, unchanged)))
         return MappingProxyType(
