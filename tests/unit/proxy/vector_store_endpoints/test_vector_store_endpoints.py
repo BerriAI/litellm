@@ -305,7 +305,7 @@ async def test_vector_store_file_list_treats_a_blank_api_key_as_no_caller_creden
 
     llm_router = route_entry_points_to_stubs(MagicMock())
     llm_router.get_deployment_credentials_with_provider.return_value = {
-        "api_key": "sk-team-openai",
+        "api_key": "team-openai-key",
         "api_base": "https://api.openai.com/v1",
         "custom_llm_provider": "openai",
         "model": "openai/gpt-4o-mini",
@@ -317,7 +317,7 @@ async def test_vector_store_file_list_treats_a_blank_api_key_as_no_caller_creden
         llm_router=llm_router,
     )
 
-    assert result["api_key"] == "sk-team-openai"
+    assert result["api_key"] == "team-openai-key"
     assert result["api_base"] == "https://api.openai.com/v1"
 
 

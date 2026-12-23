@@ -2897,13 +2897,14 @@ async def test_an_eval_with_a_blank_api_key_runs_on_the_deployments_named_creden
 ) -> None:
     from litellm.types.utils import CredentialItem
 
+    stored_key: Final = "evals-cred-key"
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(
         litellm,
         "credential_list",
-        [CredentialItem(credential_name="evals-cred", credential_values={"api_key": "sk-evals-cred"}, credential_info={})],
+        [CredentialItem(credential_name="evals-cred", credential_values={"api_key": stored_key}, credential_info={})],
     )
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-proxy-env-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "proxy-env-key")
     router: Final = litellm.Router(
         model_list=[
             {
@@ -2941,7 +2942,7 @@ async def test_an_eval_with_a_blank_api_key_runs_on_the_deployments_named_creden
             )
         )
 
-    assert evals_route.calls.last.request.headers["Authorization"] == "Bearer sk-evals-cred"
+    assert evals_route.calls.last.request.headers["Authorization"] == f"Bearer {stored_key}"
 
 
 _DIRECT_VECTOR_STORE_FILE_ROUTES: Final = (

@@ -5917,7 +5917,7 @@ class TestTestConnectionUsesTheNamedCredential:
     def test_blank_request_api_key_probes_with_the_deployments_own_key(self, monkeypatch, blank):
         from litellm.types.router import Deployment, LiteLLM_Params
 
-        monkeypatch.setenv("XAI_API_KEY", "sk-proxy-env-key")
+        monkeypatch.setenv("XAI_API_KEY", "proxy-env-key")
         probe = self._probe(
             monkeypatch,
             self._wildcard_deployment(api_key=self.OTHER_DEPLOYMENT_KEY),
@@ -5936,7 +5936,7 @@ class TestTestConnectionUsesTheNamedCredential:
     def test_blank_request_api_base_probes_the_deployments_own_endpoint(self, monkeypatch, blank):
         from litellm.types.router import Deployment, LiteLLM_Params
 
-        monkeypatch.setenv("XAI_API_KEY", "sk-proxy-env-key")
+        monkeypatch.setenv("XAI_API_KEY", "proxy-env-key")
         probe = self._probe(
             monkeypatch,
             self._wildcard_deployment(api_key=self.OTHER_DEPLOYMENT_KEY),

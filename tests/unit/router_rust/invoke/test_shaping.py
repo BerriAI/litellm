@@ -116,7 +116,7 @@ async def test_a_null_request_api_key_keeps_the_router_default() -> None:
     ("configured", "sent"),
     [
         pytest.param({"api_key": _CONFIGURED}, "   ", id="a whitespace caller key is the caller's own"),
-        pytest.param({"api_key": _CONFIGURED}, "sk-caller", id="a real caller key replaces the deployment's"),
+        pytest.param({"api_key": _CONFIGURED}, "caller-key", id="a real caller key replaces the deployment's"),
         pytest.param({}, "", id="a blank key reaches a deployment that sets none"),
     ],
 )

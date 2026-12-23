@@ -7890,7 +7890,7 @@ def test_a_whitespace_only_api_key_is_refused(api_key: str, nested: bool) -> Non
         _is_safe(body, _NO_FALLBACKS, {})
 
 
-@pytest.mark.parametrize("api_key", [None, "", "sk-caller"])
+@pytest.mark.parametrize("api_key", [None, "", "<API_KEY>"])
 def test_a_null_empty_or_real_api_key_passes_the_body_check(api_key: str | None) -> None:
     assert _is_safe({"model": "openai-grp", "api_key": api_key}, _NO_FALLBACKS, {}) is True
 

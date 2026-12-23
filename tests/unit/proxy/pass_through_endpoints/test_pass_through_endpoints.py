@@ -13187,7 +13187,7 @@ async def test_chat_completion_pass_through_endpoint_sends_a_blank_api_key_call_
         model_list=[
             {
                 "model_name": "pinned-openai-chat",
-                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-pinned"},
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "pinned-key"},
                 "model_info": {"id": "pinned"},
             }
         ],
@@ -13214,11 +13214,11 @@ async def test_chat_completion_pass_through_endpoint_sends_a_blank_api_key_call_
             ).encode()
         ),
         adapter_id="anthropic",
-        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
     )
 
     (adapted,) = host.adapted
-    assert adapted["api_key"] == "sk-pinned"
+    assert adapted["api_key"] == "pinned-key"
 
 
 _BUSY_GUARDRAIL: Final = HTTPException(

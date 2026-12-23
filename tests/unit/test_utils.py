@@ -8348,14 +8348,14 @@ def test_load_credentials_from_list_fills_a_blank_request_api_key_from_the_named
     from litellm.utils import load_credentials_from_list
 
     loaded = CredentialItem(
-        credential_name="openai-cred", credential_values={"api_key": "sk-from-db"}, credential_info={}
+        credential_name="openai-cred", credential_values={"api_key": "stored-credential-key"}, credential_info={}
     )
     monkeypatch.setattr(litellm, "credential_list", [loaded])
     request_kwargs = {"litellm_credential_name": "openai-cred", "api_key": blank}
 
     load_credentials_from_list(request_kwargs)
 
-    assert request_kwargs["api_key"] == "sk-from-db"
+    assert request_kwargs["api_key"] == "stored-credential-key"
 
 
 @pytest.mark.asyncio
@@ -8473,7 +8473,8 @@ def test_named_credential_oidc_file_api_key_sends_the_token_read_on_each_call(
 def test_named_credential_oidc_api_key_reaches_its_own_api_base_when_the_call_sends_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    token: Final = _allowed_token_file(tmp_path, monkeypatch, "file-token")
+    token_value: Final = "file-token"
+    token: Final = _allowed_token_file(tmp_path, monkeypatch, token_value)
     monkeypatch.setattr(
         litellm,
         "credential_list",
@@ -8498,7 +8499,7 @@ def test_named_credential_oidc_api_key_reaches_its_own_api_base_when_the_call_se
             api_base=None,
         )
 
-    assert route.calls.last.request.headers["Authorization"] == "Bearer file-token"
+    assert route.calls.last.request.headers["Authorization"] == f"Bearer {token_value}"
 
 
 @pytest.mark.asyncio

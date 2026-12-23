@@ -215,7 +215,7 @@ async def test_route_request_returns_403_for_a_blocked_model_when_the_api_key_is
         model_list=[
             {
                 "model_name": "gpt-4o",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-deployment"},
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "deployment-key"},
                 "model_info": {"id": "dep-0", "blocked": True},
             }
         ]
