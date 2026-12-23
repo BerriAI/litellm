@@ -22,6 +22,7 @@ from litellm.caching.dual_cache import DualCache
 from fastapi import HTTPException
 
 from litellm.exceptions import GuardrailRaisedException
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.tool_permission import (
     ToolPermissionGuardrail,
@@ -1985,6 +1986,13 @@ class TestToolPermissionGuardrailContainerUploads:
             **({"tools": list(tools)} if tools else {}),
         }
 
+    async def _rejects(self, guardrail: ToolPermissionGuardrail, request: dict[str, object]) -> bool:
+        try:
+            await self._deployment_call(guardrail, request)
+        except HTTPException:
+            return True
+        return False
+
     async def _deployment_call(
         self,
         guardrail: ToolPermissionGuardrail,
@@ -2005,18 +2013,69 @@ class TestToolPermissionGuardrailContainerUploads:
         ids=["bash", "text_editor", "code_execution", "no_other_tools"],
     )
     @pytest.mark.parametrize(
-        "model", ["anthropic/claude-opus-5-6", "vertex_ai/claude-opus-5-6", "bedrock/invoke/anthropic.claude-opus-4-6"]
+        "model", ["anthropic/claude-opus-5-6", "vertex_ai/claude-opus-5-6", "bedrock/invoke/anthropic.claude-opus-5-6"]
     )
+    @pytest.mark.parametrize("call_type", [CallTypes.acompletion, CallTypes.completion])
     async def test_rejects_a_file_that_would_turn_on_denied_code_execution(
-        self, tool_name: str, tools: tuple[dict[str, object], ...], model: str
+        self, tool_name: str, tools: tuple[dict[str, object], ...], model: str, call_type: CallTypes
     ) -> None:
         guardrail = self._guardrail([{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}])
 
         with pytest.raises(HTTPException) as excinfo:
-            await self._deployment_call(guardrail, self._request(model=model, tools=tools))
+            await self._deployment_call(guardrail, self._request(model=model, tools=tools), call_type)
 
         assert excinfo.value.status_code == 400
         assert "'deny_code'" in excinfo.value.detail["detection_message"]
+
+    @pytest.mark.asyncio
+    async def test_records_the_rejection_for_guardrail_logs(self) -> None:
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request = {**self._request(), "metadata": {}}
+
+        with pytest.raises(HTTPException):
+            await self._deployment_call(guardrail, request)
+
+        logged = request["metadata"]["standard_logging_guardrail_information"]
+        assert [(entry["guardrail_name"], entry["guardrail_status"]) for entry in logged] == [
+            ("container-uploads", "guardrail_intervened")
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["user", "assistant", "system", "tool"])
+    async def test_rejects_exactly_the_files_the_anthropic_request_adds_code_execution_for(self, role: str) -> None:
+        file_turn: Final = [{"type": "text", "text": "Here is the sheet."}, _CSV_UPLOAD]
+        conversations: Final = {
+            "user": [{"role": "user", "content": file_turn}],
+            "assistant": [
+                {"role": "user", "content": "Load the sheet."},
+                {"role": "assistant", "content": file_turn},
+                {"role": "user", "content": "Sum the units column."},
+            ],
+            "system": [{"role": "system", "content": file_turn}, {"role": "user", "content": "Sum the units column."}],
+            "tool": [
+                {"role": "user", "content": "Sum the units column."},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "toolu_1", "content": file_turn},
+            ],
+        }
+        anthropic_request: Final = AnthropicConfig().transform_request(
+            model="claude-opus-5-6",
+            messages=copy.deepcopy(conversations[role]),
+            optional_params={"tools": [_WEATHER_TOOL]},
+            litellm_params={},
+            headers={},
+        )
+        adds_code_execution: Final = any(
+            str(tool.get("type", "")).startswith("code_execution") for tool in anthropic_request.get("tools", [])
+        )
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request = {"model": "anthropic/claude-opus-5-6", "messages": conversations[role], "tools": [_WEATHER_TOOL]}
+
+        assert await self._rejects(guardrail, request) == adds_code_execution
 
     @pytest.mark.asyncio
     async def test_rejects_a_file_when_an_allowlist_leaves_out_code_execution(self) -> None:
@@ -2051,7 +2110,7 @@ class TestToolPermissionGuardrailContainerUploads:
         ("request_fields", "guardrail_fields", "call_type"),
         [
             ({"model": "openai/gpt-5"}, {}, CallTypes.acompletion),
-            ({"model": "bedrock/converse/anthropic.claude-opus-4-6"}, {}, CallTypes.acompletion),
+            ({"model": "bedrock/converse/anthropic.claude-opus-5-6"}, {}, CallTypes.acompletion),
             ({"model": "a-model-no-provider-serves"}, {}, CallTypes.acompletion),
             (
                 {"part": {"type": "file", "file": {"file_id": "file_011Pdf", "format": "application/pdf"}}},
@@ -2069,6 +2128,16 @@ class TestToolPermissionGuardrailContainerUploads:
                 {},
                 CallTypes.acompletion,
             ),
+            (
+                {
+                    "part": {
+                        "type": "file",
+                        "file": {"file_id": "file_011CsvUpload", "file_data": "data:text/csv;base64,YSxiCg=="},
+                    }
+                },
+                {},
+                CallTypes.acompletion,
+            ),
             ({"part": {"type": "text", "text": "region,units"}}, {}, CallTypes.acompletion),
             ({}, {"event_hook": GuardrailEventHooks.post_call}, CallTypes.acompletion),
             ({}, {"default_on": False}, CallTypes.acompletion),
@@ -2082,6 +2151,7 @@ class TestToolPermissionGuardrailContainerUploads:
             "image",
             "url",
             "inline_data",
+            "inline_data_beside_a_file_id",
             "no_file",
             "post_call_only",
             "not_requested",
@@ -2115,11 +2185,11 @@ class TestToolPermissionGuardrailContainerUploads:
                 (_WEATHER_TOOL,),
             ),
             (
-                [{"id": "deny_bash", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
+                [{"id": "deny_python_only", "tool_type": r"^code_execution_20250522$", "decision": "deny"}],
                 ({"type": "code_execution_20260120", "name": "code_execution"},),
             ),
         ],
-        ids=["rule_on_another_tool", "code_execution_allowed", "declared_tool_kept_by_the_request_check"],
+        ids=["rule_on_another_tool", "code_execution_allowed", "declared_newer_version_kept_by_the_request_check"],
     )
     async def test_lets_through_a_file_when_the_policy_allows_its_code_execution(
         self, rules: list[dict[str, str]], tools: tuple[dict[str, object], ...]

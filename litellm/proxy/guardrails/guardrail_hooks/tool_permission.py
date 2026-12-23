@@ -321,14 +321,14 @@ def _direct_only_web_tool_request_fields(data: Mapping[str, object]) -> Mapping[
     }
 
 
-def _message_parts(message: object) -> Sequence[object]:
+def _user_message_parts(message: object) -> Sequence[object]:
     fields: Final = _object_mapping(message)
-    return (_object_list(fields.get("content")) or ()) if fields is not None else ()
+    return (_object_list(fields.get("content")) or ()) if fields is not None and fields.get("role") == "user" else ()
 
 
 def _uploads_files_to_a_container(data: Mapping[str, object]) -> bool:
     messages: Final = _object_list(data.get("messages")) or ()
-    return any(map(becomes_anthropic_container_upload, chain.from_iterable(map(_message_parts, messages))))
+    return any(map(becomes_anthropic_container_upload, chain.from_iterable(map(_user_message_parts, messages))))
 
 
 def _builds_anthropic_request(data: Mapping[str, object]) -> bool:
@@ -1849,10 +1849,13 @@ class ToolPermissionGuardrail(CustomGuardrail):
         call_type: CallTypes | None,
     ) -> dict[str, object] | None:  # mutable-ok: overrides CustomLogger hook whose contract is a plain dict
         checked: Final = await super().async_pre_call_deployment_hook(kwargs, call_type)
-        denial: Final = self._container_upload_denial(kwargs if checked is None else checked, call_type)
+        request: Final = kwargs if checked is None else checked
+        denial: Final = self._container_upload_denial(request, call_type)
         if denial is not None:
             verbose_proxy_logger.info("Tool Permission Guardrail: %s", denial)
-            raise _policy_violation(denial)
+            self._process_error(
+                e=_policy_violation(denial), request_data=request, event_type=GuardrailEventHooks.pre_call
+            )
         return checked
 
     @log_guardrail_information
