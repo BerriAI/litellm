@@ -17,7 +17,7 @@ from litellm.proxy.common_request_processing import (
     resolve_litellm_call_id,
 )
 from litellm.proxy.common_utils.http_parsing_utils import read_json_route_object
-from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, rendered_model_response
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_error_payload import (
     error_status_code,
     litellm_call_id_headers,
@@ -133,7 +133,7 @@ async def rerank(
             )
         )
 
-        return rendered_model_response(response, fastapi_response)
+        return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,

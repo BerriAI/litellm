@@ -1,5 +1,4 @@
 import asyncio
-import json
 import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import Final, Protocol
@@ -13,8 +12,6 @@ from openai import (
     BadRequestError,
     OpenAI,
 )
-from openai._legacy_response import LegacyAPIResponse
-from openai.types import CreateEmbeddingResponse
 from pydantic import BaseModel
 
 import litellm
@@ -97,26 +94,6 @@ def check_dynamic_azure_params(
 
 
 _check_dynamic_azure_params = check_dynamic_azure_params
-
-
-def _parsed_embedding_dict(
-    raw_response: LegacyAPIResponse[CreateEmbeddingResponse],
-) -> dict[str, object]:  # mutable-ok: convert_to_model_response_object takes a dict
-    # A JSONDecodeError has no status_code, so the router would skip cooldown, and reading status_code after the
-    # failed parse lets httpx return the connection to its pool.
-    try:
-        response: Final = raw_response.parse()
-    except json.JSONDecodeError as json_error:
-        raise AzureOpenAIError(
-            status_code=raw_response.status_code or 500,
-            message=f"Failed to parse raw Azure embedding response: {json_error}",
-        ) from json_error
-    if isinstance(response, str):
-        raise AzureOpenAIError(
-            status_code=raw_response.status_code or 500,
-            message=f"Unexpected string response from Azure: {response[:500]}",
-        )
-    return response.model_dump()
 
 
 class AzureChatCompletion(BaseAzureLLM, BaseLLM):
@@ -695,7 +672,13 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             #    we trigger httpx's internal cleanup logic. Without this:
             #    - parse() fails → JSONDecodeError bubbles up → httpx never knows response was acknowledged → connection leak
             #    This completely eliminates "Unclosed connection" warnings during high load.
-            stringified_response: Final = embedding_response_dict(raw_response) or _parsed_embedding_dict(raw_response)
+            try:
+                stringified_response: Final = embedding_response_dict(raw_response.content)
+            except (ValueError, TypeError) as parse_error:
+                raise AzureOpenAIError(
+                    status_code=raw_response.status_code or 500,
+                    message=f"Failed to parse raw Azure embedding response: {parse_error}",
+                ) from parse_error
 
             ## LOGGING
             logging_obj.post_call(
@@ -796,7 +779,13 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             ## COMPLETION CALL
             raw_response = azure_client.embeddings.with_raw_response.create(**data, timeout=timeout)
             headers = dict(raw_response.headers)
-            response: Final = embedding_response_dict(raw_response) or _parsed_embedding_dict(raw_response)
+            try:
+                response: Final = embedding_response_dict(raw_response.content)
+            except (ValueError, TypeError) as parse_error:
+                raise AzureOpenAIError(
+                    status_code=raw_response.status_code or 500,
+                    message=f"Failed to parse raw Azure embedding response: {parse_error}",
+                ) from parse_error
             ## LOGGING
             logging_obj.post_call(
                 input=input,

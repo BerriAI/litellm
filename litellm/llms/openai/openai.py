@@ -1664,7 +1664,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             )
             headers: Final = dict(raw_response.headers)
             logging_obj.model_call_details["response_headers"] = headers
-            stringified_response: Final = embedding_response_dict(raw_response) or raw_response.parse().model_dump()
+            stringified_response: Final = embedding_response_dict(raw_response.content)
             ## LOGGING
             logging_obj.post_call(
                 input=input,
@@ -1771,7 +1771,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 logging_obj=logging_obj,
             )
             headers: Final = dict(raw_response.headers)
-            sync_embedding_response: Final = embedding_response_dict(raw_response) or raw_response.parse().model_dump()
+            sync_embedding_response: Final = embedding_response_dict(raw_response.content)
 
             ## LOGGING
             logging_obj.model_call_details["response_headers"] = headers

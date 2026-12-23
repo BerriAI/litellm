@@ -15161,7 +15161,7 @@ async def moderations(
             )
         )
 
-        return rendered_model_response(response, fastapi_response)
+        return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
             user_api_key_dict=user_api_key_dict,

@@ -1,8 +1,6 @@
 from collections.abc import Mapping, Sequence
 from typing import Final, cast  # noqa: TID251  # narrows decoded JSON the isinstance checks already verified
 
-from openai._legacy_response import LegacyAPIResponse
-from openai._models import construct_type
 from openai.types import CreateEmbeddingResponse
 
 try:
@@ -14,52 +12,34 @@ _FLOAT_ONLY: Final = frozenset({float})
 _NO_VECTOR: Final[Sequence[object]] = ()
 
 
-def _items(payload: object) -> Sequence[dict[str, object]] | None:  # mutable-ok: each item's vector is swapped out
-    if not isinstance(payload, dict):
-        return None
-    items: Final = cast("Mapping[str, object]", payload).get("data")  # cast-ok: JSON objects have str keys
-    if not isinstance(items, list):
-        return None
-    if not all(isinstance(item, dict) and isinstance(item.get("embedding"), list) for item in items):  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # decoded JSON
-        return None
-    return cast("Sequence[dict[str, object]]", items)  # cast-ok: every item was checked above
-
-
-def _sdk_coerced(vector: object) -> object:
-    if isinstance(vector, list) and _FLOAT_ONLY.issuperset(map(type, vector)):  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # decoded JSON
+def _as_floats(vector: object) -> object:
+    if not isinstance(vector, list) or _FLOAT_ONLY.issuperset(map(type, vector)):  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # decoded JSON
         return vector  # pyright: ignore[reportUnknownVariableType]  # decoded JSON
-    return construct_type(type_=list[float], value=vector)
+    return [float(value) if isinstance(value, int) else value for value in vector]  # pyright: ignore[reportUnknownVariableType]  # decoded JSON
 
 
 def embedding_response_dict(
-    raw_response: LegacyAPIResponse[CreateEmbeddingResponse],
-) -> dict[str, object] | None:  # mutable-ok: callers hand it to convert_to_model_response_object, which takes a dict
+    content: bytes,
+) -> dict[str, object]:  # mutable-ok: callers hand it to convert_to_model_response_object, which takes a dict
     """
-    `raw_response.parse().model_dump()` without the SDK visiting every float, which costs about 3 microseconds each.
+    The dict the OpenAI SDK's parsed embedding response dumps to, built without the SDK visiting every float,
+    which costs about 3 microseconds each.
 
-    Returns None for any body the SDK treats differently from a JSON object of float vectors, so the caller parses it.
+    Raises JSONDecodeError when the body is not JSON and TypeError when it is not a JSON object.
     """
-    http_response: Final = raw_response.http_response
-    content_type: Final = str(http_response.headers.get("content-type", "*"))
-    if not content_type.split(";", 1)[0].strip().endswith("json"):
-        return None
-    if getattr(getattr(raw_response, "_client", None), "_strict_response_validation", False):
-        return None
-    try:
-        payload: Final[object] = _loads(http_response.content)
-    except ValueError:
-        return None
-    items: Final = _items(payload)
-    if items is None:
-        return None
-    vectors: Final = tuple(item["embedding"] for item in items)
-    for item in items:
-        item["embedding"] = _NO_VECTOR
-    parsed: Final = construct_type(type_=CreateEmbeddingResponse, value=payload)
-    if not isinstance(parsed, CreateEmbeddingResponse):
-        return None
-    dumped: Final = parsed.model_dump()
+    payload: Final[object] = _loads(content)
+    if not isinstance(payload, dict):
+        raise TypeError(f"Unexpected embedding response: {content[:500]!r}")
+    body: Final = cast("Mapping[str, object]", payload)  # cast-ok: JSON objects have str keys
+    data: Final = body.get("data")
+    items: Final = cast("Sequence[object]", data) if isinstance(data, list) else ()  # cast-ok: narrowed by isinstance
+    vectors: Final = {
+        index: cast("dict[str, object]", item).pop("embedding")  # cast-ok: JSON objects have str keys
+        for index, item in enumerate(items)
+        if isinstance(item, dict) and "embedding" in item
+    }
+    dumped: Final = CreateEmbeddingResponse.model_construct(**body).model_dump()  # pyright: ignore[reportArgumentType]  # the keys are the upstream body's, not model_construct's own parameters
     dumped_items: Final = cast("Sequence[dict[str, object]]", dumped["data"])  # cast-ok: dump of a list of models
-    for dumped_item, vector in zip(dumped_items, vectors, strict=True):
-        dumped_item["embedding"] = _sdk_coerced(vector)
+    for index, vector in vectors.items():
+        dumped_items[index]["embedding"] = _as_floats(vector)
     return dumped
