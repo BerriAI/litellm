@@ -29,7 +29,7 @@ def _fastapi_response(result: object) -> httpx.Response:
 
     from litellm.proxy.common_utils.meteorjson_response import rendered_model_response
 
-    app = FastAPI()
+    app: Final = FastAPI()
 
     @app.post("/default", response_class=MeteorJSONResponse)
     async def default(fastapi_response: Response) -> object:
@@ -41,9 +41,9 @@ def _fastapi_response(result: object) -> httpx.Response:
         fastapi_response.headers["x-litellm-model-id"] = "deployment-1"
         return rendered_model_response(result, fastapi_response)
 
-    client = TestClient(app)
-    expected = client.post("/default")
-    actual = client.post("/rendered")
+    client: Final = TestClient(app)
+    expected: Final = client.post("/default")
+    actual: Final = client.post("/rendered")
     assert actual.content == expected.content
     assert actual.status_code == expected.status_code
     assert dict(actual.headers) == dict(expected.headers)
@@ -53,7 +53,7 @@ def _fastapi_response(result: object) -> httpx.Response:
 def test_rendered_model_response_matches_what_fastapi_sends_for_an_embedding() -> None:
     from litellm.types.utils import EmbeddingResponse, Usage
 
-    response = _fastapi_response(
+    response: Final = _fastapi_response(
         EmbeddingResponse(
             model="text-embedding-3-small",
             data=[{"object": "embedding", "index": 0, "embedding": [0.25, -1.5, 3e-7, 1.0]}],
@@ -71,12 +71,12 @@ def test_rendered_model_response_matches_what_fastapi_sends_for_aliased_and_unse
     from pydantic import BaseModel, Field
 
     class Aliased(BaseModel):
-        model_config = {"populate_by_name": True}
+        model_config = {"populate_by_name": True, "frozen": True}
         relevance: float = Field(alias="relevance_score")
         created: datetime
         note: str | None = None
 
-    response = _fastapi_response(Aliased(relevance=0.5, created=datetime(2026, 1, 2, tzinfo=timezone.utc)))
+    response: Final = _fastapi_response(Aliased(relevance=0.5, created=datetime(2026, 1, 2, tzinfo=timezone.utc)))
 
     assert response.json() == {"relevance_score": 0.5, "created": "2026-01-02T00:00:00Z", "note": None}
 
@@ -86,6 +86,6 @@ def test_rendered_model_response_leaves_a_plain_dict_to_fastapi() -> None:
 
     from litellm.proxy.common_utils.meteorjson_response import rendered_model_response
 
-    result = {"results": [{"index": 0}]}
+    result: Final = {"results": [{"index": 0}]}
 
     assert rendered_model_response(result, Response()) is result

@@ -1,4 +1,5 @@
 import json
+from typing import Final
 
 import httpx
 import pytest
@@ -53,8 +54,8 @@ def _body(*embeddings: object, **extra: object) -> bytes:
     ],
 )
 def test_embedding_response_dict_equals_the_sdk_parse(content: bytes) -> None:
-    fast = embedding_response_dict(_raw_response(content))
-    sdk = _raw_response(content).parse().model_dump()
+    fast: Final = embedding_response_dict(_raw_response(content))
+    sdk: Final = _raw_response(content).parse().model_dump()
 
     assert fast == sdk
     assert [[type(value) for value in item["embedding"]] for item in fast["data"]] == [
