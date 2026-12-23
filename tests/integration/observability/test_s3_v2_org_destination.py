@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Final
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 
 import pytest
 from _s3_v2_support import BUCKET, PREFIX, s3_config, surface_reply
@@ -201,6 +201,12 @@ def _chat(rig: Rig, model: str, key: str, marker: str, *, stream: bool = False, 
     return response.status_code, response.text
 
 
+@dataclass(frozen=True, slots=True)
+class Turn:
+    response_id: str
+    row_id: str
+
+
 def _turn(
     rig: Rig,
     model: str,
@@ -210,8 +216,17 @@ def _turn(
     previous: str | None = None,
     stream: bool = False,
     **extra: JsonValue,
-) -> str:
-    """One ``/v1/responses`` turn, returned as its response id once its spend log row exists."""
+) -> Turn:
+    """One ``/v1/responses`` turn, returned once its spend log row exists."""
+
+    def rows() -> tuple[str, ...]:
+        found: Final = rig.proxy.rows(
+            'SELECT request_id FROM "LiteLLM_SpendLogs" WHERE model_group = %s AND call_type = %s ORDER BY "startTime"',
+            (model, "aresponses"),
+        )
+        return tuple(str(row["request_id"]) for row in found)
+
+    turns_before: Final = len(rows())
     response: Final = rig.proxy.request(
         "POST",
         "/v1/responses",
@@ -219,19 +234,17 @@ def _turn(
         key=key,
     )
     assert response.status_code == 200, response.text
-    _ = eventually(
-        lambda: rig.proxy.rows('SELECT request_id FROM "LiteLLM_SpendLogs" WHERE request_id = %s', (text,)),
-        bool,
-        seconds=70,
-    )
+    logged: Final = eventually(rows, lambda found: len(found) > turns_before, seconds=70)
     events: Final = tuple(line for line in response.text.splitlines() if line.startswith("data: {"))
     answer: Final = json.loads(events[-1].removeprefix("data: "))["response"] if stream else response.json()
-    return answer["id"]
+    return Turn(answer["id"], logged[-1])
 
 
-def _logs_page(rig: Rig, request_id: str, key: str | None = None) -> tuple[int, str]:
+def _logs_page(rig: Rig, row_id: str, key: str | None = None) -> tuple[int, str]:
     since: Final = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
-    response: Final = rig.proxy.request("GET", f"/spend/logs/ui/{request_id}", params={"start_date": since}, key=key)
+    response: Final = rig.proxy.request(
+        "GET", f"/spend/logs/ui/{quote(row_id, safe='')}", params={"start_date": since}, key=key
+    )
     return response.status_code, response.text
 
 
@@ -387,9 +400,9 @@ def test_a_chat_and_the_logs_page_read_the_organizations_own_bucket(rig: Rig, st
         first: Final = _turn(rig, model, key, f"{marker}-first", stream=stream)
         log: Final = rig.lands_only_in("org-history-bucket", f"{marker}-first")
         assert log.path.startswith("org-history-bucket/org-history/"), log.path
-        _ = _turn(rig, model, key, f"{marker}-second", previous=first, stream=stream)
+        _ = _turn(rig, model, key, f"{marker}-second", previous=first.response_id, stream=stream)
         assert f"{marker}-first" in rig.asked_with(f"{marker}-second")
-        status, shown = _logs_page(rig, f"{marker}-first")
+        status, shown = _logs_page(rig, first.row_id)
         assert status == 200 and f"{marker}-first" in str(json.loads(shown)["messages"]), shown
         assert json.loads(shown)["response"], shown
 
@@ -411,7 +424,7 @@ def test_a_chat_goes_on_when_its_organization_gets_a_destination(rig: Rig, loggi
         key: Final = scenario.key(organization_id=org, models=[model])
         first: Final = _turn(rig, model, key, f"{marker}-first")
         _ = rig.lands_only_in(BUCKET, f"{marker}-first")
-        second: Final = _turn(rig, model, key, f"{marker}-second", previous=first)
+        second: Final = _turn(rig, model, key, f"{marker}-second", previous=first.response_id)
         assert f"{marker}-first" in rig.asked_with(f"{marker}-second")
         saved: Final = rig.proxy.request(
             "PATCH", "/organization/update", {"organization_id": org, "metadata": {"logging": [entry]}}
@@ -424,14 +437,14 @@ def test_a_chat_goes_on_when_its_organization_gets_a_destination(rig: Rig, loggi
             return eventually(lambda: rig.sink.buckets_of(identity), bool, seconds=60)[0]
 
         _ = eventually(next_bucket, lambda bucket: bucket == "org-later-bucket", seconds=60)
-        third: Final = _turn(rig, model, key, f"{marker}-third", previous=second)
+        third: Final = _turn(rig, model, key, f"{marker}-third", previous=second.response_id)
         _ = rig.lands_only_in("org-later-bucket", f"{marker}-third")
-        _ = _turn(rig, model, key, f"{marker}-fourth", previous=third)
+        _ = _turn(rig, model, key, f"{marker}-fourth", previous=third.response_id)
         asked: Final = rig.asked_with(f"{marker}-fourth")
         assert all(f"{marker}-{turn}" in asked for turn in ("first", "second", "third")), asked
-        for turn in ("first", "third"):
-            status, shown = _logs_page(rig, f"{marker}-{turn}")
-            assert status == 200 and f"{marker}-{turn}" in shown, shown
+        for turn, text in ((first, f"{marker}-first"), (third, f"{marker}-third")):
+            status, shown = _logs_page(rig, turn.row_id)
+            assert status == 200 and text in str(json.loads(shown)["messages"]), shown
 
 
 def test_a_stored_log_is_read_for_its_own_organization_whoever_asks(rig: Rig) -> None:
@@ -449,17 +462,20 @@ def test_a_stored_log_is_read_for_its_own_organization_whoever_asks(rig: Rig) ->
         first: Final = _turn(rig, model, key, f"{marker}-first")
         path: Final = rig.lands_only_in("org-owner-bucket", f"{marker}-first").path
         refused: Final = rig.proxy.request(
-            "POST", "/v1/responses", {"model": model, "input": marker, "previous_response_id": first}, key=outsider
+            "POST",
+            "/v1/responses",
+            {"model": model, "input": marker, "previous_response_id": first.response_id},
+            key=outsider,
         )
         assert refused.status_code == 403, refused.text
-        assert _logs_page(rig, f"{marker}-first", outsider)[0] == 403
+        assert _logs_page(rig, first.row_id, outsider)[0] == 403
         assert path not in rig.sink.reads
         _ = _turn(
             rig,
             model,
             None,
             f"{marker}-second",
-            previous=first,
+            previous=first.response_id,
             organization_id=other,
             litellm_trusted_callback_vars={"s3_bucket_name": "org-other-bucket"},
             metadata={"user_api_key_org_id": other, "logging": [_s3_entry("org-other-bucket")]},
