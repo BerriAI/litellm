@@ -17934,6 +17934,25 @@ def _matches_model_info_filters(
     return wildcard_only is not True or "*" in str(model.get("model_name") or "")
 
 
+def _listing_reads_enriched_fields(team_id: str | None, sort_by: str | None) -> bool:
+    return bool(team_id is not None and team_id.strip()) or sort_by == "costs"
+
+
+def _with_page_enriched(
+    rows: Sequence[dict[str, object]],  # mutable-ok: enrichment and the response own these rows
+    unenriched_rows: Sequence[object],
+    page: int,
+    size: int,
+    enriched: Callable[[dict[str, object]], dict[str, object]],  # mutable-ok: as above
+) -> Iterable[dict[str, object]]:  # mutable-ok: as above
+    page_start: Final = (page - 1) * size
+    unenriched_ids: Final = frozenset(map(id, unenriched_rows))
+    return (
+        enriched(row) if page_start <= index < page_start + size and id(row) in unenriched_ids else row
+        for index, row in enumerate(rows)
+    )
+
+
 def _paginate_models_response(
     all_models: Sequence[Mapping[str, object]],
     page: int,
@@ -18434,12 +18453,14 @@ async def model_info_v2(
 
     # Fill in model info based on config.yaml and litellm model_prices_and_context_window.json
     # This must happen before teamId filtering so that direct_access and access_via_team_ids are populated
-    for i, _model in enumerate(all_models):
-        all_models[i] = _enrich_model_info_with_litellm_data(
-            model=_model,
-            debug=debug if debug is not None else False,
-            llm_router=llm_router,
-        )
+    enriched: Final = partial(
+        _enrich_model_info_with_litellm_data, debug=debug if debug is not None else False, llm_router=llm_router
+    )
+    # Enrichment only adds cost-map and discovered fields, which nothing below reads except the
+    # teamId filter and the costs sort, so every other request enriches just the page it returns.
+    unenriched_rows: Final = () if _listing_reads_enriched_fields(teamId, sortBy) else tuple(all_models)
+    if not unenriched_rows:
+        all_models[:] = map(enriched, all_models)
 
     # Apply teamId filter if provided
     if teamId is not None and teamId.strip():
@@ -18496,7 +18517,10 @@ async def model_info_v2(
     search_total_count = len(all_models)
 
     # Translate `model_name` to the public name for team-scoped rows.
-    all_models = [_translate_model_name_for_response(m) for m in all_models]
+    all_models = [
+        _translate_model_name_for_response(m)
+        for m in _with_page_enriched(all_models, unenriched_rows, page, size, enriched)
+    ]
 
     if use_stored_params is True and isinstance(modelId, str):
         return _paginate_models_response(
