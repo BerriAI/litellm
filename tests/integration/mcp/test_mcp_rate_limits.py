@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import queue
@@ -838,3 +839,60 @@ def test_sampling_blocked_by_a_guardrail_gives_back_its_reserved_tokens(
     assert "Content blocked" in blocked.text, blocked.text
     assert not any(prompt.encode() in request.body for request in guarded_rig.upstream.drain()), blocked.text
     until_asserted(lambda: _chat_fits_the_limit(guarded_rig, key), seconds=20)
+
+
+REMAINING_REQUESTS_GAUGE: Final = "litellm_remaining_api_key_requests_for_model"
+REMAINING_TOKENS_GAUGE: Final = "litellm_remaining_api_key_tokens_for_model"
+KEY_RPM: Final = 40
+KEY_TPM: Final = 1_000_000
+
+
+@pytest.fixture(scope="module")
+def metered_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
+    with _sampling_rig(
+        tmp_path_factory.mktemp("sampling-gauge"),
+        "mcp-sampling-remaining-gauge",
+        settings={"callbacks": ["prometheus"]},
+    ) as rig:
+        yield rig
+
+
+@pytest.fixture
+def metered_scenario(metered_rig: SamplingRig) -> Iterator[Scenario]:
+    with metered_rig.gateway.scenario() as owned:
+        yield owned
+
+
+def _remaining(rig: SamplingRig, key: str) -> dict[str, float]:
+    scrape: Final = rig.gateway.request("GET", "/metrics/")
+    assert scrape.status_code == 200, scrape.text
+    hashed: Final = hashlib.sha256(key.encode()).hexdigest()
+    return {
+        line.partition("{")[0]: float(line.rpartition(" ")[2])
+        for line in scrape.text.splitlines()
+        if line.startswith((REMAINING_REQUESTS_GAUGE + "{", REMAINING_TOKENS_GAUGE + "{"))
+        and f'hashed_api_key="{hashed}"' in line
+        and f'model="{SAMPLING_MODEL}"' in line
+    }
+
+
+def test_sampling_inside_a_tool_call_keeps_the_keys_remaining_gauges(
+    metered_rig: SamplingRig, metered_scenario: Scenario
+) -> None:
+    key: Final = metered_rig.key(
+        metered_scenario,
+        max_parallel_requests=5,
+        metadata={"model_rpm_limit": {SAMPLING_MODEL: KEY_RPM}, "model_tpm_limit": {SAMPLING_MODEL: KEY_TPM}},
+    )
+    assert metered_rig.chat(key).status_code == 200
+    after_chat: Final = eventually(lambda: _remaining(metered_rig, key), lambda gauges: len(gauges) == 2, seconds=30)
+    assert after_chat[REMAINING_REQUESTS_GAUGE] == KEY_RPM - 1, after_chat
+    assert after_chat[REMAINING_TOKENS_GAUGE] < KEY_TPM, after_chat
+
+    sampled: Final = metered_rig.sample(key, "count me")
+    assert _sampled(sampled), sampled.text
+    after_sampling: Final = eventually(
+        lambda: _remaining(metered_rig, key), lambda gauges: gauges != after_chat, seconds=30
+    )
+    assert after_sampling[REMAINING_REQUESTS_GAUGE] == KEY_RPM - 2, after_sampling
+    assert after_sampling[REMAINING_TOKENS_GAUGE] < after_chat[REMAINING_TOKENS_GAUGE], after_sampling
