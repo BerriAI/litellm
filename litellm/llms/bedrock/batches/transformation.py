@@ -116,17 +116,18 @@ def titan_embedding_usage_from_batch_output(model_output: Mapping[str, object]) 
     )
 
 
-def _is_non_negative_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+def _as_non_negative_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
 
 
 def llama_usage_from_batch_output(model_output: Mapping[str, object]) -> Usage | None:
     """Meta Llama native batch lines report top-level prompt_token_count and generation_token_count."""
-    prompt_tokens: Final = model_output.get("prompt_token_count")
-    completion_tokens: Final = model_output.get("generation_token_count")
-    if not (_is_non_negative_int(prompt_tokens) and _is_non_negative_int(completion_tokens)):
+    prompt_tokens: Final = _as_non_negative_int(model_output.get("prompt_token_count"))
+    completion_tokens: Final = _as_non_negative_int(model_output.get("generation_token_count"))
+    if prompt_tokens is None or completion_tokens is None:
         return None
-    assert isinstance(prompt_tokens, int) and isinstance(completion_tokens, int)
     return Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
