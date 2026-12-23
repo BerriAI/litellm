@@ -832,6 +832,15 @@ export default function KeyInfoView({
                 lifetimeNeedsBackfill={needsLifetimeSpendBackfill(currentKeyData.spend, currentKeyData.total_spend)}
                 onOpenActivity={() => setActiveTab("activity")}
                 onUnblock={canBlockKey ? () => setIsBlockModalOpen(true) : undefined}
+                onAdjustBudget={
+                  canModifyKey
+                    ? () => {
+                        setActiveTab("settings");
+                        setIsEditing(true);
+                      }
+                    : undefined
+                }
+                onResetSpend={canResetSpend ? () => setIsResetSpendModalOpen(true) : undefined}
                 nowMs={nowMs}
               />
             </TabsContent>

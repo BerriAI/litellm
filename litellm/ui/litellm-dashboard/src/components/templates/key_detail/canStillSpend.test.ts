@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { AppliedBudget } from "@/components/shared/appliedBudgets";
 
-import { canStillSpend, usedUpBudget } from "./canStillSpend";
+import { canStillSpend, nearLimitBudget, usedUpBudget } from "./canStillSpend";
 
 const budget = (overrides: Partial<AppliedBudget>): AppliedBudget => ({
   scope: "Key",
@@ -83,5 +83,59 @@ describe("usedUpBudget", () => {
 
   it("ignores budgets that do not report spend", () => {
     expect(usedUpBudget([budget({ scope: "User", spend: null })], false)).toBeNull();
+  });
+});
+
+describe("nearLimitBudget", () => {
+  it("returns null when every budget is below 85% used", () => {
+    const key = budget({ scope: "Key", maxBudget: 1000, spend: 840 });
+    expect(nearLimitBudget([key], false)).toBeNull();
+  });
+
+  it("returns the tightest budget at or above 85% and below 100%", () => {
+    const key = budget({ scope: "Key", maxBudget: 1500, spend: 1420.5 });
+    const teamLimit: Partial<AppliedBudget> = { scope: "Team", name: "Platform", maxBudget: 5000, spend: 4300 };
+    const team = budget(teamLimit);
+
+    const result = nearLimitBudget([key, team], false);
+
+    expect(result).toMatchObject({ budget: key, remaining: 79.5, throttles: false });
+    expect(result?.percent).toBeCloseTo(94.7, 1);
+  });
+
+  it("returns null when any blocking budget is already used up", () => {
+    const key = budget({ scope: "Key", maxBudget: 1500, spend: 1420.5 });
+    const teamLimit: Partial<AppliedBudget> = { scope: "Team", name: "Platform", maxBudget: 1500, spend: 1542.8 };
+    const team = budget(teamLimit);
+
+    expect(nearLimitBudget([key, team], false)).toBeNull();
+  });
+
+  it("returns null when a tighter non-near-limit budget limits remaining headroom", () => {
+    const key = budget({ scope: "Key", maxBudget: 10, spend: 5 });
+    const teamLimit: Partial<AppliedBudget> = { scope: "Team", name: "Platform", maxBudget: 1000, spend: 900 };
+    const team = budget(teamLimit);
+
+    expect(nearLimitBudget([key, team], false)).toBeNull();
+  });
+
+  it("warns on a parent budget when it is the tightest budget and at or above 85%", () => {
+    const key = budget({ scope: "Key", maxBudget: 500, spend: 100 });
+    const teamLimit: Partial<AppliedBudget> = { scope: "Team", name: "Platform", maxBudget: 1000, spend: 900 };
+    const team = budget(teamLimit);
+    const expected = {
+      budget: team,
+      remaining: 100,
+      percent: 90,
+      throttles: false,
+    };
+
+    expect(nearLimitBudget([key, team], false)).toMatchObject(expected);
+  });
+
+  it("marks a near-limit key budget as throttling when the key throttles on budget", () => {
+    const key = budget({ scope: "Key", maxBudget: 100, spend: 90 });
+
+    expect(nearLimitBudget([key], true)).toMatchObject({ budget: key, throttles: true });
   });
 });

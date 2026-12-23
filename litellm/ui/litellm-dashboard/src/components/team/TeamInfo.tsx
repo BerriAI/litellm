@@ -70,6 +70,7 @@ import {
   type TeamAdminSettingsChanges,
 } from "./teamAdminEditAccess";
 import TeamAdminSettingsForm from "./TeamAdminSettingsForm";
+import { TeamBudgetAlert, TeamBudgetStatusCard } from "./TeamBudgetStatusCard";
 import { copyToClipboard as utilCopyToClipboard } from "../../utils/dataUtils";
 import AccessGroupSelector from "../common_components/AccessGroupSelector";
 import BudgetDurationDropdown, { NEVER_RESETS_BUDGET_DURATION } from "../common_components/budget_duration_dropdown";
@@ -162,7 +163,6 @@ import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memb
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
-import { BudgetPeriodTooltip } from "@/components/shared/BudgetPeriodTooltip";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 
 const UI_MANAGED_METADATA_KEYS: ReadonlySet<string> = new Set([
@@ -1753,214 +1753,204 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       </TooltipProvider>
     );
 
+  const isTeamAdminWithBudgetEdit =
+    teamEditAccess.kind === "team_admin" && teamEditAccess.editableFields.has("max_budget");
+  const canAdjustTeamBudget =
+    canEditAsProxyAdmin || teamEditAccess.kind === "unrestricted" || isTeamAdminWithBudgetEdit;
+  const openBudgetSettings = () => {
+    handleTabChange(TEAM_INFO_TAB_KEYS.SETTINGS);
+    openSettingsEditor(info.litellm_model_table?.model_aliases ?? {});
+  };
+
   const tabItems = [
     {
       key: TEAM_INFO_TAB_KEYS.OVERVIEW,
       label: t(TEAM_INFO_TAB_LABELS[TEAM_INFO_TAB_KEYS.OVERVIEW]),
       children: (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-          <Card className="block p-6">
-            <p>
-              {t("teams.teamInfo.overview.budgetStatus")}
-              <BudgetPeriodTooltip
-                spend={info.spend}
-                maxBudget={info.max_budget}
-                budgetDuration={info.budget_duration}
-                budgetResetAt={info.budget_reset_at}
-              />
-            </p>
-            <div className="mt-2">
-              <h3 className="text-lg font-medium">${formatNumberWithCommas(info.spend, 2)}</h3>
-              <p>
-                {t("teams.teamInfo.overview.budgetOf", {
-                  budget:
-                    info.max_budget === null
-                      ? t("teams.teamInfo.overview.unlimitedBudget")
-                      : `$${formatNumberWithCommas(info.max_budget, 2)}`,
-                })}
-              </p>
-              {info.budget_duration && (
-                <p className="text-muted-foreground">
-                  {t("teams.teamInfo.overview.reset")}
-                  {info.budget_duration}
-                </p>
-              )}
-              <br />
-              {info.team_member_budget_table && (
-                <p className="text-muted-foreground">
-                  {t("teams.teamInfo.overview.teamMemberBudget", {
-                    amount: formatNumberWithCommas(info.team_member_budget_table.max_budget, 2),
-                  })}
-                </p>
-              )}
-            </div>
-          </Card>
-
-          <Card className="block p-6">
-            <p>{t("teams.teamInfo.overview.rateLimitsTitle")}</p>
-            <div className="mt-2">
-              <p>
-                {t("teams.teamInfo.rateLimits.tpm")}
-                {info.tpm_limit ?? t("teams.teamInfo.rateLimits.unlimited")}
-              </p>
-              <p>
-                {t("teams.teamInfo.rateLimits.rpm")}
-                {info.rpm_limit ?? t("teams.teamInfo.rateLimits.unlimited")}
-              </p>
-              <p>
-                {t("teams.teamInfo.rateLimits.tpd")}
-                {info.tpd_limit ?? t("teams.teamInfo.rateLimits.unlimited")}
-              </p>
-              {info.max_parallel_requests && (
-                <p>
-                  {t("teams.teamInfo.overview.maxParallelRequests")}
-                  {info.max_parallel_requests}
-                </p>
-              )}
-              {(() => {
-                const modelTpm = (info.metadata?.model_tpm_limit ?? {}) as Record<string, number>;
-                const modelRpm = (info.metadata?.model_rpm_limit ?? {}) as Record<string, number>;
-                const models = Array.from(new Set([...Object.keys(modelTpm), ...Object.keys(modelRpm)]));
-                if (models.length === 0) return null;
-                return (
-                  <div className="mt-3">
-                    <p className="text-muted-foreground">{t("teams.teamInfo.rateLimits.perModelTitle")}</p>
-                    {models.map((m) => (
-                      <p key={m} className="text-xs">
-                        {t("teams.teamInfo.rateLimits.perModelLine", {
-                          model: m,
-                          tpm: modelTpm[m] ?? "—",
-                          rpm: modelRpm[m] ?? "—",
-                        })}
-                      </p>
-                    ))}
-                  </div>
-                );
-              })()}
-              <p>
-                {t("teams.teamInfo.rateLimits.estimatedOutputTokens")}
-                {info.metadata?.default_estimated_output_tokens ?? t("teams.teamInfo.rateLimits.default")}
-              </p>
-              <p>
-                {t("teams.teamInfo.rateLimits.estimatedOutputTokensPerModel")}{" "}
-                {info.metadata?.default_estimated_output_tokens_per_model
-                  ? JSON.stringify(info.metadata.default_estimated_output_tokens_per_model)
-                  : t("teams.teamInfo.rateLimits.default")}
-              </p>
-            </div>
-          </Card>
-
-          <Card className="block p-6">
-            <p>{t("teams.teamInfo.overview.requestSettingsTitle")}</p>
-            <div className="mt-2">
-              <p>
-                {t("teams.teamInfo.overview.requireTraceId")}
-                {info.metadata?.require_trace_id === true
-                  ? t("teams.teamInfo.overview.enabled")
-                  : t("teams.teamInfo.overview.disabled")}
-              </p>
-            </div>
-          </Card>
-
-          <Card className="block p-6">
-            <p>{t("teams.teamInfo.overview.modelsTitle")}</p>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {computeTeamModelBadges(info.models, info.access_group_models || [], info.access_group_details).map(
-                (badge, index) => (
-                  <SimpleTooltip key={`${badge.kind}-${badge.label}-${index}`} content={badge.tooltip}>
-                    <span>
-                      <StatusBadge
-                        tone={TEAM_MODEL_BADGE_TONES[badge.kind]}
-                        label={badge.label}
-                        href={teamModelBadgeHref(badge, accessGroupNames)}
-                      />
-                    </span>
-                  </SimpleTooltip>
-                ),
-              )}
-            </div>
-          </Card>
-
-          <Card className="block p-6">
-            <p className="font-semibold text-foreground">{t("teams.teamInfo.overview.virtualKeysTitle")}</p>
-            <div className="mt-2">
-              <p>
-                {t("teams.teamInfo.overview.userKeys")}
-                {teamData.keys.filter((key) => key.user_id).length}
-              </p>
-              <p>
-                {t("teams.teamInfo.overview.serviceAccountKeys")}
-                {teamData.keys.filter((key) => !key.user_id).length}
-              </p>
-              <p className="text-muted-foreground">
-                {t("teams.teamInfo.overview.totalKeys")}
-                {teamData.keys.length}
-              </p>
-            </div>
-          </Card>
-
-          <ObjectPermissionsView
-            objectPermission={info.object_permission}
-            inheritedMcpServers={inheritedMcpServers}
-            inheritedAgents={inheritedAgents}
-            inheritedSkills={inheritedSkills}
-            inheritedVectorStores={inheritedVectorStores}
-            unresolvedAccessGroupIds={info.unresolved_access_group_ids}
-            variant="card"
-            accessToken={accessToken}
+        <div className="flex flex-col gap-4">
+          <TeamBudgetAlert
+            spend={info.spend}
+            maxBudget={info.max_budget}
+            budgetDuration={info.budget_duration}
+            budgetResetAt={info.budget_reset_at}
+            canAdjustBudget={canAdjustTeamBudget}
+            onAdjustBudget={openBudgetSettings}
           />
-
-          <Card className="block p-6">
-            <GuardrailSettingsView
-              globalGuardrailNames={globalGuardrailNames}
-              teamGuardrails={Array.isArray(info.metadata?.guardrails) ? info.metadata.guardrails : []}
-              optedOutGlobalGuardrails={
-                Array.isArray(info.metadata?.opted_out_global_guardrails)
-                  ? info.metadata.opted_out_global_guardrails
-                  : []
-              }
-              killSwitchOn={initialKillSwitchOn}
-              variant="inline"
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            <TeamBudgetStatusCard
+              spend={info.spend}
+              maxBudget={info.max_budget}
+              budgetDuration={info.budget_duration}
+              budgetResetAt={info.budget_reset_at}
+              teamMemberMaxBudget={info.team_member_budget_table?.max_budget}
             />
-          </Card>
 
-          <Card className="block p-6">
-            <p className="font-semibold text-foreground mb-3">{t("teams.teamInfo.overview.policiesTitle")}</p>
-            {teamPolicies.length > 0 ? (
-              <div className="space-y-4">
-                {teamPolicies.map((policy, index) => (
-                  <div key={index} className="space-y-2">
-                    <div className="flex items-center gap-2">
-                      <Badge variant="secondary">{policy}</Badge>
-                      {loadingPolicies && (
-                        <p className="text-xs text-muted-foreground">
-                          {t("teams.teamInfo.overview.loadingGuardrails")}
+            <Card className="block p-6">
+              <p>{t("teams.teamInfo.overview.rateLimitsTitle")}</p>
+              <div className="mt-2">
+                <p>
+                  {t("teams.teamInfo.rateLimits.tpm")}
+                  {info.tpm_limit ?? t("teams.teamInfo.rateLimits.unlimited")}
+                </p>
+                <p>
+                  {t("teams.teamInfo.rateLimits.rpm")}
+                  {info.rpm_limit ?? t("teams.teamInfo.rateLimits.unlimited")}
+                </p>
+                <p>
+                  {t("teams.teamInfo.rateLimits.tpd")}
+                  {info.tpd_limit ?? t("teams.teamInfo.rateLimits.unlimited")}
+                </p>
+                {info.max_parallel_requests && (
+                  <p>
+                    {t("teams.teamInfo.overview.maxParallelRequests")}
+                    {info.max_parallel_requests}
+                  </p>
+                )}
+                {(() => {
+                  const modelTpm = (info.metadata?.model_tpm_limit ?? {}) as Record<string, number>;
+                  const modelRpm = (info.metadata?.model_rpm_limit ?? {}) as Record<string, number>;
+                  const models = Array.from(new Set([...Object.keys(modelTpm), ...Object.keys(modelRpm)]));
+                  if (models.length === 0) return null;
+                  return (
+                    <div className="mt-3">
+                      <p className="text-muted-foreground">{t("teams.teamInfo.rateLimits.perModelTitle")}</p>
+                      {models.map((m) => (
+                        <p key={m} className="text-xs">
+                          {t("teams.teamInfo.rateLimits.perModelLine", {
+                            model: m,
+                            tpm: modelTpm[m] ?? "—",
+                            rpm: modelRpm[m] ?? "—",
+                          })}
                         </p>
+                      ))}
+                    </div>
+                  );
+                })()}
+                <p>
+                  {t("teams.teamInfo.rateLimits.estimatedOutputTokens")}
+                  {info.metadata?.default_estimated_output_tokens ?? t("teams.teamInfo.rateLimits.default")}
+                </p>
+                <p>
+                  {t("teams.teamInfo.rateLimits.estimatedOutputTokensPerModel")}{" "}
+                  {info.metadata?.default_estimated_output_tokens_per_model
+                    ? JSON.stringify(info.metadata.default_estimated_output_tokens_per_model)
+                    : t("teams.teamInfo.rateLimits.default")}
+                </p>
+              </div>
+            </Card>
+
+            <Card className="block p-6">
+              <p>{t("teams.teamInfo.overview.requestSettingsTitle")}</p>
+              <div className="mt-2">
+                <p>
+                  {t("teams.teamInfo.overview.requireTraceId")}
+                  {info.metadata?.require_trace_id === true
+                    ? t("teams.teamInfo.overview.enabled")
+                    : t("teams.teamInfo.overview.disabled")}
+                </p>
+              </div>
+            </Card>
+
+            <Card className="block p-6">
+              <p>{t("teams.teamInfo.overview.modelsTitle")}</p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {computeTeamModelBadges(info.models, info.access_group_models || [], info.access_group_details).map(
+                  (badge, index) => (
+                    <SimpleTooltip key={`${badge.kind}-${badge.label}-${index}`} content={badge.tooltip}>
+                      <span>
+                        <StatusBadge
+                          tone={TEAM_MODEL_BADGE_TONES[badge.kind]}
+                          label={badge.label}
+                          href={teamModelBadgeHref(badge, accessGroupNames)}
+                        />
+                      </span>
+                    </SimpleTooltip>
+                  ),
+                )}
+              </div>
+            </Card>
+
+            <Card className="block p-6">
+              <p className="font-semibold text-foreground">{t("teams.teamInfo.overview.virtualKeysTitle")}</p>
+              <div className="mt-2">
+                <p>
+                  {t("teams.teamInfo.overview.userKeys")}
+                  {teamData.keys.filter((key) => key.user_id).length}
+                </p>
+                <p>
+                  {t("teams.teamInfo.overview.serviceAccountKeys")}
+                  {teamData.keys.filter((key) => !key.user_id).length}
+                </p>
+                <p className="text-muted-foreground">
+                  {t("teams.teamInfo.overview.totalKeys")}
+                  {teamData.keys.length}
+                </p>
+              </div>
+            </Card>
+
+            <ObjectPermissionsView
+              objectPermission={info.object_permission}
+              inheritedMcpServers={inheritedMcpServers}
+              inheritedAgents={inheritedAgents}
+              inheritedSkills={inheritedSkills}
+              inheritedVectorStores={inheritedVectorStores}
+              unresolvedAccessGroupIds={info.unresolved_access_group_ids}
+              variant="card"
+              accessToken={accessToken}
+            />
+
+            <Card className="block p-6">
+              <GuardrailSettingsView
+                globalGuardrailNames={globalGuardrailNames}
+                teamGuardrails={Array.isArray(info.metadata?.guardrails) ? info.metadata.guardrails : []}
+                optedOutGlobalGuardrails={
+                  Array.isArray(info.metadata?.opted_out_global_guardrails)
+                    ? info.metadata.opted_out_global_guardrails
+                    : []
+                }
+                killSwitchOn={initialKillSwitchOn}
+                variant="inline"
+              />
+            </Card>
+
+            <Card className="block p-6">
+              <p className="font-semibold text-foreground mb-3">{t("teams.teamInfo.overview.policiesTitle")}</p>
+              {teamPolicies.length > 0 ? (
+                <div className="space-y-4">
+                  {teamPolicies.map((policy, index) => (
+                    <div key={index} className="space-y-2">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="secondary">{policy}</Badge>
+                        {loadingPolicies && (
+                          <p className="text-xs text-muted-foreground">
+                            {t("teams.teamInfo.overview.loadingGuardrails")}
+                          </p>
+                        )}
+                      </div>
+                      {!loadingPolicies && policyGuardrails[policy] && policyGuardrails[policy].length > 0 && (
+                        <div className="ml-4 pl-3 border-l-2 border-border">
+                          <p className="text-xs text-muted-foreground mb-1">
+                            {t("teams.teamInfo.overview.resolvedGuardrails")}
+                          </p>
+                          <div className="flex flex-wrap gap-1">
+                            {policyGuardrails[policy].map((guardrail: string, gIndex: number) => (
+                              <Badge key={gIndex} variant="secondary">
+                                {guardrail}
+                              </Badge>
+                            ))}
+                          </div>
+                        </div>
                       )}
                     </div>
-                    {!loadingPolicies && policyGuardrails[policy] && policyGuardrails[policy].length > 0 && (
-                      <div className="ml-4 pl-3 border-l-2 border-border">
-                        <p className="text-xs text-muted-foreground mb-1">
-                          {t("teams.teamInfo.overview.resolvedGuardrails")}
-                        </p>
-                        <div className="flex flex-wrap gap-1">
-                          {policyGuardrails[policy].map((guardrail: string, gIndex: number) => (
-                            <Badge key={gIndex} variant="secondary">
-                              {guardrail}
-                            </Badge>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="text-muted-foreground">{t("teams.teamInfo.overview.noPolicies")}</p>
-            )}
-          </Card>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-muted-foreground">{t("teams.teamInfo.overview.noPolicies")}</p>
+              )}
+            </Card>
 
-          <LoggingSettingsView loggingConfigs={info.metadata?.logging || []} variant="card" />
+            <LoggingSettingsView loggingConfigs={info.metadata?.logging || []} variant="card" />
+          </div>
         </div>
       ),
     },

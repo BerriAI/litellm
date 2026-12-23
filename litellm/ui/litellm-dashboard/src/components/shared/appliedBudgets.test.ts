@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import type { InheritedBudgetGate } from "./InheritedBudgetHint";
-import { appliedBudgets, budgetUsagePercent, closestToLimit, type AppliedBudget } from "./appliedBudgets";
+import {
+  appliedBudgets,
+  budgetUsagePercent,
+  closestToLimit,
+  hasParentSpendBelowKeySpend,
+  type AppliedBudget,
+} from "./appliedBudgets";
 
 const teamGate: InheritedBudgetGate = {
   scope: "Team",
@@ -68,5 +74,25 @@ describe("closestToLimit", () => {
   it("highlights nothing when only one budget applies or no spend is known", () => {
     expect(closestToLimit([budget({ spend: 99 })])).toBeNull();
     expect(closestToLimit([budget({ spend: null }), budget({ scope: "User", spend: null })])).toBeNull();
+  });
+});
+
+describe("hasParentSpendBelowKeySpend", () => {
+  it("returns true when a parent Team or Organization spend is below the key spend", () => {
+    const budgets = [
+      budget({ scope: "Key", maxBudget: 1500, spend: 1420.5 }),
+      budget({ scope: "Team", maxBudget: 5000, spend: 12.51 }),
+      budget({ scope: "Organization", maxBudget: 50000, spend: 0 }),
+    ];
+    expect(hasParentSpendBelowKeySpend(1420.5, budgets)).toBe(true);
+  });
+
+  it("returns false when parent spend is at least the key spend or unreported", () => {
+    const budgets = [
+      budget({ scope: "Key", maxBudget: 1500, spend: 100 }),
+      budget({ scope: "Team", maxBudget: 5000, spend: 250 }),
+      budget({ scope: "Organization", maxBudget: 50000, spend: null }),
+    ];
+    expect(hasParentSpendBelowKeySpend(100, budgets)).toBe(false);
   });
 });
