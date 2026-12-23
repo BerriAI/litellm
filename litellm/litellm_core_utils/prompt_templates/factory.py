@@ -65,6 +65,7 @@ from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
     ChatCompletionAssistantToolCall,
+    ChatCompletionAudioObject,
     ChatCompletionFileObject,
     ChatCompletionFileObjectFile,
     ChatCompletionFunctionMessage,
@@ -3832,7 +3833,19 @@ def _content_in_written_order(
     )
 
 
-def _converse_content_in_written_order(message: Mapping[str, object]) -> list[object] | None:
+_AssistantContentPart: TypeAlias = (
+    ChatCompletionTextObject
+    | ChatCompletionThinkingBlock
+    | ChatCompletionRedactedThinkingBlock
+    | ChatCompletionImageObject
+    | ChatCompletionAudioObject
+    | ChatCompletionFileObject
+)
+
+
+def _converse_content_in_written_order(
+    message: Mapping[str, object],
+) -> list[_AssistantContentPart] | None:  # mutable-ok: the Converse builders only walk list content
     """
     The assistant content with each thinking block where the model wrote it,
     or ``None`` when the message does not say where its thinking blocks go.
@@ -3842,14 +3855,19 @@ def _converse_content_in_written_order(message: Mapping[str, object]) -> list[ob
     if written is not None:
         return list(written)
     content: Final = message.get("content")
-    if isinstance(content, list) and any(_as_thinking_block(item) is not None for item in content):
-        return list(
-            _with_missing_thinking_blocks(
-                cast("list[object]", content),  # cast-ok: isinstance above
-                thinking_blocks if isinstance(thinking_blocks, (list, tuple)) else (),
-            )
-        )
-    return None
+    if not isinstance(content, list):
+        return None
+    parts: Final = cast("list[object]", content)  # cast-ok: isinstance above
+    if not any(_as_thinking_block(item) is not None for item in parts):
+        return None
+    missing: Final = (
+        cast("Sequence[object]", thinking_blocks)  # cast-ok: isinstance on this line's condition
+        if isinstance(thinking_blocks, (list, tuple))
+        else ()
+    )
+    return cast(  # cast-ok: the message's own content parts and thinking blocks
+        "list[_AssistantContentPart]", list(_with_missing_thinking_blocks(parts, missing))
+    )
 
 
 _STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index", "text_offset"})
@@ -6050,7 +6068,8 @@ def _sort_bedrock_assistant_content_blocks(
 
     A thinking block is signed over the text written before it, so with
     ``thinking_in_written_order`` a ``reasoningContent`` block keeps its place
-    among the text blocks.
+    among the text blocks. Only a target that takes signed thinking back
+    gets this order.
     """
 
     def _sort_key(block: BedrockContentBlock) -> int:
@@ -6659,11 +6678,16 @@ class BedrockConverseMessagesProcessor:
                     message=messages[msg_i],
                     assistant_continue_message=assistant_continue_message,
                 )
-                _written_content = _converse_content_in_written_order(assistant_message_block)
+                _written_content = (
+                    None if drop_signed_thinking else _converse_content_in_written_order(assistant_message_block)
+                )
                 _thinking_in_written_order = (
                     _thinking_in_written_order
                     or _written_content is not None
-                    or _thinking_follows_earlier_text(assistant_content, assistant_message_block)
+                    or (
+                        not drop_signed_thinking
+                        and _thinking_follows_earlier_text(assistant_content, assistant_message_block)
+                    )
                 )
                 _assistant_content = (
                     assistant_message_block.get("content", None) if _written_content is None else _written_content
@@ -7176,11 +7200,16 @@ def _bedrock_converse_messages_pt(
                 message=messages[msg_i],
                 assistant_continue_message=assistant_continue_message,
             )
-            _written_content = _converse_content_in_written_order(assistant_message_block)
+            _written_content = (
+                None if drop_signed_thinking else _converse_content_in_written_order(assistant_message_block)
+            )
             _thinking_in_written_order = (
                 _thinking_in_written_order
                 or _written_content is not None
-                or _thinking_follows_earlier_text(assistant_content, assistant_message_block)
+                or (
+                    not drop_signed_thinking
+                    and _thinking_follows_earlier_text(assistant_content, assistant_message_block)
+                )
             )
             _assistant_content = (
                 assistant_message_block.get("content", None) if _written_content is None else _written_content

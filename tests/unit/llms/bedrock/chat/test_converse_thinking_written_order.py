@@ -27,7 +27,9 @@ def _thinking(text: str, signature: str, **extra: int) -> dict:
     return {"type": "thinking", "thinking": text, "signature": signature, **extra}
 
 
-def _assistant_content(assistant_message: dict, use_async: bool, earlier_text: str | None = None) -> list:
+def _assistant_content(
+    assistant_message: dict, use_async: bool, earlier_text: str | None = None, model: str = MODEL
+) -> list:
     messages = [
         {"role": "user", "content": "hi"},
         *([{"role": "assistant", "content": earlier_text}] if earlier_text else []),
@@ -36,10 +38,10 @@ def _assistant_content(assistant_message: dict, use_async: bool, earlier_text: s
     ]
     if use_async:
         converted = asyncio.run(
-            BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, "bedrock_converse")
+            BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, model, "bedrock_converse")
         )
     else:
-        converted = _bedrock_converse_messages_pt(messages, MODEL, "bedrock_converse")
+        converted = _bedrock_converse_messages_pt(messages, model, "bedrock_converse")
     return [block for block in converted[1]["content"] if "toolUse" not in block]
 
 
@@ -93,6 +95,16 @@ def test_request_keeps_thinking_after_the_text_of_an_earlier_assistant_message(u
         {"content": "Answer", "thinking_blocks": [_thinking("t1", "s1")]}, use_async, earlier_text="Plan"
     )
     assert content == [{"text": "Plan"}, _reasoning("t1", "s1"), {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_to_a_model_without_signed_thinking_still_sends_thinking_first(use_async: bool):
+    content = _assistant_content(
+        {"content": "PlanAnswer", "thinking_blocks": [{"type": "thinking", "thinking": "t1", "text_offset": 4}]},
+        use_async,
+        model="us.amazon.nova-pro-v1:0",
+    )
+    assert content == [{"text": "t1"}, {"text": "PlanAnswer"}]
 
 
 def test_response_marks_thinking_written_after_text():
