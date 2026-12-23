@@ -1609,15 +1609,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             return None
 
         budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
-        display: Final = thinking.get("display")
-        keeps_display: Final = display in ("summarized", "omitted") or (
-            display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
-        )
-        supported_display: Final = {"display": display} if keeps_display else {}
-        carried_keys: Final = carried_thinking_keys(
-            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
-        )
-        optional_params["thinking"] = {**carried_keys, "type": "adaptive", **supported_display}
+        optional_params["thinking"] = adaptive_thinking_from_legacy(thinking, custom_llm_provider, drop_params)
         if isinstance(budget_tokens, DroppedThinkingBudget):
             return budget_tokens
         effort: Final = AnthropicModelInfo._legacy_budget_to_effort(
@@ -1631,16 +1623,21 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
+    def adaptive_only_effort_from_legacy_budget(thinking: Mapping[object, object], drop_params: bool) -> str | None:
+        budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
+        if isinstance(budget_tokens, DroppedThinkingBudget):
+            return None
+        return _effort_for_budget(budget_tokens, takes_xhigh=True)
+
+    @staticmethod
     def _legacy_budget_to_effort(model: str, budget_tokens: int, custom_llm_provider: str) -> str:
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET and (
-            AnthropicModelInfo._supports_model_capability(model, "supports_xhigh_reasoning_effort", custom_llm_provider)
-        ):
-            return "xhigh"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
-            return "high"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
-            return "medium"
-        return "low"
+        return _effort_for_budget(
+            budget_tokens,
+            takes_xhigh=budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET
+            and AnthropicModelInfo._supports_model_capability(
+                model, "supports_xhigh_reasoning_effort", custom_llm_provider
+            ),
+        )
 
     def is_effort_used(
         self,
@@ -2620,6 +2617,32 @@ def carried_thinking_keys(
         for key, value in thinking.items()
         if key not in rebuilt_keys and (key in _ADAPTIVE_THINKING_KEYS or not drops_unknown_keys)
     }
+
+
+def adaptive_thinking_from_legacy(
+    thinking: Mapping[object, object], custom_llm_provider: str, drop_params: bool
+) -> Mapping[object, object]:
+    display: Final = thinking.get("display")
+    keeps_display: Final = display in ("summarized", "omitted") or (
+        display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
+    )
+    return {
+        **carried_thinking_keys(
+            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
+        ),
+        "type": "adaptive",
+        **({"display": display} if keeps_display else {}),
+    }
+
+
+def _effort_for_budget(budget_tokens: int, *, takes_xhigh: bool) -> str:
+    if takes_xhigh and budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET:
+        return "xhigh"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
+        return "high"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
+        return "medium"
+    return "low"
 
 
 def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:
