@@ -185,6 +185,85 @@ def stream_attempt() -> Iterator[StreamAttempt]:
     core.retire()
 
 
+@pytest.mark.parametrize(
+    "recover",
+    [
+        lambda attempt, cut: asyncio.run(attempt.fallback(cut)),
+        lambda attempt, cut: asyncio.run(attempt.retry(cut)),
+        lambda attempt, cut: attempt.fallback_sync(cut),
+    ],
+    ids=["fallback", "retry", "sync_fallback"],
+)
+def test_the_next_attempt_starts_without_the_first_token_the_cut_stream_sent(
+    recover: Callable[[StreamAttempt, BaseException], object],
+) -> None:
+    request_start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=request_start,
+        litellm_call_id="cut-stream",
+        function_id="f",
+    )
+    logging_obj.update_completion_start_time(request_start)
+
+    class _NextAttempt:
+        async def recover_stream(
+            self,
+            recovery: str,
+            op: str,
+            request: Mapping[str, object],
+            origin: Mapping[str, object],
+            failure: BaseException,
+            *,
+            caller_key_origin: str | None = None,
+        ) -> object:
+            return logging_obj.completion_start_time
+
+        def recover_stream_sync(
+            self,
+            recovery: str,
+            op: str,
+            request: Mapping[str, object],
+            origin: Mapping[str, object],
+            failure: BaseException,
+            *,
+            caller_key_origin: str | None = None,
+        ) -> object:
+            return logging_obj.completion_start_time
+
+        async def retry_stream(
+            self,
+            op: str,
+            request: Mapping[str, object],
+            origin: Mapping[str, object],
+            failure: BaseException,
+            *,
+            caller_key_origin: str | None = None,
+        ) -> object:
+            return logging_obj.completion_start_time
+
+    attempt: Final = StreamAttempt(
+        core=cast("RustCore", _NextAttempt()),
+        op="acompletion",
+        request={"model": "stream-primary"},
+        kwargs={"litellm_logging_obj": logging_obj},
+        group="stream-primary",
+        order=None,
+        depth=0,
+        level=0,
+        deployment_id="dep-primary",
+        attempted_retries=0,
+    )
+    cut: Final = litellm.APIConnectionError(
+        message="upstream reset after role chunk", model="gpt-4o-mini", llm_provider="openai"
+    )
+
+    assert recover(attempt, cut) is None
+
+
 def test_generic_sync_iterator_owns_its_pod_lease(stream_attempt: StreamAttempt) -> None:
     store: Final = RouterPodSessionStore()
     pods: Final = ("first", "second")
