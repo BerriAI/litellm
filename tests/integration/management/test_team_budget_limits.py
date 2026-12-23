@@ -569,3 +569,40 @@ async def test_overlapping_updates_cannot_overallocate_org_guaranteed_tpm(db, re
     assert [response.status_code for response in responses] == [200, 400], [response.text for response in responses]
     assert "greater than organization TPM limit=1000" in responses[1].text
     assert stored == {first_team: 690, second_team: 300}, f"stored {stored} against the org's 1000"
+
+
+async def test_move_that_loses_the_org_throughput_adds_no_members(
+    db: ManagementDatabase, resources: ScratchResources, actors: ActorSet
+) -> None:
+    """Two moves of 600 TPM into an org that guarantees 1000. Both pass the first check, the second one
+    is refused at its write, so only the first team's member may join the org."""
+    headers: Final = {"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"}
+    org_id: Final = await create_scratch_org(db, resources.prefix, tpm_limit=1000, models=["allowed-model"])
+    winner: Final = await create_scratch_user(db, resources.prefix, suffix="winner")
+    loser: Final = await create_scratch_user(db, resources.prefix, suffix="loser")
+    models: Final = ["no-default-models"]
+    first_team: Final = await create_scratch_team(db, resources.tag("a"), models=models, member_user_ids=[winner])
+    second_team: Final = await create_scratch_team(db, resources.tag("b"), models=models, member_user_ids=[loser])
+
+    def move(team_id: str) -> "asyncio.Task[Any]":
+        body: Final = {
+            "team_id": team_id,
+            "organization_id": org_id,
+            "tpm_limit": 600,
+            "metadata": {"tpm_limit_type": "guaranteed_throughput"},
+        }
+        return asyncio.create_task(asyncio.to_thread(db.gateway.request, "POST", "/team/update", body, headers=headers))
+
+    async with db.db.tx(timeout=timedelta(seconds=60)) as held:
+        (holder,) = await held.query_raw(
+            'SELECT pg_backend_pid() AS pid FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR UPDATE', first_team
+        )
+        first: Final = move(first_team)
+        await _until_queued_behind(db, holder["pid"], 1)
+        second: Final = move(second_team)
+        await _until_queued_behind(db, holder["pid"], 2, or_done=second)
+
+    responses: Final = await asyncio.gather(first, second)
+    assert [response.status_code for response in responses] == [200, 400], [response.text for response in responses]
+    memberships: Final = await db.db.litellm_organizationmembership.find_many(where={"organization_id": org_id})
+    assert [m.user_id for m in memberships] == [winner]

@@ -3305,12 +3305,6 @@ async def update_team(
 
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
         team_update_data: Final[Mapping[str, object]] = updated_kv
-        if destination_org is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
-            await _auto_add_team_members_to_organization(
-                team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
-                organization=destination_org,
-                prisma_client=prisma_client,
-            )
         team_row: Final = await _write_team_update(
             prisma_client,
             data.team_id,
@@ -3337,6 +3331,12 @@ async def update_team(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+        if destination_org is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            await _auto_add_team_members_to_organization(
+                team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
+                organization=destination_org,
+                prisma_client=prisma_client,
+            )
         if existing_team.team_alias and existing_team.team_alias != team_row.team_alias:
             await evict_and_broadcast(
                 cache_keys=(AuthObject.team_alias(existing_team.team_alias).key,),
