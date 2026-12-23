@@ -82,7 +82,11 @@ from litellm.utils import (
 
 from ...types.llms.openai import *
 from ..base import BaseLLM
-from .chat.gpt_reasoning_transformation import OpenAIGPT5Config, is_chat_latest_name
+from .chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    is_chat_latest_name,
+    refuses_tool_choice_without_the_flag,
+)
 from .chat.gpt_transformation import (
     OpenAIGPTConfig,
     OpenAIUnknownModelConfig,
@@ -253,10 +257,13 @@ class OpenAIConfig(BaseConfig):
         Returns:
             list: List of supported openai parameters
         """
+        return list(self.supported_openai_params(model, gpt_5_refuses_tool_choice=refuses_tool_choice_without_the_flag))
+
+    def supported_openai_params(self, model: str, gpt_5_refuses_tool_choice: Callable[[str], bool]) -> Sequence[str]:
         if openaiOSeriesConfig.is_model_o_series_model(model=model):
             return openaiOSeriesConfig.get_supported_openai_params(model=model)
         elif self._routes_to_gpt_5_config(model):
-            return openAIGPT5Config.get_supported_openai_params(model=model)
+            return openAIGPT5Config.supported_openai_params(model, refuses_tool_choice=gpt_5_refuses_tool_choice)
         elif litellm.openAIGPTAudioConfig.is_model_gpt_audio_model(model=model):
             return litellm.openAIGPTAudioConfig.get_supported_openai_params(model=model)
         else:

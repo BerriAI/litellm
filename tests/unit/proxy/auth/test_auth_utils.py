@@ -16,6 +16,7 @@ import pytest
 from fastapi import HTTPException, Request
 
 import litellm
+from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.proxy._types import (
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -28,6 +29,7 @@ from litellm.proxy.auth.auth_utils import (
     is_authentication_failure,
     refusals_fail_authentication,
     _allow_model_level_clientside_configurable_parameters,
+    _check_valid_ip,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
     check_complete_credentials,
@@ -49,8 +51,10 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route_template,
     enforce_team_s3_bucket_allowlist,
     is_request_body_safe,
+    normalize_request_route,
     pre_db_read_auth_checks,
 )
+from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import populate_request_with_path_params, read_request_body
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import ProxyLogging
@@ -99,6 +103,55 @@ def test_key_ip_allowlist_enforces_the_resolved_address(
         with pytest.raises(HTTPException) as denial:
             enforce_key_ip_allowlist(allowlist, request, use_xff)
         assert denial.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "allowlist,peer,forwarded,use_xff,permitted",
+    [
+        (["192.0.2.7"], "192.0.2.7", None, False, True),
+        (["192.0.2.7"], "::ffff:192.0.2.7", None, False, True),
+        (["::ffff:192.0.2.7"], "192.0.2.7", None, False, True),
+        (["192.0.2.7"], "::ffff:192.0.2.8", None, False, False),
+        (["192.0.2.0/24"], "192.0.2.255", None, False, True),
+        (["192.0.2.0/24"], "::ffff:192.0.2.7", None, False, True),
+        (["192.0.2.0/24"], "192.0.3.0", None, False, False),
+        (["2001:db8::/32"], "2001:db8::7", None, False, True),
+        (["2001:db8::/32"], "2001:db9::7", None, False, False),
+        (["2001:db8::7"], "2001:0db8:0:0:0:0:0:7", None, False, True),
+        (["::/0"], "::ffff:192.0.2.7", None, False, False),
+        (["not-an-address", "192.0.2.0/24"], "192.0.2.7", None, False, True),
+        (["not-an-address", "192.0.2.0/33"], "192.0.2.7", None, False, False),
+        ([3221225991], "192.0.2.7", None, False, False),
+        (["192.0.2.0/255.255.255.0"], "192.0.2.7", None, False, False),
+        (["192.0.2.7/0.0.0.0"], "198.51.100.1", None, False, False),
+        (["192.0.2.0/0.0.0.255"], "192.0.2.7", None, False, False),
+        (["fe80::1%3"], "fe80::1%3", None, False, True),
+        (["fe80::1%3"], "fe80::1%4", None, False, False),
+        (["fe80::1%3"], "fe80::1", None, False, False),
+        (["fe80::/10"], "fe80::1%3", None, False, False),
+        (["192.0.2.7"], "198.51.100.1", "::ffff:192.0.2.7%3", True, False),
+        (["192.0.2.0/24"], "198.51.100.1", "::ffff:192.0.2.7%3", True, False),
+        (["192.0.2.0/24"], "198.51.100.1", "192.0.2.7", True, True),
+        (["192.0.2.0/24"], "192.0.2.7", "198.51.100.1", True, False),
+        (["192.0.2.0/24"], "192.0.2.7", "192.0.2.7, 192.0.2.8", True, False),
+        (["192.0.2.7, 192.0.2.8"], "198.51.100.1", "192.0.2.7, 192.0.2.8", True, True),
+        (["0.0.0.0/0"], "192.0.2.7", "", True, False),
+        (["0.0.0.0/0"], None, None, False, False),
+        ([], "192.0.2.7", None, False, False),
+    ],
+)
+def test_general_allowed_ips_matches_addresses_and_ranges(
+    allowlist: list[object], peer: str | None, forwarded: str | None, use_xff: bool, permitted: bool
+) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "client": (peer, 8000) if peer is not None else None,
+            "headers": [(b"x-forwarded-for", forwarded.encode())] if forwarded is not None else [],
+        }
+    )
+
+    assert _check_valid_ip(allowlist, request, use_xff)[0] is permitted
 
 
 @pytest.mark.parametrize(
@@ -1796,6 +1849,9 @@ _URL_SELECTED_MODEL_ROUTES: Final = (
     ("/v1beta/models/premium-model:generateContent", "premium-model"),
     ("/models/premium-model:generateContent", "premium-model"),
     ("/v1beta/models/premium-model:streamGenerateContent", "premium-model"),
+    ("/v1/models/premium-model:generateContent", "premium-model"),
+    ("/v1/models/provider/premium-model:streamGenerateContent", "provider/premium-model"),
+    ("/v1/models/premium-model:7b:countTokens", "premium-model:7b"),
     ("/models/provider/premium-model:7b:streamGenerateContent", "provider/premium-model:7b"),
     ("/v1beta/models/premium-model:countTokens", "premium-model"),
     ("/v1beta/models/premium-model:7b:countTokens", "premium-model:7b"),
@@ -1828,11 +1884,42 @@ def test_get_model_from_request_checks_the_url_model_on_routes_served_from_the_u
     assert get_model_from_request(request_data=request_data, route=route) == url_model
 
 
+@pytest.mark.parametrize("route", ["/v1/models/llama3:8b", "/openai/v1/models/ft:gpt-4o-mini:my-org::abc123"])
+def test_get_model_from_request_reads_no_model_from_an_openai_model_info_route_with_a_colon_id(route: str) -> None:
+    assert get_model_from_request(request_data={}, route=route) is None
+
+
+@pytest.mark.usefixtures("no_inference_model_override")
+@pytest.mark.parametrize("route", ["/v1/models/:generateContent", "/v1beta/models/:generateContent"])
+def test_get_model_from_request_checks_the_body_model_when_the_url_model_is_empty(route: str) -> None:
+    assert get_model_from_request(request_data={"model": "premium-model"}, route=route) == "premium-model"
+
+
+@pytest.mark.parametrize("action", ["generateContent", "streamGenerateContent"])
+def test_v1_gemini_request_route_is_tracked_and_guarded_like_v1beta(action: str) -> None:
+    v1_route: Final = normalize_request_route(f"/v1/models/gemini-text:{action}")
+    v1beta_route: Final = normalize_request_route(f"/v1beta/models/gemini-text:{action}")
+
+    assert RouteChecks.is_llm_api_route(v1_route) is True
+    assert get_call_types_for_route(v1_route) is not None
+    assert get_call_types_for_route(v1_route) == get_call_types_for_route(v1beta_route)
+
+
+def test_v1_count_tokens_request_route_is_an_llm_api_route() -> None:
+    assert RouteChecks.is_llm_api_route(normalize_request_route("/v1/models/gemini-text:countTokens")) is True
+
+
+@pytest.mark.parametrize("route", ["/v1/models/gpt-4o", "/v1/models/llama3:8b"])
+def test_openai_model_info_request_route_still_collapses_the_model_id(route: str) -> None:
+    assert normalize_request_route(route) == "/v1/models/{model}"
+
+
 @pytest.mark.parametrize(
     "route, url_model",
     [
         ("/v1beta/models/premium-model:countTokens", "premium-model"),
         ("/models/premium-model:7b:countTokens", "premium-model:7b"),
+        ("/v1/models/premium-model:7b:countTokens", "premium-model:7b"),
     ],
 )
 def test_get_model_from_request_checks_count_tokens_on_the_url_model_over_proxy_wide_models(
@@ -6332,6 +6419,7 @@ class TestIsRequestBodySafeBlocksVertexTargetOverrides:
         [
             "/openai/deployments/gemini-pinned/chat/completions",
             "/v1beta/models/gemini-pinned:generateContent",
+            "/v1/models/gemini-pinned:generateContent",
         ],
     )
     def test_model_named_in_the_route_needs_the_opt_in_too(self, route: str) -> None:

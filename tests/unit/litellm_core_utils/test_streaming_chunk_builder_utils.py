@@ -1859,6 +1859,26 @@ def test_get_combined_tool_content_keeps_the_last_name_when_an_upstream_reuses_a
     assert [tool_call.custom.name for tool_call in combined[2:]] == ["get_local_time"] * 2
 
 
+def test_get_combined_tool_content_drops_the_caller_when_an_upstream_reuses_an_index_for_another_call() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {
+                "index": 0,
+                "id": "toolu_01Paris",
+                "function": {"name": "get_weather", "arguments": ""},
+                "caller": {"type": "code_execution_20250825", "tool_id": "srvtoolu_01Code"},
+            },
+            {"index": 0, "id": "toolu_02Rome", "function": {"name": "get_local_time", "arguments": "{}"}},
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, getattr(tool_call, "caller", None)) for tool_call in combined] == [("toolu_02Rome", None)]
+
+
 def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the_id_without_a_name() -> None:
     processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [
@@ -2200,6 +2220,131 @@ def test_anthropic_stream_usage_takes_cache_counts_from_last_event_that_reports_
         - response.usage.cache_creation_input_tokens
         == 2
     )
+
+
+def test_anthropic_stream_keeps_what_a_programmatic_tool_call_replay_needs() -> None:
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    caller: Final = {"type": "code_execution_20250825", "tool_id": "srvtoolu_01Code"}
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "server_tool_use",
+                "id": "srvtoolu_01Code",
+                "name": "code_execution",
+                "input": {},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"code": "get_weather(\'Paris\')"}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_01Paris",
+                "name": "get_weather",
+                "input": {},
+                "caller": caller,
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"city": "Paris"}'},
+        },
+        {"type": "content_block_stop", "index": 1},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "container": {"id": "container_01"}},
+            "usage": {"output_tokens": 20},
+        },
+        {"type": "message_stop"},
+    )
+
+    response: Final = stream_chunk_builder(
+        chunks=[iterator.chunk_parser(event) for event in events],
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+    )
+
+    message: Final = response.choices[0].message
+    assert [tool_call.to_dict() for tool_call in message.tool_calls] == [
+        {
+            "id": "toolu_01Paris",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+            "caller": caller,
+        }
+    ]
+    assert [call["id"] for call in message.provider_specific_fields["server_tool_calls"]] == ["srvtoolu_01Code"]
+    assert message.provider_specific_fields["container"]["id"] == "container_01"
+
+
+def test_anthropic_stream_rebuilds_a_direct_tool_call_without_a_caller() -> None:
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        },
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_01Paris",
+                "name": "get_weather",
+                "input": {},
+                "caller": {"type": "direct"},
+            },
+        },
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"city": "Paris"}'},
+        },
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 20}},
+        {"type": "message_stop"},
+    )
+
+    response: Final = stream_chunk_builder(
+        chunks=[iterator.chunk_parser(event) for event in events],
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+    )
+
+    assert [tool_call.to_dict() for tool_call in response.choices[0].message.tool_calls] == [
+        {
+            "id": "toolu_01Paris",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+        }
+    ]
 
 
 _ZERO_USAGE_TEXT_CHUNKS: Final = (

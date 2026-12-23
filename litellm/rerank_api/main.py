@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
 from litellm.llms.bedrock.rerank.handler import BedrockRerankHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
+from litellm.llms.sagemaker.rerank.handler import SagemakerRerankHandler
 from litellm.llms.together_ai.rerank.handler import TogetherAIRerank
 from litellm.llms.watsonx.common_utils import IBMWatsonXMixin
 from litellm.rerank_api.rerank_utils import get_optional_rerank_params
@@ -127,6 +128,7 @@ def _request_snapshot_safe_to_log(value: object) -> object:
 # Initialize any necessary instances or variables here
 together_rerank: Final = TogetherAIRerank()
 bedrock_rerank: Final = BedrockRerankHandler()
+sagemaker_rerank: Final = SagemakerRerankHandler()
 base_llm_http_handler = BaseLLMHTTPHandler()
 #################################################
 
@@ -508,6 +510,21 @@ def rerank(
                 api_base=api_base,
                 extra_headers=merged_headers,
                 logging_obj=litellm_logging_obj,
+                client=client,
+            )
+        elif _custom_llm_provider == litellm.LlmProviders.SAGEMAKER:
+            return sagemaker_rerank.rerank(
+                model=model,
+                optional_rerank_params=optional_rerank_params,
+                optional_params=optional_params.model_dump(exclude_unset=True),
+                logging_obj=litellm_logging_obj,
+                _is_async=_is_async,
+                timeout=optional_params.timeout,
+                api_base=dynamic_api_base or optional_params.api_base,
+                extra_headers={
+                    **(headers or litellm.headers or {}),
+                    **unpackable_mapping(kwargs.get("extra_headers") or {}),
+                },
                 client=client,
             )
         elif _custom_llm_provider == litellm.LlmProviders.HOSTED_VLLM:

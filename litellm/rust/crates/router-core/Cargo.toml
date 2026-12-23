@@ -13,6 +13,7 @@ litellm-cache.workspace = true
 litellm-core-utils.workspace = true
 litellm-llms-types.workspace = true
 litellm-router-types.workspace = true
+litellm-standard-logging.workspace = true
 jiff = { version = "0.2.37", default-features = false, features = ["std", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 parking_lot.workspace = true
 rand.workspace = true

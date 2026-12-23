@@ -99,6 +99,7 @@ class FallbackSkipReason(str, enum.Enum):
     NOT_AUTHORIZED = "not_authorized"
     OVER_BUDGET = "over_budget"
     RATE_LIMITED = "rate_limited"
+    MODE_INCOMPATIBLE = "mode_incompatible"
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,7 +640,9 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
     timeout: float | str | httpx.Timeout | SDKTimeout | None = None  # if str, pass in as os.environ/
     # read timeout of a live stream, a faked stream takes the longer of this and timeout. If str, pass in as os.environ/
     stream_timeout: float | str | None = None
-    # time to first model output on async streams, excluding lifecycle and keepalive frames
+    # time to first model output, not counting lifecycle or keepalive frames. Router streams from completion,
+    # acompletion, atext_completion, anthropic_messages, aanthropic_messages and non-background aresponses honor it.
+    # Sync text_completion, sync responses, background aresponses and every other call ignore it
     stream_ttft_timeout: float | str | None = None
     keepalive_timeout: (
         Annotated[
@@ -1130,7 +1133,9 @@ class ModelGroupInfo(LiteLLMBaseModel):
     input_cost_per_pixel: float | None = None
     mode: (
         str
-        | Literal["chat", "embedding", "completion", "image_generation", "audio_transcription", "rerank", "moderations"]
+        | Literal[
+            "chat", "embedding", "completion", "image_generation", "audio_transcription", "rerank", "moderations", "ocr"
+        ]
         | None
     ) = Field(default="chat")
     tpm: int | None = None

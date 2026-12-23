@@ -424,7 +424,9 @@ class McpHandlerState:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AgenticLoopState:
-    headroom_context: "HeadroomRequestContext | None" = field(default=None, metadata=wire("_headroom_request_context"))
+    headroom_context: "tuple[HeadroomRequestContext, ...] | None" = field(
+        default=None, metadata=wire("_headroom_request_context")
+    )
     depth: int | None = field(default=None, metadata=wire("_agentic_loop_depth"))
     fingerprints: Sequence[str] | None = field(default=None, metadata=wire("_agentic_loop_fingerprints"))
     api_surface: Literal["chat_completions", "responses"] | None = field(

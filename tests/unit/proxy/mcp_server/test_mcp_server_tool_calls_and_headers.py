@@ -9303,6 +9303,23 @@ async def test_get_allowed_mcp_servers_from_mcp_server_names_known_alias_returns
 
 
 @pytest.mark.asyncio
+async def test_get_allowed_mcp_servers_from_mcp_server_names_exact_server_id_beats_case_variant_name():
+    from litellm.proxy.mcp_server.operations import _get_allowed_mcp_servers_from_mcp_server_names
+
+    allowed: Final = [
+        _make_mcp_server_for_scope_filter("id-s9", "Sh9"),
+        _make_mcp_server_for_scope_filter("sh9", "sh10x"),
+    ]
+
+    result: Final = await _get_allowed_mcp_servers_from_mcp_server_names(
+        mcp_servers=["sh9"],
+        allowed_mcp_servers=allowed,
+    )
+
+    assert [s.server_id for s in result] == ["sh9"]
+
+
+@pytest.mark.asyncio
 async def test_get_allowed_mcp_servers_from_mcp_server_names_mixed_known_and_unknown():
     """
     Mixed scope (one valid + one unknown) returns only the resolved server,
@@ -12899,3 +12916,20 @@ def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> Non
         connection,
     )
     assert cleared is not None and cleared.mcp_passthrough_team_id is None
+
+
+def test_a_tool_call_record_carries_the_id_of_the_server_that_owns_the_tool() -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = operations.global_mcp_server_manager
+    for server_id, name in (("id-1", "local"), ("id-2", "other")):
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id, name=name, transport=MCPTransport.http, url="http://upstream"
+        )
+        manager.tool_name_to_mcp_server_name_mapping[f"{name}-echo"] = name
+
+    record: Final = operations._get_standard_logging_mcp_tool_call(name="echo", arguments={}, server_name="other")
+
+    assert record["mcp_server_id"] == "id-2"
