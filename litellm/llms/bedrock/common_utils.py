@@ -2060,8 +2060,12 @@ def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | Non
     return _is_claude(_converse_target_model(model, base_model))
 
 
+def bedrock_converse_target_unidentified(model: str, base_model: str | None) -> bool:
+    return base_model is None and "." not in get_bedrock_base_model(model)
+
+
 def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None) -> bool:
-    if base_model is None and "." not in get_bedrock_base_model(model):
+    if bedrock_converse_target_unidentified(model, base_model):
         return False
     return not _is_claude_behind_any_region_prefix(_converse_target_model(model, base_model))
 

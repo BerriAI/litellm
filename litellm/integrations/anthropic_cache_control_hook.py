@@ -1686,6 +1686,7 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         tools: list[AllToolParamValues] | None = None,
         enable_prompt_caching: bool | None = None,
         request_kwargs: object = None,
+        model_infos: Iterable[Mapping[str, object] | None] = (),
     ) -> list[AllMessageValues]:
         """Return the messages auto prompt caching will send, default breakpoints included.
 
@@ -1711,8 +1712,10 @@ class AnthropicCacheControlHook(CustomPromptManagement):
                         system=AnthropicCacheControlHook._request_system(request_kwargs),
                         cache_control=AnthropicCacheControlHook._request_value(request_kwargs, "cache_control"),
                         request_kwargs=request_kwargs,
+                        model_info=model_info,
                     )
-                    for model in models
+                    for model, model_info in itertools.zip_longest(models, model_infos)
+                    if model is not None
                 )
                 if candidate
             ),

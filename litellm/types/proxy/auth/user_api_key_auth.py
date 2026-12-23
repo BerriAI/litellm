@@ -211,6 +211,18 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         values: Final = _BILLING_FIELDS_ADAPTER.validate_python(origin.model_dump(include=set(fields)))
         return self.model_copy(update=values)
 
+    _role_permissions: frozenset[str] = PrivateAttr(default=frozenset())
+
+    @property
+    def role_permissions(self) -> frozenset[str]:
+        """What the caller's roles grant on this request's endpoint. Never serialized."""
+        return self._role_permissions
+
+    def with_role_permissions(self, granted: frozenset[str]) -> "UserAPIKeyAuth":
+        permitted: Final = self.model_copy()
+        permitted._role_permissions = granted
+        return permitted
+
     _customer_model_scopes: tuple[tuple[str, ...], ...] = PrivateAttr(default=())
 
     @property
