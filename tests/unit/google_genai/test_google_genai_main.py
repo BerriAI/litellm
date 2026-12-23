@@ -335,23 +335,30 @@ class _FailureAttributionRecorder(CustomLogger):
 async def test_native_request_refused_for_its_response_schema_size_logs_its_provider_and_model_but_no_unmapped_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
-
     recorder: Final = _FailureAttributionRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
-    note_bytes: Final = 1_000_000
-    note_count: Final = DEFS_MAX_INLINED_BYTES // note_bytes + 1
-    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(note_count)}
     response_schema: Final = {
         "type": "object",
-        "properties": notes,
-        "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+        "properties": {"root": {"$ref": "#/$defs/Level0"}},
+        "$defs": {
+            **{
+                f"Level{index}": {
+                    "type": "object",
+                    "properties": {
+                        "left": {"$ref": f"#/$defs/Level{index + 1}"},
+                        "right": {"$ref": f"#/$defs/Level{index + 1}"},
+                    },
+                }
+                for index in range(30)
+            },
+            "Level30": {"type": "string"},
+        },
     }
 
     with pytest.raises(litellm.ContextWindowExceededError, match="the response schema"):
         _ = await litellm.agenerate_content(
             model="gemini/gemini-3.8-flash",
-            contents=[{"role": "user", "parts": [{"text": "Describe the notes"}]}],
+            contents=[{"role": "user", "parts": [{"text": "Describe the tree"}]}],
             config={"responseMimeType": "application/json", "responseSchema": response_schema, "notAGoogleField": 1},
             api_key="test-key",
         )

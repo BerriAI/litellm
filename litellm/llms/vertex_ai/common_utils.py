@@ -30,6 +30,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     DEFS_MAX_INLINED_BYTES,
     DefsInliningBudgetExceededError,
     defs_expand_past,
+    estimate_json_structure_bytes,
+    estimate_sent_json_bytes,
     inlined_defs_bytes_at_least,
     unpack_defs,
 )
@@ -945,7 +947,7 @@ def _defs_past_limit_error(what_goes_past: str) -> DefsInliningBudgetExceededErr
 
 
 def raise_if_defs_expand_past_the_limit(json_schema: Mapping[str, object], schema_name: str) -> None:
-    if defs_expand_past(json_schema, DEFS_MAX_INLINED_BYTES):
+    if defs_expand_past(json_schema, DEFS_MAX_INLINED_BYTES, estimate_bytes=estimate_json_structure_bytes):
         raise _defs_past_limit_error(f"Expanding the $ref definitions of {schema_name} takes it")
 
 
@@ -963,6 +965,7 @@ def _defs_bytes_inlined_at_least(parameters: Mapping[str, JsonValue]) -> int:
         {key: value for key, value in parameters.items() if key != "$defs"},
         defs if isinstance(defs, dict) else {},
         DEFS_MAX_INLINED_BYTES + 1,
+        estimate_bytes=estimate_sent_json_bytes,
     )
 
 
@@ -978,7 +981,7 @@ def raise_if_tools_inline_defs_past_the_limit(tools: Iterable[JsonValue]) -> Non
     inlined_bytes: Final = tuple(_defs_bytes_inlined_at_least(parameters) for _, parameters in named_parameters)
     past_the_limit: Final = next(
         (
-            (name, total > own_bytes)
+            (name, own_bytes <= DEFS_MAX_INLINED_BYTES)
             for (name, _), own_bytes, total in zip(named_parameters, inlined_bytes, accumulate(inlined_bytes))
             if total > DEFS_MAX_INLINED_BYTES
         ),
@@ -1384,6 +1387,7 @@ def build_vertex_schema_within(
             parameters,
             defs if isinstance(defs, dict) else {},
             max_inlined_bytes=merge_budget.inlined_defs_bytes_left,
+            estimate_bytes=estimate_sent_json_bytes,
         )
     except DefsInliningBudgetExceededError as error:
         raise _defs_past_shared_limit_error(

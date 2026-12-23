@@ -799,6 +799,52 @@ def test_a_union_root_tool_whose_defs_double_at_every_level_gets_a_context_windo
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_union_root_tool_whose_shared_def_is_long_text_is_sent_with_defs_kept_past_the_byte_limit(
+    config: VertexGeminiConfig,
+) -> None:
+    padded: Final = {
+        "anyOf": [{"$ref": "#/$defs/Holder"}, {"type": "null"}],
+        "$defs": {
+            "Holder": {
+                "type": "object",
+                "properties": {f"field{index}": {"$ref": "#/$defs/Padded"} for index in range(1100)},
+            },
+            "Padded": {"type": "string", "description": " " * 9_500},
+        },
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("padded", deepcopy(padded))]},
+        optional_params={},
+        model="gemini-2.5-flash",
+        drop_params=False,
+    )
+
+    assert mapped["tools"][0]["function_declarations"][0]["parametersJsonSchema"] == padded
+
+
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_inlining_past_the_limit_on_its_own_is_named_alone_after_a_small_tool(
+    config: VertexGeminiConfig,
+) -> None:
+    with pytest.raises(litellm.ContextWindowExceededError) as raised:
+        config.map_openai_params(
+            non_default_params={
+                "tools": [
+                    _function_tool("small", _schema_inlining_past(_NOTE_BYTES)),
+                    _function_tool("big", _schema_inlining_past(DEFS_MAX_INLINED_BYTES)),
+                ]
+            },
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )
+
+    assert "tool 'big' takes" in raised.value.message
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     ("config", "provider"), [(GoogleAIStudioGeminiConfig(), "gemini"), (VertexGeminiConfig(), "vertex_ai")]
 )

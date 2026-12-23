@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_litellm_internal_message_fields,
     strip_litellm_response_only_fields,
     defs_expand_past,
+    estimate_sent_json_bytes,
     system_messages_first,
     unpack_defs,
 )
@@ -1599,7 +1600,8 @@ def test_unpack_defs_accepts_a_schema_whose_copies_come_to_exactly_the_budget() 
     }
 
 
-def test_unpack_defs_counts_numbers_by_the_bytes_they_take_in_json() -> None:
+@pytest.mark.parametrize("keep_ref_siblings", [False, True])
+def test_unpack_defs_counts_numbers_as_sent_only_for_a_caller_that_asks(keep_ref_siblings: bool) -> None:
     schema: Final = {
         "type": "object",
         "properties": {f"field{index}": {"$ref": "#/$defs/Code"} for index in range(10)},
@@ -1610,7 +1612,15 @@ def test_unpack_defs_counts_numbers_by_the_bytes_they_take_in_json() -> None:
     )
     unpacked: Final = copy.deepcopy(schema)
 
-    unpack_defs(unpacked, {}, max_inlined_bytes=3 * expanded_bytes)
+    with pytest.raises(ValueError, match="byte budget"):
+        unpack_defs(copy.deepcopy(schema), {}, max_inlined_bytes=3 * expanded_bytes, keep_ref_siblings=keep_ref_siblings)
+    unpack_defs(
+        unpacked,
+        {},
+        max_inlined_bytes=3 * expanded_bytes,
+        keep_ref_siblings=keep_ref_siblings,
+        estimate_bytes=estimate_sent_json_bytes,
+    )
 
     assert unpacked["properties"]["field9"] == {"type": "integer", "enum": list(range(100, 200))}
 

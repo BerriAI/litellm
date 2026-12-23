@@ -8,7 +8,6 @@ from respx import MockRouter
 
 import litellm
 from litellm.google_genai import agenerate_content_stream
-from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.vertex_ai.common_utils import GEMINI_MAX_ENUM_BYTES
 
@@ -336,13 +335,23 @@ def test_normalize_response_schema_drops_integer_enums_past_the_enum_budget(
 
 @pytest.mark.parametrize("model", ["gemini-1.5-flash", "gemini-2.5-flash"])
 def test_normalize_response_schema_answers_a_context_window_error_when_defs_inline_past_the_budget(model: str) -> None:
-    note_bytes: Final = 1_000_000
-    notes: Final = {f"note_{index}": {"$ref": "#/$defs/Note"} for index in range(DEFS_MAX_INLINED_BYTES // note_bytes + 1)}
     config_dict: Final = {
         "responseSchema": {
             "type": "object",
-            "properties": notes,
-            "$defs": {"Note": {"type": "string", "description": "x" * note_bytes}},
+            "properties": {"root": {"$ref": "#/$defs/Level0"}},
+            "$defs": {
+                **{
+                    f"Level{index}": {
+                        "type": "object",
+                        "properties": {
+                            "left": {"$ref": f"#/$defs/Level{index + 1}"},
+                            "right": {"$ref": f"#/$defs/Level{index + 1}"},
+                        },
+                    }
+                    for index in range(30)
+                },
+                "Level30": {"type": "string"},
+            },
         }
     }
 
