@@ -16,8 +16,10 @@ import pytest
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames
+from litellm.proxy.management_helpers import audit_logs as audit_logs_module
 from litellm.proxy.management_helpers.audit_logs import (
     _audit_log_task_done_callback,
+    _STDOUT_AUDIT_LOG_WRITER,
     _build_audit_log_payload,
     _dispatch_audit_log_to_callbacks,
     create_audit_log_for_update,
@@ -575,6 +577,7 @@ async def _send_audit_logs(
     for audit_log in audit_logs:
         await _dispatch_audit_log_to_callbacks(audit_log)
     await drain_audit_tasks()
+    await asyncio.to_thread(_STDOUT_AUDIT_LOG_WRITER.join)
 
 
 @pytest.mark.asyncio
@@ -665,6 +668,88 @@ async def test_stdout_audit_callback_keeps_the_event_loop_running_while_stdout_i
     assert await asyncio.to_thread(entered.wait, 5)
     release.set()
     await drain_audit_tasks()
+    await asyncio.to_thread(_STDOUT_AUDIT_LOG_WRITER.join)
 
     assert released_while_writing == [True]
     assert json.loads(stdout.flushed)["id"] == "audit-1"
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_redacts_passwords_in_audited_rows(monkeypatch: pytest.MonkeyPatch):
+    stdout = _FlushedStdout()
+    before_value = json.dumps({"user_id": "user-1", "password": "scrypt$hash", "nested": [{"db_password": "pw", "client_secret": "cs"}]})
+
+    audit_log = _stdout_audit_log("audit-1", json.dumps({"user_email": "alice@example.com"})).model_copy(
+        update={"before_value": before_value}
+    )
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [audit_log])
+
+    printed = json.loads(stdout.flushed)
+    assert json.loads(printed["before_value"]) == {
+        "user_id": "user-1",
+        "password": "REDACTED",
+        "nested": [{"db_password": "REDACTED", "client_secret": "REDACTED"}],
+    }
+    assert json.loads(printed["updated_values"]) == {"user_email": "alice@example.com"}
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_drops_lines_once_the_queue_is_full(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class _StuckStdout(_FlushedStdout):
+        def write(self, text: str) -> int:
+            entered.set()
+            _ = release.wait(timeout=5)
+            return super().write(text)
+
+    monkeypatch.setattr(audit_logs_module, "_STDOUT_AUDIT_LOG_QUEUE_SIZE", 1)
+    writer = audit_logs_module._StdoutAuditLogWriter()
+    monkeypatch.setattr(audit_logs_module, "_STDOUT_AUDIT_LOG_WRITER", writer)
+    monkeypatch.setattr(sys, "stdout", _StuckStdout())
+    logger = audit_logs_module._StdoutAuditLogger()
+
+    await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log("audit-0", None)))
+    assert await asyncio.to_thread(entered.wait, 5)
+    for audit_id in ("audit-1", "audit-2"):
+        await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log(audit_id, None)))
+    release.set()
+    await asyncio.to_thread(writer.join)
+
+    assert [json.loads(line)["id"] for line in sys.stdout.flushed.splitlines()] == ["audit-0", "audit-1"]
+    assert [r.getMessage() for r in caplog.records] == [
+        "stdout audit log queue is full (1 lines), dropping audit log audit-2"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_writer_thread_is_a_daemon_so_a_stuck_pipe_cannot_block_exit(monkeypatch: pytest.MonkeyPatch):
+    writer = audit_logs_module._StdoutAuditLogWriter()
+    monkeypatch.setattr(sys, "stdout", _FlushedStdout())
+
+    assert writer.submit("line\n")
+    await asyncio.to_thread(writer.join)
+
+    assert writer._thread is not None and writer._thread.daemon
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_writer_logs_a_failed_write_and_keeps_writing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    writer = audit_logs_module._StdoutAuditLogWriter()
+    monkeypatch.setattr(sys, "stdout", _BrokenStdout())
+    assert writer.submit("lost\n")
+    await asyncio.to_thread(writer.join)
+    first_thread = writer._thread
+
+    monkeypatch.setattr(sys, "stdout", _FlushedStdout())
+    assert writer.submit("kept\n")
+    await asyncio.to_thread(writer.join)
+
+    assert sys.stdout.flushed == "kept\n"
+    assert writer._thread is first_thread
+    assert [r.getMessage() for r in caplog.records] == ["Failed to write audit log to stdout"]

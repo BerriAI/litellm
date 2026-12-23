@@ -6,9 +6,10 @@ import asyncio
 import contextlib
 import functools
 import json
+import queue
 import sys
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -20,6 +21,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.proxy._types import (
     AUDIT_ACTIONS,
     LiteLLM_AuditLogs,
@@ -41,7 +43,8 @@ _AUDIT_WRITE_RETRY_BUDGET_SECONDS: Final = 30.0
 _AUDIT_DATABASE_CALLBACK_NAME: Final = "audit_log_database"
 _AUDIT_LOG_PRIMARY_KEY: Final = "LiteLLM_AuditLog_pkey"
 _STDOUT_AUDIT_LOG_CALLBACK: Final = "stdout"
-_STDOUT_AUDIT_LOG_WRITER: Final = ThreadPoolExecutor(max_workers=1, thread_name_prefix="litellm-audit-log-stdout")
+_STDOUT_AUDIT_LOG_QUEUE_SIZE: Final = 10_000
+_STDOUT_AUDIT_LOG_REDACTOR: Final = SensitiveDataMasker(sensitive_patterns={"password", "secret"})
 
 
 def _write_stdout_line(line: str) -> None:
@@ -49,10 +52,75 @@ def _write_stdout_line(line: str) -> None:
     sys.stdout.flush()
 
 
+class _StdoutAuditLogWriter:
+    """Writes queued lines from one daemon thread, so a stuck stdout neither blocks the event loop nor process exit."""
+
+    __slots__ = ("_lines", "_start_lock", "_thread")
+
+    def __init__(self) -> None:
+        self._lines: Final[queue.Queue[str]] = queue.Queue(maxsize=_STDOUT_AUDIT_LOG_QUEUE_SIZE)
+        self._start_lock: Final = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def submit(self, line: str) -> bool:
+        self._ensure_started()
+        try:
+            self._lines.put_nowait(line)
+        except queue.Full:
+            return False
+        return True
+
+    def join(self) -> None:
+        self._lines.join()
+
+    def _ensure_started(self) -> None:
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="litellm-audit-log-stdout", daemon=True)
+                self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            line: str = self._lines.get()
+            try:
+                _write_stdout_line(line)
+            except (OSError, ValueError):
+                verbose_proxy_logger.exception("Failed to write audit log to stdout")
+            finally:
+                self._lines.task_done()
+
+
+_STDOUT_AUDIT_LOG_WRITER: Final = _StdoutAuditLogWriter()
+
+
+def _stdout_audit_value(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        decoded: Final[object] = json.loads(value)
+    except json.JSONDecodeError:
+        return value
+    return json.dumps(redact_credentials_in_payload({"value": decoded}, _STDOUT_AUDIT_LOG_REDACTOR)["value"])
+
+
 class _StdoutAuditLogger(CustomLogger):
     async def async_log_audit_log_event(self, audit_log: StandardAuditLogPayload) -> None:
-        line: Final = json.dumps(audit_log) + "\n"
-        await asyncio.get_running_loop().run_in_executor(_STDOUT_AUDIT_LOG_WRITER, _write_stdout_line, line)
+        line: Final = (
+            json.dumps(
+                {
+                    **audit_log,
+                    "before_value": _stdout_audit_value(audit_log["before_value"]),
+                    "updated_values": _stdout_audit_value(audit_log["updated_values"]),
+                }
+            )
+            + "\n"
+        )
+        if not _STDOUT_AUDIT_LOG_WRITER.submit(line):
+            verbose_proxy_logger.warning(
+                "stdout audit log queue is full (%d lines), dropping audit log %s",
+                _STDOUT_AUDIT_LOG_QUEUE_SIZE,
+                audit_log["id"],
+            )
 
 
 class _AuditValues(BaseModel):
