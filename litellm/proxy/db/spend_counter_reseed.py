@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Optional
 
+from pydantic import TypeAdapter
+
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
@@ -96,6 +98,30 @@ def recorded_window_spend(
     if row is None or _as_utc(row.window_start) < _as_utc(expected_window_start):
         return 0.0 if entity_type.startswith(("customer_", "app")) else None
     return float(row.spend or 0.0)
+
+
+_SPEND_ROWS: Final[TypeAdapter[list[dict[str, float | None]]]] = TypeAdapter(list[dict[str, float | None]])
+
+
+def _spend_only_select(counter_key: str) -> tuple[str, tuple[str, ...]] | None:
+    """The table, key predicate, and key values that hold a primary counter's spend, for a spend-only read."""
+    if _CUSTOMER_COUNTER.fullmatch(counter_key) is not None:
+        return None
+    if counter_key.startswith("spend:team_member:"):
+        member: Final = parse_team_member_counter(counter_key)
+        return (
+            None if member is None else ('"LiteLLM_TeamMembership" WHERE "user_id" = {} AND "team_id" = {}', member)
+        )
+    for prefix, source in (
+        ("spend:key:", '"LiteLLM_VerificationToken" WHERE "token" = {}'),
+        ("spend:team:", '"LiteLLM_TeamTable" WHERE "team_id" = {}'),
+        ("spend:user:", '"LiteLLM_UserTable" WHERE "user_id" = {}'),
+        ("spend:org:", '"LiteLLM_OrganizationTable" WHERE "organization_id" = {}'),
+        ("spend:project:", '"LiteLLM_ProjectTable" WHERE "project_id" = {}'),
+    ):
+        if counter_key.startswith(prefix):
+            return source, (counter_key[len(prefix) :],)
+    return None
 
 
 _CUSTOMER_OVERRIDE_INCLUDE: Final = MappingProxyType({"budget": True, "budget_override": True})
@@ -189,6 +215,15 @@ class SpendCounterReseed:
         # or tag names that merely contain ":window:".
         if SpendCounterReseed._is_key_or_team_window_counter(counter_key):
             return None
+        spend_only: Final = _spend_only_select(counter_key)
+        if spend_only is not None:
+            try:
+                return await bounded_db_lookup(
+                    SpendCounterReseed._spend_only(prisma_client, *spend_only), name="spend_counter"
+                )
+            except Exception:
+                verbose_proxy_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
+                return None
         try:
             row: Final = await bounded_db_lookup(
                 SpendCounterReseed._counter_row(prisma_client, counter_key), name="spend_counter"
@@ -202,6 +237,15 @@ class SpendCounterReseed:
         if customer is not None and not _customer_counter_period_matches(row, customer.group(3)):
             return None
         return float(getattr(row, "spend", 0.0) or 0.0)
+
+    @staticmethod
+    async def _spend_only(prisma_client: "PrismaClient", source: str, key: tuple[str, ...]) -> float | None:
+        placeholders: Final = [f"${index}" for index in range(1, len(key) + 1)]
+        async with db_lookup_gate.current():
+            rows: Final = _SPEND_ROWS.validate_python(
+                await prisma_client.db.query_raw(f'SELECT "spend" FROM {source.format(*placeholders)} LIMIT 1', *key)
+            )
+        return float(rows[0]["spend"] or 0.0) if rows else None
 
     @staticmethod
     async def _group_counter_row(prisma_client: "PrismaClient", family: str, entity_id: str) -> object | None:
