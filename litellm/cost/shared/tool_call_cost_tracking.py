@@ -44,6 +44,7 @@ _IMAGE_TOOL_RATE_FIELDS: Final = (
     "output_cost_per_token",
 )
 _IMAGE_TOOL_RATE_SECTIONS: Final = ("litellm_params", "model_info")
+_REPORTS_ZERO_WEB_SEARCHES: Final = frozenset({LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value})
 
 
 def _first_set(values: Iterable[object]) -> object:
@@ -254,18 +255,18 @@ class StandardBuiltInToolCostTracking:
             model_info=model_info,
         )
         return per_call_cost * StandardBuiltInToolCostTracking._billable_web_search_calls(
-            resolved_usage, response_object
+            resolved_usage, response_object, zero_is_reported=resolved_provider in _REPORTS_ZERO_WEB_SEARCHES
         )
 
     @staticmethod
-    def _billable_web_search_calls(usage: Usage | None, response_object: object) -> int:
+    def _billable_web_search_calls(usage: Usage | None, response_object: object, *, zero_is_reported: bool) -> int:
         """
         Providers without their own calculator but whose usage carries server_tool_use.web_search_requests
         (OpenAI-compatible providers that report a per-tool count) are billed that many calls on the per-call path.
         """
         reported: Final = None if usage is None else get_web_search_requests_from_usage(usage)
-        if isinstance(reported, int) and not isinstance(reported, bool):
-            return max(reported, 0)
+        if isinstance(reported, int) and not isinstance(reported, bool) and reported >= (0 if zero_is_reported else 1):
+            return reported
         return StandardBuiltInToolCostTracking._count_web_search_calls(response_object)
 
     @staticmethod

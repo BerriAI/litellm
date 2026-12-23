@@ -1282,7 +1282,7 @@ def test_per_call_web_search_path_bills_the_count_the_usage_reports(local_model_
     assert cost == pytest.approx(3 * per_search)
 
 
-def _claude_cost(model: str, provider: str, server_tool_use: ServerToolUse | None) -> float:
+def _cost(model: str, provider: str, server_tool_use: ServerToolUse | None) -> float:
     usage: Final = Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100, server_tool_use=server_tool_use)
     return litellm.completion_cost(ModelResponse(model=model, usage=usage), model=model, custom_llm_provider=provider)
 
@@ -1308,7 +1308,7 @@ def test_bedrock_claude_web_search_fee_follows_the_reported_count(
     usage: Final = Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100, server_tool_use=server_tool_use)
 
     assert per_search > 0
-    assert _claude_cost(model, provider, server_tool_use) - _claude_cost(model, provider, None) == pytest.approx(
+    assert _cost(model, provider, server_tool_use) - _cost(model, provider, None) == pytest.approx(
         web_search_requests * per_search
     )
     assert StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
@@ -1721,3 +1721,25 @@ def test_bedrock_search_result_citations_add_no_web_search_cost(local_model_cost
     ) == pytest.approx(
         litellm.completion_cost(completion_response=cited_response(None), model=model, custom_llm_provider="bedrock")
     )
+
+
+def test_a_zero_reported_count_outside_bedrock_still_bills_the_search_the_response_shows(
+    local_model_cost_map: None,
+) -> None:
+    model: Final = "gpt-4o-search-preview"
+    per_search: Final = litellm.model_cost[model]["search_context_cost_per_query"]["search_context_size_medium"]
+    usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=1100,
+        server_tool_use=ServerToolUse(web_search_requests=0),
+    )
+
+    assert per_search > 0
+    assert StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=model,
+        response_object=ModelResponse(model=model, usage=usage),
+        usage=usage,
+        custom_llm_provider="openai",
+        standard_built_in_tools_params=None,
+    ) == pytest.approx(per_search)
