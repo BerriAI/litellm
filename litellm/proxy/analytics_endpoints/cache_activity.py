@@ -1,4 +1,3 @@
-import asyncio
 import json
 from collections.abc import Sequence
 from datetime import datetime
@@ -54,100 +53,74 @@ class CacheActivityResponse(LiteLLMBaseModel):
     error_breakdown: tuple[CacheActivityErrorBucket, ...]
 
 
-GROUPS_SQL: Final = """
+_CALL_TYPE_SET: Final = 15
+_ERROR_SET: Final = 3
+_KEY_ALIAS_SET: Final = 29
+_MODEL_SET: Final = 30
+
+CACHE_ACTIVITY_SQL: Final = """
     SELECT
-        CASE WHEN sl."call_type" = '' THEN 'Unknown' ELSE sl."call_type" END AS call_type,
-        (COUNT(*)
-            - SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' THEN 1 ELSE 0 END)
-            - SUM(CASE WHEN sl."status" = 'failure' THEN 1 ELSE 0 END))::int AS api_requests,
-        SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' THEN 1 ELSE 0 END)::int AS cache_hits,
-        SUM(CASE WHEN sl."status" = 'failure' THEN 1 ELSE 0 END)::int AS failed_requests,
-        SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' THEN sl."completion_tokens" ELSE 0 END)::int
+        GROUPING(call_type, error_code, error_class, key_alias, model)::int AS grouping_id,
+        call_type,
+        error_code,
+        error_class,
+        key_alias,
+        model,
+        (COUNT(*) FILTER (WHERE matches))::int AS matched_requests,
+        (COUNT(*) FILTER (WHERE matches AND is_cache_hit))::int AS cache_hits,
+        (COUNT(*) FILTER (WHERE matches AND is_failure))::int AS failed_requests,
+        (COALESCE(SUM(completion_tokens) FILTER (WHERE matches AND is_cache_hit), 0))::int
             AS cached_completion_tokens,
-        SUM(CASE WHEN COALESCE(sl."cache_hit", '') != 'True' THEN sl."completion_tokens" ELSE 0 END)::int
+        (COALESCE(SUM(completion_tokens) FILTER (WHERE matches AND NOT is_cache_hit), 0))::int
             AS generated_completion_tokens
-    FROM "LiteLLM_SpendLogs" sl
-    LEFT JOIN "LiteLLM_VerificationToken" vt ON sl."api_key" = vt."token"
-    WHERE
-        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-        AND ($3::jsonb = '[]'::jsonb
-            OR COALESCE(vt."key_alias", 'Unnamed Key') IN (SELECT jsonb_array_elements_text($3::jsonb)))
-        AND ($4::jsonb = '[]'::jsonb
-            OR sl."model" IN (SELECT jsonb_array_elements_text($4::jsonb)))
-        AND sl."call_type" NOT IN (SELECT jsonb_array_elements_text($5::jsonb))
-        AND ($6::boolean
-            OR sl."user" = $7
-            OR sl."team_id" IN (SELECT jsonb_array_elements_text($8::jsonb)))
-    GROUP BY 1
-    ORDER BY (COUNT(*)) DESC
-"""
-
-ERROR_BREAKDOWN_SQL: Final = """
-    SELECT
-        CASE WHEN sl."call_type" = '' THEN 'Unknown' ELSE sl."call_type" END AS call_type,
-        COALESCE(NULLIF(sl."metadata"->'error_information'->>'error_code', ''), 'Unknown') AS error_code,
-        COALESCE(NULLIF(sl."metadata"->'error_information'->>'error_class', ''), 'Unknown') AS error_class,
-        COUNT(*)::int AS count
-    FROM "LiteLLM_SpendLogs" sl
-    LEFT JOIN "LiteLLM_VerificationToken" vt ON sl."api_key" = vt."token"
-    WHERE
-        sl."status" = 'failure'
-        AND sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-        AND ($3::jsonb = '[]'::jsonb
-            OR COALESCE(vt."key_alias", 'Unnamed Key') IN (SELECT jsonb_array_elements_text($3::jsonb)))
-        AND ($4::jsonb = '[]'::jsonb
-            OR sl."model" IN (SELECT jsonb_array_elements_text($4::jsonb)))
-        AND sl."call_type" NOT IN (SELECT jsonb_array_elements_text($5::jsonb))
-        AND ($6::boolean
-            OR sl."user" = $7
-            OR sl."team_id" IN (SELECT jsonb_array_elements_text($8::jsonb)))
-    GROUP BY 1, 2, 3
-    ORDER BY (COUNT(*)) DESC
-"""
-
-KEY_ALIAS_OPTIONS_SQL: Final = """
-    SELECT DISTINCT COALESCE(vt."key_alias", 'Unnamed Key') AS key_alias
-    FROM "LiteLLM_SpendLogs" sl
-    LEFT JOIN "LiteLLM_VerificationToken" vt ON sl."api_key" = vt."token"
-    WHERE
-        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-        AND sl."call_type" NOT IN (SELECT jsonb_array_elements_text($3::jsonb))
-        AND ($4::boolean
-            OR sl."user" = $5
-            OR sl."team_id" IN (SELECT jsonb_array_elements_text($6::jsonb)))
-    ORDER BY 1
-"""
-
-MODEL_OPTIONS_SQL: Final = """
-    SELECT DISTINCT sl."model" AS model
-    FROM "LiteLLM_SpendLogs" sl
-    WHERE
-        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-        AND sl."model" != ''
-        AND sl."call_type" NOT IN (SELECT jsonb_array_elements_text($3::jsonb))
-        AND ($4::boolean
-            OR sl."user" = $5
-            OR sl."team_id" IN (SELECT jsonb_array_elements_text($6::jsonb)))
-    ORDER BY 1
+    FROM (
+        SELECT
+            CASE WHEN sl."call_type" = '' THEN 'Unknown' ELSE sl."call_type" END AS call_type,
+            CASE WHEN sl."status" = 'failure'
+                THEN COALESCE(NULLIF(sl."metadata"->'error_information'->>'error_code', ''), 'Unknown')
+            END AS error_code,
+            CASE WHEN sl."status" = 'failure'
+                THEN COALESCE(NULLIF(sl."metadata"->'error_information'->>'error_class', ''), 'Unknown')
+            END AS error_class,
+            COALESCE(vt."key_alias", 'Unnamed Key') AS key_alias,
+            sl."model" AS model,
+            COALESCE(sl."cache_hit", '') = 'True' AS is_cache_hit,
+            COALESCE(sl."status" = 'failure', false) AS is_failure,
+            sl."completion_tokens" AS completion_tokens,
+            ($3::jsonb = '[]'::jsonb
+                OR COALESCE(vt."key_alias", 'Unnamed Key') IN (SELECT jsonb_array_elements_text($3::jsonb)))
+            AND ($4::jsonb = '[]'::jsonb
+                OR sl."model" IN (SELECT jsonb_array_elements_text($4::jsonb))) AS matches
+        FROM "LiteLLM_SpendLogs" sl
+        LEFT JOIN "LiteLLM_VerificationToken" vt ON sl."api_key" = vt."token"
+        WHERE
+            sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
+            AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+            AND sl."call_type" NOT IN (SELECT jsonb_array_elements_text($5::jsonb))
+            AND ($6::boolean
+                OR sl."user" = $7
+                OR sl."team_id" IN (SELECT jsonb_array_elements_text($8::jsonb)))
+    ) scoped_logs
+    GROUP BY GROUPING SETS ((call_type), (call_type, error_code, error_class), (key_alias), (model))
+    ORDER BY grouping_id, matched_requests DESC, key_alias, model
 """
 
 
-class _KeyAliasRow(LiteLLMBaseModel):
-    key_alias: str
+class _CacheActivityRow(LiteLLMBaseModel):
+    grouping_id: int
+    call_type: str | None
+    error_code: str | None
+    error_class: str | None
+    key_alias: str | None
+    model: str | None
+    matched_requests: int
+    cache_hits: int
+    failed_requests: int
+    cached_completion_tokens: int
+    generated_completion_tokens: int
 
 
-class _ModelRow(LiteLLMBaseModel):
-    model: str
-
-
-_groups_adapter: Final = TypeAdapter(list[CacheActivityGroup])
-_error_buckets_adapter: Final = TypeAdapter(tuple[CacheActivityErrorBucket, ...])
-_key_alias_rows_adapter: Final = TypeAdapter(list[_KeyAliasRow])
-_model_rows_adapter: Final = TypeAdapter(list[_ModelRow])
+_rows_adapter: Final = TypeAdapter(list[_CacheActivityRow])
 
 
 def compute_totals(groups: Sequence[CacheActivityGroup]) -> CacheActivityTotals:
@@ -175,10 +148,10 @@ async def get_cache_activity(
     key_aliases_json: Final = json.dumps(list(key_aliases))
     models_json: Final = json.dumps(list(models))
     scope_params: Final = read_scope_bind_params(read_scope)
-    group_rows, error_rows, key_alias_rows, model_rows = await asyncio.gather(
-        query_raw_within_statement_timeout(
+    rows: Final = _rows_adapter.validate_python(
+        await query_raw_within_statement_timeout(
             prisma_client,
-            GROUPS_SQL,
+            CACHE_ACTIVITY_SQL,
             start_date,
             end_date,
             key_aliases_json,
@@ -186,44 +159,40 @@ async def get_cache_activity(
             INFO_ROUTES_JSON,
             *scope_params,
             what="Cache activity",
-        ),
-        query_raw_within_statement_timeout(
-            prisma_client,
-            ERROR_BREAKDOWN_SQL,
-            start_date,
-            end_date,
-            key_aliases_json,
-            models_json,
-            INFO_ROUTES_JSON,
-            *scope_params,
-            what="Cache activity",
-        ),
-        query_raw_within_statement_timeout(
-            prisma_client,
-            KEY_ALIAS_OPTIONS_SQL,
-            start_date,
-            end_date,
-            INFO_ROUTES_JSON,
-            *scope_params,
-            what="Cache activity",
-        ),
-        query_raw_within_statement_timeout(
-            prisma_client,
-            MODEL_OPTIONS_SQL,
-            start_date,
-            end_date,
-            INFO_ROUTES_JSON,
-            *scope_params,
-            what="Cache activity",
-        ),
+        )
+        or []
     )
-    groups: Final = _groups_adapter.validate_python(group_rows or [])
+    groups: Final = [
+        CacheActivityGroup(
+            call_type=row.call_type,
+            api_requests=row.matched_requests - row.cache_hits - row.failed_requests,
+            cache_hits=row.cache_hits,
+            failed_requests=row.failed_requests,
+            cached_completion_tokens=row.cached_completion_tokens,
+            generated_completion_tokens=row.generated_completion_tokens,
+        )
+        for row in rows
+        if row.grouping_id == _CALL_TYPE_SET and row.call_type is not None and row.matched_requests > 0
+    ]
     return CacheActivityResponse(
         groups=groups,
         totals=compute_totals(groups),
         filter_options=CacheActivityFilterOptions(
-            key_aliases=[row.key_alias for row in _key_alias_rows_adapter.validate_python(key_alias_rows or [])],
-            models=[row.model for row in _model_rows_adapter.validate_python(model_rows or [])],
+            key_aliases=[row.key_alias for row in rows if row.grouping_id == _KEY_ALIAS_SET and row.key_alias is not None],
+            models=[row.model for row in rows if row.grouping_id == _MODEL_SET and row.model],
         ),
-        error_breakdown=_error_buckets_adapter.validate_python(error_rows or []),
+        error_breakdown=tuple(
+            CacheActivityErrorBucket(
+                call_type=row.call_type,
+                error_code=row.error_code,
+                error_class=row.error_class,
+                count=row.failed_requests,
+            )
+            for row in rows
+            if row.grouping_id == _ERROR_SET
+            and row.call_type is not None
+            and row.error_code is not None
+            and row.error_class is not None
+            and row.failed_requests > 0
+        ),
     )
