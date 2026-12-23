@@ -3172,6 +3172,9 @@ class TestPIIMaskingScenario:
 
     @staticmethod
     def _only_reply(reply: str) -> CustomGuardrail:
+        """Answers the transcript scan with `reply` alone and finds nothing in a copy scanned by itself"""
+        replies: Final = iter((reply,))
+
         class OneTextReply(CustomGuardrail):
             async def apply_guardrail(
                 self,
@@ -3180,7 +3183,7 @@ class TestPIIMaskingScenario:
                 input_type: Literal["request", "response"],
                 logging_obj: LiteLLMLoggingObj | None = None,
             ) -> GenericGuardrailAPIInputs:
-                return {"texts": [reply]}
+                return {"texts": [next(replies, inputs["texts"][0])]}
 
         return OneTextReply(guardrail_name="one_text_reply")
 
@@ -4418,14 +4421,14 @@ class TestPIIMaskingScenario:
                 "[PIN]",
                 "My pin is 4 and I will call at four PM tomorrow.",
                 "My pin is 4. I'll call at 4pm tomorrow.",
-                "My pin is [PIN]. I'll call at 4pm tomorrow.",
+                "My pin is [PIN]. I'll call at [PIN]pm tomorrow.",
             ),
             (
                 "4",
                 "[PIN]",
                 "My pin is 4 and I will call at four PM tomorrow.",
                 "My pin is #4. Call at 4pm.",
-                "My pin is #[PIN]. Call at 4pm.",
+                "My pin is #[PIN]. Call at [PIN]pm.",
             ),
             (
                 "Kim",
@@ -5230,6 +5233,144 @@ class TestPIIMaskingScenario:
             "REDACTEDREDACTEDREDACTED说,好",
             "REDACTED REDACTED REDACTEDさんも来ました",
         ]
+
+
+class _PatternMask(CustomGuardrail):
+    """Masks a name, a spelled-out phone number and digit groups, then returns only some of the texts"""
+
+    def __init__(self, returns: Literal["first", "distinct"]):
+        super().__init__(guardrail_name="pattern_mask")
+        self.returns: Final = returns
+        self.scans: tuple[tuple[str, ...], ...] = ()
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = tuple(inputs["texts"])
+        self.scans = (*self.scans, texts)
+        masked: Final = tuple(
+            re.sub(
+                r"\b\d{3}-\d{3}\b|\b\d{6}\b|one two three four five six",
+                "[NUMBER]",
+                re.sub("[Dd]ana", "[PERSON]", text),
+            )
+            for text in texts
+        )
+        return {"texts": list(masked[:1] if self.returns == "first" else dict.fromkeys(masked))}
+
+
+class TestCopiesTheGuardrailReturnedNothingFor:
+    """A guardrail that returns fewer texts than it got still decides what every copy may show"""
+
+    @staticmethod
+    def _response(text: str, polished: str | None, caption: str | None, spoken: str | None) -> TranscriptionResponse:
+        response: Final = TranscriptionResponse(text=text)
+        if polished is not None:
+            response["polished_text"] = polished
+        if caption is not None:
+            response["segments"] = [{"id": 0, "start": 0.0, "end": 9.0, "text": caption}]
+        if spoken is not None:
+            response["words"] = [
+                {"word": word, "start": float(index), "end": float(index + 1)}
+                for index, word in enumerate(spoken.split())
+            ]
+        return response
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("returns", "text", "polished", "caption", "spoken", "expected", "scans"),
+        [
+            pytest.param(
+                "distinct",
+                "Hello Dana how are you today.",
+                None,
+                "Hello Dana how are you today. My code is 123-456 thanks",
+                "Hello Dana how are you today. My code is 123-456 thanks",
+                {
+                    "text": "Hello [PERSON] how are you today.",
+                    "segments": ["Hello [PERSON] how are you today. My code is [NUMBER] thanks"],
+                    "words": "Hello [PERSON] how are you today. My code is [NUMBER] thanks".split(),
+                },
+                2,
+                id="words_longer_than_text_when_equal_results_are_merged",
+            ),
+            pytest.param(
+                "first",
+                "it's one two three four five six that's my code",
+                "My code is 123-456.",
+                None,
+                None,
+                {"text": "it's [NUMBER] that's my code", "polished_text": "My code is [NUMBER]."},
+                2,
+                id="polished_copy_writes_the_masked_value_in_digits",
+            ),
+            pytest.param(
+                "first",
+                "this is dana my code is one twenty three four fifty six thanks",
+                "This is Dana. My code is 123-456. Thanks.",
+                None,
+                None,
+                {
+                    "text": "this is [PERSON] my code is one twenty three four fifty six thanks",
+                    "polished_text": "This is [PERSON]. My code is [NUMBER]. Thanks.",
+                },
+                2,
+                id="value_the_first_scan_could_not_see",
+            ),
+            pytest.param(
+                "first",
+                "my code is 123 456 thanks",
+                None,
+                "my code is 123456 thanks",
+                None,
+                {"text": "my code is 123 456 thanks", "segments": ["my code is [NUMBER] thanks"]},
+                2,
+                id="copy_that_differs_only_in_spacing_inside_a_number",
+            ),
+            pytest.param(
+                "first",
+                "Hello, Dana. My code is 123-456.",
+                None,
+                " Hello, Dana. My code is 123-456.",
+                "hello dana my code is 123-456",
+                {
+                    "text": "Hello, [PERSON]. My code is [NUMBER].",
+                    "segments": [" Hello, [PERSON]. My code is [NUMBER]."],
+                    "words": "hello [PERSON] my code is [NUMBER]".split(),
+                },
+                1,
+                id="same_words_are_not_scanned_twice",
+            ),
+        ],
+    )
+    async def test_every_copy_shows_only_what_the_guardrail_allows(
+        self,
+        returns: Literal["first", "distinct"],
+        text: str,
+        polished: str | None,
+        caption: str | None,
+        spoken: str | None,
+        expected: dict[str, object],
+        scans: int,
+    ):
+        guardrail: Final = _PatternMask(returns)
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            self._response(text, polished, caption, spoken), guardrail
+        )
+
+        shown: Final = {
+            "text": result.text,
+            "polished_text": result.get("polished_text"),
+            "segments": [segment["text"] for segment in result.get("segments") or ()],
+            "words": [word["word"] for word in result.get("words") or ()],
+        }
+        assert {field: value for field, value in shown.items() if value} == expected
+        assert len(guardrail.scans) == scans
 
 
 class TestContentModerationScenario:
