@@ -579,7 +579,11 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
     )
 
-    agent_change_routes = ("/v1/change_requests",)
+    agent_change_routes = (
+        "/v1/change_requests",
+        "/v1/change_requests/{change_id}",
+        "/v1/change_requests/{change_id}/withdraw",
+    )
 
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
