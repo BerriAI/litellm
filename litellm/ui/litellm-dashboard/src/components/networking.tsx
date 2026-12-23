@@ -140,6 +140,7 @@ import type {
 import type { RoutingDecision } from "./logs/detail/RoutingDecisionCard";
 import { controlPlaneProxyOrigin, proxyFetch as fetch } from "@/lib/http/controlPlaneProxy";
 import {
+  ApiError,
   createApiClient,
   deriveErrorMessage,
   extractProxyErrorMessage,
@@ -4659,6 +4660,24 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
   } catch (error) {
     console.error("Failed to import MCP servers:", error);
     throw error;
+  }
+};
+
+export const installMCPServers = async (
+  accessToken: string,
+  payload: { servers: string[]; access_groups: string[]; allow_all_keys: boolean },
+): Promise<components["schemas"]["MCPConnectorImportResponse"] | null> => {
+  try {
+    return await apiClient.post(`/v1/mcp/server/install`, { accessToken, body: payload });
+  } catch (error) {
+    if (error instanceof ApiError && [400, 401, 403, 422].includes(error.status)) {
+      return {
+        imported: [],
+        skipped: [],
+        errors: payload.servers.map((name) => ({ name, error: error.message })),
+      };
+    }
+    return null;
   }
 };
 

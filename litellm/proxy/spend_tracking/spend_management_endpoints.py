@@ -5,7 +5,7 @@ import json
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from functools import partial, reduce
 from itertools import groupby
 from types import MappingProxyType
@@ -388,7 +388,7 @@ def _team_table(prisma_client: PrismaClient) -> _TeamTable:
 def _spend_logs_daily_summary_sql(
     *,
     start_date_iso: str,
-    end_date_iso: str,
+    last_instant_of_end_date_iso: str,
     api_key: str | None,
     request_id: str | None,
     user_id: str | None,
@@ -427,7 +427,7 @@ ORDER BY 1
 """
     params: Final[tuple[object, ...]] = (
         start_date_iso,
-        end_date_iso,
+        last_instant_of_end_date_iso,
         *(value for _, value in filter_params),
         *((organization_ids,) if organization_ids is not None else ()),
     )
@@ -2659,6 +2659,10 @@ async def ui_view_spend_logs(
     ),
     model_group: str | None = fastapi.Query(default=None, description="Filter logs by model group"),
     key_alias: str | None = fastapi.Query(default=None, description="Filter logs by exact key alias match"),
+    project_id: str | None = fastapi.Query(
+        default=None,
+        description="Filter logs by the project the request's key belongs to now, or belonged to when it was deleted",
+    ),
     end_user: str | None = fastapi.Query(default=None, description="Filter logs by end user"),
     error_code: str | None = fastapi.Query(default=None, description="Filter logs by error code (e.g., '404', '500')"),
     error_message: str | None = fastapi.Query(
@@ -3047,6 +3051,13 @@ async def ui_view_spend_logs(
             )
             sql_params.append(key_alias)
             p += 1
+        if project_id is not None:
+            sql_conditions.append(
+                f'api_key IN (SELECT token FROM "LiteLLM_VerificationToken" WHERE project_id = ${p} '
+                f'UNION SELECT token FROM "LiteLLM_DeletedVerificationToken" WHERE project_id = ${p})'
+            )
+            sql_params.append(project_id)
+            p += 1  # rebind-ok: advances the file's shared $N placeholder counter
         if error_code is not None:
             sql_conditions.append(f"metadata->'error_information'->>'error_code' = ${p}")
             sql_params.append(error_code)
@@ -3555,7 +3566,7 @@ async def view_spend_logs(
     ),
     end_date: str | None = fastapi.Query(
         default=None,
-        description="Time till which to view key spend",
+        description="Last UTC day, in YYYY-MM-DD, to view key spend for. The whole day is included",
     ),
     summarize: bool = fastapi.Query(
         default=True,
@@ -3636,15 +3647,16 @@ async def view_spend_logs(
             start_date_obj: Final = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
             end_date_obj: Final = datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
 
-            # Convert to ISO format strings for Prisma
             start_date_iso: Final = start_date_obj.isoformat()
-            end_date_iso: Final = end_date_obj.isoformat()
+            last_instant_of_end_date_iso: Final = datetime.combine(
+                end_date_obj, time.max, tzinfo=timezone.utc
+            ).isoformat()
 
             filter_query: Final[dict[str, object]] = {
                 **organization_filter,
                 "startTime": {
-                    "gte": start_date_iso,  # Greater than or equal to Start Date
-                    "lte": end_date_iso,  # Less than or equal to End Date
+                    "gte": start_date_iso,
+                    "lte": last_instant_of_end_date_iso,
                 },
             }
 
@@ -3675,7 +3687,7 @@ async def view_spend_logs(
             # Legacy behavior: return summarized data (when summarize=true)
             summary_sql_and_params: Final = _spend_logs_daily_summary_sql(
                 start_date_iso=start_date_iso,
-                end_date_iso=end_date_iso,
+                last_instant_of_end_date_iso=last_instant_of_end_date_iso,
                 api_key=summary_api_key,
                 request_id=request_id,
                 user_id=user_id,

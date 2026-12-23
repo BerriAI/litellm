@@ -1,10 +1,11 @@
-"""The shipped catalog of known MCP servers."""
+"""The shipped catalog of known MCP servers, and the one rule that matches a stored server to it."""
 
 import functools
 import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlsplit, urlunsplit
 
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
@@ -32,6 +33,8 @@ class CatalogPreset(TypedDict):
     url: ReadOnly[NotRequired[str]]
     auth_type: ReadOnly[NotRequired[MCPAuthType]]
     self_hosted: ReadOnly[NotRequired[bool]]
+    localhost_only: ReadOnly[NotRequired[bool]]
+    upstream_resource: ReadOnly[NotRequired[str]]
     oauth_client: ReadOnly[NotRequired[CatalogOAuthClient]]
     preview: ReadOnly[NotRequired[bool]]
     """Set on entries that are only served while the catalog switch is on."""
@@ -55,3 +58,27 @@ def _read_catalog(include_preview: bool) -> MCPCatalog:
 
 def load_mcp_catalog() -> MCPCatalog:
     return _read_catalog(mcp_catalog_enabled())
+
+
+def mcp_url_key(url: str | None) -> str | None:
+    """Equal for two spellings of one MCP endpoint. The query stays, since some vendors select behavior with it."""
+    if not url:
+        return None
+    try:
+        parts: Final = urlsplit(url.strip())
+        is_default_port: Final = (parts.scheme, parts.port) in (("http", 80), ("https", 443))
+    except ValueError:
+        return None
+    host: Final = parts.netloc.lower().removesuffix(f":{parts.port}") if is_default_port else parts.netloc.lower()
+    return urlunsplit((parts.scheme, host, parts.path.rstrip("/"), parts.query, ""))
+
+
+def one_click_refusal(preset: CatalogPreset) -> str | None:
+    """Why this entry can only be added with the server form, or None when its name is enough."""
+    if not preset.get("url") or preset.get("self_hosted"):
+        return "This server needs a URL. Add it with the MCP server form."
+    if preset["transport"] != "http":
+        return f"This server uses {preset['transport']}. Add it with the MCP server form."
+    if preset.get("localhost_only"):
+        return "This vendor allows sign-in only from a gateway on localhost. Add it with the MCP server form."
+    return None

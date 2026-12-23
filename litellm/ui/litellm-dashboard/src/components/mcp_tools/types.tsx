@@ -1,3 +1,4 @@
+import { ApiError } from "@/lib/http/client";
 import type { ParseKeys, TFunction } from "i18next";
 
 /** A single MCP tool event emitted by the LiteLLM proxy during a Responses API turn. */
@@ -588,6 +589,9 @@ export interface DiscoverableMCPServer {
   transport: string;
   url?: string | null;
   auth_type?: string | null;
+  upstream_resource?: string;
+  self_hosted?: boolean;
+  one_click?: boolean;
   oauth_client?: {
     vendor?: string;
     setup_url: string;
@@ -600,6 +604,7 @@ export interface DiscoverableMCPServer {
 }
 
 export interface DiscoverMCPServersResponse {
+  proxy_base_url_configured?: boolean;
   servers: DiscoverableMCPServer[];
   categories: string[];
 }
@@ -658,3 +663,6 @@ export interface MCPServerUserCredentialListItem {
   connected_at: string | null;
   updated_at: string;
 }
+
+export const isRefusal = (error: unknown): error is ApiError =>
+  error instanceof ApiError && [400, 401, 403, 404, 422].includes(error.status);
