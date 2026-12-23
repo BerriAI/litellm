@@ -24,7 +24,6 @@ IndexedKey: TypeAlias = tuple[str, int]
 _TOOL_ADAPTER: Final = TypeAdapter(dict[str, object])
 _DEFAULT_FUNCTION_FIELDS: Final = (("strict", False), ("description", ""))
 _CHAT_TOOL_TOP_LEVEL_KEYS: Final = frozenset({"type", "function"})
-_GRAMMAR_BLOCK_MARKERS: Final = ("Format:", "```")
 _CUSTOM_TOOL_KEYS: Final = frozenset({"type", "name", "description", "defer_loading", "allowed_callers"})
 _MAX_SCORED_PAIRS: Final = 512
 _MAX_ORDER_CHECKS: Final = 1 << 18
@@ -438,11 +437,11 @@ def _rebuilt_custom_tool(original: Tool, flattened: Tool, guardrailed: Tool, con
     fits_custom_tool: Final = not edits_schema and converted.keys() <= _CUSTOM_TOOL_KEYS | {"parameters", "strict"}
     suffix: Final = custom_tool_grammar_suffix(original.get("format"))
     description: Final = str(converted.get("description") or "")
-    alters_grammar: Final = suffix not in description and any(mark in description for mark in _GRAMMAR_BLOCK_MARKERS)
-    if original.get("type") != "custom" or not fits_custom_tool or alters_grammar:
+    if original.get("type") != "custom" or not fits_custom_tool:
         return None
+    replaced_keys: Final = flattened.keys() | (() if suffix in description else ("format",))
     return {
-        **{key: value for key, value in original.items() if key not in flattened},
+        **{key: value for key, value in original.items() if key not in replaced_keys},
         **{key: value for key, value in converted.items() if key in _CUSTOM_TOOL_KEYS},
         "type": "custom",
         "description": _member_description("description", description, prefix="", suffix=suffix),

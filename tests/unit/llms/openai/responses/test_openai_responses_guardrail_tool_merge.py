@@ -651,28 +651,20 @@ def test_fields_the_guardrail_clears_on_a_custom_tool_are_not_sent(cleared: Mapp
     assert list(merged) == [{"type": "custom", "name": "exec", "description": ""}]
 
 
-@pytest.mark.parametrize("description", ("Safe tool", ""), ids=("replaced", "emptied"))
-def test_custom_tool_keeps_its_grammar_when_the_guardrail_replaces_the_whole_description(description: str) -> None:
-    custom: Final = {"type": "custom", "name": "exec", "description": "Run a shell command", "format": _GRAMMAR}
+@pytest.mark.parametrize(
+    "description",
+    ("Safe tool", "", 'Run a command\n\nFormat:\n```lark\nstart: "****"\n```', 'Run a command Format: ```lark start: "****" ```'),
+    ids=("replaced", "emptied", "masked", "masked-and-reflowed"),
+)
+def test_grammar_text_the_guardrail_changed_or_removed_is_not_sent_in_the_custom_tools_format(description: str) -> None:
+    grammar: Final = {"type": "grammar", "syntax": "lark", "definition": 'start: "hunter2"'}
+    custom: Final = {"type": "custom", "name": "exec", "description": "Run a command", "format": grammar}
     groups: Final = _groups([custom])
     edited: Final = [_with_function_fields(_flat(groups)[0], {"description": description})]
 
     merged: Final = merge_guardrailed_tools([custom], groups, edited)
 
-    assert list(merged) == [{**custom, "description": description}]
-
-
-@pytest.mark.parametrize("whitespace", ("\n", " "), ids=("kept", "collapsed"))
-def test_text_the_guardrail_masks_inside_a_custom_tools_grammar_is_not_sent_in_its_format(whitespace: str) -> None:
-    grammar: Final = {"type": "grammar", "syntax": "lark", "definition": 'start: "hunter2"'}
-    original: Final = [{"type": "custom", "name": "exec", "description": "Run a command", "format": grammar}]
-    groups: Final = _groups(original)
-    edited: Final = [_with_description_edit(_with_description_edit(_flat(groups)[0], "hunter2", "****"), "\n", whitespace)]
-
-    merged: Final = merge_guardrailed_tools(original, groups, edited)
-
-    assert "hunter2" not in str(merged)
-    assert "****" in merged[0]["description"]
+    assert list(merged) == [{"type": "custom", "name": "exec", "description": description}]
 
 
 def test_member_extras_edited_by_the_guardrail_land_on_that_member():
