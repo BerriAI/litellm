@@ -225,7 +225,9 @@ def test_microsoft_sso_handler_with_empty_response():
     # Test with None response
 
     # Act
-    result = MicrosoftSSOHandler.openid_from_response(response=None, team_ids=[], user_role=None)
+    result = MicrosoftSSOHandler.openid_from_response(
+        response=None, team_ids=[], user_role=None
+    )
 
     # Assert
     assert isinstance(result, CustomOpenID)
@@ -261,8 +263,12 @@ def test_microsoft_sso_handler_openid_from_response_with_custom_attributes():
             "custom_display_name",
         ),
         patch("litellm.constants.MICROSOFT_USER_ID_ATTRIBUTE", "custom_id_field"),
-        patch("litellm.constants.MICROSOFT_USER_FIRST_NAME_ATTRIBUTE", "custom_first_name"),
-        patch("litellm.constants.MICROSOFT_USER_LAST_NAME_ATTRIBUTE", "custom_last_name"),
+        patch(
+            "litellm.constants.MICROSOFT_USER_FIRST_NAME_ATTRIBUTE", "custom_first_name"
+        ),
+        patch(
+            "litellm.constants.MICROSOFT_USER_LAST_NAME_ATTRIBUTE", "custom_last_name"
+        ),
         patch(
             "litellm.proxy.management_endpoints.ui_sso.MICROSOFT_USER_EMAIL_ATTRIBUTE",
             "custom_email_field",
@@ -302,7 +308,9 @@ def test_microsoft_sso_handler_openid_from_response_with_custom_attributes():
 @pytest.fixture
 def stubbed_graph_api(httpx_transport):
     with respx.mock:
-        respx.get(url__regex=r".*graph\.microsoft\.com.*").mock(return_value=httpx.Response(200, json={"value": []}))
+        respx.get(url__regex=r".*graph\.microsoft\.com.*").mock(
+            return_value=httpx.Response(200, json={"value": []})
+        )
         yield
 
 
@@ -356,6 +364,7 @@ def test_get_microsoft_callback_response(stubbed_graph_api):
     assert sso_assertion.refresh_token is not None
     assert sso_assertion.refresh_token.get_secret_value() == "msft-refresh-token"
     assert sso_assertion.issuer == "https://idp.example.com"
+
 
 
 def _claim_reading(jwtauth: LiteLLM_JWTAuth | None = None) -> ClaimReading:
@@ -552,12 +561,16 @@ async def test_get_user_groups_from_graph_api():
         mock.json.return_value = mock_response
         return mock
 
-    with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_client:
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+    ) as mock_client:
         mock_client.return_value = MagicMock()
         mock_client.return_value.get = mock_get
 
         # Act
-        result = await MicrosoftSSOHandler.get_user_groups_from_graph_api(access_token="mock_token")
+        result = await MicrosoftSSOHandler.get_user_groups_from_graph_api(
+            access_token="mock_token"
+        )
 
         # Assert
         assert isinstance(result, list)
@@ -579,12 +592,16 @@ async def test_get_user_groups_empty_response():
         mock.json.return_value = mock_response
         return mock
 
-    with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_client:
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+    ) as mock_client:
         mock_client.return_value = MagicMock()
         mock_client.return_value.get = mock_get
 
         # Act
-        result = await MicrosoftSSOHandler.get_user_groups_from_graph_api(access_token="mock_token")
+        result = await MicrosoftSSOHandler.get_user_groups_from_graph_api(
+            access_token="mock_token"
+        )
 
         # Assert
         assert isinstance(result, list)
@@ -597,12 +614,16 @@ async def test_get_user_groups_error_handling():
     async def mock_get(*args, **kwargs):
         raise Exception("API Error")
 
-    with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_client:
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+    ) as mock_client:
         mock_client.return_value = MagicMock()
         mock_client.return_value.get = mock_get
 
         # Act
-        result = await MicrosoftSSOHandler.get_user_groups_from_graph_api(access_token="mock_token")
+        result = await MicrosoftSSOHandler.get_user_groups_from_graph_api(
+            access_token="mock_token"
+        )
 
         # Assert
         assert isinstance(result, list)
@@ -621,7 +642,9 @@ async def test_get_user_groups_uses_default_graph_endpoint(monkeypatch):
         mock.json.return_value = {"value": []}
         return mock
 
-    with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_client:
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+    ) as mock_client:
         mock_client.return_value = MagicMock()
         mock_client.return_value.get = mock_get
 
@@ -642,7 +665,9 @@ async def test_get_user_groups_uses_configured_graph_endpoint(monkeypatch):
         mock.json.return_value = {"value": []}
         return mock
 
-    with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_client:
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+    ) as mock_client:
         mock_client.return_value = MagicMock()
         mock_client.return_value.get = mock_get
 
@@ -672,7 +697,9 @@ async def test_get_group_ids_from_service_principal_uses_configured_graph_endpoi
         access_token="mock_token",
     )
 
-    assert requested_urls == ["https://graph.microsoft.us/v1.0/servicePrincipals/sp-123/appRoleAssignedTo"]
+    assert requested_urls == [
+        "https://graph.microsoft.us/v1.0/servicePrincipals/sp-123/appRoleAssignedTo"
+    ]
 
 
 @pytest.mark.asyncio
@@ -816,7 +843,9 @@ async def test_default_team_params(team_params):
         # Assert
         # Verify team was created with correct parameters
         mock_prisma.db.litellm_teamtable.create.assert_called_once()
-        create_call_args = mock_prisma.db.litellm_teamtable.create.call_args.kwargs["data"]
+        create_call_args = mock_prisma.db.litellm_teamtable.create.call_args.kwargs[
+            "data"
+        ]
         assert create_call_args["team_id"] == team_id
         assert create_call_args["team_alias"] == "Test Team"
         assert create_call_args["max_budget"] == 10
@@ -855,13 +884,10 @@ async def test_default_team_params_organization_id_reaches_sso_created_team(team
         updated_by="admin",
     )
 
-    with (
-        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
-        patch(
-            "litellm.proxy.management_endpoints.team_endpoints.get_org_object",
-            AsyncMock(return_value=mock_org),
-        ) as mock_get_org,
-    ):
+    with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma), patch(
+        "litellm.proxy.management_endpoints.team_endpoints.get_org_object",
+        AsyncMock(return_value=mock_org),
+    ) as mock_get_org:
         team_id = str(uuid.uuid4())
         await MicrosoftSSOHandler.create_litellm_teams_from_service_principal_team_ids(
             service_principal_teams=[
@@ -913,7 +939,9 @@ async def test_create_team_without_default_params():
 
         # Assert
         mock_prisma.db.litellm_teamtable.create.assert_called_once()
-        create_call_args = mock_prisma.db.litellm_teamtable.create.call_args.kwargs["data"]
+        create_call_args = mock_prisma.db.litellm_teamtable.create.call_args.kwargs[
+            "data"
+        ]
         assert create_call_args["team_id"] == team_id
         assert create_call_args["team_alias"] == "Test Team"
         # Should not have any of the optional fields
@@ -1930,7 +1958,9 @@ async def test_get_user_info_from_db_user_exists():
         "user_email": user_email,
         "user_defined_values": user_defined_values,
     }
-    with patch("litellm.proxy.management_endpoints.ui_sso.get_user_object") as mock_get_user_object:
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_user_object"
+    ) as mock_get_user_object:
         await get_user_info_from_db(**args)
         mock_get_user_object.assert_called_once()
         assert mock_get_user_object.call_args.kwargs["user_id"] == "krrishd"
@@ -1970,7 +2000,9 @@ async def test_get_user_info_from_db_user_exists_alternate_user_id():
         "user_defined_values": user_defined_values,
         "alternate_user_id": "krrishd-email1234",
     }
-    with patch("litellm.proxy.management_endpoints.ui_sso.get_user_object") as mock_get_user_object:
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_user_object"
+    ) as mock_get_user_object:
         await get_user_info_from_db(**args)
         mock_get_user_object.assert_called_once()
         assert mock_get_user_object.call_args.kwargs["user_id"] == "krrishd-email1234"
@@ -2383,7 +2415,9 @@ async def test_get_generic_sso_response_with_additional_headers():
     # Mock the SSO provider and its methods
     mock_sso_instance = MagicMock()
     mock_sso_instance.verify_and_process = AsyncMock(return_value=mock_sso_response)
-    mock_sso_instance.access_token = None  # Avoid triggering JWT decode in process_sso_jwt_access_token
+    mock_sso_instance.access_token = (
+        None  # Avoid triggering JWT decode in process_sso_jwt_access_token
+    )
 
     mock_sso_class = MagicMock(return_value=mock_sso_instance)
 
@@ -2444,7 +2478,9 @@ async def test_get_generic_sso_response_with_empty_headers():
     # Mock the SSO provider and its methods
     mock_sso_instance = MagicMock()
     mock_sso_instance.verify_and_process = AsyncMock(return_value=mock_sso_response)
-    mock_sso_instance.access_token = None  # Avoid triggering JWT decode in process_sso_jwt_access_token
+    mock_sso_instance.access_token = (
+        None  # Avoid triggering JWT decode in process_sso_jwt_access_token
+    )
 
     mock_sso_class = MagicMock(return_value=mock_sso_instance)
 
@@ -2523,9 +2559,7 @@ async def test_get_generic_sso_response_includes_token_claims_when_enabled(monke
     monkeypatch.setenv("GENERIC_ROLE_MAPPINGS_GROUP_CLAIM", "groups")
 
     with patch("fastapi_sso.sso.base.DiscoveryDocument"):
-        with patch(
-            "litellm.proxy.management_endpoints.ui_sso.create_generic_sso_provider", side_effect=fake_create_provider
-        ):
+        with patch("litellm.proxy.management_endpoints.ui_sso.create_generic_sso_provider", side_effect=fake_create_provider):
             result, received_response, _, _ = await get_generic_sso_response(
                 request=mock_request,
                 jwt_handler=mock_jwt_handler,
@@ -2582,9 +2616,7 @@ async def test_get_generic_sso_response_does_not_include_token_claims_when_disab
     monkeypatch.setenv("GENERIC_ROLE_MAPPINGS_GROUP_CLAIM", "groups")
 
     with patch("fastapi_sso.sso.base.DiscoveryDocument"):
-        with patch(
-            "litellm.proxy.management_endpoints.ui_sso.create_generic_sso_provider", side_effect=fake_create_provider
-        ):
+        with patch("litellm.proxy.management_endpoints.ui_sso.create_generic_sso_provider", side_effect=fake_create_provider):
             result, received_response, _, _ = await get_generic_sso_response(
                 request=mock_request,
                 jwt_handler=mock_jwt_handler,
@@ -2744,9 +2776,7 @@ async def test_get_generic_sso_response_ignores_opaque_and_empty_token_claims(mo
     monkeypatch.setenv("GENERIC_INCLUDE_TOKEN_CLAIMS", "true")
 
     with patch("fastapi_sso.sso.base.DiscoveryDocument"):
-        with patch(
-            "litellm.proxy.management_endpoints.ui_sso.create_generic_sso_provider", side_effect=fake_create_provider
-        ):
+        with patch("litellm.proxy.management_endpoints.ui_sso.create_generic_sso_provider", side_effect=fake_create_provider):
             result, received_response, _, _ = await get_generic_sso_response(
                 request=mock_request,
                 jwt_handler=mock_jwt_handler,
@@ -2793,7 +2823,9 @@ class TestGoogleLoginCLIIntegration:
 
         for source, key in test_cases:
             cli_state = SSOAuthenticationHandler._get_cli_state(source=source, key=key)
-            assert cli_state is None, f"CLI state should not be generated for source='{source}', key='{key}'"
+            assert (
+                cli_state is None
+            ), f"CLI state should not be generated for source='{source}', key='{key}'"
 
 
 class TestSSOHandlerIntegration:
@@ -2804,13 +2836,24 @@ class TestSSOHandlerIntegration:
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
         # Test that SSO handler is used when client IDs are provided
-        assert SSOAuthenticationHandler.should_use_sso_handler(google_client_id="test") is True
-        assert SSOAuthenticationHandler.should_use_sso_handler(microsoft_client_id="test") is True
-        assert SSOAuthenticationHandler.should_use_sso_handler(generic_client_id="test") is True
+        assert (
+            SSOAuthenticationHandler.should_use_sso_handler(google_client_id="test")
+            is True
+        )
+        assert (
+            SSOAuthenticationHandler.should_use_sso_handler(microsoft_client_id="test")
+            is True
+        )
+        assert (
+            SSOAuthenticationHandler.should_use_sso_handler(generic_client_id="test")
+            is True
+        )
 
         # Test that SSO handler is not used when no client IDs are provided
         assert SSOAuthenticationHandler.should_use_sso_handler() is False
-        assert SSOAuthenticationHandler.should_use_sso_handler(None, None, None) is False
+        assert (
+            SSOAuthenticationHandler.should_use_sso_handler(None, None, None) is False
+        )
 
     @patch.dict(os.environ, {}, clear=False)
     def test_get_redirect_url_for_sso(self):
@@ -2881,7 +2924,9 @@ class TestSSOStateHandling:
         """Test generating CLI state with valid parameters"""
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
-        state = SSOAuthenticationHandler._get_cli_state(source="litellm-cli", key="cli-test1234567890")
+        state = SSOAuthenticationHandler._get_cli_state(
+            source="litellm-cli", key="cli-test1234567890"
+        )
 
         assert state is not None
         assert state.startswith("litellm-session-token:")
@@ -2891,7 +2936,9 @@ class TestSSOStateHandling:
         """Test generating CLI state with invalid source"""
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
-        state = SSOAuthenticationHandler._get_cli_state(source="invalid_source", key="cli-test1234567890")
+        state = SSOAuthenticationHandler._get_cli_state(
+            source="invalid_source", key="cli-test1234567890"
+        )
 
         assert state is None
 
@@ -2907,7 +2954,9 @@ class TestSSOStateHandling:
         """Test generating CLI state without source"""
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
-        state = SSOAuthenticationHandler._get_cli_state(source=None, key="cli-test1234567890")
+        state = SSOAuthenticationHandler._get_cli_state(
+            source=None, key="cli-test1234567890"
+        )
 
         assert state is None
 
@@ -2991,28 +3040,22 @@ class TestCustomUISSO:
                 raise HTTPException(status_code=403, detail="Denied by custom sign-in handler")
 
         assertion: Final = jwt.encode({"sub": "iap-user"}, os.urandom(32), algorithm="HS256")
-        request: Final = Request(
-            {
-                "type": "http",
-                "scheme": "https",
-                "path": "/sso/key/generate",
-                "headers": [(b"host", b"example.test"), (b"x-iap-assertion", assertion.encode())],
-                "client": ("127.0.0.1", 4000),
-            }
-        )
+        request: Final = Request({
+            "type": "http",
+            "scheme": "https",
+            "path": "/sso/key/generate",
+            "headers": [(b"host", b"example.test"), (b"x-iap-assertion", assertion.encode())],
+            "client": ("127.0.0.1", 4000),
+        })
         monkeypatch.setattr(proxy_server, "premium_user", True)
         monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex)
         monkeypatch.setattr(proxy_server, "prisma_client", prisma_over(UserTable()))
         monkeypatch.setattr(proxy_server, "user_custom_ui_sso_sign_in_handler", CustomHandler())
-        monkeypatch.setattr(
-            proxy_server,
-            "general_settings",
-            {
-                "enable_jwt_auth": True,
-                "litellm_key_header_name": "x-iap-assertion",
-                "trusted_proxy_ranges": ["127.0.0.1/32"],
-            },
-        )
+        monkeypatch.setattr(proxy_server, "general_settings", {
+            "enable_jwt_auth": True,
+            "litellm_key_header_name": "x-iap-assertion",
+            "trusted_proxy_ranges": ["127.0.0.1/32"],
+        })
 
         with pytest.raises(HTTPException, match="Denied by custom sign-in handler"):
             await google_login(request)
@@ -3024,15 +3067,13 @@ class TestCustomUISSO:
         from litellm.proxy import proxy_server
         from litellm.proxy.management_endpoints.ui_sso import google_login
 
-        request: Final = Request(
-            {
-                "type": "http",
-                "scheme": "https",
-                "path": "/sso/key/generate",
-                "headers": [(b"host", b"example.test")],
-                "client": ("127.0.0.1", 4000),
-            }
-        )
+        request: Final = Request({
+            "type": "http",
+            "scheme": "https",
+            "path": "/sso/key/generate",
+            "headers": [(b"host", b"example.test")],
+            "client": ("127.0.0.1", 4000),
+        })
         monkeypatch.setattr(proxy_server, "premium_user", True)
         monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex)
         monkeypatch.setattr(proxy_server, "prisma_client", prisma_over(UserTable()))
@@ -3074,7 +3115,9 @@ class TestCustomUISSO:
             picture=None,
             provider="custom",
         )
-        mock_custom_handler.handle_custom_ui_sso_sign_in = AsyncMock(return_value=expected_openid)
+        mock_custom_handler.handle_custom_ui_sso_sign_in = AsyncMock(
+            return_value=expected_openid
+        )
 
         # Mock the redirect response method
         mock_redirect_response = MagicMock()
@@ -3095,11 +3138,15 @@ class TestCustomUISSO:
                         return_value=mock_redirect_response,
                     ) as mock_get_redirect:
                         # Act
-                        result = await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(request=mock_request)
+                        result = await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(
+                            request=mock_request
+                        )
 
                         # Assert
                         # Verify the custom handler was called with the request
-                        mock_custom_handler.handle_custom_ui_sso_sign_in.assert_called_once_with(request=mock_request)
+                        mock_custom_handler.handle_custom_ui_sso_sign_in.assert_called_once_with(
+                            request=mock_request
+                        )
 
                         # Verify the redirect response was generated with correct OpenID
                         mock_get_redirect.assert_called_once_with(
@@ -3144,7 +3191,9 @@ class TestCustomUISSO:
                     {"trusted_proxy_ranges": ["10.0.0.0/24"]},
                 ):
                     with pytest.raises(ValueError, match="not trusted"):
-                        await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(request=mock_request)
+                        await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(
+                            request=mock_request
+                        )
 
         mock_custom_handler.handle_custom_ui_sso_sign_in.assert_not_called()
 
@@ -3176,7 +3225,9 @@ class TestCustomUISSO:
                 request_headers_dict = dict(request.headers)
                 return OpenID(
                     id=request_headers_dict.get("x-litellm-user-id", "default_user"),
-                    email=request_headers_dict.get("x-litellm-user-email", "default@test.com"),
+                    email=request_headers_dict.get(
+                        "x-litellm-user-email", "default@test.com"
+                    ),
                     first_name="Custom",
                     last_name="Handler",
                     display_name="Custom Handler Test",
@@ -3216,7 +3267,9 @@ class TestCustomUISSO:
                         return_value=mock_redirect_response,
                     ) as mock_get_redirect:
                         # Act
-                        result = await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(request=mock_request)
+                        result = await EnterpriseCustomSSOHandler.handle_custom_ui_sso_sign_in(
+                            request=mock_request
+                        )
 
                         # Assert that our custom handler was executed
                         assert test_handler_instance.method_called is True
@@ -3388,7 +3441,9 @@ class TestCLIKeyRegenerationFlow:
         redis_cache.set_cache.side_effect = lambda key, value, ttl: redis_store.__setitem__(
             key, str(value).encode("utf-8")
         )
-        redis_cache.get_cache.side_effect = lambda key: RedisCache._get_cache_logic(MagicMock(), redis_store.get(key))
+        redis_cache.get_cache.side_effect = lambda key: RedisCache._get_cache_logic(
+            MagicMock(), redis_store.get(key)
+        )
         cache = MagicMock()
         cache.redis_cache = redis_cache
 
@@ -3428,8 +3483,12 @@ class TestCLIKeyRegenerationFlow:
         assert mock_cache.increment_cache.call_args.kwargs["ttl"] == 60
         mock_cache.set_cache.assert_called_once()
         flow_data = mock_cache.set_cache.call_args.kwargs["value"]
-        assert flow_data["poll_secret_hash"] == _hash_cli_sso_secret(result["poll_secret"])
-        assert flow_data["user_code_hash"] == _hash_cli_sso_secret(_normalize_cli_sso_user_code(result["user_code"]))
+        assert flow_data["poll_secret_hash"] == _hash_cli_sso_secret(
+            result["poll_secret"]
+        )
+        assert flow_data["user_code_hash"] == _hash_cli_sso_secret(
+            _normalize_cli_sso_user_code(result["user_code"])
+        )
         assert flow_data["poll_secret_hash"] != result["poll_secret"]
         assert flow_data["user_code_hash"] != result["user_code"]
 
@@ -3537,7 +3596,9 @@ class TestCLIKeyRegenerationFlow:
         mock_cache = MagicMock(redis_cache=None)
         mock_cache.get_cache.return_value = {"poll_secret_hash": "h"}
         env_without_sso_providers = {
-            name: value for name, value in os.environ.items() if name not in _SSO_PROVIDER_ENV_VARS
+            name: value
+            for name, value in os.environ.items()
+            if name not in _SSO_PROVIDER_ENV_VARS
         }
 
         async def drive(enabled: bool):
@@ -3588,7 +3649,9 @@ class TestCLIKeyRegenerationFlow:
         )
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
-        manual_state = SSOAuthenticationHandler._get_cli_state(source=LITELLM_CLI_SOURCE_IDENTIFIER, key="cli-abc123")
+        manual_state = SSOAuthenticationHandler._get_cli_state(
+            source=LITELLM_CLI_SOURCE_IDENTIFIER, key="cli-abc123"
+        )
         prefill_state = SSOAuthenticationHandler._get_cli_state(
             source=LITELLM_CLI_SOURCE_IDENTIFIER,
             key="cli-abc123",
@@ -3596,9 +3659,14 @@ class TestCLIKeyRegenerationFlow:
         )
 
         assert manual_state == f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:cli-abc123"
-        assert prefill_state == f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:cli-abc123:WXYZ-2345"
         assert (
-            SSOAuthenticationHandler._get_cli_state(source="not-cli", key="cli-abc123", user_code="WXYZ-2345") is None
+            prefill_state == f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:cli-abc123:WXYZ-2345"
+        )
+        assert (
+            SSOAuthenticationHandler._get_cli_state(
+                source="not-cli", key="cli-abc123", user_code="WXYZ-2345"
+            )
+            is None
         )
 
     def test_get_cli_state_drops_malformed_user_code(self):
@@ -3684,7 +3752,9 @@ class TestCLIKeyRegenerationFlow:
             account="owner@example.com",
         )
 
-        input_line = next(line for line in html.splitlines() if 'name="user_code"' in line)
+        input_line = next(
+            line for line in html.splitlines() if 'name="user_code"' in line
+        )
         assert "value=" not in input_line
         assert "shown in your terminal" in html
 
@@ -3761,11 +3831,15 @@ class TestCLIKeyRegenerationFlow:
         )
 
         mock_request = MagicMock(spec=Request)
-        mock_request.body = AsyncMock(return_value=b"user_code=ABCD-EFGH&browser_complete_token=browser-token")
+        mock_request.body = AsyncMock(
+            return_value=b"user_code=ABCD-EFGH&browser_complete_token=browser-token"
+        )
         mock_cache = MagicMock(redis_cache=None)
         mock_cache.get_cache.return_value = {
             "poll_secret_hash": _hash_cli_sso_secret("poll-secret"),
-            "user_code_hash": _hash_cli_sso_secret(_normalize_cli_sso_user_code("ABCD-EFGH")),
+            "user_code_hash": _hash_cli_sso_secret(
+                _normalize_cli_sso_user_code("ABCD-EFGH")
+            ),
             "browser_complete_token_hash": _hash_cli_sso_secret("browser-token"),
             "sso_complete": True,
             "user_code_verified": False,
@@ -3780,7 +3854,9 @@ class TestCLIKeyRegenerationFlow:
                 return_value="<html>Success</html>",
             ),
         ):
-            result = await cli_sso_complete(request=mock_request, login_id="cli-session-4567890")
+            result = await cli_sso_complete(
+                request=mock_request, login_id="cli-session-4567890"
+            )
 
         assert result.status_code == 200
         flow_data = mock_cache.set_cache.call_args.kwargs["value"]
@@ -3800,7 +3876,9 @@ class TestCLIKeyRegenerationFlow:
         mock_cache = MagicMock(redis_cache=None)
         mock_cache.get_cache.return_value = {
             "poll_secret_hash": _hash_cli_sso_secret("poll-secret"),
-            "user_code_hash": _hash_cli_sso_secret(_normalize_cli_sso_user_code("ABCD-EFGH")),
+            "user_code_hash": _hash_cli_sso_secret(
+                _normalize_cli_sso_user_code("ABCD-EFGH")
+            ),
             "browser_complete_token_hash": _hash_cli_sso_secret("browser-token"),
             "sso_complete": True,
             "user_code_verified": False,
@@ -3812,7 +3890,9 @@ class TestCLIKeyRegenerationFlow:
             patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache),
         ):
             with pytest.raises(HTTPException) as exc_info:
-                await cli_sso_complete(request=mock_request, login_id="cli-session-4567890")
+                await cli_sso_complete(
+                    request=mock_request, login_id="cli-session-4567890"
+                )
 
         assert exc_info.value.status_code == 400
         mock_cache.set_cache.assert_not_called()
@@ -3827,11 +3907,15 @@ class TestCLIKeyRegenerationFlow:
         )
 
         mock_request = MagicMock(spec=Request)
-        mock_request.body = AsyncMock(return_value=b"user_code=ABCD-EFGH&browser_complete_token=browser-token")
+        mock_request.body = AsyncMock(
+            return_value=b"user_code=ABCD-EFGH&browser_complete_token=browser-token"
+        )
         mock_cache = MagicMock(redis_cache=None)
         mock_cache.get_cache.return_value = {
             "poll_secret_hash": _hash_cli_sso_secret("poll-secret"),
-            "user_code_hash": _hash_cli_sso_secret(_normalize_cli_sso_user_code("ABCD-EFGH")),
+            "user_code_hash": _hash_cli_sso_secret(
+                _normalize_cli_sso_user_code("ABCD-EFGH")
+            ),
             "sso_complete": False,
             "user_code_verified": False,
             "session_data": None,
@@ -3842,7 +3926,9 @@ class TestCLIKeyRegenerationFlow:
             patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache),
         ):
             with pytest.raises(HTTPException) as exc_info:
-                await cli_sso_complete(request=mock_request, login_id="cli-session-4567890")
+                await cli_sso_complete(
+                    request=mock_request, login_id="cli-session-4567890"
+                )
 
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail == "CLI login is not ready"
@@ -3948,7 +4034,10 @@ class TestCLIKeyRegenerationFlow:
             assert result.status_code == 200
             # Verify response contains success message (response is HTML)
             assert result.body is not None
-            assert 'action="https://test.example.com/sso/cli/complete/cli-session-4567890"' in result.body.decode()
+            assert (
+                'action="https://test.example.com/sso/cli/complete/cli-session-4567890"'
+                in result.body.decode()
+            )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("browser_team_choice", [True, False])
@@ -4219,7 +4308,9 @@ class TestCLIKeyRegenerationFlow:
         assert google_assertion is not None
 
         with (
-            patch("litellm.proxy.management_endpoints.ui_sso.cli_sso_callback") as mock_cli_callback,
+            patch(
+                "litellm.proxy.management_endpoints.ui_sso.cli_sso_callback"
+            ) as mock_cli_callback,
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
             patch("litellm.proxy.proxy_server.master_key", "test-master-key"),
             patch("litellm.proxy.proxy_server.general_settings", {}),
@@ -4252,11 +4343,15 @@ class TestCLIKeyRegenerationFlow:
 
         mock_request = MagicMock(spec=Request)
         mock_request.query_params = {"code": "some-auth-code"}
-        cli_state = f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:cli-new-session-key-456:WXYZ-2345"
+        cli_state = (
+            f"{LITELLM_CLI_SESSION_TOKEN_PREFIX}:cli-new-session-key-456:WXYZ-2345"
+        )
         mock_result = {"user_id": "test-user", "email": "test@example.com"}
 
         with (
-            patch("litellm.proxy.management_endpoints.ui_sso.cli_sso_callback") as mock_cli_callback,
+            patch(
+                "litellm.proxy.management_endpoints.ui_sso.cli_sso_callback"
+            ) as mock_cli_callback,
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
             patch("litellm.proxy.proxy_server.master_key", "test-master-key"),
             patch("litellm.proxy.proxy_server.general_settings", {}),
@@ -4288,7 +4383,9 @@ class TestCLIKeyRegenerationFlow:
         mock_request = MagicMock()
         mock_request.base_url = "https://test.litellm.ai/"
 
-        with patch("litellm.proxy.utils.get_custom_url", return_value="https://test.litellm.ai"):
+        with patch(
+            "litellm.proxy.utils.get_custom_url", return_value="https://test.litellm.ai"
+        ):
             # Test with existing_key - should NOT be in URL
             redirect_url = SSOAuthenticationHandler.get_redirect_url_for_sso(
                 request=mock_request,
@@ -4308,7 +4405,9 @@ class TestCLIKeyRegenerationFlow:
         mock_request = MagicMock()
         mock_request.base_url = "https://test.litellm.ai/"
 
-        with patch("litellm.proxy.utils.get_custom_url", return_value="https://test.litellm.ai"):
+        with patch(
+            "litellm.proxy.utils.get_custom_url", return_value="https://test.litellm.ai"
+        ):
             # Test without existing_key
             redirect_url = SSOAuthenticationHandler.get_redirect_url_for_sso(
                 request=mock_request, sso_callback_route="sso/callback"
@@ -4431,7 +4530,9 @@ class TestCLIKeyRegenerationFlow:
         prisma_client = MagicMock()
         prisma_client.db.litellm_teamtable.find_many = find_many
 
-        details = await fetch_cli_sso_team_details(prisma_client=prisma_client, teams=["team-a"])
+        details = await fetch_cli_sso_team_details(
+            prisma_client=prisma_client, teams=["team-a"]
+        )
 
         assert find_many.await_args.kwargs["include"] == {"litellm_model_table": True}
         assert [detail.model_dump() for detail in details] == [
@@ -4456,12 +4557,24 @@ class TestCLIKeyRegenerationFlow:
         )
 
         failing_client = MagicMock()
-        failing_client.db.litellm_teamtable.find_many = AsyncMock(side_effect=Exception("connection reset"))
-        assert await fetch_cli_sso_team_details(prisma_client=failing_client, teams=["team-a"]) is None
+        failing_client.db.litellm_teamtable.find_many = AsyncMock(
+            side_effect=Exception("connection reset")
+        )
+        assert (
+            await fetch_cli_sso_team_details(
+                prisma_client=failing_client, teams=["team-a"]
+            )
+            is None
+        )
 
         empty_client = MagicMock()
         empty_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[])
-        assert await fetch_cli_sso_team_details(prisma_client=empty_client, teams=["team-a"]) == ()
+        assert (
+            await fetch_cli_sso_team_details(
+                prisma_client=empty_client, teams=["team-a"]
+            )
+            == ()
+        )
 
     @pytest.mark.asyncio
     async def test_fetch_cli_sso_team_details_follows_the_user_record_order(self):
@@ -4558,14 +4671,18 @@ class TestCLIKeyRegenerationFlow:
         "team_details",
         [
             pytest.param(None, id="detail_fetch_failed"),
-            pytest.param([{"team_id": "team-other", "team_models": []}], id="selected_team_absent"),
+            pytest.param(
+                [{"team_id": "team-other", "team_models": []}], id="selected_team_absent"
+            ),
             pytest.param(
                 [{"team_id": "team-a", "team_alias": "Team A"}],
                 id="legacy_detail_without_grants",
             ),
         ],
     )
-    async def test_cli_poll_key_refuses_to_mint_when_team_grants_are_unknown(self, team_details):
+    async def test_cli_poll_key_refuses_to_mint_when_team_grants_are_unknown(
+        self, team_details
+    ):
         """An unknown team grant must never be minted as an empty one.
 
         get_complete_model_list falls through to the whole proxy model list when both
@@ -4701,7 +4818,9 @@ class TestCLIKeyRegenerationFlow:
             ),
             patch(
                 "litellm.proxy.auth.auth_checks.get_team_object",
-                new=AsyncMock(side_effect=AssertionError("team lookup must be skipped")),
+                new=AsyncMock(
+                    side_effect=AssertionError("team lookup must be skipped")
+                ),
             ),
         ):
             result = await cli_poll_key(
@@ -4783,7 +4902,9 @@ class TestGetAppRolesFromIdToken:
 
             # Assert
             assert result == ["Admin", "User", "Developer"]
-            mock_jwt_decode.assert_called_once_with(mock_token, options={"verify_signature": False})
+            mock_jwt_decode.assert_called_once_with(
+                mock_token, options={"verify_signature": False}
+            )
 
     def test_app_roles_picked_when_both_exist(self):
         """Test that 'app_roles' takes precedence when both 'app_roles' and 'roles' exist"""
@@ -4902,7 +5023,9 @@ class TestProcessSSOJWTAccessToken:
             "groups": ["team1", "team2", "team3"],
         }
 
-    def test_process_sso_jwt_access_token_with_existing_team_ids(self, mock_jwt_handler, sample_jwt_token):
+    def test_process_sso_jwt_access_token_with_existing_team_ids(
+        self, mock_jwt_handler, sample_jwt_token
+    ):
         """Test that existing team IDs are not overwritten"""
         from litellm.proxy.management_endpoints.ui_sso import (
             process_sso_jwt_access_token,
@@ -4957,13 +5080,17 @@ class TestProcessSSOJWTAccessToken:
             )
 
             # Assert
-            mock_jwt_decode.assert_called_once_with(sample_jwt_token, options={"verify_signature": False})
+            mock_jwt_decode.assert_called_once_with(
+                sample_jwt_token, options={"verify_signature": False}
+            )
 
             # Verify team_ids was added to the dict as a key
             assert "team_ids" in result
             assert result["team_ids"] == ["team1", "team2", "team3"]
 
-    def test_process_sso_jwt_access_token_with_dict_existing_team_ids(self, mock_jwt_handler, sample_jwt_token):
+    def test_process_sso_jwt_access_token_with_dict_existing_team_ids(
+        self, mock_jwt_handler, sample_jwt_token
+    ):
         """Test that existing team IDs in dictionary are not overwritten"""
         from litellm.proxy.management_endpoints.ui_sso import (
             process_sso_jwt_access_token,
@@ -5005,7 +5132,9 @@ class TestProcessSSOJWTAccessToken:
 
         # Test with None access token
         with patch("jwt.decode") as mock_jwt_decode:
-            process_sso_jwt_access_token(access_token_str=None, sso_jwt_handler=mock_jwt_handler, result=result)
+            process_sso_jwt_access_token(
+                access_token_str=None, sso_jwt_handler=mock_jwt_handler, result=result
+            )
 
             # Assert nothing was processed
             mock_jwt_decode.assert_not_called()
@@ -5013,13 +5142,17 @@ class TestProcessSSOJWTAccessToken:
 
         # Test with empty string access token
         with patch("jwt.decode") as mock_jwt_decode:
-            process_sso_jwt_access_token(access_token_str="", sso_jwt_handler=mock_jwt_handler, result=result)
+            process_sso_jwt_access_token(
+                access_token_str="", sso_jwt_handler=mock_jwt_handler, result=result
+            )
 
             # Assert nothing was processed
             mock_jwt_decode.assert_not_called()
             assert result.team_ids == []
 
-    def test_process_sso_jwt_access_token_no_result(self, mock_jwt_handler, sample_jwt_token):
+    def test_process_sso_jwt_access_token_no_result(
+        self, mock_jwt_handler, sample_jwt_token
+    ):
         """Test that nothing happens when result is None"""
         from litellm.proxy.management_endpoints.ui_sso import (
             process_sso_jwt_access_token,
@@ -5036,7 +5169,9 @@ class TestProcessSSOJWTAccessToken:
             # Assert nothing was processed
             mock_jwt_decode.assert_not_called()
 
-    def test_process_sso_jwt_access_token_non_decode_exception_propagates(self, mock_jwt_handler, sample_jwt_token):
+    def test_process_sso_jwt_access_token_non_decode_exception_propagates(
+        self, mock_jwt_handler, sample_jwt_token
+    ):
         """Test that non-DecodeError JWT exceptions still propagate up."""
         import jwt as pyjwt
 
@@ -5046,7 +5181,9 @@ class TestProcessSSOJWTAccessToken:
 
         result = CustomOpenID(id="test_user", email="test@example.com", team_ids=[])
 
-        with patch("jwt.decode", side_effect=pyjwt.exceptions.InvalidKeyError("Invalid key")) as mock_jwt_decode:
+        with patch(
+            "jwt.decode", side_effect=pyjwt.exceptions.InvalidKeyError("Invalid key")
+        ) as mock_jwt_decode:
             with pytest.raises(pyjwt.exceptions.InvalidKeyError, match="Invalid key"):
                 process_sso_jwt_access_token(
                     access_token_str=sample_jwt_token,
@@ -5113,7 +5250,9 @@ class TestProcessSSOJWTAccessToken:
         assert result.team_ids == ["existing_team"]
         assert result.user_role is None
 
-    def test_process_sso_jwt_access_token_real_jwt_with_role_and_teams(self, mock_jwt_handler):
+    def test_process_sso_jwt_access_token_real_jwt_with_role_and_teams(
+        self, mock_jwt_handler
+    ):
         """Test that a real JWT containing role and team fields is correctly processed."""
         import jwt as pyjwt
 
@@ -5128,6 +5267,7 @@ class TestProcessSSOJWTAccessToken:
             "groups": ["team_alpha", "team_beta"],
         }
         real_jwt_token = pyjwt.encode(payload, "test-secret", algorithm="HS256")
+
 
         result = CustomOpenID(
             id="user123",
@@ -5279,9 +5419,15 @@ class TestGenericResponseConvertorNestedAttributes:
             # Current behavior: returns None for nested paths
             # Expected behavior with current implementation (no nested path support):
             assert result.id == "nested-user-456"
-            assert result.email == "john.doe@example.com"  # Can't access "attributes.email" with .get()
-            assert result.first_name == "John"  # Can't access "attributes.given_name" with .get()
-            assert result.last_name == "Doe"  # Can't access "attributes.family_name" with .get()
+            assert (
+                result.email == "john.doe@example.com"
+            )  # Can't access "attributes.email" with .get()
+            assert (
+                result.first_name == "John"
+            )  # Can't access "attributes.given_name" with .get()
+            assert (
+                result.last_name == "Doe"
+            )  # Can't access "attributes.family_name" with .get()
             assert result.display_name == "user-sub-123"  # Top-level attribute works
 
 
@@ -5455,8 +5601,14 @@ class TestGetGenericSSORedirectParams:
             assert redirect_params["code_challenge_method"] == "S256"
 
             # Verify code_challenge is correctly derived from code_verifier
-            expected_challenge_bytes = hashlib.sha256(code_verifier.encode("utf-8")).digest()
-            expected_challenge = base64.urlsafe_b64encode(expected_challenge_bytes).decode("utf-8").rstrip("=")
+            expected_challenge_bytes = hashlib.sha256(
+                code_verifier.encode("utf-8")
+            ).digest()
+            expected_challenge = (
+                base64.urlsafe_b64encode(expected_challenge_bytes)
+                .decode("utf-8")
+                .rstrip("=")
+            )
             assert redirect_params["code_challenge"] == expected_challenge
 
     def test_state_with_pkce_disabled(self):
@@ -5589,8 +5741,14 @@ class TestPKCEFunctionality:
         assert isinstance(code_verifier, str)
 
         # Verify code_challenge is correctly generated from code_verifier
-        expected_challenge_bytes = hashlib.sha256(code_verifier.encode("utf-8")).digest()
-        expected_challenge = base64.urlsafe_b64encode(expected_challenge_bytes).decode("utf-8").rstrip("=")
+        expected_challenge_bytes = hashlib.sha256(
+            code_verifier.encode("utf-8")
+        ).digest()
+        expected_challenge = (
+            base64.urlsafe_b64encode(expected_challenge_bytes)
+            .decode("utf-8")
+            .rstrip("=")
+        )
         assert code_challenge == expected_challenge
 
         # Verify both are base64url encoded (no padding)
@@ -5612,7 +5770,9 @@ class TestPKCEFunctionality:
         # Mock cache with async methods — use dict format (primary path)
         mock_cache = MagicMock(redis_cache=None)
         test_code_verifier = "test_code_verifier_abc123xyz"
-        mock_cache.async_get_cache = AsyncMock(return_value={"code_verifier": test_code_verifier})
+        mock_cache.async_get_cache = AsyncMock(
+            return_value={"code_verifier": test_code_verifier}
+        )
         mock_cache.async_delete_cache = AsyncMock()
 
         with (
@@ -5621,8 +5781,10 @@ class TestPKCEFunctionality:
             patch.dict(os.environ, {"GENERIC_CLIENT_USE_PKCE": "true"}),
         ):
             # Act
-            token_params = await SSOAuthenticationHandler.prepare_token_exchange_parameters(
-                request=mock_request, generic_include_client_id=False
+            token_params = (
+                await SSOAuthenticationHandler.prepare_token_exchange_parameters(
+                    request=mock_request, generic_include_client_id=False
+                )
             )
 
             # Assert
@@ -5633,7 +5795,9 @@ class TestPKCEFunctionality:
 
             # Verify cache was read but NOT deleted yet (deletion is deferred to after
             # successful token exchange to preserve the verifier for retries)
-            mock_cache.async_get_cache.assert_called_once_with(key=f"pkce_verifier:{test_state}")
+            mock_cache.async_get_cache.assert_called_once_with(
+                key=f"pkce_verifier:{test_state}"
+            )
             mock_cache.async_delete_cache.assert_not_called()
 
     @pytest.mark.asyncio
@@ -5646,7 +5810,9 @@ class TestPKCEFunctionality:
         # Mock SSO provider
         mock_sso = MagicMock()
         mock_redirect_response = MagicMock()
-        original_location = "https://auth.example.com/authorize?state=test456&client_id=abc"
+        original_location = (
+            "https://auth.example.com/authorize?state=test456&client_id=abc"
+        )
         mock_redirect_response.headers = {"location": original_location}
         mock_sso.get_login_redirect = AsyncMock(return_value=mock_redirect_response)
         mock_sso.__enter__ = MagicMock(return_value=mock_sso)
@@ -5732,7 +5898,9 @@ class TestPKCEFunctionality:
 
         with patch.dict(os.environ, {"GENERIC_CLIENT_USE_PKCE": "true"}):
             with patch("litellm.proxy.proxy_server.redis_usage_cache", mock_redis):
-                with patch("litellm.proxy.proxy_server.sso_flow_cache", mock_in_memory):
+                with patch(
+                    "litellm.proxy.proxy_server.sso_flow_cache", mock_in_memory
+                ):
                     # Pod A: start login, store code_verifier in "Redis"
                     await SSOAuthenticationHandler.get_generic_sso_redirect_response(
                         generic_sso=mock_sso,
@@ -5746,7 +5914,9 @@ class TestPKCEFunctionality:
                     stored_value = mock_redis._store[stored_key]
                     # Stored as JSON-serialized dict for Redis compatibility
                     stored_dict = json.loads(stored_value)
-                    assert isinstance(stored_dict, dict) and "code_verifier" in stored_dict
+                    assert (
+                        isinstance(stored_dict, dict) and "code_verifier" in stored_dict
+                    )
                     assert len(stored_dict["code_verifier"]) == 43
 
                     # Pod B: callback with same state, retrieve from "Redis"
@@ -5801,7 +5971,9 @@ class TestPKCEFunctionality:
 
         with patch.dict(os.environ, {"GENERIC_CLIENT_USE_PKCE": "true"}):
             with patch("litellm.proxy.proxy_server.redis_usage_cache", None):
-                with patch("litellm.proxy.proxy_server.sso_flow_cache", mock_in_memory):
+                with patch(
+                    "litellm.proxy.proxy_server.sso_flow_cache", mock_in_memory
+                ):
                     # Pod A: start login, store code_verifier in in-memory cache
                     await SSOAuthenticationHandler.get_generic_sso_redirect_response(
                         generic_sso=mock_sso,
@@ -5810,9 +5982,14 @@ class TestPKCEFunctionality:
                     )
                     mock_in_memory.async_set_cache.assert_called_once()
                     stored_key = mock_in_memory.async_set_cache.call_args.kwargs["key"]
-                    stored_value = mock_in_memory.async_set_cache.call_args.kwargs["value"]
+                    stored_value = mock_in_memory.async_set_cache.call_args.kwargs[
+                        "value"
+                    ]
                     assert stored_key == "pkce_verifier:fallback_state_xyz"
-                    assert isinstance(stored_value, dict) and len(stored_value["code_verifier"]) == 43
+                    assert (
+                        isinstance(stored_value, dict)
+                        and len(stored_value["code_verifier"]) == 43
+                    )
 
                     # Same pod: callback retrieves from in-memory cache
                     mock_request = MagicMock(spec=Request)
@@ -5821,10 +5998,14 @@ class TestPKCEFunctionality:
                         request=mock_request, generic_include_client_id=False
                     )
                     assert "code_verifier" in token_params
-                    assert token_params["code_verifier"] == stored_value["code_verifier"]
+                    assert (
+                        token_params["code_verifier"] == stored_value["code_verifier"]
+                    )
                     # Cache key returned for deferred deletion after successful exchange
                     assert token_params["_pkce_cache_key"] == stored_key
-                    mock_in_memory.async_get_cache.assert_called_once_with(key=stored_key)
+                    mock_in_memory.async_get_cache.assert_called_once_with(
+                        key=stored_key
+                    )
                     # Deletion is deferred — not called by prepare_token_exchange_parameters
                     mock_in_memory.async_delete_cache.assert_not_called()
 
@@ -5846,8 +6027,10 @@ class TestPKCEFunctionality:
         ):
             mock_request = MagicMock(spec=Request)
             mock_request.query_params = {}
-            token_params = await SSOAuthenticationHandler.prepare_token_exchange_parameters(
-                request=mock_request, generic_include_client_id=False
+            token_params = (
+                await SSOAuthenticationHandler.prepare_token_exchange_parameters(
+                    request=mock_request, generic_include_client_id=False
+                )
             )
             assert "code_verifier" not in token_params
             mock_redis.async_get_cache.assert_not_called()
@@ -5883,10 +6066,12 @@ class TestPKCEFunctionality:
             # Verify redirect_uri is forwarded (required by strict OAuth providers)
             assert post_data.get("redirect_uri") == "https://proxy.example.com/callback"
             # Verify credentials are NOT double-sent in the POST body when using Basic Auth
-            assert "client_secret" not in post_data, "client_secret must not appear in POST body when using Basic Auth"
-            assert "client_id" not in post_data, (
-                "client_id must not appear in POST body when using Basic Auth (include_client_id=False)"
-            )
+            assert (
+                "client_secret" not in post_data
+            ), "client_secret must not appear in POST body when using Basic Auth"
+            assert (
+                "client_id" not in post_data
+            ), "client_id must not appear in POST body when using Basic Auth (include_client_id=False)"
             return mock_response
 
         # get_async_httpx_client returns a client directly (no context manager).
@@ -5896,7 +6081,9 @@ class TestPKCEFunctionality:
         mock_userinfo_client = MagicMock()
         mock_userinfo_client.get = AsyncMock(return_value=mock_userinfo_response)
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_get_client.side_effect = [mock_token_client, mock_userinfo_client]
 
             result = await SSOAuthenticationHandler._pkce_token_exchange(
@@ -5915,7 +6102,9 @@ class TestPKCEFunctionality:
         assert result["email"] == "user@example.com"
         # id_token was explicit null in token_response — the merge loop must remove it
         # rather than leaving "id_token": None in the result.
-        assert "id_token" not in result, "null id_token from token endpoint must be absent in merged result"
+        assert (
+            "id_token" not in result
+        ), "null id_token from token endpoint must be absent in merged result"
         # Verify userinfo GET used the correct Bearer token header
         get_call = mock_userinfo_client.get.call_args
         assert get_call is not None
@@ -5935,12 +6124,18 @@ class TestPKCEFunctionality:
         async def fake_post(*args, **kwargs):
             headers = kwargs.get("headers", {})
             auth_header = headers.get("Authorization", "")
-            assert not auth_header.startswith("Basic "), "Should NOT use Basic Auth when include_client_id=True"
+            assert not auth_header.startswith(
+                "Basic "
+            ), "Should NOT use Basic Auth when include_client_id=True"
             data = kwargs.get("data", {})
             assert "client_id" in data
             assert "client_secret" in data
-            assert data.get("code_verifier") == "verifier_xyz", "code_verifier must be in POST body"
-            assert data.get("redirect_uri") == "https://proxy.example.com/callback", "redirect_uri must be forwarded"
+            assert (
+                data.get("code_verifier") == "verifier_xyz"
+            ), "code_verifier must be in POST body"
+            assert (
+                data.get("redirect_uri") == "https://proxy.example.com/callback"
+            ), "redirect_uri must be forwarded"
             mock = MagicMock()
             mock.status_code = 200
             mock.json.return_value = token_resp
@@ -5956,7 +6151,9 @@ class TestPKCEFunctionality:
         mock_userinfo_client = MagicMock()
         mock_userinfo_client.get = AsyncMock(return_value=mock_userinfo)
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_get_client.side_effect = [mock_token_client, mock_userinfo_client]
 
             result = await SSOAuthenticationHandler._pkce_token_exchange(
@@ -5988,7 +6185,9 @@ class TestPKCEFunctionality:
             "error_description": "Code already used",
         }
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_client = MagicMock()
             mock_resp = MagicMock()
             mock_resp.status_code = 200
@@ -6020,10 +6219,16 @@ class TestPKCEFunctionality:
 
         payload = {"sub": "user_from_jwt", "email": "jwt@example.com"}
         # Build a minimal JWT (header.payload.signature — signature not verified)
-        encoded_payload = base64.urlsafe_b64encode(_json.dumps(payload).encode()).rstrip(b"=").decode()
+        encoded_payload = (
+            base64.urlsafe_b64encode(_json.dumps(payload).encode())
+            .rstrip(b"=")
+            .decode()
+        )
         fake_id_token = f"eyJhbGciOiJSUzI1NiJ9.{encoded_payload}.fakesig"
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_client = MagicMock()
             mock_fail = MagicMock()
             mock_fail.status_code = 503
@@ -6049,7 +6254,11 @@ class TestPKCEFunctionality:
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
         payload = {"sub": "id_token_user", "email": "id@example.com"}
-        encoded_payload = base64.urlsafe_b64encode(_json.dumps(payload).encode()).rstrip(b"=").decode()
+        encoded_payload = (
+            base64.urlsafe_b64encode(_json.dumps(payload).encode())
+            .rstrip(b"=")
+            .decode()
+        )
         fake_id_token = f"eyJhbGciOiJSUzI1NiJ9.{encoded_payload}.fakesig"
 
         # No httpx call should happen when userinfo_endpoint is None
@@ -6069,7 +6278,9 @@ class TestPKCEFunctionality:
         from litellm.proxy._types import ProxyException
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_client = MagicMock()
             mock_fail = MagicMock()
             mock_fail.status_code = 503
@@ -6098,7 +6309,9 @@ class TestPKCEFunctionality:
         mock_resp.status_code = 200
         mock_resp.json.return_value = None  # HTTP 200 with null JSON body
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_client = MagicMock()
             mock_client.get = AsyncMock(return_value=mock_resp)
             mock_get_client.return_value = mock_client
@@ -6149,7 +6362,10 @@ class TestPKCEFunctionality:
                     request=mock_request, generic_include_client_id=False
                 )
 
-        assert "verifier not found" in exc_info.value.message.lower() or "cache" in exc_info.value.message.lower()
+        assert (
+            "verifier not found" in exc_info.value.message.lower()
+            or "cache" in exc_info.value.message.lower()
+        )
         assert str(exc_info.value.code) == "401"
 
     @pytest.mark.asyncio
@@ -6168,10 +6384,14 @@ class TestPKCEFunctionality:
         async def fake_post(*args, **kwargs):
             headers = kwargs.get("headers", {})
             auth_header = headers.get("Authorization", "")
-            assert not auth_header.startswith("Basic "), "Public client must not use Basic Auth"
+            assert not auth_header.startswith(
+                "Basic "
+            ), "Public client must not use Basic Auth"
             data = kwargs.get("data", {})
             assert data.get("client_id") == "public_client_id"
-            assert "client_secret" not in data, "No secret should be sent for public client"
+            assert (
+                "client_secret" not in data
+            ), "No secret should be sent for public client"
             assert data.get("code_verifier") == "public_verifier"
             mock = MagicMock()
             mock.status_code = 200
@@ -6188,7 +6408,9 @@ class TestPKCEFunctionality:
         mock_userinfo_client = MagicMock()
         mock_userinfo_client.get = AsyncMock(return_value=mock_userinfo)
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_get_client.side_effect = [mock_token_client, mock_userinfo_client]
 
             result = await SSOAuthenticationHandler._pkce_token_exchange(
@@ -6216,16 +6438,22 @@ class TestPKCEFunctionality:
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
         failing_cache = MagicMock()
-        failing_cache.async_delete_cache = AsyncMock(side_effect=Exception("Redis down"))
+        failing_cache.async_delete_cache = AsyncMock(
+            side_effect=Exception("Redis down")
+        )
 
         # Should NOT raise even though the underlying cache delete fails
         with (
             patch("litellm.proxy.proxy_server.redis_usage_cache", None),
             patch("litellm.proxy.proxy_server.sso_flow_cache", failing_cache),
         ):
-            await SSOAuthenticationHandler._delete_pkce_verifier("pkce_verifier:test_state")
+            await SSOAuthenticationHandler._delete_pkce_verifier(
+                "pkce_verifier:test_state"
+            )
 
-        failing_cache.async_delete_cache.assert_called_once_with(key="pkce_verifier:test_state")
+        failing_cache.async_delete_cache.assert_called_once_with(
+            key="pkce_verifier:test_state"
+        )
 
     @pytest.mark.asyncio
     async def test_pkce_cache_miss_unexpected_format_raises_proxy_exception(self):
@@ -6313,7 +6541,8 @@ class TestPKCEFunctionality:
         mock_cache.async_get_cache.assert_called_once()
         # Verify the warning was actually logged
         assert any(
-            "verifier not found" in r.message.lower() or "code_verifier" in r.message.lower()
+            "verifier not found" in r.message.lower()
+            or "code_verifier" in r.message.lower()
             for r in caplog.records
             if r.levelno >= logging.WARNING
         ), f"Expected a cache-miss warning. Records: {[r.message for r in caplog.records]}"
@@ -6331,7 +6560,9 @@ class TestPKCEFunctionality:
         mock_response.status_code = 401
         mock_response.text = "Unauthorized"
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_client = MagicMock()
             mock_client.post = AsyncMock(return_value=mock_response)
             mock_get_client.return_value = mock_client
@@ -6353,7 +6584,9 @@ class TestPKCEFunctionality:
         assert str(exc_info.value.code) == "401"
 
     @pytest.mark.asyncio
-    async def test_pkce_cache_miss_unexpected_format_non_strict_logs_warning(self, caplog):
+    async def test_pkce_cache_miss_unexpected_format_non_strict_logs_warning(
+        self, caplog
+    ):
         """When cached data has an unexpected format (e.g. integer from corrupt Redis)
         in non-strict mode, prepare_token_exchange_parameters logs a warning and
         returns params without code_verifier rather than raising."""
@@ -6397,7 +6630,9 @@ class TestPKCEFunctionality:
         mock_cache.async_get_cache.assert_called_once()
         # Verify a warning was logged about the unexpected format or cache miss
         assert any(
-            "verifier" in r.message.lower() or "format" in r.message.lower() or "cache" in r.message.lower()
+            "verifier" in r.message.lower()
+            or "format" in r.message.lower()
+            or "cache" in r.message.lower()
             for r in caplog.records
             if r.levelno >= logging.WARNING
         ), f"Expected a format/cache warning. Records: {[r.message for r in caplog.records]}"
@@ -6441,7 +6676,9 @@ class TestPKCEFunctionality:
         from litellm.proxy._types import ProxyException
         from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_client = MagicMock()
             mock_resp = MagicMock()
             mock_resp.status_code = 200
@@ -6475,7 +6712,9 @@ class TestPKCEFunctionality:
 
         body_without_token = {"token_type": "Bearer", "scope": "openid"}
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client") as mock_get_client:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.get_async_httpx_client"
+        ) as mock_get_client:
             mock_client = MagicMock()
             mock_resp = MagicMock()
             mock_resp.status_code = 200
@@ -6496,7 +6735,10 @@ class TestPKCEFunctionality:
                     additional_headers={},
                 )
 
-        assert "no access_token" in exc_info.value.message or "access_token" in exc_info.value.message
+        assert (
+            "no access_token" in exc_info.value.message
+            or "access_token" in exc_info.value.message
+        )
         assert str(exc_info.value.code) == "401"
 
 
@@ -6582,7 +6824,9 @@ class TestAddMissingTeamMember:
             teams=None,  # Bug: NewUserResponse defaults to None
         )
 
-        with patch("litellm.proxy.management_endpoints.ui_sso.add_missing_team_member") as mock_add_member:
+        with patch(
+            "litellm.proxy.management_endpoints.ui_sso.add_missing_team_member"
+        ) as mock_add_member:
             await SSOAuthenticationHandler.add_user_to_teams_from_sso_response(
                 result=sso_result,
                 user_info=new_user_info,
@@ -6641,7 +6885,9 @@ class TestAddMissingTeamMember:
             ),
         ],
     )
-    async def test_add_missing_team_member_handles_all_user_types(self, user_info_factory, expected_teams_added):
+    async def test_add_missing_team_member_handles_all_user_types(
+        self, user_info_factory, expected_teams_added
+    ):
         """Only the SSO teams the user is not already on are added."""
         from litellm.proxy.management_endpoints.ui_sso import add_missing_team_member
 
@@ -6814,15 +7060,17 @@ async def test_role_mappings_override_default_internal_user_params():
             new_user_request = call_args.kwargs["data"]
 
             # The role from SSO should be preserved, not overridden by default_internal_user_params
-            assert new_user_request.user_role == "proxy_admin", (
-                "SSO-extracted role should override default_internal_user_params role"
-            )
+            assert (
+                new_user_request.user_role == "proxy_admin"
+            ), "SSO-extracted role should override default_internal_user_params role"
 
             # Other default params should still be applied
-            assert new_user_request.max_budget == 100, "max_budget from default_internal_user_params should be applied"
-            assert new_user_request.budget_duration == "30d", (
-                "budget_duration from default_internal_user_params should be applied"
-            )
+            assert (
+                new_user_request.max_budget == 100
+            ), "max_budget from default_internal_user_params should be applied"
+            assert (
+                new_user_request.budget_duration == "30d"
+            ), "budget_duration from default_internal_user_params should be applied"
 
     finally:
         # Restore original default_internal_user_params (always assign, never delattr —
@@ -6893,17 +7141,19 @@ async def test_sso_role_preserved_without_role_mappings():
             new_user_request = call_args.kwargs["data"]
 
             # SSO role should be preserved even without role_mappings configured
-            assert new_user_request.user_role == "proxy_admin", (
-                "SSO role from app_roles should not be overwritten by default_internal_user_params"
-            )
+            assert (
+                new_user_request.user_role == "proxy_admin"
+            ), "SSO role from app_roles should not be overwritten by default_internal_user_params"
 
             # Other defaults should still apply
-            assert new_user_request.max_budget == 50, "max_budget from default_internal_user_params should be applied"
+            assert (
+                new_user_request.max_budget == 50
+            ), "max_budget from default_internal_user_params should be applied"
 
             # Verify user_defined_values was also updated (it's mutated in-place)
-            assert user_defined_values["user_role"] == "proxy_admin", (
-                "user_defined_values should retain the SSO role after insert_sso_user"
-            )
+            assert (
+                user_defined_values["user_role"] == "proxy_admin"
+            ), "user_defined_values should retain the SSO role after insert_sso_user"
 
     finally:
         # Restore original default_internal_user_params (always assign, never delattr —
@@ -7012,7 +7262,10 @@ class TestSSOReadinessEndpoint:
                 assert data["sso_configured"] is True
                 assert data["provider"] == "google"
                 assert "GOOGLE_CLIENT_SECRET" in data["missing_environment_variables"]
-                assert "Google SSO is configured but missing required environment variables" in data["message"]
+                assert (
+                    "Google SSO is configured but missing required environment variables"
+                    in data["message"]
+                )
         finally:
             app.dependency_overrides.clear()
 
@@ -7087,7 +7340,9 @@ class TestSSOReadinessEndpoint:
                     assert data["sso_configured"] is True
                     assert data["provider"] == expected_provider
                     assert data["status"] == "unhealthy"
-                    assert set(data["missing_environment_variables"]) == set(expected_missing_vars)
+                    assert set(data["missing_environment_variables"]) == set(
+                        expected_missing_vars
+                    )
         finally:
             app.dependency_overrides.clear()
 
@@ -7155,7 +7410,9 @@ class TestSSOReadinessEndpoint:
                     assert data["sso_configured"] is True
                     assert data["provider"] == expected_provider
                     assert data["status"] == "unhealthy"
-                    assert set(data["missing_environment_variables"]) == set(expected_missing_vars)
+                    assert set(data["missing_environment_variables"]) == set(
+                        expected_missing_vars
+                    )
         finally:
             app.dependency_overrides.clear()
 
@@ -7187,9 +7444,13 @@ class TestCustomMicrosoftSSO:
         discovery = await sso.get_discovery_document()
 
         assert (
-            discovery["authorization_endpoint"] == "https://login.microsoftonline.com/test-tenant/oauth2/v2.0/authorize"
+            discovery["authorization_endpoint"]
+            == "https://login.microsoftonline.com/test-tenant/oauth2/v2.0/authorize"
         )
-        assert discovery["token_endpoint"] == "https://login.microsoftonline.com/test-tenant/oauth2/v2.0/token"
+        assert (
+            discovery["token_endpoint"]
+            == "https://login.microsoftonline.com/test-tenant/oauth2/v2.0/token"
+        )
         assert discovery["userinfo_endpoint"] == "https://graph.microsoft.com/v1.0/me"
 
     @pytest.mark.asyncio
@@ -7253,8 +7514,13 @@ class TestCustomMicrosoftSSO:
             # Custom auth endpoint
             assert discovery["authorization_endpoint"] == custom_auth_endpoint
             # Default token and userinfo endpoints
-            assert discovery["token_endpoint"] == "https://login.microsoftonline.com/test-tenant/oauth2/v2.0/token"
-            assert discovery["userinfo_endpoint"] == "https://graph.microsoft.com/v1.0/me"
+            assert (
+                discovery["token_endpoint"]
+                == "https://login.microsoftonline.com/test-tenant/oauth2/v2.0/token"
+            )
+            assert (
+                discovery["userinfo_endpoint"] == "https://graph.microsoft.com/v1.0/me"
+            )
 
     def test_custom_microsoft_sso_uses_common_tenant_when_none(self):
         """
@@ -7292,7 +7558,9 @@ async def test_setup_team_mappings():
     mock_prisma = MagicMock()
     mock_sso_config = MagicMock()
     mock_sso_config.sso_settings = {"team_mappings": {"team_ids_jwt_field": "groups"}}
-    mock_prisma.db.litellm_ssoconfig.find_unique = AsyncMock(return_value=mock_sso_config)
+    mock_prisma.db.litellm_ssoconfig.find_unique = AsyncMock(
+        return_value=mock_sso_config
+    )
 
     with patch(
         "litellm.proxy.utils.get_prisma_client_or_throw",
@@ -7305,7 +7573,9 @@ async def test_setup_team_mappings():
         assert result is not None
         assert isinstance(result, TeamMappings)
         assert result.team_ids_jwt_field == "groups"
-        mock_prisma.db.litellm_ssoconfig.find_unique.assert_called_once_with(where={"id": "sso_config"})
+        mock_prisma.db.litellm_ssoconfig.find_unique.assert_called_once_with(
+            where={"id": "sso_config"}
+        )
 
 
 # ============================================================================
@@ -7585,7 +7855,9 @@ def test_process_sso_jwt_access_token_extracts_role_from_nested_field():
         user_role=None,
     )
 
-    with patch.dict(os.environ, {"GENERIC_USER_ROLE_ATTRIBUTE": "resource_access.my-client.roles"}):
+    with patch.dict(
+        os.environ, {"GENERIC_USER_ROLE_ATTRIBUTE": "resource_access.my-client.roles"}
+    ):
         process_sso_jwt_access_token(
             access_token_str=access_token_str,
             sso_jwt_handler=None,
@@ -7646,7 +7918,9 @@ def test_generic_response_convertor_with_extra_attributes(monkeypatch):
     from litellm.proxy.management_endpoints.ui_sso import generic_response_convertor
 
     monkeypatch.setenv("GENERIC_CLIENT_ID", "test_client")
-    monkeypatch.setenv("GENERIC_USER_EXTRA_ATTRIBUTES", "custom_field1,custom_field2,custom_field3")
+    monkeypatch.setenv(
+        "GENERIC_USER_EXTRA_ATTRIBUTES", "custom_field1,custom_field2,custom_field3"
+    )
 
     mock_response = {
         "sub": "user-id-123",
@@ -7710,7 +7984,9 @@ def test_generic_response_convertor_extra_attributes_with_nested_paths(monkeypat
     from litellm.proxy.management_endpoints.ui_sso import generic_response_convertor
 
     monkeypatch.setenv("GENERIC_CLIENT_ID", "test_client")
-    monkeypatch.setenv("GENERIC_USER_EXTRA_ATTRIBUTES", "org_info.department,org_info.manager")
+    monkeypatch.setenv(
+        "GENERIC_USER_EXTRA_ATTRIBUTES", "org_info.department,org_info.manager"
+    )
 
     mock_response = {
         "sub": "user-id-123",
@@ -7870,7 +8146,10 @@ class TestCliSsoAttributionMetadata:
 
         get_user_info_mock.assert_awaited_once()
         assert get_user_info_mock.call_args.kwargs["user_defined_values"] is not None
-        assert get_user_info_mock.call_args.kwargs["user_defined_values"]["user_id"] == "cli-test-user"
+        assert (
+            get_user_info_mock.call_args.kwargs["user_defined_values"]["user_id"]
+            == "cli-test-user"
+        )
 
     @pytest.mark.asyncio
     async def test_cli_sso_callback_rejects_restricted_sso_group(self):
@@ -7962,7 +8241,7 @@ class TestCliSsoAttributionMetadata:
             "session_data": None,
         }
         mock_prisma = MagicMock()
-        saved_metadata: Final = json.loads('{"level":' * 110 + '"recorded"' + "}" * 110)
+        saved_metadata: Final = json.loads('{"level":' * 110 + '"recorded"' + '}' * 110)
         mock_prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(metadata=saved_metadata))
         mock_prisma.db.litellm_usertable.update_many = AsyncMock()
         mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
@@ -8005,9 +8284,13 @@ class TestCliSsoAttributionMetadata:
             )
 
         flow_data = mock_cache.set_cache.call_args.kwargs["value"]
-        assert flow_data["session_data"]["attribution_metadata"] == {"acme_employment_type": "contractor"}
+        assert flow_data["session_data"]["attribution_metadata"] == {
+            "acme_employment_type": "contractor"
+        }
         mock_prisma.db.litellm_usertable.update_many.assert_awaited_once()
-        update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs["data"]
+        update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs[
+            "data"
+        ]
         metadata: Final = json.loads(update_data["metadata"])
         assert metadata["acme_employment_type"] == "contractor"
         assert metadata == {**saved_metadata, "acme_employment_type": "contractor"}
@@ -8060,7 +8343,9 @@ class TestValidateReturnTo:
     def test_returns_false_when_no_control_plane_url_configured(self, monkeypatch):
         """return_to should be silently ignored if control_plane_url is not in general_settings."""
         monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
-        result = SSOAuthenticationHandler._validate_return_to("https://cp.example.com/ui")
+        result = SSOAuthenticationHandler._validate_return_to(
+            "https://cp.example.com/ui"
+        )
         assert result is False
 
     def test_allows_matching_origin(self, monkeypatch):
@@ -8070,7 +8355,9 @@ class TestValidateReturnTo:
             {"control_plane_url": "https://cp.example.com"},
         )
         # Should not raise
-        SSOAuthenticationHandler._validate_return_to("https://cp.example.com/ui?page=models")
+        SSOAuthenticationHandler._validate_return_to(
+            "https://cp.example.com/ui?page=models"
+        )
 
     def test_allows_matching_origin_with_trailing_slash(self, monkeypatch):
         """Trailing slash on control_plane_url should not affect origin comparison."""
@@ -8087,7 +8374,9 @@ class TestValidateReturnTo:
             {"control_plane_url": "https://cp.example.com"},
         )
         with pytest.raises(HTTPException) as exc_info:
-            SSOAuthenticationHandler._validate_return_to("https://cp.example.com.evil.com/steal")
+            SSOAuthenticationHandler._validate_return_to(
+                "https://cp.example.com.evil.com/steal"
+            )
         assert exc_info.value.status_code == 400
 
     def test_rejects_different_origin(self, monkeypatch):
@@ -8126,7 +8415,9 @@ class TestValidateReturnTo:
             {"control_plane_url": "https://cp.example.com"},
         )
         with pytest.raises(HTTPException) as exc_info:
-            SSOAuthenticationHandler._validate_return_to("https://cp.example.com:8443/ui")
+            SSOAuthenticationHandler._validate_return_to(
+                "https://cp.example.com:8443/ui"
+            )
         assert exc_info.value.status_code == 400
 
     def test_allows_explicit_default_port(self, monkeypatch):
@@ -8329,7 +8620,9 @@ class TestPKCEStateCookieBinding:
             SSOAuthenticationHandler,
         )
 
-        mock_redirect = RedirectResponse(url="https://idp.example.com/authorize?state=test-state-xyz")
+        mock_redirect = RedirectResponse(
+            url="https://idp.example.com/authorize?state=test-state-xyz"
+        )
         mock_generic_sso = MagicMock()
         mock_generic_sso.__enter__ = MagicMock(return_value=mock_generic_sso)
         mock_generic_sso.__exit__ = MagicMock(return_value=None)
@@ -8350,8 +8643,12 @@ class TestPKCEStateCookieBinding:
 
         assert response is not None
         cookie_headers = response.headers.getlist("set-cookie")
-        cookie_str = next((c for c in cookie_headers if "litellm_oauth_state=" in c), None)
-        assert cookie_str is not None, f"litellm_oauth_state cookie not set; got: {cookie_headers}"
+        cookie_str = next(
+            (c for c in cookie_headers if "litellm_oauth_state=" in c), None
+        )
+        assert (
+            cookie_str is not None
+        ), f"litellm_oauth_state cookie not set; got: {cookie_headers}"
         assert "test-state-xyz" in cookie_str
         assert "HttpOnly" in cookie_str
         assert "SameSite=lax" in cookie_str
@@ -8373,7 +8670,9 @@ class TestPKCEStateCookieBinding:
             SSOAuthenticationHandler,
         )
 
-        mock_redirect = RedirectResponse(url="https://idp.example.com/authorize?state=test-state-xyz")
+        mock_redirect = RedirectResponse(
+            url="https://idp.example.com/authorize?state=test-state-xyz"
+        )
         mock_generic_sso = MagicMock()
         mock_generic_sso.__enter__ = MagicMock(return_value=mock_generic_sso)
         mock_generic_sso.__exit__ = MagicMock(return_value=None)
@@ -8394,9 +8693,9 @@ class TestPKCEStateCookieBinding:
 
         assert response is not None
         cookie_headers = response.headers.getlist("set-cookie")
-        assert not any("litellm_oauth_state=" in c for c in cookie_headers), (
-            f"litellm_oauth_state cookie set on non-PKCE flow; got: {cookie_headers}"
-        )
+        assert not any(
+            "litellm_oauth_state=" in c for c in cookie_headers
+        ), f"litellm_oauth_state cookie set on non-PKCE flow; got: {cookie_headers}"
 
     @pytest.mark.asyncio
     async def test_redirect_response_drops_secure_flag_for_http_dev(self):
@@ -8409,7 +8708,9 @@ class TestPKCEStateCookieBinding:
             SSOAuthenticationHandler,
         )
 
-        mock_redirect = RedirectResponse(url="http://idp.local/authorize?state=local-dev-state")
+        mock_redirect = RedirectResponse(
+            url="http://idp.local/authorize?state=local-dev-state"
+        )
         mock_generic_sso = MagicMock()
         mock_generic_sso.__enter__ = MagicMock(return_value=mock_generic_sso)
         mock_generic_sso.__exit__ = MagicMock(return_value=None)
@@ -8433,12 +8734,16 @@ class TestPKCEStateCookieBinding:
             )
 
         cookie_headers = response.headers.getlist("set-cookie")
-        cookie_str = next((c for c in cookie_headers if "litellm_oauth_state=" in c), None)
+        cookie_str = next(
+            (c for c in cookie_headers if "litellm_oauth_state=" in c), None
+        )
         assert cookie_str is not None
         assert "Secure" not in cookie_str
 
     @pytest.mark.asyncio
-    async def test_redirect_response_sets_secure_flag_behind_trusted_tls_terminating_proxy(self, monkeypatch):
+    async def test_redirect_response_sets_secure_flag_behind_trusted_tls_terminating_proxy(
+        self, monkeypatch
+    ):
         """Regression: litellm sees a plain-HTTP hop when TLS terminates at a reverse
         proxy. The Secure flag must still be set when the direct peer is a configured
         trusted proxy and it reports X-Forwarded-Proto: https -- but NOT from an
@@ -8450,7 +8755,9 @@ class TestPKCEStateCookieBinding:
             SSOAuthenticationHandler,
         )
 
-        mock_redirect = RedirectResponse(url="http://idp.internal/authorize?state=behind-proxy-state")
+        mock_redirect = RedirectResponse(
+            url="http://idp.internal/authorize?state=behind-proxy-state"
+        )
         mock_generic_sso = MagicMock()
         mock_generic_sso.__enter__ = MagicMock(return_value=mock_generic_sso)
         mock_generic_sso.__exit__ = MagicMock(return_value=None)
@@ -8482,12 +8789,16 @@ class TestPKCEStateCookieBinding:
             )
 
         cookie_headers = response.headers.getlist("set-cookie")
-        cookie_str = next((c for c in cookie_headers if "litellm_oauth_state=" in c), None)
+        cookie_str = next(
+            (c for c in cookie_headers if "litellm_oauth_state=" in c), None
+        )
         assert cookie_str is not None
         assert "Secure" in cookie_str
 
     @pytest.mark.asyncio
-    async def test_redirect_response_ignores_spoofed_forwarded_proto_without_trust_config(self, monkeypatch):
+    async def test_redirect_response_ignores_spoofed_forwarded_proto_without_trust_config(
+        self, monkeypatch
+    ):
         """The same X-Forwarded-Proto: https header must NOT flip Secure on when no
         trusted-proxy config is present -- honoring it unconditionally would let any
         client spoof the header and would not itself be the vulnerability the ticket
@@ -8498,7 +8809,9 @@ class TestPKCEStateCookieBinding:
             SSOAuthenticationHandler,
         )
 
-        mock_redirect = RedirectResponse(url="http://idp.internal/authorize?state=spoofed-state")
+        mock_redirect = RedirectResponse(
+            url="http://idp.internal/authorize?state=spoofed-state"
+        )
         mock_generic_sso = MagicMock()
         mock_generic_sso.__enter__ = MagicMock(return_value=mock_generic_sso)
         mock_generic_sso.__exit__ = MagicMock(return_value=None)
@@ -8527,7 +8840,9 @@ class TestPKCEStateCookieBinding:
             )
 
         cookie_headers = response.headers.getlist("set-cookie")
-        cookie_str = next((c for c in cookie_headers if "litellm_oauth_state=" in c), None)
+        cookie_str = next(
+            (c for c in cookie_headers if "litellm_oauth_state=" in c), None
+        )
         assert cookie_str is not None
         assert "Secure" not in cookie_str
 
@@ -8931,12 +9246,8 @@ async def _render_debug_page(provider_env, id_jag_registered, force_inert=False)
             AsyncMock(return_value=id_jag_registered),
         ),
         patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: debug endpoint reads proxy globals
-        patch(
-            "litellm.proxy.proxy_server.prisma_client", MagicMock()
-        ),  # test-quality-ok: debug endpoint reads proxy DB
-        patch(
-            "litellm.proxy.proxy_server.user_api_key_cache", MagicMock()
-        ),  # test-quality-ok: debug endpoint reads proxy globals
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),  # test-quality-ok: debug endpoint reads proxy DB
+        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),  # test-quality-ok: debug endpoint reads proxy globals
     ]
     if force_inert:
         stack.append(
@@ -8974,7 +9285,9 @@ async def test_debug_page_logs_no_capture_gap_for_a_google_login(caplog):
 async def test_debug_page_is_byte_identical_when_the_provider_captures():
     """A deployment with no gap must get the page it got before this change, to the byte. The
     comparison is against the endpoint with the diagnostic forced inert, not against a guess."""
-    with_feature = await _render_debug_page({"GENERIC_CLIENT_ID": _GENERIC_DEBUG_CLIENT_ID}, id_jag_registered=True)
+    with_feature = await _render_debug_page(
+        {"GENERIC_CLIENT_ID": _GENERIC_DEBUG_CLIENT_ID}, id_jag_registered=True
+    )
     pre_change = await _render_debug_page(
         {"GENERIC_CLIENT_ID": _GENERIC_DEBUG_CLIENT_ID},
         id_jag_registered=True,
@@ -8989,7 +9302,9 @@ async def test_debug_page_is_byte_identical_when_the_provider_captures():
 async def test_debug_page_is_byte_identical_when_no_id_jag_server_is_registered():
     """Most deployments run Google SSO and no id_jag server at all; their debug page must not
     grow an ID-JAG section about a feature they do not use."""
-    with_feature = await _render_debug_page({"GOOGLE_CLIENT_ID": _GOOGLE_DEBUG_CLIENT_ID}, id_jag_registered=False)
+    with_feature = await _render_debug_page(
+        {"GOOGLE_CLIENT_ID": _GOOGLE_DEBUG_CLIENT_ID}, id_jag_registered=False
+    )
     pre_change = await _render_debug_page(
         {"GOOGLE_CLIENT_ID": _GOOGLE_DEBUG_CLIENT_ID},
         id_jag_registered=False,
@@ -9239,7 +9554,9 @@ async def test_verify_and_process_arm_captures_sso_assertion():
     mock_jwt_handler = _claim_reading()
 
     mock_sso_instance = MagicMock()
-    mock_sso_instance.verify_and_process = AsyncMock(return_value={"sub": "u1", "email": "u@example.com"})
+    mock_sso_instance.verify_and_process = AsyncMock(
+        return_value={"sub": "u1", "email": "u@example.com"}
+    )
     mock_sso_instance.access_token = None
     mock_sso_instance.id_token = id_token
     mock_sso_instance.refresh_token = "rt_from_idp"
@@ -9479,7 +9796,9 @@ async def test_redirect_from_openid_persists_assertion_under_canonical_user_id()
         patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
         patch(
             "litellm.proxy.proxy_server.generate_key_helper_fn",
-            AsyncMock(return_value={"token": "sk-ui-key", "user_id": "canonical-user-id"}),
+            AsyncMock(
+                return_value={"token": "sk-ui-key", "user_id": "canonical-user-id"}
+            ),
         ),
         patch(
             "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
@@ -9514,7 +9833,9 @@ async def test_redirect_from_openid_persists_assertion_under_canonical_user_id()
             sso_assertion=assertion,
         )
 
-    retain_mock.assert_awaited_once_with(user_id="canonical-user-id", assertion=assertion)
+    retain_mock.assert_awaited_once_with(
+        user_id="canonical-user-id", assertion=assertion
+    )
     assert response is not None
 
 
@@ -9548,7 +9869,9 @@ async def test_redirect_from_openid_persists_the_login_exchanged_assertion():
         patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
         patch(
             "litellm.proxy.proxy_server.generate_key_helper_fn",
-            AsyncMock(return_value={"token": "sk-ui-key", "user_id": "canonical-user-id"}),
+            AsyncMock(
+                return_value={"token": "sk-ui-key", "user_id": "canonical-user-id"}
+            ),
         ),
         patch(
             "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
@@ -9988,13 +10311,9 @@ async def test_browser_funnel_reports_an_uncaptured_assertion(monkeypatch, caplo
         patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: endpoint reads proxy globals
         patch("litellm.proxy.proxy_server.premium_user", False),  # test-quality-ok: endpoint reads proxy globals
         patch("litellm.proxy.proxy_server.user_custom_sso", None),  # test-quality-ok: endpoint reads proxy globals
-        patch(
-            "litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()
-        ),  # test-quality-ok: endpoint reads proxy globals
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),  # test-quality-ok: endpoint reads proxy globals
         patch("litellm.proxy.proxy_server.redis_usage_cache", None),  # test-quality-ok: endpoint reads proxy globals
-        patch(
-            "litellm.proxy.proxy_server.user_api_key_cache", MagicMock()
-        ),  # test-quality-ok: endpoint reads proxy globals
+        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),  # test-quality-ok: endpoint reads proxy globals
         patch(  # test-quality-ok: endpoint test stubs key generation at its module boundary
             "litellm.proxy.proxy_server.generate_key_helper_fn",
             AsyncMock(return_value={"token": "sk-ui-key", "user_id": "canonical-user-id"}),
@@ -10202,7 +10521,9 @@ async def test_cli_membership_only_callback_returns_503_when_account_lookup_fail
     flow: Final = {CLI_SSO_DEFAULT_TEAM_ID: "company-team"}
     kwargs: Final = _cli_callback_kwargs(flow)
     prisma: Final = kwargs["prisma_client"]
-    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(return_value=[LiteLLM_TeamTable(team_id="company-team")])
+    prisma.writer_db.litellm_teamtable.find_many = AsyncMock(
+        return_value=[LiteLLM_TeamTable(team_id="company-team")]
+    )
     rust_auth_stores.user.error = RuntimeError("user lookup failed")
 
     with pytest.raises(HTTPException) as error:
@@ -10245,7 +10566,9 @@ async def test_cli_completion_drops_teams_whose_rows_no_longer_exist():
         _complete_cli_sso_callback_session,
     )
 
-    live_detail = CliSsoTeamDetail(team_id="team-live", team_alias="Live", team_models=("gpt-4.1",))
+    live_detail = CliSsoTeamDetail(
+        team_id="team-live", team_alias="Live", team_models=("gpt-4.1",)
+    )
     flow = {}
     with (
         patch(
@@ -10584,9 +10907,7 @@ class TestPersistReturnToCookieSharedHelper:
         from litellm.proxy.management_endpoints.ui_sso import _persist_return_to_cookie, read_return_to_cookie
 
         monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
-        return_to: Final = (
-            "/mcp/authorize?client_id=llm_dcrc_abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback"
-        )
+        return_to: Final = "/mcp/authorize?client_id=llm_dcrc_abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback"
         resp: Final = Response()
         _persist_return_to_cookie(resp, return_to, _make_https_request())
         cookie: Final = self._cookie(resp)
@@ -10615,9 +10936,7 @@ class TestPersistReturnToCookieSharedHelper:
         _persist_return_to_cookie(resp, "/mcp/authorize", _make_https_request())
         assert "litellm_cp_return_to=" not in self._cookie(resp)
 
-    def test_sso_dashboard_fallback_clears_a_return_to_cookie_it_rejected(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_sso_dashboard_fallback_clears_a_return_to_cookie_it_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A plaintext (pre-upgrade or client-planted) litellm_cp_return_to is not honored by /sso/callback,
         and the dashboard landing must also expire it so the browser stops replaying the URL-bearing cookie
         (and tripping the edge firewall) for the rest of its lifetime."""
@@ -10790,16 +11109,8 @@ async def test_cli_sign_in_enrolls_only_verified_subjects_before_completing(
     if trusted:
         table.upsert.assert_awaited_once_with(
             where={"issuer_tenant_id_oid": {"issuer": "issuer", "tenant_id": "tenant", "oid": "subject"}},
-            data={
-                "create": {
-                    "issuer": "issuer",
-                    "tenant_id": "tenant",
-                    "oid": "subject",
-                    "user_id": "cli-user-id",
-                    "verified_via": "sso_interactive",
-                },
-                "update": {},
-            },
+            data={"create": {"issuer": "issuer", "tenant_id": "tenant", "oid": "subject",
+                             "user_id": "cli-user-id", "verified_via": "sso_interactive"}, "update": {}},
         )
     else:
         table.upsert.assert_not_awaited()
@@ -10818,9 +11129,7 @@ async def _sso_key_generate_on_ui_disabled_node(*, source, key, google_sso_confi
     discovery document."""
     from litellm.proxy.management_endpoints.ui_sso import _get_cli_sso_flow_cache_key, google_login
 
-    env_without_sso_providers = {
-        name: value for name, value in os.environ.items() if name not in _SSO_PROVIDER_ENV_VARS
-    }
+    env_without_sso_providers = {name: value for name, value in os.environ.items() if name not in _SSO_PROVIDER_ENV_VARS}
     env = {
         **env_without_sso_providers,
         "DISABLE_ADMIN_UI": "true",
@@ -10974,9 +11283,7 @@ async def _cli_sign_in_on_a_proxy_without_sso(
             raise ValueError("key not found")
         return session_key
 
-    env_without_sso_providers = {
-        name: value for name, value in os.environ.items() if name not in _SSO_PROVIDER_ENV_VARS
-    }
+    env_without_sso_providers = {name: value for name, value in os.environ.items() if name not in _SSO_PROVIDER_ENV_VARS}
     mock_request = MagicMock(spec=Request)
     mock_request.base_url = "http://localhost:4000/"
     mock_request.url.scheme = "http"
@@ -11224,7 +11531,9 @@ async def test_cli_login_with_a_custom_ui_sso_handler_reaches_the_cli_code_check
     handler: Final = _HeaderSSOHandler()
     header_user: Final = user_row("header-user", "header-user@example.com")
 
-    with patch("litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db", AsyncMock(return_value=header_user)):
+    with patch(
+        "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db", AsyncMock(return_value=header_user)
+    ):
         response: Final = await _cli_sign_in_on_a_proxy_without_sso(
             cli_cache=cli_cache,
             cookies={},
