@@ -6,8 +6,8 @@ next to its target and resolves by name.
 """
 
 import json
-import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from itertools import chain
 from typing import Final
 
@@ -15,6 +15,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 from starlette.requests import Request
+from time_machine import TimeMachineFixture
 
 import litellm
 from litellm import Router
@@ -735,12 +736,16 @@ async def test_a_team_alias_to_a_model_only_a_wildcard_route_serves_reads_like_i
     await _assert_listed_alias_reads_like_its_target(caller, target_holder, "nano", target)
 
 
+_HEALTH_CHECKED_AT: Final = datetime(2026, 12, 1, 12, tzinfo=UTC)
+
+
 @pytest.mark.asyncio
 async def test_a_key_lists_no_team_alias_to_a_model_its_team_does_not_list_when_healthy_only_hides_that_model(
-    router: Router,
+    router: Router, time_machine: TimeMachineFixture
 ) -> None:
+    time_machine.move_to(_HEALTH_CHECKED_AT, tick=False)
     router.health().health_checks.set_deployment_health_states(
-        {"gpt-4.1-id": {"is_healthy": False, "timestamp": time.time(), "reason": "down"}}
+        {"gpt-4.1-id": {"is_healthy": False, "timestamp": _HEALTH_CHECKED_AT.timestamp(), "reason": "down"}}
     )
     caller: Final = _key_holding_a_team_alias_target("gpt-4.1")
 
@@ -785,9 +790,12 @@ async def test_a_key_lists_no_team_alias_its_key_alias_sends_to_a_model_the_list
 
 
 @pytest.mark.asyncio
-async def test_a_key_lists_no_team_alias_its_key_alias_sends_to_a_model_healthy_only_hides(router: Router) -> None:
+async def test_a_key_lists_no_team_alias_its_key_alias_sends_to_a_model_healthy_only_hides(
+    router: Router, time_machine: TimeMachineFixture
+) -> None:
+    time_machine.move_to(_HEALTH_CHECKED_AT, tick=False)
     router.health().health_checks.set_deployment_health_states(
-        {"gpt-4.1-mini-id": {"is_healthy": False, "timestamp": time.time(), "reason": "down"}}
+        {"gpt-4.1-mini-id": {"is_healthy": False, "timestamp": _HEALTH_CHECKED_AT.timestamp(), "reason": "down"}}
     )
     caller: Final = _key_holding_a_team_alias_target_its_key_alias_sends_to("gpt-4.1-mini")
 
