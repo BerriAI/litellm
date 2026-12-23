@@ -397,13 +397,17 @@ async def test_failed_anthropic_stream_records_partial_usage_off_the_event_loop(
 class _RecordedOutcomes(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.outcomes: Final[list[tuple[str, str]]] = []
+        self.outcomes: tuple[tuple[str, str], ...] = ()
+        self.proxy_failures: tuple[Exception, ...] = ()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.outcomes.append(("success", kwargs["litellm_call_id"]))
+        self.outcomes = (*self.outcomes, ("success", kwargs["litellm_call_id"]))
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.outcomes.append(("failure", kwargs["litellm_call_id"]))
+        self.outcomes = (*self.outcomes, ("failure", kwargs["litellm_call_id"]))
+
+    async def report_to_proxy(self, _: LiteLLMLoggingObj, failure: Exception) -> None:
+        self.proxy_failures = (*self.proxy_failures, failure)
 
 
 async def _drain_through_chunk_processor(logging_obj: LiteLLMLoggingObj, chunks: list[bytes], model: str) -> None:
@@ -466,12 +470,7 @@ async def test_a_cleanly_closed_anthropic_stream_is_a_failure_only_when_it_ends_
         model=model, user=None, optional_params={}, litellm_params={}, custom_llm_provider="anthropic"
     )
     ends_on_error_event: Final = sends_error and not sends_message_stop
-    proxy_failures: Final[list[Exception]] = []
-
-    async def report_to_proxy(_: LiteLLMLoggingObj, failure: Exception) -> None:
-        proxy_failures.append(failure)
-
-    logging_obj.on_detached_stream_failure = report_to_proxy
+    logging_obj.on_detached_stream_failure = recorder.report_to_proxy
     error_frame: Final = (
         b'event: error\ndata: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}\n\n'
     )
@@ -492,8 +491,8 @@ async def test_a_cleanly_closed_anthropic_stream_is_a_failure_only_when_it_ends_
     await finish_stream(logging_obj, chunks, model)
     await GLOBAL_LOGGING_WORKER.flush()
 
-    assert recorder.outcomes == [("failure" if ends_on_error_event else "success", "error-event-call")]
-    assert ["Overloaded" in str(failure) for failure in proxy_failures] == ([True] if ends_on_error_event else [])
+    assert recorder.outcomes == (("failure" if ends_on_error_event else "success", "error-event-call"),)
+    assert ["Overloaded" in str(failure) for failure in recorder.proxy_failures] == ([True] if ends_on_error_event else [])
     logged_usage: Final = get_logging_payload(
         kwargs=logging_obj.model_call_details,
         response_obj=logging_obj.model_call_details.get("async_complete_streaming_response"),
