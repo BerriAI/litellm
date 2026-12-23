@@ -943,7 +943,7 @@ _FULL_MERGE_BUDGET: Final = AnyOfMergeBudget()
 
 def _defs_past_limit_error(what_goes_past: str) -> DefsInliningBudgetExceededError:
     return DefsInliningBudgetExceededError(
-        f"{what_goes_past} past the {DEFS_MAX_INLINED_BYTES:,} byte limit, more than a model context window holds. "
+        f"{what_goes_past} past the {DEFS_MAX_INLINED_BYTES:,} byte limit. "
         "Reference shared $defs less often or flatten the schema."
     )
 
