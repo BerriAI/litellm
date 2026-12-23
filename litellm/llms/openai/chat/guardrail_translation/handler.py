@@ -402,7 +402,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                         elif isinstance(image_url, str):
                             images_to_check.append(image_url)
 
-        reasoning_content: Final = message.get("reasoning_content", None)
+        reasoning_content: Final = message.get("reasoning_content", None) if text_in_scope else None
         if isinstance(reasoning_content, str):
             texts_to_check.append(reasoning_content)
             text_task_mappings.append((msg_idx, "reasoning_content"))

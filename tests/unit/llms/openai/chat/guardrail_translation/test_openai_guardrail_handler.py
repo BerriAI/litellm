@@ -2871,6 +2871,29 @@ async def test_history_reasoning_content_is_guardrailed_and_written_back(content
     ]
 
 
+@pytest.mark.asyncio
+async def test_history_reasoning_content_is_sent_as_is_when_only_tool_results_are_scanned():
+    guardrail = MockGuardrail()
+    guardrail.scan_only_tool_results = True
+    data = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "Let me check.",
+                "reasoning_content": "the user wants boston weather",
+                "tool_calls": [_weather_tool_call("boston")],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ]
+    }
+
+    await OpenAIChatCompletionsHandler().process_input_messages(data, guardrail)
+
+    assert guardrail.last_inputs["texts"] == ["sunny"]
+    assert data["messages"][0]["reasoning_content"] == "the user wants boston weather"
+    assert data["messages"][1]["content"] == "SUNNY"
+
+
 class _EmailMaskingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
