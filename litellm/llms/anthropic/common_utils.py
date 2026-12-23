@@ -2253,7 +2253,10 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     registry: Final = llm_router.registry()
     team_id: Final = get_request_team_id(request)
     lookups: Final = (
-        (lambda: _named_group_deployments(registry, advisor_model, request),)
+        (
+            lambda: _named_group_deployments(registry, advisor_model, request),
+            lambda: _shared_deployments(registry, advisor_model) if team_id is not None else (),
+        )
         if _native_advisor_upstream(advisor_model, None) == advisor_model
         else (
             lambda: _deployments_for_request(registry, advisor_model, request),

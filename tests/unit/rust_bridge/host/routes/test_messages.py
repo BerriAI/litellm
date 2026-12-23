@@ -4562,6 +4562,10 @@ def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_s
         (None, "team-advisor", "team-advisor"),
         ("team-a", "shared-advisor", "claude-opus-4-7"),
         ("team-b", "shared-advisor", "claude-opus-4-8"),
+        ("team-a", "claude-opus-4-5", "claude-opus-4-7"),
+        ("team-b", "claude-opus-4-5", "claude-opus-4-5"),
+        ("team-a", "claude-opus-4-6", "claude-opus-4-8"),
+        ("team-b", "claude-opus-4-6", "claude-opus-4-8"),
     ],
 )
 def test_body_params_send_an_advisor_tool_with_the_model_the_callers_team_serves_under_that_name(
@@ -4595,6 +4599,17 @@ def test_body_params_send_an_advisor_tool_with_the_model_the_callers_team_serves
                     "model_name": "model_name_team-a_2",
                     "litellm_params": {"model": "anthropic/claude-opus-4-7"},
                     "model_info": {"team_id": "team-a", "team_public_model_name": "shared-advisor"},
+                },
+                {"model_name": "claude-opus-4-6", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {
+                    "model_name": "model_name_team-a_3",
+                    "litellm_params": {"model": "openai/gpt-4o"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "claude-opus-4-6"},
+                },
+                {
+                    "model_name": "model_name_team-a_4",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "claude-opus-4-5"},
                 },
             ]
         ),
