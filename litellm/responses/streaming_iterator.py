@@ -4003,7 +4003,7 @@ class ManagedResponsesWebSocketHandler:
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
-        client_model: str | None = None,
+        socket_model_names: tuple[str, ...] = (),
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -4017,7 +4017,7 @@ class ManagedResponsesWebSocketHandler:
         self.litellm_metadata: Mapping[str, object] = litellm_metadata or {}
         self.model_group: str | None = _connection_model_group(self.litellm_metadata)
         self._connection_aliases: frozenset[str] = frozenset(
-            alias for alias in (self.model_group, client_model) if alias
+            name for name in (self.model_group, *socket_model_names) if name
         )
         self.api_key = api_key
         self.api_base = api_base
@@ -4596,8 +4596,6 @@ class ManagedResponsesWebSocketHandler:
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
         call_kwargs["stream"] = True
 
-        # A frame naming the socket's own model, by the client's opening name or the group the router served it
-        # from, runs on the deployment the socket opened on.
         requested_model: Final[str | None] = _optional_str(call_kwargs.pop("model", None))
         model: Final[str] = (
             self.model if requested_model is None or requested_model in self._connection_aliases else requested_model

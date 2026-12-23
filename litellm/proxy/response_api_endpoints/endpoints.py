@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
 from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, first_validation_error
@@ -72,8 +73,10 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
     get_team_object,
+    key_model_aliases_for_auth_check,
     requests_guardrail_modification,
     require_guardrail_modification_permission,
+    team_model_aliases_for_auth_check,
 )
 from litellm.proxy.auth.auth_utils import carries_client_side_overrides
 from litellm.proxy.auth.user_api_key_auth import (
@@ -118,6 +121,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     client_pricing_fields_stripped_for,
     is_chat_completions_body,
     request_routing_metadata,
+    request_served_model,
 )
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attribution import (
     request_tags_from_request_data,
@@ -161,6 +165,7 @@ router: Final = APIRouter()
 _RESPONSES_WS_CONFIG_VALUE_ADAPTER: Final[TypeAdapter[object | None]] = TypeAdapter(object | None)
 _DECODED_JSON: Final = TypeAdapter(object)
 _PROXY_SERVER_REQUEST_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_MODEL_GROUP_ALIAS_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
 _RETRIEVE_QUERY_PARAMS: Final = tuple(sorted(RETRIEVE_INCLUDE_QUERY_KEYS | RETRIEVE_STREAM_QUERY_KEYS))
 _INPUT_ITEMS_QUERY_PARAMS: Final = tuple(sorted(INPUT_ITEMS_QUERY_KEYS))
 _RETRIEVE_QUERY_OPENAPI: Final = {
@@ -2583,6 +2588,51 @@ def _responses_ws_frame_guard(
     return guard
 
 
+def _caller_model_group_alias(router_settings: Mapping[str, object] | None) -> Mapping[str, object]:
+    aliases: Final = router_settings.get("model_group_alias") if router_settings is not None else None
+    return _MODEL_GROUP_ALIAS_ADAPTER.validate_python(aliases) if isinstance(aliases, Mapping) else MappingProxyType({})
+
+
+def _served_group(
+    name: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    caller_group_alias: Mapping[str, object],
+    router_aliases: Mapping[str, object],
+    llm_router: Router | None,
+) -> str:
+    served: Final = request_served_model(name, user_api_key_dict, caller_group_alias, llm_router)
+    return resolve_model_group_alias(router_aliases, served) or served
+
+
+def _socket_model_names(
+    opened_as: str,
+    routed_as: object,
+    user_api_key_dict: UserAPIKeyAuth,
+    caller_group_alias: Mapping[str, object],
+    llm_router: Router | None,
+) -> tuple[str, ...]:
+    router_aliases: Final[Mapping[str, object]] = (
+        llm_router.registry().aliases() if llm_router is not None else MappingProxyType({})
+    )
+    group: Final = _served_group(opened_as, user_api_key_dict, caller_group_alias, router_aliases, llm_router)
+    candidates: Final[tuple[object, ...]] = (
+        routed_as,
+        *(key_model_aliases_for_auth_check(user_api_key_dict) or ()),
+        *(team_model_aliases_for_auth_check(user_api_key_dict) or ()),
+        *caller_group_alias,
+        *router_aliases,
+        *litellm.model_alias_map,
+    )
+    same_group: Final = frozenset(
+        name
+        for name in candidates
+        if isinstance(name, str)
+        and name
+        and _served_group(name, user_api_key_dict, caller_group_alias, router_aliases, llm_router) == group
+    )
+    return tuple(sorted({opened_as, group} | same_group))
+
+
 def _socket_trace_id(socket: Mapping[str, object]) -> Mapping[str, str]:
     logging_obj: Final = socket.get("litellm_logging_obj")
     return (
@@ -2905,6 +2955,7 @@ async def _responses_websocket_session(
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,
+        prisma_client,
         proxy_config,
         proxy_logging_obj,
         user_api_base,
@@ -2995,6 +3046,9 @@ async def _responses_websocket_session(
         return
 
     proxy_logging_obj.leave_responses_websocket_reservation_to_close()
+    router_settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+    )
     refused_turns: Final = _RefusedTurns()
     unfinished_turn: Final = asyncio.Event()
     relay_crashed: Final = asyncio.Event()
@@ -3006,7 +3060,13 @@ async def _responses_websocket_session(
             data, user_api_key_dict, proxy_logging_obj, refused_turns.add
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
-        responses_ws_client_model=resolved_model,
+        responses_ws_socket_model_names=_socket_model_names(
+            resolved_model,
+            data.get("model"),
+            user_api_key_dict,
+            _caller_model_group_alias(router_settings),
+            llm_router,
+        ),
         **_routing_hints_from_first_ws_frame(first_message),
     )
 

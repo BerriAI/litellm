@@ -3225,36 +3225,86 @@ class TestResponsesWSFirstFrameModelAuth:
         assert ResponsesAPIRequestUtils.get_model_id_from_response_id(response.response.id) == deployment_id
 
     @pytest.mark.parametrize(
-        ("caller", "client_model", "primary_down"),
+        ("caller", "turn_models", "primary_down"),
         [
-            (UserAPIKeyAuth(api_key="hashed-fixture-key"), "managed-group", True),
-            (UserAPIKeyAuth(api_key="hashed-fixture-key"), "router-alias", True),
-            (UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}), "my-alias", True),
-            (UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}), "my-alias", False),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), ("managed-group", "managed-group"), True),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), ("router-alias", "router-alias"), True),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), ("router-alias", "managed-group"), True),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), ("managed-group", "router-alias"), True),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}),
+                ("my-alias", "my-alias"),
+                True,
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}),
+                ("my-alias", "my-alias"),
+                False,
+            ),
             (
                 UserAPIKeyAuth(
                     api_key="hashed-fixture-key", team_id="alias-team", team_model_aliases={"my-alias": "managed-group"}
                 ),
-                "my-alias",
+                ("my-alias", "my-alias"),
                 False,
             ),
             (
                 UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"claude-haiku-5-5": "managed-group"}),
-                "claude-haiku-5-5",
+                ("claude-haiku-5-5", "claude-haiku-5-5"),
+                False,
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"demo": "managed-group"}),
+                ("managed-group", "demo"),
+                False,
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"demo": "managed-group"}),
+                ("managed-group", "demo"),
+                True,
+            ),
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key", team_id="alias-team", team_model_aliases={"demo": "managed-group"}
+                ),
+                ("managed-group", "demo"),
+                False,
+            ),
+            (
+                UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"my-alias": "managed-group"}),
+                ("my-alias", "managed-group"),
+                True,
+            ),
+            (
+                UserAPIKeyAuth(
+                    api_key="hashed-fixture-key", router_settings={"model_group_alias": {"demo": "managed-group"}}
+                ),
+                ("managed-group", "demo"),
                 False,
             ),
         ],
         ids=[
             "requested-group-after-fallback",
             "router-alias-after-fallback",
+            "later-turn-router-alias-target-after-fallback",
+            "later-turn-router-alias-of-the-group-after-fallback",
             "key-alias-after-fallback",
             "key-alias",
             "team-alias",
             "key-alias-named-like-a-model",
+            "later-turn-key-alias-of-the-group",
+            "later-turn-key-alias-of-the-group-after-fallback",
+            "later-turn-team-alias-of-the-group",
+            "later-turn-alias-target-after-fallback",
+            "later-turn-key-router-settings-alias-of-the-group",
         ],
     )
-    def test_managed_websocket_turns_naming_the_model_the_socket_opened_with_are_answered(
-        self, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, client_model: str, primary_down: bool
+    def test_managed_websocket_turns_naming_the_sockets_own_model_are_answered(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller: UserAPIKeyAuth,
+        turn_models: tuple[str, str],
+        primary_down: bool,
     ) -> None:
         _serve_managed_fallback(
             monkeypatch,
@@ -3270,11 +3320,13 @@ class TestResponsesWSFirstFrameModelAuth:
             transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
             if primary_down:
                 prime: Final = TestClient(app).post(
-                    "/v1/responses", json={"model": client_model, "input": "prime", "stream": True}
+                    "/v1/responses", json={"model": turn_models[0], "input": "prime", "stream": True}
                 )
                 assert prime.headers["x-litellm-model-group"] == "managed-backup"
             with TestClient(app).websocket_connect("/v1/responses") as websocket:
-                turn_endings: Final = tuple(_turn_ending(websocket, client_model, word) for word in ("one", "two"))
+                turn_endings: Final = tuple(
+                    _turn_ending(websocket, turn_model, word) for turn_model, word in zip(turn_models, ("one", "two"))
+                )
             sent_models: Final = {json.loads(call.request.content)["model"] for call in transport.calls}
 
         assert turn_endings == ("response.completed", "response.completed")
@@ -3305,12 +3357,20 @@ class TestResponsesWSFirstFrameModelAuth:
         assert turn_endings == ("response.completed", "response.completed")
         assert [json.loads(call.request.content)["model"] for call in backup.calls] == ["claude-haiku-5-5"] * 3
 
+    @pytest.mark.parametrize(
+        ("caller", "other_model"),
+        [
+            (UserAPIKeyAuth(api_key="hashed-fixture-key"), "anthropic/claude-haiku-5-5"),
+            (UserAPIKeyAuth(api_key="hashed-fixture-key", aliases={"other": "managed-backup"}), "other"),
+        ],
+        ids=["raw-model", "key-alias-of-another-group"],
+    )
     def test_managed_websocket_turn_naming_another_model_is_not_answered_by_the_sockets_model(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, other_model: str
     ) -> None:
         _serve_managed_fallback(
             monkeypatch,
-            UserAPIKeyAuth(api_key="hashed-fixture-key"),
+            caller,
             ("managed-group", "anthropic/claude-sonnet-5-6"),
             ("managed-backup", "anthropic/claude-haiku-5-5"),
         )
@@ -3320,7 +3380,7 @@ class TestResponsesWSFirstFrameModelAuth:
             transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
             with TestClient(app).websocket_connect("/v1/responses") as websocket:
                 first_turn: Final = _turn_ending(websocket, "managed-group", "one")
-                _turn_ending(websocket, "anthropic/claude-haiku-5-5", "two")
+                _turn_ending(websocket, other_model, "two")
             sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
 
         assert first_turn == "response.completed"
