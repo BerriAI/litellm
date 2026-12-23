@@ -57,9 +57,7 @@ def flagged_team_router(monkeypatch) -> Router:
     return _install_router(
         monkeypatch,
         _deployment("gpt-4"),
-        _deployment(
-            "model_name_team1_abc", team_id="team1", team_public_model_name="team-gpt", discoverable=False
-        ),
+        _deployment("model_name_team1_abc", team_id="team1", team_public_model_name="team-gpt", discoverable=False),
         _deployment("model_name_team1_def", team_id="team1", team_public_model_name="team-chat"),
     )
 
@@ -179,9 +177,7 @@ async def test_v1_model_info_hides_flagged_rows_from_non_admin_only(flagged_rout
 async def test_v1_model_info_by_id_still_serves_the_hidden_row_to_non_admin(flagged_router):
     assert "internal-evaluator" not in await _v1_model_info_names(_non_admin())
 
-    assert await _v1_model_info_names(_non_admin(), litellm_model_id="internal-evaluator-id") == [
-        "internal-evaluator"
-    ]
+    assert await _v1_model_info_names(_non_admin(), litellm_model_id="internal-evaluator-id") == ["internal-evaluator"]
 
 
 @pytest.mark.asyncio
@@ -227,3 +223,85 @@ async def test_hidden_model_still_routes_for_direct_requests(flagged_router):
         model="internal-evaluator", messages=[{"role": "user", "content": "hi"}]
     )
     assert deployment["model_name"] == "internal-evaluator"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_builder", [lambda: None, _anthropic_request], ids=["openai", "anthropic"])
+async def test_apply_discoverable_to_admins_hides_flagged_models_on_v1_models(
+    monkeypatch, flagged_router, request_builder
+):
+    monkeypatch.setattr(proxy_server, "general_settings", {"apply_discoverable_to_admins": True})
+
+    assert await _v1_models(_admin(), request=request_builder()) == ["gpt-4"]
+
+
+@pytest.mark.asyncio
+async def test_apply_discoverable_to_admins_preserves_scope_expand_model_info_and_direct_lookup(
+    monkeypatch, flagged_router
+):
+    monkeypatch.setattr(proxy_server, "general_settings", {"apply_discoverable_to_admins": True})
+
+    assert await _v1_models(_admin()) == ["gpt-4"]
+    assert await _v1_models(_admin(), scope="expand") == ["gpt-4", "internal-evaluator"]
+    assert await _v1_model_info_names(_admin()) == ["gpt-4", "internal-evaluator"]
+    direct = await proxy_server.model_info(model_id="internal-evaluator", user_api_key_dict=_admin())
+    assert direct["id"] == "internal-evaluator"
+
+
+@pytest.mark.asyncio
+async def test_apply_discoverable_to_admins_hides_flagged_wildcard_and_team_models(monkeypatch, flagged_team_router):
+    monkeypatch.setattr(proxy_server, "general_settings", {"apply_discoverable_to_admins": True})
+
+    admin_ids = await _v1_models(_team_member(LitellmUserRoles.PROXY_ADMIN))
+    assert "team-gpt" not in admin_ids
+    assert "team-chat" in admin_ids
+
+
+@pytest.mark.asyncio
+async def test_apply_discoverable_to_admins_hides_flagged_wildcard_routes_for_admin(
+    monkeypatch, flagged_wildcard_router
+):
+    monkeypatch.setattr(proxy_server, "general_settings", {"apply_discoverable_to_admins": True})
+
+    assert await _v1_models(_admin(), return_wildcard_routes=True) == ["gpt-4"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting_value", [False, "true", None])
+async def test_apply_discoverable_to_admins_requires_strict_true(monkeypatch, flagged_router, setting_value):
+    settings = {} if setting_value is None else {"apply_discoverable_to_admins": setting_value}
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+
+    assert await _v1_models(_admin()) == ["gpt-4", "internal-evaluator"]
+
+
+def test_apply_discoverable_to_admins_config_schema_and_config_list(monkeypatch):
+    import types
+    from unittest.mock import AsyncMock, MagicMock
+
+    from fastapi.testclient import TestClient
+
+    from litellm.proxy._types import ConfigGeneralSettings
+    from litellm.proxy.proxy_server import app
+
+    assert ConfigGeneralSettings.model_validate({}).apply_discoverable_to_admins is None
+    assert (
+        ConfigGeneralSettings.model_validate({"apply_discoverable_to_admins": True}).apply_discoverable_to_admins
+        is True
+    )
+
+    mock_prisma = MagicMock()
+    mock_config_table = MagicMock()
+    mock_config_table.find_first = AsyncMock(return_value=None)
+    mock_prisma.db = types.SimpleNamespace(litellm_config=mock_config_table)
+    monkeypatch.setattr(proxy_server, "prisma_client", mock_prisma)
+    app.dependency_overrides[proxy_server.user_api_key_auth] = _admin
+    try:
+        client = TestClient(app)
+        resp = client.get("/config/list", params={"config_type": "general_settings"})
+        assert resp.status_code == 200, resp.text
+        fields = {item["field_name"]: item for item in resp.json()}
+        assert "apply_discoverable_to_admins" in fields
+        assert fields["apply_discoverable_to_admins"]["field_type"] == "Boolean"
+    finally:
+        app.dependency_overrides.clear()
