@@ -1,3 +1,4 @@
+import re
 from collections.abc import Mapping
 from typing import Any, Final
 from urllib.parse import quote
@@ -10,6 +11,14 @@ from litellm.models.credentials import UserConnectionPollResponse, UserConnectio
 from .exceptions import UnauthorizedError
 
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+_PERCENT_ESCAPE: Final = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def _name_in_path(credential_name: str) -> str:
+    every_percent_is_an_escape: Final = len(_PERCENT_ESCAPE.findall(credential_name)) == credential_name.count("%")
+    return quote(credential_name, safe="/%" if every_percent_is_an_escape else "/")
 
 
 class CredentialsManagementClient:
@@ -142,7 +151,7 @@ class CredentialsManagementClient:
             UnauthorizedError: If the request fails with a 401 status code
             requests.exceptions.RequestException: If the request fails with any other error
         """
-        url: Final = f"{self._base_url}/credentials/{credential_name}"
+        url: Final = f"{self._base_url}/credentials/{_name_in_path(credential_name)}"
 
         request: Final = requests.Request("DELETE", url, headers=self._get_headers())
 
@@ -203,7 +212,7 @@ class CredentialsManagementClient:
             UnauthorizedError: If the request fails with a 401 status code
             requests.exceptions.RequestException: If the request fails with any other error
         """
-        url: Final = f"{self._base_url}/credentials/by_name/{credential_name}"
+        url: Final = f"{self._base_url}/credentials/by_name/{_name_in_path(credential_name)}"
 
         request: Final = requests.Request("GET", url, headers=self._get_headers())
 

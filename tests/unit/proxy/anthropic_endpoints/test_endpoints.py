@@ -44,55 +44,33 @@ from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import ModelResponseStream, TokenCountResponse
 
 
-class TestAnthropicEndpoints(unittest.TestCase):
-    @patch("litellm.litellm_core_utils.safe_json_dumps.safe_dumps")
-    @pytest.mark.asyncio
-    async def test_async_data_generator_anthropic_dict_handling(self, mock_safe_dumps):
-        """Test async_data_generator_anthropic handles dictionary chunks properly"""
-        # Setup
-        mock_response = AsyncMock()
-        mock_response.__aiter__.return_value = [
+@pytest.mark.asyncio
+async def test_sse_data_generator_frames_dict_chunks_and_passes_text_through() -> None:
+    async def upstream() -> AsyncIterator[dict[str, object] | str]:
+        for chunk in (
             {"type": "message_start", "message": {"id": "msg_123"}},
             "text chunk data",
             {"type": "content_block_delta", "delta": {"text": "more data"}},
             "text chunk data again",
-        ]
+        ):
+            yield chunk
 
-        mock_user_api_key_dict = MagicMock()
-        mock_request_data = {}
-        mock_proxy_logging_obj = MagicMock()
-        mock_proxy_logging_obj.async_post_call_streaming_hook = AsyncMock(
-            side_effect=lambda **kwargs: kwargs["response"]
+    result: Final = [
+        chunk
+        async for chunk in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
+            response=upstream(),
+            user_api_key_dict=UserAPIKeyAuth(),
+            request_data={},
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
         )
+    ]
 
-        # Configure safe_dumps to return a properly formatted JSON string
-        mock_safe_dumps.side_effect = lambda chunk: json.dumps(chunk)
-
-        # Execute
-        result = [
-            chunk
-            async for chunk in ProxyBaseLLMRequestProcessing.async_sse_data_generator(
-                response=mock_response,
-                user_api_key_dict=mock_user_api_key_dict,
-                request_data=mock_request_data,
-                proxy_logging_obj=mock_proxy_logging_obj,
-            )
-        ]
-
-        # Verify
-        expected_result = [
-            'data: {"type": "message_start", "message": {"id": "msg_123"}}\n\n',
-            "text chunk data",
-            'data: {"type": "content_block_delta", "delta": {"text": "more data"}}\n\n',
-            "text chunk data again",
-        ]
-
-        self.assertEqual(result, expected_result)
-
-        # Assert safe_dumps was called for dictionary objects
-        mock_safe_dumps.assert_any_call({"type": "message_start", "message": {"id": "msg_123"}})
-        mock_safe_dumps.assert_any_call({"type": "content_block_delta", "delta": {"text": "more data"}})
-        assert mock_safe_dumps.call_count == 2  # Called twice, once for each dict object
+    assert result == [
+        'data: {"type": "message_start", "message": {"id": "msg_123"}}\n\n',
+        "text chunk data",
+        'data: {"type": "content_block_delta", "delta": {"text": "more data"}}\n\n',
+        "text chunk data again",
+    ]
 
 
 _BLOCK_CALL_ID: Final = "messages-block"
@@ -601,6 +579,30 @@ class TestProxyExceptionAnthropicEnvelope:
 
         assert response.status_code == status_code
         assert json.loads(response.body)["error"] == {"type": "api_error", "message": "scripted"}
+
+    def test_a_model_denial_raised_inside_the_handler_tells_a_chained_router_it_was_a_denial(self) -> None:
+        import litellm.proxy.anthropic_endpoints.endpoints as ep
+        from litellm.litellm_core_utils.error_normalization import is_proxy_model_access_denial
+        from litellm.proxy._types import ModelAccessDeniedProxyException
+
+        response: Final = ep._anthropic_error_json_response(
+            ModelAccessDeniedProxyException(
+                message="Team member not allowed to access model. Tried to access claude-opus-5-5",
+                internal_message="Team member can only access models=['claude-sonnet-5-5']",
+                type="team_model_access_denied",
+                param="model",
+                code=403,
+            ),
+            MagicMock(headers={}),
+        )
+
+        assert response.status_code == 404
+        assert json.loads(response.body)["error"] == {
+            "type": "not_found_error",
+            "message": "Team member not allowed to access model. Tried to access claude-opus-5-5",
+            "litellm_error_type": "team_model_access_denied",
+        }
+        assert is_proxy_model_access_denial(bytes(response.body).decode())
 
     @pytest.mark.parametrize("code", [0, 102, 204, 304, 600])
     def test_a_failure_inside_the_handler_with_a_code_no_error_response_can_carry_answers_500(self, code: int) -> None:
