@@ -100,6 +100,10 @@ pub enum Feature {
     ComputerUseInputKiloToken,
     /// `computer_use_output_cost_per_1k_tokens`, a price per thousand tokens
     ComputerUseOutputKiloToken,
+    /// `file_search_cost_per_1k_calls`, which main bills once for a call that searched files
+    FileSearch,
+    /// `file_search_cost_per_gb_per_day`, Azure file search storage
+    FileSearchGbDay,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

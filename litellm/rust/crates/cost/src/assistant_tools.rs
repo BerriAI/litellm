@@ -1,6 +1,7 @@
 //! The Azure Assistants add-ons a call bills beside its tokens, a port of `_handle_azure_assistant_costs` in
 //! `litellm/cost/shared/tool_call_cost_tracking.py`: vector store storage, computer use tokens, and code interpreter
-//! sessions. Only Azure bills them, so the same usage on any other provider is free
+//! sessions. Only Azure bills them, so the same usage on any other provider is free. A response that searched files
+//! bills the file search alone (`_handle_file_search_cost`), on any provider
 //!
 //! A price the first candidate's row lists wins. Without one, storage and computer use fall back to the defaults
 //! the host reads from `litellm.constants`, and a session falls back to the provider's container row
@@ -16,6 +17,8 @@ use crate::row::{LoweredRow, RowSource};
 const STORAGE: Meter = Meter::Feature(Feature::VectorStoreGbDay);
 const COMPUTER_USE_INPUT: Meter = Meter::Feature(Feature::ComputerUseInputKiloToken);
 const COMPUTER_USE_OUTPUT: Meter = Meter::Feature(Feature::ComputerUseOutputKiloToken);
+const FILE_SEARCH: Meter = Meter::Feature(Feature::FileSearch);
+const FILE_SEARCH_STORAGE: Meter = Meter::Feature(Feature::FileSearchGbDay);
 const SESSION: Meter = Meter::Feature(Feature::CodeInterpreterSession);
 const TOKENS_PER_PRICED_UNIT: f64 = 1000.0;
 
@@ -36,6 +39,9 @@ pub struct AssistantToolsQuery {
     /// The provider's container row, `<provider>/container`, which prices a session the call's own row does not
     #[cfg_attr(feature = "serde", serde(default))]
     pub container: Option<Candidate>,
+    /// The response holds a file search call. Main then bills the file search and none of the add-ons
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub file_search: Option<FileSearch>,
     pub defaults: Defaults,
 }
 
@@ -44,6 +50,18 @@ pub struct AssistantToolsQuery {
 pub struct Storage {
     pub gigabytes: f64,
     pub days: f64,
+}
+
+/// `standard_built_in_tools_params.file_search`
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct FileSearch {
+    /// The request named a file search tool, without which the search is free
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub requested: bool,
+    /// `storage_gb` and `days` of the tool, which only Azure bills
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub storage: Option<Storage>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,12 +80,22 @@ pub struct Defaults {
     pub vector_store_per_gb_per_day: UnitPrice,
     pub computer_use_input_per_1k_tokens: UnitPrice,
     pub computer_use_output_per_1k_tokens: UnitPrice,
+    /// `AZURE_FILE_SEARCH_COST_PER_GB_PER_DAY`
+    pub file_search_per_gb_per_day: UnitPrice,
+    /// `OPENAI_FILE_SEARCH_COST_PER_1K_CALLS`
+    pub file_search: UnitPrice,
 }
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &AssistantToolsQuery) -> PriceOutcome {
     let header = &query.header;
     if header.reported.is_some() || header.source != PriceSource::Catalog {
         return Unpriced::NotPorted(Kind::AssistantTools).into();
+    }
+    if let Some(file_search) = query.file_search {
+        return match file_search_cost(source, query, file_search) {
+            Some(cost) => metered::stated(source, header, cost),
+            None => Unpriced::NotPorted(Kind::AssistantTools).into(),
+        };
     }
     let Some(candidate) = header.candidates.first() else {
         return metered::stated(source, header, Usd::ZERO);
@@ -103,6 +131,43 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &AssistantToolsQuery) -> Pr
             metered::stated(source, header, storage + computer_use + sessions)
         }
         _ => Unpriced::NotPorted(Kind::AssistantTools).into(),
+    }
+}
+
+/// `get_cost_for_file_search`: Azure bills the stored gigabyte days at the row's price or the default and nothing
+/// without both counts. Any other provider bills the row's flat price or the OpenAI default
+fn file_search_cost<S: RowSource>(
+    source: &S,
+    query: &AssistantToolsQuery,
+    file_search: FileSearch,
+) -> Option<Usd> {
+    if !file_search.requested {
+        return Some(Usd::ZERO);
+    }
+    let candidate = query.header.candidates.first();
+    let listed = |meter: Meter| {
+        let row = source.row(&source.resolve(candidate?)?)?;
+        row.prices()
+            .flat()
+            .get(&Price::online(meter, When::default()))
+    };
+    let azure =
+        candidate.is_some_and(|candidate| candidate.provider == Provider::Other("azure".into()));
+    let storage_rate = listed(FILE_SEARCH_STORAGE).filter(|_| azure);
+    if (!azure || storage_rate.is_none())
+        && let Some(rate) = listed(FILE_SEARCH)
+    {
+        return Some(rate * Quantity::Count(1));
+    }
+    if !azure {
+        return Some(query.defaults.file_search * Quantity::Count(1));
+    }
+    let rate = storage_rate.unwrap_or(query.defaults.file_search_per_gb_per_day);
+    match file_search.storage {
+        Some(used) if used.gigabytes != 0.0 && used.days != 0.0 => {
+            Usd::new(used.gigabytes * used.days * rate.get())
+        }
+        _ => Some(Usd::ZERO),
     }
 }
 
@@ -158,7 +223,10 @@ mod tests {
                 vector_store_per_gb_per_day: UnitPrice::new(0.25).expect("a finite price"),
                 computer_use_input_per_1k_tokens: UnitPrice::new(2.0).expect("a finite price"),
                 computer_use_output_per_1k_tokens: UnitPrice::new(8.0).expect("a finite price"),
+                file_search_per_gb_per_day: UnitPrice::new(0.5).expect("a finite price"),
+                file_search: UnitPrice::new(0.125).expect("a finite price"),
             },
+            file_search: None,
         }
     }
 

@@ -2900,7 +2900,9 @@
    "defaults": {
     "vector_store_per_gb_per_day": 0.1,
     "computer_use_input_per_1k_tokens": 3.0,
-    "computer_use_output_per_1k_tokens": 12.0
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
    },
    "expected": {
     "total": 0.75
@@ -2928,7 +2930,9 @@
    "defaults": {
     "vector_store_per_gb_per_day": 0.1,
     "computer_use_input_per_1k_tokens": 3.0,
-    "computer_use_output_per_1k_tokens": 12.0
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
    },
    "expected": {
     "total": 0.525
@@ -2953,7 +2957,9 @@
    "defaults": {
     "vector_store_per_gb_per_day": 0.1,
     "computer_use_input_per_1k_tokens": 3.0,
-    "computer_use_output_per_1k_tokens": 12.0
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
    },
    "expected": {
     "total": 10.506
@@ -2981,7 +2987,9 @@
    "defaults": {
     "vector_store_per_gb_per_day": 0.1,
     "computer_use_input_per_1k_tokens": 3.0,
-    "computer_use_output_per_1k_tokens": 12.0
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
    },
    "expected": {
     "total": 0.004936
@@ -3006,7 +3014,9 @@
    "defaults": {
     "vector_store_per_gb_per_day": 0.1,
     "computer_use_input_per_1k_tokens": 3.0,
-    "computer_use_output_per_1k_tokens": 12.0
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
    },
    "expected": {
     "total": 0.14700000000000002
@@ -3030,7 +3040,9 @@
    "defaults": {
     "vector_store_per_gb_per_day": 0.1,
     "computer_use_input_per_1k_tokens": 3.0,
-    "computer_use_output_per_1k_tokens": 12.0
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
    },
    "expected": {
     "total": 0.231
@@ -3063,7 +3075,9 @@
    "defaults": {
     "vector_store_per_gb_per_day": 0.1,
     "computer_use_input_per_1k_tokens": 3.0,
-    "computer_use_output_per_1k_tokens": 12.0
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
    },
    "expected": {
     "total": 0.6769360000000001
@@ -3096,7 +3110,9 @@
    "defaults": {
     "vector_store_per_gb_per_day": 0.1,
     "computer_use_input_per_1k_tokens": 3.0,
-    "computer_use_output_per_1k_tokens": 12.0
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
    },
    "expected": {
     "total": 0.0
@@ -5657,6 +5673,204 @@
    "steps": 50,
    "expected": {
     "total": 0.05399999999999999
+   }
+  },
+  {
+   "kind": "assistant_tools",
+   "name": "file_search_openai_default",
+   "row_key": "capture/assistant-plain",
+   "row": {
+    "litellm_provider": "azure",
+    "mode": "chat"
+   },
+   "provider": "openai",
+   "params": {
+    "file_search": {
+     "type": "file_search"
+    }
+   },
+   "file_search_call": true,
+   "priced_by_container_row": false,
+   "defaults": {
+    "vector_store_per_gb_per_day": 0.1,
+    "computer_use_input_per_1k_tokens": 3.0,
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
+   },
+   "expected": {
+    "total": 0.0025
+   }
+  },
+  {
+   "kind": "assistant_tools",
+   "name": "file_search_listed_flat_price",
+   "row_key": "capture/file-search-flat",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "file_search_cost_per_1k_calls": 0.004
+   },
+   "provider": "openai",
+   "params": {
+    "file_search": {
+     "type": "file_search"
+    }
+   },
+   "file_search_call": true,
+   "priced_by_container_row": false,
+   "defaults": {
+    "vector_store_per_gb_per_day": 0.1,
+    "computer_use_input_per_1k_tokens": 3.0,
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
+   },
+   "expected": {
+    "total": 0.004
+   }
+  },
+  {
+   "kind": "assistant_tools",
+   "name": "file_search_azure_default_storage",
+   "row_key": "capture/assistant-plain",
+   "row": {
+    "litellm_provider": "azure",
+    "mode": "chat"
+   },
+   "provider": "azure",
+   "params": {
+    "file_search": {
+     "type": "file_search",
+     "storage_gb": 2.5,
+     "days": 3
+    }
+   },
+   "file_search_call": true,
+   "priced_by_container_row": false,
+   "defaults": {
+    "vector_store_per_gb_per_day": 0.1,
+    "computer_use_input_per_1k_tokens": 3.0,
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
+   },
+   "expected": {
+    "total": 0.75
+   }
+  },
+  {
+   "kind": "assistant_tools",
+   "name": "file_search_azure_listed_storage",
+   "row_key": "capture/file-search-azure",
+   "row": {
+    "litellm_provider": "azure",
+    "mode": "chat",
+    "file_search_cost_per_gb_per_day": 0.13,
+    "file_search_cost_per_1k_calls": 0.004
+   },
+   "provider": "azure",
+   "params": {
+    "file_search": {
+     "type": "file_search",
+     "storage_gb": 2.5,
+     "days": 3
+    }
+   },
+   "file_search_call": true,
+   "priced_by_container_row": false,
+   "defaults": {
+    "vector_store_per_gb_per_day": 0.1,
+    "computer_use_input_per_1k_tokens": 3.0,
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
+   },
+   "expected": {
+    "total": 0.9750000000000001
+   }
+  },
+  {
+   "kind": "assistant_tools",
+   "name": "file_search_azure_no_storage",
+   "row_key": "capture/file-search-azure",
+   "row": {
+    "litellm_provider": "azure",
+    "mode": "chat",
+    "file_search_cost_per_gb_per_day": 0.13,
+    "file_search_cost_per_1k_calls": 0.004
+   },
+   "provider": "azure",
+   "params": {
+    "file_search": {
+     "type": "file_search"
+    }
+   },
+   "file_search_call": true,
+   "priced_by_container_row": false,
+   "defaults": {
+    "vector_store_per_gb_per_day": 0.1,
+    "computer_use_input_per_1k_tokens": 3.0,
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
+   },
+   "expected": {
+    "total": 0.0
+   }
+  },
+  {
+   "kind": "assistant_tools",
+   "name": "file_search_azure_flat_price_without_a_storage_price",
+   "row_key": "capture/file-search-azure-flat",
+   "row": {
+    "litellm_provider": "azure",
+    "mode": "chat",
+    "file_search_cost_per_1k_calls": 0.004
+   },
+   "provider": "azure",
+   "params": {
+    "file_search": {
+     "type": "file_search",
+     "storage_gb": 2.5,
+     "days": 3
+    }
+   },
+   "file_search_call": true,
+   "priced_by_container_row": false,
+   "defaults": {
+    "vector_store_per_gb_per_day": 0.1,
+    "computer_use_input_per_1k_tokens": 3.0,
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
+   },
+   "expected": {
+    "total": 0.004
+   }
+  },
+  {
+   "kind": "assistant_tools",
+   "name": "file_search_not_requested",
+   "row_key": "capture/file-search-flat",
+   "row": {
+    "litellm_provider": "openai",
+    "mode": "chat",
+    "file_search_cost_per_1k_calls": 0.004
+   },
+   "provider": "openai",
+   "params": {},
+   "file_search_call": true,
+   "priced_by_container_row": false,
+   "defaults": {
+    "vector_store_per_gb_per_day": 0.1,
+    "computer_use_input_per_1k_tokens": 3.0,
+    "computer_use_output_per_1k_tokens": 12.0,
+    "file_search_per_gb_per_day": 0.1,
+    "file_search": 0.0025
+   },
+   "expected": {
+    "total": 0.0
    }
   }
  ]

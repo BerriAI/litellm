@@ -492,6 +492,8 @@ fn fixture_price(key: &str) -> Option<(Meter, ServiceTier, Band)> {
         "computer_use_input_cost_per_1k_tokens" => {
             Meter::Feature(crate::price::Feature::ComputerUseInputKiloToken)
         }
+        "file_search_cost_per_1k_calls" => Meter::Feature(crate::price::Feature::FileSearch),
+        "file_search_cost_per_gb_per_day" => Meter::Feature(crate::price::Feature::FileSearchGbDay),
         "code_interpreter_cost_per_session" => {
             Meter::Feature(crate::price::Feature::CodeInterpreterSession)
         }

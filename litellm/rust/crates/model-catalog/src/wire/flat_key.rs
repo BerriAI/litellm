@@ -135,6 +135,8 @@ fn meter(base: &str) -> Option<Meter> {
         "computer_use_output_cost_per_1k_tokens" => {
             Some(Meter::Feature(Feature::ComputerUseOutputKiloToken))
         }
+        "file_search_cost_per_1k_calls" => Some(Meter::Feature(Feature::FileSearch)),
+        "file_search_cost_per_gb_per_day" => Some(Meter::Feature(Feature::FileSearchGbDay)),
         _ => None,
     };
     if fixed.is_some() {
@@ -342,6 +344,14 @@ mod tests {
     #[case::computer_use_output(
         "computer_use_output_cost_per_1k_tokens",
         key(Meter::Feature(Feature::ComputerUseOutputKiloToken), Band::Base, None)
+    )]
+    #[case::file_search(
+        "file_search_cost_per_1k_calls",
+        key(Meter::Feature(Feature::FileSearch), Band::Base, None)
+    )]
+    #[case::file_search_storage(
+        "file_search_cost_per_gb_per_day",
+        key(Meter::Feature(Feature::FileSearchGbDay), Band::Base, None)
     )]
     #[case::additional_result(
         "cost_per_additional_result",

@@ -340,7 +340,20 @@ mod parity {
                         computer_use_output_per_1k_tokens: default(
                             "computer_use_output_per_1k_tokens",
                         ),
+                        file_search_per_gb_per_day: default("file_search_per_gb_per_day"),
+                        file_search: default("file_search"),
                     },
+                    file_search: case.get("file_search_call").map(|_| {
+                        crate::assistant_tools::FileSearch {
+                            requested: params["file_search"].is_object(),
+                            storage: params["file_search"]["storage_gb"].as_f64().map(
+                                |gigabytes| Storage {
+                                    gigabytes,
+                                    days: params["file_search"]["days"].as_f64().unwrap_or(0.0),
+                                },
+                            ),
+                        }
+                    }),
                 }))
             }
             "session" => PriceQuery::Session(Box::new(crate::session::SessionQuery {
@@ -557,6 +570,34 @@ mod parity {
     )]
     #[case::assistant_tools_every_add_on("assistant_tools", "every_add_on")]
     #[case::assistant_tools_another_provider("assistant_tools", "another_provider")]
+    #[case::assistant_tools_file_search_openai_default(
+        "assistant_tools",
+        "file_search_openai_default"
+    )]
+    #[case::assistant_tools_file_search_listed_flat_price(
+        "assistant_tools",
+        "file_search_listed_flat_price"
+    )]
+    #[case::assistant_tools_file_search_azure_default_storage(
+        "assistant_tools",
+        "file_search_azure_default_storage"
+    )]
+    #[case::assistant_tools_file_search_azure_listed_storage(
+        "assistant_tools",
+        "file_search_azure_listed_storage"
+    )]
+    #[case::assistant_tools_file_search_azure_no_storage(
+        "assistant_tools",
+        "file_search_azure_no_storage"
+    )]
+    #[case::assistant_tools_file_search_azure_flat_price_without_a_storage_price(
+        "assistant_tools",
+        "file_search_azure_flat_price_without_a_storage_price"
+    )]
+    #[case::assistant_tools_file_search_not_requested(
+        "assistant_tools",
+        "file_search_not_requested"
+    )]
     #[case::image_aiml_returned_images("image", "aiml_returned_images")]
     #[case::image_aiml_no_images("image", "aiml_no_images")]
     #[case::image_recraft_returned_images("image", "recraft_returned_images")]
