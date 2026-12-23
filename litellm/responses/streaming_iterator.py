@@ -3250,7 +3250,7 @@ class _ResponsesWsTurn:
         return self.response_id is None and self.unmatched_error is None
 
     @property
-    def rejected_while_another_ran(self) -> bool:
+    def held_on_an_error(self) -> bool:
         return self.starts_response and self.response_id is None and self.unmatched_error is not None
 
     def with_event(self, event: Mapping[str, object]) -> _ResponsesWsTurn:
@@ -3288,16 +3288,22 @@ def _turn_index_for_event(turns: Sequence[_ResponsesWsTurn], event: Mapping[str,
     """The open turn a backend event belongs to, or None when no open turn can take it.
 
     A socket ``error`` carries no response id. The provider answers a lane's client frames in the order it got
-    them, so the error answers the oldest frame on its lane that has no answer yet. A response nobody is waiting
-    for goes to a turn whose ``error`` may have been about the turn running beside it."""
+    them, so the error answers the oldest frame on its lane that has no answer yet. An ``error`` with no
+    ``stream_id`` may also reject a frame for its ``stream_id``, so it can answer a frame on any lane. A response
+    nobody is waiting for goes to a turn whose ``error`` may have been about another frame."""
     lane: Final = _lane_indexes(turns, event)
     unanswered: Final = tuple(index for index in lane if turns[index].unanswered)
     if event.get("type") == "error":
-        return next(iter(unanswered), None)
+        return next(
+            (index for index, turn in enumerate(turns) if turn.unanswered)
+            if _ws_stream_id(event) is None
+            else iter(unanswered),
+            None,
+        )
     response_id: Final = _ws_event_response_id(event)
     waiting: Final = (
         *(index for index in unanswered if turns[index].starts_response),
-        *(index for index in lane if turns[index].rejected_while_another_ran),
+        *(index for index in lane if turns[index].held_on_an_error),
     )
     if response_id is None:
         return next((index for index in lane if turns[index].response_id is not None), next(iter(waiting), None))
@@ -3309,16 +3315,23 @@ def _turn_index_for_event(turns: Sequence[_ResponsesWsTurn], event: Mapping[str,
 def _turn_index_holding_error(
     turns: Sequence[_ResponsesWsTurn], event: Mapping[str, object], matched: int | None
 ) -> int | None:
-    """The turn that keeps its estimate charged for an ``error`` that arrived while a turn was running on its
-    lane, or None when the error can close what it matched.
+    """The turn that keeps its estimate charged for an ``error`` that more than one frame could have caused, or
+    None when the error can close what it matched.
 
-    Such an error may be about the running turn or about a frame queued behind it, so no turn is settled
-    at zero tokens on it."""
+    An ``error`` that arrives while a turn is running on its lane may be about that turn or about a frame queued
+    behind it. An ``error`` with no ``stream_id`` that arrives while a frame on a ``stream_id`` lane has no answer
+    may be about that frame or about one on the default lane, and lanes are not answered in order of each other.
+    No turn is settled at zero tokens on either."""
     running: Final = next(
         (index for index in _lane_indexes(turns, event) if turns[index].response_id is not None), None
     )
-    if running is None or matched is None:
+    if matched is None:
         return running
+    may_reject_a_stream_id: Final = _ws_stream_id(event) is None and any(
+        turn.unanswered and turn.stream_id is not None for turn in turns
+    )
+    if running is None and not may_reject_a_stream_id:
+        return None
     return matched if turns[matched].starts_response else None
 
 
