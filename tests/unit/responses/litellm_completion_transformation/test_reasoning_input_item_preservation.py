@@ -287,7 +287,7 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == step_blocks
         assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
-    def test_merge_keeps_only_the_first_block_on_a_text_answer(self) -> None:
+    def test_merge_drops_every_block_on_a_multi_block_text_answer(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [
                 {
@@ -303,7 +303,7 @@ class TestEncryptedReasoningRoundTrip:
             ]
         )
         assert len(messages) == 1
-        assert [block["thinking"] for block in messages[0]["thinking_blocks"]] == ["older"]
+        assert messages[0]["thinking_blocks"] == []
 
     @pytest.mark.parametrize("blocks_from_reasoning_item", [False, True], ids=["own_blocks", "reasoning_item_blocks"])
     @pytest.mark.parametrize(
@@ -733,7 +733,7 @@ async def test_a_signed_dangling_reasoning_item_reaches_anthropic_as_thinking_al
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer_replayed", [True, False], ids=["with_answer", "reasoning_alone"])
 @pytest.mark.parametrize("block_count", [2, 3])
-async def test_a_follow_up_after_a_multi_block_text_answer_reaches_anthropic_with_the_first_block(
+async def test_a_follow_up_after_a_multi_block_text_answer_reaches_anthropic_without_misplaced_thinking(
     block_count: int, answer_replayed: bool
 ) -> None:
     blocks: Final = [
@@ -765,4 +765,4 @@ async def test_a_follow_up_after_a_multi_block_text_answer_reaches_anthropic_wit
     wire_messages: Final = server.request_body["messages"]
     assert isinstance(wire_messages, list)
     assert [m["role"] for m in wire_messages] == ["user", "assistant", "user"]
-    assert wire_messages[1]["content"] == [blocks[0], *([{"type": "text", "text": answer}] if answer_replayed else [])]
+    assert wire_messages[1]["content"] == ([{"type": "text", "text": answer}] if answer_replayed else [blocks[0]])

@@ -2457,10 +2457,10 @@ class LiteLLMCompletionResponsesConfig:
         same way. A message that only calls client tools, with or without plain
         text, keeps every block in order, since Claude binds each block to the
         one before it and rejects a replay with a block missing from the middle
-        of the run. A plain text answer keeps only its first block, since the
-        answer's text parts arrive joined and every later block was written
-        after text the replay can no longer put back in front of it, while the
-        first block still follows the turns it was written after. Any other
+        of the run. A plain text answer with more than one block keeps none of
+        them, since its text parts arrive joined and nothing records whether
+        Claude wrote text before a block, so no block can go back where it was
+        written. Any other
         assistant message keeps only the newest one, including
         a reasoning message that hosted search text was merged onto. A reasoning item does not
         record where each block sat between the turn's server tool steps and
@@ -2474,7 +2474,8 @@ class LiteLLMCompletionResponsesConfig:
         If the reasoning item is not followed by an assistant message (e.g. a
         stateless chain replays ``reasoning`` + ``user``), the standalone
         reasoning message is preserved so the reasoning is still passed back,
-        keeping only the first block for the same reason as a plain text answer.
+        keeping only the first block, the one written right after the turns
+        before it.
         """
 
         def _role(msg: object) -> str:
@@ -2548,7 +2549,7 @@ class LiteLLMCompletionResponsesConfig:
             if _calls_only_client_tools(msg) or len(blocks) <= _server_tool_steps(msg) + 1:
                 return blocks
             if not _call_ids(msg) and _has_only_plain_text(msg):
-                return blocks[:1]
+                return ()
             return blocks[-1:]
 
         def _apply_pending(
