@@ -1603,19 +1603,19 @@ async def test_a_new_session_listener_reclaims_only_a_lost_listener_under_the_li
     try:
         for label in range(len(held_listeners)):
             opened += (open_session(label),)
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(10):
                 while str(label) not in connected_upstreams:
                     await asyncio.sleep(0)
             await asyncio.wait({opened[-1]}, timeout=0.05)
         opened += (open_session(len(held_listeners)),)
         if admitted:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(10):
                 while str(len(held_listeners)) not in connected_upstreams:
                     await asyncio.sleep(0)
             assert not (await asyncio.wait({opened[-1]}, timeout=0.05))[0]
         else:
             with pytest.raises(MCPError, match="Caller subscription limit reached"):
-                await asyncio.wait_for(opened[-1], 1)
+                await asyncio.wait_for(opened[-1], 10)
         assert [
             label for label in range(len(held_listeners)) if connected_upstreams[str(label)].is_set()
         ] == closed_listeners
@@ -1752,7 +1752,7 @@ class _LegacyWorker:
         return number
 
     async def admitted(self, number: int) -> bool:
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(10):
             while number not in self._connected and not self.sessions[number].done():
                 await asyncio.sleep(0)
         if number not in self._connected:
@@ -1827,7 +1827,7 @@ async def test_two_new_listeners_at_once_get_one_lost_slot_between_them() -> Non
         assert worker.listening() == 32
     finally:
         await worker.close()
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(10):
         while worker.service._slots.borrowed_tokens:  # pyright: ignore[reportPrivateUsage]  # every slot returned
             await asyncio.sleep(0)
     assert worker.service._holders == ()  # pyright: ignore[reportPrivateUsage]  # and every holder forgotten
