@@ -2472,6 +2472,36 @@ async def test_input_images_reach_typesafe_as_assets_and_a_repeated_image_is_sen
 
 
 @pytest.mark.asyncio
+async def test_an_input_image_is_named_once_in_the_state_when_the_caller_text_holds_a_position_name(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+    text: Final = "The export was saved as litellm_image_1"
+
+    await litellm.adecisions(
+        model="typesafe/jev-1.13",
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": text},
+                    {"type": "input_image", "image_url": _PNG_DATA_URL},
+                ],
+            }
+        ],
+        questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        extra_headers={"TypeSafe-Danger-Zone-Images": "true"},
+        api_key="caller-key",
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    (image_name,) = sent["assets"]
+    assert sent["assets"][image_name] == {"type": "image", "format": "png", "data_base64": "AA=="}
+    assert sent["state"] == f"{text}\n\n{image_name}"
+    assert sent["state"].count(image_name) == 1, sent["state"]
+
+
+@pytest.mark.asyncio
 async def test_openai_format_calls_to_a_systemone_provider_get_openai_format_answers(
     respx_mock: respx.MockRouter,
 ) -> None:

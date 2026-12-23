@@ -177,6 +177,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
+from litellm.llms.bedrock.chat.profile_thinking_retry import complete_with_profile_thinking_retry
 from litellm.llms.bedrock.chat.signed_thinking_retry import call_with_signed_thinking_retry
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
@@ -3776,7 +3777,7 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
     converse_params: Final = as_str_mapping(params.get("serviceTier"))
     requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
     if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
-        return _complete_bedrock_with_signed_thinking_retry(ctx)
+        return complete_with_profile_thinking_retry(ctx, _complete_bedrock_with_signed_thinking_retry)
 
     def retry() -> _CompletionDispatchResult:
         verbose_logger.warning(
@@ -3785,21 +3786,28 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         ctx.logging.record_dropped_service_tier()
         without_tier: Final = without(params, "service_tier", "serviceTier")
 
-        def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
-            return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
+        def remap_without_tier(
+            model_info: Mapping[str, object] | None, /, *, profile_model: str | None = None
+        ) -> dict[str, object]:
+            return without(
+                ctx.optional_params_for_model_info(model_info, profile_model=profile_model),
+                "service_tier",
+                "serviceTier",
+            )
 
-        return _complete_bedrock_with_signed_thinking_retry(
+        return complete_with_profile_thinking_retry(
             replace(
                 ctx,
                 optional_params=without_tier,
                 unnarrowed_optional_params=without_tier,
                 optional_params_for_model_info=remap_without_tier,
-            )
+            ),
+            _complete_bedrock_with_signed_thinking_retry,
         )
 
     try:
-        initial: Final = _complete_bedrock_with_signed_thinking_retry(
-            replace(ctx, unnarrowed_optional_params=dict(params))
+        initial: Final = complete_with_profile_thinking_retry(
+            replace(ctx, unnarrowed_optional_params=dict(params)), _complete_bedrock_with_signed_thinking_retry
         )
     except BedrockError as error:
         if not is_bedrock_service_tier_rejection(error, requested_tier):
@@ -5438,9 +5446,11 @@ def completion(
         def optional_params_for_model_info(
             deployment_info: Mapping[str, object] | None,
             reasoning_drop_logger: WarningLogger = verbose_logger,
+            *,
+            profile_model: str | None = None,
         ) -> dict[str, object]:
             return get_optional_params(
-                **mapping_args,  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
+                **(mapping_args if profile_model is None else {**mapping_args, "base_model": profile_model}),  # pyright: ignore[reportArgumentType]  # request params are spread from an untyped mapping
                 model_info=deployment_info,
                 _litellm_reasoning_drop_logger=reasoning_drop_logger,
                 api_base=api_base,
@@ -6829,6 +6839,7 @@ def embedding(
                 optional_params=optional_params,
                 model_response=EmbeddingResponse(),
                 print_verbose=print_verbose,
+                additional_drop_params=request_kwargs.get("additional_drop_params"),
             )
         elif custom_llm_provider == "mistral":
             api_key = api_key or litellm.api_key or get_secret_str("MISTRAL_API_KEY")

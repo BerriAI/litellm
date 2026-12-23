@@ -624,6 +624,7 @@ class ChatCompletionThinkingBlock(TypedDict, total=False):
     signature: str | None
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
@@ -631,6 +632,7 @@ class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
     data: str
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionReasoningSummaryTextBlock(TypedDict, total=False):
@@ -1523,7 +1525,7 @@ def replayable_responses_input(value: object, *, drops_set_created_by: bool = Fa
 class ResponsesAPIAllowedToolsToolChoice(TypedDict):
     type: Literal["allowed_tools"]  # writable-ok: pydantic warns on ReadOnly in a response model
     mode: Literal["auto", "required"]  # writable-ok: pydantic warns on ReadOnly in a response model
-    tools: Sequence[Mapping[str, builtins.object]]  # writable-ok: pydantic warns on ReadOnly in a response model
+    tools: Sequence[builtins.object]  # writable-ok: pydantic warns on ReadOnly in a response model
 
 
 ResponsesAPIResponseToolChoice: TypeAlias = Annotated[

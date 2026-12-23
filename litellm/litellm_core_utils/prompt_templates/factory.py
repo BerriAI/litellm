@@ -2623,6 +2623,157 @@ def _anthropic_tool_results_for_split_ids(
     )
 
 
+_PROGRAMMATIC_TOOL_CALLER: Final = TypeAdapter(CodeExecutionToolCaller)
+
+
+def _programmatic_tool_caller(tool_call: object) -> CodeExecutionToolCaller | None:
+    try:
+        return _PROGRAMMATIC_TOOL_CALLER.validate_python(message_field(tool_call, "caller"))
+    except ValidationError:
+        return None
+
+
+def _anthropic_tool_use(
+    tool_use_id: str, tool_name: str, tool_input: object, caller: CodeExecutionToolCaller | None
+) -> AnthropicMessagesToolUseParam:
+    if caller is None:
+        return AnthropicMessagesToolUseParam(type="tool_use", id=tool_use_id, name=tool_name, input=tool_input)
+    return AnthropicMessagesToolUseParam(
+        type="tool_use", id=tool_use_id, name=tool_name, input=tool_input, caller=caller
+    )
+
+
+_TOOL_USE_BLOCK: Final = TypeAdapter(AnthropicMessagesToolUseParam)
+
+
+def _assistant_blocks(messages: Iterable[AllAnthropicPassThroughMessageValues]) -> Iterator[object]:
+    for message in messages:
+        if message["role"] == "assistant":
+            yield from parts_of(message["content"])
+
+
+def _server_tool_use_ids(blocks: Iterable[object]) -> frozenset[str]:
+    return frozenset(
+        block_id
+        for block in blocks
+        if message_field(block, "type") == "server_tool_use" and isinstance(block_id := message_field(block, "id"), str)
+    )
+
+
+def _server_tool_result_ids(blocks: Iterable[object]) -> frozenset[str]:
+    return frozenset(
+        tool_use_id
+        for block in blocks
+        if isinstance(block_type := message_field(block, "type"), str)
+        and block_type.endswith("_tool_result")
+        and isinstance(tool_use_id := message_field(block, "tool_use_id"), str)
+    )
+
+
+def _as_assistant_block(block: _AnthropicToolInvokeItem) -> AnthropicMessagesAssistantMessageValues:
+    return cast(AnthropicMessagesAssistantMessageValues, block)
+
+
+def _newest_first_assistant_blocks(
+    messages: Sequence[AllAnthropicPassThroughMessageValues], pending_blocks: Sequence[object]
+) -> Iterator[object]:
+    yield from reversed(pending_blocks)
+    for message in reversed(messages):
+        if message["role"] == "assistant":
+            yield from reversed(parts_of(message["content"]))
+
+
+def _server_tool_mention(block: object) -> tuple[str, bool] | None:
+    block_type: Final = message_field(block, "type")
+    if block_type == "server_tool_use":
+        block_id: Final = message_field(block, "id")
+        return (block_id, False) if isinstance(block_id, str) else None
+    if not isinstance(block_type, str) or not block_type.endswith("_tool_result"):
+        return None
+    tool_use_id: Final = message_field(block, "tool_use_id")
+    return (tool_use_id, True) if isinstance(tool_use_id, str) else None
+
+
+def _awaits_server_tool_result(tool_use_id: object, newest_first_blocks: Iterable[object]) -> bool:
+    mentions: Final = filter(None, map(_server_tool_mention, newest_first_blocks))
+    return next((not is_result for mentioned_id, is_result in mentions if mentioned_id == tool_use_id), False)
+
+
+def _carried_server_tool_results(
+    tool_results: object,
+    tool_calls: Sequence[ChatCompletionAssistantToolCall] | None,
+    earlier_messages: Sequence[AllAnthropicPassThroughMessageValues],
+    pending_blocks: Sequence[object],
+    own_blocks: Iterable[object],
+) -> tuple[AnthropicMessagesAssistantMessageValues, ...]:
+    own_tool_call_ids: Final = frozenset(message_field(tool_call, "id") for tool_call in tool_calls or ())
+    results: Final = tuple(
+        dict(result)
+        for result in map(as_str_mapping, parts_of(tool_results))
+        if result is not None and result.get("tool_use_id") not in own_tool_call_ids
+    )
+    if not results:
+        return ()
+    answered_in_own_blocks: Final = _server_tool_result_ids(own_blocks)
+    return tuple(
+        _as_assistant_block(result)
+        for result in results
+        if (tool_use_id := result.get("tool_use_id")) not in answered_in_own_blocks
+        and _awaits_server_tool_result(tool_use_id, _newest_first_assistant_blocks(earlier_messages, pending_blocks))
+    )
+
+
+def _code_execution_caller_id(block: object) -> str | None:
+    caller: Final = message_field(block, "caller") if message_field(block, "type") == "tool_use" else None
+    tool_id: Final = message_field(caller, "tool_id")
+    return tool_id if isinstance(tool_id, str) else None
+
+
+def awaits_code_execution_result(messages: Iterable[AllAnthropicPassThroughMessageValues]) -> bool:
+    blocks: Final = tuple(_assistant_blocks(messages))
+    caller_ids: Final = frozenset(tool_id for tool_id in map(_code_execution_caller_id, blocks) if tool_id is not None)
+    return bool(caller_ids - _server_tool_result_ids(blocks))
+
+
+def replayed_container_id(messages: Sequence[object]) -> str | None:
+    last_assistant_message: Final = next(
+        (message for message in reversed(messages) if message_field(message, "role") == "assistant"), None
+    )
+    container: Final = message_field(message_field(last_assistant_message, "provider_specific_fields"), "container")
+    container_id: Final = message_field(container, "id")
+    return container_id if isinstance(container_id, str) else None
+
+
+def _has_unknown_caller(block: object, server_tool_use_ids: frozenset[object]) -> bool:
+    caller: Final = message_field(block, "caller")
+    return (
+        message_field(block, "type") == "tool_use"
+        and caller is not None
+        and message_field(caller, "tool_id") not in server_tool_use_ids
+    )
+
+
+def _with_known_caller(
+    block: AnthropicMessagesAssistantMessageValues, server_tool_use_ids: frozenset[object]
+) -> AnthropicMessagesAssistantMessageValues:
+    if block["type"] != "tool_use" or not _has_unknown_caller(block, server_tool_use_ids):
+        return block
+    return _TOOL_USE_BLOCK.validate_python({key: value for key, value in block.items() if key != "caller"})
+
+
+def _with_known_tool_callers(
+    message: AllAnthropicPassThroughMessageValues, server_tool_use_ids: frozenset[object]
+) -> AllAnthropicPassThroughMessageValues:
+    if message["role"] != "assistant" or isinstance(message["content"], str):
+        return message
+    blocks: Final = tuple(message["content"])
+    if not any(_has_unknown_caller(block, server_tool_use_ids) for block in blocks):
+        return message
+    return AnthopicMessagesAssistantMessageParam(
+        role="assistant", content=[_with_known_caller(block, server_tool_use_ids) for block in blocks]
+    )
+
+
 def convert_to_anthropic_tool_invoke(
     tool_calls: Sequence[ChatCompletionAssistantToolCall],
     web_search_results: object = None,
@@ -2724,11 +2875,8 @@ def convert_to_anthropic_tool_invoke(
             )
         else:
             _tool_use_params = [
-                AnthropicMessagesToolUseParam(
-                    type="tool_use",
-                    id=rename_tool_use_id(tool_use_id),
-                    name=tool_name,
-                    input=tool_input,
+                _anthropic_tool_use(
+                    rename_tool_use_id(tool_use_id), tool_name, tool_input, _programmatic_tool_caller(tool)
                 )
                 for tool_use_id, tool_input in tool_inputs
             ]
@@ -3441,16 +3589,83 @@ def _pair_tool_calls_with_results(messages: Sequence[AllMessageValues]) -> tuple
 
 
 def _replayable_thinking_blocks(
-    thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     *,
     drop_params: bool = False,
+    keeps_unsigned_thinking: bool = False,
 ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
-    keys_to_drop: Final = _UNSUPPORTED_THINKING_KEYS if drop_params else _STREAM_ONLY_THINKING_KEYS
     return [
-        _without_keys(_with_native_redacted_data(block), keys_to_drop)
+        _without_keys(_with_native_redacted_data(block), _keys_to_drop_on_replay(block, drop_params=drop_params))
         for block in thinking_blocks
-        if not (is_unsignable_thinking_block(block) or (drop_params and has_blank_redacted_data(block)))
+        if _is_replayable_thinking_block(
+            block, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking
+        )
     ]
+
+
+def _keys_to_drop_on_replay(
+    block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, *, drop_params: bool
+) -> frozenset[str]:
+    keys: Final = _UNSUPPORTED_THINKING_KEYS if drop_params else _STREAM_ONLY_THINKING_KEYS
+    return keys | _SIGNATURE_KEYS if is_unsignable_thinking_block(block) else keys
+
+
+def _is_replayable_thinking_block(
+    block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock,
+    *,
+    drop_params: bool,
+    keeps_unsigned_thinking: bool,
+) -> bool:
+    if drop_params and has_blank_redacted_data(block):
+        return False
+    if not is_unsignable_thinking_block(block):
+        return True
+    return keeps_unsigned_thinking and _is_unsigned_thinking_with_text(block)
+
+
+def _is_unsigned_thinking_with_text(block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock) -> bool:
+    if is_encrypted_reasoning_block(block):
+        return False
+    match block:
+        case {"type": "thinking", "thinking": str() as text}:
+            return bool(text.strip())
+        case _:
+            return False
+
+
+def _sequence_items(value: object) -> tuple[object, ...]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return tuple(_OBJECT_LIST.validate_python(value))
+    return ()
+
+
+def has_replayable_thinking_block(
+    message: AllMessageValues, *, drop_params: bool = False, keeps_unsigned_thinking: bool = True
+) -> bool:
+    candidates: Final = (
+        *_sequence_items(message_field(message, "thinking_blocks")),
+        *_sequence_items(message_field(message, "content")),
+    )
+    return any(
+        _is_replayable_thinking_block(block, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking)
+        for item in candidates
+        if (block := _as_thinking_block(item)) is not None
+    )
+
+
+def with_reasoning_content_as_thinking_block(
+    message: AllMessageValues, *, drop_params: bool = False
+) -> AllMessageValues:
+    match message:
+        case {"role": "assistant", "reasoning_content": str() as reasoning} if reasoning.strip() and not (
+            has_replayable_thinking_block(message, drop_params=drop_params)
+        ):
+            thinking_block: Final = ChatCompletionThinkingBlock(type="thinking", thinking=reasoning)
+            return cast(  # cast-ok: the pattern matched an assistant message, which carries thinking_blocks
+                AllMessageValues, {**message, "thinking_blocks": [thinking_block]}
+            )
+        case _:
+            return message
 
 
 def _as_thinking_block(item: object) -> ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock | None:
@@ -3477,11 +3692,10 @@ def _thinking_identity(item: object) -> tuple[str | None, ...] | None:
 
 
 def _unsigned_thinking_identity(kind: str, thinking: object, signature: object) -> tuple[str | None, ...] | None:
-    match thinking, signature:
-        case (str() | None as text, str() | None as signed):
-            return (kind, text, signed)
-        case _:
-            return None
+    if thinking is not None and not isinstance(thinking, str):
+        return None
+    normalized_signature: Final = signature if isinstance(signature, str) and signature else None
+    return (kind, thinking, normalized_signature)
 
 
 _Replayed = TypeVar("_Replayed")
@@ -3548,8 +3762,79 @@ def _thinking_in_replay_order(
     )
 
 
-_STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index"})
-_UNSUPPORTED_THINKING_KEYS: Final = frozenset({"index", "cache_control"})
+def _text_offset(block: object) -> int:
+    match block:
+        case {"text_offset": int() as offset} if not isinstance(offset, bool) and offset > 0:
+            return offset
+        case _:
+            return 0
+
+
+def text_split_at_thinking_blocks(
+    content: object, thinking_blocks: object
+) -> tuple[tuple[str, Mapping[str, object] | None], ...] | None:
+    """
+    A thinking block written after text carries the length of that text as
+    ``text_offset``. Pairs each block with the text written just before it, and
+    the text after the last block with ``None``, so a string ``content`` goes
+    back as the blocks the model wrote. ``None`` when no block follows text.
+    """
+    if not isinstance(content, str) or not isinstance(thinking_blocks, (list, tuple)):
+        return None
+    blocks: Final[tuple[Mapping[str, object], ...]] = tuple(
+        block
+        for block in map(as_str_mapping, cast("Sequence[object]", thinking_blocks))  # cast-ok: isinstance above
+        if block is not None
+    )
+    cuts: Final = tuple(itertools.accumulate((min(_text_offset(block), len(content)) for block in blocks), max))
+    if not any(cuts):
+        return None
+    texts: Final = tuple(content[start:end] for start, end in zip((0, *cuts), (*cuts, len(content))))
+    return (*zip(texts, blocks), (texts[-1], None))
+
+
+_WrittenPart: TypeAlias = ChatCompletionTextObject | ChatCompletionThinkingBlock
+
+
+def _text_then_block(
+    text: str, block: Mapping[str, object] | None, cache_control: Mapping[str, object]
+) -> tuple[_WrittenPart, ...]:
+    text_part: Final[tuple[_WrittenPart, ...]] = (
+        (
+            cast(  # cast-ok: the message's own cache_control, validated where the text block is replayed
+                "ChatCompletionTextObject", {"type": "text", "text": text, **cache_control}
+            ),
+        )
+        if text
+        else ()
+    )
+    if block is None:
+        return text_part
+    return (
+        *text_part,
+        cast("ChatCompletionThinkingBlock", block),  # cast-ok: a block of the message's thinking_blocks
+    )
+
+
+def _content_in_written_order(
+    message: Mapping[str, object], thinking_blocks: object
+) -> tuple[_WrittenPart, ...] | None:
+    written: Final = text_split_at_thinking_blocks(message.get("content"), thinking_blocks)
+    if written is None:
+        return None
+    last_text: Final = max(index for index, (text, _) in enumerate(written) if text)
+    cache_control: Final = {"cache_control": message["cache_control"]} if "cache_control" in message else {}
+    return tuple(
+        itertools.chain.from_iterable(
+            _text_then_block(text, block, cache_control if index == last_text else {})
+            for index, (text, block) in enumerate(written)
+        )
+    )
+
+
+_STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index", "text_offset"})
+_UNSUPPORTED_THINKING_KEYS: Final = frozenset({"index", "text_offset", "cache_control"})
+_SIGNATURE_KEYS: Final = frozenset({"signature"})
 
 
 def _without_keys(
@@ -3626,6 +3911,8 @@ def anthropic_messages_pt(
     llm_provider: str,
     drop_params: bool = False,
     rewrites_tool_use_ids: bool = True,
+    *,
+    keeps_unsigned_thinking: bool = False,
 ) -> _AnthropicMessageList:
     """
     format messages for anthropic
@@ -3831,7 +4118,9 @@ def anthropic_messages_pt(
 
             _raw_thinking_blocks = assistant_content_block.get("thinking_blocks", None)
             thinking_blocks = (
-                _replayable_thinking_blocks(_raw_thinking_blocks, drop_params=drop_params)
+                _replayable_thinking_blocks(
+                    _raw_thinking_blocks, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking
+                )
                 if _raw_thinking_blocks is not None
                 else None
             )
@@ -3874,6 +4163,15 @@ def anthropic_messages_pt(
             turn_paused = bool(_paused_server_tool_use_ids(tool_invoke_results))
             replayed_tool_invokes, replayed_thinking_blocks = _paused_turn_replay(
                 tool_invoke_results, thinking_blocks or (), is_final_message=msg_i == len(messages) - 1
+            )
+            assistant_content.extend(
+                _carried_server_tool_results(
+                    _provider_specific_fields.get("tool_results"),
+                    assistant_tool_calls,
+                    new_messages,
+                    assistant_content,
+                    parts_of(assistant_content_block.get("content")),
+                )
             )
 
             if (
@@ -3947,7 +4245,7 @@ def anthropic_messages_pt(
                                 continue
                             if item_id:
                                 unique_tool_ids.add(item_id)
-                            assistant_content.append(cast(AnthropicMessagesAssistantMessageValues, block))
+                            assistant_content.append(_as_assistant_block(block))
                         grp_idx += 1
                     elif tb_idx < num_tb:
                         # More thinking blocks than tool groups - emit before text
@@ -3961,21 +4259,20 @@ def anthropic_messages_pt(
                                 continue
                             if item_id:
                                 unique_tool_ids.add(item_id)
-                            assistant_content.append(cast(AnthropicMessagesAssistantMessageValues, block))
+                            assistant_content.append(_as_assistant_block(block))
                         grp_idx += 1
 
                 # Add text block (if any)
                 if text_element is not None:
                     assistant_content.append(text_element)
 
-                # Add regular tool calls, then a paused turn's unrun server tool call, at the end
-                for item in (*regular_tool_uses, *pending_server_tool_uses):
+                for item in (*pending_server_tool_uses, *regular_tool_uses):
                     item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
                     if item_id and item_id in unique_tool_ids:
                         continue
                     if item_id:
                         unique_tool_ids.add(item_id)
-                    assistant_content.append(cast(AnthropicMessagesAssistantMessageValues, item))
+                    assistant_content.append(_as_assistant_block(item))
 
                 # Mark tool_calls as already processed so they are not added again
                 assistant_tool_calls = None
@@ -3984,10 +4281,17 @@ def anthropic_messages_pt(
                 # SEQUENTIAL MODE: No server tool calls, or no thinking blocks,
                 # or content is a list. Use the original sequential approach.
 
-                _content_is_list = "content" in assistant_content_block and isinstance(
-                    assistant_content_block["content"], list
+                _written_order = _content_in_written_order(assistant_content_block, _raw_thinking_blocks)
+                _content_is_list = _written_order is not None or (
+                    "content" in assistant_content_block and isinstance(assistant_content_block["content"], list)
                 )
-                _content_list = assistant_content_block.get("content") if _content_is_list else None
+                _content_list = (
+                    _written_order
+                    if _written_order is not None
+                    else assistant_content_block.get("content")
+                    if _content_is_list
+                    else None
+                )
 
                 if not _content_is_list:  # IMPORTANT: ADD THIS FIRST, ELSE ANTHROPIC WILL RAISE AN ERROR
                     assistant_content.extend(replayed_thinking_blocks)
@@ -4000,7 +4304,11 @@ def anthropic_messages_pt(
                             assistant_content.extend(
                                 ()
                                 if turn_paused
-                                else _replayable_thinking_blocks([thinking_block], drop_params=drop_params)
+                                else _replayable_thinking_blocks(
+                                    [thinking_block],
+                                    drop_params=drop_params,
+                                    keeps_unsigned_thinking=keeps_unsigned_thinking,
+                                )
                             )
                             continue
                         text_block = cast(str, m.get("text", ""))
@@ -4051,7 +4359,7 @@ def anthropic_messages_pt(
                             continue
                         unique_tool_ids.add(item_id)
 
-                    assistant_content.append(cast(AnthropicMessagesAssistantMessageValues, item))
+                    assistant_content.append(_as_assistant_block(item))
 
             assistant_function_call = assistant_content_block.get("function_call")
 
@@ -4105,7 +4413,8 @@ def anthropic_messages_pt(
                 if isinstance(content, dict) and content["type"] == "text":
                     content["text"] = content["text"].rstrip()  # no trailing whitespace for final assistant message
 
-    return new_messages
+    server_tool_use_ids: Final = _server_tool_use_ids(_assistant_blocks(new_messages))
+    return [_with_known_tool_callers(message, server_tool_use_ids) for message in new_messages]
 
 
 def extract_between_tags(tag: str, string: str, strip: bool = False) -> list[str]:
