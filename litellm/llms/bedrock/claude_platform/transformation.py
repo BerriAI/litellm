@@ -10,6 +10,7 @@ from litellm.types.utils import ModelResponse
 
 from .common_utils import (
     BedrockClaudePlatformMixin,
+    conflicting_extra_body_settings,
     filter_claude_platform_request_body,
     resolve_unsupported_override,
 )
@@ -96,6 +97,32 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             litellm_params=litellm_params,
             headers=headers,
         )
+
+    def validate_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        fields: Final = request_extra_body(extra_body)
+        if isinstance(fields, AnthropicError):
+            raise fields
+        conflicting: Final = conflicting_extra_body_settings(
+            fields,
+            workspace_id=headers.get("anthropic-workspace-id"),
+            aws_params=self.aws_authentication_params,
+            optional_params=optional_params,
+            litellm_params=litellm_params,
+        )
+        if conflicting:
+            raise AnthropicError(
+                status_code=400,
+                message=(
+                    f"{', '.join(conflicting)} inside 'extra_body' would be ignored and does not match the settings "
+                    "this request runs with. Pass it as a top-level parameter instead."
+                ),
+            )
 
     def transform_extra_body(
         self,

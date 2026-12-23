@@ -659,10 +659,12 @@ def test_chat_completion_claude_platform_override_kwarg_is_honoured_and_not_sent
     "nested",
     [
         {"aws_probe": 1},
-        {"workspace_id": "wrkspc_other"},
+        *({alias: "wrkspc_test"} for alias in WORKSPACE_ALIASES),
+        {"aws_region_name": "us-west-2"},
+        {"aws_role_name": None},
         {"claude_platform_unsupported_params": []},
     ],
-    ids=["aws_param", "workspace_alias", "override_key"],
+    ids=["aws_param", *WORKSPACE_ALIASES, "same_region", "unset_role", "override_key"],
 )
 def test_chat_completion_claude_platform_drops_rejected_keys_nested_under_extra_body(
     nested: Mapping[str, object],
@@ -683,6 +685,49 @@ def test_chat_completion_claude_platform_drops_rejected_keys_nested_under_extra_
 
     assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "top_k": 5}
     assert requests[0]["headers"]["anthropic-workspace-id"] == "wrkspc_test"
+
+
+@pytest.mark.parametrize(
+    ("top_level", "nested"),
+    [
+        *(({}, {alias: "wrkspc_other"}) for alias in WORKSPACE_ALIASES),
+        ({}, {"aws_region_name": "eu-west-1"}),
+        ({}, {"aws_role_name": "other-role"}),
+        (
+            {"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}},
+            {"claude_platform_unsupported_params": []},
+        ),
+        (
+            {
+                "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+                "claude_platform_unsupported_params": [],
+            },
+            {"claude_platform_unsupported_params": ["context_management"]},
+        ),
+    ],
+    ids=[*WORKSPACE_ALIASES, "region", "role", "override_keeps_param", "override_drops_param"],
+)
+def test_chat_completion_claude_platform_rejects_extra_body_settings_it_would_ignore(
+    top_level: Mapping[str, object], nested: Mapping[str, object]
+) -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+
+    with pytest.raises(litellm.BadRequestError, match=f"{next(iter(nested))} inside 'extra_body'") as raised:
+        litellm.completion(
+            model="bedrock/claude_platform/claude-sonnet-4-6",
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=10,
+            workspace_id="wrkspc_test",
+            extra_body={**nested, "top_k": 5},
+            client=_sync_gateway_client(requests, respond=lambda url, headers, data: _anthropic_response(url)),
+            **top_level,
+            **API_KEY_KWARGS,
+        )
+
+    assert raised.value.status_code == 400
+    assert requests == []
 
 
 @pytest.mark.parametrize("override", [None, ["context_management"], []], ids=["default", "listed", "empty"])

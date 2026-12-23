@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Final
 
 import httpx
@@ -14,15 +14,12 @@ from litellm.types.router import GenericLiteLLMParams
 CLAUDE_PLATFORM_SERVICE_NAME: Final = "aws-external-anthropic"
 
 CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY: Final = "claude_platform_unsupported_params"
-CLAUDE_PLATFORM_ON_AWS_NON_REQUEST_PARAMS: Final = frozenset(
-    {
-        "workspace_id",
-        "aws_workspace_id",
-        "anthropic_workspace_id",
-        "anthropic-workspace-id",
-        CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY,
-    }
+CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS: Final = frozenset(
+    {"workspace_id", "aws_workspace_id", "anthropic_workspace_id", "anthropic-workspace-id"}
 )
+CLAUDE_PLATFORM_ON_AWS_NON_REQUEST_PARAMS: Final = CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS | {
+    CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY
+}
 CLAUDE_PLATFORM_ON_AWS_UNSUPPORTED_REQUEST_PARAMS: Final = frozenset({"context_management"})
 
 
@@ -70,6 +67,35 @@ def resolve_unsupported_override(
             type(raw).__name__,
         )
     return None
+
+
+def conflicting_extra_body_settings(
+    extra_body: Mapping[str, object],
+    workspace_id: object,
+    aws_params: Collection[str],
+    optional_params: Mapping[str, object],
+    litellm_params: Mapping[str, object],
+) -> tuple[str, ...]:
+    def applied(key: str) -> object:
+        value: Final = optional_params.get(key)
+        return value if value is not None else litellm_params.get(key)
+
+    def dropped_top_level_params(override: frozenset[str] | None) -> frozenset[str]:
+        unsupported: Final = CLAUDE_PLATFORM_ON_AWS_UNSUPPORTED_REQUEST_PARAMS if override is None else override
+        return unsupported & optional_params.keys()
+
+    def conflicts(key: str, value: object) -> bool:
+        if key in CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS:
+            return str(value) != workspace_id
+        if key in aws_params:
+            return value != applied(key)
+        if key == CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY:
+            return dropped_top_level_params(resolve_unsupported_override(extra_body)) != dropped_top_level_params(
+                resolve_unsupported_override(litellm_params, optional_params=optional_params, log_invalid=False)
+            )
+        return False
+
+    return tuple(key for key, value in extra_body.items() if value is not None and conflicts(key, value))
 
 
 class BedrockClaudePlatformMixin(BaseAWSLLM):
