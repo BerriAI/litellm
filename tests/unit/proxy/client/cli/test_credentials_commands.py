@@ -1,4 +1,5 @@
 import json
+import os
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -485,3 +486,20 @@ def test_personal_claude_fails_closed(monkeypatch, cli_runner, connected, frames
     assert len(responses.calls) == 1
     if not connected:
         invoke.assert_called_once_with(("auth", "status", "--json"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Tests a Unix npm executable")
+def test_personal_claude_preserves_node(monkeypatch, tmp_path):
+    from litellm.proxy.client.cli.commands import claude_connection
+
+    node_dir: Final = tmp_path / "node-bin"
+    node_dir.mkdir()
+    node: Final = node_dir / "node"
+    node.write_text("#!/bin/sh\n[ -z \"$ANTHROPIC_API_KEY\" ] && printf 'node found'\n")
+    node.chmod(0o700)
+    claude: Final = tmp_path / "claude"
+    claude.write_text("#!/usr/bin/env node\n")
+    claude.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{node_dir}")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unused")
+    assert claude_connection._invoke(("auth", "status")) == b"node found"

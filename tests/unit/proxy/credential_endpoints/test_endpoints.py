@@ -3966,7 +3966,9 @@ def test_personal_claude_connection_only_compares_the_authenticated_users_encryp
         where={"user_id_credential_name": {"user_id": "user-b", "credential_name": "personal"}}
     )
     assert _call_as("DELETE", "/credentials/personal/user_connection", auth=_as_user("user-b")).status_code == 200
-    table.delete_many.assert_awaited_with(where={"user_id": "user-b", "credential_name": "personal"})
+    table.delete_many.assert_awaited_with(
+        where={"user_id": "user-b", "credential_name": "personal", "provider": "anthropic"}
+    )
 
 
 def test_claude_connections_reject_other_providers_and_caller_identity_overrides(monkeypatch):
@@ -3989,3 +3991,17 @@ def test_personal_claude_connection_cannot_be_used_as_a_shared_model_key(monkeyp
         with_named_credential(
             {"litellm_credential_name": "personal", "api_key": "fallback", "anthropic_auth_type": "api_key"}
         )
+
+
+def test_personal_claude_disconnect_without_redis(monkeypatch):
+    table: Final = _patch_user_connection_env(monkeypatch, [_personal_claude()])
+    cache_write: Final = AsyncMock(return_value=False)
+    monkeypatch.setattr(
+        "litellm.proxy.credential_endpoints.endpoints.invalidate_user_provider_credential_cache", cache_write
+    )
+    response: Final = _call_as("DELETE", "/credentials/personal/user_connection", auth=_as_user())
+    assert response.status_code == 200, response.text
+    table.delete_many.assert_awaited_once_with(
+        where={"user_id": "user-a", "credential_name": "personal", "provider": "anthropic"}
+    )
+    cache_write.assert_not_awaited()

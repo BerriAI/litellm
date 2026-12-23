@@ -148,6 +148,13 @@ async def get_user_provider_credential(
     return decode_user_provider_credential(row.credential_b64)
 
 
+async def delete_claude_code_identity(prisma_client: "PrismaClient", user_id: str, credential_name: str) -> None:
+    """Remove only a database-backed identity, never a cached Copilot login."""
+    await _table(prisma_client).delete_many(
+        where={"user_id": user_id, "credential_name": credential_name, "provider": "anthropic"}
+    )
+
+
 async def delete_user_provider_credential(
     prisma_client: "PrismaClient",
     user_id: str,

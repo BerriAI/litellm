@@ -80,6 +80,7 @@ from .user_provider_credentials import (
     GithubCopilotUserConnectionPayload,
     decode_claude_code_identity,
     decode_user_provider_credential,
+    delete_claude_code_identity,
     delete_user_provider_credential,
     delete_user_provider_credentials_for_credential,
     get_claude_code_identity,
@@ -940,13 +941,17 @@ async def delete_user_connection(
 
     try:
         user_id: Final = _authenticated_user_id(user_api_key_dict)
-        if not _is_claude_code_connection(CredentialAccessor.find_credential(credential_name)):
+        is_claude: Final = _is_claude_code_connection(CredentialAccessor.find_credential(credential_name))
+        if not is_claude:
             _per_user_credential_or_404(credential_name)
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
+        if is_claude:
+            await delete_claude_code_identity(prisma_client, user_id, credential_name)
+            return UserConnectionDeleteResponse(status="disconnected")
         # Tombstone first: while a token may still be cached, the DB row stays.
         # If the tombstone write fails and the row were deleted, the stale token
         # would keep working until its TTL with no connection left to re-check.
