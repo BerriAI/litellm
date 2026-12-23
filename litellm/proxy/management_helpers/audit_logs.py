@@ -48,7 +48,8 @@ _AUDIT_DATABASE_CALLBACK_NAME: Final = "audit_log_database"
 _AUDIT_LOG_PRIMARY_KEY: Final = "LiteLLM_AuditLog_pkey"
 _STDOUT_AUDIT_LOG_CALLBACK: Final = "stdout"
 _STDOUT_AUDIT_LOG_QUEUE_SIZE: Final = 10_000
-_STDOUT_AUDIT_LOG_REDACTOR: Final = SensitiveDataMasker(sensitive_patterns={"password", "secret"})
+_STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS: Final = frozenset({"password", "secret"})
+_STDOUT_AUDIT_LOG_REDACTOR: Final = SensitiveDataMasker(sensitive_patterns=set(_STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS))
 
 
 def _write_stdout_line(line: str) -> None:
@@ -117,7 +118,8 @@ def _redact_json_string(value: str, depth: int) -> str:
     try:
         decoded: Final[JsonValue] = json.loads(value)
     except json.JSONDecodeError:
-        return value
+        lowered: Final = value.lower()
+        return REDACTED if any(pattern in lowered for pattern in _STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS) else value
     except (ValueError, RecursionError):
         return REDACTED
     return json.dumps(_redact_json_values(decoded, depth)) if isinstance(decoded, dict | list) else value

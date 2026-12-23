@@ -730,6 +730,26 @@ async def test_stdout_audit_callback_prints_digit_only_strings_inside_json_metad
     assert printed == {"note": "1" * 5000, "db_password": "REDACTED"}
 
 
+@pytest.mark.parametrize(
+    ("metadata", "printed_metadata"),
+    [
+        ('{"db_password": "p-malformed"} trailing', "REDACTED"),
+        ("{client_secret: p-malformed", "REDACTED"),
+        ("[draft] team for the eval project", "[draft] team for the eval project"),
+    ],
+    ids=["password_key_with_trailing_text", "secret_key_unquoted", "plain_text_in_brackets"],
+)
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_redacts_malformed_json_metadata_that_mentions_a_sensitive_key(
+    monkeypatch: pytest.MonkeyPatch, metadata: str, printed_metadata: str
+):
+    stdout = _FlushedStdout()
+    updated_values = json.dumps({"team_id": "team-1", "metadata": metadata})
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
+
+    assert json.loads(json.loads(stdout.flushed)["updated_values"]) == {"team_id": "team-1", "metadata": printed_metadata}
+
+
 @pytest.fixture
 def default_int_max_str_digits():
     previous = sys.get_int_max_str_digits()
