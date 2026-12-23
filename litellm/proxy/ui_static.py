@@ -618,9 +618,15 @@ def _mount_ui_at_path(
     try:
         if path != _PACKAGED_UI_PATH and not _valid_ui_directory(_PACKAGED_UI_PATH):
             verbose_proxy_logger.error("Packaged UI at %s is invalid or incomplete.", _PACKAGED_UI_PATH)
+        assets: Final = os.path.join(path, "_next")
+        if not os.path.isdir(assets):
+            verbose_proxy_logger.error(
+                "The Admin UI build at %s has no _next directory, so /ui is not served. API routes are unaffected.",
+                path,
+            )
+            return False
         if not _valid_ui_directory(path):
             verbose_proxy_logger.error("Selected UI path %s is invalid or incomplete.", path)
-        assets: Final = os.path.join(path, "_next")
         legacy_root: Final = _legacy_ui_root(path) if api_matches is not None else ""
         restructured: Final = _is_pre_restructured(path)
         shared: Final = os.path.isfile(os.path.join(path, _CONTROL_PLANE_UI_MARKER))

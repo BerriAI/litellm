@@ -1,10 +1,14 @@
 """Which directory the Admin UI is served from, and when an export already has its routes laid out."""
 
+import logging
 from pathlib import Path
 from typing import Final
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from litellm._logging import verbose_proxy_logger
 from litellm.proxy import ui_static
 
 
@@ -77,3 +81,28 @@ def test_an_export_counts_as_restructured_only_with_its_routes_in_place(
         path.write_text("")
 
     assert ui_static._is_pre_restructured(str(tmp_path)) is expected
+
+
+def test_a_checkout_without_a_dashboard_build_boots_with_one_plain_error_and_no_traceback(
+    packaged_ui: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (packaged_ui / "_next").rmdir()
+    monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
+    app: Final = FastAPI()
+    app.get("/health")(lambda: "ok")
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        ui_static.mount_admin_ui(app)
+
+    assert [(record.levelno, record.exc_info) for record in caplog.records] == [(logging.ERROR, None)]
+    assert str(packaged_ui) in caplog.text
+    client: Final = TestClient(app)
+    assert client.get("/health").json() == "ok"
+    assert client.get("/ui/").status_code == 404
+
+
+def test_a_dashboard_build_is_served_at_the_ui_path(packaged_ui: Path) -> None:
+    app: Final = FastAPI()
+    ui_static.mount_admin_ui(app)
+
+    assert TestClient(app).get("/ui/").text == "packaged"
