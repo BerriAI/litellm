@@ -29,7 +29,7 @@ from openai.types.responses.response_create_params import ResponseInputParam
 from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomParam
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from pydantic_core import ErrorDetails, PydanticSerializationError, to_jsonable_python
 from typing_extensions import ReadOnly, TypedDict
 
@@ -722,11 +722,32 @@ class _InvalidWebSearchCall(BadRequestError):
     pass
 
 
-def _validate_replayed_web_search_call(item: object) -> None:
+_INPUT_ITEM_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+def _without_sdk_model(value: object) -> object:
+    return value.model_dump(mode="json", exclude_none=True) if isinstance(value, BaseModel) else value
+
+
+def _plain_web_search_call(item: object) -> Mapping[str, object] | None:
     try:
-        REPLAYED_WEB_SEARCH_CALL.validate_python(to_jsonable_python(item, exclude_none=True))
-    except PydanticSerializationError:
-        REPLAYED_WEB_SEARCH_CALL.validate_python(item)
+        fields: Final = _INPUT_ITEM_FIELDS.validate_python(_without_sdk_model(item))
+    except ValidationError:
+        return None
+    with_plain_action: Final = (
+        MappingProxyType({**fields, "action": _without_sdk_model(fields["action"])}) if "action" in fields else fields
+    )
+    try:
+        return _INPUT_ITEM_FIELDS.validate_python(
+            to_jsonable_python(with_plain_action, exclude_none=True, fallback=dict)
+        )
+    except (PydanticSerializationError, TypeError):
+        return with_plain_action
+
+
+def _validate_replayed_web_search_call(item: object) -> None:
+    plain: Final = _plain_web_search_call(item)
+    REPLAYED_WEB_SEARCH_CALL.validate_python(item if plain is None else plain)
 
 
 _UNION_TAG_ERRORS: Final = frozenset({"union_tag_invalid", "union_tag_not_found"})
@@ -3031,7 +3052,10 @@ class LiteLLMCompletionResponsesConfig:
                 invalid_search: Final = _invalid_web_search_call(input_item)
                 if invalid_search is not None:
                     raise invalid_search from exc
-                replay: Final = ResponseFunctionWebSearch.model_construct(None, **input_item)
+                plain_search: Final = _plain_web_search_call(input_item)
+                replay: Final = ResponseFunctionWebSearch.model_construct(
+                    None, **(input_item if plain_search is None else plain_search)
+                )
                 return [
                     GenericChatCompletionMessage(
                         role="assistant",

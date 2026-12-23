@@ -19,7 +19,7 @@ from openai.types.responses.response_function_web_search import (
     ActionSearchSource,
     ResponseFunctionWebSearch,
 )
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 import litellm
 from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, PREVIOUS_RESPONSE_IDS_METADATA_KEY
@@ -6513,6 +6513,32 @@ class TestHostedWebSearchReplay:
             "type": "web_search_call",
             "status": "completed",
             "action": {"type": "search", "queries": ["litellm release"]},
+        }
+
+    def test_replays_a_partial_search_whose_sdk_action_class_was_never_built(self) -> None:
+        class DeferredSearchAction(BaseModel):
+            model_config = ConfigDict(defer_build=True, frozen=True)
+            type: Literal["search"]
+            query: str | None = None
+
+        messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
+            input=[
+                {"role": "user", "content": "Search for the latest release"},
+                {
+                    "type": "web_search_call",
+                    "status": "completed",
+                    "action": DeferredSearchAction.model_construct(type="search", query="litellm release"),
+                },
+            ],
+            responses_api_request={},
+        )
+
+        content: Final = messages[1]["content"]
+        assert isinstance(content, str)
+        assert json.loads(content.removeprefix("Hosted web search: ")) == {
+            "type": "web_search_call",
+            "status": "completed",
+            "action": {"type": "search", "query": "litellm release"},
         }
 
     def test_names_the_invalid_search_after_a_valid_one_holding_an_sdk_action(self) -> None:
