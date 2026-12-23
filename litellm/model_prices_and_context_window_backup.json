@@ -148908,6 +148908,41 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
+    "cosvexa/claude-opus-5-5": {
+        "input_cost_per_token": 1.2e-05,
+        "litellm_provider": "cosvexa",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 6e-05,
+        "source": "https://cosvexa.ai/models/claude-opus-5-5",
+        "supports_function_calling": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "cosvexa/claude-sonnet-5-5": {
+        "input_cost_per_token": 6e-06,
+        "litellm_provider": "cosvexa",
+        "max_input_tokens": 1000000,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 3e-05,
+        "source": "https://cosvexa.ai/models/claude-sonnet-5-5",
+        "supports_function_calling": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
+    },
+    "cosvexa/gpt-oss-120b": {
+        "input_cost_per_token": 1.11e-07,
+        "litellm_provider": "cosvexa",
+        "max_input_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 5.1e-07,
+        "source": "https://cosvexa.ai/models/gpt-oss-120b",
+        "supports_function_calling": true,
+        "supports_tool_choice": true,
+        "supports_vision": false
+    },
     "lyceum/z-ai/glm-5.3": {
         "cache_read_input_token_cost": 2.6e-07,
         "input_cost_per_token": 1.4e-06,

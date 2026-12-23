@@ -416,5 +416,13 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "cosvexa": {
+    "base_url": "https://cosvexa.ai/api/v1",
+    "api_key_env": "COSVEXA_API_KEY",
+    "api_base_env": "COSVEXA_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    }
   }
 }
