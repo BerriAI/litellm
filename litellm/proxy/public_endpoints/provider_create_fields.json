@@ -3983,6 +3983,34 @@
     "default_model_placeholder": "lyceum/z-ai/glm-5.3-flash"
   },
   {
+    "provider": "KATONIC",
+    "provider_display_name": "Katonic",
+    "litellm_provider": "katonic",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://<your-katonic-host>/public/v1",
+        "tooltip": "Each Katonic platform has its own address. Use your platform host followed by /public/v1",
+        "required": true,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "katonic/gpt-5.4-mini"
+  },
+  {
     "provider": "Sail",
     "provider_display_name": "Sail",
     "litellm_provider": "sail",
