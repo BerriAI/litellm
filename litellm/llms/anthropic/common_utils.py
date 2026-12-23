@@ -2238,13 +2238,25 @@ def _deployments_for_request(
         return ()
 
 
+def _shared_deployments(registry: "RouterRegistry", advisor_model: str) -> Sequence[Mapping[str, object]]:
+    """The deployments every team may use under ``advisor_model``, which a team's own model of that name hides."""
+    from litellm.router_api import deployment_usable_by_team
+
+    return [
+        deployment
+        for deployment in registry.deployments(advisor_model) or ()
+        if deployment_usable_by_team(deployment, None)
+    ]
+
+
 def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, object] | None = None) -> str:
     """The upstream model a proxy model group or wildcard route names for a native advisor tool.
 
     Anthropic runs the advisor itself, so it needs its own model id where the caller wrote a proxy model name.
     The name is looked up for the caller of ``request`` the way its ``model`` is, so a team's own deployments win
-    and another team's are never used. Names the proxy router doesn't serve from an Anthropic deployment are
-    returned as written.
+    and another team's are never used. A lookup whose matches Anthropic can't run is passed over for the next one,
+    down to the deployments every team shares, and a routing group is read before the wildcard routes its name
+    matches. Names the proxy router doesn't serve from an Anthropic deployment are returned as written.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2255,12 +2267,14 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
         return advisor_model
     registry: Final = llm_router.registry()
     team_id: Final = get_request_team_id(request)
-    deployments: Final = (
-        _deployments_for_request(registry, advisor_model, request)
-        or registry.deployments(advisor_model, source="wildcard", team_id=team_id)
-        or registry.deployments(advisor_model, team_id=team_id)
-        or ()
+    lookups: Final = (
+        lambda: _deployments_for_request(registry, advisor_model, request),
+        lambda: registry.deployments(advisor_model, source="routing_groups"),
+        lambda: registry.deployments(advisor_model, source="wildcard", team_id=team_id),
+        lambda: registry.deployments(advisor_model, team_id=team_id) or (),
+        lambda: _shared_deployments(registry, advisor_model) if team_id is not None else (),
     )
+    deployments: Final = chain.from_iterable(lookup() for lookup in lookups)
     params: Final = (as_str_mapping(deployment.get("litellm_params")) or {} for deployment in deployments)
     native: Final = (_native_advisor_upstream(entry.get("model"), entry.get("custom_llm_provider")) for entry in params)
     return next((model for model in native if model is not None), advisor_model)
