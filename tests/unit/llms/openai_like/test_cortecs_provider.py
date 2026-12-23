@@ -7,6 +7,7 @@ import respx
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 
 def test_cortecs_provider_resolution(monkeypatch: pytest.MonkeyPatch):
@@ -150,6 +151,7 @@ async def test_cortecs_anthropic_messages_request(monkeypatch: pytest.MonkeyPatc
             },
         )
         response: Final = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model="cortecs/gpt-6-sol",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,

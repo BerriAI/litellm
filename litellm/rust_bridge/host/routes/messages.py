@@ -118,6 +118,7 @@ from litellm.llms.anthropic.messages.safeguards import (
     SafeguardsEvaluator,
     StreamedSafeguardResults,
     native_route_classifies,
+    proxy_serves_safeguards,
     with_safeguard_results,
 )
 from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
@@ -141,6 +142,7 @@ from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
     _merge_messages_header_sources as _merged_headers,  # pyright: ignore[reportPrivateUsage]  # the handler's own header merge
 )
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.rust_bridge import _rust, detectors, execution, failures
 from litellm.rust_bridge.execution import AsyncStream
@@ -185,6 +187,7 @@ class MessagesSettings:
     detached_drain_timeout: float | None = None
     detached_drain_limit: int | None = None
     connect_retry: bool = False
+    proxy_serves_safeguards: bool = False
     pricing: PricingIdentity | None = None
 
 
@@ -239,9 +242,10 @@ def _without_unthought_edits(
     if "thinking" not in dropped or request.get("thinking") is None:
         return params
     kept: Final = {**params}
-    drop_clear_thinking_edits_for_dropped_thinking(
-        kept, str(request["model"]), optional_str(request.get("custom_llm_provider")) or "anthropic"
+    model, provider, _, _ = _requested_provider(
+        str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
+    drop_clear_thinking_edits_for_dropped_thinking(kept, model, provider)
     return kept
 
 
@@ -261,7 +265,7 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
             dropped,
         )
     )
-    stamp: Final = current_messages_key_hash_stamp()
+    stamp: Final = current_messages_key_hash_stamp() if _takes_key_hash_stamp(request) else None
     stamped_params: Final = (
         {
             **params,
@@ -283,6 +287,14 @@ def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicM
     return str(provider), native_messages_config(
         model, provider, request.get("model_info"), optional_str(request.get("api_base"))
     )
+
+
+def _takes_key_hash_stamp(request: Mapping[str, object]) -> bool:
+    """Whether the call's config is Anthropic's own route, the only one Python hands the key hash to."""
+    if current_messages_key_hash_stamp() is None:
+        return False
+    _, config = _messages_config(request)
+    return config is None or config.is_native_messages_route()
 
 
 def _thread_provider(request: Mapping[str, object]) -> str | None:
@@ -1490,6 +1502,10 @@ def _resolved_provider(request: Mapping[str, object]) -> str | None:
     )
 
 
+def _is_native_messages_route(request: Mapping[str, object]) -> bool:
+    return not JSONProviderRegistry.exists(_resolved_provider(request) or "")
+
+
 def failure_provider(request: Mapping[str, object]) -> str:
     return _resolved_provider(request) or "anthropic"
 
@@ -1525,7 +1541,7 @@ def _scope_provider_specific_header(request: Mapping[str, object]) -> None:
             ProviderSpecificHeader | None, scoped
         ),
         custom_llm_provider=_resolved_provider(request),
-        native_anthropic_messages=True,
+        native_anthropic_messages=_is_native_messages_route(request),
     )
 
 
@@ -1578,6 +1594,7 @@ def settings(
         detached_drain_timeout=ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS if asynchronous else None,
         detached_drain_limit=ANTHROPIC_MESSAGES_MAX_DETACHED_STREAM_DRAINS if asynchronous else None,
         connect_retry=asynchronous,
+        proxy_serves_safeguards=proxy_serves_safeguards(kwargs.get("safeguards")),
     )
     if request is None:
         return asdict(configured)
@@ -1706,7 +1723,7 @@ def _affinity_extra_headers(
                 ProviderSpecificHeader | None, request.get("provider_specific_header")
             ),
             custom_llm_provider=provider,
-            native_anthropic_messages=True,
+            native_anthropic_messages=_is_native_messages_route(request),
         ),
     )
     try:
@@ -2521,7 +2538,19 @@ def _handler_model(request: Mapping[str, object]) -> tuple[str, str | None]:
     return model, provider
 
 
+def _host_leaves_safeguards_to_the_proxy(request: Mapping[str, object]) -> bool:
+    """Whether the call's config forwards every beta yet says its host answers no safeguards."""
+    if not proxy_serves_safeguards(request["safeguards"]):
+        return False
+    _, config = _messages_config(request)
+    return config is not None and not config.should_filter_anthropic_beta_headers() and not config.supports_safeguards()
+
+
 def safeguards(request: Mapping[str, object]) -> MessagesSafeguards | None:
-    if "safeguards" not in request or not native_route_classifies(str(request["model"]), request["safeguards"]):
+    if "safeguards" not in request:
+        return None
+    if not native_route_classifies(
+        str(request["model"]), request["safeguards"]
+    ) and not _host_leaves_safeguards_to_the_proxy(request):
         return None
     return MessagesSafeguards(request)

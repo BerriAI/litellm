@@ -229,7 +229,12 @@ pub(super) async fn provider_call(
             )?,
             configured_key: configured_key(
                 api_key.as_deref(),
-                if config.skips_module_api_key(&connection_params) {
+                if config.skips_module_api_key(&connection_params)
+                    || config
+                        .api_key_names()
+                        .iter()
+                        .any(|name| secrets.get(name).is_some_and(|key| !key.is_empty()))
+                {
                     None
                 } else {
                     shaping.settings.module_api_key.as_ref()
@@ -530,6 +535,7 @@ fn transform_context(shaping: &MessagesShaping) -> MessagesTransformContext {
     MessagesTransformContext {
         drops_unsupported_params: shaping.settings.drops_unsupported_params,
         global_drop_params: shaping.settings.global_drop_params,
+        proxy_serves_safeguards: shaping.settings.proxy_serves_safeguards,
         claude_base_model: shaping
             .settings
             .base_model
