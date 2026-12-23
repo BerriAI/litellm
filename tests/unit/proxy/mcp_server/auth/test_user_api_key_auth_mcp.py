@@ -3047,30 +3047,20 @@ class TestMCPDelegateAuthToUpstream:
         assert admission.await_count == (0 if forwarded else 1)
 
     @pytest.mark.parametrize(
-        "token, ui_token_lookup",
+        "token",
         [
-            ("llm_env_sealed-bridge-envelope", None),
-            ("llm_refresh_sealed-refresh-envelope", None),
-            ("v2:gcm:sealed-credential-blob", None),
-            ("dashboard-login-token", lambda: MagicMock(return_value=UserAPIKeyAuth(user_id="dashboard-user"))),
-            ("unreadable-dashboard-token", lambda: MagicMock(side_effect=ValueError("Invalid hash key"))),
+            "llm_env_sealed-bridge-envelope",
+            "llm_refresh_sealed-refresh-envelope",
+            "v2:gcm:sealed-credential-blob",
+            "litellm_login_sealed-under-another-master-key",
         ],
-        ids=["bridge-envelope", "refresh-envelope", "gcm-blob", "dashboard-token", "unreadable-dashboard-token"],
+        ids=["bridge-envelope", "refresh-envelope", "gcm-blob", "login-token-this-proxy-cannot-open"],
     )
-    async def test_delegate_sealed_litellm_token_takes_normal_admission(
-        self, token: str, ui_token_lookup: Callable[[], MagicMock] | None
-    ) -> None:
-        """A token only LiteLLM issues is LiteLLM's own, even one it fails to read, so it goes through
+    async def test_delegate_sealed_litellm_token_takes_normal_admission(self, token: str) -> None:
+        """A token only LiteLLM issues is LiteLLM's own, even one it cannot open, so it goes through
         normal admission and is never marked for forwarding upstream."""
-        from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
-
         admission: Final = AsyncMock(return_value=UserAPIKeyAuth(user_id="litellm-user"))
-        ui_lookup: Final = (
-            patch.object(ExperimentalUIJWTToken, "get_key_object_from_ui_hash_key", ui_token_lookup())
-            if ui_token_lookup is not None
-            else contextlib.nullcontext()
-        )
-        with TestMCPDelegateAuthToUpstream._delegate_admission(admission), ui_lookup:
+        with TestMCPDelegateAuthToUpstream._delegate_admission(admission):
             auth_result, *_ = await MCPRequestHandler.process_mcp_request(
                 TestMCPDelegateAuthToUpstream._bearer_scope(token)
             )
@@ -12686,7 +12676,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
     from litellm.proxy.mcp_server.operations import GatewayOperations, prepare_context
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-session-credential-tools-list")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-session-credential-tools-list")
     granted = granted_scope(scope, mcp_resource=False)
     assert not isinstance(granted, SubjectTokenRefusal)
     user = LiteLLM_UserTable(user_id="okta-user-1", user_email="okta@example.com", user_role="internal_user")

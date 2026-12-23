@@ -128,7 +128,7 @@ def test_a_person_an_admin_acts_for_carries_their_roles(monkeypatch: pytest.Monk
 
 
 def test_a_short_lived_dashboard_token_is_a_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", "session-salt-for-this-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "session-key-for-this-test")
     person: Final = LiteLLM_UserTable(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER.value)
     session: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(
         ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(person)
@@ -138,7 +138,7 @@ def test_a_short_lived_dashboard_token_is_a_sign_in(monkeypatch: pytest.MonkeyPa
 
 
 def test_a_login_session_attributed_to_a_team_keeps_the_persons_roles(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", "session-salt-for-this-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "session-key-for-this-test")
     person: Final = LiteLLM_UserTable(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER.value)
     session: Final = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(
         ExperimentalUIJWTToken.get_cli_jwt_auth_token(person, team_id="team")

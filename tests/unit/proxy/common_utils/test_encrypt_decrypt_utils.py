@@ -8,6 +8,7 @@ gate, and the backward-compatibility guarantees that let legacy XSalsa20-Poly130
 
 import _hashlib
 import base64
+import hashlib
 import hmac
 import os
 import re
@@ -21,6 +22,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from litellm.proxy import proxy_server
 from litellm.proxy.common_utils import encrypt_decrypt_utils
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
+    LITELLM_SESSION_TOKEN_PREFIX,
     V2_GCM_PREFIX,
     decrypt_bearer_token,
     decrypt_if_encrypted_with,
@@ -260,6 +262,44 @@ def test_bearer_token_opens_only_under_its_own_prefix():
     assert decrypt_bearer_token(relabeled, prefix="kind_b_") is None
 
 
+def test_a_login_token_opens_only_under_the_master_key_that_minted_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-a")
+    token: Final = encrypt_bearer_token("session", prefix=LITELLM_SESSION_TOKEN_PREFIX)
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-another-salt")
+    assert decrypt_bearer_token(token, prefix=LITELLM_SESSION_TOKEN_PREFIX) == "session"
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-b")
+    assert decrypt_bearer_token(token, prefix=LITELLM_SESSION_TOKEN_PREFIX) is None
+
+
+@pytest.mark.parametrize("sealed_with", ["salt key", "master key hash"])
+def test_a_login_token_sealed_without_the_master_key_does_not_open(
+    monkeypatch: pytest.MonkeyPatch, sealed_with: str
+) -> None:
+    master_key: Final = "sk-" + "m" * 64
+    monkeypatch.setattr(proxy_server, "master_key", master_key)
+    key: Final = hashlib.sha256((os.environ["LITELLM_SALT_KEY"] if sealed_with == "salt key" else master_key).encode())
+    nonce: Final = os.urandom(12)
+    sealed: Final = nonce + AESGCM(key.digest()).encrypt(nonce, b"session", LITELLM_SESSION_TOKEN_PREFIX.encode())
+    forged: Final = LITELLM_SESSION_TOKEN_PREFIX + base64.urlsafe_b64encode(sealed).decode().rstrip("=")
+    assert decrypt_bearer_token(forged, prefix=LITELLM_SESSION_TOKEN_PREFIX) is None
+
+
+def test_no_login_token_is_minted_or_opened_without_a_master_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-a")
+    token: Final = encrypt_bearer_token("session", prefix=LITELLM_SESSION_TOKEN_PREFIX)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    assert decrypt_bearer_token(token, prefix=LITELLM_SESSION_TOKEN_PREFIX) is None
+    with pytest.raises(ValueError, match="Set a master key to mint login tokens"):
+        _ = encrypt_bearer_token("session", prefix=LITELLM_SESSION_TOKEN_PREFIX)
+
+
+def test_other_bearer_tokens_stay_on_the_salt_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-a")
+    token: Final = encrypt_bearer_token("session", prefix="kind_a_")
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-b")
+    assert decrypt_bearer_token(token, prefix="kind_a_") == "session"
+
+
 @pytest.mark.parametrize("use_aes", [False, True])
 def test_stored_value_is_not_a_bearer_token_even_when_reshaped(monkeypatch, use_aes: bool):
     if use_aes:
@@ -472,6 +512,20 @@ def test_fips_mode_seals_bearer_tokens_under_a_kbkdf_key_for_their_kind_with_a_n
     assert sealed[:12] not in (bytes(12), _sealed_bearer_token(second, "kind_a_")[:12])
     assert decrypt_bearer_token(first, prefix="kind_a_") == value
     assert decrypt_bearer_token("kind_b_" + first.removeprefix("kind_a_"), prefix="kind_b_") is None
+
+
+@_needs_shared_openssl
+@pytest.mark.usefixtures("fips_mode")
+def test_fips_mode_seals_login_tokens_under_the_master_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-a")
+    token: Final = encrypt_bearer_token("session", prefix=LITELLM_SESSION_TOKEN_PREFIX)
+    assert decrypt_bearer_token(token, prefix=LITELLM_SESSION_TOKEN_PREFIX) == "session"
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-" + bytes(range(1, 33)).hex())
+    assert decrypt_bearer_token(token, prefix=LITELLM_SESSION_TOKEN_PREFIX) is None
+    monkeypatch.setenv("LITELLM_SALT_KEY", _FIPS_SALT_KEY)
+    monkeypatch.setattr(proxy_server, "master_key", "sk-master-b")
+    assert decrypt_bearer_token(token, prefix=LITELLM_SESSION_TOKEN_PREFIX) is None
 
 
 @_needs_shared_openssl

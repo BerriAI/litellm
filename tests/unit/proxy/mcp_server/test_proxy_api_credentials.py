@@ -53,6 +53,7 @@ def _decoded(minted: MintedProxyCredential):
 @pytest.fixture(autouse=True)
 def _salt_key(monkeypatch):
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-proxy-api-credentials-tests")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-proxy-api-credentials-tests")
 
 
 @pytest.fixture

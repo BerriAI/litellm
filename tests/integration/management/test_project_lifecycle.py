@@ -37,6 +37,7 @@ from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy import proxy_server
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -165,7 +166,7 @@ def _cli_session_token(
     monkeypatch: pytest.MonkeyPatch,
     max_budget: float | None = None,
 ) -> str:
-    monkeypatch.setenv("LITELLM_SALT_KEY", _OWNED_PROXY_SALT_KEY)
+    monkeypatch.setattr(proxy_server, "master_key", os.environ["INTEGRATION_MASTER_KEY"])
     user: Final = LiteLLM_UserTable(
         user_id=user_id,
         user_role="internal_user",

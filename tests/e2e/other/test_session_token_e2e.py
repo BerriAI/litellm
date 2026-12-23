@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -24,7 +25,7 @@ from e2e_metadata import Domain, Subject, meta
 
 pytestmark = pytest.mark.e2e
 
-SALT_KEY: Final = os.environ.get("LITELLM_SALT_KEY") or MASTER_KEY
+LOGIN_TOKEN_KEY: Final = hmac.digest(b"litellm-login-token:v1", MASTER_KEY.encode(), "sha256").hex()
 SESSION_TOKEN_PREFIX: Final = "litellm_login_"
 ENCRYPTED_PREFIX: Final = "litellm_enc::"
 
@@ -40,7 +41,7 @@ def _admin_session_token(expires_at: datetime) -> str:
         }
     )
     nonce: Final = os.urandom(12)
-    sealed: Final = AESGCM(hashlib.sha256(SALT_KEY.encode()).digest()).encrypt(
+    sealed: Final = AESGCM(hashlib.sha256(LOGIN_TOKEN_KEY.encode()).digest()).encrypt(
         nonce, claims.encode(), SESSION_TOKEN_PREFIX.encode()
     )
     return SESSION_TOKEN_PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode().rstrip("=")

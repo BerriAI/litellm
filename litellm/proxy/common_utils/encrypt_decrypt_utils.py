@@ -1,6 +1,7 @@
 import base64
 import binascii
 import ctypes
+import hmac
 import os
 from collections.abc import Mapping
 from typing import Final, Literal, Protocol, TypeVar, cast, overload
@@ -148,6 +149,8 @@ def derive_key_from_salt_key(label: bytes, context: bytes) -> str:
 
 _FIPS_AT_REST_KEY_LABEL: Final = b"litellm-at-rest:aes-256-gcm:"
 _FIPS_BEARER_TOKEN_KEY_LABEL: Final = b"litellm-bearer-token:aes-256-gcm:"
+LITELLM_SESSION_TOKEN_PREFIX: Final = "litellm_login_"
+_LOGIN_TOKEN_KEY_DOMAIN: Final = b"litellm-login-token:v1"
 _GCM_NONCE_BYTES: Final = 12
 _GCM_TAG_BYTES: Final = 16
 _AES_256_KEY_BYTES: Final = 32
@@ -313,18 +316,37 @@ def _decrypt_aes_gcm(value: str, signing_key: str) -> str:
     return _open_aes_gcm(sealed=sealed, signing_key=signing_key, aad=None)
 
 
+def _bearer_token_key(prefix: str) -> str | None:
+    """The key a bearer token of this kind is sealed under. A login token's comes from the master key, through
+    HMAC-SHA256 or, with fips_mode on, the salt key's KBKDF with the master key as context, and is None without a
+    master key. Every other kind uses the salt key."""
+    if prefix != LITELLM_SESSION_TOKEN_PREFIX:
+        return get_salt_key()
+    from litellm.proxy.proxy_server import master_key  # noqa: PLC0415  # proxy import cycle
+
+    if not master_key:
+        return None
+    if fips_mode_active():
+        return derive_key_from_salt_key(_LOGIN_TOKEN_KEY_DOMAIN, master_key.encode())
+    return hmac.digest(_LOGIN_TOKEN_KEY_DOMAIN, master_key.encode(), "sha256").hex()
+
+
 def encrypt_bearer_token(value: str, prefix: str) -> str:
     """AES-256-GCM as unpadded base64url behind ``prefix``, which binds the token to its kind as the AAD, or with
     fips_mode on as the KBKDF context of the key the FIPS provider seals it under."""
-    salt_key: Final = get_salt_key()
-    if not isinstance(salt_key, str):
-        raise ValueError("Set LITELLM_SALT_KEY or a master key to mint bearer tokens")
+    signing_key: Final = _bearer_token_key(prefix)
+    if signing_key is None:
+        raise ValueError(
+            "Set a master key to mint login tokens"
+            if prefix == LITELLM_SESSION_TOKEN_PREFIX
+            else "Set LITELLM_SALT_KEY or a master key to mint bearer tokens"
+        )
     sealed: Final = (
         fips_seal_with_derived_key(
-            salt_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), value.encode("utf-8")
+            signing_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), value.encode("utf-8")
         )
         if fips_mode_active()
-        else _seal_aes_gcm(value=value, signing_key=salt_key, aad=prefix.encode("utf-8"))
+        else _seal_aes_gcm(value=value, signing_key=signing_key, aad=prefix.encode("utf-8"))
     )
     if sealed is None:
         raise ValueError("The FIPS provider could not encrypt the bearer token")
@@ -333,18 +355,20 @@ def encrypt_bearer_token(value: str, prefix: str) -> str:
 
 def decrypt_bearer_token(token: str, prefix: str) -> str | None:
     """None unless ``token`` came from :func:`encrypt_bearer_token` with the same ``prefix``."""
-    salt_key: Final = get_salt_key()
-    if not isinstance(salt_key, str) or not token.startswith(prefix):
+    if not token.startswith(prefix):
         return None
     encoded: Final = token.removeprefix(prefix)
     try:
+        signing_key: Final = _bearer_token_key(prefix)
+        if signing_key is None:
+            return None
         sealed: Final = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
         if fips_mode_active():
             opened: Final = fips_open_with_derived_key(
-                salt_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), sealed
+                signing_key, _FIPS_BEARER_TOKEN_KEY_LABEL, prefix.encode("utf-8"), sealed
             )
             return opened.decode("utf-8")
-        return _open_aes_gcm(sealed=sealed, signing_key=salt_key, aad=prefix.encode("utf-8"))
+        return _open_aes_gcm(sealed=sealed, signing_key=signing_key, aad=prefix.encode("utf-8"))
     except Exception:  # noqa: BLE001  # base64 and AES-GCM each raise their own "not a token" type
         return None
 

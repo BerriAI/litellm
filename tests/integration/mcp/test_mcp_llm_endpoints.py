@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import re
 import uuid
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
@@ -45,6 +44,7 @@ from openai.types.responses.tool_param import Mcp
 from pydantic import JsonValue, TypeAdapter
 
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy import proxy_server
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
 pytestmark: Final = [pytest.mark.xdist_group("mcp_llm_private_gateway"), pytest.mark.shares_worker_state]
@@ -672,7 +672,7 @@ def _viewer_session(
 ) -> str:
     user_id: Final = scenario.user(user_role=user_role, teams=list(team_ids), models=list(models))
     with pytest.MonkeyPatch.context() as environment:
-        environment.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+        environment.setattr(proxy_server, "master_key", scenario.gateway.key)
         return ExperimentalUIJWTToken.get_experimental_ui_login_jwt_auth_token(
             LiteLLM_UserTable(user_id=user_id, user_role=user_role, models=list(models))
         )

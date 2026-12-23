@@ -12,6 +12,7 @@ from integration._support.database import read_rows
 from pydantic import JsonValue
 
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy import proxy_server
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
 
@@ -274,7 +275,7 @@ def test_org_admin_can_only_delete_users_inside_their_orgs(
 
 
 def test_scim_user_delete_revokes_keys(gateway: Gateway, peer: Gateway, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
+    monkeypatch.setattr(proxy_server, "master_key", gateway.key)
     with (
         gateway.scenario() as scenario,
         httpx.Client(base_url=gateway.upstream_url, timeout=5, trust_env=False) as upstream,

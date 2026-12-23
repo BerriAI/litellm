@@ -120,6 +120,7 @@ from litellm.proxy.common_utils.cache_invalidation_pubsub import (
 )
 from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec, CacheData
 from litellm.proxy.common_utils.customer_usage import customer_usage_key_fields, customer_usage_requested
+from litellm.proxy.common_utils.encrypt_decrypt_utils import LITELLM_SESSION_TOKEN_PREFIX
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -4401,9 +4402,6 @@ async def get_org_object_by_alias(
             status_code=500,
             detail={"error": f"Error looking up organization by alias '{org_alias}': {e}"},
         )
-
-
-LITELLM_SESSION_TOKEN_PREFIX: Final = "litellm_login_"
 
 
 class ExperimentalUIJWTToken:

@@ -22,6 +22,7 @@ from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
 
+from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
@@ -497,8 +498,8 @@ def test_request_metadata_cannot_move_a_row_under_another_users_session_key(keyl
 def test_callers_that_are_not_a_jwt_user_keep_their_logged_key(
     keyless_proxy: JwtProxy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LITELLM_SALT_KEY", os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt"))
     proxy: Final = keyless_proxy.gateway
+    monkeypatch.setattr(proxy_server, "master_key", proxy.key)
     with proxy.scenario() as scenario:
         model: Final = scenario.model()
         user: Final = scenario.user(user_role="internal_user")

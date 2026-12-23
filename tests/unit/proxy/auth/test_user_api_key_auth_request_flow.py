@@ -7136,7 +7136,7 @@ async def test_cli_session_token_org_backfilled_from_team(monkeypatch):
     from litellm.proxy._types import LiteLLM_TeamTableCachedObj, LiteLLM_UserTable
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-test-salt-lit4688")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-test-master")
 
     cli_user = LiteLLM_UserTable(user_id="cli-user", user_role="internal_user", teams=["t-cli"], models=[])
     blob = ExperimentalUIJWTToken.get_cli_jwt_auth_token(user_info=cli_user, team_id="t-cli", team_alias="cli-team")
@@ -7862,7 +7862,7 @@ async def test_builder_succeeds_when_db_lookup_returns_valid_token():
 def _mint_cli_session_token(monkeypatch, *, user_id="cli-admin"):
     """Mint a CLI session token for a PROXY_ADMIN user so auth resolves on the
     admin early-return path (no prisma/common_checks needed)."""
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
     user_info = LiteLLM_UserTable(
@@ -7938,7 +7938,7 @@ async def test_expired_cli_session_token_is_rejected(monkeypatch):
     """An expired CLI session token must 401 with expired_key. Expiry is enforced
     on the shared validation path, not only for DB-backed keys."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
 
     from litellm.proxy.auth import auth_checks
 
@@ -7981,7 +7981,7 @@ async def test_non_admin_cli_session_token_reaches_production_auth_path(monkeypa
     sk- guard. With the fix, valid_token is set, the sk- guard is skipped, and
     return_user_api_key_auth_obj is called with the correct identity."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-test-master")
 
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
@@ -8049,7 +8049,7 @@ def _mint_session_token(
 ):
     """Mint a ``lite login`` token carrying the grants as they were at login time."""
     monkeypatch.delenv("EXPERIMENTAL_UI_LOGIN", raising=False)
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-cli-test")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-test-master")
     from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
     user_info = LiteLLM_UserTable(

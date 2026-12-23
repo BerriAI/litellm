@@ -15,6 +15,7 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy import proxy_server
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
 
 
@@ -401,6 +402,7 @@ def test_agent_access_default_deny_dashboard_detail_admits_who_the_list_shows(
     gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", secrets.token_hex(32))
+    monkeypatch.setattr(proxy_server, "master_key", gateway.key)
     agent_name: Final = "dashboard-detail-" + uuid.uuid4().hex
     config: Final = _write_access_config(
         tmp_path, default_deny=True, model_name="listing-" + agent_name, api_base=gateway.upstream_url + "/v1"
@@ -447,6 +449,7 @@ def test_agent_access_default_deny_dashboard_detail_keeps_agent_credentials_admi
     gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", secrets.token_hex(32))
+    monkeypatch.setattr(proxy_server, "master_key", gateway.key)
     agent_name: Final = "dashboard-redaction-" + uuid.uuid4().hex
     secret: Final = "sk-agent-" + uuid.uuid4().hex
     config: Final = _write_access_config(
@@ -484,6 +487,7 @@ def test_agent_access_default_deny_detail_widens_only_the_dashboard_session_not_
     gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", secrets.token_hex(32))
+    monkeypatch.setattr(proxy_server, "master_key", gateway.key)
     agent_name: Final = "detail-widening-" + uuid.uuid4().hex
     config: Final = _write_access_config(
         tmp_path, default_deny=True, model_name="listing-" + agent_name, api_base=gateway.upstream_url + "/v1"
