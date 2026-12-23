@@ -646,3 +646,62 @@ async def test_pre_call_hook_lets_an_allowed_tools_choice_allow_the_retrieval_to
     entries = result["tool_choice"].get("tools") or result["tool_choice"]["allowed_tools"]["tools"]
     assert entries[-1] == retrieval_entry
     assert entries[:-1] == (tool_choice.get("tools") or tool_choice["allowed_tools"]["tools"])
+
+
+def _notes(topic: str, sentence: str) -> dict[str, object]:
+    return {"role": "user", "content": f"Notes on {topic}: " + sentence * 60}
+
+
+@pytest.mark.asyncio
+async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_was_generated_after():
+    logger = CompressionInterceptionLogger(compression_trigger=2000, compression_target=1000)
+    client_tools = [{"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+    turn_one = [
+        _notes("gardening", "Tomatoes need six hours of sun and deep watering twice a week. "),
+        {"role": "assistant", "content": "Noted the gardening notes."},
+        _notes("medieval history", "The Hanseatic League tied Baltic trading towns together. "),
+        {"role": "assistant", "content": "Noted the history notes."},
+        _notes("astronomy", "Jupiter's Great Red Spot is a storm wider than Earth. "),
+        {"role": "assistant", "content": "Noted the astronomy notes."},
+        {"role": "user", "content": "Think about which city I mean, the capital of France, then call get_weather."},
+    ]
+    model_turn = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "The capital of France is Paris.", "signature": "sig-bound-to-turn-one"},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    tool_result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny"}]}
+
+    sent_turn_one = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": "gpt-4o", "messages": list(turn_one), "tools": list(client_tools)},
+        call_type=CallTypes.anthropic_messages,
+    )
+    sent_turn_two = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": "gpt-4o", "messages": [*turn_one, model_turn, tool_result], "tools": list(client_tools)},
+        call_type=CallTypes.anthropic_messages,
+    )
+    answer = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "It is sunny in Paris.", "signature": "sig-bound-to-turn-two"},
+            {"type": "text", "text": "Paris is sunny."},
+        ],
+    }
+    question = {"role": "user", "content": "And what did my astronomy notes say?"}
+    sent_turn_three = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "gpt-4o",
+            "messages": [*turn_one, model_turn, tool_result, answer, question],
+            "tools": list(client_tools),
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent_turn_one is not None and sent_turn_two is not None and sent_turn_three is not None
+    assert sent_turn_one["messages"] != turn_one
+    assert sent_turn_two["messages"] == [*sent_turn_one["messages"], model_turn, tool_result]
+    assert sent_turn_three["messages"] == [*sent_turn_two["messages"], answer, question]
+    assert sent_turn_two["tools"] == sent_turn_one["tools"]
+    assert sent_turn_three["tools"] == sent_turn_one["tools"]

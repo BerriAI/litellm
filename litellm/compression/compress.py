@@ -6,6 +6,8 @@ scoring, message stubbing, and retrieval tool injection.
 from collections.abc import Mapping, Sequence
 from typing import Final, cast
 
+from pydantic import TypeAdapter, ValidationError
+
 from litellm.caching.dual_cache import DualCache
 from litellm.compression.message_stubbing import (
     extract_key,
@@ -31,6 +33,8 @@ _SUPPORTED_CALL_TYPES: Final = frozenset(
         CallTypes.anthropic_messages.value,
     }
 )
+_THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+_CONTENT_BLOCKS: Final = TypeAdapter(list[Mapping[str, object]])
 
 
 def _normalize_call_type(call_type: CallTypes | str) -> str:
@@ -243,6 +247,59 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     return tuple(dict.fromkeys(system_indices + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages)))
 
 
+def _replays_thinking(message: Mapping[str, object]) -> bool:
+    if message.get("role") != "assistant":
+        return False
+    if message.get("thinking_blocks"):
+        return True
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return False
+    try:
+        blocks: Final = _CONTENT_BLOCKS.validate_python(content)
+    except ValidationError:
+        return False
+    return any(block.get("type") in _THINKING_BLOCK_TYPES for block in blocks)
+
+
+def _first_replayed_thinking_index(messages: Sequence[Mapping[str, object]]) -> int | None:
+    return next((index for index, msg in enumerate(messages) if _replays_thinking(msg)), None)
+
+
+def _append_replayed_thinking_turns(
+    prefix: CompressedResult,
+    replayed_turns: Sequence[Mapping[str, object]],
+    original_tokens: int,
+    model: str,
+) -> CompressedResult:
+    """
+    Claude binds each thinking signature to the exact tools and earlier messages it was generated after, so the
+    turns from the first replayed thinking block on stay verbatim and the history before it is compressed exactly
+    as it was on the request that produced that block.
+    """
+    messages: Final = [*prefix["messages"], *(dict(turn) for turn in replayed_turns)]
+    if "compression_skipped_reason" in prefix:
+        skipped_reason: Final = prefix["compression_skipped_reason"]
+        return CompressedResult(
+            messages=messages,
+            original_tokens=original_tokens,
+            compressed_tokens=original_tokens,
+            compression_ratio=0.0,
+            cache=prefix["cache"],
+            tools=prefix["tools"],
+            compression_skipped_reason="replayed_thinking" if skipped_reason == "below_trigger" else skipped_reason,
+        )
+    compressed_tokens: Final = token_counter(model=model, messages=messages)
+    return CompressedResult(
+        messages=messages,
+        original_tokens=original_tokens,
+        compressed_tokens=compressed_tokens,
+        compression_ratio=(round(1 - (compressed_tokens / original_tokens), 4) if original_tokens > 0 else 0.0),
+        cache=prefix["cache"],
+        tools=prefix["tools"],
+    )
+
+
 def _combine_scores(
     bm25_scores: list[float],
     emb_scores: list[float],
@@ -417,6 +474,24 @@ def compress(
             cache={},
             tools=[],
             compression_skipped_reason="below_trigger",
+        )
+
+    replayed_thinking_index: Final = _first_replayed_thinking_index(original_messages)
+    if replayed_thinking_index is not None:
+        return _append_replayed_thinking_turns(
+            prefix=compress(
+                original_messages[:replayed_thinking_index],
+                model=model,
+                call_type=call_type_str,
+                compression_trigger=compression_trigger,
+                compression_target=compression_target,
+                embedding_model=embedding_model,
+                embedding_model_params=embedding_model_params,
+                compression_cache=compression_cache,
+            ),
+            replayed_turns=original_messages[replayed_thinking_index:],
+            original_tokens=original_tokens,
+            model=model,
         )
 
     # Extract query for relevance scoring

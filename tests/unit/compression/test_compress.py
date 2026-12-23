@@ -14,6 +14,7 @@ import pytest
 import respx
 
 from litellm.compression.compress import compress, get_protected_indices
+from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.utils import CallTypes
 
 
@@ -280,3 +281,68 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
         {"role": "user", "content": "Fix auth"},
     ]
     assert result["cache"] == {"message_1": recipe_context}
+
+
+def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_blocks():
+    turn_one = [
+        {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 300},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Astronomy notes: Jupiter has a storm. " * 300},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Call get_weather for the capital of France."},
+    ]
+    model_turn = {
+        "role": "assistant",
+        "content": None,
+        "thinking_blocks": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}],
+        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+    }
+    tool_result = {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris. " * 300}
+
+    first = compress(turn_one, model="gpt-4o", compression_trigger=2000, compression_target=1000)
+    second = compress(
+        [*turn_one, model_turn, tool_result], model="gpt-4o", compression_trigger=2000, compression_target=1000
+    )
+
+    assert first["cache"]
+    assert second["messages"] == [*first["messages"], model_turn, tool_result]
+    assert second["compressed_tokens"] == token_counter(model="gpt-4o", messages=second["messages"])
+    assert second["compressed_tokens"] < second["original_tokens"]
+    assert second["cache"] == first["cache"]
+    assert second["tools"] == first["tools"]
+
+
+@pytest.mark.parametrize(
+    "thinking_block",
+    [
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+        {"type": "redacted_thinking", "data": "opaque"},
+    ],
+)
+def test_history_left_uncompressed_before_replayed_thinking_stays_uncompressed(thinking_block):
+    messages = [
+        {"role": "user", "content": "Short question about the weather."},
+        {"role": "assistant", "content": "Sure."},
+        {"role": "user", "content": "Call get_weather for Paris."},
+        {
+            "role": "assistant",
+            "content": [
+                thinking_block,
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}]},
+    ]
+
+    result = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+    )
+
+    assert result["messages"] == messages
+    assert result["cache"] == {}
+    assert result["compressed_tokens"] == result["original_tokens"] == token_counter(model="gpt-4o", messages=messages)
+    assert result["compression_skipped_reason"] == "replayed_thinking"

@@ -183,9 +183,9 @@ class CompressionInterceptionLogger(CustomLogger):
             embedding_model_params=self.embedding_model_params,
         )
 
-        cache: Final = cast(dict[str, str], compressed.get("cache", {}))
-        skip_reason: Final = cast(str | None, compressed.get("compression_skipped_reason"))
-        compressed_tools: Final = cast(list[dict[str, object]], compressed.get("tools", []))
+        cache: Final = compressed.get("cache", {})
+        skip_reason: Final = compressed.get("compression_skipped_reason")
+        compressed_tools: Final = compressed.get("tools", [])
 
         # Only mutate kwargs when compression actually produced a result.
         # If compression was a no-op (below trigger, invalid tool sequence, etc.),

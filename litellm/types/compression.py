@@ -13,10 +13,10 @@ else:
 
 
 class CompressedResult(TypedDict):
-    messages: list[dict]  # compressed messages (stubs replace low-relevance messages)
+    messages: list[dict[str, object]]  # compressed messages (stubs replace low-relevance messages)
     original_tokens: int  # token count before compression
     compressed_tokens: int  # token count after compression
     compression_ratio: float  # fraction reduced, e.g. 0.6 means 60% reduction
     cache: dict[str, str]  # key -> original content (for retrieval tool responses)
-    tools: list[dict]  # [litellm_content_retrieve tool definition]
+    tools: list[dict[str, object]]  # [litellm_content_retrieve tool definition]
     compression_skipped_reason: NotRequired[str]
