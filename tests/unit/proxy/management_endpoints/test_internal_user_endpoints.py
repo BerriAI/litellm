@@ -51,7 +51,10 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.common_proxy_errors import CommonProxyErrors
-from litellm.types.proxy.management_endpoints.internal_user_endpoints import InsensitiveContains
+from litellm.types.proxy.management_endpoints.internal_user_endpoints import (
+    BulkUpdateUserResponse,
+    InsensitiveContains,
+)
 from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
@@ -6616,38 +6619,27 @@ async def test_bulk_update_all_users_rejects_blocked_ai_tools(_admin_prisma, use
     _admin_prisma.db.litellm_usertable.update_many.assert_not_called()
 
 
-def _last_metadata_written_for(update_many: AsyncMock, user_id: str) -> object:
-    metadata_writes: Final = (
-        call.kwargs for call in reversed(update_many.call_args_list) if "metadata" in call.kwargs["data"]
-    )
-    return json.loads(
-        next(
-            write["data"]["metadata"]
-            for write in metadata_writes
-            if write["where"] == {} or user_id in write["where"]["user_id"]["in"]
-        )
-    )
+@asynccontextmanager
+async def _yielding(transaction: SimpleNamespace) -> AsyncIterator[SimpleNamespace]:
+    yield transaction
 
 
-@pytest.mark.asyncio
-async def test_bulk_update_all_users_metadata_keeps_each_users_stored_tool_block(mocker: MockerFixture) -> None:
+async def _write_metadata_to_all_users(
+    mocker: MockerFixture, saved_users: Sequence[LiteLLM_UserTable], metadata: Mapping[str, object]
+) -> tuple[SimpleNamespace, BulkUpdateUserResponse]:
     from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
-    saved_users: Final = (
-        LiteLLM_UserTable(user_id="user-blocked", metadata={"blocked_ai_tools": ["copilot"], "region": "us"}),
-        LiteLLM_UserTable(user_id="user-open", metadata={"region": "us"}),
+    transaction: Final = SimpleNamespace(
+        query_raw=mocker.AsyncMock(return_value=[]),
+        execute_raw=mocker.AsyncMock(return_value=len(saved_users)),
+        litellm_usertable=SimpleNamespace(
+            find_many=mocker.AsyncMock(return_value=list(saved_users)), update_many=mocker.AsyncMock(return_value=1)
+        ),
     )
-    update_many: Final = mocker.AsyncMock(return_value=1)
     prisma_client: Final = mocker.MagicMock()
     prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=list(saved_users))
-    prisma_client.tx = lambda: _transaction_over(
-        SimpleNamespace(
-            litellm_usertable=SimpleNamespace(
-                find_many=mocker.AsyncMock(return_value=list(saved_users)), update_many=update_many
-            )
-        )
-    )
+    prisma_client.tx = lambda: _yielding(transaction)
     mocker.patch(  # test-quality-ok: substitute the database dependency
         "litellm.proxy.proxy_server.prisma_client",
         prisma_client,
@@ -6660,14 +6652,49 @@ async def test_bulk_update_all_users_metadata_keeps_each_users_stored_tool_block
         "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
         new_callable=mocker.AsyncMock,
     )
-
     response: Final = await bulk_user_update(
-        data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": {"region": "eu"}}),
+        data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": metadata}),
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
         litellm_changed_by=None,
     )
+    return transaction, response
 
-    stored_metadata: Final = {user.user_id: _last_metadata_written_for(update_many, user.user_id) for user in saved_users}
+
+def _metadata_written_for(transaction: SimpleNamespace, user_id: str) -> object:
+    written_per_user: Final = MappingProxyType(
+        dict(
+            chain.from_iterable(
+                zip(write.args[1], write.args[2], strict=True) for write in transaction.execute_raw.await_args_list
+            )
+        )
+    )
+    written_to_all: Final = next(
+        write.kwargs["data"]["metadata"]
+        for write in reversed(transaction.litellm_usertable.update_many.await_args_list)
+        if write.kwargs["where"] == {} and "metadata" in write.kwargs["data"]
+    )
+    return json.loads(written_per_user.get(user_id, written_to_all))
+
+
+def _statements_sent(transaction: SimpleNamespace) -> int:
+    return (
+        transaction.query_raw.await_count
+        + transaction.execute_raw.await_count
+        + transaction.litellm_usertable.find_many.await_count
+        + transaction.litellm_usertable.update_many.await_count
+    )
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_all_users_metadata_keeps_each_users_stored_tool_block(mocker: MockerFixture) -> None:
+    saved_users: Final = (
+        LiteLLM_UserTable(user_id="user-blocked", metadata={"blocked_ai_tools": ["copilot"], "region": "us"}),
+        LiteLLM_UserTable(user_id="user-open", metadata={"region": "us"}),
+    )
+
+    transaction, response = await _write_metadata_to_all_users(mocker, saved_users, {"region": "eu"})
+
+    stored_metadata: Final = {user.user_id: _metadata_written_for(transaction, user.user_id) for user in saved_users}
     assert stored_metadata == {
         "user-blocked": {"region": "eu", "blocked_ai_tools": ["copilot"]},
         "user-open": {"region": "eu"},
@@ -6675,6 +6702,26 @@ async def test_bulk_update_all_users_metadata_keeps_each_users_stored_tool_block
     assert {
         result.user_id: (result.updated_user or {}).get("metadata") for result in response.results
     } == stored_metadata
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_all_users_metadata_sends_as_many_statements_for_distinct_tool_blocks_as_for_one(
+    mocker: MockerFixture,
+) -> None:
+    def users_blocking(tools: Sequence[str]) -> tuple[LiteLLM_UserTable, ...]:
+        return tuple(
+            LiteLLM_UserTable(user_id=f"user-{index}", metadata={"blocked_ai_tools": [tool]})
+            for index, tool in enumerate(tools)
+        )
+
+    distinct_users: Final = users_blocking([f"user-agent:tool-{index}" for index in range(40)])
+    one_block, _ = await _write_metadata_to_all_users(mocker, users_blocking(["copilot"] * 40), {"region": "eu"})
+    distinct_blocks, _ = await _write_metadata_to_all_users(mocker, distinct_users, {"region": "eu"})
+
+    assert _statements_sent(distinct_blocks) == _statements_sent(one_block)
+    assert {user.user_id: _metadata_written_for(distinct_blocks, user.user_id) for user in distinct_users} == {
+        user.user_id: {"region": "eu", "blocked_ai_tools": user.metadata["blocked_ai_tools"]} for user in distinct_users
+    }
 
 
 def _hibp_client_with_handler(handler) -> AsyncHTTPHandler:

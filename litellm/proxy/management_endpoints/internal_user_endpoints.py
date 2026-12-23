@@ -178,6 +178,10 @@ _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _LOCK_ALL_USERS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
+_WRITE_EACH_USER_METADATA_SQL: Final = (
+    'UPDATE "LiteLLM_UserTable" AS stored SET metadata = sent.metadata::jsonb'
+    " FROM unnest($1::text[], $2::text[]) AS sent(user_id, metadata) WHERE stored.user_id = sent.user_id"
+)
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
 
 
@@ -2538,13 +2542,9 @@ async def bulk_user_update(
                         data={"budget_limits": windows_json},
                         atomicity="caller_transaction",
                     )
-                for metadata_json in frozenset(metadata_by_user.values()):
-                    _ = await update_many_in(
-                        user_tx_db(transaction),
-                        "user_id",
-                        (uid for uid, user_metadata in metadata_by_user.items() if user_metadata == metadata_json),
-                        data={"metadata": metadata_json},
-                        atomicity="caller_transaction",
+                if metadata_by_user:
+                    _ = await transaction.execute_raw(
+                        _WRITE_EACH_USER_METADATA_SQL, list(metadata_by_user), list(metadata_by_user.values())
                     )
 
             for start in range(0, len(locked_users), _USER_CACHE_INVALIDATION_BATCH_SIZE):
