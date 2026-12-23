@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Final
 
 import httpx
@@ -16,18 +16,22 @@ import respx
 
 import litellm
 from litellm import Router
-
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY, InMemoryCache
 from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.constants import LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.attempt_settlement import routed_attempt
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import UserAPIKeyAuth
 from litellm.router_strategy.least_busy import (
+    IN_FLIGHT_BUCKET_SECONDS,
     IN_FLIGHT_COUNT_TTL_SECONDS,
     SELECTION_RESERVATION_TTL_SECONDS,
     LeastBusyLoggingHandler,
     owning_picks,
     picks_reserve,
+    release_started_attempt,
     release_unstarted_picks,
 )
 from litellm.types.utils import CallTypes, ModelResponse
@@ -47,29 +51,48 @@ def _call_kwargs(deployment_id: str, call_id: str = "call-1") -> dict[str, objec
 
 class SharedRedisCounters:
     """Mirrors what Redis gives the handler: increments clamped at zero, a TTL set once when
-    the key is created, and ordered reads that raise rather than invent a value."""
+    the key is created and enforced against ``clock``, and ordered reads that raise rather than
+    invent a value."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = lambda: 0.0) -> None:
         self.counts: dict[str, int] = {}
         self.ttls: dict[str, int] = {}
+        self._clock = clock
+        self._expires_at: dict[str, float] = {}
 
-    def count(self, key: str) -> int | None:
-        return self.counts.get(key)
+    def in_flight(self, deployment_id: str) -> int:
+        self._drop_expired()
+        prefix: Final = f"{GROUP}_request_count:{deployment_id}"
+        return sum(count for key, count in self.counts.items() if key.startswith(prefix))
 
-    def expire(self, key: str) -> None:
+    def expire(self, deployment_id: str) -> None:
+        prefix: Final = f"{GROUP}_request_count:{deployment_id}"
+        for key in tuple(key for key in self.counts if key.startswith(prefix)):
+            self._drop(key)
+
+    def _drop(self, key: str) -> None:
         self.counts.pop(key, None)
         self.ttls.pop(key, None)
+        self._expires_at.pop(key, None)
+
+    def _drop_expired(self) -> None:
+        now: Final = self._clock()
+        for key in tuple(key for key, expires_at in self._expires_at.items() if expires_at <= now):
+            self._drop(key)
 
     def increment_with_floor(self, key: str, value: int, ttl: int) -> int:
+        self._drop_expired()
         incremented: Final = max(0, self.counts.get(key, 0) + value)
         self.counts[key] = incremented
         self.ttls.setdefault(key, ttl)
+        self._expires_at.setdefault(key, self._clock() + ttl)
         return incremented
 
     async def async_increment_with_floor(self, key: str, value: int, ttl: int) -> int:
         return self.increment_with_floor(key, value, ttl)
 
     def batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
+        self._drop_expired()
         return tuple(self.counts.get(key) for key in key_list)
 
     async def async_batch_get_counts(self, key_list: list[str]) -> tuple[int | None, ...]:
@@ -166,6 +189,41 @@ def test_a_request_routed_through_litellm_metadata_counts_while_in_flight() -> N
     assert calling_worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
 
 
+def _chat_call_left_with_an_outer_routers_metadata(deployment_id: str) -> dict[str, object]:
+    return {
+        "litellm_params": {
+            "metadata": {
+                "model_group": "smart-router",
+                "deployment_model_name": GROUP,
+                "model_info": {"id": deployment_id},
+            },
+            "litellm_metadata": {
+                "model_group": "smart-router",
+                "deployment_model_name": "smart-router",
+                "model_info": {"id": "smart-router"},
+            },
+            "model_info": {"id": deployment_id},
+        },
+        "litellm_call_id": "call-1",
+    }
+
+
+def test_a_call_counts_under_the_group_stamped_with_its_own_deployment() -> None:
+    shared: Final = SharedRedisCounters()
+    calling_worker: Final = _worker(shared)
+    picking_worker: Final = _worker(shared)
+
+    calling_worker.log_pre_api_call(
+        model="m", messages=[], kwargs=_chat_call_left_with_an_outer_routers_metadata("dep-a")
+    )
+
+    assert picking_worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+    calling_worker.log_success_event(_chat_call_left_with_an_outer_routers_metadata("dep-a"), None, None, None)
+
+    assert picking_worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
 def test_a_closed_realtime_session_leaves_its_deployment_idle() -> None:
     shared: Final = SharedRedisCounters()
     worker: Final = _worker(shared)
@@ -185,17 +243,17 @@ def test_the_handler_never_pushes_a_counters_ttl_forward() -> None:
     the group takes traffic, and the deployment would read busier than it is forever."""
     shared: Final = SharedRedisCounters()
     worker: Final = _worker(shared)
-    key: Final = f"{GROUP}_request_count:dep-a"
 
     worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
 
+    (key,) = shared.ttls
     assert shared.ttls == {key: IN_FLIGHT_COUNT_TTL_SECONDS}
 
     shared.ttls[key] = 5
     worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
     worker.log_success_event(_call_kwargs("dep-a"), None, None, None)
 
-    assert shared.count(key) == 1
+    assert shared.in_flight("dep-a") == 1
     assert shared.ttls == {key: 5}
 
 
@@ -236,19 +294,88 @@ async def test_a_redis_outage_falls_back_to_this_workers_own_counts() -> None:
     assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
 
 
+def test_requests_that_outlive_their_counter_do_not_hide_the_ones_started_since() -> None:
+    """Redis expires a counter a fixed time after it was created, however many requests are still
+    in flight on it. When the requests that started before the expiry finished, their decrements
+    landed on the counter the newer requests had recreated and erased them, so the deployment read
+    idle while it was the busiest one and least-busy kept sending it traffic."""
+    wall: Final = _ManualClock()
+    shared: Final = SharedRedisCounters(clock=wall)
+
+    def worker() -> LeastBusyLoggingHandler:
+        cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+        return LeastBusyLoggingHandler(router_cache=cache, wall_clock=wall)
+
+    old_worker, new_worker, reader = worker(), worker(), worker()
+    first: Final = _call_kwargs("dep-a", "first")
+    old_worker.log_pre_api_call(model="m", messages=[], kwargs=first)
+    old_worker.log_success_event(first, None, None, None)
+
+    wall.now = IN_FLIGHT_COUNT_TTL_SECONDS - 60
+    old: Final = tuple(_call_kwargs("dep-a", f"old-{index}") for index in range(3))
+    for call in old:
+        old_worker.log_pre_api_call(model="m", messages=[], kwargs=call)
+
+    wall.now = IN_FLIGHT_COUNT_TTL_SECONDS + 60
+    for index in range(3):
+        new_worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a", f"new-{index}"))
+    for index in range(2):
+        new_worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-b", f"b-{index}"))
+    for call in old:
+        old_worker.log_success_event(call, None, None, None)
+
+    assert shared.in_flight("dep-a") == 3
+    assert reader.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+
+def test_a_request_started_by_a_worker_whose_clock_runs_ahead_still_counts() -> None:
+    ahead: Final = _ManualClock()
+    ahead.now = IN_FLIGHT_BUCKET_SECONDS + 1
+    shared: Final = SharedRedisCounters()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+    worker_ahead: Final = LeastBusyLoggingHandler(router_cache=cache, wall_clock=ahead)
+    reader: Final = LeastBusyLoggingHandler(
+        router_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared),  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+        wall_clock=lambda: IN_FLIGHT_BUCKET_SECONDS - 1,
+    )
+
+    worker_ahead.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
+
+    assert reader.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+
+def test_a_call_without_an_id_that_runs_into_the_next_half_hour_settles_what_it_counted() -> None:
+    wall: Final = _ManualClock()
+    shared: Final = SharedRedisCounters(clock=wall)
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+    worker: Final = LeastBusyLoggingHandler(router_cache=cache, wall_clock=wall)
+    unidentified: Final = {"litellm_params": {"metadata": {"model_group": GROUP}, "model_info": {"id": "dep-a"}}}
+
+    worker.log_pre_api_call(model="m", messages=[], kwargs=unidentified)
+    wall.now = IN_FLIGHT_BUCKET_SECONDS + 1
+    worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a", "newer"))
+    worker.log_success_event(unidentified, None, None, None)
+
+    assert shared.in_flight("dep-a") == 1
+
+    worker.log_success_event(_call_kwargs("dep-a", "newer"), None, None, None)
+
+    assert shared.in_flight("dep-a") == 0
+
+
 def test_a_shared_counter_that_expired_mid_request_cannot_go_negative() -> None:
     shared: Final = SharedRedisCounters()
     worker: Final = _worker(shared)
 
     worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
-    shared.expire(f"{GROUP}_request_count:dep-a")
+    shared.expire("dep-a")
     worker.log_success_event(_call_kwargs("dep-a"), None, None, None)
 
-    assert shared.count(f"{GROUP}_request_count:dep-a") == 0
+    assert shared.in_flight("dep-a") == 0
 
     worker.log_pre_api_call(model="m", messages=[], kwargs=_call_kwargs("dep-a"))
 
-    assert shared.count(f"{GROUP}_request_count:dep-a") == 1
+    assert shared.in_flight("dep-a") == 1
     assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
 
 
@@ -287,7 +414,9 @@ class OpenBreakerRedis(SharedRedisCounters):
 
 
 @pytest.mark.asyncio
-async def test_an_open_circuit_breaker_falls_back_without_a_warning_per_request(caplog: pytest.LogCaptureFixture) -> None:
+async def test_an_open_circuit_breaker_falls_back_without_a_warning_per_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     worker: Final = _worker(OpenBreakerRedis())
 
     with caplog.at_level(logging.DEBUG, logger="LiteLLM Router"):
@@ -463,9 +592,7 @@ async def test_router_picks_least_busy_deployment_and_completion_restores_counts
         if use_async
         else router.get_available_deployment(model=ROUTER_GROUP, messages=None)
     )
-    response: Final = await router.acompletion(
-        model=ROUTER_GROUP, messages=[{"role": "user", "content": "hi"}]
-    )
+    response: Final = await router.acompletion(model=ROUTER_GROUP, messages=[{"role": "user", "content": "hi"}])
     for _ in range(10):
         await asyncio.sleep(0)
         await GLOBAL_LOGGING_WORKER.flush()
@@ -510,6 +637,93 @@ async def test_router_spreads_requests_that_start_together(
 
     one_per_deployment: Final = tuple(f"Bearer key-{deployment_id}" for deployment_id in ROUTER_DEPLOYMENT_IDS)
     assert sorted(call.request.headers["authorization"] for call in route.calls) == sorted(one_per_deployment * 2)
+
+
+def _openai_deployment(group: str, model: str, deployment_id: str) -> dict[str, object]:
+    return {
+        "model_name": group,
+        "litellm_params": {"model": model, "api_key": f"key-{deployment_id}"},
+        "model_info": {"id": deployment_id},
+    }
+
+
+def _router_with_names_in_front_of_one_tier() -> Router:
+    return Router(
+        model_list=[
+            _openai_deployment("tier", "openai/gpt-4.1-mini", "tier-a"),
+            _openai_deployment("tier", "openai/gpt-4.1-mini", "tier-b"),
+            _openai_deployment("openai/*", "openai/*", "wildcard-a"),
+            _openai_deployment("openai/*", "openai/*", "wildcard-b"),
+            {
+                "model_name": "smart-router",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {"tiers": {"SIMPLE": "tier", "MEDIUM": "tier", "COMPLEX": "tier"}},
+                    "complexity_router_default_model": "tier",
+                },
+                "model_info": {"id": "smart-router"},
+            },
+        ],
+        model_group_alias={"alias": "tier"},
+        routing_strategy="least-busy",
+        num_retries=0,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("busy_model", "next_model"),
+    [
+        ("smart-router", "smart-router"),
+        ("smart-router", "tier"),
+        ("tier", "smart-router"),
+        ("alias", "tier"),
+        ("tier", "alias"),
+        ("openai/gpt-4.1-mini", "openai/gpt-4.1-nano"),
+    ],
+)
+async def test_a_call_in_flight_keeps_its_deployment_busy_whatever_name_routed_it_there(
+    busy_model: str, next_model: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    busy_call_reached_provider: Final = asyncio.Event()
+    busy_call_may_finish: Final = asyncio.Event()
+
+    async def hold_the_first_call(_: httpx.Request) -> httpx.Response:
+        if not busy_call_reached_provider.is_set():
+            busy_call_reached_provider.set()
+            await busy_call_may_finish.wait()
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-least-busy",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4.1-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=hold_the_first_call)
+    router: Final = _router_with_names_in_front_of_one_tier()
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    busy: Final = asyncio.create_task(router.acompletion(model=busy_model, messages=messages))
+    reached: Final = asyncio.create_task(busy_call_reached_provider.wait())
+    try:
+        await asyncio.wait((busy, reached), timeout=30, return_when=asyncio.FIRST_COMPLETED)
+        assert not busy.done(), busy.result()
+        assert reached.done(), "the first call never reached the provider"
+        following: Final = await router.acompletion(model=next_model, messages=messages)
+        busy_call_may_finish.set()
+        held: Final = await busy
+    finally:
+        busy_call_may_finish.set()
+        busy.cancel()
+        reached.cancel()
+
+    assert following._hidden_params["model_id"] != held._hidden_params["model_id"]
 
 
 class _ManualClock:
@@ -604,7 +818,9 @@ def test_two_threads_picking_at_once_reserve_different_deployments() -> None:
     worker: Final = LeastBusyLoggingHandler(router_cache=DualCache(), reservation_store=store)
 
     with store.first_reads_meet(), ThreadPoolExecutor(max_workers=2) as pool:
-        picks: Final = tuple(pool.map(lambda _: worker.get_available_deployments(GROUP, HEALTHY, reserve=True), range(2)))
+        picks: Final = tuple(
+            pool.map(lambda _: worker.get_available_deployments(GROUP, HEALTHY, reserve=True), range(2))
+        )
 
     assert sorted(pick["model_info"]["id"] for pick in picks if pick is not None) == ["dep-a", "dep-b"]
 
@@ -624,7 +840,6 @@ def test_a_reservation_and_a_release_on_one_deployment_at_once_both_count() -> N
 
     assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True) is DEPLOYMENT_A
     assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True) is DEPLOYMENT_B
-
 
 
 class _SlowLocalRead(InMemoryCache):
@@ -706,7 +921,9 @@ async def test_looking_up_a_pass_through_deployment_does_not_hold_it_for_later_p
         for _ in range(2)
     ]
     sync_picks: Final = [
-        router.get_available_deployment_for_pass_through(ROUTER_GROUP, request_kwargs={"metadata": {}})["model_info"]["id"]
+        router.get_available_deployment_for_pass_through(ROUTER_GROUP, request_kwargs={"metadata": {}})["model_info"][
+            "id"
+        ]
         for _ in range(2)
     ]
 
@@ -733,7 +950,9 @@ def test_a_cache_hit_leaves_requests_in_flight_on_its_deployment_counted() -> No
     assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
 
 
-@pytest.mark.parametrize("outcome", [LeastBusyLoggingHandler.log_success_event, LeastBusyLoggingHandler.log_failure_event])
+@pytest.mark.parametrize(
+    "outcome", [LeastBusyLoggingHandler.log_success_event, LeastBusyLoggingHandler.log_failure_event]
+)
 def test_a_call_that_ends_before_reaching_the_provider_frees_its_pick(
     outcome: Callable[[LeastBusyLoggingHandler, dict[str, object], None, None, None], None],
 ) -> None:
@@ -753,6 +972,63 @@ def test_a_call_the_proxy_rejected_after_logging_its_start_leaves_no_count_behin
     worker.log_failure_event(rejected, None, None, None)
 
     assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+def test_a_proxy_error_logged_on_a_request_whose_failure_was_already_logged_leaves_no_count_behind() -> None:
+    worker: Final = _worker(None)
+
+    worker.log_pre_api_call(
+        model="m", messages=[], kwargs={**_call_kwargs("dep-a"), LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL: True}
+    )
+
+    assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+@pytest.mark.asyncio
+async def test_a_pass_through_failure_seen_by_both_failure_paths_frees_only_its_own_call() -> None:
+    worker: Final = _worker(None)
+    failed: Final = {**_call_kwargs("dep-a", "failed-call"), "call_type": CallTypes.pass_through.value}
+    still_running: Final = {**_call_kwargs("dep-a", "still-running"), "call_type": CallTypes.pass_through.value}
+    worker.log_pre_api_call(model="m", messages=[], kwargs=failed)
+    worker.log_pre_api_call(model="m", messages=[], kwargs=still_running)
+
+    await worker.async_log_failure_event(failed, None, None, None)
+    await worker.async_post_call_failure_hook(
+        request_data=dict(failed), original_exception=Exception("upstream 400"), user_api_key_dict=UserAPIKeyAuth()
+    )
+
+    assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("running_call_type", "failed_request"),
+    [
+        (
+            CallTypes.pass_through.value,
+            {"call_type": CallTypes.pass_through.value, "litellm_params": _call_kwargs("dep-a")["litellm_params"]},
+        ),
+        (
+            CallTypes.pass_through.value,
+            {**_call_kwargs("dep-a", "never-started"), "call_type": CallTypes.pass_through.value},
+        ),
+        (CallTypes.acompletion.value, {**_call_kwargs("dep-a", "running"), "call_type": CallTypes.pass_through.value}),
+    ],
+    ids=["no call id", "call id that never started", "a running chat call's id"],
+)
+async def test_a_pass_through_failure_naming_no_started_pass_through_call_leaves_the_running_call_counted(
+    running_call_type: str, failed_request: dict[str, object]
+) -> None:
+    worker: Final = _worker(None)
+    worker.log_pre_api_call(
+        model="m", messages=[], kwargs={**_call_kwargs("dep-a", "running"), "call_type": running_call_type}
+    )
+
+    await worker.async_post_call_failure_hook(
+        request_data=failed_request, original_exception=Exception("401"), user_api_key_dict=UserAPIKeyAuth()
+    )
+
+    assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_B
 
 
 def test_a_call_logged_under_its_callers_group_name_frees_the_pick_made_for_another_group() -> None:
@@ -916,7 +1192,9 @@ _REJECTED_BATCH: Final = {"error": {"message": "Invalid input file", "type": "in
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider_response", [httpx.Response(200, json=_BATCH), httpx.Response(400, json=_REJECTED_BATCH)])
+@pytest.mark.parametrize(
+    "provider_response", [httpx.Response(200, json=_BATCH), httpx.Response(400, json=_REJECTED_BATCH)]
+)
 async def test_a_batch_create_does_not_keep_its_deployment_busy(
     provider_response: httpx.Response, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -926,7 +1204,10 @@ async def test_a_batch_create_does_not_keep_its_deployment_busy(
 
     with contextlib.suppress(openai.BadRequestError):
         await router.acreate_batch(
-            model=ROUTER_GROUP, completion_window="24h", endpoint="/v1/chat/completions", input_file_id="file-least-busy"
+            model=ROUTER_GROUP,
+            completion_window="24h",
+            endpoint="/v1/chat/completions",
+            input_file_id="file-least-busy",
         )
     await _drain_logging()
 
@@ -985,7 +1266,11 @@ async def test_listing_fine_tuning_jobs_does_not_keep_its_deployment_busy(
     assert _router_pick(router) == _called_deployment(route)
 
 
-TEXT_GROUP: Final = "openai/least-busy-text-group"
+class _InlineExecutor:
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        future: Final = Future[object]()
+        future.set_result(fn(*args, **kwargs))
+        return future
 
 
 @pytest.mark.parametrize("call_identity", _CALL_IDENTITIES)
@@ -993,25 +1278,27 @@ def test_a_sync_text_completion_does_not_keep_its_deployment_busy(
     call_identity: dict[str, str], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    route: Final = respx_mock.post("https://api.openai.com/v1/completions").mock(
+    monkeypatch.setattr("litellm.utils.executor", _InlineExecutor())
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
         return_value=httpx.Response(
             200,
             json={
-                "id": "cmpl-least-busy",
-                "object": "text_completion",
+                "id": "chatcmpl-least-busy",
+                "object": "chat.completion",
                 "created": 1,
-                "model": "least-busy-text-group",
-                "choices": [{"text": "ok", "index": 0, "finish_reason": "stop", "logprobs": None}],
+                "model": "gpt-4.1-mini",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
             },
         )
     )
-    router: Final = _least_busy_router(TEXT_GROUP)
+    router: Final = _least_busy_router()
 
-    router.text_completion(model=TEXT_GROUP, prompt="Say ok", **call_identity)
+    router.text_completion(model=ROUTER_GROUP, prompt="Say ok", **call_identity)
 
-    assert _router_pick(router, TEXT_GROUP) == _called_deployment(route)
-
+    assert _router_pick(router) == _called_deployment(route)
 
 
 @pytest.mark.parametrize("call_identity", _CALL_IDENTITIES)
@@ -1024,6 +1311,7 @@ def test_a_sync_responses_call_that_fails_before_reaching_its_provider_frees_its
         router.responses(model=ROUTER_GROUP, input="hi", api_base="not-a-url", **call_identity)
 
     assert _router_pick(router) == ROUTER_DEPLOYMENT_IDS[0]
+
 
 @pytest.mark.asyncio
 async def test_a_batch_cancel_does_not_keep_its_deployment_busy(
@@ -1047,3 +1335,217 @@ async def test_picking_a_deployment_without_calling_it_does_not_keep_it_busy() -
     picked: Final = await router.select(ROUTER_GROUP, {"metadata": {}})
 
     assert _router_pick(router) == picked["model_info"]["id"]
+
+
+def _started_in_its_own_attempt(worker: LeastBusyLoggingHandler, kwargs: dict[str, object]) -> contextvars.Context:
+    def start() -> contextvars.Context:
+        with routed_attempt():
+            worker.log_pre_api_call(model="m", messages=[], kwargs=kwargs)
+            return contextvars.copy_context()
+
+    return contextvars.copy_context().run(start)
+
+
+def test_a_late_duplicate_failure_of_one_attempt_leaves_the_next_attempt_counted() -> None:
+    worker: Final = _worker(None)
+    attempt: Final = _call_kwargs("dep-a", "retried-call")
+    first: Final = _started_in_its_own_attempt(worker, attempt)
+    first.run(worker.log_failure_event, attempt, None, None, None)
+    _ = _started_in_its_own_attempt(worker, attempt)
+
+    first.run(worker.log_failure_event, attempt, None, None, None)
+
+    assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True) is DEPLOYMENT_B
+
+
+class _HeldSharedDecrement(SharedRedisCounters):
+    def __init__(self) -> None:
+        super().__init__()
+        self.decrementing: Final = asyncio.Event()
+        self.release: Final = asyncio.Event()
+
+    async def async_increment_with_floor(self, key: str, value: int, ttl: int) -> int:
+        if value < 0:
+            self.decrementing.set()
+            await self.release.wait()
+        return self.increment_with_floor(key, value, ttl)
+
+
+@pytest.mark.asyncio
+async def test_a_failure_callback_cancelled_mid_decrement_still_frees_the_shared_count() -> None:
+    shared: Final = _HeldSharedDecrement()
+    worker: Final = _worker(shared)
+    attempt: Final = _call_kwargs("dep-a")
+    worker.log_pre_api_call(model="m", messages=[], kwargs=attempt)
+    settling: Final = asyncio.create_task(worker.async_log_failure_event(attempt, None, None, None))
+    await shared.decrementing.wait()
+
+    settling.cancel()
+    settling.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await settling
+    shared.release.set()
+    await asyncio.sleep(0)
+
+    assert shared.in_flight("dep-a") == 0
+
+
+_CHAT_REPLY: Final = {
+    "id": "chatcmpl-least-busy",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-4.1-mini",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+@pytest.mark.parametrize(
+    "attempts",
+    [("hang",), ("503", "hang"), ("503", "503")],
+    ids=["cancelled_while_waiting_on_the_provider", "cancelled_on_its_retry", "every_attempt_failed"],
+)
+@pytest.mark.asyncio
+async def test_a_request_sharing_one_logging_object_that_ends_without_an_answer_leaves_its_deployment_idle(
+    attempts: tuple[str, ...], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    waiting_on_provider: Final = asyncio.Event()
+    script: Final = iter((*attempts, "ok"))
+
+    async def upstream(_: httpx.Request) -> httpx.Response:
+        match next(script):
+            case "503":
+                return httpx.Response(503, json={"error": {"message": "overloaded"}})
+            case "hang":
+                waiting_on_provider.set()
+                await asyncio.Event().wait()
+        return httpx.Response(200, json=_CHAT_REPLY)
+
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=upstream)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": ROUTER_GROUP,
+                "litellm_params": {"model": "openai/gpt-4.1-mini", "api_key": "key-1"},
+                "model_info": {"id": "1"},
+            }
+        ],
+        routing_strategy="least-busy",
+        num_retries=1,
+        retry_after=0,
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.datetime(2026, 1, 1),
+        model=ROUTER_GROUP,
+        messages=[{"role": "user", "content": "hi"}],
+        litellm_call_id="unanswered-call",
+    )
+    call: Final["asyncio.Task[object]"] = asyncio.create_task(
+        router.acompletion(**request, litellm_logging_obj=logging_obj)
+    )
+    if "hang" in attempts:
+        await waiting_on_provider.wait()
+        call.cancel()
+
+    with pytest.raises((asyncio.CancelledError, litellm.ServiceUnavailableError)):
+        await call
+    await _drain_logging()
+
+    assert router.cache.get_cache(key=f"{ROUTER_GROUP}_request_count:1") == 0
+    assert isinstance(
+        await router.acompletion(model=ROUTER_GROUP, messages=[{"role": "user", "content": "hi"}]), ModelResponse
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_that_retried_inside_itself_frees_every_start_once_whatever_order_they_end_in() -> None:
+    shared: Final = SharedRedisCounters()
+    store: Final = InMemoryCache()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache(), redis_cache=shared)  # pyright: ignore[reportArgumentType]  # duck-typed Redis double
+    worker: Final = LeastBusyLoggingHandler(router_cache=cache, reservation_store=store)
+    attempt: Final = _call_kwargs("dep-a")
+
+    async def retried_then_cancelled() -> None:
+        with routed_attempt() as routed:
+            worker.log_pre_api_call(model="m", messages=[], kwargs=attempt)
+            worker.log_pre_api_call(model="m", messages=[], kwargs=attempt)
+            await worker.async_log_failure_event(attempt, None, None, None)
+            release: Final = release_started_attempt(store, cache, routed.attempt_id)
+            if release is not None:
+                await release
+
+    await retried_then_cancelled()
+
+    assert shared.in_flight("dep-a") == 0
+    assert worker.get_available_deployments(GROUP, HEALTHY, reserve=True) is DEPLOYMENT_A
+
+
+def test_every_call_in_flight_at_once_frees_its_count_with_the_default_store_size() -> None:
+    worker: Final = _worker(None)
+    in_flight: Final = 7_000
+    calls: Final = tuple(_call_kwargs("dep-a", f"call-{n}") for n in range(in_flight))
+    attempts: Final = tuple(_started_in_its_own_attempt(worker, call) for call in calls)
+
+    for attempt, call in zip(attempts, calls, strict=True):
+        attempt.run(worker.log_failure_event, call, None, None, None)
+
+    assert worker.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+class _JudgeInsideDeploymentHook(CustomLogger):
+    def __init__(self, router: Router) -> None:
+        super().__init__()
+        self._router: Final = router
+        self._entered: Final = asyncio.Event()
+        self.judged: Final = asyncio.Event()
+        self.second_call_done: Final = asyncio.Event()
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        if self._entered.is_set():
+            return None
+        self._entered.set()
+        await self._router.acompletion(model="judge", messages=[{"role": "user", "content": "safe?"}])
+        self.judged.set()
+        await self.second_call_done.wait()
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_routed_call_made_by_a_deployment_hook_keeps_the_chat_calls_pick_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            *(
+                {
+                    "model_name": ROUTER_GROUP,
+                    "litellm_params": {"model": "openai/gpt-4.1-mini", "api_key": "key", "mock_response": "ok"},
+                    "model_info": {"id": deployment_id},
+                }
+                for deployment_id in ("1", "2")
+            ),
+            {
+                "model_name": "judge",
+                "litellm_params": {"model": "openai/gpt-4.1-mini", "api_key": "key", "mock_response": "SAFE"},
+                "model_info": {"id": "judge"},
+            },
+        ],
+        routing_strategy="least-busy",
+        num_retries=0,
+    )
+    hook: Final = _JudgeInsideDeploymentHook(router)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    judged_call: Final = asyncio.ensure_future(router.acompletion(model=ROUTER_GROUP, messages=messages))
+    await hook.judged.wait()
+    arriving: Final = await router.acompletion(model=ROUTER_GROUP, messages=messages)
+    hook.second_call_done.set()
+    judged: Final = await judged_call
+
+    assert {judged._hidden_params["model_id"], arriving._hidden_params["model_id"]} == {"1", "2"}

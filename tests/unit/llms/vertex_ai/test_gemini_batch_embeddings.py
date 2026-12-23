@@ -720,7 +720,7 @@ def test_vertex_embed_content_path_sends_file_block_video_metadata() -> None:
         token.return_value = ({"Authorization": "Bearer test-token"}, url)
         response: Final = litellm.embedding(
             model="vertex_ai/gemini-embedding-2-preview",
-            input=[CLIP_BLOCK, "a solid color clip"],
+            input=[[CLIP_BLOCK, "a solid color clip"]],
             vertex_project="test-project",
             vertex_location="us-central1",
             client=client,

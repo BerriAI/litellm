@@ -6,21 +6,29 @@ import io
 import json
 import logging
 import os
+import queue
+import sys
 import threading
+import time
 import urllib.parse
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from functools import partial
 from importlib import import_module
+from itertools import chain, product
 from pathlib import Path
-from typing import Final, Literal
+from types import MappingProxyType
+from typing import Final, Literal, NoReturn, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import httpx
 import pytest
 import respx
-from openai import APITimeoutError, AsyncOpenAI, OpenAI
+import time_machine
+from openai import APIError, APITimeoutError, AsyncOpenAI, OpenAI
 from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat.chat_completion import ChatCompletion
 from pydantic import BaseModel, ConfigDict, TypeAdapter
@@ -40,18 +48,30 @@ from litellm.caching.caching import Cache
 from litellm.constants import CONTROL_OPTIONS_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
+from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
+from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
+from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.litellm_params import ControlOptions
-from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseContent
+from litellm.llms.custom_llm import CustomLLM
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD, ControlOptions
+from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseContent, ResponsesAPIResponse
 from litellm.types.prompts.init_prompts import PromptSpec
+from litellm.types.router import ForwardedClientHeaders
 from litellm.types.utils import (
+    ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Delta,
+    LlmProviders,
+    ModelResponse,
     ModelResponseStream,
     StandardCallbackDynamicParams,
+    StandardLoggingPayload,
     StreamingChoices,
     TextCompletionResponse,
     Usage,
@@ -101,6 +121,63 @@ def preserve_litellm_completion_state(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 WHITE_PNG: Final = (Path(__file__).parents[1] / "white_100x100.png").read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["image_generation", "embedding"])
+@pytest.mark.parametrize("deployment_id", [None, "health-deployment"])
+async def test_health_check_logs_the_same_cost_and_deployment_as_normal_calls(
+    mode: str, deployment_id: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: Final[asyncio.Queue[StandardLoggingPayload]] = asyncio.Queue()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "standard/1024-x-1024/health-image",
+        {"input_cost_per_image": 0.25, "litellm_provider": "openai", "mode": "image_generation"},
+    )
+
+    class SpendCapture(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            events.put_nowait(TypeAdapter(StandardLoggingPayload).validate_python(kwargs["standard_logging_object"]))
+
+    monkeypatch.setattr(litellm, "_async_success_callback", [SpendCapture()])
+    model: Final = "openai/health-image" if mode == "image_generation" else "openai/text-embedding-3-small"
+    payload: Final = (
+        {"created": 1, "data": [{"url": "https://example.com/image.png"}]}
+        if mode == "image_generation"
+        else {
+            "object": "list",
+            "data": [{"object": "embedding", "embedding": [0.1], "index": 0}],
+            "model": "text-embedding-3-small",
+            "usage": {"prompt_tokens": 10, "total_tokens": 10},
+        }
+    )
+    params: Final = {
+        "model": model,
+        "api_base": "https://health-test.example/v1",
+        "api_key": "test-key",
+        **({"model_info": {"id": deployment_id}} if deployment_id else {}),
+        **({"size": "1024x1024", "quality": "standard", "n": 1} if mode == "image_generation" else {}),
+    }
+    with respx.mock:
+        respx.post(url__regex=r"https://health-test.example/v1/.*").mock(return_value=httpx.Response(200, json=payload))
+        if mode == "image_generation":
+            await litellm.aimage_generation(**params, prompt="test")
+        else:
+            await litellm.aembedding(**params, input=["test"])
+        normal: Final = await asyncio.wait_for(events.get(), timeout=10)
+        result: Final = await litellm.ahealth_check(model_params=params.copy(), mode=mode, prompt="test")
+        assert "error" not in result, result
+        health: Final = await asyncio.wait_for(events.get(), timeout=10)
+
+    assert health["call_type"] == normal["call_type"]
+    assert health["model"] == normal["model"]
+    assert health["response_cost"] == normal["response_cost"]
+    assert health["response_cost"] > 0
+    assert health["model_id"] == (deployment_id or "")
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -298,9 +375,7 @@ def test_completion_missing_role(openai_api_response):
 
     print(f"openai_api_response: {openai_api_response}")
 
-    with patch.object(
-        client, "post", MagicMock(return_value=mock_raw_response)
-    ) as mock_create:
+    with patch.object(client, "post", MagicMock(return_value=mock_raw_response)) as mock_create:
         litellm.completion(
             model="gpt-4o-mini",
             messages=[
@@ -553,9 +628,70 @@ def test_completion_strips_eager_input_streaming_before_openai(respx_mock: respx
     assert sent_tool["function"]["name"] == "write_file"
 
 
+_EMPTY_LAST_USER_MESSAGES: Final = (
+    pytest.param({"role": "user", "content": ""}, id="empty_string"),
+    pytest.param({"role": "user", "content": []}, id="empty_list"),
+    pytest.param({"role": "user", "content": [{"type": "text", "text": ""}]}, id="empty_text_block"),
+)
+_GEMINI_REPLY: Final = {
+    "candidates": [
+        {"content": {"role": "model", "parts": [{"text": "How can I help?"}]}, "finishReason": "STOP", "index": 0}
+    ],
+    "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 4, "totalTokenCount": 8},
+}
+
+
+@pytest.mark.parametrize("empty_user_message", _EMPTY_LAST_USER_MESSAGES)
+def test_an_alternating_gemini_deployment_sends_the_continue_message_for_an_empty_last_user_message(
+    respx_mock: respx.MockRouter, empty_user_message: dict[str, object]
+):
+    route: Final = respx_mock.post(
+        url__regex=r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-3\.8-flash:generateContent.*"
+    ).mock(return_value=httpx.Response(status_code=200, json=_GEMINI_REPLY))
+
+    litellm.completion(
+        model="gemini/gemini-3.8-flash",
+        messages=[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}, empty_user_message],
+        ensure_alternating_roles=True,
+        user_continue_message={"role": "user", "content": "Keep going"},
+        api_key="fake_gemini_api_key",
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"] == [
+        {"role": "user", "parts": [{"text": "Hi"}]},
+        {"role": "model", "parts": [{"text": "Hello!"}]},
+        {"role": "user", "parts": [{"text": "Keep going"}]},
+    ]
+
+
+@pytest.mark.parametrize("empty_user_message", _EMPTY_LAST_USER_MESSAGES)
+def test_an_alternating_deployment_that_accepts_a_model_turn_end_keeps_an_empty_last_user_message(
+    respx_mock: respx.MockRouter, openai_api_response: dict[str, object], empty_user_message: dict[str, object]
+):
+    route: Final = respx_mock.post(url__regex=r"http://localhost:12346/v1/chat/completions.*").mock(
+        return_value=httpx.Response(status_code=200, json=openai_api_response)
+    )
+
+    litellm.completion(
+        model="openai/gpt-5.6",
+        messages=[{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}, empty_user_message],
+        ensure_alternating_roles=True,
+        user_continue_message={"role": "user", "content": "Keep going"},
+        api_base="http://localhost:12346/v1",
+        api_key="fake_openai_api_key",
+    )
+
+    assert json.loads(route.calls.last.request.read())["messages"][-1] == empty_user_message
+
+
 _ALLOWED_TOOLS_TOOL_CHOICE: Final = {
     "type": "allowed_tools",
     "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "get_time"}}]},
+}
+_RESPONSES_LAYOUT_ALLOWED_TOOLS_TOOL_CHOICE: Final = {
+    "type": "allowed_tools",
+    "mode": "required",
+    "tools": [{"type": "function", "name": "get_time"}],
 }
 _TWO_TOOLS: Final = [
     {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}},
@@ -563,9 +699,55 @@ _TWO_TOOLS: Final = [
 ]
 
 
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        None,
+        "auto",
+        {"type": "function", "function": {"name": "get_weather"}},
+        _RESPONSES_LAYOUT_ALLOWED_TOOLS_TOOL_CHOICE,
+    ],
+    ids=["no_tool_choice", "auto", "named_function", "allowed_tools"],
+)
+@pytest.mark.parametrize(
+    "routing",
+    [
+        {"fallbacks": ["openai/gpt-5.5"]},
+        {"model_list": [{"model_name": "openai/gpt-5.5", "litellm_params": {"model": "openai/gpt-5.5"}}]},
+    ],
+    ids=["fallbacks", "model_list"],
+)
+def test_fallbacks_and_model_list_send_the_provider_the_body_a_direct_call_sends(
+    respx_mock: respx.MockRouter,
+    openai_api_response: dict[str, object],
+    routing: Mapping[str, object],
+    tool_choice: object,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("http://localhost:12346/v1/chat/completions").mock(
+        return_value=httpx.Response(status_code=200, json=openai_api_response)
+    )
+    request: Final = {
+        "model": "openai/gpt-5.5",
+        "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+        "tools": _TWO_TOOLS,
+        "tool_choice": tool_choice,
+        "api_base": "http://localhost:12346/v1",
+        "api_key": "fake_api_key",
+    }
+
+    litellm.completion(**request)
+    litellm.completion(**request, **routing)
+
+    direct_body, routed_body = (json.loads(call.request.content) for call in respx_mock.calls)
+    assert routed_body == direct_body
+
+
+@pytest.mark.parametrize("tool_choice", [_ALLOWED_TOOLS_TOOL_CHOICE, _RESPONSES_LAYOUT_ALLOWED_TOOLS_TOOL_CHOICE])
 @pytest.mark.parametrize("model", ["openai/gpt-5.5", "azure/my-gpt-deployment"])
 def test_completion_forwards_allowed_tools_tool_choice_to_openai_compatible_chat(
-    respx_mock: respx.MockRouter, openai_api_response: dict[str, object], model: str
+    respx_mock: respx.MockRouter, openai_api_response: dict[str, object], model: str, tool_choice: dict[str, object]
 ):
     mock_route: Final = respx_mock.post(url__regex=r"http://localhost:12346/.*chat/completions.*").mock(
         return_value=httpx.Response(status_code=200, json=openai_api_response)
@@ -575,7 +757,7 @@ def test_completion_forwards_allowed_tools_tool_choice_to_openai_compatible_chat
         model=model,
         messages=[{"role": "user", "content": "What time is it?"}],
         tools=_TWO_TOOLS,
-        tool_choice=_ALLOWED_TOOLS_TOOL_CHOICE,
+        tool_choice=tool_choice,
         api_base="http://localhost:12346/v1",
         api_key="fake_api_key",
         api_version="2025-04-01-preview",
@@ -587,10 +769,10 @@ def test_completion_forwards_allowed_tools_tool_choice_to_openai_compatible_chat
     assert [tool["function"]["name"] for tool in sent["tools"]] == ["get_time", "get_weather"]
 
 
-@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("tool_choice", [_ALLOWED_TOOLS_TOOL_CHOICE, _RESPONSES_LAYOUT_ALLOWED_TOOLS_TOOL_CHOICE])
 @pytest.mark.parametrize("model", ["anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-flash", "bedrock/converse/x"])
 def test_completion_allowed_tools_tool_choice_is_a_400_where_the_provider_cannot_enforce_it(
-    respx_mock: respx.MockRouter, model: str, drop_params: bool
+    respx_mock: respx.MockRouter, model: str, tool_choice: dict[str, object]
 ):
     with pytest.raises(
         litellm.BadRequestError, match=r"allowed_tools.*only supported for azure, litellm_proxy, openai"
@@ -599,7 +781,127 @@ def test_completion_allowed_tools_tool_choice_is_a_400_where_the_provider_cannot
             model=model,
             messages=[{"role": "user", "content": "What time is it?"}],
             tools=_TWO_TOOLS,
-            tool_choice=_ALLOWED_TOOLS_TOOL_CHOICE,
+            tool_choice=tool_choice,
+            api_key="fake_api_key",
+            aws_access_key_id="fake",
+            aws_secret_access_key="fake",
+            aws_region_name="us-east-1",
+        )
+    assert exc.value.status_code == 400
+    assert not respx_mock.calls
+
+
+@pytest.mark.parametrize(
+    ("model", "tool_choice"),
+    [
+        ("hosted_vllm/my-model", _ALLOWED_TOOLS_TOOL_CHOICE),
+        ("hosted_vllm/my-model", _RESPONSES_LAYOUT_ALLOWED_TOOLS_TOOL_CHOICE),
+        ("openai/gpt-5.5", {"type": "allowed_tools", "mode": "required", "tools": []}),
+        ("openai/gpt-5.5", {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function"}]}),
+    ],
+)
+def test_completion_drop_params_drops_an_allowed_tools_tool_choice_it_cannot_send(
+    respx_mock: respx.MockRouter, openai_api_response: dict[str, object], model: str, tool_choice: dict[str, object]
+):
+    mock_route: Final = respx_mock.post(url__regex=r"http://localhost:12346/.*chat/completions.*").mock(
+        return_value=httpx.Response(status_code=200, json=openai_api_response)
+    )
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "What time is it?"}],
+        tools=_TWO_TOOLS,
+        tool_choice=tool_choice,
+        drop_params=True,
+        api_base="http://localhost:12346/v1",
+        api_key="fake_api_key",
+    )
+
+    assert mock_route.called
+    sent: Final = json.loads(respx_mock.calls[0].request.content)
+    assert "tool_choice" not in sent
+    assert [tool["function"]["name"] for tool in sent["tools"]] == ["get_time", "get_weather"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        {"type": "allowed_tools", "mode": "required", "tools": []},
+        {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "mcp", "name": ["get_time"]}]},
+        {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": [{"type": "mcp", "name": ["get_time"]}]}},
+    ],
+)
+async def test_a_malformed_allowed_tools_tool_choice_is_a_400_on_mcp_gateway_tools_without_drop_params(
+    tool_choice: dict[str, object], respx_mock: respx.MockRouter
+):
+    with pytest.raises(litellm.BadRequestError, match="Invalid tool choice") as exc:
+        await litellm.acompletion(
+            model="openai/gpt-5.5",
+            messages=[{"role": "user", "content": "What time is it?"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            tool_choice=tool_choice,
+            api_base="http://localhost:12346/v1",
+            api_key="fake_api_key",
+        )
+
+    assert exc.value.status_code == 400
+    assert not respx_mock.calls
+
+
+_HOSTED_TOOL_CHOICE: Final = {"type": "web_search"}
+_HOSTED_TOOLS: Final[list[dict[str, object]]] = [*_TWO_TOOLS, {"type": "web_search"}]
+
+
+def test_completion_forwards_a_hosted_tool_choice_to_the_responses_api_unchanged(respx_mock: respx.MockRouter):
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json={
+            "id": "resp_hosted",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "gpt-5.6",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_hosted",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "18C and foggy", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 40, "output_tokens": 5, "total_tokens": 45},
+        }
+    )
+
+    response: Final = litellm.completion(
+        model="openai/responses/gpt-5.6",
+        api_key="sk-test",
+        api_base="https://api.openai.com/v1",
+        messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+        tools=_HOSTED_TOOLS,
+        tool_choice=_HOSTED_TOOL_CHOICE,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["tool_choice"] == _HOSTED_TOOL_CHOICE
+    assert {"type": "web_search"} in sent["tools"]
+    assert response.choices[0].message.content == "18C and foggy"
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-flash", "bedrock/converse/x"])
+def test_completion_hosted_tool_choice_is_a_400_where_the_provider_cannot_run_it(
+    respx_mock: respx.MockRouter, model: str, drop_params: bool
+):
+    with pytest.raises(
+        litellm.BadRequestError, match=r"tool_choice type 'web_search'.*only supported for azure, litellm_proxy, openai"
+    ) as exc:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+            tools=_TWO_TOOLS,
+            tool_choice=_HOSTED_TOOL_CHOICE,
             drop_params=drop_params,
             api_key="fake_api_key",
             aws_access_key_id="fake",
@@ -607,6 +909,236 @@ def test_completion_allowed_tools_tool_choice_is_a_400_where_the_provider_cannot
             aws_region_name="us-east-1",
         )
     assert exc.value.status_code == 400
+    assert not respx_mock.calls
+
+
+def test_drop_params_drops_the_choice_beside_a_tool_the_provider_runs(respx_mock: respx.MockRouter):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5",
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="anthropic/claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What time is it?"}],
+        tools=[{"type": "mcp", "server_label": "docs", "server_url": "https://mcp.example.com/sse"}],
+        tool_choice={"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "get_time"}]},
+        drop_params=True,
+        api_key="sk-ant-fake",
+    )
+
+    assert "tool_choice" not in json.loads(route.calls[0].request.content)
+
+
+_DEEPWIKI_HOSTED_MCP_TOOL: Final = {
+    "type": "mcp",
+    "server_label": "deepwiki",
+    "server_url": "https://mcp.deepwiki.com/mcp",
+    "require_approval": "never",
+}
+_FORCE_DEEPWIKI: Final = {"type": "mcp", "server_label": "deepwiki"}
+
+
+def test_drop_params_drops_an_mcp_tool_choice_together_with_the_hosted_mcp_tool_it_names(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    gemini: Final = respx_mock.post(
+        url__regex=r"https://generativelanguage\.googleapis\.com/.*:generateContent.*"
+    ).respond(
+        json={
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "Sunny."}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 2, "totalTokenCount": 11},
+        }
+    )
+
+    litellm.completion(
+        model="gemini/gemini-3.8-flash",
+        messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+        tools=[_DEEPWIKI_HOSTED_MCP_TOOL, *_TWO_TOOLS],
+        tool_choice=_FORCE_DEEPWIKI,
+        drop_params=True,
+        api_key="gemini-test-key",
+    )
+
+    sent: Final = json.loads(gemini.calls.last.request.content)
+    assert "toolConfig" not in sent
+    assert [declaration["name"] for declaration in sent["tools"][0]["function_declarations"]] == [
+        "get_time",
+        "get_weather",
+    ]
+
+
+_CAPTURED_CHAT_REPLY: Final = {
+    "id": "chatcmpl-mcp",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "captured",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Sunny."}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11},
+}
+
+
+def _capturing_transport(requests: queue.SimpleQueue[httpx.Request]) -> httpx.MockTransport:
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.put_nowait(request)
+        return httpx.Response(200, json=_CAPTURED_CHAT_REPLY)
+
+    return httpx.MockTransport(respond)
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        pytest.param([_DEEPWIKI_HOSTED_MCP_TOOL, *_TWO_TOOLS], id="beside-function-tools"),
+        pytest.param([_DEEPWIKI_HOSTED_MCP_TOOL], id="alone"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("model", "route"),
+    [
+        ("openrouter/openai/gpt-6.2-sol", "openrouter"),
+        ("groq/openai/gpt-oss-120b", "groq"),
+        ("xai/grok-4.20-reasoning-gv2", "xai"),
+        ("mistral/mistral-medium-3.5", "mistral"),
+    ],
+)
+def test_drop_params_keeps_the_400_for_a_forced_hosted_mcp_server_on_a_route_that_forwards_hosted_mcp_tools(
+    model: str, route: str, tools: list[dict[str, object]]
+):
+    requests: Final[queue.SimpleQueue[httpx.Request]] = queue.SimpleQueue()
+
+    with pytest.raises(litellm.BadRequestError, match=r"tool_choice type 'mcp'.*only supported for") as exc:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+            tools=tools,
+            tool_choice=_FORCE_DEEPWIKI,
+            parallel_tool_calls=True,
+            drop_params=True,
+            api_key="fake_api_key",
+            client=HTTPHandler(client=httpx.Client(transport=_capturing_transport(requests))),
+        )
+
+    assert exc.value.status_code == 400
+    assert f"LiteLLM cannot force a hosted MCP tool on {route}." in exc.value.message
+    assert requests.empty()
+
+
+def test_drop_params_drops_a_forced_hosted_mcp_server_and_its_choice_on_bedrock_converse(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    converse: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/anthropic.claude-sonnet-5-5/converse"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "Sunny."}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 9, "outputTokens": 2, "totalTokens": 11},
+            "metrics": {"latencyMs": 12},
+        }
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/converse/anthropic.claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+        tools=[_DEEPWIKI_HOSTED_MCP_TOOL, *_TWO_TOOLS],
+        tool_choice=_FORCE_DEEPWIKI,
+        drop_params=True,
+        api_key="test-bedrock-token",
+        aws_region_name="us-west-2",
+    )
+
+    sent: Final = json.loads(converse.calls.last.request.content)
+    assert [tool["toolSpec"]["name"] for tool in sent["toolConfig"]["tools"]] == ["get_time", "get_weather"]
+    assert "toolChoice" not in sent["toolConfig"]
+    assert "deepwiki" not in json.dumps(sent)
+    assert response.choices[0].message.content == "Sunny."
+
+
+def test_drop_params_still_sends_a_forced_hosted_mcp_server_and_its_choice_to_openai():
+    requests: Final[queue.SimpleQueue[httpx.Request]] = queue.SimpleQueue()
+
+    litellm.completion(
+        model="openai/gpt-5.5",
+        messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+        tools=[_DEEPWIKI_HOSTED_MCP_TOOL, *_TWO_TOOLS],
+        tool_choice=_FORCE_DEEPWIKI,
+        drop_params=True,
+        client=OpenAI(api_key="fake_api_key", http_client=httpx.Client(transport=_capturing_transport(requests))),
+    )
+
+    sent: Final = json.loads(requests.get_nowait().content)
+    assert sent["tool_choice"] == _FORCE_DEEPWIKI
+    assert sent["tools"] == [_DEEPWIKI_HOSTED_MCP_TOOL, *_TWO_TOOLS]
+
+
+@pytest.mark.parametrize(
+    ("model", "tools", "drop_params", "cause"),
+    [
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            [_DEEPWIKI_HOSTED_MCP_TOOL, *_TWO_TOOLS],
+            False,
+            "Set drop_params to true to drop this tool_choice together with the hosted MCP tool `deepwiki`",
+            id="drop-params-off",
+        ),
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            _TWO_TOOLS,
+            True,
+            "This request sends no hosted MCP tool with server_label `deepwiki`.",
+            id="server-not-sent",
+        ),
+        pytest.param(
+            "gemini/gemini-3.8-flash",
+            [{**_DEEPWIKI_HOSTED_MCP_TOOL, "server_label": "docs"}, *_TWO_TOOLS],
+            True,
+            "This request sends no hosted MCP tool with server_label `deepwiki`.",
+            id="another-server-sent",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            [_DEEPWIKI_HOSTED_MCP_TOOL, *_TWO_TOOLS],
+            True,
+            "anthropic runs hosted MCP tools itself",
+            id="provider-runs-the-server",
+        ),
+    ],
+)
+def test_an_mcp_tool_choice_stays_a_400_when_drop_params_does_not_drop_its_server(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    tools: list[dict[str, object]],
+    drop_params: bool,
+    cause: str,
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError, match=r"tool_choice type 'mcp'.*only supported for") as exc:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+            tools=tools,
+            tool_choice=_FORCE_DEEPWIKI,
+            drop_params=drop_params,
+            api_key="fake_api_key",
+        )
+
+    assert exc.value.status_code == 400
+    assert cause in exc.value.message
     assert not respx_mock.calls
 
 
@@ -726,6 +1258,41 @@ def test_completion_drops_unanswered_claude_tool_search_calls_before_the_respons
         ("function_call", "toolu_01weather"),
         ("function_call_output", "toolu_01weather"),
     ]
+
+
+def test_completion_through_the_responses_bridge_honors_a_string_allowlist(
+    respx_mock: respx.MockRouter,
+):
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json={
+            "id": "resp_allowlist",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "gpt-5.6",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_allowlist",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }
+    )
+
+    litellm.completion(
+        model="openai/responses/gpt-5.6",
+        api_key="sk-test",
+        api_base="https://api.openai.com/v1",
+        messages=[{"role": "user", "content": "hi"}],
+        presence_penalty=0.1,
+        allowed_openai_params="presence_penalty",
+    )
+
+    assert route.call_count == 1
 
 
 def _openai_called_names(body: Mapping[str, object]) -> tuple[str, ...]:
@@ -865,6 +1432,68 @@ def test_embedding_keeps_an_internal_prefixed_kwarg_out_of_the_provider_request(
     assert sent["model"] == "text-embedding-3-small"
 
 
+def test_embedding_keeps_deployment_prompt_management_params_out_of_the_bedrock_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    mock_route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/amazon.titan-embed-image-v1/invoke"
+    ).mock(return_value=httpx.Response(status_code=200, json={"embedding": [0.1, 0.2], "inputTextTokenCount": 1}))
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "titan-image",
+                "litellm_params": {
+                    "model": "bedrock/amazon.titan-embed-image-v1",
+                    "api_key": "fake_bedrock_api_key",
+                    "aws_region_name": "us-east-1",
+                    "cache_control_injection_points": [{"location": "message", "role": "user"}],
+                    "knowledge_bases": ["kb-1"],
+                    "vector_store_ids": [],
+                },
+            }
+        ]
+    )
+
+    response: Final = router.embedding(model="titan-image", input=["Help me !"])
+
+    assert json.loads(mock_route.calls.last.request.content) == {"inputText": "Help me !"}
+    assert response.data[0]["embedding"] == [0.1, 0.2]
+
+
+def test_embedding_drops_root_prompt_management_params_but_keeps_explicit_extra_body(
+    respx_mock: respx.MockRouter,
+) -> None:
+    api_base: Final = "http://localhost:12346/v1"
+    mock_route: Final = respx_mock.post(url__regex=rf"{api_base}/embeddings.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "model": "text-embedding-3-small",
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+    litellm.embedding(
+        model="openai/text-embedding-3-small",
+        input="hi",
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        cache_control_injection_points=[{"location": "message", "role": "user"}],
+        knowledge_bases=["kb-1"],
+        vector_store_ids=["root-store"],
+        extra_body={"vector_store_ids": ["caller-store"]},
+    )
+
+    sent: Final = json.loads(mock_route.calls.last.request.content)
+    assert "cache_control_injection_points" not in sent, sent
+    assert "knowledge_bases" not in sent, sent
+    assert sent["vector_store_ids"] == ["caller-store"]
+    assert sent["input"] == "hi"
+
+
 def test_custom_provider_with_extra_headers():
 
     with patch.object(litellm.llms.custom_httpx.http_handler.HTTPHandler, "post") as mock_post:
@@ -935,7 +1564,7 @@ def set_openrouter_api_key():
     if original_api_key is not None:
         os.environ["OPENROUTER_API_KEY"] = original_api_key
     else:
-        del os.environ["OPENROUTER_API_KEY"]
+        os.environ.pop("OPENROUTER_API_KEY", None)
 
 
 @pytest.mark.asyncio
@@ -1084,18 +1713,6 @@ async def test_openai_env_base(respx_mock: respx.MockRouter, env_base, openai_ap
     finally:
         # Clean up to avoid affecting other tests
         litellm.disable_aiohttp_transport = False
-
-
-def build_database_url(username, password, host, dbname):
-    username_enc = urllib.parse.quote_plus(username)
-    password_enc = urllib.parse.quote_plus(password)
-    dbname_enc = urllib.parse.quote_plus(dbname)
-    return f"postgresql://{username_enc}:{password_enc}@{host}/{dbname_enc}"
-
-
-def test_build_database_url():
-    url = build_database_url("user@name", "p@ss:word", "localhost", "db/name")
-    assert url == "postgresql://user%40name:p%40ss%3Aword@localhost/db%2Fname"
 
 
 def test_bedrock_llama():
@@ -1355,12 +1972,7 @@ def test_responses_api_bridge_check_azure_gpt_5_4_tools_plus_reasoning_routes_to
     assert model_info.get("mode") == "responses"
 
 
-def test_responses_api_bridge_check_azure_gpt_5_4_tools_with_default_reasoning_routes_to_responses():
-    """
-    Azure gpt-5.4 with tools and UNSET reasoning_effort must bridge: OpenAI enables
-    reasoning by default for gpt-5.4+, and Chat Completions rejects function tools
-    whenever reasoning is on.
-    """
+def test_responses_api_bridge_check_azure_gpt_5_4_tools_with_default_reasoning_stays_chat():
     from litellm.main import responses_api_bridge_check
 
     with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
@@ -1373,15 +1985,10 @@ def test_responses_api_bridge_check_azure_gpt_5_4_tools_with_default_reasoning_r
         )
 
     assert model == "gpt-5.4"
-    assert model_info.get("mode") == "responses"
+    assert model_info.get("mode") != "responses"
 
 
-def test_responses_api_bridge_check_gpt_5_4_tools_with_default_reasoning_routes_to_responses():
-    """
-    gpt-5.4 with tools and UNSET reasoning_effort must bridge: OpenAI enables reasoning
-    by default for gpt-5.4+, and Chat Completions rejects function tools whenever
-    reasoning is on ("use /v1/responses or set reasoning_effort to 'none'").
-    """
+def test_responses_api_bridge_check_gpt_5_4_tools_with_default_reasoning_stays_chat():
     from litellm.main import responses_api_bridge_check
 
     with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
@@ -1394,7 +2001,7 @@ def test_responses_api_bridge_check_gpt_5_4_tools_with_default_reasoning_routes_
         )
 
     assert model == "gpt-5.4"
-    assert model_info.get("mode") == "responses"
+    assert model_info.get("mode") != "responses"
 
 
 @pytest.mark.parametrize("region", ("us", "eu"))
@@ -1909,8 +2516,7 @@ def test_responses_api_bridge_check_custom_api_base_with_explicit_effort_still_r
     assert model_info.get("mode") == "responses"
 
 
-def test_responses_api_bridge_check_azure_with_api_base_and_unset_effort_routes():
-    """Azure OpenAI always sets api_base and does enforce the constraint; keep bridging."""
+def test_responses_api_bridge_check_azure_gpt_5_4_with_api_base_and_unset_effort_stays_chat():
     from litellm.main import responses_api_bridge_check
 
     with patch("litellm.responses.bridge_check.get_model_info_helper") as mock_get_model_info:
@@ -1924,7 +2530,7 @@ def test_responses_api_bridge_check_azure_with_api_base_and_unset_effort_routes(
         )
 
     assert model == "gpt-5.4"
-    assert model_info.get("mode") == "responses"
+    assert model_info.get("mode") != "responses"
 
 
 _FOUNDRY_API_BASE: Final = "https://myproject.services.ai.azure.com"
@@ -1973,6 +2579,12 @@ def test_responses_api_bridge_check_azure_ai_foundry_rejected_tools_route_to_res
         pytest.param("gpt-6-astra", "https://myproject.models.ai.azure.com", None, id="serverless-host-stays-chat"),
         pytest.param("Mistral-large-2411", _FOUNDRY_API_BASE, None, id="non-gpt-5-model-stays-chat"),
         pytest.param("claude-opus-4-1", _FOUNDRY_API_BASE, None, id="claude-on-foundry-stays-chat"),
+        pytest.param(
+            "model_router/gpt-6-astra",
+            f"{_FOUNDRY_API_BASE}/api/projects/proj/openai/v1",
+            None,
+            id="model-router-on-a-project-stays-chat",
+        ),
     ],
 )
 def test_responses_api_bridge_check_azure_ai_without_foundry_responses_route_stays_chat(
@@ -1990,6 +2602,198 @@ def test_responses_api_bridge_check_azure_ai_without_foundry_responses_route_sta
 
     assert model == model_name
     assert model_info.get("mode") != "responses"
+
+
+@pytest.mark.parametrize(
+    "model_name, base_model, reasoning_effort, bridges",
+    [
+        pytest.param("qa-prod-reasoner", "azure_ai/gpt-5.6-sol", "high", True, id="custom-name-gpt-5.6-base"),
+        pytest.param("qa-prod-reasoner", "gpt-5.6-sol", "high", True, id="custom-name-unprefixed-base"),
+        pytest.param("qa-prod-reasoner", "azure_ai/gpt-5.6-sol", None, False, id="custom-name-unset-effort"),
+        pytest.param("qa-prod-reasoner", "azure_ai/gpt-5.5", "high", False, id="custom-name-gpt-5.5-base"),
+        pytest.param("qa-prod-reasoner", None, "high", False, id="custom-name-no-base"),
+        pytest.param("Phi-4", "azure_ai/gpt-5.6-sol", "high", False, id="known-name-keeps-own"),
+        pytest.param("gpt-5.6-qa-name", "azure_ai/gpt-5.5", "high", True, id="gpt-5.6-name-keeps-own-with-older-base"),
+    ],
+)
+def test_responses_api_bridge_check_azure_ai_custom_name_routes_by_gpt_5_base_model(
+    model_name, base_model, reasoning_effort, bridges
+):
+    from litellm.main import responses_api_bridge_check
+
+    model_info, model = responses_api_bridge_check(
+        model=model_name,
+        custom_llm_provider="azure_ai",
+        tools=_FOUNDRY_FUNCTION_TOOL,
+        reasoning_effort=reasoning_effort,
+        api_base=_FOUNDRY_API_BASE,
+        base_model=base_model,
+    )
+
+    assert model == model_name
+    assert (model_info.get("mode") == "responses") is bridges
+
+
+def test_completion_bridges_azure_ai_custom_name_with_gpt_5_6_base_model_to_responses(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    responses_route: Final = respx_mock.post(f"{_FOUNDRY_API_BASE}/openai/v1/responses").respond(
+        json=_FOUNDRY_RESPONSES_FUNCTION_CALL_BODY
+    )
+
+    response: Final = litellm.completion(
+        model="azure_ai/qa-prod-reasoner",
+        messages=[{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
+        tools=_FOUNDRY_FUNCTION_TOOL,
+        reasoning_effort="high",
+        max_tokens=200,
+        api_base=_FOUNDRY_API_BASE,
+        api_key="fake-foundry-key",
+        model_info={"base_model": "azure_ai/gpt-5.6-sol"},
+    )
+
+    assert [str(call.request.url) for call in respx_mock.calls] == [f"{_FOUNDRY_API_BASE}/openai/v1/responses"]
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["model"] == "qa-prod-reasoner"
+    assert request_body["reasoning"]["effort"] == "high"
+    assert response.choices[0].message.tool_calls[0].function.name == "get_weather"
+
+
+def _bridged_foundry_completion(**request_params: object) -> ModelResponse:
+    response: Final = litellm.completion(
+        model="azure_ai/qa-prod-reasoner",
+        messages=[{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
+        tools=_FOUNDRY_FUNCTION_TOOL,
+        reasoning_effort="high",
+        api_base=_FOUNDRY_API_BASE,
+        api_key="fake-foundry-key",
+        **request_params,
+    )
+    assert isinstance(response, ModelResponse)
+    return response
+
+
+@pytest.mark.parametrize(
+    "base_model_source",
+    [{"model_info": {"base_model": "azure_ai/gpt-5.6-sol"}}, {"base_model": "azure_ai/gpt-5.6-sol"}],
+    ids=["model_info", "litellm_params"],
+)
+@pytest.mark.parametrize(("param", "value"), [("n", 2), ("seed", 7), ("seed", 0)])
+def test_completion_refuses_a_param_responses_lacks_when_a_gpt_5_base_model_bridges_a_custom_foundry_name(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    base_model_source: Mapping[str, object],
+    param: str,
+    value: int,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    responses_route: Final = respx_mock.post(f"{_FOUNDRY_API_BASE}/openai/v1/responses").respond(
+        json=_FOUNDRY_RESPONSES_FUNCTION_CALL_BODY
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=f"`{param}`") as refusal:
+        _bridged_foundry_completion(**base_model_source, **{param: value})
+
+    assert "litellm_settings: drop_params: true" in str(refusal.value)
+    assert responses_route.call_count == 0
+
+
+def test_completion_sends_n_of_1_when_a_gpt_5_base_model_bridges_a_custom_foundry_name(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    responses_route: Final = respx_mock.post(f"{_FOUNDRY_API_BASE}/openai/v1/responses").respond(
+        json=_FOUNDRY_RESPONSES_FUNCTION_CALL_BODY
+    )
+
+    response: Final = _bridged_foundry_completion(model_info={"base_model": "azure_ai/gpt-5.6-sol"}, n=1)
+
+    assert responses_route.call_count == 1
+    assert response.choices[0].message.tool_calls[0].function.name == "get_weather"
+
+
+def _responses_prefixed_foundry_request_body(respx_mock: respx.MockRouter, **request_params: object) -> object:
+    responses_route: Final = respx_mock.post(f"{_FOUNDRY_API_BASE}/openai/v1/responses").respond(
+        json=_FOUNDRY_RESPONSES_FUNCTION_CALL_BODY
+    )
+    litellm.completion(
+        model="azure_ai/responses/qa-prod-reasoner",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        api_base=_FOUNDRY_API_BASE,
+        api_key="fake-foundry-key",
+        **request_params,
+    )
+    return json.loads(responses_route.calls[-1].request.content)
+
+
+@pytest.mark.parametrize(("param", "value"), [("n", 2), ("seed", 7)])
+def test_a_gpt_5_base_model_leaves_n_and_seed_alone_on_a_foundry_name_already_routed_to_responses(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, param: str, value: int
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    with_base_model: Final = _responses_prefixed_foundry_request_body(
+        respx_mock, model_info={"base_model": "azure_ai/gpt-5.6-sol"}, **{param: value}
+    )
+
+    assert with_base_model == _responses_prefixed_foundry_request_body(respx_mock, **{param: value})
+
+
+def test_completion_drops_n_and_seed_under_drop_params_when_a_gpt_5_base_model_bridges_a_custom_foundry_name(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    responses_route: Final = respx_mock.post(f"{_FOUNDRY_API_BASE}/openai/v1/responses").respond(
+        json=_FOUNDRY_RESPONSES_FUNCTION_CALL_BODY
+    )
+
+    response: Final = _bridged_foundry_completion(
+        model_info={"base_model": "azure_ai/gpt-5.6-sol"}, n=2, seed=7, drop_params=True
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert "n" not in request_body
+    assert "seed" not in request_body
+    assert response.choices[0].message.tool_calls[0].function.name == "get_weather"
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info"),
+    [
+        ("azure_ai/responses/qa-prod-reasoner", {"base_model": "azure_ai/gpt-5.6-sol"}),
+        ("azure_ai/qa-prod-reasoner", {"base_model": "azure_ai/gpt-5.6-sol", "mode": "responses"}),
+    ],
+    ids=["responses_prefix", "pinned_mode"],
+)
+@pytest.mark.parametrize(("param", "value"), [("n", 2), ("seed", 7)])
+def test_completion_keeps_main_handling_when_the_route_not_the_gpt_5_base_model_chose_responses(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    model_info: Mapping[str, object],
+    param: str,
+    value: int,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    responses_route: Final = respx_mock.post(f"{_FOUNDRY_API_BASE}/openai/v1/responses").respond(
+        json=_FOUNDRY_RESPONSES_FUNCTION_CALL_BODY
+    )
+
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "What is the weather in Paris? Use the tool."}],
+        tools=_FOUNDRY_FUNCTION_TOOL,
+        reasoning_effort="high",
+        api_base=_FOUNDRY_API_BASE,
+        api_key="fake-foundry-key",
+        model_info=model_info,
+        **{param: value},
+    )
+
+    assert responses_route.call_count == 1
+    assert json.loads(responses_route.calls[0].request.content)["model"] == "qa-prod-reasoner"
+    assert response.choices[0].message.tool_calls[0].function.name == "get_weather"
 
 
 def test_responses_api_bridge_check_older_gpt_5_tools_without_reasoning_stays_chat():
@@ -2172,6 +2976,73 @@ def test_responses_bridge_preserves_reasoning_effort_with_drop_params(
     assert request_body["reasoning"] == {"effort": "high"}
 
 
+@pytest.mark.parametrize(
+    ("api_base", "env_base"),
+    [
+        ("https://gateway.example.com", "https://api.perplexity.ai"),
+        (None, "https://gateway.example.com"),
+    ],
+)
+def test_perplexity_namespaced_model_uses_chat_on_custom_gateway(
+    api_base: str | None, env_base: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+):
+    monkeypatch.setenv("PERPLEXITY_API_BASE", env_base)
+    model: Final = "vendor/model-missing-from-cost-map"
+    chat: Final = respx_mock.post("https://gateway.example.com/chat/completions").mock(
+        return_value=_mocked_openai_chat_response(model)
+    )
+
+    response: Final = litellm.completion(
+        model=f"perplexity/{model}",
+        messages=[{"role": "user", "content": "ping"}],
+        api_key="<API_KEY>",
+        api_base=api_base,
+    )
+
+    assert response.choices[0].message.content == "Hello from mocked response!"
+    assert json.loads(chat.calls[0].request.content)["model"] == model
+
+
+@pytest.mark.parametrize("agent_api_model", ["perplexity/sonar", "vendor/model-missing-from-cost-map"])
+def test_perplexity_agent_api_model_completes_on_responses_endpoint(
+    agent_api_model: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    chat_route: Final = respx_mock.post("https://api.perplexity.ai/chat/completions").respond(
+        status_code=400, json={"error": {"message": f"Invalid model '{agent_api_model}'."}}
+    )
+    responses_route: Final = respx_mock.post("https://api.perplexity.ai/v1/responses").respond(
+        json={
+            "id": "resp_test",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": agent_api_model,
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_test",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "pong", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        }
+    )
+
+    response: Final = litellm.completion(
+        model=f"perplexity/{agent_api_model}",
+        messages=[{"role": "user", "content": "ping"}],
+        api_key="fake-key",
+        api_base="https://api.perplexity.ai",
+    )
+
+    assert response.choices[0].message.content == "pong"
+    assert json.loads(responses_route.calls[0].request.content)["model"] == agent_api_model
+    assert chat_route.call_count == 0
+
+
 @pytest.fixture
 def openai_responses_route(
     restore_model_registry, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -2293,6 +3164,398 @@ def test_openai_responses_bridge_drops_only_a_refused_effort_under_drop_params(
     assert request_body["reasoning"] == expected_reasoning
 
 
+_PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+_FUNCTION_TOOL: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+
+@pytest.fixture
+def persistent_reasoning_routes(
+    restore_model_registry, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> tuple[respx.Route, respx.Route]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_function_calling": True,
+                "supports_tool_choice": True,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                **capability,
+            }
+            for model, capability in (
+                ("gpt-6.3-persistent", {"supports_persistent_reasoning": True}),
+                ("gpt-6.3-transient", {}),
+            )
+        },
+        persist_across_reloads=False,
+    )
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+    )
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=_OPENAI_CHAT_ANSWER)
+    return responses_route, chat_route
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("tools", "expected_tools"),
+    [
+        ({}, [{"type": "clock"}]),
+        ({"tools": [{"type": "clock"}]}, [{"type": "clock"}]),
+        (
+            {"tools": [_FUNCTION_TOOL]},
+            [
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "parameters": {"type": "object"},
+                    "strict": None,
+                    "description": None,
+                },
+                {"type": "clock"},
+            ],
+        ),
+    ],
+)
+def test_chat_sends_persistent_reasoning_to_responses_with_one_clock_tool(
+    drop_params: bool,
+    tools: dict[str, list[dict[str, object]]],
+    expected_tools: list[dict[str, object]],
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    response: Final = litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        drop_params=drop_params,
+        api_key="fake-key",
+        **tools,
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == expected_tools
+    assert not chat_route.called
+    assert response.choices[0].message.content == "hi"
+
+
+def test_chat_sends_persistent_reasoning_to_responses_on_a_custom_api_base_the_deployment_flags(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route], respx_mock: respx.MockRouter
+):
+    gateway_route: Final = respx_mock.post("https://llm-egress.example/v1/responses").respond(
+        content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+    )
+
+    litellm.completion(
+        model="openai/gpt-6.3-transient",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_base="https://llm-egress.example/v1",
+        model_info={"supports_persistent_reasoning": True},
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(gateway_route.calls[0].request.content)
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == [{"type": "clock"}]
+
+
+def test_chat_without_persistent_reasoning_adds_no_clock_tool(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="high",
+        api_key="fake-key",
+    )
+
+    assert not responses_route.called
+    assert "tools" not in json.loads(chat_route.calls[0].request.content)
+
+
+def test_chat_drops_persistent_reasoning_under_drop_params_for_a_model_without_it(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-transient",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(chat_route.calls[0].request.content)
+    assert "reasoning_effort" not in request_body
+    assert "tools" not in request_body
+    assert not responses_route.called
+
+
+def test_chat_rejects_persistent_reasoning_without_drop_params_for_a_model_without_it(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning_effort\.experimental"):
+        litellm.completion(
+            model="openai/gpt-6.3-transient",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=_PERSISTENT_REASONING,
+            api_key="fake-key",
+        )
+
+    assert not responses_route.called
+    assert not chat_route.called
+
+
+def _timing_items(items: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    return [item for item in items if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+@pytest.mark.parametrize(
+    ("messages", "first_answer"),
+    [
+        (
+            [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "and again"},
+            ],
+            {"role": "assistant"},
+        ),
+        (
+            [
+                {"role": "user", "content": "look it up"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "found it"},
+            ],
+            {"type": "function_call", "call_id": "call_1"},
+        ),
+    ],
+)
+def test_chat_continues_persistent_reasoning_with_a_fresh_deadline_before_the_first_answer(
+    messages: list[dict[str, object]],
+    first_answer: dict[str, object],
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    with time_machine.travel(datetime(2026, 12, 16, 10, 7, 30, tzinfo=timezone.utc), tick=False):
+        litellm.completion(
+            model="openai/gpt-6.3-persistent",
+            messages=messages,
+            reasoning_effort=_PERSISTENT_REASONING,
+            tools=[_FUNCTION_TOOL],
+            api_key="fake-key",
+        )
+
+    items: Final = json.loads(responses_route.calls[0].request.content)["input"]
+    deadline, reminder = _timing_items(items)
+    assert items[0]["role"] == "user"
+    assert items[1:3] == [deadline, reminder]
+    assert first_answer.items() <= items[3].items()
+    assert (deadline["type"], deadline["reason"]) == ("reasoning_deadline", "activated")
+    assert (reminder["current_time"], deadline["deadline"]) == ("2026-12-16T10:05:00Z", "2026-12-17T10:05:00Z")
+
+
+def test_chat_starts_persistent_reasoning_without_timing_items(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "system", "content": "be brief"}, {"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    assert _timing_items(json.loads(responses_route.calls[0].request.content)["input"]) == []
+
+
+@pytest.mark.parametrize(
+    ("extra_body", "persistent"),
+    [({}, True), ({"extra_body": {"reasoning": None}}, False)],
+    ids=["persistent-effort", "null-extra-body-reasoning"],
+)
+def test_chat_lets_a_null_extra_body_reasoning_replace_persistent_reasoning_like_the_responses_api(
+    extra_body: dict[str, dict[str, None]],
+    persistent: bool,
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+        **extra_body,
+    )
+
+    sent: Final = json.loads(responses_route.calls[0].request.content)
+    assert (sent.get("reasoning") == _PERSISTENT_REASONING) is persistent
+    assert ("tools" in sent) is persistent
+    assert bool(_timing_items(sent["input"])) is persistent
+
+
+_OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_openai",
+    "deadline": "2026-12-16T00:00:00Z",
+    "reason": "activated",
+}
+_OPENAI_REMINDER: Final = {"type": "current_time_reminder", "id": "ctr_openai", "current_time": "2026-12-15T00:00:00Z"}
+
+
+def _persistent_reply(output: Sequence[Mapping[str, object]]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "resp_persistent",
+            "object": "response",
+            "created_at": 1797299625,
+            "status": "completed",
+            "model": "gpt-6.3-persistent",
+            "output": list(output),
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+def test_chat_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+    answer: Final = {
+        "type": "message",
+        "id": "msg_answer",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+    }
+    responses_route.side_effect = [
+        _persistent_reply((_OPENAI_DEADLINE, _OPENAI_REMINDER, answer)),
+        _persistent_reply((answer,)),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    request: Final = partial(
+        litellm.completion,
+        model="openai/gpt-6.3-persistent",
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    first: Final = request(messages=[first_user])
+    request(messages=[first_user, first.choices[0].message.model_dump(), {"role": "user", "content": "and again"}])
+
+    items: Final = json.loads(responses_route.calls[1].request.content)["input"]
+    assert items[1:3] == [_OPENAI_DEADLINE, _OPENAI_REMINDER]
+    assert _timing_items(items) == [_OPENAI_DEADLINE, _OPENAI_REMINDER]
+
+
+def test_chat_leaves_the_timing_items_out_when_the_next_turn_is_not_persistent(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+    answer: Final = {
+        "type": "message",
+        "id": "msg_answer",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi"}],
+    }
+    responses_route.side_effect = [
+        _persistent_reply((_OPENAI_DEADLINE, _OPENAI_REMINDER, answer)),
+        _persistent_reply((answer,)),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    first: Final = litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[first_user],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[first_user, first.choices[0].message.model_dump(), {"role": "user", "content": "and again"}],
+        reasoning_effort="high",
+        tools=[_FUNCTION_TOOL],
+        api_key="fake-key",
+    )
+
+    assert not chat_route.called
+    request_body: Final = json.loads(responses_route.calls[1].request.content)
+    assert _timing_items(request_body["input"]) == []
+    assert {"type": "clock"} not in request_body["tools"]
+
+
+def test_chat_keeps_tool_choice_required_on_the_callers_tools_when_it_adds_the_clock(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "look it up"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        tools=[_FUNCTION_TOOL],
+        tool_choice="required",
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "lookup"}],
+    }
+    assert {"type": "clock"} in request_body["tools"]
+
+
+def test_chat_sends_a_deadline_it_cannot_read_unchanged_without_timing_items(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+    reasoning: Final = {"experimental": {"persistent": {"deadline": "99999999999h"}}}
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        reasoning_effort=reasoning,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["reasoning"] == reasoning
+    assert _timing_items(request_body["input"]) == []
+
+
 def test_openai_responses_bridge_drops_a_reasoning_effort_dict_for_a_model_without_reasoning(
     openai_responses_route: respx.Route,
 ):
@@ -2306,6 +3569,564 @@ def test_openai_responses_bridge_drops_a_reasoning_effort_dict_for_a_model_witho
 
     request_body: Final = json.loads(openai_responses_route.calls[0].request.content)
     assert "reasoning" not in request_body
+
+
+_AZURE_TEST_API_BASE: Final = "https://example.openai.azure.com"
+_UNLISTED_AZURE_GPT_5_MODEL: Final = "azure/gpt-5.6-litellm-unlisted"
+_FUNCTION_TOOL: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+
+@dataclass(frozen=True, slots=True)
+class AzureUpstreamRoutes:
+    chat: respx.Route
+    responses: respx.Route
+
+    def sent_reasoning_effort(self) -> object:
+        if self.responses.called:
+            return json.loads(self.responses.calls[0].request.content).get("reasoning", {}).get("effort")
+        return json.loads(self.chat.calls[0].request.content).get("reasoning_effort")
+
+
+@pytest.fixture
+def azure_upstream_routes(
+    local_model_cost_map: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_api_response: dict[str, object],
+) -> AzureUpstreamRoutes:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    return AzureUpstreamRoutes(
+        chat=respx_mock.post(url__regex=r".*/chat/completions.*").respond(json=openai_api_response),
+        responses=respx_mock.post(url__regex=r".*/responses.*").respond(
+            json={
+                "id": "resp_test",
+                "object": "response",
+                "created_at": 1734366691,
+                "status": "completed",
+                "model": "gpt-5.6-litellm-unlisted",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Done.", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+            }
+        ),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RefusingDeployment:
+    model: str
+    api_base: str
+    refused_effort: str
+    model_info: Mapping[str, object] | None = None
+
+
+_AZURE: Final = RefusingDeployment(_UNLISTED_AZURE_GPT_5_MODEL, _AZURE_TEST_API_BASE, "none")
+_AZURE_PINNED_TO_RESPONSES: Final = RefusingDeployment(
+    _UNLISTED_AZURE_GPT_5_MODEL, _AZURE_TEST_API_BASE, "none", {"mode": "responses"}
+)
+_AZURE_RESPONSES_PREFIX: Final = RefusingDeployment(
+    "azure/responses/gpt-5.6-litellm-unlisted", _AZURE_TEST_API_BASE, "none"
+)
+_FOUNDRY: Final = RefusingDeployment(
+    "azure_ai/gpt-5.6-litellm-unlisted", "https://example.services.ai.azure.com/openai/v1", "xhigh"
+)
+_CHATGPT: Final = RefusingDeployment("chatgpt/gpt-5.5", "https://chatgpt.example.com/backend-api/codex", "minimal")
+_OPENAI: Final = RefusingDeployment("openai/gpt-5.6", "https://api.openai.com/v1", "minimal")
+_TOOL_SEARCH: Final = {"type": "tool_search"}
+_DROP_WARNING_PREFIXES: Final = ("Dropping reasoning_effort=", "Dropping reasoning.effort=")
+
+
+@pytest.mark.parametrize(
+    ("deployment", "request_params", "expected_sent_effort"),
+    [
+        pytest.param(_AZURE, {"reasoning_effort": "none", "reasoningSummary": "auto"}, "none", id="summary-alias"),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "extra_body": {"reasoningSummary": "auto"}},
+            "none",
+            id="summary-alias-in-extra-body",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": {"effort": "none", "summary": "auto"}, "tools": [_FUNCTION_TOOL]},
+            None,
+            id="dict-with-summary-and-tool",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": {"effort": "none"}, "reasoningSummary": "auto"},
+            None,
+            id="dict-with-summary-alias",
+        ),
+        pytest.param(_AZURE, {"reasoning_effort": "none"}, None, id="chat"),
+        pytest.param(
+            _AZURE, {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL]}, None, id="bridged-without-summary"
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": {"effort": "none", "summary": "auto"}},
+            None,
+            id="dict-with-summary-on-chat",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "extra_body": {"reasoning_effort": "none"}},
+            "none",
+            id="effort-in-extra-body",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning_effort": "none"}},
+            "none",
+            id="effort-in-extra-body-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning_effort": {"effort": "none", "summary": "auto"}},
+            },
+            "none",
+            id="effort-dict-in-extra-body-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "reasoningSummary": "auto",
+                "extra_body": {"reasoning_effort": {"summary": "detailed"}},
+            },
+            None,
+            id="summary-only-dict-in-extra-body-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "extra_body": {"reasoning_effort": "low"}},
+            "low",
+            id="other-effort-in-extra-body",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning_effort": "low"}},
+            "low",
+            id="other-effort-in-extra-body-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoningSummary": "auto", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoning_summary": "auto", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-beside-snake-case-summary-alias",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoningSummary": "auto", "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-beside-summary-alias",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoningSummary": "auto", "extra_body": {"reasoning": {"summary": "auto"}}},
+            None,
+            id="summary-only-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"summary": "auto"}}},
+            None,
+            id="summary-only-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": {"effort": "none", "summary": "auto"},
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "none"}},
+            },
+            "none",
+            id="dict-with-summary-and-effort-in-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "reasoning": {"effort": "none"}},
+            "none",
+            id="effort-in-top-level-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_FUNCTION_TOOL], "reasoning": {"effort": "low"}},
+            "low",
+            id="other-effort-in-top-level-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning_effort": "none", "reasoning": {"effort": "low"}},
+            },
+            "low",
+            id="reasoning-object-with-other-effort-after-effort-in-extra-body",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "low"}, "reasoning_effort": "none"},
+            },
+            "none",
+            id="effort-in-extra-body-after-reasoning-object-with-other-effort",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning_effort": "low", "reasoning": {"effort": "none"}},
+            },
+            "none",
+            id="reasoning-object-with-effort-after-other-effort-in-extra-body",
+        ),
+        pytest.param(
+            _AZURE,
+            {
+                "reasoning_effort": "none",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "none"}, "reasoning_effort": "low"},
+            },
+            "low",
+            id="other-effort-in-extra-body-after-reasoning-object-with-effort",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_TOOL_SEARCH], "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-beside-tool-search",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "tools": [_TOOL_SEARCH], "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-beside-tool-search",
+        ),
+        pytest.param(
+            _AZURE_PINNED_TO_RESPONSES,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-pinned-to-responses",
+        ),
+        pytest.param(
+            _AZURE_PINNED_TO_RESPONSES,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-pinned-to-responses",
+        ),
+        pytest.param(
+            _AZURE_RESPONSES_PREFIX,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="other-effort-in-reasoning-object-with-responses-prefix",
+        ),
+        pytest.param(
+            _AZURE_RESPONSES_PREFIX,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "none"}}},
+            "none",
+            id="effort-in-reasoning-object-with-responses-prefix",
+        ),
+        pytest.param(
+            _FOUNDRY,
+            {"reasoning_effort": "xhigh", "reasoningSummary": "auto", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="foundry-other-effort-in-reasoning-object-beside-summary-alias",
+        ),
+        pytest.param(
+            _FOUNDRY,
+            {"reasoning_effort": "xhigh", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"effort": "xhigh"}}},
+            "xhigh",
+            id="foundry-effort-in-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _CHATGPT,
+            {"reasoning_effort": "minimal", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="chatgpt-other-effort-in-reasoning-object",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "extra_body": {"reasoning": {"effort": "none"}}},
+            None,
+            id="effort-in-reasoning-object-on-chat",
+        ),
+        pytest.param(
+            _AZURE,
+            {"reasoning_effort": "none", "reasoning": {"effort": "none"}},
+            None,
+            id="effort-in-top-level-reasoning-object-on-chat",
+        ),
+        pytest.param(
+            _OPENAI, {"reasoning_effort": "minimal", "reasoningSummary": "auto"}, None, id="openai-summary-alias"
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "reasoningSummary": "auto", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="openai-other-effort-in-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "reasoningSummary": "auto",
+                "extra_body": {"reasoning": {"effort": "minimal"}},
+            },
+            None,
+            id="openai-effort-in-reasoning-object-beside-summary-alias",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "reasoningSummary": "auto", "reasoning": {"effort": "low"}},
+            "low",
+            id="openai-other-effort-in-top-level-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "tools": [_FUNCTION_TOOL], "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="openai-other-effort-in-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "minimal"}},
+            },
+            None,
+            id="openai-effort-in-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "reasoningSummary": "auto",
+                "extra_body": {"reasoning": {"summary": "auto"}},
+            },
+            None,
+            id="openai-summary-only-reasoning-object-bridged",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning_effort": "minimal", "reasoning": {"effort": "low"}},
+            },
+            "low",
+            id="openai-reasoning-object-with-other-effort-after-effort-in-extra-body",
+        ),
+        pytest.param(
+            _OPENAI,
+            {
+                "reasoning_effort": "minimal",
+                "tools": [_FUNCTION_TOOL],
+                "extra_body": {"reasoning": {"effort": "low"}, "reasoning_effort": "minimal"},
+            },
+            "low",
+            id="openai-effort-in-extra-body-after-reasoning-object-with-other-effort",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "tools": [_FUNCTION_TOOL], "reasoning": {"effort": "low"}},
+            "low",
+            id="openai-other-effort-in-top-level-reasoning-object-beside-tool",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "extra_body": {"reasoning": {"effort": "low"}}},
+            "low",
+            id="openai-other-effort-in-reasoning-object-on-chat",
+        ),
+        pytest.param(
+            _OPENAI,
+            {"reasoning_effort": "minimal", "extra_body": {"reasoning": {"effort": "minimal"}}},
+            None,
+            id="openai-effort-in-reasoning-object-on-chat",
+        ),
+    ],
+)
+def test_reasoning_effort_drop_warning_fires_unless_the_provider_gets_the_dropped_effort(
+    deployment: RefusingDeployment,
+    request_params: dict[str, object],
+    expected_sent_effort: str | None,
+    azure_upstream_routes: AzureUpstreamRoutes,
+    caplog: pytest.LogCaptureFixture,
+):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        litellm.completion(
+            model=deployment.model,
+            messages=[{"role": "user", "content": "hello"}],
+            api_base=deployment.api_base,
+            api_key="fake-key",
+            api_version="2025-04-01-preview",
+            drop_params=True,
+            model_info=None if deployment.model_info is None else dict(deployment.model_info),
+            **request_params,
+        )
+
+    sent_effort: Final = azure_upstream_routes.sent_reasoning_effort()
+    drop_warnings: Final = [r for r in caplog.records if r.getMessage().startswith(_DROP_WARNING_PREFIXES)]
+    assert sent_effort == expected_sent_effort
+    assert len(drop_warnings) == (0 if sent_effort == deployment.refused_effort else 1)
+
+
+@pytest.mark.parametrize(
+    "request_params",
+    [
+        pytest.param(
+            {"provider_affinity_header": "x-session-affinity", "litellm_session_id": "a\nb"},
+            id="rejected-before-dispatch",
+        ),
+        pytest.param({}, id="rejected-by-the-provider"),
+    ],
+)
+def test_reasoning_effort_drop_warning_fires_once_when_the_request_fails(
+    request_params: dict[str, object],
+    azure_upstream_routes: AzureUpstreamRoutes,
+    caplog: pytest.LogCaptureFixture,
+):
+    azure_upstream_routes.chat.respond(400, json={"error": {"message": "refused", "type": "invalid_request_error"}})
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"), pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model=_UNLISTED_AZURE_GPT_5_MODEL,
+            messages=[{"role": "user", "content": "hello"}],
+            api_base=_AZURE_TEST_API_BASE,
+            api_key="fake-key",
+            api_version="2025-04-01-preview",
+            drop_params=True,
+            reasoning_effort="none",
+            **request_params,
+        )
+
+    assert len([r for r in caplog.records if "Dropping reasoning_effort" in r.getMessage()]) == 1
+
+
+@pytest.fixture
+def github_copilot_access_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    (tmp_path / "access-token").write_text("token")
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base", "refused_effort", "model_info"),
+    [
+        pytest.param("openai/gpt-5.6-litellm-unlisted", "https://api.openai.com/v1", "xhigh", None, id="openai"),
+        pytest.param(
+            "azure_ai/gpt-5.6-litellm-unlisted",
+            "https://example.services.ai.azure.com/openai/v1",
+            "xhigh",
+            None,
+            id="azure_ai",
+        ),
+        pytest.param(
+            "chatgpt/gpt-5.5",
+            "https://chatgpt.example.com/backend-api/codex",
+            "minimal",
+            {"reasoning_effort_levels": ["minimal", "low", "medium", "high"]},
+            id="chatgpt-declared-level",
+        ),
+        pytest.param(
+            "github_copilot/gpt-5.5",
+            "https://api.githubcopilot.com",
+            "minimal",
+            {"reasoning_effort_levels": ["minimal", "low", "medium", "high"]},
+            id="github-copilot-declared-level",
+        ),
+    ],
+)
+def test_reasoning_effort_drop_warning_stays_quiet_when_the_summary_alias_restores_the_effort(
+    model: str,
+    api_base: str,
+    refused_effort: str,
+    model_info: dict[str, object] | None,
+    azure_upstream_routes: AzureUpstreamRoutes,
+    github_copilot_access_token: None,
+    caplog: pytest.LogCaptureFixture,
+):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            api_base=api_base,
+            api_key="fake-key",
+            drop_params=True,
+            reasoning_effort=refused_effort,
+            reasoningSummary="auto",
+            model_info=model_info,
+        )
+
+    assert azure_upstream_routes.sent_reasoning_effort() == refused_effort
+    assert not [r for r in caplog.records if "Dropping reasoning_effort" in r.getMessage()]
+
+
+def test_a_request_param_named_like_the_drop_holder_still_reaches_the_provider(
+    azure_upstream_routes: AzureUpstreamRoutes,
+):
+    litellm.completion(
+        model=_UNLISTED_AZURE_GPT_5_MODEL,
+        messages=[{"role": "user", "content": "hello"}],
+        api_base=_AZURE_TEST_API_BASE,
+        api_key="fake-key",
+        api_version="2025-04-01-preview",
+        drop_params=True,
+        reasoning_drop_logger="sent by the caller",
+    )
+
+    sent_body: Final = json.loads(azure_upstream_routes.chat.calls[0].request.content)
+    assert sent_body["reasoning_drop_logger"] == "sent by the caller"
+
+
+def test_mock_response_keeps_the_reasoning_effort_drop_warning(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        litellm.completion(
+            model=_UNLISTED_AZURE_GPT_5_MODEL,
+            messages=[{"role": "user", "content": "hello"}],
+            api_base=_AZURE_TEST_API_BASE,
+            api_key="fake-key",
+            reasoning_effort="none",
+            drop_params=True,
+            mock_response="hi",
+        )
+
+    assert any("Dropping reasoning_effort='none'" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize(
@@ -2496,6 +4317,803 @@ def test_openai_responses_bridge_gives_a_reasoning_effort_dict_the_auto_summary_
     }
 
 
+_OPENAI_CHAT_ANSWER: Final = {
+    "id": "chatcmpl-test",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "chat-test",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+}
+_REFUSED_MODE_REASONING: Final = {"effort": "low", "mode": "pro"}
+_MODE_REFUSING_CHAT_MODELS: Final = ("gpt-6.1-standard-only", "o9")
+_NO_REASONING_CHAT_MODEL: Final = "chat-6-no-reasoning"
+
+
+@pytest.fixture
+def openai_chat_route(
+    restore_model_registry, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> respx.Route:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_minimal_reasoning_effort": False,
+                "reasoning_modes": ["standard"],
+                "reasoning_contexts": ["auto", "current_turn"],
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            }
+            for model in _MODE_REFUSING_CHAT_MODELS
+        }
+        | {
+            _NO_REASONING_CHAT_MODEL: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "supports_reasoning": False,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+            }
+        },
+        persist_across_reloads=False,
+    )
+    litellm.open_ai_chat_completion_models.update((*_MODE_REFUSING_CHAT_MODELS, _NO_REASONING_CHAT_MODEL))
+    return respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=_OPENAI_CHAT_ANSWER)
+
+
+@pytest.mark.parametrize("model", _MODE_REFUSING_CHAT_MODELS)
+@pytest.mark.parametrize(
+    "reasoning_effort, refused_field",
+    [
+        (_REFUSED_MODE_REASONING, "mode"),
+        ({"mode": "pro"}, "mode"),
+        ({"effort": "low", "context": "bogus"}, "context"),
+    ],
+    ids=["mode", "mode-with-no-effort", "context"],
+)
+def test_openai_chat_rejects_a_reasoning_field_the_model_refuses_without_drop_params(
+    model: str, reasoning_effort: dict[str, str], refused_field: str, openai_chat_route: respx.Route
+):
+    with pytest.raises(litellm.UnsupportedParamsError, match=rf"reasoning_effort\.{refused_field}") as raised:
+        litellm.completion(
+            model=f"openai/{model}",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=reasoning_effort,
+            api_key="fake-key",
+        )
+
+    assert raised.value.status_code == 400
+    assert openai_chat_route.called is False
+
+
+@pytest.mark.parametrize("model", _MODE_REFUSING_CHAT_MODELS)
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        {"reasoning_effort": _REFUSED_MODE_REASONING},
+        {"extra_body": {"reasoning": _REFUSED_MODE_REASONING}},
+        {"extra_body": {"reasoning_effort": _REFUSED_MODE_REASONING}},
+    ],
+    ids=["top-level", "extra-body-reasoning", "extra-body-reasoning-effort"],
+)
+def test_openai_chat_drops_a_refused_reasoning_mode_and_keeps_the_effort_under_drop_params(
+    model: str, reasoning: dict[str, dict[str, str]], openai_chat_route: respx.Route
+):
+    litellm.completion(
+        model=f"openai/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        drop_params=True,
+        api_key="fake-key",
+        **reasoning,
+    )
+
+    request_body: Final = json.loads(openai_chat_route.calls[0].request.content)
+    assert request_body["reasoning_effort"] == "low"
+    assert "reasoning" not in request_body
+
+
+@pytest.mark.parametrize("model", _MODE_REFUSING_CHAT_MODELS)
+@pytest.mark.parametrize("reasoning", ({"mode": "pro"}, {"context": "current_turn"}), ids=["refused", "accepted"])
+def test_openai_chat_sends_no_reasoning_effort_for_an_object_with_no_effort_under_drop_params(
+    model: str, reasoning: dict[str, str], openai_chat_route: respx.Route
+):
+    litellm.completion(
+        model=f"openai/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=reasoning,
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    assert "reasoning_effort" not in json.loads(openai_chat_route.calls[0].request.content)
+
+
+def test_openai_chat_does_not_restore_an_effort_the_model_refuses_under_drop_params(openai_chat_route: respx.Route):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort={"effort": "minimal", "mode": "standard"},
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    assert "reasoning_effort" not in json.loads(openai_chat_route.calls[0].request.content)
+
+
+_ACCEPTED_REASONING: Final = {"effort": "low", "mode": "standard", "context": "current_turn"}
+_SUMMARY_REASONING: Final = {"effort": "low", "summary": "detailed"}
+
+
+@pytest.mark.parametrize(
+    "model, reasoning_effort, drop_params, sent",
+    [
+        ("gpt-6.1-standard-only", _ACCEPTED_REASONING, False, "low"),
+        ("o9", {"effort": "low"}, False, "low"),
+        ("o9", {"effort": "low", "summary": None}, False, "low"),
+        ("o9", _ACCEPTED_REASONING, False, _ACCEPTED_REASONING),
+        ("o9", _SUMMARY_REASONING, False, _SUMMARY_REASONING),
+        ("o9", _ACCEPTED_REASONING, True, "low"),
+        ("o9", _SUMMARY_REASONING, True, "low"),
+    ],
+    ids=[
+        "gpt-5-family",
+        "effort-only",
+        "field-set-to-none",
+        "accepted-fields-without-drop-params",
+        "summary-without-drop-params",
+        "accepted-fields-under-drop-params",
+        "summary-under-drop-params",
+    ],
+)
+def test_openai_chat_sends_an_accepted_reasoning_object_as_its_effort_only_when_nothing_is_lost(
+    model: str,
+    reasoning_effort: dict[str, str | None],
+    drop_params: bool,
+    sent: str | dict[str, str],
+    openai_chat_route: respx.Route,
+):
+    litellm.completion(
+        model=f"openai/{model}",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=reasoning_effort,
+        drop_params=drop_params,
+        api_key="fake-key",
+    )
+
+    assert json.loads(openai_chat_route.calls[0].request.content)["reasoning_effort"] == sent
+
+
+def test_openai_chat_forwards_an_object_with_no_effort_as_sent_without_drop_params(openai_chat_route: respx.Route):
+    reasoning: Final = {"context": "current_turn"}
+
+    litellm.completion(
+        model="openai/o9",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=reasoning,
+        api_key="fake-key",
+    )
+
+    assert json.loads(openai_chat_route.calls[0].request.content)["reasoning_effort"] == reasoning
+
+
+def test_openai_chat_honors_a_reasoning_mode_the_deployment_declares(openai_chat_route: respx.Route):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_REFUSED_MODE_REASONING,
+        model_info={"reasoning_modes": ["standard", "pro"]},
+        api_key="fake-key",
+    )
+
+    assert json.loads(openai_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "additional_drop_params, expected_effort",
+    [(["reasoning_effort.mode"], "low"), (["reasoning_effort"], None)],
+    ids=["mode", "whole-object"],
+)
+def test_openai_chat_applies_additional_drop_params_to_a_reasoning_object(
+    drop_params: bool, additional_drop_params: list[str], expected_effort: str | None, openai_chat_route: respx.Route
+):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_REFUSED_MODE_REASONING,
+        additional_drop_params=additional_drop_params,
+        drop_params=drop_params,
+        api_key="fake-key",
+    )
+
+    assert json.loads(openai_chat_route.calls[0].request.content).get("reasoning_effort") == expected_effort
+
+
+@pytest.mark.parametrize("key", ["reasoning", "reasoning_effort"])
+def test_openai_chat_keeps_extra_body_reasoning_as_sent_without_drop_params(key: str, openai_chat_route: respx.Route):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={key: _REFUSED_MODE_REASONING},
+        api_key="fake-key",
+    )
+
+    assert json.loads(openai_chat_route.calls[0].request.content)[key] == _REFUSED_MODE_REASONING
+
+
+@pytest.mark.parametrize("key", ["reasoning", "reasoning_effort"])
+def test_openai_chat_lets_the_extra_body_effort_override_the_top_level_one_and_keeps_other_fields(
+    key: str, openai_chat_route: respx.Route
+):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="high",
+        extra_body={key: _REFUSED_MODE_REASONING, "vendor_field": 1},
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(openai_chat_route.calls[0].request.content)
+    assert "reasoning" not in request_body
+    assert request_body["vendor_field"] == 1
+    assert request_body["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("base_source", ["argument", "env", "sdk-client"])
+@pytest.mark.parametrize(
+    "drop_params, reasoning",
+    [
+        (True, {"extra_body": {"reasoning": _REFUSED_MODE_REASONING}}),
+        (True, {"extra_body": {"reasoning_effort": _REFUSED_MODE_REASONING}}),
+        (False, {"reasoning_effort": _REFUSED_MODE_REASONING}),
+    ],
+    ids=["extra-body-reasoning", "extra-body-reasoning-effort", "top-level-without-drop-params"],
+)
+def test_openai_chat_does_not_judge_reasoning_fields_for_a_compatible_backend(
+    base_source: str,
+    drop_params: bool,
+    reasoning: dict[str, dict[str, str]],
+    openai_chat_route: respx.Route,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    compatible_base: Final = "https://compatible.example/v1"
+    compatible_route: Final = respx_mock.post(f"{compatible_base}/chat/completions").respond(json=_OPENAI_CHAT_ANSWER)
+    if base_source == "env":
+        monkeypatch.setenv("OPENAI_BASE_URL", compatible_base)
+
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        drop_params=drop_params,
+        api_key="fake-key",
+        api_base=compatible_base if base_source == "argument" else None,
+        client=OpenAI(base_url=compatible_base, api_key="fake-key") if base_source == "sdk-client" else None,
+        **reasoning,
+    )
+
+    request_body: Final = json.loads(compatible_route.calls[0].request.content)
+    extra_body: Final = reasoning.get("extra_body", {})
+    assert {key: request_body[key] for key in extra_body} == extra_body
+
+
+_AZURE_CHAT_BASE: Final = "https://reasoning.openai.azure.com"
+_AZURE_MODE_REFUSING_DEPLOYMENTS: Final = (
+    pytest.param("gpt-6.1-standard-only", None, id="deployment-named-for-its-model"),
+    pytest.param("prod-reasoning", "gpt-6.1-standard-only", id="base-model"),
+    pytest.param("o_series/o9", None, id="o-series"),
+)
+
+
+@pytest.fixture
+def azure_chat_route(openai_chat_route: respx.Route, respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post(url__regex=rf"{_AZURE_CHAT_BASE}/openai/deployments/.*/chat/completions.*").respond(
+        json=_OPENAI_CHAT_ANSWER
+    )
+
+
+def _azure_chat(
+    deployment: str, base_model: str | None = None, **params: object
+) -> litellm.ModelResponse | litellm.CustomStreamWrapper:
+    return litellm.completion(
+        model=f"azure/{deployment}",
+        messages=[{"role": "user", "content": "hello"}],
+        api_base=_AZURE_CHAT_BASE,
+        api_version="2025-04-01-preview",
+        api_key="fake-key",
+        base_model=base_model,
+        **params,
+    )
+
+
+@pytest.mark.parametrize("deployment, base_model", _AZURE_MODE_REFUSING_DEPLOYMENTS)
+@pytest.mark.parametrize(
+    "reasoning_effort, refused_field",
+    [
+        (_REFUSED_MODE_REASONING, "mode"),
+        ({"mode": "pro"}, "mode"),
+        ({"effort": "low", "context": "bogus"}, "context"),
+    ],
+    ids=["mode", "mode-with-no-effort", "context"],
+)
+def test_azure_chat_rejects_a_reasoning_field_the_model_refuses_without_drop_params(
+    deployment: str,
+    base_model: str | None,
+    reasoning_effort: dict[str, str],
+    refused_field: str,
+    azure_chat_route: respx.Route,
+):
+    with pytest.raises(litellm.UnsupportedParamsError, match=rf"reasoning_effort\.{refused_field}") as raised:
+        _azure_chat(deployment, base_model, reasoning_effort=reasoning_effort)
+
+    assert raised.value.status_code == 400
+    assert azure_chat_route.called is False
+
+
+@pytest.mark.parametrize("deployment, base_model", _AZURE_MODE_REFUSING_DEPLOYMENTS)
+@pytest.mark.parametrize(
+    "reasoning_effort, sent_effort",
+    [(_REFUSED_MODE_REASONING, "low"), ({"mode": "pro"}, None)],
+    ids=["mode", "mode-with-no-effort"],
+)
+def test_azure_chat_drops_a_refused_reasoning_mode_and_keeps_the_effort_under_drop_params(
+    deployment: str,
+    base_model: str | None,
+    reasoning_effort: dict[str, str],
+    sent_effort: str | None,
+    azure_chat_route: respx.Route,
+):
+    _azure_chat(deployment, base_model, reasoning_effort=reasoning_effort, drop_params=True)
+
+    assert json.loads(azure_chat_route.calls[0].request.content).get("reasoning_effort") == sent_effort
+
+
+@pytest.mark.parametrize(
+    "deployment, model_info",
+    [
+        pytest.param("gpt5_series/prod-reasoning", None, id="no-catalog-row"),
+        pytest.param("gpt-6.1-standard-only", {"reasoning_modes": ["standard", "pro"]}, id="deployment-declares-pro"),
+    ],
+)
+def test_azure_chat_sends_the_effort_of_a_mode_no_row_refuses_without_drop_params(
+    deployment: str, model_info: dict[str, list[str]] | None, azure_chat_route: respx.Route
+):
+    _azure_chat(deployment, reasoning_effort=_REFUSED_MODE_REASONING, model_info=model_info)
+
+    assert json.loads(azure_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
+
+
+_FOUNDRY_HOST: Final = "https://reasoning.services.ai.azure.com"
+
+
+@pytest.fixture
+def foundry_chat_route(openai_chat_route: respx.Route, respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post(url__regex=rf"{_FOUNDRY_HOST}/.*chat/completions.*").respond(json=_OPENAI_CHAT_ANSWER)
+
+
+@pytest.mark.parametrize("model", _MODE_REFUSING_CHAT_MODELS)
+@pytest.mark.parametrize("api_path", ["/openai/v1", "/models"])
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_azure_ai_chat_on_a_foundry_host_follows_drop_params_for_a_refused_reasoning_mode(
+    model: str, api_path: str, drop_params: bool, foundry_chat_route: respx.Route
+):
+    def call() -> litellm.ModelResponse | litellm.CustomStreamWrapper:
+        return litellm.completion(
+            model=f"azure_ai/{model}",
+            messages=[{"role": "user", "content": "hello"}],
+            api_base=f"{_FOUNDRY_HOST}{api_path}",
+            api_key="fake-key",
+            reasoning_effort=_REFUSED_MODE_REASONING,
+            drop_params=drop_params,
+        )
+
+    if not drop_params:
+        with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning_effort\.mode"):
+            call()
+        assert foundry_chat_route.called is False
+        return
+    call()
+    assert json.loads(foundry_chat_route.calls[0].request.content)["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    "reasoning_effort, drop_params, sent",
+    [
+        (_SUMMARY_REASONING, False, _SUMMARY_REASONING),
+        (_SUMMARY_REASONING, True, "low"),
+        (_ACCEPTED_REASONING, True, "low"),
+    ],
+    ids=["summary-without-drop-params", "summary-under-drop-params", "accepted-fields-under-drop-params"],
+)
+def test_azure_o_series_chat_sends_a_reasoning_object_as_its_effort_only_under_drop_params(
+    reasoning_effort: dict[str, str],
+    drop_params: bool,
+    sent: str | dict[str, str],
+    azure_chat_route: respx.Route,
+):
+    _azure_chat("o_series/o9", reasoning_effort=reasoning_effort, drop_params=drop_params)
+
+    assert json.loads(azure_chat_route.calls[0].request.content)["reasoning_effort"] == sent
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    "model, route_kwargs, chat_url",
+    [
+        (
+            "openai/gpt-6.1-standard-only",
+            {"api_base": "https://compatible.example/v1"},
+            r"https://compatible\.example/v1/chat/completions",
+        ),
+        (
+            "azure/gpt-5.4",
+            {"api_base": "https://example.openai.azure.com", "api_version": "2025-04-01-preview"},
+            r"https://example\.openai\.azure\.com/openai/deployments/gpt-5\.4/chat/completions.*",
+        ),
+    ],
+    ids=["compatible-backend", "azure"],
+)
+def test_function_tools_with_extra_body_reasoning_stay_on_chat_off_the_openai_host(
+    drop_params: bool,
+    model: str,
+    route_kwargs: dict[str, str],
+    chat_url: str,
+    openai_chat_route: respx.Route,
+    respx_mock: respx.MockRouter,
+):
+    chat_route: Final = respx_mock.post(url__regex=chat_url).respond(json=_OPENAI_CHAT_ANSWER)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        extra_body={"reasoning": {"effort": "high"}},
+        drop_params=drop_params,
+        api_key="fake-key",
+        **route_kwargs,
+    )
+
+    assert json.loads(chat_route.calls[0].request.content)["reasoning"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_function_tools_with_extra_body_reasoning_stay_on_chat_behind_a_compatible_sdk_client(
+    drop_params: bool, openai_chat_route: respx.Route, respx_mock: respx.MockRouter
+):
+    compatible_base: Final = "https://compatible.example/v1"
+    chat_route: Final = respx_mock.post(f"{compatible_base}/chat/completions").respond(json=_OPENAI_CHAT_ANSWER)
+
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        extra_body={"reasoning": {"effort": "high"}},
+        drop_params=drop_params,
+        client=OpenAI(base_url=compatible_base, api_key="fake-key"),
+    )
+
+    assert json.loads(chat_route.calls[0].request.content)["reasoning"] == {"effort": "high"}
+
+
+def test_function_tools_send_an_extra_body_reasoning_summary_to_the_responses_api_over_a_top_level_none(
+    openai_chat_route: respx.Route, openai_responses_route: respx.Route
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        reasoning_effort="none",
+        extra_body={"reasoning": {"summary": "detailed"}},
+        api_key="fake-key",
+    )
+
+    assert openai_chat_route.called is False
+    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"]["summary"] == "detailed"
+
+
+def test_function_tools_with_a_top_level_effort_bridge_when_extra_body_carries_no_reasoning(
+    openai_chat_route: respx.Route, openai_responses_route: respx.Route
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        reasoning_effort="high",
+        extra_body={"prompt_cache_key": "session-1"},
+        api_key="fake-key",
+    )
+
+    assert openai_chat_route.called is False
+    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"]["effort"] == "high"
+
+
+def test_a_compatible_sdk_client_keeps_the_top_level_effort_for_the_function_tools_bridge(
+    openai_chat_route: respx.Route, respx_mock: respx.MockRouter
+):
+    compatible_base: Final = "https://compatible.example/v1"
+    chat_route: Final = respx_mock.post(f"{compatible_base}/chat/completions").respond(json=_OPENAI_CHAT_ANSWER)
+
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        reasoning_effort="none",
+        extra_body={"reasoning_effort": "high"},
+        client=OpenAI(base_url=compatible_base, api_key="fake-key"),
+    )
+
+    assert json.loads(chat_route.calls[0].request.content)["reasoning_effort"] == "high"
+
+
+_BRIDGED_OPENAI_ROUTES: Final = pytest.mark.parametrize(
+    "model, route_kwargs",
+    [
+        ("openai/responses/gpt-6.1-standard-only", {}),
+        (
+            "openai/gpt-6.1-standard-only",
+            {"tools": [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}]},
+        ),
+    ],
+    ids=["responses-prefix", "function-tools"],
+)
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        {"extra_body": {"reasoning": _REFUSED_MODE_REASONING}},
+        {"extra_body": {"reasoning_effort": _REFUSED_MODE_REASONING}},
+        {"reasoning": _REFUSED_MODE_REASONING},
+    ],
+    ids=["extra-body-reasoning", "extra-body-reasoning-effort", "sdk-merged-reasoning"],
+)
+@_BRIDGED_OPENAI_ROUTES
+def test_openai_responses_bridge_drops_a_refused_mode_from_extra_body_reasoning_under_drop_params(
+    reasoning: dict[str, dict[str, str]],
+    model: str,
+    route_kwargs: dict[str, list[dict[str, object]]],
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        **reasoning,
+        drop_params=True,
+        api_key="fake-key",
+        **route_kwargs,
+    )
+
+    assert openai_chat_route.called is False
+    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"] == {"effort": "low"}
+
+
+@pytest.mark.parametrize("top_level_effort", [None, "none"], ids=["no-top-level-effort", "top-level-effort-none"])
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_function_tools_send_an_extra_body_reasoning_object_to_the_responses_api_on_openai(
+    drop_params: bool,
+    top_level_effort: str | None,
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-5.4",
+        messages=[{"role": "user", "content": "hello"}],
+        tools=[{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}],
+        reasoning_effort=top_level_effort,
+        extra_body={"reasoning": {"effort": "high"}},
+        drop_params=drop_params,
+        api_key="fake-key",
+    )
+
+    assert openai_chat_route.called is False
+    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"]["effort"] == "high"
+
+
+@_BRIDGED_OPENAI_ROUTES
+def test_openai_responses_bridge_keeps_extra_body_reasoning_over_the_top_level_effort_under_drop_params(
+    model: str,
+    route_kwargs: dict[str, list[dict[str, object]]],
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="low",
+        extra_body={"reasoning": {"effort": "high", "summary": "detailed", "mode": "pro"}},
+        drop_params=True,
+        api_key="fake-key",
+        **route_kwargs,
+    )
+
+    assert openai_chat_route.called is False
+    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"] == {
+        "effort": "high",
+        "summary": "detailed",
+    }
+
+
+@_BRIDGED_OPENAI_ROUTES
+@pytest.mark.parametrize(
+    "additional_drop_params", [["reasoning_effort"], ["reasoning_effort.summary"]], ids=["effort", "effort-summary"]
+)
+def test_additional_drop_params_leave_an_extra_body_reasoning_object_as_sent(
+    model: str,
+    route_kwargs: dict[str, list[dict[str, object]]],
+    additional_drop_params: list[str],
+    openai_chat_route: respx.Route,
+    openai_responses_route: respx.Route,
+):
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={"reasoning": {"effort": "high", "summary": "detailed"}},
+        drop_params=True,
+        additional_drop_params=additional_drop_params,
+        api_key="fake-key",
+        **route_kwargs,
+    )
+
+    assert json.loads(openai_responses_route.calls[0].request.content)["reasoning"] == {
+        "effort": "high",
+        "summary": "detailed",
+    }
+
+
+def test_openai_chat_keeps_a_string_extra_body_reasoning_effort_over_an_extra_body_reasoning_object(
+    openai_chat_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={"reasoning_effort": "low", "reasoning": {"effort": "high"}},
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(openai_chat_route.calls[0].request.content)
+    assert request_body["reasoning_effort"] == "low"
+    assert "reasoning" not in request_body
+
+
+def test_openai_chat_sends_the_extra_body_reasoning_object_as_its_effort_next_to_a_top_level_reasoning_object(
+    openai_chat_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort={"effort": "high"},
+        extra_body={"reasoning": {"effort": "low"}},
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(openai_chat_route.calls[0].request.content)
+    assert request_body["reasoning_effort"] == "low"
+    assert "reasoning" not in request_body
+
+
+def test_openai_chat_reads_the_reasoning_effort_key_first_when_extra_body_carries_both_objects(
+    openai_chat_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={"reasoning": {"effort": "high"}, "reasoning_effort": _REFUSED_MODE_REASONING},
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(openai_chat_route.calls[0].request.content)
+    assert "reasoning" not in request_body
+    assert request_body["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("key", ["reasoning", "reasoning_effort"])
+@pytest.mark.parametrize(
+    "model, effort, model_info",
+    [
+        ("gpt-6.1-standard-only", "minimal", None),
+        ("gpt-6.1-standard-only", "xhigh", None),
+        ("gpt-6.1-standard-only", "low", None),
+        ("gpt-6.1-standard-only", "minimal", {"reasoning_effort_levels": ["minimal", "low"]}),
+        ("o9", "xhigh", None),
+        (_NO_REASONING_CHAT_MODEL, "low", None),
+    ],
+    ids=[
+        "level-the-row-disables",
+        "opt-in-level-the-row-omits",
+        "accepted-level",
+        "level-the-deployment-declares",
+        "opt-in-level-outside-the-gpt-5-family",
+        "model-that-takes-no-effort",
+    ],
+)
+def test_openai_chat_gives_an_extra_body_effort_the_answer_a_top_level_one_gets_under_drop_params(
+    key: str,
+    model: str,
+    effort: str,
+    model_info: dict[str, list[str]] | None,
+    openai_chat_route: respx.Route,
+):
+    for reasoning in ({"reasoning_effort": effort}, {"extra_body": {key: {"effort": effort, "mode": "pro"}}}):
+        litellm.completion(
+            model=f"openai/{model}",
+            messages=[{"role": "user", "content": "hello"}],
+            drop_params=True,
+            api_key="fake-key",
+            model_info=model_info,
+            **reasoning,
+        )
+
+    top_level_body, extra_body_body = (json.loads(call.request.content) for call in openai_chat_route.calls)
+    assert "reasoning" not in extra_body_body
+    assert extra_body_body.get("reasoning_effort") == top_level_body.get("reasoning_effort")
+
+
+def test_openai_chat_reads_the_reasoning_catalog_row_of_the_base_model(openai_chat_route: respx.Route):
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning_effort\.mode"):
+        litellm.completion(
+            model="openai/gpt-6.1-deployment-alias",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=_REFUSED_MODE_REASONING,
+            base_model="gpt-6.1-standard-only",
+            api_key="fake-key",
+        )
+
+    assert openai_chat_route.called is False
+
+
+def test_openai_chat_keeps_a_string_extra_body_reasoning_effort_and_other_fields_under_drop_params(
+    openai_chat_route: respx.Route,
+):
+    litellm.completion(
+        model="openai/gpt-6.1-standard-only",
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={"reasoning_effort": "low", "vendor_field": 1},
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(openai_chat_route.calls[0].request.content)
+    assert request_body["reasoning_effort"] == "low"
+    assert request_body["vendor_field"] == 1
+
+
+def test_openai_chat_leaves_extra_body_reasoning_as_sent_for_another_provider_under_drop_params(
+    openai_chat_route: respx.Route, respx_mock: respx.MockRouter
+):
+    other_provider_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        json={
+            "id": "msg_test",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-test",
+            "content": [{"type": "text", "text": "OK"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    litellm.completion(
+        model="anthropic/claude-test",
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={"reasoning": _REFUSED_MODE_REASONING},
+        max_tokens=16,
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    assert b'"mode": "pro"' in other_provider_route.calls[0].request.content
+
+
 _BRIDGED_RESPONSE_ANSWER: Final = json.dumps(
     {
         "id": "resp_slow",
@@ -2679,9 +5297,18 @@ def test_non_openai_responses_bridge_sends_the_whole_reasoning_effort_dict_with_
             {"effort": "low", "mode": "pro", "context": "all_turns"},
             {"effort": "low", "context": "all_turns"},
         ),
-        ("perplexity", {"effort": "low", "mode": "standard", "context": "every_turn"}, {"effort": "low", "mode": "standard"}),
+        (
+            "perplexity",
+            {"effort": "low", "mode": "standard", "context": "every_turn"},
+            {"effort": "low", "mode": "standard"},
+        ),
         ("xai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
         ("fireworks_ai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
+        (
+            "litellm_proxy",
+            {"effort": "low", "experimental": {"persistent": {"deadline": "24h"}}},
+            {"effort": "low", "experimental": {"persistent": {"deadline": "24h"}}},
+        ),
     ],
 )
 @pytest.mark.parametrize("summary", [{}, {"summary": "auto"}])
@@ -2771,6 +5398,370 @@ def test_responses_bridge_forwards_a_null_reasoning_field_instead_of_rejecting_i
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "mode": None}
 
 
+@pytest.mark.parametrize(
+    ("backend", "ignored"),
+    [
+        ("perplexity", {"mode": "pro"}),
+        ("perplexity", {"context": "every_turn"}),
+        ("xai", {"mode": "standard", "context": "all_turns"}),
+        ("fireworks_ai", {"context": "all_turns"}),
+        ("github_copilot", {"mode": "pro"}),
+    ],
+)
+def test_native_responses_rejects_reasoning_fields_the_backend_ignores_without_drop_params(
+    backend: str,
+    ignored: dict[str, str],
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=rf"reasoning\.{next(reversed(ignored))}") as raised:
+        litellm.responses(model=model, input="hello", reasoning={"effort": "low", **ignored}, **kwargs)
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+@pytest.mark.parametrize(
+    ("backend", "reasoning", "expected_reasoning"),
+    [
+        (
+            "perplexity",
+            {"effort": "low", "mode": "pro", "context": "all_turns"},
+            {"effort": "low", "context": "all_turns"},
+        ),
+        (
+            "perplexity",
+            {"effort": "low", "mode": "standard", "context": "every_turn"},
+            {"effort": "low", "mode": "standard"},
+        ),
+        ("xai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
+        (
+            "fireworks_ai",
+            {"effort": "low", "mode": "standard", "context": "all_turns"},
+            {"effort": "low", "mode": "standard"},
+        ),
+        (
+            "github_copilot",
+            {"effort": "low", "mode": "pro", "context": "all_turns"},
+            {"effort": "low", "context": "all_turns"},
+        ),
+        ("azure", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low", "context": "all_turns"}),
+        (
+            "openrouter",
+            {"effort": "low", "mode": "pro", "max_tokens": 64, "exclude": True},
+            {"effort": "low", "max_tokens": 64, "exclude": True},
+        ),
+    ],
+)
+def test_native_responses_drops_only_the_reasoning_fields_the_backend_refuses_under_drop_params(
+    backend: str,
+    reasoning: dict[str, object],
+    expected_reasoning: dict[str, object],
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    litellm.responses(
+        model=model, input="hello", reasoning={**reasoning, "summary": "auto"}, drop_params=True, **kwargs
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {**expected_reasoning, "summary": "auto"}
+
+
+@pytest.mark.parametrize("backend", ["perplexity", "xai"])
+def test_native_responses_omits_reasoning_when_drop_params_leaves_nothing_to_send(
+    backend: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    litellm.responses(model=model, input="hello", reasoning={"mode": "pro"}, drop_params=True, **kwargs)
+
+    assert "reasoning" not in json.loads(route.calls[0].request.content)
+
+
+@pytest.mark.parametrize(
+    ("backend", "reasoning"),
+    [
+        ("azure", {"effort": "low", "mode": "pro", "context": "all_turns"}),
+        ("openrouter", {"effort": "low", "mode": "pro", "max_tokens": 64}),
+        ("perplexity", {"effort": "low", "mode": "standard", "context": "all_turns"}),
+        ("github_copilot", {"effort": "low", "mode": "standard", "context": "all_turns"}),
+    ],
+)
+def test_native_responses_forwards_reasoning_unchanged_when_the_backend_answers_for_it_or_accepts_it(
+    backend: str,
+    reasoning: dict[str, object],
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge(backend)
+
+    litellm.responses(model=model, input="hello", reasoning=reasoning, **kwargs)
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == reasoning
+
+
+@pytest.mark.parametrize(
+    ("reasoning_param", "dropped"),
+    [
+        ("reasoning", "reasoning.mode"),
+        ("reasoning_effort", "reasoning.mode"),
+        ("reasoning_effort", "reasoning_effort.mode"),
+    ],
+)
+def test_native_responses_sends_the_rest_when_additional_drop_params_removes_the_refused_field(
+    reasoning_param: str,
+    dropped: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        **{reasoning_param: {"effort": "low", "mode": "pro"}},
+        additional_drop_params=[dropped],
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low"}
+
+
+@pytest.mark.parametrize(
+    ("additional_drop_params", "expected_reasoning"),
+    [(["reasoning.mode"], {"effort": "low"}), (["reasoning"], None)],
+    ids=["field", "object"],
+)
+@pytest.mark.parametrize(
+    "surface", ["responses-extra-body", "chat-top-level", "chat-extra-body", "chat-extra-body-reasoning-effort"]
+)
+def test_additional_drop_params_remove_a_reasoning_field_before_it_is_judged_wherever_reasoning_is_sent(
+    surface: str,
+    additional_drop_params: list[str],
+    expected_reasoning: dict[str, str] | None,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+    reasoning: Final = {"effort": "low", "mode": "pro"}
+
+    match surface:
+        case "responses-extra-body":
+            litellm.responses(
+                model=model,
+                input="hello",
+                extra_body={"reasoning": reasoning},
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+        case "chat-top-level":
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                reasoning=reasoning,
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+        case "chat-extra-body":
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                extra_body={"reasoning": reasoning},
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+        case _:
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                extra_body={"reasoning_effort": reasoning},
+                additional_drop_params=additional_drop_params,
+                **kwargs,
+            )
+
+    assert json.loads(route.calls[0].request.content).get("reasoning") == expected_reasoning
+
+
+@pytest.mark.parametrize(
+    ("additional_drop_params", "expected_reasoning"),
+    [(["reasoning_effort.mode"], {"effort": "low"}), (["reasoning_effort"], None)],
+    ids=["field", "object"],
+)
+def test_additional_drop_params_name_a_chat_extra_body_reasoning_effort_by_its_own_param(
+    additional_drop_params: list[str],
+    expected_reasoning: dict[str, str] | None,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={"reasoning_effort": {"effort": "low", "mode": "pro"}},
+        additional_drop_params=additional_drop_params,
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content).get("reasoning") == expected_reasoning
+
+
+def test_native_responses_extra_body_reasoning_is_rejected_when_the_backend_ignores_a_field_without_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning\.mode") as raised:
+        litellm.responses(
+            model=model, input="hello", extra_body={"reasoning": {"effort": "low", "mode": "pro"}}, **kwargs
+        )
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+def test_native_responses_extra_body_reasoning_drops_the_field_the_backend_ignores_under_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        extra_body={"reasoning": {"effort": "low", "mode": "pro", "context": "all_turns"}, "vendor_field": 1},
+        drop_params=True,
+        **kwargs,
+    )
+
+    request_body: Final = json.loads(route.calls[0].request.content)
+    assert request_body["reasoning"] == {"effort": "low", "context": "all_turns"}
+    assert request_body["vendor_field"] == 1
+
+
+def test_compact_responses_drops_the_reasoning_field_the_backend_ignores_under_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.compact_responses(
+        model=model, input="hello", reasoning={"effort": "low", "mode": "pro"}, drop_params=True, **kwargs
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low"}
+
+
+def test_compact_responses_rejects_the_reasoning_field_the_backend_ignores_without_drop_params(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning\.mode"):
+        litellm.compact_responses(model=model, input="hello", reasoning={"effort": "low", "mode": "pro"}, **kwargs)
+
+    assert route.called is False
+
+
+def test_native_responses_judges_only_the_extra_body_reasoning_that_replaces_the_top_level_one(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        reasoning={"effort": "low", "mode": "pro"},
+        extra_body={"reasoning": {"effort": "low"}},
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low"}
+
+
+def test_native_responses_sends_no_top_level_reasoning_when_drop_params_empties_the_extra_body_override(
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.responses(
+        model=model,
+        input="hello",
+        reasoning={"effort": "high"},
+        extra_body={"reasoning": {"mode": "pro"}},
+        drop_params=True,
+        **kwargs,
+    )
+
+    assert "reasoning" not in json.loads(route.calls[0].request.content)
+
+
+@pytest.mark.parametrize("base_source", ["argument", "env"])
+def test_native_openai_responses_judges_reasoning_fields_only_when_the_request_reaches_openai(
+    base_source: str,
+    openai_chat_route: respx.Route,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    openai_base: Final = "https://api.openai.com/v1"
+    compatible_base: Final = "https://compatible.example/v1"
+    routes: Final = {
+        base: respx_mock.post(f"{base}/responses").respond(
+            content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+        )
+        for base in (openai_base, compatible_base)
+    }
+    request: Final = {
+        "model": "openai/gpt-6.1-standard-only",
+        "input": "hello",
+        "reasoning": _REFUSED_MODE_REASONING,
+        "drop_params": True,
+        "api_key": "fake-key",
+    }
+
+    litellm.responses(**request)
+    if base_source == "env":
+        monkeypatch.setenv("OPENAI_BASE_URL", compatible_base)
+    litellm.responses(**request, api_base=compatible_base if base_source == "argument" else None)
+
+    assert json.loads(routes[openai_base].calls[0].request.content)["reasoning"] == {"effort": "low"}
+    assert json.loads(routes[compatible_base].calls[0].request.content)["reasoning"] == _REFUSED_MODE_REASONING
+
+
+@pytest.mark.parametrize("extra_body_key", ["reasoning", "reasoning_effort"])
+def test_chat_extra_body_reasoning_is_rejected_when_the_backend_ignores_a_field_without_drop_params(
+    extra_body_key: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"\.mode") as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hello"}],
+            extra_body={extra_body_key: {"effort": "low", "mode": "pro"}},
+            **kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert route.called is False
+
+
+@pytest.mark.parametrize("extra_body_key", ["reasoning", "reasoning_effort"])
+def test_chat_extra_body_reasoning_drops_the_field_the_backend_ignores_under_drop_params(
+    extra_body_key: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    model, kwargs, route = non_openai_responses_bridge("perplexity")
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hello"}],
+        extra_body={extra_body_key: {"effort": "low", "mode": "pro", "context": "all_turns"}},
+        drop_params=True,
+        **kwargs,
+    )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "context": "all_turns"}
+
+
 def test_chatgpt_bridge_keeps_a_reasoning_mode_its_catalog_row_declares_under_drop_params(
     non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
 ):
@@ -2848,7 +5839,9 @@ def test_azure_ai_bridge_judges_reasoning_fields_by_the_request_api_base_under_d
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", "context": "all_turns"}
 
 
-@pytest.mark.parametrize("model", ["azure/responses/custom-gpt-6x", "azure/responses/gpt-6-1-sol"])
+@pytest.mark.parametrize(
+    "model", ["azure/responses/custom-gpt-6x", "azure/responses/gpt-6-1-sol", "azure/responses/gpt-5-1-codex"]
+)
 @pytest.mark.parametrize("summary", [{}, {"summary": "auto"}])
 def test_azure_bridge_sends_only_effort_and_summary_to_an_unknown_gpt_series_deployment_under_drop_params(
     model: str,
@@ -2866,6 +5859,37 @@ def test_azure_bridge_sends_only_effort_and_summary_to_an_unknown_gpt_series_dep
     )
 
     assert json.loads(route.calls[0].request.content)["reasoning"] == {"effort": "low", **summary}
+
+
+@pytest.mark.parametrize(
+    "model", ["azure/responses/custom-gpt-6x", "azure/responses/gpt-6-1-sol", "azure/responses/gpt-5-1-codex"]
+)
+@pytest.mark.parametrize("surface", ["responses", "responses-extra-body", "chat-reasoning"])
+def test_native_responses_forward_reasoning_as_sent_to_an_azure_deployment_matching_no_known_model_under_drop_params(
+    model: str,
+    surface: str,
+    non_openai_responses_bridge: Callable[[str], tuple[str, Mapping[str, str], respx.Route]],
+):
+    _, kwargs, route = non_openai_responses_bridge("azure")
+    reasoning: Final = {"effort": "low", "mode": "pro", "context": "all_turns"}
+
+    match surface:
+        case "responses":
+            litellm.responses(model=model, input="hello", reasoning=reasoning, drop_params=True, **kwargs)
+        case "responses-extra-body":
+            litellm.responses(
+                model=model, input="hello", extra_body={"reasoning": reasoning}, drop_params=True, **kwargs
+            )
+        case _:
+            litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "hello"}],
+                reasoning=reasoning,
+                drop_params=True,
+                **kwargs,
+            )
+
+    assert json.loads(route.calls[0].request.content)["reasoning"] == reasoning
 
 
 @pytest.mark.parametrize(
@@ -3007,6 +6031,26 @@ def test_responses_bridge_fake_stream_is_bounded_by_the_request_timeout_not_the_
     )
 
     assert "".join(chunk.choices[0].delta.content or "" for chunk in response) == "hi"
+
+
+def test_maritalk_stream_sends_the_stream_timeout_to_the_upstream_request(respx_mock: respx.MockRouter) -> None:
+    chunk: Final = {"id": "chatcmpl-maritalk", "choices": [{"index": 0, "delta": {"content": "oi"}}]}
+    route: Final = respx_mock.post("https://maritalk.example/api/chat/completions").respond(
+        200, content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
+    )
+
+    response: Final = litellm.completion(
+        model="maritalk/sabia-3",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        stream_timeout=8.0,
+        timeout=600.0,
+        api_key="fake-key",
+        api_base="https://maritalk.example/api",
+    )
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in response) == "oi"
+    assert route.calls[0].request.extensions["timeout"]["read"] == 8.0
 
 
 _FOUNDRY_RESPONSES_FUNCTION_CALL_BODY: Final = {
@@ -3365,9 +6409,7 @@ def test_parallel_function_call_stream_reassembles_each_arguments_payload():
             created=1751934860,
             model="gpt-4.1-mini",
             object="chat.completion.chunk",
-            choices=[
-                StreamingChoices(index=0, delta=Delta(tool_calls=tool_calls), finish_reason=finish_reason)
-            ],
+            choices=[StreamingChoices(index=0, delta=Delta(tool_calls=tool_calls), finish_reason=finish_reason)],
         )
 
     chunks: Final = [
@@ -3498,9 +6540,7 @@ def test_parallel_function_call_stream_over_responses_bridge_ignores_events_it_d
         },
     )
     route: Final = respx.post("https://api.openai.com/v1/responses").mock(
-        return_value=httpx.Response(
-            200, headers={"content-type": "text/event-stream"}, content=_responses_sse(events)
-        )
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_responses_sse(events))
     )
 
     response: Final = litellm.completion(
@@ -4085,8 +7125,6 @@ def test_stream_chunk_builder_thinking_blocks():
     assert response.choices[0].message.thinking_blocks is not None
 
 
-import traceback
-
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
 user_message = "Write a short poem about the sky"
@@ -4114,9 +7152,7 @@ async def test_retrying() -> None:
         )
 
 
-def test_anthropic_disable_url_suffix_env_var(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
+def test_anthropic_disable_url_suffix_env_var(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
     monkeypatch.setenv("ANTHROPIC_API_BASE", "https://api.example.com")
     default_route: Final = respx_mock.post("https://api.example.com/v1/messages").mock(
         return_value=httpx.Response(
@@ -4361,6 +7397,66 @@ async def test_mock_completion_prices_azure_ai_router_deployment_with_custom_pri
     assert response._hidden_params["custom_llm_provider"] == "azure_ai"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ("flex", "priority"))
+@pytest.mark.parametrize("priced_in", ("litellm_params", "model_info"))
+async def test_a_tier_price_on_the_deployment_bills_a_call_whose_logging_object_predates_routing(
+    tier: str, priced_in: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog_rate: Final = 1e-06
+    tier_rate: Final = 0.0005
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "acme-tiered",
+        {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": catalog_rate,
+            "output_cost_per_token": catalog_rate,
+            f"input_cost_per_token_{tier}": catalog_rate,
+            f"output_cost_per_token_{tier}": catalog_rate,
+        },
+    )
+    price: Final = {f"input_cost_per_token_{tier}": tier_rate}
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "tiered",
+                "litellm_params": {
+                    "model": "openai/acme-tiered",
+                    "api_key": "fake-key",
+                    **(price if priced_in == "litellm_params" else {}),
+                },
+                "model_info": {"id": f"tiered-{tier}-{priced_in}", **(price if priced_in == "model_info" else {})},
+            }
+        ]
+    )
+    answer: Final = {**_openai_chat_answer().json(), "model": "acme-tiered", "service_tier": tier}
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="tiered",
+        messages=[{"role": "user", "content": "hi"}],
+        service_tier=tier,
+        litellm_call_id=f"call-{tier}-{priced_in}",
+    )
+
+    response: Final = await router.acompletion(
+        **request,
+        litellm_logging_obj=logging_obj,
+        client=AsyncOpenAI(
+            api_key="fake-key",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=answer))),
+        ),
+    )
+
+    usage: Final = response.usage
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        usage.prompt_tokens * tier_rate + usage.completion_tokens * catalog_rate
+    )
+
+
 @pytest.mark.parametrize(
     ("model", "expected_provider"),
     (("anthropic/claude-sonnet-5", "anthropic"), ("no-such-provider-model", None)),
@@ -4376,31 +7472,6 @@ def test_mock_completion_infers_provider_when_called_directly_without_one(model:
     assert response._hidden_params.get("custom_llm_provider") == expected_provider
 
 
-def test_mock_request():
-    try:
-        model = "gpt-3.5-turbo"
-        messages = [{"role": "user", "content": "Hey, I'm a mock request"}]
-        response = litellm.mock_completion(model=model, messages=messages, stream=False)
-        print(response)
-        print(type(response))
-    except Exception:
-        traceback.print_exc()
-
-
-def test_streaming_mock_request():
-    try:
-        model = "gpt-3.5-turbo"
-        messages = [{"role": "user", "content": "Hey, I'm a mock request"}]
-        response = litellm.mock_completion(model=model, messages=messages, stream=True)
-        complete_response = ""
-        for chunk in response:
-            complete_response += chunk["choices"][0]["delta"]["content"] or ""
-        if complete_response == "":
-            raise Exception("Empty response received")
-    except Exception:
-        traceback.print_exc()
-
-
 @pytest.mark.asyncio()
 async def test_async_mock_streaming_request():
     generator = await litellm.acompletion(
@@ -4414,38 +7485,114 @@ async def test_async_mock_streaming_request():
         print(chunk)
         complete_response += chunk["choices"][0]["delta"]["content"] or ""
 
-    assert (
-        complete_response == "LiteLLM is awesome"
-    ), f"Unexpected response got {complete_response}"
+    assert complete_response == "LiteLLM is awesome", f"Unexpected response got {complete_response}"
+
+
+_MOCK_TOOL_CALLS: Final = (
+    {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "SF"}'}},
+    {"id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": '{"tz": "UTC"}'}},
+)
+_EXPECTED_MOCK_TOOL_CALLS: Final = [
+    ("call_a", "get_weather", '{"city": "SF"}'),
+    ("call_b", "get_time", '{"tz": "UTC"}'),
+]
+
+
+def _tool_call_fields(tool_calls: Sequence[ChatCompletionMessageToolCall] | None) -> list[tuple[str, str, str]]:
+    return [(call.id, call.function.name, call.function.arguments) for call in tool_calls or []]
+
+
+def _rebuilt_choices(chunks: list[ModelResponseStream]) -> list[tuple[str, list[tuple[str, str, str]]]]:
+    return [
+        (choice.message.content, _tool_call_fields(choice.message.tool_calls))
+        for choice in litellm.stream_chunk_builder(chunks).choices
+    ]
+
+
+@pytest.mark.parametrize(("n", "mock_response"), [(None, "checking"), (2, "checking"), (None, ""), (2, "")])
+def test_mock_tool_calls_reach_the_stream_like_the_non_streaming_response(n: int | None, mock_response: str) -> None:
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "mock_response": mock_response,
+        "mock_tool_calls": list(_MOCK_TOOL_CALLS),
+        "n": n,
+    }
+    non_streaming: Final = [
+        (choice.message.content, _tool_call_fields(choice.message.tool_calls))
+        for choice in litellm.completion(**kwargs).choices
+    ]
+
+    assert non_streaming[0] == (mock_response, _EXPECTED_MOCK_TOOL_CALLS)
+    assert _rebuilt_choices(list(litellm.completion(**kwargs, stream=True))) == non_streaming
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_malformed_mock_tool_calls_are_rejected_before_any_chunk_is_sent(stream: bool) -> None:
+    with pytest.raises(litellm.APIConnectionError):
+        litellm.completion(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="checking",
+            mock_tool_calls=[{"id": "call_a", "type": "function"}],
+            stream=stream,
+        )
+
+
+def test_mock_tool_calls_without_an_id_reach_the_stream_with_a_generated_id() -> None:
+    chunks: Final = list(
+        litellm.completion(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="checking",
+            mock_tool_calls=[{"function": {"name": "get_weather", "arguments": "{}"}}],
+            stream=True,
+        )
+    )
+
+    ((content, tool_calls),) = _rebuilt_choices(chunks)
+    assert content == "checking"
+    assert [(bool(call_id), name, arguments) for call_id, name, arguments in tool_calls] == [
+        (True, "get_weather", "{}")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mock_tool_calls_reach_the_async_stream() -> None:
+    stream: Final = await litellm.acompletion(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="checking",
+        mock_tool_calls=list(_MOCK_TOOL_CALLS),
+        stream=True,
+    )
+
+    assert _rebuilt_choices([chunk async for chunk in stream]) == [("checking", _EXPECTED_MOCK_TOOL_CALLS)]
 
 
 def test_mock_request_n_greater_than_1():
-    try:
-        model = "gpt-3.5-turbo"
-        messages = [{"role": "user", "content": "Hey, I'm a mock request"}]
-        response = litellm.mock_completion(model=model, messages=messages, n=5)
-        print("response: ", response)
+    response: Final = litellm.mock_completion(
+        model="gpt-3.5-turbo", messages=[{"role": "user", "content": "Hey, I'm a mock request"}], n=5
+    )
 
-        assert len(response.choices) == 5
-        for choice in response.choices:
-            assert choice.message.content == "This is a mock request"
-
-    except Exception:
-        traceback.print_exc()
+    assert [choice.message.content for choice in response.choices] == ["This is a mock request"] * 5
 
 
 @pytest.mark.asyncio()
 async def test_async_mock_streaming_request_n_greater_than_1():
-    generator = await litellm.acompletion(
+    generator: Final = await litellm.acompletion(
         messages=[{"role": "user", "content": "Why is LiteLLM amazing?"}],
         mock_response="LiteLLM is awesome",
         stream=True,
         model="gpt-3.5-turbo",
         n=5,
     )
-    complete_response = ""
-    async for chunk in generator:
-        print(chunk)
+    chunks: Final = [chunk async for chunk in generator]
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
+
+    assert [
+        "".join(choice.delta.content or "" for choice in choices if choice.index == index) for index in range(5)
+    ] == ["LiteLLM is awesome"] * 5
 
 
 _ADMISSION_INPUT_TOKENS: Final = 51234
@@ -4670,6 +7817,18 @@ async def test_mock_acompletion_stream_reports_zero_admission_input_tokens_witho
     assert len(usage_chunks) == 1
     assert _usage_triple(usage_chunks[0]) == (0, usage_chunks[0].completion_tokens, usage_chunks[0].completion_tokens)
     assert _prompt_token_counter_calls(token_counter) == []
+
+
+@pytest.mark.parametrize("prompt", [{"not": "a prompt"}, 7, [], [{"not": "a prompt"}]])
+def test_text_completion_prompt_of_the_wrong_type_is_a_400_naming_prompt(prompt: object):
+    with pytest.raises(litellm.MalformedRequestFieldError, match="'prompt'") as exc_info:
+        litellm.text_completion(
+            model="hosted_vllm/Qwen/Qwen3-0.6B", prompt=prompt, api_base="http://127.0.0.1:9", mock_response="ok"
+        )
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.param == "prompt"
+    assert exc_info.value.model == "hosted_vllm/Qwen/Qwen3-0.6B"
+    assert exc_info.value.llm_provider == "hosted_vllm"
 
 
 def test_mock_text_completion_stream_and_non_stream_report_the_same_zero_admission_usage():
@@ -5030,7 +8189,10 @@ async def test_acompletion_forwards_store_and_prompt_cache_key_to_openai():
         assert request_body["prompt_cache_key"] == "test-cache-key"
 
 
-_TOOL: Final[Mapping[str, object]] = {"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}
+_TOOL: Final[Mapping[str, object]] = {
+    "type": "function",
+    "function": {"name": "f", "parameters": {"type": "object", "properties": {}}},
+}
 
 # Client settings ride in OPENAI_CHAT_COMPLETION_PARAMS but configure the HTTP client, never the body.
 _OPENAI_CLIENT_SETTINGS: Final = frozenset(
@@ -5090,7 +8252,9 @@ _OPENAI_BODY_PARAM_CASES: Final[Mapping[str, tuple[str, Mapping[str, object]]]] 
 
 
 def test_every_openai_body_param_has_a_forwarding_case():
-    body_params: Final = frozenset(litellm.OPENAI_CHAT_COMPLETION_PARAMS) - _OPENAI_CLIENT_SETTINGS - _NOT_OPENAI_BODY_PARAMS
+    body_params: Final = (
+        frozenset(litellm.OPENAI_CHAT_COMPLETION_PARAMS) - _OPENAI_CLIENT_SETTINGS - _NOT_OPENAI_BODY_PARAMS
+    )
     assert frozenset(_OPENAI_BODY_PARAM_CASES) == body_params, (
         "a param added to OPENAI_CHAT_COMPLETION_PARAMS needs a case in _OPENAI_BODY_PARAM_CASES proving "
         "completion() sends it to OpenAI; prompt_cache_retention (LIT-9758) and store/prompt_cache_key "
@@ -5509,21 +8673,14 @@ def _priced_at(prompt_tokens, completion_tokens):
 @pytest.fixture
 def local_cost_map(monkeypatch):
     """The prices these tests assert are the checked-in ones. Setting the environment
-    variable alone does not reload the map, so pin the map itself.
-
-    Prices are read through two separate lru_caches, so pinning ``model_cost`` is not
-    enough on its own: an entry warmed against the network-fetched map keeps its old
-    prices and billing reads those while the assertions read the pinned map.
-    ``_invalidate_model_cost_lowercase_map`` clears both caches, where
-    ``get_model_info.cache_clear`` reaches only one. Invalidate on the way in and out
-    so entries never leak across tests in either direction."""
-    from litellm.utils import _invalidate_model_cost_lowercase_map
+    variable alone does not reload the map, so pin the map itself."""
+    from litellm.litellm_core_utils.model_cost_table import publish
 
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
-    _invalidate_model_cost_lowercase_map()
+    publish(litellm.model_cost)
     yield
-    _invalidate_model_cost_lowercase_map()
+    publish(litellm.model_cost)
 
 
 def test_a_streamed_response_bills_the_usage_the_provider_reported(local_cost_map):
@@ -6144,6 +9301,355 @@ def test_speech_mistral_routes_to_configured_api_base(respx_mock: respx.MockRout
     assert response.content == audio_bytes
 
 
+TTS_AUDIO: Final = b"ID3\x04\x00\x00\x00fake-mp3-payload"
+
+
+def _clear_global_tts_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    for attribute in ("api_key", "openai_key", "azure_key", "api_base"):
+        monkeypatch.setattr(litellm, attribute, None)
+
+
+def _set_or_clear_env(monkeypatch: pytest.MonkeyPatch, values: dict[str, str | None]) -> None:
+    for name, value in values.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize(
+    ("provider_key", "openai_key", "sent_authorization"),
+    [
+        ("hosted-vllm-scoped-key", None, "Bearer hosted-vllm-scoped-key"),
+        ("hosted-vllm-scoped-key", "generic-openai-key", "Bearer hosted-vllm-scoped-key"),
+        (None, "generic-openai-key", "Bearer fake-api-key"),
+        (None, None, "Bearer fake-api-key"),
+    ],
+    ids=[
+        "provider-key-alone",
+        "provider-key-beats-generic",
+        "placeholder-not-the-openai-key",
+        "placeholder-when-unset",
+    ],
+)
+def test_speech_openai_compatible_sends_the_provider_scoped_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_key: str | None,
+    openai_key: str | None,
+    sent_authorization: str,
+):
+    _clear_global_tts_keys(monkeypatch)
+    _set_or_clear_env(monkeypatch, {"HOSTED_VLLM_API_KEY": provider_key, "OPENAI_API_KEY": openai_key})
+    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    response: Final = litellm.speech(
+        model="hosted_vllm/tts-1", input="which key goes out", voice="alloy", api_base="https://vllm.internal/v1"
+    )
+
+    assert response.content == TTS_AUDIO
+    assert route.call_count == 1
+    assert route.calls.last.request.headers["authorization"] == sent_authorization
+
+
+@pytest.mark.parametrize(
+    ("env", "global_api_key", "global_openai_key", "sent_authorization"),
+    [
+        ({"ARK_API_KEY": "ark-value"}, None, None, "Bearer ark-value"),
+        ({"ARK_API_KEY": "ark-value", "OPENAI_API_KEY": "openai-env-value"}, None, None, "Bearer ark-value"),
+        ({"ARK_API_KEY": "ark-value", "VOLCENGINE_API_KEY": "volcengine-value"}, None, None, "Bearer volcengine-value"),
+        ({"ARK_API_KEY": "ark-value"}, "global-value", None, "Bearer global-value"),
+        ({"ARK_API_KEY": "ark-value"}, None, "global-openai-value", "Bearer ark-value"),
+    ],
+    ids=[
+        "ark-key-alone",
+        "ark-key-beats-openai-env-key",
+        "volcengine-key-beats-ark-key",
+        "global-api-key-beats-ark-key",
+        "ark-key-beats-global-openai-key",
+    ],
+)
+def test_volcengine_chat_sends_the_ark_key_validate_environment_accepts(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    global_api_key: str | None,
+    global_openai_key: str | None,
+    sent_authorization: str,
+):
+    _set_or_clear_env(monkeypatch, {"VOLCENGINE_API_KEY": None, "ARK_API_KEY": None, "OPENAI_API_KEY": None} | env)
+    monkeypatch.setattr(litellm, "api_key", global_api_key)
+    monkeypatch.setattr(litellm, "openai_key", global_openai_key)
+    model: Final = "volcengine/doubao-seed-1-6-250615"
+    route: Final = respx_mock.post("https://ark.internal/api/v3/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-ark",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "doubao-seed-1-6-250615",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "pong"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=model, messages=[{"role": "user", "content": "ping"}], api_base="https://ark.internal/api/v3"
+    )
+
+    assert litellm.validate_environment(model=model)["keys_in_environment"] is True
+    assert response.choices[0].message.content == "pong"
+    assert route.calls.last.request.headers["authorization"] == sent_authorization
+
+
+@pytest.mark.parametrize(
+    ("generic_azure_key", "sent_api_key"),
+    [(None, "azure-ai-scoped-key"), ("generic-azure-key", "azure-ai-scoped-key")],
+    ids=["provider-key-alone", "provider-key-beats-generic"],
+)
+def test_speech_azure_sends_the_provider_scoped_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, generic_azure_key: str | None, sent_api_key: str
+):
+    _clear_global_tts_keys(monkeypatch)
+    _set_or_clear_env(
+        monkeypatch,
+        {"AZURE_AI_API_KEY": "azure-ai-scoped-key", "AZURE_OPENAI_API_KEY": None, "AZURE_API_KEY": generic_azure_key},
+    )
+    route: Final = respx_mock.post(
+        url__regex=r"https://foundry\.internal/openai/deployments/tts-1/audio/speech\?api-version=.+"
+    ).mock(return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"}))
+
+    response: Final = litellm.speech(
+        model="azure_ai/tts-1",
+        input="which key goes out",
+        voice="alloy",
+        api_base="https://foundry.internal",
+        api_version="2024-05-01-preview",
+    )
+
+    assert response.content == TTS_AUDIO
+    assert route.call_count == 1
+    assert route.calls.last.request.headers["api-key"] == sent_api_key
+
+
+@pytest.mark.parametrize(
+    ("model", "provider_env", "module_key", "header", "sent_key"),
+    [
+        ("hosted_vllm/tts-1", "HOSTED_VLLM_API_KEY", "api_key", "authorization", "Bearer provider-scoped-key"),
+        ("hosted_vllm/tts-1", "HOSTED_VLLM_API_KEY", "openai_key", "authorization", "Bearer provider-scoped-key"),
+        ("azure_ai/tts-1", "AZURE_AI_API_KEY", "api_key", "api-key", "provider-scoped-key"),
+        ("azure_ai/tts-1", "AZURE_AI_API_KEY", "azure_key", "api-key", "provider-scoped-key"),
+    ],
+    ids=[
+        "openai-compatible-over-api_key",
+        "openai-compatible-over-openai_key",
+        "azure-over-api_key",
+        "azure-over-azure_key",
+    ],
+)
+def test_speech_provider_scoped_key_beats_module_level_keys(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    provider_env: str,
+    module_key: str,
+    header: str,
+    sent_key: str,
+):
+    _clear_global_tts_keys(monkeypatch)
+    _set_or_clear_env(
+        monkeypatch,
+        {
+            provider_env: "provider-scoped-key",
+            "OPENAI_API_KEY": None,
+            "AZURE_OPENAI_API_KEY": None,
+            "AZURE_API_KEY": None,
+        },
+    )
+    monkeypatch.setattr(litellm, module_key, "module-level-key")
+    route: Final = respx_mock.post(url__regex=r"https://tts\.internal/.*audio/speech.*").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    litellm.speech(
+        model=model,
+        input="which key goes out",
+        voice="alloy",
+        api_base="https://tts.internal/v1" if model.startswith("hosted_vllm/") else "https://tts.internal",
+        api_version="2024-05-01-preview",
+    )
+
+    assert route.calls.last.request.headers[header] == sent_key
+
+
+def test_speech_azure_ai_keeps_the_deployments_entra_token_over_the_provider_scoped_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_global_tts_keys(monkeypatch)
+    _set_or_clear_env(
+        monkeypatch,
+        {"AZURE_AI_API_KEY": "key-for-another-resource", "AZURE_OPENAI_API_KEY": None, "AZURE_API_KEY": None},
+    )
+    route: Final = respx_mock.post(url__regex=r"https://foundry\.internal/openai/v1/audio/speech.*").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    litellm.speech(
+        model="azure_ai/tts-1",
+        input="which key goes out",
+        voice="alloy",
+        api_base="https://foundry.internal",
+        api_version="preview",
+        azure_ad_token="deployment-entra-token",
+    )
+
+    sent_headers: Final = route.calls.last.request.headers
+    assert sent_headers["authorization"] == "Bearer deployment-entra-token"
+    assert "key-for-another-resource" not in sent_headers.get("api-key", "")
+
+
+@pytest.mark.parametrize(
+    ("entra_env", "deployment_params", "token_refresh"),
+    [
+        ({"AZURE_TENANT_ID": "t", "AZURE_CLIENT_ID": "c", "AZURE_CLIENT_SECRET": "s"}, {}, False),
+        ({"AZURE_CLIENT_SECRET": "s"}, {"tenant_id": "t", "client_id": "c"}, False),
+        ({}, {}, True),
+    ],
+    ids=["service-principal-in-env", "ids-in-config-secret-in-env", "token-refresh"],
+)
+def test_speech_azure_ai_entra_id_setups_keep_the_key_chain_they_had_before_the_provider_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    entra_env: dict[str, str],
+    deployment_params: dict[str, str],
+    token_refresh: bool,
+):
+    _clear_global_tts_keys(monkeypatch)
+    monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", token_refresh)
+    _set_or_clear_env(
+        monkeypatch,
+        {
+            "AZURE_TENANT_ID": None,
+            "AZURE_CLIENT_ID": None,
+            "AZURE_CLIENT_SECRET": None,
+            "AZURE_OPENAI_API_KEY": None,
+            "AZURE_AI_API_KEY": "key-for-another-resource",
+            "AZURE_API_KEY": "generic-azure-key",
+            **entra_env,
+        },
+    )
+    route: Final = respx_mock.post(url__regex=r"https://foundry\.internal/openai/v1/audio/speech.*").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    litellm.speech(
+        model="azure_ai/tts-1",
+        input="which key goes out",
+        voice="alloy",
+        api_base="https://foundry.internal",
+        api_version="preview",
+        **deployment_params,
+    )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer generic-azure-key"
+
+
+@pytest.mark.parametrize(
+    ("unsent_env", "request_params"),
+    [
+        ({"AZURE_AD_TOKEN": "token-tts-never-sends"}, {}),
+        ({}, {"extra_body": {"azure_ad_token": "token-tts-never-sends"}}),
+        ({}, {"extra_body": ["not", "an", "object"]}),
+    ],
+    ids=["ad-token-in-env", "ad-token-in-extra-body", "non-object-extra-body"],
+)
+def test_speech_azure_ai_sends_the_provider_scoped_key_next_to_an_ad_token_tts_never_sends(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    unsent_env: dict[str, str],
+    request_params: Mapping[str, object],
+):
+    _clear_global_tts_keys(monkeypatch)
+    _set_or_clear_env(
+        monkeypatch,
+        {
+            "AZURE_AD_TOKEN": None,
+            "AZURE_OPENAI_API_KEY": None,
+            "AZURE_API_KEY": None,
+            "AZURE_AI_API_KEY": "azure-ai-scoped-key",
+            **unsent_env,
+        },
+    )
+    route: Final = respx_mock.post(
+        url__regex=r"https://foundry\.internal/openai/deployments/tts-1/audio/speech\?api-version=.+"
+    ).mock(return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"}))
+
+    response: Final = litellm.speech(
+        model="azure_ai/tts-1",
+        input="which key goes out",
+        voice="alloy",
+        api_base="https://foundry.internal",
+        api_version="2024-05-01-preview",
+        **request_params,
+    )
+
+    assert response.content == TTS_AUDIO
+    assert route.calls.last.request.headers["api-key"] == "azure-ai-scoped-key"
+
+
+def test_speech_docker_model_runner_sends_its_placeholder_and_not_the_openai_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_global_tts_keys(monkeypatch)
+    _set_or_clear_env(monkeypatch, {"DOCKER_MODEL_RUNNER_API_KEY": None, "OPENAI_API_KEY": "generic-openai-key"})
+    route: Final = respx_mock.post("https://dmr.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    litellm.speech(
+        model="docker_model_runner/tts-1", input="which key goes out", voice="alloy", api_base="https://dmr.internal/v1"
+    )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer dummy-key"
+
+
+def test_speech_keeps_an_explicitly_passed_api_key_over_the_provider_scoped_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_global_tts_keys(monkeypatch)
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "hosted-vllm-scoped-key")
+    route: Final = respx_mock.post("https://vllm.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"})
+    )
+
+    litellm.speech(
+        model="hosted_vllm/tts-1",
+        input="which key goes out",
+        voice="alloy",
+        api_base="https://vllm.internal/v1",
+        api_key="caller-supplied-key",
+    )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer caller-supplied-key"
+
+
+def test_speech_keyless_json_configured_provider_sends_no_openai_key(monkeypatch: pytest.MonkeyPatch):
+    _clear_global_tts_keys(monkeypatch)
+    _set_or_clear_env(monkeypatch, {"PARASAIL_API_KEY": None, "OPENAI_API_KEY": "openai-env-canary"})
+    monkeypatch.setattr(litellm, "openai_key", "openai-module-canary")
+
+    with respx.mock(assert_all_called=False) as upstream:
+        route: Final = upstream.route().respond(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"})
+        with pytest.raises(litellm.AuthenticationError, match="PARASAIL_API_KEY"):
+            litellm.speech(model="parasail/tts-1", input="which key goes out", voice="alloy")
+
+    assert route.call_count == 0
+
+
 FOUNDRY_HOST: Final = "https://my-project.services.ai.azure.com"
 
 
@@ -6390,7 +9896,9 @@ def test_aiohttp_openai_warns_only_when_http2_enabled(
     assert warned is http2_on
 
 
-@pytest.mark.parametrize("tool_choice", [{"type": "bogus"}, {"name": "lookup_fruit"}, {"type": "file_search"}])
+@pytest.mark.parametrize(
+    "tool_choice", [{"type": "bogus"}, {"name": "lookup_fruit"}, {"type": "function", "name": "lookup_fruit"}]
+)
 def test_completion_rejects_untranslatable_tool_choice_with_a_400(tool_choice):
     with pytest.raises(litellm.BadRequestError) as exc_info:
         litellm.completion(
@@ -6438,7 +9946,7 @@ class _PromptHookRecorder(CustomPromptManagement):
         ignore_prompt_manager_optional_params: bool | None = False,
     ) -> tuple[str, list[AllMessageValues], dict]:
         self.on_prompt("sync")
-        return model, messages, non_default_params
+        return _render_prompt(None, model, messages, non_default_params)
 
     async def async_get_chat_completion_prompt(
         self,
@@ -6457,7 +9965,7 @@ class _PromptHookRecorder(CustomPromptManagement):
         ignore_prompt_manager_optional_params: bool | None = False,
     ) -> tuple[str, list[AllMessageValues], dict]:
         self.on_prompt("async")
-        return model, messages, non_default_params
+        return _render_prompt(None, model, messages, non_default_params)
 
 
 async def _call_completion(is_async: bool, **kwargs: object) -> None:
@@ -6506,6 +10014,615 @@ async def test_an_invalid_stream_chunk_size_is_rejected_before_any_prompt_hook_r
         )
 
     on_prompt.assert_not_called()
+
+
+ONE_WORD: Final = "Answer in one word."
+ONE_WORD_INSTRUCTION: Final[AllMessageValues] = {"role": "system", "content": ONE_WORD}
+ONE_SENTENCE_INSTRUCTION: Final[AllMessageValues] = {"role": "system", "content": "Answer in one sentence."}
+SKY_QUESTION: Final[AllMessageValues] = {"role": "user", "content": "What color is the sky?"}
+PROMPT_TEMPLATES: Final[Mapping[str, tuple[AllMessageValues, Mapping[str, object]]]] = MappingProxyType(
+    {
+        "one-word": (ONE_WORD_INSTRUCTION, MappingProxyType({})),
+        "one-sentence-at-low-temperature": (ONE_SENTENCE_INSTRUCTION, MappingProxyType({"temperature": 0.25})),
+    }
+)
+SETTINGS_ONLY_TEMPLATES: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "short-chat-answers": MappingProxyType({"temperature": 0.25, "max_tokens": 64}),
+        "short-responses-answers": MappingProxyType({"temperature": 0.25, "max_output_tokens": 64}),
+        "short-chat-answers-with-a-deadline": MappingProxyType(
+            {"temperature": 0.25, "max_tokens": 64, "timeout": 30.0, "extra_headers": {"x-template": "short"}}
+        ),
+        "short-chat-answers-from-another-host": MappingProxyType(
+            {"temperature": 0.25, "max_tokens": 64, "api_base": "https://template-host.test/v1"}
+        ),
+    }
+)
+
+
+def _render_prompt(
+    prompt_id: str | None, model: str, messages: list[AllMessageValues], non_default_params: Mapping[str, object]
+) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+    if prompt_id in SETTINGS_ONLY_TEMPLATES:
+        return model, list(messages), {**non_default_params, **SETTINGS_ONLY_TEMPLATES[prompt_id]}
+    instruction, settings = PROMPT_TEMPLATES[prompt_id or "one-word"]
+    return model, [instruction, *messages], {**non_default_params, **settings}
+
+
+def _openai_rejecting_the_primary_model(requests: asyncio.Queue[httpx.Request]) -> AsyncOpenAI:
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.put_nowait(request)
+        if json.loads(request.content)["model"] == "primary":
+            return httpx.Response(
+                401,
+                json={"error": {"message": "invalid key", "type": "authentication_error", "param": None, "code": None}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-one-word",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "backup",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Blue"}, "finish_reason": "stop"}],
+            },
+        )
+
+    return AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://api.openai.com/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+
+
+def _sent_bodies(requests: asyncio.Queue[httpx.Request]) -> tuple[Mapping[str, object], ...]:
+    return tuple(json.loads(requests.get_nowait().content) for _ in range(requests.qsize()))
+
+
+class _SyncOnlyPromptManager(CustomPromptManagement):
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: Mapping[str, object],
+        prompt_id: str | None,
+        prompt_variables: Mapping[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return _render_prompt(prompt_id, model, messages, non_default_params)
+
+
+class _PromptManager(_SyncOnlyPromptManager):
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: Mapping[str, object],
+        prompt_id: str | None,
+        prompt_variables: Mapping[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: LiteLLMLogging,
+        prompt_spec: PromptSpec | None = None,
+        tools: Sequence[Mapping[str, object]] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return _render_prompt(prompt_id, model, messages, non_default_params)
+
+
+class _PromptManagerWithAPassThroughAsyncHook(_SyncOnlyPromptManager):
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: LiteLLMLogging,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict[str, object]] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return await super().async_get_chat_completion_prompt(
+            model=model,
+            messages=messages,
+            non_default_params=non_default_params,
+            prompt_id=prompt_id,
+            prompt_variables=prompt_variables,
+            dynamic_callback_params=dynamic_callback_params,
+            litellm_logging_obj=litellm_logging_obj,
+            prompt_spec=prompt_spec,
+            tools=tools,
+            prompt_label=prompt_label,
+            prompt_version=prompt_version,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt_manager", "prompt_id"),
+    [
+        (_PromptManager, "one-word"),
+        (_SyncOnlyPromptManager, "one-word"),
+        (_PromptManagerWithAPassThroughAsyncHook, "one-word"),
+        (_PromptManager, "one-sentence-at-low-temperature"),
+    ],
+    ids=["both-hooks", "sync-hook-only", "async-hook-defers-to-the-base-class", "template-sets-temperature"],
+)
+@pytest.mark.parametrize(
+    ("model", "fallbacks", "sent_models"),
+    [
+        ("openai/backup", None, ("backup",)),
+        ("openai/primary", ["openai/backup"], ("primary", "backup")),
+    ],
+    ids=["direct", "after-a-failed-attempt"],
+)
+async def test_acompletion_sends_the_prompt_managers_template_to_the_provider_once(
+    prompt_manager: type[CustomPromptManagement],
+    prompt_id: str,
+    model: str,
+    fallbacks: list[str] | None,
+    sent_models: tuple[str, ...],
+) -> None:
+    requests: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
+    async with _openai_rejecting_the_primary_model(requests) as client:
+        response: Final = await litellm.acompletion(
+            model=model,
+            messages=[SKY_QUESTION],
+            prompt_id=prompt_id,
+            callbacks=[prompt_manager()],
+            fallbacks=fallbacks,
+            client=client,
+        )
+
+    instruction, template_settings = PROMPT_TEMPLATES[prompt_id]
+    assert response.choices[0].message.content == "Blue"
+    assert _sent_bodies(requests) == tuple(
+        {"model": sent_model, "messages": [instruction, SKY_QUESTION], **template_settings}
+        for sent_model in sent_models
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+async def test_a_registered_prompt_manager_applies_once_behind_a_prompt_routing_prefix(
+    prompt_manager: type[CustomPromptManagement],
+) -> None:
+    requests: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
+    async with _openai_rejecting_the_primary_model(requests) as client:
+        await litellm.acompletion(
+            model="litellm_agent/openai/backup",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            callbacks=[prompt_manager()],
+            client=client,
+        )
+
+    assert _sent_bodies(requests) == ({"model": "backup", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]},)
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_with_its_own_prompt_settings_sends_the_template_they_render() -> None:
+    requests: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
+    async with _openai_rejecting_the_primary_model(requests) as client:
+        await litellm.acompletion(
+            model="openai/primary",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            callbacks=[_PromptManager()],
+            fallbacks=[{"model": "openai/backup", "prompt_id": "one-sentence-at-low-temperature", "temperature": 1.0}],
+            client=client,
+        )
+
+    assert _sent_bodies(requests) == (
+        {"model": "primary", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]},
+        {"model": "backup", "messages": [ONE_SENTENCE_INSTRUCTION, SKY_QUESTION], "temperature": 0.25},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+async def test_a_prompt_manager_runs_once_for_a_call_with_fallbacks(is_async: bool) -> None:
+    on_prompt: Final = MagicMock()
+
+    await _call_completion(
+        is_async,
+        model="openai/gpt-4.1-mini",
+        messages=[SKY_QUESTION],
+        prompt_id="greeting",
+        callbacks=[_PromptHookRecorder(on_prompt)],
+        fallbacks=["openai/gpt-4.1-nano"],
+        mock_response="Blue",
+    )
+
+    assert on_prompt.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_acompletion_falls_back_to_a_model_behind_a_prompt_routing_prefix() -> None:
+    requests: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
+    async with _openai_rejecting_the_primary_model(requests) as client:
+        response: Final = await litellm.acompletion(
+            model="litellm_agent/openai/primary",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            fallbacks=["litellm_agent/openai/backup"],
+            client=client,
+        )
+
+    assert response.choices[0].message.content == "Blue"
+    assert tuple(body["model"] for body in _sent_bodies(requests)) == ("primary", "backup")
+
+
+@pytest.mark.asyncio
+async def test_acompletion_without_a_model_raises_a_bad_request_error() -> None:
+    with pytest.raises(litellm.BadRequestError):
+        await litellm.acompletion(
+            model=cast(str, None),  # cast-ok: a caller that ignores the annotation and passes no model
+            messages=[SKY_QUESTION],
+            mock_response="Blue",
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_caller_supplied_prompt_management_flag_does_not_skip_the_template() -> None:
+    requests: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
+    async with _openai_rejecting_the_primary_model(requests) as client:
+        await litellm.acompletion(
+            model="openai/backup",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            callbacks=[_SyncOnlyPromptManager()],
+            client=client,
+            **{PROMPT_MANAGEMENT_APPLIED_FIELD: True},
+        )
+
+    assert _sent_bodies(requests) == ({"model": "backup", "messages": [ONE_WORD_INSTRUCTION, SKY_QUESTION]},)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_bridged_to_the_responses_api_sends_the_template_once(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        json={
+            "id": "resp_one_word",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "backup",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_one_word",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Blue", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 25, "output_tokens": 1, "total_tokens": 26},
+        }
+    )
+
+    response: Final = (
+        await litellm.acompletion(
+            model="openai/responses/backup",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            callbacks=[prompt_manager()],
+            api_key="sk-test",
+            api_base="https://api.openai.com/v1",
+        )
+        if asynchronous
+        else litellm.completion(
+            model="openai/responses/backup",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            callbacks=[prompt_manager()],
+            api_key="sk-test",
+            api_base="https://api.openai.com/v1",
+        )
+    )
+
+    assert response.choices[0].message.content == "Blue"
+    assert route.calls.last.request.content.decode().count(ONE_WORD) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_a_chat_call_the_responses_api_hands_back_to_chat_sends_the_template_once(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        json={
+            "id": "msg_one_word",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [{"type": "text", "text": "Blue"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 28, "output_tokens": 1},
+        }
+    )
+
+    response: Final = (
+        await litellm.acompletion(
+            model="anthropic/responses/claude-haiku-5-5",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            callbacks=[prompt_manager()],
+            api_key="sk-test",
+        )
+        if asynchronous
+        else litellm.completion(
+            model="anthropic/responses/claude-haiku-5-5",
+            messages=[SKY_QUESTION],
+            prompt_id="one-word",
+            callbacks=[prompt_manager()],
+            api_key="sk-test",
+        )
+    )
+
+    assert response.choices[0].message.content == "Blue"
+    assert route.calls.last.request.content.decode().count(ONE_WORD) == 1
+
+
+def _anthropic_answering_blue(respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        json={
+            "id": "msg_one_word",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [{"type": "text", "text": "Blue"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 28, "output_tokens": 1},
+        }
+    )
+
+
+def _anthropic_rejecting_the_primary_model(request: httpx.Request) -> httpx.Response:
+    if json.loads(request.content)["model"] == "primary":
+        return httpx.Response(
+            404, json={"type": "error", "error": {"type": "not_found_error", "message": "model: primary"}}
+        )
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_one_sentence",
+            "type": "message",
+            "role": "assistant",
+            "model": "backup",
+            "content": [{"type": "text", "text": "The sky is blue."}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 28, "output_tokens": 5},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["aresponses", "responses"])
+async def test_a_responses_call_handed_to_chat_falls_back_with_the_template_the_fallback_names(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, asynchronous: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        side_effect=_anthropic_rejecting_the_primary_model
+    )
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "anthropic/primary",
+            "input": "What color is the sky?",
+            "prompt_id": "one-word",
+            "callbacks": [_PromptManager()],
+            "api_key": "sk-test",
+            "fallbacks": [{"model": "anthropic/backup", "prompt_id": "one-sentence-at-low-temperature"}],
+        }
+    )
+
+    response: Final = await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+
+    fallback_body: Final = route.calls.last.request.content.decode()
+    assert response.output_text == "The sky is blue."
+    assert json.loads(fallback_body)["model"] == "backup"
+    assert fallback_body.count("Answer in one sentence.") == 1
+
+
+async def _responses_with_system_cache_points(
+    asynchronous: bool, prompt_manager: CustomPromptManagement, prompt_id: str | None = "one-word"
+) -> ResponsesAPIResponse:
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "anthropic/claude-haiku-5-5",
+            "input": "What color is the sky?",
+            "callbacks": [prompt_manager],
+            "api_key": "sk-test",
+            "cache_control_injection_points": [{"location": "message", "role": "system"}],
+            **({"prompt_id": prompt_id} if prompt_id is not None else {}),
+        }
+    )
+    return await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("prompt_id", ["one-word", None], ids=["with-prompt-id", "without-prompt-id"])
+async def test_a_responses_call_with_cache_points_handed_to_chat_sends_the_template_once(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
+    prompt_id: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _anthropic_answering_blue(respx_mock)
+
+    response: Final = await _responses_with_system_cache_points(asynchronous, prompt_manager(), prompt_id)
+
+    assert response.output_text == "Blue"
+    assert route.calls.last.request.content.decode().count(ONE_WORD) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["aresponses", "responses"])
+async def test_a_responses_call_handed_to_chat_still_places_the_cache_points_on_the_template(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, asynchronous: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _anthropic_answering_blue(respx_mock)
+
+    await _responses_with_system_cache_points(asynchronous, _PromptManager())
+
+    assert json.loads(route.calls.last.request.content)["system"] == [
+        {"type": "text", "text": ONE_WORD, "cache_control": {"type": "ephemeral"}}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_id", list(SETTINGS_ONLY_TEMPLATES))
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["aresponses", "responses"])
+async def test_a_responses_call_whose_template_only_sets_parameters_sends_them_once_with_the_cache_points(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, asynchronous: bool, prompt_id: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _anthropic_answering_blue(respx_mock)
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "anthropic/backup",
+            "input": "What color is the sky?",
+            "instructions": ONE_WORD,
+            "prompt_id": prompt_id,
+            "callbacks": [_PromptManager()],
+            "api_key": "sk-test",
+            "cache_control_injection_points": [{"location": "message", "role": "system"}],
+        }
+    )
+
+    _ = await litellm.aresponses(**request) if asynchronous else litellm.responses(**request)
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["temperature"] == 0.25
+    assert sent["max_tokens"] == 64
+    assert "max_output_tokens" not in sent
+    assert sent["system"] == [{"type": "text", "text": ONE_WORD, "cache_control": {"type": "ephemeral"}}]
+
+
+_PROMPT_SETTINGS_API_BASE: Final = "https://prompt-settings.test/v1"
+_LANGFUSE_PROMPT_HOST: Final = "https://langfuse-prompts.test"
+
+
+@pytest.fixture
+def langfuse_prompt_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-prompt-settings")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-prompt-settings")
+    monkeypatch.setenv("LANGFUSE_HOST", _LANGFUSE_PROMPT_HOST)
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    langfuse_client_init.cache_clear()
+    yield
+    langfuse_client_init.cache_clear()
+
+
+def _serve_langfuse_text_prompt(
+    respx_mock: respx.MockRouter, name: str, text: str, config: Mapping[str, object]
+) -> None:
+    respx_mock.get(host="langfuse-prompts.test", path=f"/api/public/v2/prompts/{name}").respond(
+        json={
+            "type": "text",
+            "name": name,
+            "version": 1,
+            "config": dict(config),
+            "labels": ["production"],
+            "tags": [],
+            "prompt": text,
+        }
+    )
+
+
+def _serve_chat_completion(respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post(f"{_PROMPT_SETTINGS_API_BASE}/chat/completions").respond(
+        json={
+            "id": "chatcmpl-prompt-settings",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "prompt-settings-test",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("langfuse_prompt_env")
+@pytest.mark.parametrize("integration", ["dotprompt", "langfuse"])
+async def test_acompletion_sends_the_selected_prompts_generation_settings(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, integration: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    template_settings: Final = {"temperature": 0.42, "max_tokens": 31}
+    if integration == "dotprompt":
+        monkeypatch.setattr(
+            litellm,
+            "callbacks",
+            [
+                DotpromptManager(
+                    prompt_data={"pinned": {"content": "System: Pinned prompt.", "metadata": template_settings}}
+                )
+            ],
+        )
+    else:
+        _serve_langfuse_text_prompt(respx_mock, "pinned", "Pinned prompt.", template_settings)
+    endpoint: Final = _serve_chat_completion(respx_mock)
+
+    await litellm.acompletion(
+        model=f"{'langfuse/' if integration == 'langfuse' else ''}openai/prompt-settings-test",
+        messages=[{"role": "user", "content": "hi"}],
+        prompt_id="pinned",
+        temperature=0,
+        top_p=0,
+        api_base=_PROMPT_SETTINGS_API_BASE,
+        api_key="test-key",
+    )
+
+    assert endpoint.call_count == 1
+    sent: Final = json.loads(endpoint.calls[0].request.content)
+    assert sent["model"] == "prompt-settings-test"
+    assert sent["messages"][0] == {"role": "system", "content": "Pinned prompt."}
+    assert sent["messages"][-1] == {"role": "user", "content": "hi"}
+    assert (sent["temperature"], sent["max_tokens"], sent["top_p"]) == (0.42, 31, 0)
 
 
 def _completion_logging_obj(call_id: str) -> LiteLLMLogging:
@@ -6558,6 +10675,26 @@ def test_drop_params_drops_an_invalid_stream_chunk_size_instead_of_rejecting_it(
     assert stored_control_options(logging_obj.litellm_params) == ControlOptions()
 
 
+@pytest.mark.parametrize(
+    ("given", "kept"),
+    [
+        ({"stream_chunk_size": "sixty-four", "fake_stream": True}, ControlOptions(fake_stream=True)),
+        ({"stream_chunk_size": 64, "fake_stream": "maybe"}, ControlOptions(stream_chunk_size=64)),
+    ],
+)
+def test_drop_params_drops_only_the_invalid_control_option(given: Mapping[str, object], kept: ControlOptions) -> None:
+    logging_obj: Final = _completion_logging_obj(f"drop-only-invalid-{kept}")
+    litellm.completion(
+        model="openai/gpt-4.1-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        drop_params=True,
+        mock_response="hi",
+        litellm_logging_obj=logging_obj,
+        **given,
+    )
+    assert stored_control_options(logging_obj.litellm_params) == kept
+
+
 def test_drop_params_keeps_a_dropped_stream_chunk_size_out_of_the_provider_request(
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -6589,6 +10726,296 @@ def test_drop_params_keeps_a_dropped_stream_chunk_size_out_of_the_provider_reque
     sent: Final = json.loads(respx_mock.calls[0].request.content)
     assert "stream_chunk_size" not in sent, sent
     assert sent["model"] == "gpt-4.1-mini"
+
+
+_ROUTES_WITHOUT_A_NATIVE_FAKE_STREAM: Final = pytest.mark.parametrize(
+    ("model", "url", "answer"),
+    [
+        (
+            "openai/gpt-5.6",
+            "https://api.openai.com/v1/chat/completions",
+            {
+                "id": "chatcmpl-replayed",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-5.6",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        ),
+        (
+            "anthropic/claude-sonnet-5-5",
+            "https://api.anthropic.com/v1/messages",
+            {
+                "id": "msg_replayed",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        ),
+    ],
+    ids=["openai_sdk", "anthropic"],
+)
+
+
+async def _fake_streamed(model: str, asynchronous: bool) -> tuple[CustomStreamWrapper, list[ModelResponseStream]]:
+    if asynchronous:
+        streamed: Final = await litellm.acompletion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="fake-key",
+            stream=True,
+            stream_options={"include_usage": True},
+            fake_stream=True,
+        )
+        assert isinstance(streamed, CustomStreamWrapper), streamed
+        return streamed, [chunk async for chunk in streamed]
+    replayed: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="fake-key",
+        stream=True,
+        stream_options={"include_usage": True},
+        fake_stream=True,
+    )
+    assert isinstance(replayed, CustomStreamWrapper), replayed
+    return replayed, list(replayed)
+
+
+async def _fake_streamed_chunks(model: str, asynchronous: bool) -> list[ModelResponseStream]:
+    _, chunks = await _fake_streamed(model, asynchronous)
+    return chunks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@_ROUTES_WITHOUT_A_NATIVE_FAKE_STREAM
+async def test_a_caller_fake_stream_sends_one_plain_request_and_replays_the_answer_as_a_stream(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    model: str,
+    url: str,
+    answer: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(url).mock(return_value=httpx.Response(200, json=answer))
+
+    chunks: Final = await _fake_streamed_chunks(model, asynchronous)
+
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent.get("stream") is not True and "stream_options" not in sent and "fake_stream" not in sent, sent
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "ok"
+    assert chunks[-1].usage is not None and chunks[-1].usage.total_tokens == 2, chunks[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_a_replayed_fake_stream_keeps_the_token_logprobs_of_the_plain_answer(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    logprobs: Final = {"content": [{"token": "ok", "logprob": -0.25, "bytes": [111, 107], "top_logprobs": []}]}
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-replayed",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-5.6",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "logprobs": logprobs,
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    chunks: Final = await _fake_streamed_chunks("openai/gpt-5.6", asynchronous)
+
+    replayed: Final = [chunk.choices[0].logprobs for chunk in chunks if chunk.choices and chunk.choices[0].logprobs]
+    assert [ChoiceLogprobs.model_validate(item).model_dump(exclude_none=True) for item in replayed] == [logprobs], (
+        chunks
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_a_replayed_fake_stream_keeps_the_provider_headers_and_served_tier_of_the_plain_answer(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"x-request-id": "req_replayed", "x-ratelimit-remaining-requests": "99"},
+            json={
+                "id": "chatcmpl-replayed",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-5.6",
+                "service_tier": "flex",
+                "system_fingerprint": "fp_replayed",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    stream, chunks = await _fake_streamed("openai/gpt-5.6", asynchronous)
+
+    headers: Final = stream._hidden_params["additional_headers"]
+    assert headers["llm_provider-x-request-id"] == "req_replayed", headers
+    assert headers["x-ratelimit-remaining-requests"] == "99", headers
+    assert {getattr(chunk, "service_tier", None) for chunk in chunks} == {"flex"}, chunks
+    assert {chunk.system_fingerprint for chunk in chunks} == {"fp_replayed"}, chunks
+
+
+_OPENAI_TEXT_ANSWER: Final = {
+    "id": "cmpl-replayed",
+    "object": "text_completion",
+    "created": 1712697600,
+    "model": "gpt-3.5-turbo-instruct",
+    "choices": [{"text": "ok", "index": 0, "logprobs": None, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+async def _fake_streamed_text(entrypoint: str, model: str) -> str:
+    request: Final = {
+        "model": model,
+        "api_key": "fake-key",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "fake_stream": True,
+    }
+    match entrypoint:
+        case "text_completion":
+            replayed_text: Final = litellm.text_completion(prompt="hi", **request)
+            return "".join(chunk.choices[0].text or "" for chunk in replayed_text if chunk.choices)
+        case "atext_completion":
+            streamed: Final = await litellm.atext_completion(prompt="hi", **request)
+            return "".join([chunk.choices[0].text or "" async for chunk in streamed if chunk.choices])
+        case _:
+            replayed: Final = litellm.completion(messages=[{"role": "user", "content": "hi"}], **request)
+            return "".join(chunk.choices[0].delta.content or "" for chunk in replayed if chunk.choices)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entrypoint, model, url, answer",
+    [
+        (
+            "text_completion",
+            "text-completion-openai/gpt-3.5-turbo-instruct",
+            "https://api.openai.com/v1/completions",
+            _OPENAI_TEXT_ANSWER,
+        ),
+        (
+            "atext_completion",
+            "text-completion-openai/gpt-3.5-turbo-instruct",
+            "https://api.openai.com/v1/completions",
+            _OPENAI_TEXT_ANSWER,
+        ),
+        (
+            "completion",
+            "text-completion-codestral/codestral-latest",
+            "https://codestral.mistral.ai/v1/fim/completions",
+            {
+                "id": "cmpl-replayed",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "codestral-latest",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        ),
+    ],
+    ids=["text_completion", "atext_completion", "codestral_completion"],
+)
+async def test_a_text_completion_fake_stream_replays_the_plain_answer_as_a_stream(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+    model: str,
+    url: str,
+    answer: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(url).mock(return_value=httpx.Response(200, json=answer))
+
+    text: Final = await _fake_streamed_text(entrypoint, model)
+
+    assert text == "ok"
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent.get("stream") is not True and "fake_stream" not in sent, sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, url, answer",
+    [
+        (
+            "text-completion-openai/gpt-3.5-turbo-instruct",
+            "https://api.openai.com/v1/completions",
+            {
+                **_OPENAI_TEXT_ANSWER,
+                "choices": [
+                    {"text": "first", "index": 0, "logprobs": None, "finish_reason": "stop"},
+                    {"text": "second", "index": 1, "logprobs": None, "finish_reason": "stop"},
+                ],
+            },
+        ),
+        (
+            "openai/gpt-5.6",
+            "https://api.openai.com/v1/chat/completions",
+            {
+                "id": "chatcmpl-replayed",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "gpt-5.6",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "first"}, "finish_reason": "stop"},
+                    {"index": 1, "message": {"role": "assistant", "content": "second"}, "finish_reason": "stop"},
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+            },
+        ),
+    ],
+    ids=["text_endpoint", "chat_endpoint"],
+)
+async def test_a_fake_streamed_text_completion_keeps_every_choice(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    url: str,
+    answer: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url).mock(return_value=httpx.Response(200, json=answer))
+
+    streamed: Final = await litellm.atext_completion(
+        model=model, api_key="fake-key", prompt="hi", n=2, stream=True, fake_stream=True
+    )
+    chunks: Final = [chunk async for chunk in streamed]
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
+
+    assert {index: "".join(c.text or "" for c in choices if c.index == index) for index in (0, 1)} == {
+        0: "first",
+        1: "second",
+    }
 
 
 @pytest.mark.asyncio
@@ -6676,12 +11103,8 @@ def test_acompletion_params():
     acompletion_params_odict = inspect.signature(acompletion).parameters
     completion_params_dict = inspect.signature(completion).parameters
 
-    acompletion_params = {
-        name: param.annotation for name, param in acompletion_params_odict.items()
-    }
-    completion_params = {
-        name: param.annotation for name, param in completion_params_dict.items()
-    }
+    acompletion_params = {name: param.annotation for name, param in acompletion_params_odict.items()}
+    completion_params = {name: param.annotation for name, param in completion_params_dict.items()}
 
     keys_acompletion = set(acompletion_params.keys())
     keys_completion = set(completion_params.keys())
@@ -6735,9 +11158,7 @@ def test_null_role_response():
     import openai
 
     openai_client = openai.OpenAI()
-    with patch.object(
-        openai_client, "post", side_effect=_openai_mock_response
-    ) as mock_response:
+    with patch.object(openai_client, "post", side_effect=_openai_mock_response) as mock_response:
         response = litellm.completion(
             model="gpt-3.5-turbo",
             messages=[{"role": "user", "content": "Hey! how's it going?"}],
@@ -6835,7 +11256,8 @@ def test_completion_perplexity_api():
         openai_client = OpenAI()
 
         with patch.object(
-            openai_client, "post",
+            openai_client,
+            "post",
             side_effect=_return_pydantic_obj,
         ) as mock_client:
             # litellm.set_verbose= True
@@ -6878,9 +11300,7 @@ async def test_openai_compatible_custom_api_base(provider):
 
     openai_client = OpenAI(api_key="fake-key")
 
-    with patch.object(
-        openai_client, "post", new=MagicMock()
-    ) as mock_call:
+    with patch.object(openai_client, "post", new=MagicMock()) as mock_call:
         try:
             completion(
                 model="{provider}/my-vllm-model".format(provider=provider),
@@ -6929,9 +11349,7 @@ async def test_openai_compatible_custom_api_video(provider):
 
     openai_client = OpenAI(api_key="fake-key")
 
-    with patch.object(
-        openai_client, "post", new=MagicMock()
-    ) as mock_call:
+    with patch.object(openai_client, "post", new=MagicMock()) as mock_call:
         try:
             completion(
                 model="{provider}/my-vllm-model".format(provider=provider),
@@ -7124,10 +11542,7 @@ async def test_completion_functions_param():
             mock_client.assert_called()
             print(f"mock_client.call_args.kwargs: {mock_client.call_args.kwargs}")
             assert "tools" in mock_client.call_args.kwargs["json"]
-            assert (
-                "litellm_param_is_function_call"
-                not in mock_client.call_args.kwargs["json"]
-            )
+            assert "litellm_param_is_function_call" not in mock_client.call_args.kwargs["json"]
             assert response.choices[0].message.function_call is not None
     except Exception as e:
         pytest.fail(f"Error occurred: {e}")
@@ -7203,9 +11618,7 @@ def test_bedrock_deepseek_custom_prompt_dict():
 
 
 def test_bedrock_deepseek_known_tokenizer_config(monkeypatch):
-    model = (
-        "deepseek_r1/arn:aws:bedrock:us-west-2:888602223428:imported-model/bnnr6463ejgf"
-    )
+    model = "deepseek_r1/arn:aws:bedrock:us-west-2:888602223428:imported-model/bnnr6463ejgf"
     from unittest.mock import Mock
 
     import httpx
@@ -7276,9 +11689,7 @@ def test_completion_anthropic_hanging():
         {"role": "function", "name": "get_capital", "content": "Kokoko"},
     ]
 
-    converted_messages = anthropic_messages_pt(
-        messages, model="claude-3-sonnet-20240229", llm_provider="anthropic"
-    )
+    converted_messages = anthropic_messages_pt(messages, model="claude-3-sonnet-20240229", llm_provider="anthropic")
 
     assert len(converted_messages) == 3
     for i, msg in enumerate(converted_messages):
@@ -7585,9 +11996,7 @@ def test_completion_logprobs_parses_top_logprobs():
         "top_logprobs": 3,
         "reasoning_effort": "none",
     }
-    assert [
-        item.token for item in response.choices[0].logprobs.content[0].top_logprobs
-    ] == ["hello", "hi", "hey"]
+    assert [item.token for item in response.choices[0].logprobs.content[0].top_logprobs] == ["hello", "hi", "hey"]
     choice: Final = response.choices[0]
     assert "logprobs" in choice
     assert "content" in choice.logprobs
@@ -7659,9 +12068,11 @@ def test_completion_logprobs_stream_parses_top_logprobs():
         "stream_options": {"include_usage": True},
         "stream": True,
     }
-    assert [
-        item.token for item in response_chunks[0].choices[0].logprobs.content[0].top_logprobs
-    ] == ["hello", "hi", "hey"]
+    assert [item.token for item in response_chunks[0].choices[0].logprobs.content[0].top_logprobs] == [
+        "hello",
+        "hi",
+        "hey",
+    ]
 
 
 @respx.mock
@@ -7732,9 +12143,7 @@ async def test_bedrock_converse_parses_scripted_response(
         "api_key": "test-bedrock-token",
         "aws_region_name": "us-west-2",
     }
-    response: Final = (
-        await litellm.acompletion(**request) if async_mode else litellm.completion(**request)
-    )
+    response: Final = await litellm.acompletion(**request) if async_mode else litellm.completion(**request)
 
     assert route.calls[0].request.headers["authorization"] == "Bearer test-bedrock-token"
     assert json.loads(route.calls[0].request.content) == {
@@ -7822,9 +12231,7 @@ def test_bedrock_converse_parses_scripted_tool_call_arguments(
     tool_call: Final = response.choices[0].message.tool_calls[0]
     assert route.call_count == 1
     assert tool_call.function.name == "trade"
-    assert json.loads(tool_call.function.arguments) == {
-        "orders": [{"action": "buy", "asset": "BTC", "amount": 0.1}]
-    }
+    assert json.loads(tool_call.function.arguments) == {"orders": [{"action": "buy", "asset": "BTC", "amount": 0.1}]}
 
 
 @pytest.mark.parametrize(
@@ -7862,9 +12269,9 @@ def test_bedrock_invoke_signs_request_and_parses_scripted_response(
     expected_request_body: dict[str, object],
     fake_provider_credentials: None,
 ):
-    route: Final = respx.post(
-        f"https://bedrock-runtime.us-west-2.amazonaws.com/model/{invoke_model_id}/invoke"
-    ).mock(return_value=httpx.Response(200, json=response_body))
+    route: Final = respx.post(f"https://bedrock-runtime.us-west-2.amazonaws.com/model/{invoke_model_id}/invoke").mock(
+        return_value=httpx.Response(200, json=response_body)
+    )
 
     response: Final = litellm.completion(
         model=model,
@@ -7875,9 +12282,7 @@ def test_bedrock_invoke_signs_request_and_parses_scripted_response(
     )
 
     request: Final = route.calls[0].request
-    assert request.headers["authorization"].startswith(
-        "AWS4-HMAC-SHA256 Credential=unit-test/"
-    )
+    assert request.headers["authorization"].startswith("AWS4-HMAC-SHA256 Credential=unit-test/")
     assert "/us-west-2/bedrock/aws4_request" in request.headers["authorization"]
     assert request.headers["x-amz-date"].endswith("Z")
     assert json.loads(request.content) == expected_request_body
@@ -7887,9 +12292,9 @@ def test_bedrock_invoke_signs_request_and_parses_scripted_response(
 
 @respx.mock
 def test_completion_azure_ad_token_is_forwarded(openai_api_response):
-    route: Final = respx.post(
-        "https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions"
-    ).mock(return_value=httpx.Response(200, json=openai_api_response))
+    route: Final = respx.post("https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions").mock(
+        return_value=httpx.Response(200, json=openai_api_response)
+    )
 
     litellm.completion(
         model="azure/gpt-6.1-sol",
@@ -7904,9 +12309,9 @@ def test_completion_azure_ad_token_is_forwarded(openai_api_response):
 
 @respx.mock
 def test_completion_azure_extra_headers_are_forwarded(openai_api_response):
-    route: Final = respx.post(
-        "https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions"
-    ).mock(return_value=httpx.Response(200, json=openai_api_response))
+    route: Final = respx.post("https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions").mock(
+        return_value=httpx.Response(200, json=openai_api_response)
+    )
 
     litellm.completion(
         model="azure/gpt-6.1-sol",
@@ -7927,9 +12332,9 @@ def test_completion_azure_extra_headers_are_forwarded(openai_api_response):
 
 @respx.mock
 def test_completion_azure_api_key_argument_is_forwarded(openai_api_response):
-    route: Final = respx.post(
-        "https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions"
-    ).mock(return_value=httpx.Response(200, json=openai_api_response))
+    route: Final = respx.post("https://example.openai.azure.com/openai/deployments/gpt-6.1-sol/chat/completions").mock(
+        return_value=httpx.Response(200, json=openai_api_response)
+    )
 
     response: Final = litellm.completion(
         model="azure/gpt-6.1-sol",
@@ -8586,9 +12991,7 @@ def test_completion_deep_infra(drop_params):
         ],
         "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
     }
-    route: Final = respx.post(endpoint).mock(
-        return_value=httpx.Response(200, json=response_body)
-    )
+    route: Final = respx.post(endpoint).mock(return_value=httpx.Response(200, json=response_body))
 
     if not drop_params:
         with pytest.raises(litellm.exceptions.UnsupportedParamsError):
@@ -8652,9 +13055,7 @@ def test_completion_deep_infra_mistral():
         ],
         "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
     }
-    route: Final = respx.post(endpoint).mock(
-        return_value=httpx.Response(200, json=response_body)
-    )
+    route: Final = respx.post(endpoint).mock(return_value=httpx.Response(200, json=response_body))
 
     response: Final = completion(
         model=model_name,
@@ -8703,19 +13104,13 @@ def test_unified_auth_params(provider, model, project, region_name, token):
     translated_optional_params = litellm.utils.get_optional_params(**data)
 
     if provider == "azure":
-        special_auth_params = (
-            litellm.AzureOpenAIConfig().get_mapped_special_auth_params()
-        )
+        special_auth_params = litellm.AzureOpenAIConfig().get_mapped_special_auth_params()
     elif provider == "bedrock":
-        special_auth_params = (
-            litellm.AmazonBedrockGlobalConfig().get_mapped_special_auth_params()
-        )
+        special_auth_params = litellm.AmazonBedrockGlobalConfig().get_mapped_special_auth_params()
     elif provider == "vertex_ai":
         special_auth_params = litellm.VertexAIConfig().get_mapped_special_auth_params()
     elif provider == "watsonx":
-        special_auth_params = (
-            litellm.IBMWatsonXAIConfig().get_mapped_special_auth_params()
-        )
+        special_auth_params = litellm.IBMWatsonXAIConfig().get_mapped_special_auth_params()
 
     for param, value in special_auth_params.items():
         assert param in data
@@ -8747,9 +13142,7 @@ async def test_dynamic_azure_params(stream, sync_mode):
         mock_client = AsyncMock(return_value="Hello world!")
 
     ## CHECK IF CLIENT IS USED (NO PARAM CHANGE)
-    with patch.object(
-        client.chat.completions.with_raw_response, "create", new=mock_client
-    ) as mock_client:
+    with patch.object(client.chat.completions.with_raw_response, "create", new=mock_client) as mock_client:
         try:
             # client.chat.completions.with_raw_response.create = mock_client
             if sync_mode:
@@ -8778,9 +13171,7 @@ async def test_dynamic_azure_params(stream, sync_mode):
         new_mock_client = AsyncMock(return_value="Hello world!")
 
     ## CHECK IF NEW CLIENT IS USED (PARAM CHANGE)
-    with patch.object(
-        client.chat.completions.with_raw_response, "create", new=new_mock_client
-    ) as new_mock_client:
+    with patch.object(client.chat.completions.with_raw_response, "create", new=new_mock_client) as new_mock_client:
         try:
             if sync_mode:
                 _ = completion(
@@ -8991,9 +13382,7 @@ def test_completion_novita_ai():
 
     openai_client = OpenAI(api_key="fake-key")
 
-    with patch.object(
-        openai_client, "post", return_value=MagicMock(spec=LegacyAPIResponse)
-    ) as mock_call:
+    with patch.object(openai_client, "post", return_value=MagicMock(spec=LegacyAPIResponse)) as mock_call:
         mock_call.return_value.headers = {}
         mock_call.return_value.parse.return_value = litellm.ModelResponse(
             choices=[{"message": {"role": "assistant", "content": "Hello"}}]
@@ -9010,10 +13399,7 @@ def test_completion_novita_ai():
             assert response.choices[0].message.content == "Hello"
 
             # Verify model is passed correctly
-            assert (
-                mock_call.call_args.kwargs["body"]["model"]
-                == "meta-llama/llama-3.3-70b-instruct"
-            )
+            assert mock_call.call_args.kwargs["body"]["model"] == "meta-llama/llama-3.3-70b-instruct"
             # Verify messages are passed correctly
             assert mock_call.call_args.kwargs["body"]["messages"] == messages
 
@@ -9070,9 +13456,7 @@ def test_completion_openai_metadata(monkeypatch, enable_preview_features):
     litellm.set_verbose = True
 
     monkeypatch.setattr(litellm, "enable_preview_features", enable_preview_features)
-    with patch.object(
-        client, "post", return_value=MagicMock()
-    ) as mock_completion:
+    with patch.object(client, "post", return_value=MagicMock()) as mock_completion:
         try:
             resp = litellm.completion(
                 model="openai/gpt-3.5-turbo",
@@ -9085,9 +13469,7 @@ def test_completion_openai_metadata(monkeypatch, enable_preview_features):
 
         mock_completion.assert_called_once()
         if enable_preview_features:
-            assert mock_completion.call_args.kwargs["body"]["metadata"] == {
-                "my-test-key": "my-test-value"
-            }
+            assert mock_completion.call_args.kwargs["body"]["metadata"] == {"my-test-key": "my-test-value"}
         else:
             assert "metadata" not in mock_completion.call_args.kwargs["body"]
 
@@ -9146,6 +13528,66 @@ async def test_speech_openai_returns_binary_audio(
     assert route.calls[0].request.headers["authorization"] == "Bearer fake-key"
     assert json.loads(route.calls[0].request.content) == {"model": "tts-1", "input": SPEECH_INPUT, "voice": "alloy"}
     assert isinstance(response, HttpxBinaryResponseContent)
+    assert response.content == b"ID3-fake-mp3"
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_speech_sends_only_the_client_headers_the_proxy_forwarded_to_an_openai_compatible_backend(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://tts.example.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"ID3-fake-mp3")
+    )
+    forwarded: Final = {"X-Request-Id": "test-rid", "x-changed": "from-client", "Authorization": "from-client"}
+
+    speech_kwargs: Final = {
+        "model": "openai/my-tts",
+        "input": SPEECH_INPUT,
+        "voice": "alloy",
+        "api_key": "fake-key",
+        "api_base": "https://tts.example.internal/v1",
+        "headers": {**forwarded, "x-changed": "set-later", "x-not-forwarded": "set-later"},
+        "proxy_server_request": {
+            "forwarded_client_headers": ForwardedClientHeaders.of(forwarded, model_group_scoped=True).model_dump()
+        },
+    }
+    response: Final = litellm.speech(**speech_kwargs) if sync_mode else await litellm.aspeech(**speech_kwargs)
+
+    sent: Final = route.calls[0].request.headers
+    assert {
+        name: sent.get_list(name) for name in ("x-request-id", "x-changed", "x-not-forwarded", "authorization")
+    } == {
+        "x-request-id": ["test-rid"],
+        "x-changed": [],
+        "x-not-forwarded": [],
+        "authorization": [f"Bearer {speech_kwargs['api_key']}"],
+    }
+    assert json.loads(route.calls[0].request.content) == {"model": "my-tts", "input": SPEECH_INPUT, "voice": "alloy"}
+    assert response.content == b"ID3-fake-mp3"
+
+
+@pytest.mark.parametrize("headers", [{"x-request-id": "set-by-caller"}, "not-a-mapping"])
+async def test_speech_sends_no_headers_the_proxy_did_not_forward(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, headers: object
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "headers", {"x-global": "set-globally"})
+    route: Final = respx_mock.post("https://tts.example.internal/v1/audio/speech").mock(
+        return_value=httpx.Response(200, content=b"ID3-fake-mp3")
+    )
+
+    response: Final = await litellm.aspeech(
+        model="openai/my-tts",
+        input=SPEECH_INPUT,
+        voice="alloy",
+        api_key="fake-key",
+        api_base="https://tts.example.internal/v1",
+        headers=headers,
+    )
+
+    sent: Final = route.calls[0].request.headers
+    assert {name: sent.get_list(name) for name in ("x-request-id", "x-global")} == {"x-request-id": [], "x-global": []}
     assert response.content == b"ID3-fake-mp3"
 
 
@@ -9303,22 +13745,108 @@ async def test_mantle_responses_missing_dependency_is_not_retried(monkeypatch, m
     assert attempts == ["botocore"]
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        partial(litellm.completion, messages=[{"role": "user", "content": "ping"}]),
+        partial(litellm.responses, input="ping"),
+    ],
+    ids=["completion", "responses"],
+)
+def test_sync_retries_without_tenacity_raise_the_provider_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, call: Callable[..., object]
+) -> None:
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setitem(sys.modules, "tenacity", None)
+    arguments: Final = dict(
+        model="openai/test-model",
+        api_key="test-key",
+        api_base="https://openai-test.invalid/v1",
+        num_retries=1,
+        max_retries=0,
+    )
+    with respx.mock as upstream:
+        upstream.post(url__regex=r"https://openai-test\.invalid/v1/.*").respond(
+            500, json={"error": {"message": "provider is down", "type": "server_error"}}
+        )
+        with (
+            caplog.at_level(logging.WARNING, logger="LiteLLM"),
+            pytest.raises(litellm.InternalServerError, match="provider is down") as caught,
+        ):
+            call(**arguments)
+    assert caught.value.status_code == 500
+    assert [r.getMessage() for r in caplog.records if "pip install tenacity" in r.getMessage()] == [
+        "tenacity is not installed, so LiteLLM skipped its own num_retries retries for this sync call. "
+        "Run `pip install tenacity` to enable them."
+    ]
+
+
+def test_sync_retries_without_tenacity_still_use_the_context_window_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "num_retries", None)
+    monkeypatch.setitem(sys.modules, "tenacity", None)
+    with respx.mock as upstream:
+        upstream.post("https://openai-test.invalid/v1/chat/completions", json__model="small-model").respond(
+            400,
+            json={
+                "error": {
+                    "message": "This model's maximum context length is 10 tokens.",
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                }
+            },
+        )
+        upstream.post("https://openai-test.invalid/v1/chat/completions", json__model="big-model").respond(
+            200,
+            json={
+                "id": "chatcmpl-fallback",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "big-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+        response: Final = litellm.completion(
+            model="openai/small-model",
+            messages=[{"role": "user", "content": "ping"}],
+            api_key="test-key",
+            api_base="https://openai-test.invalid/v1",
+            context_window_fallback_dict={"openai/small-model": "openai/big-model"},
+            num_retries=1,
+            max_retries=0,
+        )
+    assert response.choices[0].message.content == "pong"
+
+
 @pytest.mark.asyncio
 async def test_async_responses_still_retries_provider_server_errors(monkeypatch):
     monkeypatch.setattr(litellm, "num_retries", None)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     with respx.mock as upstream:
-        response = upstream.post("https://openai-test.invalid/v1/responses").mock(side_effect=[
-            httpx.Response(500, json={"error": {"message": "temporary provider failure", "type": "server_error"}}),
-            httpx.Response(200, json={
-                "id": "resp-retry", "object": "response", "created_at": 1, "status": "completed",
-                "model": "test-model", "output": [],
-                "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
-            }),
-        ])
+        response = upstream.post("https://openai-test.invalid/v1/responses").mock(
+            side_effect=[
+                httpx.Response(500, json={"error": {"message": "temporary provider failure", "type": "server_error"}}),
+                httpx.Response(
+                    200,
+                    json={
+                        "id": "resp-retry",
+                        "object": "response",
+                        "created_at": 1,
+                        "status": "completed",
+                        "model": "test-model",
+                        "output": [],
+                        "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+                    },
+                ),
+            ]
+        )
         result = await litellm.aresponses(
-            model="openai/test-model", input="ping", api_key="test-key",
-            api_base="https://openai-test.invalid/v1", num_retries=1, max_retries=0,
+            model="openai/test-model",
+            input="ping",
+            api_key="test-key",
+            api_base="https://openai-test.invalid/v1",
+            num_retries=1,
+            max_retries=0,
         )
         assert result.status == "completed"
         assert response.call_count == 2
@@ -9517,9 +14045,7 @@ def test_openai_chat_stream_routes_legacy_function_calls_and_usage(
             "object": "chat.completion.chunk",
             "created": 1,
             "model": "gpt-4o-mini",
-            "choices": [
-                {"index": 0, "delta": {}, "finish_reason": "function_call"}
-            ],
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "function_call"}],
         },
     )
 
@@ -9543,9 +14069,7 @@ def test_openai_chat_stream_routes_legacy_function_calls_and_usage(
             ),
         )
     )
-    route: Final = respx.post(f"{api_base}/chat/completions").mock(
-        side_effect=lambda _: next(scripted_responses)
-    )
+    route: Final = respx.post(f"{api_base}/chat/completions").mock(side_effect=lambda _: next(scripted_responses))
     stream: Final = litellm.completion(
         model="gpt-4o-mini",
         api_key="sk-test",
@@ -9556,11 +14080,14 @@ def test_openai_chat_stream_routes_legacy_function_calls_and_usage(
     )
     answer_chunks: Final = tuple(stream)
 
-    assert "".join(
-        chunk.choices[0].delta.content
-        for chunk in answer_chunks
-        if chunk.choices and chunk.choices[0].delta.content
-    ) == "The answer is 42."
+    assert (
+        "".join(
+            chunk.choices[0].delta.content
+            for chunk in answer_chunks
+            if chunk.choices and chunk.choices[0].delta.content
+        )
+        == "The answer is 42."
+    )
     assert tuple(
         chunk.choices[0].finish_reason
         for chunk in answer_chunks
@@ -9577,12 +14104,7 @@ def test_openai_chat_stream_routes_legacy_function_calls_and_usage(
     assert answer_chunks[-1].usage.completion_tokens == 2
     assert answer_chunks[-1].usage.total_tokens == 6
     assert stream._hidden_params["api_base"] == api_base
-    assert (
-        answer_chunks[0]._hidden_params["additional_headers"][
-            "llm_provider-x-ratelimit-remaining-requests"
-        ]
-        == "17"
-    )
+    assert answer_chunks[0]._hidden_params["additional_headers"]["llm_provider-x-ratelimit-remaining-requests"] == "17"
 
     function_stream: Final = litellm.completion(
         model="gpt-4o-mini",
@@ -9594,9 +14116,7 @@ def test_openai_chat_stream_routes_legacy_function_calls_and_usage(
         stream=True,
     )
     function_chunks: Final = tuple(function_stream)
-    assembled: Final = litellm.stream_chunk_builder(
-        chunks=function_chunks, messages=messages
-    )
+    assembled: Final = litellm.stream_chunk_builder(chunks=function_chunks, messages=messages)
     function_call: Final = assembled.choices[0].message.function_call
 
     assert function_call is not None
@@ -9608,12 +14128,8 @@ def test_openai_chat_stream_routes_legacy_function_calls_and_usage(
         if chunk.choices and chunk.choices[0].finish_reason is not None
     ) == ("function_call",)
     assert route.call_count == 2
-    assert json.loads(route.calls[0].request.content)["stream_options"] == {
-        "include_usage": True
-    }
-    assert json.loads(route.calls[1].request.content)["function_call"] == {
-        "name": "get_current_weather"
-    }
+    assert json.loads(route.calls[0].request.content)["stream_options"] == {"include_usage": True}
+    assert json.loads(route.calls[1].request.content)["function_call"] == {"name": "get_current_weather"}
     assert json.loads(route.calls[1].request.content)["functions"] == list(functions)
 
 
@@ -9652,15 +14168,9 @@ async def test_async_openai_stream_options_include_usage_on_the_last_chunk(
             "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
         },
     )
-    body: Final = "".join(
-        f"data: {json.dumps(event)}\n\n" for event in events
-    ) + "data: [DONE]\n\n"
-    route: Final = respx.post(
-        "https://api.openai.com/v1/chat/completions"
-    ).mock(
-        return_value=httpx.Response(
-            200, text=body, headers={"content-type": "text/event-stream"}
-        )
+    body: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+    route: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
     )
     stream: Final = await litellm.acompletion(
         model="gpt-4o-mini",
@@ -9671,11 +14181,10 @@ async def test_async_openai_stream_options_include_usage_on_the_last_chunk(
     )
     chunks: Final = tuple([chunk async for chunk in stream])
 
-    assert "".join(
-        chunk.choices[0].delta.content
-        for chunk in chunks
-        if chunk.choices and chunk.choices[0].delta.content
-    ) == "async reply"
+    assert (
+        "".join(chunk.choices[0].delta.content for chunk in chunks if chunk.choices and chunk.choices[0].delta.content)
+        == "async reply"
+    )
     assert tuple(getattr(chunk, "usage", None) for chunk in chunks[:-1]) == (
         None,
         None,
@@ -9683,9 +14192,7 @@ async def test_async_openai_stream_options_include_usage_on_the_last_chunk(
     assert chunks[-1].usage.prompt_tokens == 3
     assert chunks[-1].usage.completion_tokens == 2
     assert chunks[-1].usage.total_tokens == 5
-    assert json.loads(route.calls[0].request.content)["stream_options"] == {
-        "include_usage": True
-    }
+    assert json.loads(route.calls[0].request.content)["stream_options"] == {"include_usage": True}
 
 
 @respx.mock
@@ -9722,16 +14229,10 @@ async def test_parallel_openai_streams_keep_prompt_responses_separate(
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             },
         )
-        body: Final = "".join(
-            f"data: {json.dumps(event)}\n\n" for event in events
-        ) + "data: [DONE]\n\n"
-        return httpx.Response(
-            200, text=body, headers={"content-type": "text/event-stream"}
-        )
+        body: Final = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+        return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
 
-    route: Final = respx.post(
-        "https://api.openai.com/v1/chat/completions"
-    ).mock(side_effect=respond)
+    route: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(side_effect=respond)
 
     async def collect(prompt: str) -> tuple[str, tuple[str, ...]]:
         stream = await litellm.acompletion(
@@ -9741,9 +14242,7 @@ async def test_parallel_openai_streams_keep_prompt_responses_separate(
             stream=True,
         )
         chunks: Final = tuple([chunk async for chunk in stream])
-        response_text: Final = "".join(
-            chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices
-        )
+        response_text: Final = "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices)
         finish_reasons: Final = tuple(
             chunk.choices[0].finish_reason
             for chunk in chunks
@@ -9751,9 +14250,7 @@ async def test_parallel_openai_streams_keep_prompt_responses_separate(
         )
         return response_text, finish_reasons
 
-    responses: Final = tuple(
-        await asyncio.gather(collect("request one"), collect("request two"))
-    )
+    responses: Final = tuple(await asyncio.gather(collect("request one"), collect("request two")))
 
     assert tuple(response for response, _ in responses) == (
         "response one",
@@ -9947,9 +14444,7 @@ def test_streaming_openai_usage_includes_test_owned_cost(
             "object": "chat.completion.chunk",
             "created": 1,
             "model": model_name,
-            "choices": [
-                {"index": 0, "delta": {"role": "assistant", "content": "priced"}, "finish_reason": None}
-            ],
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "priced"}, "finish_reason": None}],
         },
         {
             "id": "chatcmpl-cost",
@@ -9984,9 +14479,7 @@ def test_streaming_openai_usage_includes_test_owned_cost(
     )
     stream_chunks: Final = tuple(stream)
     usage_chunks: Final = tuple(
-        getattr(chunk, "usage", None)
-        for chunk in stream_chunks
-        if getattr(chunk, "usage", None) is not None
+        getattr(chunk, "usage", None) for chunk in stream_chunks if getattr(chunk, "usage", None) is not None
     )
     assert len(usage_chunks) == 1
     assert usage_chunks[0].cost == pytest.approx(4 * 0.001 + 2 * 0.002)
@@ -10002,9 +14495,7 @@ def test_completion_ensure_alternating_roles_sends_continue_messages(respx_mock:
                 "object": "chat.completion",
                 "created": 0,
                 "model": "databricks-meta-llama-3-1-70b-instruct",
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": "Sure"}, "finish_reason": "stop"}
-                ],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Sure"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 40, "completion_tokens": 1, "total_tokens": 41},
             },
         )
@@ -10214,16 +14705,38 @@ def test_azure_ai_forwards_reasoning_effort_once_the_deployment_declares_levels(
     assert _chat_body_sent(respx_mock, "azure_ai/my-kimi", "adaptive", _KIMI_DEPLOYMENT)["reasoning_effort"] == (
         "adaptive"
     )
-    assert _chat_body_sent(respx_mock, "azure_ai/my-kimi", "none", {"reasoning_effort_levels": ["low", "high"]})[
-        "reasoning_effort"
-    ] == "none"
+    assert (
+        _chat_body_sent(respx_mock, "azure_ai/my-kimi", "none", {"reasoning_effort_levels": ["low", "high"]})[
+            "reasoning_effort"
+        ]
+        == "none"
+    )
 
 
-def test_a_model_map_declaration_alone_leaves_reasoning_effort_to_drop_params(
-    local_model_cost_map: None, respx_mock: respx.MockRouter
+@pytest.fixture
+def foundry_reasoner_row(monkeypatch: pytest.MonkeyPatch) -> str:
+    from litellm.litellm_core_utils.get_model_cost_map import (
+        GetModelCostMap,
+        ModelCostMapReloaded,
+        install_model_cost_map,
+    )
+
+    model: Final = "azure_ai/FW-Reasoner"
+    monkeypatch.setattr(litellm, "model_cost", litellm.model_cost)
+    catalog: Final = {
+        **GetModelCostMap.load_local_model_cost_map(),
+        model: {"litellm_provider": "azure_ai", "mode": "chat", "reasoning_effort_levels": ["low", "high", "max"]},
+    }
+    assert isinstance(install_model_cost_map(json.dumps(catalog).encode()), ModelCostMapReloaded)
+    return model
+
+
+def test_a_model_map_declaration_alone_checks_reasoning_effort_without_rounding_it(
+    foundry_reasoner_row: str, respx_mock: respx.MockRouter
 ) -> None:
+    assert _chat_body_sent(respx_mock, foundry_reasoner_row, "low", {"id": "reasoner-1"})["reasoning_effort"] == "low"
     assert "reasoning_effort" not in _chat_body_sent(
-        respx_mock, "azure_ai/FW-Kimi-K3", "medium", {"id": "kimi-azure-1"}, drop_params=True
+        respx_mock, foundry_reasoner_row, "medium", {"id": "reasoner-1"}, drop_params=True
     )
 
 
@@ -10351,7 +14864,9 @@ def test_a_default_effort_beside_a_thinking_budget_sends_no_effort_on_a_declarin
         thinking={"type": "enabled", "budget_tokens": 2048, **display},
         **default_effort,
     )
-    adaptive_alone: Final = body_sent(respx_mock, _OPUS_DECLARING_LOW_AND_HIGH, thinking={"type": "adaptive", **display})
+    adaptive_alone: Final = body_sent(
+        respx_mock, _OPUS_DECLARING_LOW_AND_HIGH, thinking={"type": "adaptive", **display}
+    )
 
     assert "output_config" not in defaulted
     assert defaulted == adaptive_alone
@@ -10884,7 +15399,9 @@ async def test_aspeech_answers_a_non_string_provider_hint_with_a_bad_request(
     hint: str, respx_mock: respx.MockRouter
 ) -> None:
     with pytest.raises(litellm.BadRequestError) as raised:
-        await litellm.aspeech(model="kokoro", input="hello", voice="alloy", api_key="fake_openai_api_key", **{hint: 123})
+        await litellm.aspeech(
+            model="kokoro", input="hello", voice="alloy", api_key="fake_openai_api_key", **{hint: 123}
+        )
 
     assert raised.value.status_code == 400
     assert f"Invalid {hint}" in raised.value.message
@@ -11060,6 +15577,111 @@ def _mock_pdf_chat_route(respx_mock: respx.MockRouter, api_base: str) -> respx.R
             },
         )
     )
+
+
+_AUDIO_FILE: Final = {"file_data": "data:audio/mpeg;base64,SUQz"}
+_AUDIO_SLICE: Final = {"start_offset": "60s", "end_offset": "90s"}
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_drop_params_drops_gemini_slices_sent_to_another_provider(
+    respx_mock: respx.MockRouter, drop_params: bool
+) -> None:
+    api_base: Final = "http://localhost:12361/v1"
+    _mock_pdf_chat_route(respx_mock, api_base)
+
+    litellm.completion(
+        model="openai/qa-audio-model",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    _SUMMARIZE_TEXT_PART,
+                    {"type": "file", "file": {**_AUDIO_FILE, "audio_metadata": _AUDIO_SLICE}},
+                ],
+            }
+        ],
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        drop_params=drop_params,
+    )
+
+    sent_file: Final = _sent_messages(respx_mock)[0]["content"][1]["file"]
+    assert (sent_file["file_data"], sent_file.get("audio_metadata")) == (
+        _AUDIO_FILE["file_data"],
+        None if drop_params else _AUDIO_SLICE,
+    )
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_drop_params_drops_video_url_slices_sent_to_another_provider(
+    respx_mock: respx.MockRouter, drop_params: bool
+) -> None:
+    api_base: Final = "http://localhost:12363/v1"
+    _mock_pdf_chat_route(respx_mock, api_base)
+    video_url: Final = {"url": "https://example.com/clip.mp4"}
+    video_slice: Final = {"start_offset": "35s", "end_offset": "59s", "content_layers": ["FRAMES"]}
+
+    litellm.completion(
+        model="openai/qa-video-model",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    _SUMMARIZE_TEXT_PART,
+                    {"type": "video_url", "video_url": {**video_url, "video_metadata": video_slice}},
+                ],
+            }
+        ],
+        api_base=api_base,
+        api_key="fake_openai_api_key",
+        drop_params=drop_params,
+    )
+
+    assert _sent_messages(respx_mock)[0]["content"][1]["video_url"] == (
+        video_url if drop_params else {**video_url, "video_metadata": video_slice}
+    )
+
+
+def test_drop_params_keeps_gemini_slices_sent_to_another_litellm_proxy(respx_mock: respx.MockRouter) -> None:
+    api_base: Final = "http://localhost:12362"
+    _mock_pdf_chat_route(respx_mock, api_base)
+    sliced_file: Final = {
+        **_AUDIO_FILE,
+        "audio_metadata": _AUDIO_SLICE,
+        "document_metadata": {"start_page": 2, "end_page": 3},
+        "video_metadata": {"start_offset": "0s", "end_offset": "10s", "content_layers": ["VISUAL"]},
+    }
+
+    litellm.completion(
+        model="litellm_proxy/my-gemini",
+        messages=[{"role": "user", "content": [_SUMMARIZE_TEXT_PART, {"type": "file", "file": sliced_file}]}],
+        api_base=api_base,
+        api_key="fake_litellm_proxy_key",
+        drop_params=True,
+    )
+
+    assert _sent_messages(respx_mock)[0]["content"][1]["file"] == sliced_file
+
+
+def test_drop_params_keeps_gemini_slices_sent_to_gemini(respx_mock: respx.MockRouter) -> None:
+    route: Final = respx_mock.post(
+        url__regex=r"https://generativelanguage\.googleapis\.com/[^/]+/models/gemini-4-argon:generateContent.*"
+    ).mock(return_value=httpx.Response(status_code=200, json=_GEMINI_REPLY))
+
+    litellm.completion(
+        model="gemini/gemini-4-argon",
+        messages=[
+            {"role": "user", "content": [{"type": "file", "file": {**_AUDIO_FILE, "audio_metadata": _AUDIO_SLICE}}]}
+        ],
+        api_key="fake_gemini_api_key",
+        drop_params=True,
+    )
+
+    assert json.loads(route.calls.last.request.read())["contents"][0]["parts"][0]["audio_metadata"] == {
+        "startOffset": "60s",
+        "endOffset": "90s",
+    }
 
 
 def test_drop_params_drops_a_pdf_the_model_cannot_read(respx_mock: respx.MockRouter) -> None:
@@ -11377,7 +15999,9 @@ async def test_converse_fallback_prices_the_current_attempt(
     }
     if asynchronous:
         with pytest.raises(litellm.BadRequestError):
-            await litellm.acompletion(model="bedrock/converse/amazon.nova-micro-v1:0", model_id=failed_profile, **kwargs)
+            await litellm.acompletion(
+                model="bedrock/converse/amazon.nova-micro-v1:0", model_id=failed_profile, **kwargs
+            )
     else:
         with pytest.raises(litellm.BadRequestError):
             litellm.completion(model="bedrock/converse/amazon.nova-micro-v1:0", model_id=failed_profile, **kwargs)
@@ -11401,9 +16025,7 @@ async def test_converse_fallback_prices_the_current_attempt(
     assert result is not None
     prices: Final = litellm.get_model_info(profile or model, custom_llm_provider="bedrock")
     expected: Final = (
-        0.001 + 0.002
-        if custom_price
-        else prices["input_cost_per_token"] + prices["output_cost_per_token"]
+        0.001 + 0.002 if custom_price else prices["input_cost_per_token"] + prices["output_cost_per_token"]
     )
     active_logging: Final = response.logging_obj if stream else logging_obj
     assert active_logging.response_cost_calculator(result) == pytest.approx(expected)
@@ -11579,7 +16201,9 @@ async def test_bedrock_strict_tools_limit_rejection_is_sent_again_without_strict
 async def test_bedrock_strict_tools_limit_rejection_reaches_the_caller_without_drop_params(
     asynchronous: bool, local_model_cost_map: None
 ) -> None:
-    sent, error = await _converse_with_a_strict_tools_limit_rejection_first(asynchronous, stream="off", drop_params=None)
+    sent, error = await _converse_with_a_strict_tools_limit_rejection_first(
+        asynchronous, stream="off", drop_params=None
+    )
 
     assert error is not None and "Too many strict tools" in str(error)
     assert len(sent) == 1
@@ -11598,6 +16222,96 @@ async def test_bedrock_strict_tools_limit_rejection_is_not_sent_again_when_no_to
 
     assert error is not None and "Too many strict tools" in str(error)
     assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("model", "tier_field", "rejection", "stream"),
+    [
+        ("converse/us.anthropic.claude-sonnet-4-6", "serviceTier", "converse", False),
+        ("converse/us.anthropic.claude-sonnet-4-6", "serviceTier", "converse", True),
+        ("chat_completions/global.openai.gpt-5.6-terra", "service_tier", "native", False),
+        ("invoke/us.amazon.nova-2-lite-v1:0", "X-Amzn-Bedrock-Service-Tier", "converse", True),
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("drop_params", [False, True], ids=["preserve", "drop"])
+async def test_bedrock_retries_rejected_service_tier_only_when_dropping_params(
+    model: str,
+    tier_field: str,
+    rejection: str,
+    stream: bool,
+    asynchronous: bool,
+    drop_params: bool,
+    local_model_cost_map: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_rate: Final = 0.001
+    if not stream and rejection == "converse":
+        monkeypatch.setitem(
+            litellm.model_cost,
+            model.removeprefix("converse/"),
+            {
+                "litellm_provider": "bedrock_converse",
+                "mode": "chat",
+                "input_cost_per_token": base_rate,
+                "output_cost_per_token": base_rate,
+                "input_cost_per_token_priority": 0.01,
+                "output_cost_per_token_priority": 0.01,
+            },
+        )
+    sent: Final[list[object]] = []  # mutable-ok: capture requests at the transport boundary
+    error_body: Final = (
+        {"error": {"message": "'priority' is not supported for 'service_tier' on this model"}}
+        if rejection == "native"
+        else {"message": "The provided service tier is not supported for this model."}
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(
+            request.headers.get(tier_field)
+            if model.startswith("invoke/")
+            else json.loads(request.content).get(tier_field)
+        )
+        if len(sent) == 1:
+            return httpx.Response(400, json=error_body)
+        if rejection == "native":
+            return httpx.Response(200, json={**_openai_chat_answer().json(), "service_tier": "default"})
+        return httpx.Response(200, content=b"" if stream else CONVERSE_ANSWER)
+
+    kwargs: Final = {
+        "model": f"bedrock/{model}",
+        "messages": [{"role": "user", "content": "hi"}],
+        "aws_access_key_id": "<ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-west-2",
+        "num_retries": 0,
+        "drop_params": drop_params,
+        "service_tier": "PrIoRiTy",
+        "stream": stream,
+    }
+    transport: Final = httpx.MockTransport(respond)
+
+    async def complete() -> object:
+        if asynchronous:
+            return await litellm.acompletion(client=AsyncHTTPHandler(transport=transport), **kwargs)
+        return litellm.completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **kwargs)
+
+    expected_tier: Final = {"type": "priority"} if tier_field == "serviceTier" else "priority"
+    if not drop_params:
+        with pytest.raises(litellm.BadRequestError, match="not supported"):
+            await complete()
+        assert sent == [expected_tier]
+        return
+
+    response: Final = await complete()
+    assert sent == [expected_tier, None]
+    if rejection == "native":
+        assert isinstance(response, litellm.ModelResponse)
+        assert response.service_tier == "default"
+    elif not stream:
+        assert isinstance(response, litellm.ModelResponse)
+        assert response.choices[0].message.content == "hi"
+        assert response._hidden_params["response_cost"] == pytest.approx(2 * base_rate)
 
 
 def test_supplied_openai_client_base_url_decides_data_residency(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -11623,3 +16337,1605 @@ def test_supplied_openai_client_base_url_decides_data_residency(monkeypatch: pyt
         )
 
     assert captured["logging_obj"].litellm_params.get("data_residency") is None
+
+
+_ALEPH_ALPHA_COMPLETE_URL: Final = "https://api.aleph-alpha.com/complete"
+
+
+def _aleph_alpha_completion() -> object:
+    return litellm.completion(
+        model="luminous-base",
+        custom_llm_provider="aleph_alpha",
+        messages=[{"role": "user", "content": "Capital of France?"}],
+        api_key="aleph-test-key",
+    )
+
+
+def test_aleph_alpha_completion_returns_each_upstream_completion_as_a_choice(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(_ALEPH_ALPHA_COMPLETE_URL).respond(
+        200,
+        json={
+            "model_version": "2022-04",
+            "completions": [
+                {"completion": " Paris", "finish_reason": "maximum_tokens"},
+                {"completion": " Lyon", "finish_reason": "end_of_text"},
+            ],
+        },
+    )
+
+    response: Final = _aleph_alpha_completion()
+
+    assert [choice.message.content for choice in response.choices] == [" Paris", " Lyon"]
+
+
+def test_aleph_alpha_error_in_a_successful_body_fails_the_call_with_the_upstream_message(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ALEPH_ALPHA_COMPLETE_URL).respond(
+        200, json={"error": "Prompt rejected by the content filter", "code": "PROMPT_REJECTED"}
+    )
+
+    with pytest.raises(APIError) as raised:
+        _aleph_alpha_completion()
+
+    assert "Prompt rejected by the content filter" in raised.value.message
+
+
+@pytest.mark.parametrize("completion", [42, None])
+def test_aleph_alpha_completion_that_is_not_text_fails_the_call(
+    respx_mock: respx.MockRouter, completion: object
+) -> None:
+    respx_mock.post(_ALEPH_ALPHA_COMPLETE_URL).respond(
+        200, json={"completions": [{"completion": completion, "finish_reason": "end_of_text"}]}
+    )
+
+    with pytest.raises(APIError):
+        _aleph_alpha_completion()
+
+
+_SPLIT_TIMEOUT: Final = httpx.Timeout(connect=1.0, read=10.0, write=None, pool=4.0)
+_SPLIT_TIMEOUT_ON_THE_WIRE: Final = MappingProxyType({"connect": 1.0, "read": 10.0, "write": None, "pool": 4.0})
+_MISTRAL_MODEL: Final = "mistral/ministral-8b-latest"
+_CHAT_COMPLETION: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-timeout",
+        "object": "chat.completion",
+        "created": 1789852145,
+        "model": "ministral-8b-latest",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+)
+_CHAT_COMPLETION_STREAM: Final = (
+    b'data: {"id":"chatcmpl-timeout","object":"chat.completion.chunk","created":1789852145,'
+    b'"model":"ministral-8b-latest","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},'
+    b'"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+)
+_ANTHROPIC_MESSAGE: Final = MappingProxyType(
+    {
+        "id": "msg_timeout",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-5",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+)
+
+
+@dataclass(slots=True)
+class _WireTimeoutRecorder:
+    body: Mapping[str, object]
+    timeouts: tuple[object, ...] = ()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.timeouts = (*self.timeouts, request.extensions["timeout"])
+        if json.loads(request.content).get("stream") is True:
+            return httpx.Response(200, content=_CHAT_COMPLETION_STREAM, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json=dict(self.body))
+
+
+async def _wire_timeouts(
+    asynchronous: bool,
+    model: str,
+    body: Mapping[str, object],
+    stream: Literal["off", "live", "fake"],
+    params: Mapping[str, object],
+) -> tuple[object, ...]:
+    recorder: Final = _WireTimeoutRecorder(body)
+    kwargs: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_key": "test-key",
+        "num_retries": 0,
+        "stream": stream != "off",
+        "fake_stream": stream == "fake",
+        **params,
+    }
+    if asynchronous:
+        async_client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(recorder))
+        try:
+            async_response: Final = await litellm.acompletion(client=async_client, **kwargs)
+            if stream != "off":
+                assert [chunk async for chunk in async_response]
+        finally:
+            await async_client.close()
+        return recorder.timeouts
+    with httpx.Client(transport=httpx.MockTransport(recorder)) as sync_client:
+        response: Final = litellm.completion(client=HTTPHandler(client=sync_client), **kwargs)
+        if stream != "off":
+            assert tuple(response)
+    return recorder.timeouts
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "model,body,route_params",
+    [
+        (_MISTRAL_MODEL, _CHAT_COMPLETION, {}),
+        ("anthropic/claude-opus-5-5", _ANTHROPIC_MESSAGE, {}),
+        ("azure_ai/mistral-medium-2505", _CHAT_COMPLETION, {"api_base": "https://timeout-test.services.ai.azure.com"}),
+    ],
+    ids=["mistral", "anthropic", "azure_ai"],
+)
+async def test_split_httpx_timeout_reaches_the_wire_for_providers_on_the_shared_httpx_handler(
+    asynchronous: bool,
+    model: str,
+    body: Mapping[str, object],
+    route_params: Mapping[str, object],
+    local_model_cost_map: None,
+) -> None:
+    sent: Final = await _wire_timeouts(asynchronous, model, body, "off", {"timeout": _SPLIT_TIMEOUT, **route_params})
+
+    assert sent == (_SPLIT_TIMEOUT_ON_THE_WIRE,)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "stream,expected",
+    [
+        ("live", {"connect": 0.5, "read": 20.0, "write": 6.0, "pool": 8.0}),
+        ("fake", {"connect": 1.0, "read": 20.0, "write": None, "pool": 8.0}),
+    ],
+)
+async def test_split_stream_timeout_bounds_a_live_stream_and_never_shortens_a_fake_one_on_the_shared_httpx_handler(
+    asynchronous: bool,
+    stream: Literal["live", "fake"],
+    expected: Mapping[str, float | None],
+    local_model_cost_map: None,
+) -> None:
+    sent: Final = await _wire_timeouts(
+        asynchronous,
+        _MISTRAL_MODEL,
+        _CHAT_COMPLETION,
+        stream,
+        {"timeout": _SPLIT_TIMEOUT, "stream_timeout": httpx.Timeout(connect=0.5, read=20.0, write=6.0, pool=8.0)},
+    )
+
+    assert sent == (expected,)
+
+
+@pytest.mark.parametrize(
+    "timeouts,expected",
+    [
+        ({"timeout": _SPLIT_TIMEOUT, "request_timeout": 3.0}, _SPLIT_TIMEOUT_ON_THE_WIRE),
+        ({"request_timeout": _SPLIT_TIMEOUT}, _SPLIT_TIMEOUT_ON_THE_WIRE),
+        ({"timeout": 2.5, "request_timeout": _SPLIT_TIMEOUT}, {"connect": 2.5, "read": 2.5, "write": 2.5, "pool": 2.5}),
+    ],
+    ids=["timeout_wins", "request_timeout_alias", "numeric_timeout_wins"],
+)
+async def test_first_set_timeout_reaches_the_wire_whole_for_providers_on_the_shared_httpx_handler(
+    timeouts: Mapping[str, object], expected: Mapping[str, float | None], local_model_cost_map: None
+) -> None:
+    sent: Final = await _wire_timeouts(False, _MISTRAL_MODEL, _CHAT_COMPLETION, "off", timeouts)
+
+    assert sent == (expected,)
+
+
+class _TimeoutRecordingLLM(CustomLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.timeouts: tuple[float | httpx.Timeout | None, ...] = ()
+
+    def completion(
+        self,
+        model: str,
+        messages: Sequence[object],
+        api_base: str,
+        custom_prompt_dict: Mapping[str, object],
+        model_response: ModelResponse,
+        print_verbose: Callable[..., object],
+        encoding: object,
+        api_key: object,
+        logging_obj: object,
+        optional_params: Mapping[str, object],
+        acompletion: object = None,
+        litellm_params: object = None,
+        logger_fn: object = None,
+        headers: Mapping[str, object] | None = None,
+        timeout: float | httpx.Timeout | None = None,
+        client: HTTPHandler | None = None,
+    ) -> ModelResponse:
+        self.timeouts = (*self.timeouts, timeout)
+        return model_response
+
+
+def _register_custom_provider(monkeypatch: pytest.MonkeyPatch, provider: str) -> _TimeoutRecordingLLM:
+    handler: Final = _TimeoutRecordingLLM()
+    monkeypatch.setattr(litellm, "provider_list", list(litellm.provider_list))
+    monkeypatch.setattr(litellm, "_custom_providers", list(litellm._custom_providers))
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": provider, "custom_handler": handler}])
+    return handler
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "model,custom_provider",
+    [
+        ("deepinfra/meta-llama/Llama-4-Maverick-17B-128E-Instruct-FP8", None),
+        ("openai/gpt-5.6", "openai"),
+    ],
+    ids=["openai_compatible_sdk", "built_in_name_registered_as_custom"],
+)
+async def test_split_httpx_timeout_reaches_the_wire_through_the_openai_sdk(
+    asynchronous: bool,
+    model: str,
+    custom_provider: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+) -> None:
+    shadowed: Final = None if custom_provider is None else _register_custom_provider(monkeypatch, custom_provider)
+    recorder: Final = _WireTimeoutRecorder(_CHAT_COMPLETION)
+    kwargs: Final = {
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "timeout": _SPLIT_TIMEOUT,
+        "num_retries": 0,
+    }
+
+    if asynchronous:
+        async with AsyncOpenAI(
+            api_key="test-key",
+            base_url="https://timeout-test.example/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(recorder)),
+        ) as async_sdk_client:
+            await litellm.acompletion(client=async_sdk_client, **kwargs)
+    else:
+        with OpenAI(
+            api_key="test-key",
+            base_url="https://timeout-test.example/v1",
+            http_client=httpx.Client(transport=httpx.MockTransport(recorder)),
+        ) as sdk_client:
+            litellm.completion(client=sdk_client, **kwargs)
+
+    assert recorder.timeouts == (_SPLIT_TIMEOUT_ON_THE_WIRE,)
+    assert shadowed is None or shadowed.timeouts == ()
+
+
+@pytest.mark.parametrize(
+    "timeout,expected",
+    [(_SPLIT_TIMEOUT, 10.0), (httpx.Timeout(connect=1.0, read=None, write=3.0, pool=4.0), 600.0)],
+    ids=["read_timeout", "unbounded_read_falls_back"],
+)
+def test_a_registered_custom_handler_still_receives_only_the_read_timeout(
+    timeout: httpx.Timeout, expected: float, monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+) -> None:
+    handler: Final = _register_custom_provider(monkeypatch, "timeout-recorder")
+
+    litellm.completion(
+        model="timeout-recorder/any-model",
+        messages=[{"role": "user", "content": "hi"}],
+        timeout=timeout,
+        num_retries=0,
+    )
+
+    assert handler.timeouts == (expected,)
+
+
+@dataclass(slots=True)
+class _SleepRecordingClock:
+    slept: tuple[float, ...] = ()
+
+    def sleep(self, seconds: float) -> None:
+        self.slept = (*self.slept, seconds)
+
+    def time(self) -> float:
+        return time.time()
+
+
+def test_a_sync_mock_timeout_still_waits_for_the_read_timeout(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+) -> None:
+    clock: Final = _SleepRecordingClock()
+    monkeypatch.setattr(litellm_main, "time", clock)
+
+    with pytest.raises(litellm.Timeout):
+        litellm.completion(
+            model=_MISTRAL_MODEL,
+            messages=[{"role": "user", "content": "hi"}],
+            timeout=_SPLIT_TIMEOUT,
+            mock_timeout=True,
+            num_retries=0,
+        )
+
+    assert clock.slept == (10.0,)
+
+
+@pytest.mark.parametrize(
+    "mock,tool_names",
+    [
+        ({"mock_response": "hi"}, ()),
+        (
+            {
+                "mock_tool_calls": [
+                    {"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                ]
+            },
+            ("lookup",),
+        ),
+    ],
+    ids=["mock_response", "mock_tool_calls"],
+)
+def test_a_mocked_completion_still_logs_only_the_read_timeout(
+    mock: Mapping[str, object], tool_names: tuple[str, ...], local_model_cost_map: None
+) -> None:
+    logging_obj: Final = _completion_logging_obj(f"mocked-split-timeout-{tool_names}")
+
+    response: Final = litellm.completion(
+        model=_MISTRAL_MODEL,
+        messages=[{"role": "user", "content": "hi"}],
+        timeout=_SPLIT_TIMEOUT,
+        litellm_logging_obj=logging_obj,
+        **mock,
+    )
+
+    message: Final = response.choices[0].message
+    assert tuple(call.function.name for call in message.tool_calls or ()) == tool_names
+    assert logging_obj.litellm_params["timeout"] == 10.0
+
+
+_MODEL_SHAPED_ROUTE_INPUTS: Final = (
+    "ft:babbage-002:acme",
+    "ft:davinci-002:acme",
+    "ft:gpt-3.5-turbo:acme",
+    "replicate/llama",
+    "my-clarifai-model",
+    "gpt-4o",
+    "an-unlisted-model",
+)
+_MODEL_LISTS_READ_BY_ROUTING: Final = (
+    "replicate_models",
+    "clarifai_models",
+    "petals_models",
+    "snowflake_models",
+    "ovhcloud_models",
+    "open_ai_chat_completion_models",
+)
+_REGISTERED_CUSTOM_LLMS: Final = ("my-custom-llm", "anthropic", "langgraph")
+_CLARIFAI_PASS: Final = "the clarifai branch, which called no handler and left completion() without a response"
+
+
+def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion: bool) -> str | None:
+    """The provider if/elif chain completion() used before the route table, as one label per branch."""
+    if custom_llm_provider == "azure":
+        return "azure"
+    if custom_llm_provider == "azure_text":
+        return "azure_text"
+    if custom_llm_provider == "deepseek":
+        return "with_provider_config"
+    if custom_llm_provider == "azure_ai":
+        return "azure_ai"
+    if (
+        custom_llm_provider == "text-completion-openai"
+        or "ft:babbage-002" in model
+        or "ft:davinci-002" in model
+        or (custom_llm_provider in litellm.openai_text_completion_compatible_providers and text_completion)
+    ):
+        return "text_completion_openai"
+    if custom_llm_provider == "fireworks_ai":
+        return "with_provider_config"
+    if custom_llm_provider == "together_ai":
+        return "with_provider_config"
+    if custom_llm_provider == "heroku":
+        return "with_provider_config"
+    if custom_llm_provider == "ragflow":
+        return "with_provider_config"
+    if custom_llm_provider == "scaledown":
+        return "with_provider_config"
+    if custom_llm_provider == "xai":
+        return "with_provider_config"
+    if custom_llm_provider == "groq":
+        return "with_provider_config"
+    if custom_llm_provider == "opencode_go":
+        return "with_provider_config"
+    if custom_llm_provider == "bedrock_mantle":
+        return "with_provider_config"
+    if custom_llm_provider == "a2a":
+        return "with_provider_config"
+    if custom_llm_provider == "gigachat":
+        return "with_provider_config"
+    if custom_llm_provider == "sap":
+        return "sap"
+    if custom_llm_provider == "aiohttp_openai":
+        return "aiohttp_openai"
+    if custom_llm_provider == "cometapi":
+        return "with_provider_config"
+    if custom_llm_provider == "minimax":
+        return "with_provider_config"
+    if custom_llm_provider == "hosted_vllm":
+        return "with_provider_config"
+    if custom_llm_provider == "edenai":
+        return "with_provider_config"
+    if custom_llm_provider == "fal_ai":
+        return "with_provider_config"
+    if (
+        model in litellm.open_ai_chat_completion_models
+        and custom_llm_provider in (None, "openai")
+        or custom_llm_provider == "custom_openai"
+        or custom_llm_provider == "deepinfra"
+        or (custom_llm_provider == "perplexity")
+        or (custom_llm_provider == "nvidia_nim")
+        or (custom_llm_provider == "cerebras")
+        or (custom_llm_provider == "baseten")
+        or (custom_llm_provider == "sambanova")
+        or (custom_llm_provider == "volcengine")
+        or (custom_llm_provider == "anyscale")
+        or (custom_llm_provider == "openai")
+        or (custom_llm_provider == "nebius")
+        or (custom_llm_provider == "wandb")
+        or (custom_llm_provider == "clarifai")
+        or (custom_llm_provider == "bigmodel")
+        or (custom_llm_provider in litellm.openai_compatible_providers)
+        or JSONProviderRegistry.exists(custom_llm_provider)
+        or ("ft:gpt-3.5-turbo" in model)
+    ):
+        return "custom_openai"
+    if custom_llm_provider == "mistral":
+        return "with_provider_config"
+    if "replicate" in model or custom_llm_provider == "replicate" or model in litellm.replicate_models:
+        return "replicate"
+    if "clarifai" in model or custom_llm_provider == "clarifai" or model in litellm.clarifai_models:
+        return _CLARIFAI_PASS
+    return _if_chain_route_below_the_clarifai_pass(model, custom_llm_provider)
+
+
+def _if_chain_route_below_the_clarifai_pass(model: str, custom_llm_provider: str | None) -> str | None:
+    if custom_llm_provider == "anthropic_text":
+        return "with_provider_config"
+    if custom_llm_provider == "anthropic":
+        return "anthropic"
+    if custom_llm_provider == "anthropic_google_cloud":
+        return "anthropic_google_cloud"
+    if custom_llm_provider == "nlp_cloud":
+        return "nlp_cloud"
+    if custom_llm_provider == "aleph_alpha":
+        return "aleph_alpha"
+    if custom_llm_provider == "cohere_chat" or custom_llm_provider == "cohere":
+        return "with_provider_config"
+    if custom_llm_provider == "maritalk":
+        return "maritalk"
+    if custom_llm_provider == "amazon_nova":
+        return "amazon_nova"
+    if custom_llm_provider == "huggingface":
+        return "with_provider_config"
+    if custom_llm_provider == "oci":
+        return "with_provider_config"
+    if custom_llm_provider == "compactifai":
+        return "with_provider_config"
+    if custom_llm_provider == "oobabooga":
+        return "oobabooga"
+    if custom_llm_provider == "databricks":
+        return "with_provider_config"
+    if custom_llm_provider == "datarobot":
+        return "with_provider_config"
+    if custom_llm_provider == "openrouter":
+        return "with_provider_config"
+    if custom_llm_provider == "nadir":
+        return "with_provider_config"
+    if custom_llm_provider == "vercel_ai_gateway":
+        return "with_provider_config"
+    if custom_llm_provider == "palm":
+        return "palm"
+    if custom_llm_provider == "vertex_ai_beta" or custom_llm_provider == "gemini":
+        return "vertex_ai_beta"
+    if custom_llm_provider == "vertex_ai":
+        return "vertex_ai"
+    if custom_llm_provider == "predibase":
+        return "predibase"
+    if custom_llm_provider == "text-completion-codestral":
+        return "text_completion_codestral"
+    if custom_llm_provider == "text-completion-inception":
+        return "text_completion_inception"
+    if custom_llm_provider in ("sagemaker_chat", "sagemaker_nova"):
+        return "with_provider_config"
+    if custom_llm_provider == "sagemaker":
+        return "sagemaker"
+    if custom_llm_provider == "bedrock":
+        return "bedrock"
+    if custom_llm_provider == "watsonx":
+        return "watsonx"
+    if custom_llm_provider == "watsonx_text":
+        return "with_provider_config"
+    if custom_llm_provider == "vllm":
+        return "vllm"
+    if custom_llm_provider == "ollama":
+        return "with_provider_config"
+    if custom_llm_provider == "ollama_chat":
+        return "with_provider_config"
+    if custom_llm_provider == "triton":
+        return "with_provider_config"
+    if custom_llm_provider == "cloudflare":
+        return "with_provider_config"
+    if custom_llm_provider == "petals" or model in litellm.petals_models:
+        return "petals"
+    if custom_llm_provider == "snowflake" or model in litellm.snowflake_models:
+        return "snowflake"
+    if custom_llm_provider == "gradient_ai":
+        return "with_provider_config"
+    if custom_llm_provider == "gdc":
+        return "gdc"
+    if custom_llm_provider == "bytez":
+        return "with_provider_config"
+    if custom_llm_provider == "lemonade":
+        return "lemonade"
+    if custom_llm_provider == "ovhcloud" or model in litellm.ovhcloud_models:
+        return "ovhcloud"
+    if custom_llm_provider == "custom":
+        return "custom"
+    if custom_llm_provider in litellm._custom_providers:
+        return "custom_providers"
+    if custom_llm_provider == "langgraph":
+        return "with_provider_config"
+    if custom_llm_provider == "microsoft_365_copilot":
+        return "microsoft_365_copilot"
+    if custom_llm_provider == "langflow":
+        return "with_provider_config"
+    if custom_llm_provider == "databricks_agent":
+        return "with_provider_config"
+    return None
+
+
+def _if_chain_branches(
+    model: str, custom_llm_provider: str | None, text_completion: bool
+) -> tuple[str | None, str | None]:
+    """The branch the if/elif chain reached, and the branch the route table is expected to pick for the same call.
+
+    They differ only on the clarifai branch, where the table carries on to the branches below it.
+    """
+    reached: Final = _if_chain_route(model, custom_llm_provider, text_completion)
+    return (
+        reached,
+        _if_chain_route_below_the_clarifai_pass(model, custom_llm_provider) if reached == _CLARIFAI_PASS else reached,
+    )
+
+
+def _cost_map_route_cases(key: str, info: Mapping[str, object]) -> Iterator[tuple[str, str | None, bool]]:
+    provider: Final = info.get("litellm_provider")
+    return product(
+        (key, key.split("/", 1)[-1]),
+        (provider if isinstance(provider, str) else None, None),
+        (True, False),
+    )
+
+
+def _route_cases() -> set[tuple[str, str | None, bool]]:
+    providers: Final = (
+        {provider.value for provider in LlmProviders}
+        | set(litellm.openai_compatible_providers)
+        | set(litellm.openai_text_completion_compatible_providers)
+        | set(JSONProviderRegistry.list_providers())
+        | {"palm", "text-completion-openai", "custom", "custom_openai", "an-unknown-provider", None}
+        | set(_REGISTERED_CUSTOM_LLMS)
+    )
+    listed_models: Final = chain.from_iterable(
+        sorted(getattr(litellm, name))[:2] for name in _MODEL_LISTS_READ_BY_ROUTING
+    )
+    cost_map: Final = chain.from_iterable(_cost_map_route_cases(key, info) for key, info in litellm.model_cost.items())
+    return {*product((*_MODEL_SHAPED_ROUTE_INPUTS, *listed_models), providers, (True, False)), *cost_map}
+
+
+def test_completion_routes_split_every_provider_and_cost_map_model_the_way_the_if_chain_did(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "_custom_providers", list(_REGISTERED_CUSTOM_LLMS))
+    cases: Final = _route_cases()
+
+    pairings: Final = {(*_if_chain_branches(*case), litellm_main._completion_route(*case)) for case in cases}
+    branches: Final = {reached for reached, _, _ in pairings}
+
+    assert len(cases) > 10_000
+    assert {None, _CLARIFAI_PASS} <= branches
+    assert pairings == {
+        (reached, routed, None if routed is None else getattr(litellm_main, f"_complete_{routed}"))
+        for reached, routed, _ in pairings
+    }
+
+
+class _FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: tuple[tuple[object, object], ...] = ()
+
+    def log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.failures = (*self.failures, (kwargs.get("api_key"), kwargs.get("original_response")))
+
+
+class _OciSignerThatSignsNothing:
+    def do_request_sign(self, request: object, enforce_content_headers: bool = True) -> None:
+        return None
+
+
+_PARAMS_A_PROVIDER_NEEDS_TO_BUILD_ITS_REQUEST: Final[Mapping[str, Mapping[str, object]]] = {
+    "oci": {"oci_signer": _OciSignerThatSignsNothing(), "oci_compartment_id": "a-compartment"},
+    "sagemaker_chat": {"sagemaker_base_url": "http://192.0.2.1/invocations"},
+    "sagemaker_nova": {"sagemaker_base_url": "http://192.0.2.1/invocations"},
+}
+
+
+def _provider_params(model: str) -> Mapping[str, object]:
+    return _PARAMS_A_PROVIDER_NEEDS_TO_BUILD_ITS_REQUEST.get(model.partition("/")[0], {})
+
+
+def _logged_failures(monkeypatch: pytest.MonkeyPatch, model: str, api_key: str) -> tuple[tuple[object, object], ...]:
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = httpx.MockTransport(lambda _: httpx.Response(500, json={"error": "upstream failed"}))
+    with pytest.raises((litellm.InternalServerError, litellm.ServiceUnavailableError)):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            api_key=api_key,
+            api_base="https://example.invalid",
+            client=HTTPHandler(client=httpx.Client(transport=upstream)),
+            num_retries=0,
+            **_provider_params(model),
+        )
+    return recorder.failures
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek/deepseek-chat",
+        "together_ai/some-model",
+        "heroku/some-model",
+        "ragflow/chat/abc/model",
+        "scaledown/compress",
+        "xai/grok-3",
+        "fireworks_ai/some-model",
+        "databricks/some-model",
+    ],
+)
+def test_failure_callbacks_see_the_callers_api_key_and_the_upstream_error(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    api_key: Final = "-".join(["caller", "key"])
+
+    assert _logged_failures(monkeypatch, model, api_key) == ((api_key, '{"error":"upstream failed"}'),)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "opencode_go/some-model",
+        "oci/some-model",
+        "datarobot/azure/gpt-4o",
+        "sagemaker_chat/some-endpoint",
+        "sagemaker_nova/some-endpoint",
+        "groq/some-model",
+        "mistral/some-model",
+        "minimax/some-model",
+        "compactifai/some-model",
+    ],
+)
+def test_failure_callbacks_get_no_upstream_error_for_providers_that_never_logged_it(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    api_key: Final = "-".join(["caller", "key"])
+
+    assert _logged_failures(monkeypatch, model, api_key) == ((api_key, None),)
+
+
+def _sent_request(monkeypatch: pytest.MonkeyPatch, model: str, **call: object) -> httpx.Request:
+    sent: Final[list[httpx.Request]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(500, json={"error": "stop here"})
+
+    with pytest.raises((litellm.APIError, litellm.InternalServerError)):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+            num_retries=0,
+            **call,
+        )
+    return sent[0]
+
+
+def _requests_per_client(
+    monkeypatch: pytest.MonkeyPatch, model: str, **call: object
+) -> tuple[tuple[httpx.Request, ...], tuple[httpx.Request, ...]]:
+    on_callers_client: Final[list[httpx.Request]] = []  # mutable-ok: filled by the caller's mock transport
+    on_default_client: Final[list[httpx.Request]] = []  # mutable-ok: filled by the default mock transport
+
+    def answer_caller(request: httpx.Request) -> httpx.Response:
+        on_callers_client.append(request)
+        return httpx.Response(500, json={"error": "stop here"})
+
+    def answer_default(request: httpx.Request) -> httpx.Response:
+        on_default_client.append(request)
+        return httpx.Response(500, json={"error": "stop here"})
+
+    monkeypatch.setattr(litellm, "sync_transport", httpx.MockTransport(answer_default), raising=False)
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", litellm.LLMClientCache())
+
+    with pytest.raises((litellm.APIError, litellm.InternalServerError)):
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer_caller))),
+            **call,
+        )
+    return tuple(on_callers_client), tuple(on_default_client)
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("cohere/command-r", "http://cohere.invalid/v1/chat"),
+        ("cohere_chat/command-r", "http://cohere.invalid/v1/chat"),
+        ("anthropic_text/claude-2", "http://anthropic.invalid/v1/complete"),
+        ("triton/some-model", "http://triton.invalid/v2/models/some-model/infer"),
+        ("cloudflare/some-model", "http://cloudflare.invalid/run/"),
+        ("gradient_ai/some-model", "http://gradient.invalid/v1/chat/completions"),
+    ],
+)
+def test_calls_do_not_go_out_on_the_callers_client_for_providers_that_never_used_it(
+    monkeypatch: pytest.MonkeyPatch, model: str, api_base: str
+) -> None:
+    on_callers_client, on_default_client = _requests_per_client(
+        monkeypatch, model, api_key="-".join(["caller", "key"]), api_base=api_base
+    )
+
+    assert (len(on_callers_client), [request.url.host for request in on_default_client]) == (
+        0,
+        [httpx.URL(api_base).host],
+    )
+
+
+@pytest.mark.parametrize("model", ["groq/some-model", "mistral/some-model", "huggingface/together/some-model"])
+def test_calls_go_out_on_the_callers_client(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+    on_callers_client, on_default_client = _requests_per_client(
+        monkeypatch, model, api_key="-".join(["caller", "key"]), api_base="http://provider.invalid/v1"
+    )
+
+    assert (len(on_callers_client), len(on_default_client)) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("model", "env_var", "header", "scheme"),
+    [
+        ("anthropic_text/claude-2", "ANTHROPIC_API_KEY", "x-api-key", ""),
+        ("huggingface/together/some-model", "HF_TOKEN", "authorization", "Bearer "),
+        ("huggingface/together/some-model", "HUGGINGFACE_API_KEY", "authorization", "Bearer "),
+        ("ollama_chat/llama3", "OLLAMA_API_KEY", "authorization", "Bearer "),
+    ],
+)
+def test_a_key_set_only_in_the_environment_reaches_the_provider(
+    monkeypatch: pytest.MonkeyPatch, model: str, env_var: str, header: str, scheme: str
+) -> None:
+    key: Final = "-".join(["env", "only", "key"])
+    for name in ("ANTHROPIC_API_KEY", "HF_TOKEN", "HUGGINGFACE_API_KEY", "OLLAMA_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(env_var, key)
+
+    on_callers_client, on_default_client = _requests_per_client(
+        monkeypatch, model, api_base="http://provider.invalid/v1"
+    )
+
+    assert [request.headers[header] for request in (*on_callers_client, *on_default_client)] == [f"{scheme}{key}"]
+
+
+_CHAT_COMPLETION: Final[Mapping[str, object]] = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "some-model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+def _response_and_what_the_logger_saw(model: str) -> tuple[object, tuple[object, ...]]:
+    seen: Final[list[object]] = []  # mutable-ok: filled by the logger_fn below
+
+    def logger_fn(model_call_details: Mapping[str, object]) -> None:
+        seen.append(model_call_details.get("original_response"))
+
+    upstream: Final = httpx.MockTransport(lambda _: httpx.Response(200, json=dict(_CHAT_COMPLETION)))
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="-".join(["caller", "key"]),
+        api_base="https://example.invalid",
+        client=HTTPHandler(client=httpx.Client(transport=upstream)),
+        logger_fn=logger_fn,
+    )
+    return response, tuple(seen)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "cometapi/some-model",
+        "minimax/some-model",
+        "hosted_vllm/some-model",
+        "nadir/some-model",
+        "edenai/openai/some-model",
+        "openrouter/openai/some-model",
+    ],
+)
+def test_the_parsed_response_is_logged_for_providers_that_always_logged_it(model: str) -> None:
+    response, seen = _response_and_what_the_logger_saw(model)
+
+    assert [logged for logged in seen if logged is response] == [response]
+
+
+@pytest.mark.parametrize("model", ["groq/some-model", "mistral/some-model", "deepseek/some-model"])
+def test_the_parsed_response_is_not_logged_for_providers_that_never_logged_it(model: str) -> None:
+    response, seen = _response_and_what_the_logger_saw(model)
+
+    assert len(seen) > 0
+    assert [logged for logged in seen if logged is response] == []
+
+
+@pytest.mark.parametrize("provider", ["openai_like", "custom"])
+def test_an_ovhcloud_catalog_model_goes_to_ovhcloud_under_another_provider_name(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    key: Final = "-".join(["ovhcloud", "env", "key"])
+    monkeypatch.setenv("OVHCLOUD_API_KEY", key)
+    monkeypatch.delenv("OVHCLOUD_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "ovhcloud_models", {"ovhcloud/some-catalog-model"})
+
+    request: Final = _sent_request(monkeypatch, "ovhcloud/some-catalog-model", custom_llm_provider=provider)
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions",
+        f"Bearer {key}",
+    )
+
+
+def test_groq_key_set_on_litellm_reaches_groq_at_the_env_api_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    key: Final = "-".join(["groq", "module", "key"])
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("GROQ_API_BASE", "https://groq.example.invalid/v1")
+    monkeypatch.setattr(litellm, "groq_key", key)
+
+    request: Final = _sent_request(monkeypatch, "groq/llama-3.1-8b-instant")
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://groq.example.invalid/v1/chat/completions",
+        f"Bearer {key}",
+    )
+
+
+def test_minimax_env_key_wins_over_the_global_litellm_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    env_key: Final = "-".join(["minimax", "env", "key"])
+    monkeypatch.setenv("MINIMAX_API_KEY", env_key)
+    monkeypatch.delenv("MINIMAX_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "api_key", "-".join(["global", "key"]))
+
+    request: Final = _sent_request(monkeypatch, "minimax/MiniMax-M2")
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://api.minimax.io/v1/chat/completions",
+        f"Bearer {env_key}",
+    )
+
+
+def test_ollama_chat_global_api_base_wins_over_the_callers_api_base(monkeypatch: pytest.MonkeyPatch) -> None:
+    key: Final = "-".join(["ollama", "caller", "key"])
+    monkeypatch.setattr(litellm, "api_base", "https://global.example.invalid")
+
+    request: Final = _sent_request(
+        monkeypatch, "ollama_chat/llama3", api_base="https://caller.example.invalid", api_key=key
+    )
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://global.example.invalid/api/chat",
+        f"Bearer {key}",
+    )
+
+
+def test_openrouter_sends_its_attribution_headers_under_the_global_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OR_SITE_URL", raising=False)
+    monkeypatch.setenv("OR_APP_NAME", "my-app")
+    monkeypatch.setattr(litellm, "headers", {"X-Title": "from-global", "x-team": "sdk"})
+
+    request: Final = _sent_request(monkeypatch, "openrouter/openai/gpt-4o-mini", api_key="-".join(["or", "key"]))
+
+    assert (
+        str(request.url),
+        request.headers["http-referer"],
+        request.headers["x-title"],
+        request.headers["x-team"],
+    ) == ("https://openrouter.ai/api/v1/chat/completions", "https://litellm.ai", "from-global", "sdk")
+
+
+def test_mistral_falls_back_to_the_key_set_on_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
+    key: Final = "-".join(["global", "only", "key"])
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("MISTRAL_API_BASE", raising=False)
+    monkeypatch.setattr(litellm, "api_key", key)
+
+    request: Final = _sent_request(monkeypatch, "mistral/mistral-small-latest")
+
+    assert (str(request.url), request.headers["authorization"]) == (
+        "https://api.mistral.ai/v1/chat/completions",
+        f"Bearer {key}",
+    )
+
+
+def test_fal_ai_refuses_streaming_before_any_request_is_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: Final[list[httpx.Request]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    with pytest.raises(litellm.BadRequestError, match="do not support streaming"):
+        litellm.completion(
+            model="fal_ai/openai/gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="-".join(["fal", "key"]),
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+            stream=True,
+            num_retries=0,
+        )
+
+    assert sent == []
+
+
+class _ConnectorThatRefusesEveryRequest(aiohttp.BaseConnector):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests_refused = 0
+
+    async def connect(self, req: object, traces: object, timeout: object) -> NoReturn:
+        self.requests_refused += 1
+        raise aiohttp.ClientConnectionError("no network in unit tests")
+
+
+async def _requests_sent_on_the_callers_shared_session(monkeypatch: pytest.MonkeyPatch, model: str) -> int:
+    connector: Final = _ConnectorThatRefusesEveryRequest()
+    monkeypatch.setattr(litellm, "in_memory_llm_clients_cache", litellm.LLMClientCache())
+    async with aiohttp.ClientSession(connector=connector) as shared_session:
+        with pytest.raises(
+            (
+                litellm.APIConnectionError,
+                litellm.APIError,
+                litellm.InternalServerError,
+                litellm.ServiceUnavailableError,
+            )
+        ):
+            await litellm.acompletion(
+                model=model,
+                messages=[{"role": "user", "content": "hi"}],
+                api_key="-".join(["caller", "key"]),
+                api_base="http://192.0.2.1",
+                shared_session=shared_session,
+                num_retries=0,
+                **_provider_params(model),
+            )
+    return connector.requests_refused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "deepseek/deepseek-chat",
+        "together_ai/some-model",
+        "opencode_go/some-model",
+        "groq/some-model",
+        "mistral/some-model",
+    ],
+)
+async def test_async_calls_send_the_request_on_the_callers_shared_session(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "oci/some-model",
+        "datarobot/azure/gpt-4o",
+        "sagemaker_chat/some-endpoint",
+        "sagemaker_nova/some-endpoint",
+        "huggingface/together/some-model",
+        "compactifai/some-model",
+        "databricks/some-model",
+    ],
+)
+async def test_async_calls_ignore_the_callers_shared_session_for_providers_that_never_used_it(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 0
+
+
+_CHAT_COMPLETION_BODY: Final = {
+    "id": "chatcmpl-own-key",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "some-model",
+    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "pong"}}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+def _clear_provider_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in tuple(os.environ):
+        if any(marker in name for marker in ("KEY", "TOKEN", "SECRET")):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", None)
+
+
+@pytest.mark.parametrize("openai_key_source", ["env", "global"])
+@pytest.mark.parametrize(
+    "provider",
+    [
+        "ai21",
+        "ai21_chat",
+        "aiml",
+        "baseten",
+        "cerebras",
+        "clarifai",
+        "clf_ai_gateway",
+        "codestral",
+        "dashscope",
+        "deepinfra",
+        "empower",
+        "featherless_ai",
+        "friendliai",
+        "galadriel",
+        "github",
+        "hyperbolic",
+        "inception",
+        "lambda_ai",
+        "meta_llama",
+        "modelscope",
+        "moonshot",
+        "morph",
+        "nebius",
+        "novita",
+        "nscale",
+        "nvidia_nim",
+        "perplexity",
+        "qwen_ai_platform",
+        "qwencloud",
+        "sambanova",
+        "tencent",
+        "text-completion-inception",
+        "v0",
+        "vercel_ai_gateway",
+        "volcengine",
+        "wandb",
+        "zai",
+    ],
+)
+def test_openai_compatible_provider_without_its_own_key_never_receives_the_openai_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, openai_key_source: str
+):
+    _clear_provider_credentials(monkeypatch)
+    if openai_key_source == "env":
+        monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    else:
+        monkeypatch.setattr(litellm, "openai_key", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY))
+
+    with pytest.raises(litellm.AuthenticationError) as raised:
+        litellm.completion(
+            model=f"{provider}/a.b.c",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base="https://provider.internal/v1",
+        )
+
+    assert provider in str(raised.value)
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("provider", "sent_authorization"),
+    [
+        ("openai", "Bearer openai-only-value"),
+        ("custom_openai", "Bearer openai-only-value"),
+        ("litellm_proxy", "Bearer openai-only-value"),
+        ("xinference", "Bearer stub-xinference-key"),
+    ],
+)
+def test_openai_key_fallback_stays_on_openai_routes_and_xinference_keeps_its_stub(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, sent_authorization: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    response: Final = litellm.completion(
+        model=f"{provider}/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert response.choices[0].message.content == "pong"
+    assert route.calls.last.request.headers["authorization"] == sent_authorization
+
+
+def test_openai_compatible_provider_sends_its_own_key_when_the_openai_key_is_also_set(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "cerebras-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="cerebras/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer cerebras-value"
+
+
+@pytest.mark.parametrize("openai_base_variable", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda: litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}]),
+        lambda: litellm.text_completion(model="xinference/some-model", prompt="ping"),
+        lambda: litellm.speech(model="xinference/some-model", input="ping", voice="alloy"),
+        lambda: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav")
+        ),
+    ],
+    ids=["chat", "text-completion", "speech", "transcription"],
+)
+def test_xinference_without_its_own_base_or_key_still_follows_the_openai_base_without_the_openai_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call_xinference: Callable[[], object],
+    openai_base_variable: str,
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv(openai_base_variable, "https://shared-gateway.internal/v1")
+    route: Final = respx_mock.route(host="shared-gateway.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    call_xinference()
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer stub-xinference-key"]]
+
+
+@pytest.mark.parametrize("key_source", ["api_key", "litellm.api_key", "XINFERENCE_API_KEY"])
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda **kwargs: litellm.completion(
+            model="xinference/some-model", messages=[{"role": "user", "content": "ping"}], **kwargs
+        ),
+        lambda **kwargs: litellm.text_completion(model="xinference/some-model", prompt="ping", **kwargs),
+        lambda **kwargs: litellm.speech(model="xinference/some-model", input="ping", voice="alloy", **kwargs),
+        lambda **kwargs: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"), **kwargs
+        ),
+    ],
+    ids=["chat", "text-completion", "speech", "transcription"],
+)
+def test_xinference_key_from_any_source_never_follows_the_openai_base(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call_xinference: Callable[..., object],
+    key_source: str,
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://shared-gateway.internal/v1")
+    if key_source == "litellm.api_key":
+        monkeypatch.setattr(litellm, "api_key", "xinference-only-value")
+    elif key_source == "XINFERENCE_API_KEY":
+        monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-only-value")
+    openai_base_route: Final = respx_mock.route(host="shared-gateway.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+    xinference_route: Final = respx_mock.route(host="127.0.0.1").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    call_xinference(**({"api_key": "xinference-only-value"} if key_source == "api_key" else {}))
+
+    assert openai_base_route.call_count == 0
+    assert [call.request.headers.get_list("authorization") for call in xinference_route.calls] == [
+        ["Bearer xinference-only-value"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("provider", "sent"),
+    [
+        ("nvidia_nim", ["Bearer first-caller-value", "Bearer second-caller-value"]),
+        ("publicai", ["Bearer second-caller-value"]),
+    ],
+)
+@pytest.mark.parametrize("second_spelling", ["Authorization", "AUTHORIZATION"])
+def test_two_spellings_of_the_caller_authorization_header_both_reach_a_provider_without_a_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, sent: list[str], second_spelling: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model=f"{provider}/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        extra_headers={"authorization": "Bearer first-caller-value", second_spelling: "Bearer second-caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [sent]
+
+
+def test_xinference_key_goes_to_the_xinference_base_not_the_openai_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-value")
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openai.internal/v1")
+    openai_route: Final = respx_mock.route(host="openai.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+    xinference_route: Final = respx_mock.post("https://xinference.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}])
+
+    assert openai_route.call_count == 0
+    assert xinference_route.calls.last.request.headers["authorization"] == "Bearer xinference-value"
+
+
+@pytest.mark.parametrize("header_param", ["headers", "extra_headers"])
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_for_another_provider(
+    header_param: str, header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="cerebras/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        **{header_param: {header_name: "Bearer caller-value"}},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+def test_lowercase_caller_authorization_header_still_replaces_the_own_key_of_a_json_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("PUBLICAI_API_KEY", "publicai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="publicai/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        extra_headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+def test_text_completion_keeps_sending_the_provider_key_next_to_a_lowercase_caller_authorization_header(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("TOGETHERAI_API_KEY", "together-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.text_completion(
+        model="together_ai/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ["Bearer caller-value", "Bearer together-only-value"]
+    ]
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_for_another_provider_text_completion(
+    header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.text_completion(
+        model="together_ai/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={header_name: "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+def test_inception_fim_with_only_a_caller_authorization_header_never_receives_the_openai_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY))
+
+    with pytest.raises(litellm.AuthenticationError):
+        litellm.completion(
+            model="text-completion-inception/some-model",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base="https://provider.internal/v1",
+            headers={"Authorization": "Bearer caller-value"},
+        )
+
+    assert route.call_count == 0
+
+
+def test_inception_fim_on_a_caller_base_still_sends_the_global_litellm_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setattr(litellm, "api_key", "global-litellm-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/fim/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="text-completion-inception/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer global-litellm-value"]]
+
+
+def test_xinference_chat_honors_the_global_api_base(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    monkeypatch.setattr(litellm, "api_base", "https://global.internal/v1")
+    route: Final = respx_mock.post("https://global.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}])
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer stub-xinference-key"
+
+
+_PROVIDERS_THAT_BORROWED_THE_OPENAI_KEY_OUTSIDE_CHAT: Final = (
+    "cerebras",
+    "fireworks_ai",
+    "nebius",
+    "nvidia_nim",
+    "sambanova",
+    "together_ai",
+    "wandb",
+)
+
+
+def _embed(model: str) -> object:
+    return litellm.embedding(model=model, input=["ping"], api_base="https://provider.internal/v1")
+
+
+def _speak(model: str) -> object:
+    return litellm.speech(model=model, input="ping", voice="alloy", api_base="https://provider.internal/v1")
+
+
+def _transcribe(model: str) -> object:
+    return litellm.transcription(
+        model=model,
+        file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"),
+        api_base="https://provider.internal/v1",
+    )
+
+
+_NON_CHAT_CALLS: Final = {"embedding": _embed, "speech": _speak, "transcription": _transcribe}
+_NON_CHAT_RESPONSES: Final = {
+    "embedding": httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "model": "some-model",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+    ),
+    "speech": httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"}),
+    "transcription": httpx.Response(200, json={"text": "pong"}),
+}
+_NON_CHAT_PROVIDERS: Final = {
+    "embedding": ("azure_ai", "fireworks_ai", "mistral", "nebius", "nvidia_nim", "together_ai", "wandb"),
+    "speech": (*_PROVIDERS_THAT_BORROWED_THE_OPENAI_KEY_OUTSIDE_CHAT, "groq", "deepseek", "xai", "volcengine"),
+    "transcription": (*_PROVIDERS_THAT_BORROWED_THE_OPENAI_KEY_OUTSIDE_CHAT, "groq", "deepseek", "dashscope"),
+}
+
+
+def _endpoint_provider_pairs() -> Iterator[tuple[str, str]]:
+    for endpoint, providers in _NON_CHAT_PROVIDERS.items():
+        yield from ((endpoint, provider) for provider in providers)
+
+
+def _endpoint_route_authorizations() -> Iterator[tuple[str, str, str]]:
+    for endpoint in _NON_CHAT_PROVIDERS:
+        yield (endpoint, "openai", "Bearer openai-only-value")
+        yield (endpoint, "litellm_proxy", "Bearer openai-only-value")
+        yield (endpoint, "xinference", "Bearer stub-xinference-key")
+
+
+@pytest.mark.parametrize("openai_key_source", ["env", "global"])
+@pytest.mark.parametrize(
+    ("endpoint", "provider"),
+    list(_endpoint_provider_pairs()),
+)
+def test_provider_without_its_own_key_never_receives_the_openai_key_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str, provider: str, openai_key_source: str
+):
+    _clear_provider_credentials(monkeypatch)
+    if openai_key_source == "env":
+        monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    else:
+        monkeypatch.setattr(litellm, "openai_key", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=_NON_CHAT_RESPONSES[endpoint])
+
+    with pytest.raises(litellm.AuthenticationError) as raised:
+        _NON_CHAT_CALLS[endpoint](f"{provider}/a.b.c")
+
+    assert provider in str(raised.value)
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "provider", "sent_authorization"),
+    list(_endpoint_route_authorizations()),
+)
+def test_openai_routes_keep_the_openai_key_and_xinference_keeps_its_stub_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str, provider: str, sent_authorization: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=_NON_CHAT_RESPONSES[endpoint])
+
+    _NON_CHAT_CALLS[endpoint](f"{provider}/some-model")
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [[sent_authorization]]
+
+
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda: litellm.embedding(model="xinference/some-model", input=["ping"]),
+        lambda: litellm.speech(model="xinference/some-model", input="ping", voice="alloy"),
+        lambda: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav")
+        ),
+    ],
+    ids=["embedding", "speech", "transcription"],
+)
+def test_xinference_key_only_goes_to_the_xinference_base_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, call_xinference: Callable[[], object], request
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-only-value")
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    route: Final = respx_mock.route().mock(return_value=_NON_CHAT_RESPONSES[request.node.callspec.id])
+
+    call_xinference()
+
+    assert [(call.request.url.host, call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ("xinference.internal", ["Bearer xinference-only-value"])
+    ]
+
+
+@pytest.mark.parametrize("endpoint", ["embedding", "speech", "transcription"])
+def test_provider_sends_its_own_key_outside_chat_when_the_openai_key_is_also_set(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=_NON_CHAT_RESPONSES[endpoint])
+
+    _NON_CHAT_CALLS[endpoint]("fireworks_ai/some-model")
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer fireworks-only-value"]]
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_on_another_provider_embedding(
+    header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=_NON_CHAT_RESPONSES["embedding"])
+
+    litellm.embedding(
+        model="together_ai/some-model",
+        input=["ping"],
+        api_base="https://provider.internal/v1",
+        headers={header_name: "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]

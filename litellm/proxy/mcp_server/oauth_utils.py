@@ -1,19 +1,27 @@
 """Shared helpers for the MCP OAuth authorization endpoints
 (BYOK + discoverable / pass-through OAuth proxy)."""
 
+import asyncio
+import json
 import os
 import re
-from collections.abc import Mapping
+import ssl
+import time
+from collections.abc import Collection, Iterable, Mapping, Set
 from dataclasses import dataclass
 from ipaddress import ip_address
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NoReturn
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeAlias, TypedDict
 from urllib.parse import ParseResult, parse_qsl, urlencode, urlparse, urlsplit, urlunparse, urlunsplit
 
+import httpcore
+import httpx
 from fastapi import HTTPException, Request
 from starlette.types import Scope
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url, has_http_origin
 from litellm.proxy.auth.ip_address_utils import IPAddressUtils
 from litellm.proxy.mcp_server.auth.token_endpoint_auth import (
     TokenEndpointClientAuth,
@@ -27,6 +35,539 @@ from litellm.proxy.middleware.per_request_root_path_middleware import get_reques
 
 if TYPE_CHECKING:
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+
+async def validate_discovered_oauth_endpoint(url: str) -> tuple[str, ...]:
+    return await async_validate_outbound_url(url)
+
+
+def should_follow_mcp_oauth_redirects() -> bool:
+    """Follow redirects on MCP OAuth POSTs only when URL validation is explicitly disabled."""
+    import litellm  # noqa: PLC0415  # load proxy settings after initialization
+
+    return not bool(getattr(litellm, "user_url_validation", True))
+
+
+async def validate_trusted_oauth_endpoint(
+    url: str,
+    *,
+    configured_urls: Collection[str] = (),
+) -> tuple[str, ...]:
+    if has_http_origin(url) and url in configured_urls:
+        return ()
+    return await validate_discovered_oauth_endpoint(url)
+
+
+ADMIN_CONFIGURED_OAUTH_URLS_KEY: Final = "_admin_configured_oauth_urls"
+ADMIN_CONFIGURED_OAUTH_URL_FIELDS: Final = (
+    "token_url",
+    "registration_url",
+    "token_exchange_endpoint",
+    "id_jag_resource_token_endpoint",
+)
+
+
+def strip_admin_oauth_url_trust(
+    mcp_info: dict[str, object] | None,
+) -> dict[str, object] | None:  # mutable-ok: MCP payloads own and update this dictionary
+    if not isinstance(mcp_info, dict) or ADMIN_CONFIGURED_OAUTH_URLS_KEY not in mcp_info:
+        return mcp_info
+    cleaned: Final = dict(mcp_info)
+    cleaned.pop(ADMIN_CONFIGURED_OAUTH_URLS_KEY, None)
+    return cleaned
+
+
+def admin_trusted_oauth_urls_from_info(mcp_info: Mapping[str, object] | None) -> Mapping[str, str]:
+    if not isinstance(mcp_info, Mapping):
+        return {}
+    raw: Final = as_str_mapping(mcp_info.get(ADMIN_CONFIGURED_OAUTH_URLS_KEY))
+    if raw is None:
+        return {}
+    return {
+        field: val
+        for field in ADMIN_CONFIGURED_OAUTH_URL_FIELDS
+        if isinstance((val := raw.get(field)), str) and bool(val)
+    }
+
+
+def _payload_oauth_url(payload: object, field: str) -> str | None:
+    direct: Final[object] = getattr(payload, field, None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    creds: Final[object] = getattr(payload, "credentials", None)
+    try:
+        decoded: Final[object] = json.loads(creds) if isinstance(creds, str) else creds
+    except (ValueError, TypeError):
+        return None
+    values: Final = as_str_mapping(decoded)
+    value: Final = values.get(field) if values is not None else None
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+def stamp_admin_oauth_url_trust(
+    mcp_info: dict[str, object] | None,  # mutable-ok: preserve the payload dictionary when unchanged
+    *,
+    payload: object,
+    existing_mcp_info: Mapping[str, object] | None = None,
+    existing_record: object | None = None,
+    fields_set: Set[str] | None = None,
+) -> dict[str, object] | None:  # mutable-ok: MCP payloads own and update this dictionary
+    trusted: Final = dict(admin_trusted_oauth_urls_from_info(existing_mcp_info)) if fields_set is not None else {}
+    creds_map: Final = as_str_mapping(getattr(payload, "credentials", None))
+    creds_set: Final = fields_set is None or "credentials" in fields_set
+    for field in ADMIN_CONFIGURED_OAUTH_URL_FIELDS:
+        in_creds = field in ("token_exchange_endpoint", "id_jag_resource_token_endpoint")
+        cred_key_sent = in_creds and creds_set and creds_map is not None and field in creds_map
+        if fields_set is not None and field not in fields_set and not cred_key_sent:
+            continue
+        cleaned_val = _payload_oauth_url(payload, field)
+        if cleaned_val:
+            if (
+                existing_record is not None
+                and trusted.get(field) != cleaned_val
+                and _payload_oauth_url(existing_record, field) == cleaned_val
+            ):
+                continue
+            trusted[field] = cleaned_val
+        else:
+            trusted.pop(field, None)
+    base: Final = strip_admin_oauth_url_trust(mcp_info)
+    if not trusted:
+        return base
+    updated: Final = dict(base) if isinstance(base, dict) else {}
+    updated[ADMIN_CONFIGURED_OAUTH_URLS_KEY] = trusted
+    return updated
+
+
+async def validate_mcp_oauth_endpoint(
+    url: str, server: "MCPServer | None", kind: Literal["registration", "token"]
+) -> tuple[str, ...]:
+    field: Final = "registration_url" if kind == "registration" else "token_url"
+    configured_urls: Final = list[str]()
+    if server is not None:
+        configured: Final = getattr(
+            server,
+            "configured_registration_url" if kind == "registration" else "configured_token_url",
+            None,
+        )
+        if configured and getattr(server, "oauth_endpoints_from_config", False) is True:
+            configured_urls.append(configured)
+        admin_trusted: Final = as_str_mapping(getattr(server, "admin_trusted_oauth_urls", None))
+        trusted_url: Final = admin_trusted.get(field) if admin_trusted is not None else None
+        if isinstance(trusted_url, str) and trusted_url:
+            configured_urls.append(trusted_url)
+    return await validate_trusted_oauth_endpoint(
+        url,
+        configured_urls=tuple(configured_urls),
+    )
+
+
+_SocketOption: TypeAlias = tuple[int, int, int] | tuple[int, int, bytes | bytearray] | tuple[int, int, None, int]
+_HAPPY_EYEBALLS_DELAY_SECONDS: Final = 0.25
+
+
+class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Dial only the pre-validated IP addresses resolved during SSRF validation."""
+
+    def __init__(
+        self,
+        *,
+        expected_host: str,
+        pinned_ips: tuple[str, ...],
+        inner: httpcore.AsyncNetworkBackend | None = None,
+        happy_eyeballs_delay: float = _HAPPY_EYEBALLS_DELAY_SECONDS,
+    ) -> None:
+        self._expected_host: Final = expected_host.lower().rstrip(".")
+        self._pinned_ips: Final = pinned_ips
+        self._inner: Final = inner or self._default_backend()
+        self._happy_eyeballs_delay: Final = happy_eyeballs_delay
+
+    @staticmethod
+    def _default_backend() -> httpcore.AsyncNetworkBackend:
+        backend: Final[object] = httpcore.AnyIOBackend()
+        if isinstance(backend, httpcore.AsyncNetworkBackend):
+            return backend
+        raise TypeError("Expected an asynchronous HTTP backend")
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[_SocketOption] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        if host.lower().rstrip(".") != self._expected_host:
+            raise SSRFError(f"Unexpected connection host '{host}' for pinned endpoint")
+        if not self._pinned_ips:
+            raise SSRFError(f"No pinned addresses available for '{host}'")
+        if len(self._pinned_ips) == 1:
+            return await self._inner.connect_tcp(
+                host=self._pinned_ips[0],
+                port=port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+        return await self._race_addresses(port, timeout, local_address, socket_options)
+
+    async def _race_addresses(
+        self,
+        port: int,
+        timeout: float | None,
+        local_address: str | None,
+        socket_options: Iterable[_SocketOption] | None,
+    ) -> httpcore.AsyncNetworkStream:
+        deadline: Final[float | None] = (time.monotonic() + timeout) if timeout is not None else None
+        remaining_ips: Final = list(self._pinned_ips)
+        pending: Final = set[asyncio.Task[httpcore.AsyncNetworkStream]]()
+        winner: httpcore.AsyncNetworkStream | None = None  # rebind-ok: first successful connection wins
+        last_exc: Exception | None = None  # rebind-ok: report the last failed dial
+
+        def _remaining_timeout() -> float | None:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
+
+        def _start_next() -> None:
+            ip: Final = remaining_ips.pop(0)
+            pending.add(
+                asyncio.create_task(
+                    self._inner.connect_tcp(
+                        host=ip,
+                        port=port,
+                        timeout=_remaining_timeout(),
+                        local_address=local_address,
+                        socket_options=socket_options,
+                    )
+                )
+            )
+
+        try:
+            _start_next()
+            while pending:
+                rem = _remaining_timeout()
+                if rem is not None and rem <= 0:
+                    break
+                if remaining_ips:
+                    wait_for = min(self._happy_eyeballs_delay, rem) if rem is not None else self._happy_eyeballs_delay
+                else:
+                    wait_for = rem
+
+                done, _ = await asyncio.wait(pending, timeout=wait_for, return_when=asyncio.FIRST_COMPLETED)
+                pending.difference_update(done)
+                for task in done:
+                    exc = task.exception()
+                    if exc is None:
+                        stream = task.result()
+                        if winner is None:
+                            winner = stream
+                        else:
+                            await stream.aclose()
+                    elif isinstance(exc, Exception):
+                        last_exc = exc
+
+                if winner is not None:
+                    return winner
+
+                if remaining_ips and (not done or not pending):
+                    _start_next()
+        finally:
+            await self._close_pending(pending)
+
+        if last_exc is not None:
+            raise last_exc
+        raise httpcore.ConnectTimeout("Timed out connecting to pinned OAuth endpoint")
+
+    @staticmethod
+    async def _close_pending(pending: Set[asyncio.Task[httpcore.AsyncNetworkStream]]) -> None:
+        for task in pending:
+            task.cancel()
+        if pending:
+            results: Final = await asyncio.gather(*pending, return_exceptions=True)
+            for result in results:
+                if isinstance(result, httpcore.AsyncNetworkStream):
+                    await result.aclose()
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[_SocketOption] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise SSRFError("Unix domain socket connections are not allowed for pinned OAuth endpoints")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
+    """Direct httpx transport that pins TCP connects to validated IPs while preserving Host and TLS SNI."""
+
+    def __init__(
+        self,
+        *,
+        expected_host: str,
+        pinned_ips: tuple[str, ...],
+        ssl_context: ssl.SSLContext,
+        http2: bool = False,
+        local_address: str | None = None,
+    ) -> None:
+        super().__init__(verify=ssl_context, http2=http2, local_address=local_address)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            http1=True,
+            http2=http2,
+            local_address=local_address,
+            network_backend=_PinnedAsyncNetworkBackend(
+                expected_host=expected_host,
+                pinned_ips=pinned_ips,
+            ),
+        )
+
+
+class _BracketedHostURL(httpx.URL):
+    """httpcore builds CONNECT targets from raw_host, which httpx leaves unbracketed."""
+
+    @property
+    def raw_host(self) -> bytes:
+        return b"[" + super().raw_host + b"]"
+
+
+class _HostnameTLSStream(httpcore.AsyncNetworkStream):
+    """Checks TLS against the hostname when a proxied request was addressed to one of its pinned IPs."""
+
+    def __init__(
+        self, inner: httpcore.AsyncNetworkStream, *, pinned_hosts: frozenset[str], expected_host: str, rename: bool
+    ) -> None:
+        self._inner: Final = inner
+        self._pinned_hosts: Final = pinned_hosts
+        self._expected_host: Final = expected_host
+        self._rename: Final = rename
+
+    async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return await self._inner.read(max_bytes, timeout)
+
+    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        await self._inner.write(buffer, timeout)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    async def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        rename: Final = self._rename and server_hostname in self._pinned_hosts
+        stream: Final = await self._inner.start_tls(
+            ssl_context, self._expected_host if rename else server_hostname, timeout
+        )
+        return _HostnameTLSStream(
+            stream, pinned_hosts=self._pinned_hosts, expected_host=self._expected_host, rename=True
+        )
+
+    def get_extra_info(self, info: str) -> object:
+        return self._inner.get_extra_info(info)
+
+
+class _HostnameTLSNetworkBackend(httpcore.AsyncNetworkBackend):
+    def __init__(
+        self,
+        inner: httpcore.AsyncNetworkBackend,
+        *,
+        pinned_hosts: frozenset[str],
+        expected_host: str,
+        tls_to_proxy: bool,
+    ) -> None:
+        self._inner: Final = inner
+        self._pinned_hosts: Final = pinned_hosts
+        self._expected_host: Final = expected_host
+        self._tls_to_proxy: Final = tls_to_proxy
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[_SocketOption] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        stream: Final = await self._inner.connect_tcp(
+            host, port, timeout=timeout, local_address=local_address, socket_options=socket_options
+        )
+        # An https proxy's own handshake comes first on this stream and keeps the proxy's name.
+        return _HostnameTLSStream(
+            stream, pinned_hosts=self._pinned_hosts, expected_host=self._expected_host, rename=not self._tls_to_proxy
+        )
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _PinnedProxyTransport(httpx.AsyncBaseTransport):
+    """Tunnels https through an env proxy to a validated IP while TLS keeps the hostname.
+
+    Plain http keeps the hostname in the absolute request target: the proxy rebuilds Host from it (RFC 9112 3.2.2).
+    """
+
+    def __init__(
+        self, proxy_transport: httpx.AsyncBaseTransport, *, pinned_ips: tuple[str, ...], expected_host: str
+    ) -> None:
+        pool: Final[object] = getattr(proxy_transport, "_pool", None)
+        if not isinstance(pool, httpcore.AsyncConnectionPool):
+            raise TypeError("Expected an HTTP proxy connection pool")
+        # SOCKS reads an unbracketed IPv6 host as an address; bracketed, it would be sent as a domain name.
+        self._bracket_ipv6: Final = isinstance(pool, httpcore.AsyncHTTPProxy)
+        pool._network_backend = _HostnameTLSNetworkBackend(  # pyright: ignore[reportPrivateUsage]  # httpcore has no public backend setter
+            pool._network_backend,  # pyright: ignore[reportPrivateUsage]  # wrap the original proxy backend
+            pinned_hosts=frozenset(f"[{ip}]" if ":" in ip and self._bracket_ipv6 else ip for ip in pinned_ips),
+            expected_host=expected_host,
+            tls_to_proxy=isinstance(pool, httpcore.AsyncHTTPProxy) and pool._proxy_url.scheme == b"https",  # pyright: ignore[reportPrivateUsage]  # preserve proxy TLS identity
+        )
+        self._proxy_transport: Final = proxy_transport
+        self._pinned_ips: Final = tuple(sorted(pinned_ips, key=lambda ip: ":" in ip))
+
+    async def _send(self, request: httpx.Request, ip: str) -> httpx.Response:
+        pinned_request: Final = httpx.Request(
+            request.method, request.url, headers=request.headers, stream=request.stream, extensions=request.extensions
+        )
+        pinned_url: Final = request.url.copy_with(host=ip)
+        pinned_request.url = _BracketedHostURL(str(pinned_url)) if ":" in ip and self._bracket_ipv6 else pinned_url
+        return await self._proxy_transport.handle_async_request(pinned_request)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.scheme != "https":
+            return await self._proxy_transport.handle_async_request(request)
+        for ip in self._pinned_ips[:-1]:
+            try:
+                return await self._send(request, ip)
+            except httpx.ProxyError:
+                continue  # the proxy refused the tunnel before anything reached the endpoint
+        return await self._send(request, self._pinned_ips[-1])
+
+    async def aclose(self) -> None:
+        await self._proxy_transport.aclose()
+
+
+def _pin_proxy_mounts(
+    mounts: Mapping[str, httpx.AsyncBaseTransport | None] | None, *, pinned_ips: tuple[str, ...], expected_host: str
+) -> Mapping[str, httpx.AsyncBaseTransport | None] | None:
+    if mounts is None:
+        return None
+    return {
+        pattern: None
+        if proxy is None
+        else _PinnedProxyTransport(proxy, pinned_ips=pinned_ips, expected_host=expected_host)
+        for pattern, proxy in mounts.items()
+    }
+
+
+def _select_pinned_ips(pinned_ips: tuple[str, ...], *, force_ipv4: bool) -> tuple[str, ...]:
+    if not force_ipv4:
+        return pinned_ips
+    ipv4_only: Final = tuple(ip for ip in pinned_ips if ":" not in ip)
+    return ipv4_only or pinned_ips
+
+
+class _OAuthClient(Protocol):
+    async def post(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, object] | None = None,
+        data: Mapping[str, object] | str | bytes | None = None,
+        json: object = None,
+        follow_redirects: bool = False,
+    ) -> httpx.Response: ...
+
+
+class _OAuthPostOptions(TypedDict, total=False):
+    headers: Mapping[str, object]  # writable-ok: build POST options only for supplied fields
+    data: Mapping[str, object] | str | bytes  # writable-ok: build POST options only for supplied fields
+    json: object  # writable-ok: build POST options only for supplied fields
+    follow_redirects: bool  # writable-ok: build POST options only for supplied fields
+
+
+async def post_mcp_oauth_endpoint(
+    client: _OAuthClient,
+    url: str,
+    *,
+    pinned_ips: tuple[str, ...] = (),
+    headers: Mapping[str, object] | None = None,
+    data: Mapping[str, object] | str | bytes | None = None,
+    json: object = None,
+    follow_redirects: bool = False,
+) -> httpx.Response:
+    """POST to an MCP OAuth endpoint, pinning direct TCP connects to ``pinned_ips`` when validated."""
+    post_kwargs: Final[_OAuthPostOptions] = {"follow_redirects": follow_redirects}
+    if headers is not None:
+        post_kwargs["headers"] = headers
+    if data is not None:
+        post_kwargs["data"] = data
+    if json is not None:
+        post_kwargs["json"] = json
+
+    from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415  # load proxy settings after initialization
+        AsyncHTTPHandler,
+        get_ssl_configuration,
+        http2_enabled,
+    )
+
+    if not pinned_ips or not isinstance(client, AsyncHTTPHandler):
+        return await client.post(url, **post_kwargs)
+
+    # Preserve custom/mock transports (e.g., httpx.MockTransport) that do not open real sockets.
+    inner_transport: Final = getattr(getattr(client, "client", None), "_transport", None)
+    if inner_transport is not None and not (
+        isinstance(inner_transport, httpx.AsyncHTTPTransport)
+        or type(inner_transport).__name__ == "LiteLLMAiohttpTransport"
+    ):
+        return await client.post(url, **post_kwargs)
+
+    import litellm  # noqa: PLC0415  # load proxy settings after initialization
+    from litellm.secret_managers.main import str_to_bool  # noqa: PLC0415  # load proxy settings after initialization
+
+    raw_host: Final = httpx.URL(url).raw_host
+    expected_host: Final = raw_host.decode("ascii") if raw_host else ""
+    if not expected_host:
+        raise SSRFError("URL has no hostname")
+
+    force_ipv4: Final = bool(getattr(litellm, "force_ipv4", False))
+    effective_ips: Final = _select_pinned_ips(pinned_ips, force_ipv4=force_ipv4)
+    ssl_context: Final = httpx.create_ssl_context(
+        verify=get_ssl_configuration(cached=False),
+        cert=os.getenv("SSL_CERTIFICATE", litellm.ssl_certificate),
+    )
+    h2: Final = http2_enabled()
+    use_env_proxies: Final = not (
+        AsyncHTTPHandler.should_use_aiohttp_transport()
+        and (
+            bool(getattr(litellm, "disable_aiohttp_trust_env", False))
+            or str_to_bool(os.getenv("DISABLE_AIOHTTP_TRUST_ENV", "False")) is True
+        )
+    )
+    transport: Final = _PinnedAsyncHTTPTransport(
+        expected_host=expected_host,
+        pinned_ips=effective_ips,
+        ssl_context=ssl_context,
+        http2=h2,
+        local_address="0.0.0.0" if force_ipv4 else None,
+    )
+    mounts: Final = _pin_proxy_mounts(
+        AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_context, cert=None)
+        if use_env_proxies
+        else None,
+        pinned_ips=effective_ips,
+        expected_host=expected_host,
+    )
+    async with client.isolated_transport(
+        transport, mounts=mounts, ssl_context=ssl_context, http2=h2, trust_env=use_env_proxies
+    ) as pinned:
+        return await pinned.post(url, **post_kwargs)
+
 
 # RFC 6749 §5.1 / OAuth 2.1 draft-15 §4.1.3: token-endpoint responses
 # must not be cached — both success and error bodies may reveal secrets.
@@ -61,8 +602,13 @@ _DEFAULT_NATIVE_REDIRECT_URIS: Final[list[str]] = [
     "cursor://anysphere.cursor-mcp/oauth/callback",
 ]
 
-_GOOGLE_AUTHORIZATION_HOSTS: Final = frozenset({"accounts.google.com"})
-_GOOGLE_OFFLINE_ACCESS_PARAMS: Final = GOOGLE_REFRESH_TOKEN_PARAMS
+_NO_PARAMS: Final = MappingProxyType[str, str]({})
+_OFFLINE_ACCESS_PARAMS: Final = MappingProxyType(
+    {
+        "accounts.google.com": GOOGLE_REFRESH_TOKEN_PARAMS,
+        "www.dropbox.com": MappingProxyType({"token_access_type": "offline"}),
+    }
+)
 
 _warned_invalid_proxy_base_url: str | None = None
 
@@ -122,13 +668,16 @@ _redact_mcp_resource_url: Final = redact_mcp_resource_url
 
 def build_upstream_authorize_url(authorization_url: str, params: Mapping[str, str]) -> str:
     parsed: Final = urlparse(authorization_url)
-    provider_defaults: Final = (
-        _GOOGLE_OFFLINE_ACCESS_PARAMS
-        if parsed.hostname in _GOOGLE_AUTHORIZATION_HOSTS
-        else MappingProxyType[str, str]({})
-    )
+    provider_defaults: Final = _OFFLINE_ACCESS_PARAMS.get(parsed.hostname or "", _NO_PARAMS)
     merged: Final = {**provider_defaults, **dict(parse_qsl(parsed.query)), **params}
     return urlunparse(parsed._replace(query=urlencode(merged)))
+
+
+MCP_WILDCARD_SCOPE: Final = "mcp_all"
+
+
+def asks_for_wildcard(scope: str | None) -> bool:
+    return MCP_WILDCARD_SCOPE in (scope or "").split()
 
 
 def proxy_base_url_from_env() -> str | None:
@@ -441,7 +990,7 @@ def _matches_trusted_origin_entry(netloc: str, entry: str) -> bool:
 
 
 def _normalize_native_redirect_uri(
-    parsed,
+    parsed: ParseResult,
 ) -> str:
     """Lowercase scheme, netloc, and path for allowlist comparison."""
     return urlunparse(
@@ -486,7 +1035,7 @@ def _native_wildcard_prefix_matches(normalized: str, prefix: str) -> bool:
     return suffix[0] == "/"
 
 
-def _matches_trusted_native_redirect_uri(parsed) -> bool:
+def _matches_trusted_native_redirect_uri(parsed: ParseResult) -> bool:
     """Allowlisted private-use / custom-scheme OAuth callbacks for native MCP clients."""
     if parsed.fragment:
         return False

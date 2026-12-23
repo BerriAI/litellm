@@ -38,6 +38,7 @@ from litellm.proxy.a2a.agent_card import (
 )
 from litellm.proxy.agent_endpoints.agent_registry import (
     AgentIdWhere,
+    AgentRegistry,
     parse_agent_kill_switch,
     parse_agent_litellm_params,
     redact_sensitive_agent_litellm_params,
@@ -50,6 +51,7 @@ from litellm.proxy.agent_endpoints.agent_search import (
     global_agent_search_index,
     search_agents,
 )
+from litellm.proxy.agent_endpoints.agent_versions import save_version
 from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
     AgentRequestHandler,
     UnrestrictedAgentAccess,
@@ -70,6 +72,7 @@ from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failur
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
+from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.chunked_in import find_many_in
 from litellm.types.agents import (
@@ -85,10 +88,12 @@ from litellm.types.agents import (
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.proxy.agent_identity import (
+    AGENT_IDENTITY_CONFIG,
     AgentIdentityBinding,
     AgentIdentityFailure,
-    EntraIdentityConfig,
     ManagedAgentIdentityStatus,
+    OktaIdentityConfig,
+    identity_config_model,
 )
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     DailySpendMetadata,
@@ -220,14 +225,14 @@ def _redact_sensitive_agent_fields(
     virtual-key, header and kill-switch fields stripped entirely. The original
     objects are not modified.
     """
-    from litellm.proxy.proxy_server import general_settings, jwt_handler
+    from litellm.proxy.proxy_server import general_settings, litellm_jwtauth
 
     redacted: Final[list[AgentResponse]] = []
     for agent in agents:
         copy = agent.model_copy(deep=True)
         copy.jwt_auth_configured = bool(
             general_settings.get("enable_jwt_auth")
-            and (agent.identity is not None or jwt_handler.litellm_jwtauth.agent_id_jwt_field)
+            and (agent.identity is not None or litellm_jwtauth.agent_id_jwt_field)
         )
         if not is_admin:
             copy.static_headers = None
@@ -550,24 +555,31 @@ from litellm.proxy.agent_endpoints.agent_registry import (
 from litellm.proxy.agent_endpoints.agent_registry import (
     global_agent_registry as AGENT_REGISTRY,
 )
+from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
 
 
 def _trusted_agent_issuers() -> tuple[str, ...]:
-    from litellm.proxy.proxy_server import general_settings, jwt_handler
+    from litellm.proxy.proxy_server import general_settings, litellm_jwtauth
 
     if not general_settings.get("enable_jwt_auth"):
         return ()
-    configured: Final = jwt_handler.litellm_jwtauth.issuers or ()
+    configured: Final = litellm_jwtauth.issuers or ()
     issuer: Final = os.getenv("JWT_ISSUER")
+    audience: Final = litellm_jwtauth.audience or os.getenv("JWT_AUDIENCE")
     global_issuers: Final = (
-        (issuer,)
-        if issuer and os.getenv("JWT_AUDIENCE") and not any(item.issuer == issuer for item in configured)
-        else ()
+        (issuer,) if issuer and audience and not any(item.issuer == issuer for item in configured) else ()
     )
     return (
         tuple(item.issuer for item in configured if item.audience and not item.disable_audience_validation)
         + global_issuers
     )
+
+
+def _okta_agent_issuers() -> tuple[str, ...]:
+    from litellm.proxy.proxy_server import litellm_jwtauth
+
+    trusted: Final = _trusted_agent_issuers()
+    return tuple(sorted(issuer for issuer in okta_issuers(litellm_jwtauth) if issuer in trusted))
 
 
 def _validate_managed_identity_request(
@@ -577,14 +589,23 @@ def _validate_managed_identity_request(
     if raw is None:
         return
     try:
-        identity: Final = raw if isinstance(raw, AgentIdentityBinding) else EntraIdentityConfig.model_validate(raw)
+        identity: Final = raw if isinstance(raw, AgentIdentityBinding) else AGENT_IDENTITY_CONFIG.validate_python(raw)
     except ValidationError as exc:
-        raise HTTPException(400, "Invalid Entra identity configuration") from exc
+        name: Final = "Okta" if identity_config_model(raw) is OktaIdentityConfig else "Entra"
+        raise HTTPException(400, f"Invalid {name} identity configuration") from exc
+    if identity.provider == "okta":
+        if identity.issuer not in _okta_agent_issuers():
+            raise HTTPException(
+                400,
+                "Add this issuer to litellm_jwtauth.issuers with an audience and agent_identity_provider: okta first",
+            )
+        return
     if identity.issuer not in _trusted_agent_issuers():
         raise HTTPException(400, "Configure trusted JWT issuer and audience validation for this Entra tenant first")
-    if request.get("execution_mode", existing.execution_mode if existing else "autonomous") != "autonomous":
-        if os.getenv("MICROSOFT_TENANT") != identity.tenant_id or not os.getenv("MICROSOFT_CLIENT_ID"):
-            raise HTTPException(400, "Delegated agents require Microsoft SSO for the same trusted tenant")
+    mode: Final = request.get("execution_mode", existing.execution_mode if existing else "autonomous")
+    missing_sso: Final = os.getenv("MICROSOFT_TENANT") != identity.tenant_id or not os.getenv("MICROSOFT_CLIENT_ID")
+    if mode != "autonomous" and missing_sso:
+        raise HTTPException(400, "Delegated agents require Microsoft SSO for the same trusted tenant")
 
 
 @router.get("/v1/agents/identity/providers", response_model=tuple[str, ...], tags=("[beta] A2A Agents",))
@@ -593,6 +614,14 @@ async def get_agent_identity_providers(
 ) -> tuple[str, ...]:
     _check_agent_management_permission(user_api_key_dict)
     return _trusted_agent_issuers()
+
+
+@router.get("/v1/agents/identity/providers/okta", response_model=tuple[str, ...], tags=["[beta] A2A Agents"])
+async def get_okta_agent_identity_providers(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> tuple[str, ...]:
+    _check_agent_management_permission(user_api_key_dict)
+    return _okta_agent_issuers()
 
 
 @router.get("/v1/agents/{agent_id}/identity", response_model=ManagedAgentIdentityStatus, tags=("[beta] A2A Agents",))
@@ -709,11 +738,13 @@ async def create_agent(
             )
             agent_to_create = {**request, "agent_card_params": merged_card}
 
-        result: Final = await AGENT_REGISTRY.add_agent_to_db(
-            agent=agent_to_create,
-            prisma_client=prisma_client,
-            created_by=created_by,
-            agent_id=new_agent_id,
+        result: Final = await save_version(
+            prisma_client,
+            new_agent_id,
+            created_by,
+            lambda client: AGENT_REGISTRY.add_agent_to_db(
+                agent=agent_to_create, prisma_client=client, created_by=created_by, agent_id=new_agent_id
+            ),
         )
 
         agent_name: Final = result.agent_name
@@ -743,6 +774,17 @@ async def create_agent(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+async def _stored_agent_state(registered: AgentResponse, registry: AgentRegistry) -> tuple[AgentResponse, ...]:
+    from litellm.proxy.proxy_server import prisma_client
+
+    stored: Final = await AgentIdentityStore.from_client(prisma_client).agent(registered.agent_id)
+    if isinstance(stored, AgentResponse):
+        return (stored,)
+    if stored is None and not registered.identity_managed and registry.is_config_agent(registered.agent_id):
+        return (registered,)
+    return ()
+
+
 @router.get(
     "/v1/agents/{agent_id}",
     tags=["[beta] A2A Agents"],
@@ -770,7 +812,18 @@ async def get_agent_by_id(
             AgentRequestHandler,
         )
 
-        is_allowed = await AgentRequestHandler.is_agent_allowed(agent_id=agent_id, user_api_key_auth=user_api_key_dict)
+        registered_agent: Final = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
+        is_allowed: Final = await AgentRequestHandler.is_agent_allowed(
+            agent_id=agent_id, user_api_key_auth=user_api_key_dict
+        ) or (
+            is_ui_session_credential(user_api_key_dict)
+            and registered_agent is not None
+            and bool(
+                await accessible_agents(
+                    user_api_key_dict, all_agents=await _stored_agent_state(registered_agent, AGENT_REGISTRY)
+                )
+            )
+        )
         if not is_allowed:
             raise HTTPException(
                 status_code=403,
@@ -911,11 +964,13 @@ async def update_agent(
             )
             agent_to_update = {**request, "agent_card_params": merged_card}
 
-        result: Final = await AGENT_REGISTRY.update_agent_in_db(
-            agent_id=agent_id,
-            agent=agent_to_update,
-            prisma_client=prisma_client,
-            updated_by=updated_by,
+        result: Final = await save_version(
+            prisma_client,
+            agent_id,
+            updated_by,
+            lambda client: AGENT_REGISTRY.update_agent_in_db(
+                agent_id=agent_id, agent=agent_to_update, prisma_client=client, updated_by=updated_by
+            ),
         )
 
         # deregister in memory
@@ -1023,11 +1078,13 @@ async def patch_agent(
             )
             patch_payload = {**request, "agent_card_params": merged_card}
 
-        result: Final = await AGENT_REGISTRY.patch_agent_in_db(
-            agent_id=agent_id,
-            agent=patch_payload,
-            prisma_client=prisma_client,
-            updated_by=updated_by,
+        result: Final = await save_version(
+            prisma_client,
+            agent_id,
+            updated_by,
+            lambda client: AGENT_REGISTRY.patch_agent_in_db(
+                agent_id=agent_id, agent=patch_payload, prisma_client=client, updated_by=updated_by
+            ),
         )
 
         # deregister in memory
@@ -1096,7 +1153,12 @@ async def delete_agent(
         if existing_agent is None:
             raise HTTPException(status_code=404, detail=f"Agent with ID {agent_id} not found in DB.")
 
-        await AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=prisma_client)
+        await save_version(
+            prisma_client,
+            agent_id,
+            user_api_key_dict.user_id or "unknown",
+            lambda client: AGENT_REGISTRY.delete_agent_from_db(agent_id=agent_id, prisma_client=client),
+        )
 
         AGENT_REGISTRY.deregister_agent(agent_name=existing_agent.get("agent_name"))
 

@@ -1,15 +1,17 @@
 import base64
 import io
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, Protocol, overload
 
 import httpx
 from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, TypeAdapter
 
+import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, FailedLookup, VersionCached, published
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -19,6 +21,16 @@ _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
+
+
+_SERVER_REPORTED_FIELDS: Final = (
+    "max_tokens",
+    "max_input_tokens",
+    "max_output_tokens",
+    "supports_function_calling",
+    "supports_vision",
+    "supports_reasoning",
+)
 
 
 class _JsonLookup(Protocol):
@@ -73,22 +85,24 @@ class OllamaError(BaseLLMException):
         super().__init__(status_code=status_code, message=message, headers=headers)
 
 
+def _carries_input_audio(message: object) -> bool:
+    fields: Final = as_str_mapping(message.model_dump() if isinstance(message, BaseModel) else message) or {}
+    parts: Final = as_object_list(fields.get("content")) or ()
+    return any((as_str_mapping(part) or {}).get("type") == "input_audio" for part in parts)
+
+
+def reject_input_audio(route: str, messages: Iterable[object], litellm_params: Mapping[str, object]) -> None:
+    if litellm.drop_params is True or litellm_params.get("drop_params") is True:
+        return
+    if any(map(_carries_input_audio, messages)):
+        raise OllamaError(
+            status_code=400,
+            message=f"{route} sends text and images only; remove input_audio from the message, or set drop_params: true to drop it",
+            headers={},
+        )
+
+
 _JPEG_AND_PNG_SIGNATURES: Final = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n")
-
-
-def _reencode_as_jpeg(raw_image: bytes, original: str) -> str:
-    try:
-        from PIL import Image
-    except Exception:
-        raise Exception("ollama image conversion failed please run `pip install Pillow`")
-
-    try:
-        picture: Final = Image.open(io.BytesIO(raw_image))
-    except Exception:
-        return original
-    jpeg_image: Final = io.BytesIO()
-    picture.convert("RGB").save(jpeg_image, "JPEG")
-    return base64.b64encode(jpeg_image.getvalue()).decode("utf-8")
 
 
 def convert_image(image: str) -> str:
@@ -99,7 +113,17 @@ def convert_image(image: str) -> str:
         return image
     if raw_image.startswith(_JPEG_AND_PNG_SIGNATURES):
         return payload
-    return _reencode_as_jpeg(raw_image, original=image)
+    try:
+        from PIL import Image
+    except ImportError:
+        return payload
+    try:
+        picture: Final = Image.open(io.BytesIO(raw_image))
+    except Exception:
+        return image
+    jpeg_image: Final = io.BytesIO()
+    picture.convert("RGB").save(jpeg_image, "JPEG")
+    return base64.b64encode(jpeg_image.getvalue()).decode("utf-8")
 
 
 _convert_image = convert_image
@@ -115,7 +139,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
     """
 
     @staticmethod
-    def get_api_key(api_key=None) -> str | None:
+    def get_api_key(api_key: str | None = None) -> str | None:
         """Get API key from environment variables or litellm configuration"""
         import os
 
@@ -147,12 +171,13 @@ class OllamaModelInfo(BaseLLMModelInfo):
             "/api/embeddings",
             "/api/show",
             "/api/tags",
+            "/v1/systemone",
         ):
             if api_base.endswith(suffix):
                 return api_base[: -len(suffix)]
         return api_base
 
-    def get_models(self, api_key=None, api_base: str | None = None) -> list[str]:
+    def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
         """
         List all models available on the Ollama server via /api/tags endpoint.
         """
@@ -216,9 +241,36 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return any(name.lower() in model_cost_keys for name in potential_model_names)
 
     @staticmethod
+    def is_in_loaded_cost_map(model: str) -> bool:
+        """Whether the loaded cost map has a row for the model. A row that holds only what a router or
+        ``register_model`` wrote does not count."""
+        stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
+        names: Final = {
+            name.lower()
+            for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
+        }
+        rows: Final = (row for key, row in (*published().items(),) if key.lower() in names)
+        return any(not isinstance(row, AliasedCostEntry) or row.keys() - row.registered_fields for row in rows)
+
+    def look_up_server_reported_model_info(
+        self, model: str, api_base: str | None, api_key: str | None
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+        if self.is_in_loaded_cost_map(model):
+            return {}
+        looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        if isinstance(looked_up, FailedLookup):
+            return FailedLookup({})
+        return {name: looked_up[name] for name in _SERVER_REPORTED_FIELDS if looked_up.get(name) is not None}
+
+    @staticmethod
+    def _capabilities(ollama_model_info: object) -> frozenset[object]:
+        capabilities: Final = require_attributes(ollama_model_info, _JsonLookup, "get").get("capabilities", None)
+        return frozenset(as_object_list(capabilities) or ())
+
+    @staticmethod
     def _supports_function_calling(ollama_model_info: object) -> bool:
         _template: Final[str] = str(require_attributes(ollama_model_info, _JsonLookup, "get").get("template", "") or "")
-        return "tools" in _template.lower()
+        return "tools" in OllamaModelInfo._capabilities(ollama_model_info) or "tools" in _template.lower()
 
     @staticmethod
     def _get_max_tokens(ollama_model_info: object) -> object:
@@ -235,6 +287,15 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_base: str | None = None,
         api_key: str | None = None,
     ) -> dict[str, object]:
+        looked_up: Final = self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+        return dict(looked_up.value if isinstance(looked_up, FailedLookup) else looked_up)
+
+    def _look_up_runtime_model_info(
+        self,
+        model: str,
+        api_base: str | None,
+        api_key: str | None,
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         from litellm import module_level_client
 
         model = self._strip_ollama_model_prefix(model)
@@ -252,25 +313,30 @@ class OllamaModelInfo(BaseLLMModelInfo):
             response.raise_for_status()
         except Exception:
             verbose_logger.debug("OllamaError: Could not get model info.")
-            return {
-                "key": model,
-                "litellm_provider": "ollama",
-                "mode": "chat",
-                "input_cost_per_token": 0.0,
-                "output_cost_per_token": 0.0,
-                "max_tokens": None,
-                "max_input_tokens": None,
-                "max_output_tokens": None,
-            }
+            return FailedLookup(
+                {
+                    "key": model,
+                    "litellm_provider": "ollama",
+                    "mode": "chat",
+                    "input_cost_per_token": 0.0,
+                    "output_cost_per_token": 0.0,
+                    "max_tokens": None,
+                    "max_input_tokens": None,
+                    "max_output_tokens": None,
+                }
+            )
 
         model_info: Final = _DECODED_JSON.validate_python(response.json())
         max_tokens: Final = self._get_max_tokens(model_info)
+        capabilities: Final = self._capabilities(model_info)
 
         return {
             "key": model,
             "litellm_provider": "ollama",
             "mode": "chat",
             "supports_function_calling": self._supports_function_calling(model_info),
+            "supports_vision": "vision" in capabilities,
+            "supports_reasoning": "thinking" in capabilities,
             "input_cost_per_token": 0.0,
             "output_cost_per_token": 0.0,
             "max_tokens": max_tokens,
@@ -288,16 +354,26 @@ class OllamaModelInfo(BaseLLMModelInfo):
             return None
         return self.get_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
 
+    def look_up_model_info(
+        self,
+        model: str,
+        api_base: str | None = None,
+        api_key: str | None = None,
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]] | None:
+        if self._is_static_ollama_model(model):
+            return None
+        return self._look_up_runtime_model_info(model=model, api_base=api_base, api_key=api_key)
+
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
-        messages: list,
-        optional_params: dict,
-        litellm_params: dict,
-        api_key=None,
-        api_base=None,
-    ) -> dict:
+        messages: Sequence[object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        api_key: str | None = None,
+        api_base: str | None = None,
+    ) -> dict[str, object]:
         """
         No-op environment validation for Ollama.
         """
@@ -311,6 +387,13 @@ class OllamaModelInfo(BaseLLMModelInfo):
         return model
 
 
+@VersionCached
+def server_reported_model_info(
+    model: str, api_base: str | None, api_key: str | None
+) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+    return OllamaModelInfo().look_up_server_reported_model_info(model, api_base, api_key)
+
+
 def ollama_think(model: str, reasoning_effort: object) -> object:
     if model.startswith("gpt-oss"):
         return reasoning_effort
@@ -318,3 +401,12 @@ def ollama_think(model: str, reasoning_effort: object) -> object:
     if isinstance(reasoning_effort, str) and not think and reasoning_effort != "none":
         warn_dropped_reasoning("reasoning_effort", reasoning_effort, model, _THINK_OFF_REASON, drop_params_gated=False)
     return think
+
+
+def with_bearer_authorization(
+    headers: dict[str, object] | None,  # mutable-ok: logging holds this dict, so the header is added in place
+    api_key: str | None,
+) -> dict[str, object] | None:  # mutable-ok: the http handler adds its own headers to the returned dict
+    if headers is not None and api_key is not None and "Authorization" not in headers:
+        headers["Authorization"] = f"Bearer {api_key}"  # rebind-ok: logging reads this same dict
+    return headers

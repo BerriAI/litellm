@@ -71,7 +71,11 @@ class Scheduler:
         if redis_cache is not None:
             # if redis-cache available frequently poll that instead of using in-memory.
             default_in_memory_ttl = SchedulerCacheKeys.default_in_memory_ttl.value
-        self.cache = DualCache(redis_cache=redis_cache, default_in_memory_ttl=default_in_memory_ttl)
+        self.cache = DualCache(
+            redis_cache=redis_cache,
+            default_in_memory_ttl=default_in_memory_ttl,
+            default_redis_ttl=default_in_memory_ttl,
+        )
         self.polling_interval = polling_interval or DEFAULT_POLLING_INTERVAL  # default to 3ms
 
     async def add_request(self, request: FlowItem):
@@ -148,7 +152,7 @@ class Scheduler:
         await self.save_queue(queue=filtered_queue, model_name=model_name)
         print_verbose(f"Removed request_id: {request_id} from queue for model: {model_name}")
 
-    async def peek(self, id: str, model_name: str, health_deployments: list) -> bool:
+    async def peek(self, id: str, model_name: str, health_deployments: Sequence[object]) -> bool:
         """Return if the id is at the top of the queue. Don't pop the value from heap."""
         queue: Final = await self.get_queue(model_name=model_name)
         if not queue:

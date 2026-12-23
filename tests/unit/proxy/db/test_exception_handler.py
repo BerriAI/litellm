@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 from prisma import errors as prisma_errors
-from prisma.engine.errors import BinaryNotFoundError, EngineConnectionError, EngineRequestError
+from prisma.engine.errors import BinaryNotFoundError, EngineConnectionError, EngineRequestError, NotConnectedError
 from prisma.errors import (
     ClientNotConnectedError,
     DataError,
@@ -22,7 +22,7 @@ from prisma.errors import (
 
 import litellm
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_never_sent, db_write_refused
 
 
 # Test is_database_connection_error method
@@ -1100,7 +1100,11 @@ def test_postgres_lifecycle_errors_mean_the_database_is_unavailable(error: Excep
             ),
             True,
         ),
+        (ClientNotConnectedError(), True),
+        (NotConnectedError("Not connected to the query engine"), True),
+        (httpx.ConnectError("connection refused"), True),
         (httpx.ReadTimeout("read timed out"), False),
+        (httpx.ReadError("connection reset"), False),
         (_localized_error("57014"), False),
     ],
 )
@@ -1126,7 +1130,86 @@ def test_other_failures_are_not_postgres_lifecycle_errors(error: Exception) -> N
     assert db_write_never_sent(error) is False
 
 
+@pytest.mark.parametrize(
+    ("error", "refused"),
+    [
+        (DataError(data={"user_facing_error": {"message": READ_ONLY_CONNECTOR_ERROR}}), True),
+        (_batched_postgres_error("23514", "new row violates check constraint"), True),
+        (_localized_error("22021"), True),
+        (_localized_error("23505"), True),
+        (_localized_error("42501"), True),
+        (_localized_error("53100"), True),
+        (_localized_error("54000"), True),
+        (_localized_error("55P03"), True),
+        (_localized_error("40003"), False),
+        (_localized_error("57014"), False),
+        (_localized_error("57P01"), False),
+        (_localized_error("08006"), False),
+        (DataError(data={"user_facing_error": {"message": "invalid byte sequence for encoding UTF8: 0x00"}}), False),
+        (httpx.ReadTimeout("read timed out"), False),
+        (ClientNotConnectedError(), False),
+    ],
+)
+def test_db_write_refused_only_when_postgres_rolled_the_statement_back(error: Exception, refused: bool) -> None:
+    assert db_write_refused(error) is refused
+
+
 def test_lifecycle_error_is_seen_through_a_wrapping_exception() -> None:
     wrapped: Final = RuntimeError("spend flush failed")
     wrapped.__cause__ = _connector_error("the database system is starting up")
     assert PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(wrapped) is True
+
+
+_CLASSIFIERS_FALSE_WITHOUT_PRISMA: Final = (
+    PrismaDBExceptionHandler.is_database_connection_error,
+    PrismaDBExceptionHandler.is_database_infrastructure_error,
+    PrismaDBExceptionHandler.is_database_transport_error,
+    PrismaDBExceptionHandler.is_prisma_data_error,
+    PrismaDBExceptionHandler.is_rejected_row_error,
+    PrismaDBExceptionHandler.is_prisma_error,
+    PrismaDBExceptionHandler.is_deadlock_error,
+    PrismaDBExceptionHandler.is_database_capacity_error,
+    PrismaDBExceptionHandler.is_database_not_accepting_connections_error,
+    PrismaDBExceptionHandler.is_database_lifecycle_error,
+    PrismaDBExceptionHandler.is_lock_timeout_error,
+    PrismaDBExceptionHandler.is_transaction_expired_error,
+    PrismaDBExceptionHandler.is_statement_timeout_error,
+    PrismaDBExceptionHandler.is_read_only_transaction_error,
+    PrismaDBExceptionHandler.is_prisma_engine_internal_error,
+    PrismaDBExceptionHandler.is_database_service_unavailable_error,
+    db_write_never_sent,
+    db_write_refused,
+)
+
+
+@pytest.mark.parametrize("classifier", _CLASSIFIERS_FALSE_WITHOUT_PRISMA, ids=lambda classifier: classifier.__name__)
+def test_non_database_error_is_never_a_database_error_when_prisma_is_not_installed(
+    classifier, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    assert classifier(ValueError("not a database error")) is False
+
+
+def test_error_has_no_sqlstate_when_prisma_is_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    assert PrismaDBExceptionHandler.postgres_sqlstate(ValueError("not a database error")) is None
+
+
+@pytest.mark.parametrize(
+    "classifier",
+    [
+        PrismaDBExceptionHandler.is_database_connection_error,
+        PrismaDBExceptionHandler.is_database_infrastructure_error,
+        PrismaDBExceptionHandler.is_database_transport_error,
+        db_write_never_sent,
+    ],
+    ids=lambda classifier: classifier.__name__,
+)
+def test_connect_error_is_still_a_database_outage_when_prisma_is_not_installed(
+    classifier, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    assert classifier(httpx.ConnectError("connection refused")) is True

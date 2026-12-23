@@ -1,7 +1,8 @@
+import asyncio
 import contextlib
 import json
 import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -27,14 +28,250 @@ from litellm.proxy._types import (
     SpecialMCPServerNames,
     UserAPIKeyAuth,
 )
+from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (
+    CatalogEntitlements,
+    MCPServerAccess,
     MCPRequestHandler,
     UnloadableEntitlementError,
     _agent_capped_servers,
     is_mcp_admitted_user_subject,
 )
 from litellm.proxy.utils import InternalUsageCache
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.mcp import MCPAuth
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 from litellm.types.agents import AgentCaller
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_count", [1, 10])
+async def test_catalog_teams_are_read_once_and_still_restrict_every_servers_tools(
+    monkeypatch: pytest.MonkeyPatch, server_count: int
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    server_ids: Final = tuple(f"server-{i}" for i in range(server_count))
+    policy: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_tool_permissions={server: ["allowed"] for server in server_ids}
+    )
+    team: Final = LiteLLM_TeamTable(team_id="team", object_permission=policy)
+    read: Final = AsyncMock(return_value=team)
+    monkeypatch.setattr(auth_checks, "get_team_object", read)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    auth: Final = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        grants: Final = await asyncio.gather(
+            *(MCPRequestHandler.get_allowed_tools_for_server(server, auth) for server in server_ids)
+        )
+
+    assert grants == [["allowed"]] * server_count
+    read.assert_awaited_once()
+    assert read.await_args.kwargs["check_db_only"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("readable", [True, False])
+async def test_catalog_reads_one_named_user_permission_and_preserves_denials(
+    monkeypatch: pytest.MonkeyPatch, readable: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    servers: Final = ("allowed-server", "denied-server")
+    user: Final = AsyncMock(return_value=LiteLLM_UserTable(user_id="user", object_permission_id="policy"))
+    policy: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_tool_permissions={servers[0]: ["allowed"], servers[1]: []}
+    )
+    permission: Final = AsyncMock(return_value=policy if readable else None)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    monkeypatch.setattr(auth_checks, "get_user_object", user)
+    monkeypatch.setattr(auth_checks, "get_object_permission", permission)
+    auth: Final = UserAPIKeyAuth(user_id="user").model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        grants: Final = await asyncio.gather(
+            *(MCPRequestHandler.get_allowed_tools_for_server(server, auth) for server in servers)
+        )
+
+    assert grants == ([["allowed"], []] if readable else [[], []])
+    user.assert_awaited_once()
+    permission.assert_awaited_once()
+    assert permission.await_args.kwargs["check_db_only"] is True
+
+
+@pytest.mark.asyncio
+async def test_catalog_entitlement_transient_failure_recovers_for_next_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    policy: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_tool_permissions={"server-a": ["allowed"]}
+    )
+    team: Final = LiteLLM_TeamTable(team_id="team", object_permission=policy)
+    read: Final = AsyncMock(side_effect=[RuntimeError("transient db error"), team])
+    monkeypatch.setattr(auth_checks, "get_team_object", read)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    auth: Final = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        failed: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
+        recovered: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
+
+    assert failed == []
+    assert recovered == ["allowed"]
+    assert read.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_catalog_entitlement_waiter_cancellation_preserves_shared_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    started: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    policy: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="policy", mcp_tool_permissions={"server-a": ["allowed"]}
+    )
+    team: Final = LiteLLM_TeamTable(team_id="team", object_permission=policy)
+    calls: int = 0
+
+    async def slow_team_read(**_: object) -> LiteLLM_TeamTable:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return team
+
+    monkeypatch.setattr(auth_checks, "get_team_object", slow_team_read)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    auth: Final = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        waiter1: Final = asyncio.create_task(MCPRequestHandler.get_allowed_tools_for_server("server-a", auth))
+        waiter2: Final = asyncio.create_task(MCPRequestHandler.get_allowed_tools_for_server("server-a", auth))
+        await started.wait()
+        await asyncio.sleep(0)
+        waiter1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter1
+        release.set()
+        second: Final = await waiter2
+        third: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
+
+    assert second == ["allowed"]
+    assert third == ["allowed"]
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_catalog_entitlement_scope_exit_cancels_pending_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    started: Final = asyncio.Event()
+    cancelled: Final = asyncio.Event()
+
+    async def blocked_team_read(**_: object) -> LiteLLM_TeamTable:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(auth_checks, "get_team_object", blocked_team_read)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    auth: Final = UserAPIKeyAuth(team_id="team").model_copy(update={"requires_fresh_policy": True})
+
+    async def run_listing() -> list[str] | None:
+        with CatalogEntitlements().bind():
+            return await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
+
+    listing: Final = asyncio.create_task(run_listing())
+    await started.wait()
+    listing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await listing
+    await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b")], indirect=True)
+async def test_personal_key_two_team_transient_user_read_retains_second_team(
+    monkeypatch: pytest.MonkeyPatch,
+    personal_key_owner_teams: UserAPIKeyAuth,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    owner: Final = LiteLLM_UserTable(user_id="alice", teams=["team-a", "team-b"])
+    read_user: Final = AsyncMock(side_effect=[owner, RuntimeError("transient user read"), owner])
+    monkeypatch.setattr(auth_checks, "get_user_object", read_user)
+    monkeypatch.setattr(auth_checks, "get_org_object", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    auth: Final = personal_key_owner_teams.model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        grants: Final = await MCPRequestHandler.personal_key_team_server_grants(auth)
+
+    server_sets: Final = [set(access.server_ids) for _, access in grants]
+    assert server_sets == [set(), {"srv-b"}]
+    assert read_user.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b", "team-c")], indirect=True)
+async def test_personal_key_multi_team_persistent_user_outage_bounds_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    personal_key_owner_teams: UserAPIKeyAuth,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import auth_checks
+
+    async def _get_team_object(team_id: str, **_: object) -> LiteLLM_TeamTable:
+        return LiteLLM_TeamTable(
+            team_id=team_id,
+            organization_id=f"org-{team_id}",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id=f"perm-{team_id}",
+                mcp_servers=[f"srv-{team_id[-1]}"],
+            ),
+        )
+
+    owner: Final = LiteLLM_UserTable(user_id="alice", teams=["team-a", "team-b", "team-c"])
+    read_user: Final = AsyncMock(
+        side_effect=[
+            owner,
+            RuntimeError("outage 1"),
+            RuntimeError("outage 2"),
+            RuntimeError("unexpected extra retry"),
+        ]
+    )
+    monkeypatch.setattr(auth_checks, "get_team_object", _get_team_object)
+    monkeypatch.setattr(auth_checks, "get_user_object", read_user)
+    monkeypatch.setattr(auth_checks, "get_org_object", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    auth: Final = personal_key_owner_teams.model_copy(update={"requires_fresh_policy": True})
+
+    with CatalogEntitlements().bind():
+        grants: Final = await MCPRequestHandler.personal_key_team_server_grants(auth)
+
+    assert [set(access.server_ids) for _, access in grants] == [set(), set(), set()]
+    assert read_user.await_count == 3
 
 
 @pytest.mark.parametrize(
@@ -2697,8 +2934,8 @@ class TestMCPDelegateAuthToUpstream:
             patch.dict(proxy_server.general_settings, {"enable_jwt_auth": True}),
             patch.object(proxy_server, "premium_user", True),
             patch.object(proxy_server, "user_custom_auth", None),
-            patch.object(proxy_server.jwt_handler, "auth_jwt", auth_jwt),
-            patch.object(proxy_server.jwt_handler, "litellm_jwtauth", LiteLLM_JWTAuth(), create=True),
+            patch.object(proxy_server, "litellm_jwtauth", LiteLLM_JWTAuth()),
+            patch("litellm.proxy.auth.jwt.verify", auth_jwt),
             patch.dict(os.environ),
         ):
             os.environ.pop("JWT_ISSUER", None)
@@ -2927,7 +3164,9 @@ class TestMCPDelegateAuthToUpstream:
     @staticmethod
     @contextlib.contextmanager
     def _idp_auth_enabled(
-        mechanism: Literal["oauth2", "oauth2_proxy"], verify: AsyncMock, premium: bool = True
+        mechanism: Literal["oauth2", "oauth2_proxy"],
+        verify: AsyncMock,
+        premium: bool = True,
     ) -> Iterator[None]:
         from litellm.proxy import proxy_server
         from litellm.proxy.auth.oauth2_check import Oauth2Handler
@@ -2987,7 +3226,11 @@ class TestMCPDelegateAuthToUpstream:
         ids=["granted-user", "user-not-granted", "token-inactive", "provider-rejects-token"],
     )
     async def test_delegate_oauth2_introspects_once_and_follows_the_jwt_rules(
-        self, provider_status: int, active: bool, allowed_server_ids: Sequence[str], expected_user_id: str | None
+        self,
+        provider_status: int,
+        active: bool,
+        allowed_server_ids: Sequence[str],
+        expected_user_id: str | None,
     ) -> None:
         """The provider is asked about the token once per request. A token it vouches for admits a granted
         user by name, and one it reports inactive or rejects outright is forwarded anonymously instead of
@@ -3006,7 +3249,7 @@ class TestMCPDelegateAuthToUpstream:
             patch.object(proxy_server, "user_custom_auth", None),
             patch.object(proxy_server, "master_key", "sk-fixture-master"),
             patch.object(proxy_server, "prisma_client", None),
-            patch.object(proxy_server, "user_api_key_cache", DualCache()),
+            patch.object(proxy_server, "user_api_key_cache", UserApiKeyCache()),
             patch.dict(
                 os.environ,
                 {
@@ -3658,6 +3901,486 @@ class TestMCPDelegateAuthToUpstream:
             with pytest.raises(HTTPException) as exc_info:
                 await MCPRequestHandler.process_mcp_request(scope)
             assert exc_info.value.status_code == 401
+
+    @staticmethod
+    def _stdio_server(auth_type: MCPAuth) -> MCPServer:
+        return MCPServer(
+            server_id="stdio-server-id",
+            name="stdio_server",
+            transport="stdio",
+            command="python",
+            auth_type=auth_type,
+        )
+
+    @staticmethod
+    def _stdio_manager() -> MCPServerManager:
+        stdio_open: Final = MCPServer(
+            server_id="stdio-open-id", name="stdio_open", transport="stdio", command="python", allow_all_keys=True
+        )
+        stdio_passthrough: Final = TestMCPDelegateAuthToUpstream._stdio_server(MCPAuth.true_passthrough)
+        manager: Final = MCPServerManager()
+        manager.registry = {stdio_open.server_id: stdio_open, stdio_passthrough.server_id: stdio_passthrough}
+        return manager
+
+    _ALL_STDIO_IDS: Final = ["stdio-open-id", "stdio-server-id"]
+
+    @staticmethod
+    def _configure_proxy(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        general_settings: Mapping[str, object] | None = None,
+        master_key: str | None = "master-key-stub",
+        custom_auth: Callable[[object, str], Awaitable[UserAPIKeyAuth]] | None = None,
+        enterprise: bool = False,
+    ) -> None:
+        from fastapi import Request
+
+        import litellm
+        import litellm.proxy.auth.user_api_key_auth as auth_module
+        from litellm.proxy import proxy_server
+
+        async def enterprise_custom_auth(request: Request, api_key: str, user_custom_auth: object) -> object:
+            assert custom_auth is not None
+            return await custom_auth(request, api_key)
+
+        cache: Final = AsyncMock()
+        cache.async_get_cache = AsyncMock(return_value=None)
+        logging_obj: Final = MagicMock()
+        logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+        for name, value in {
+            "user_custom_auth": custom_auth,
+            "master_key": master_key,
+            "general_settings": general_settings or {},
+            "prisma_client": None,
+            "user_api_key_cache": cache,
+            "proxy_logging_obj": logging_obj,
+            "open_telemetry_logger": None,
+        }.items():
+            monkeypatch.setattr(proxy_server, name, value)
+        monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", False, raising=False)
+        monkeypatch.setattr(auth_module, "enterprise_custom_auth", enterprise_custom_auth if enterprise else None)
+
+    @staticmethod
+    async def _sign_in_through_the_proxy(
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        general_settings: Mapping[str, object] | None = None,
+        master_key: str | None = "master-key-stub",
+        custom_auth: Callable[[object, str], Awaitable[UserAPIKeyAuth]] | None = None,
+        enterprise: bool = False,
+        headers: Mapping[str, str] | None = None,
+    ) -> UserAPIKeyAuth:
+        from fastapi import Request
+        from starlette.datastructures import URL, Headers
+
+        import litellm.proxy.auth.user_api_key_auth as auth_module
+
+        TestMCPDelegateAuthToUpstream._configure_proxy(
+            monkeypatch,
+            general_settings=general_settings,
+            master_key=master_key,
+            custom_auth=custom_auth,
+            enterprise=enterprise,
+        )
+        raw_headers: Final = headers or {}
+        request: Final = Request(
+            scope={
+                "type": "http",
+                "client": ("127.0.0.1", 12345),
+                "headers": [(k.lower().encode(), v.encode()) for k, v in raw_headers.items()],
+            }
+        )
+        request._headers = Headers(raw_headers)
+        request._url = URL(url="/mcp/stdio_open")
+        return await auth_module.user_api_key_auth_builder(
+            request=request,
+            api_key="Bearer credential",
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data={},
+        )
+
+    @pytest.mark.parametrize(
+        "transport, general_settings, expected",
+        [
+            ("stdio", {}, False),
+            ("http", {}, True),
+            ("sse", {}, True),
+            ("stdio", {"mcp_stdio_true_passthrough_key_sign_in": True}, False),
+            ("stdio", {"mcp_stdio_true_passthrough_key_sign_in": False}, True),
+            ("http", {"mcp_stdio_true_passthrough_key_sign_in": False}, True),
+        ],
+    )
+    def test_has_upstream_auth_boundary_only_for_remote_transports(
+        self, monkeypatch: pytest.MonkeyPatch, transport: str, general_settings: Mapping[str, object], expected: bool
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.mcp_server.mcp_server_manager import has_upstream_auth_boundary
+
+        monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+        server: Final = MCPServer(
+            server_id="s", name="s", transport=transport, command="python", url="https://u.example/mcp"
+        )
+
+        assert has_upstream_auth_boundary(server) is expected
+
+    @staticmethod
+    async def _status_or_servers(manager: MCPServerManager, scope: Mapping[str, object]) -> object:
+        try:
+            admitted, *_rest = await MCPRequestHandler.process_mcp_request(dict(scope))
+        except ProxyException as refused:
+            return str(refused.code)
+        return sorted(await manager.get_allowed_mcp_servers(admitted))
+
+    @staticmethod
+    def _serve_as_the_gateway_registry(monkeypatch: pytest.MonkeyPatch, manager: MCPServerManager) -> None:
+        monkeypatch.setattr(
+            "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager
+        )
+
+    @pytest.mark.parametrize(
+        "general_settings, expected",
+        [
+            ({}, "401"),
+            ({"mcp_stdio_true_passthrough_key_sign_in": True}, "401"),
+            ({"mcp_stdio_true_passthrough_key_sign_in": False}, _ALL_STDIO_IDS),
+        ],
+        ids=["default", "setting-on", "setting-off-keeps-the-tip"],
+    )
+    async def test_true_passthrough_stdio_server_still_requires_litellm_auth(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: Mapping[str, object], expected: object
+    ) -> None:
+        async def reject_every_key(request: object, api_key: str) -> UserAPIKeyAuth:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+
+        manager: Final = self._stdio_manager()
+        self._configure_proxy(monkeypatch, general_settings=general_settings, custom_auth=reject_every_key)
+        self._serve_as_the_gateway_registry(monkeypatch, manager)
+
+        outcome: Final = await self._status_or_servers(
+            manager,
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp/stdio_server",
+                "headers": [(b"authorization", b"Bearer anything")],
+            },
+        )
+
+        assert outcome == expected
+
+    async def test_signed_in_caller_sending_its_key_as_authorization_keeps_a_stdio_passthrough_server(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def accept_the_key(request: object, api_key: str) -> UserAPIKeyAuth:
+            return UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER)
+
+        manager: Final = self._stdio_manager()
+        self._configure_proxy(monkeypatch, custom_auth=accept_the_key)
+        self._serve_as_the_gateway_registry(monkeypatch, manager)
+
+        admitted, *_rest = await MCPRequestHandler.process_mcp_request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp/stdio_server",
+                "headers": [(b"authorization", b"Bearer keyed-key-stub")],
+            }
+        )
+        allowed: Final = await manager.get_allowed_mcp_servers(admitted)
+
+        assert allowed == ["stdio-open-id"]
+
+    @staticmethod
+    def _jwt_caller_without_a_user_id() -> UserAPIKeyAuth:
+        from litellm.proxy._types import JWTAuthBuilderResult
+        from litellm.proxy.auth.jwt import auth_from_result
+
+        return auth_from_result(
+            JWTAuthBuilderResult(
+                is_proxy_admin=False,
+                team_object=None,
+                user_object=None,
+                end_user_object=None,
+                org_object=None,
+                token="jwt",
+                team_id=None,
+                user_id=None,
+                user_email=None,
+                end_user_id=None,
+                org_id=None,
+                team_membership=None,
+                jwt_claims={},
+                agent_id=None,
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "caller, general_settings, expected",
+        [
+            (lambda: None, {}, []),
+            (MCPUnsignedCaller, {}, []),
+            (lambda: UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1"), {}, ["stdio-open-id"]),
+            (lambda: UserAPIKeyAuth(api_key="oauth2-access-token", team_id="t1"), {}, ["stdio-open-id"]),
+            (_jwt_caller_without_a_user_id, {}, ["stdio-open-id"]),
+            (lambda: None, {"mcp_stdio_true_passthrough_key_sign_in": False}, _ALL_STDIO_IDS),
+            (MCPUnsignedCaller, {"mcp_stdio_true_passthrough_key_sign_in": False}, _ALL_STDIO_IDS),
+        ],
+        ids=[
+            "no-auth-object",
+            "unsigned",
+            "key",
+            "oauth2-token",
+            "jwt-without-a-user-id",
+            "no-auth-object-setting-off",
+            "unsigned-setting-off",
+        ],
+    )
+    async def test_stdio_servers_are_listed_for_signed_in_callers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caller: Callable[[], UserAPIKeyAuth | None],
+        general_settings: Mapping[str, object],
+        expected: list[str],
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+        auth: Final = caller()
+
+        assert sorted(await self._stdio_manager().get_allowed_mcp_servers(auth)) == expected
+
+    @pytest.mark.parametrize(
+        "general_settings, expected_anonymous",
+        [({}, []), ({"mcp_stdio_true_passthrough_key_sign_in": False}, ["stdio-open-id"])],
+        ids=["default", "setting-off-keeps-the-tip"],
+    )
+    async def test_the_degraded_allowed_servers_path_gives_a_stdio_server_to_signed_in_callers_only(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: Mapping[str, object], expected_anonymous: list[str]
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+        manager: Final = self._stdio_manager()
+
+        class UnreadableSettings(Mapping[str, object]):
+            def __getitem__(self, key: str) -> object:
+                raise RuntimeError("settings unreadable")
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(())
+
+            def __len__(self) -> int:
+                return 0
+
+        anonymous: Final = await manager.get_allowed_mcp_servers(
+            MCPUnsignedCaller(), general_settings=UnreadableSettings()
+        )
+        signed_in: Final = await manager.get_allowed_mcp_servers(
+            UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1"), general_settings=UnreadableSettings()
+        )
+
+        assert anonymous == expected_anonymous
+        assert signed_in == ["stdio-open-id"]
+
+    @pytest.mark.parametrize(
+        "general_settings, unsigned_sees_it",
+        [({}, False), ({"mcp_stdio_true_passthrough_key_sign_in": False}, True)],
+        ids=["default", "setting-off-keeps-the-tip"],
+    )
+    async def test_a_server_missing_from_the_registry_snapshot_is_hidden_from_unsigned_callers_only(
+        self, monkeypatch: pytest.MonkeyPatch, general_settings: Mapping[str, object], unsigned_sees_it: bool
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        monkeypatch.setattr(proxy_server, "general_settings", dict(general_settings))
+        manager: Final = self._stdio_manager()
+        ghost_access: Final = MCPServerAccess(server_ids=("ghost-id",))
+
+        unsigned: Final = await manager.get_allowed_mcp_servers(MCPUnsignedCaller(), access=ghost_access)
+        no_auth: Final = await manager.get_allowed_mcp_servers(None, access=ghost_access)
+        signed_in: Final = await manager.get_allowed_mcp_servers(
+            UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1"), access=ghost_access
+        )
+
+        assert ("ghost-id" in unsigned, "ghost-id" in no_auth) == (unsigned_sees_it, unsigned_sees_it)
+        assert "ghost-id" in signed_in
+
+    async def test_key_sent_only_in_the_custom_key_header_gets_no_stdio_bridge_server(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def accept_the_key(request: object, api_key: str) -> UserAPIKeyAuth:
+            return UserAPIKeyAuth(api_key="keyed-key-stub", user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER)
+
+        stdio_bridge: Final = MCPServer(
+            server_id="bridge-id",
+            name="bridge_server",
+            server_name="bridge_server",
+            transport="stdio",
+            command="python",
+            auth_type=MCPAuth.oauth_delegate,
+            dcr_bridge=True,
+            allow_all_keys=True,
+        )
+        manager: Final = MCPServerManager()
+        manager.registry = {stdio_bridge.server_id: stdio_bridge}
+        self._configure_proxy(
+            monkeypatch, general_settings={"litellm_key_header_name": "x-my-key"}, custom_auth=accept_the_key
+        )
+        self._serve_as_the_gateway_registry(monkeypatch, manager)
+
+        admitted, *_rest = await MCPRequestHandler.process_mcp_request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/mcp/bridge_server",
+                "headers": [(b"x-my-key", b"keyed-key-stub")],
+            }
+        )
+        allowed: Final = await manager.get_allowed_mcp_servers(admitted)
+
+        assert isinstance(admitted, MCPUnsignedCaller), "the bridge arm never reads the custom key header"
+        assert allowed == []
+
+    @pytest.mark.parametrize(
+        "arm",
+        [
+            "well_known",
+            "true_passthrough",
+            "bridge",
+            "oauth_passthrough_cold_start",
+            "legacy_delegate_cold_start",
+            "legacy_delegate_bearer",
+        ],
+    )
+    async def test_every_admission_arm_that_skips_sign_in_loses_stdio_servers(
+        self, monkeypatch: pytest.MonkeyPatch, arm: str
+    ) -> None:
+        target_by_arm: Final[Mapping[str, MCPServer]] = {
+            "true_passthrough": MCPServer(
+                server_id="target-id", name="target_server", transport="http", auth_type=MCPAuth.true_passthrough
+            ),
+            "bridge": MCPServer(
+                server_id="target-id",
+                name="target_server",
+                server_name="target_server",
+                transport="http",
+                auth_type=MCPAuth.oauth_delegate,
+                dcr_bridge=True,
+            ),
+            "oauth_passthrough_cold_start": MCPServer(
+                server_id="target-id",
+                name="target_server",
+                transport="http",
+                auth_type=MCPAuth.none,
+                extra_headers=["Authorization"],
+                oauth_passthrough=True,
+            ),
+            "legacy_delegate_cold_start": MCPServer(
+                server_id="target-id",
+                name="target_server",
+                transport="http",
+                auth_type=MCPAuth.oauth2,
+                delegate_auth_to_upstream=True,
+            ),
+            "legacy_delegate_bearer": MCPServer(
+                server_id="target-id",
+                name="target_server",
+                transport="http",
+                auth_type=MCPAuth.oauth2,
+                delegate_auth_to_upstream=True,
+            ),
+        }
+        headers: Final = [(b"authorization", b"Bearer upstream-token")] if arm == "legacy_delegate_bearer" else []
+        manager: Final = self._stdio_manager()
+        target: Final = target_by_arm.get(arm)
+        if target is not None:
+            manager.registry = {**manager.registry, target.server_id: target}
+        self._configure_proxy(monkeypatch)
+        self._serve_as_the_gateway_registry(monkeypatch, manager)
+        path: Final = "/.well-known/oauth-protected-resource" if arm == "well_known" else "/mcp/target_server"
+
+        admitted, *_rest = await MCPRequestHandler.process_mcp_request(
+            {"type": "http", "method": "POST", "path": path, "headers": headers}
+        )
+        allowed: Final = await manager.get_allowed_mcp_servers(admitted)
+
+        assert isinstance(admitted, MCPUnsignedCaller), f"the {arm} arm must record that it skipped sign-in"
+        assert not set(self._ALL_STDIO_IDS) & set(allowed), f"the {arm} arm must not list stdio servers"
+
+    @pytest.mark.parametrize(
+        "custom_auth_result, enterprise, oauth2_proxy_headers, master_key, expected",
+        [
+            (UserAPIKeyAuth(team_id="t1"), False, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(token="hashed-token"), False, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(metadata={"tenant": "acme"}), False, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(team_id="t1"), True, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(token="hashed-token"), True, None, "master-key-stub", _ALL_STDIO_IDS),
+            (UserAPIKeyAuth(metadata={"tenant": "acme"}), True, None, "master-key-stub", _ALL_STDIO_IDS),
+            (None, False, ({"team_id": "x-team"}, {"x-team": "t1"}), "master-key-stub", _ALL_STDIO_IDS),
+            (None, False, ({"user_email": "x-email"}, {"x-email": "a@example.com"}), "master-key-stub", _ALL_STDIO_IDS),
+            (None, False, None, None, ["stdio-open-id"]),
+        ],
+        ids=[
+            "custom-auth-team-only",
+            "custom-auth-token-only",
+            "custom-auth-metadata-only",
+            "enterprise-custom-auth-team-only",
+            "enterprise-custom-auth-token-only",
+            "enterprise-custom-auth-metadata-only",
+            "oauth2-proxy-team-only",
+            "oauth2-proxy-email-only",
+            "no-master-key",
+        ],
+    )
+    async def test_signed_in_callers_without_a_key_or_user_id_keep_their_stdio_servers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        custom_auth_result: UserAPIKeyAuth | None,
+        enterprise: bool,
+        oauth2_proxy_headers: tuple[Mapping[str, str], Mapping[str, str]] | None,
+        master_key: str | None,
+        expected: list[str],
+    ) -> None:
+        async def custom_auth(request: object, api_key: str) -> UserAPIKeyAuth:
+            assert custom_auth_result is not None
+            return custom_auth_result
+
+        signed_in: Final = await self._sign_in_through_the_proxy(
+            monkeypatch,
+            general_settings=None
+            if oauth2_proxy_headers is None
+            else {
+                "enable_oauth2_proxy_auth": True,
+                "oauth2_config_mappings": oauth2_proxy_headers[0],
+                "trusted_proxy_ranges": ["127.0.0.1/32"],
+            },
+            master_key=master_key,
+            custom_auth=None if custom_auth_result is None else custom_auth,
+            enterprise=enterprise,
+            headers=None if oauth2_proxy_headers is None else oauth2_proxy_headers[1],
+        )
+
+        assert sorted(await self._stdio_manager().get_allowed_mcp_servers(signed_in)) == expected
+
+    @pytest.mark.parametrize("headers", [{}, {"x-models": "gpt-4o"}], ids=["no-headers", "models-only"])
+    async def test_trusted_proxy_request_without_identity_headers_lists_no_stdio_server(
+        self, monkeypatch: pytest.MonkeyPatch, headers: dict[str, str]
+    ) -> None:
+        caller: Final = await self._sign_in_through_the_proxy(
+            monkeypatch,
+            general_settings={
+                "enable_oauth2_proxy_auth": True,
+                "oauth2_config_mappings": {"user_id": "x-user", "models": "x-models"},
+                "trusted_proxy_ranges": ["127.0.0.1/32"],
+            },
+            headers=headers,
+        )
+
+        assert isinstance(caller, MCPUnsignedCaller)
+        assert not set(self._ALL_STDIO_IDS) & set(await self._stdio_manager().get_allowed_mcp_servers(caller))
 
     async def test_get_allowed_servers_includes_true_passthrough(self):
         """Anonymous callers can reach true_passthrough servers; admission is delegated upstream."""
@@ -5339,9 +6062,8 @@ class TestAgentMCPPermissions:
         ``object_permission_id`` and then defer to the shared
         ``get_object_permission`` helper so cache entries are shared with the
         org / team / key paths."""
-        from litellm.caching.dual_cache import DualCache
 
-        cache = DualCache()
+        cache = UserApiKeyCache()
         agent_row = MagicMock()
         agent_row.object_permission_id = "perm-xyz"
         prisma_client = MagicMock()
@@ -5377,9 +6099,8 @@ class TestAgentMCPPermissions:
     async def test_get_agent_object_permission_caches_missing_permission(self):
         """When the agent has no ``object_permission_id`` the sentinel must be
         cached so subsequent requests do not hit the DB again."""
-        from litellm.caching.dual_cache import DualCache
 
-        cache = DualCache()
+        cache = UserApiKeyCache()
         agent_row = MagicMock()
         agent_row.object_permission_id = None
         prisma_client = MagicMock()
@@ -6343,17 +7064,20 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
     registry without any change to its stored permission. Reverting the team-side
     expansion collapses this to the inert literal and the result no longer contains the
     real servers."""
+    from litellm.proxy import proxy_server
     from litellm.proxy._types import (
         LiteLLM_ObjectPermissionTable,
         LiteLLM_TeamTable,
         SpecialMCPServerName,
     )
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
     from litellm.proxy.mcp_server.mcp_server_manager import (
         global_mcp_server_manager,
     )
     from litellm.types.mcp import MCPTransport
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+    monkeypatch.setitem(proxy_server.general_settings, "artifacts_enabled", False)
     monkeypatch.setattr(global_mcp_server_manager, "registry", {})
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
 
@@ -6395,7 +7119,7 @@ async def test_get_allowed_mcp_servers_for_team_expands_all_proxy_sentinel_dynam
         _start_patches(patches)
         try:
             result = await MCPRequestHandler._get_allowed_mcp_servers_for_team(auth)
-            assert set(result) == {"srv-x", "srv-y"}
+            assert set(result) == {"srv-x", "srv-y", ARTIFACTS_MCP_ID}
 
             global_mcp_server_manager.registry["srv-z"] = MCPServer(
                 server_id="srv-z",
@@ -6762,7 +7486,7 @@ class TestMCPDcrBridgeDelegateAdmission:
                     is None
                 )
 
-    async def test_credential_free_named_bridge_request_reaches_mcp_handler(self):
+    async def test_credential_free_named_bridge_request_reaches_mcp_handler(self) -> None:
         scope = {
             "type": "http",
             "method": "POST",
@@ -6790,7 +7514,7 @@ class TestMCPDcrBridgeDelegateAdmission:
             ) = await MCPRequestHandler.process_mcp_request(scope)
 
         mock_auth.assert_not_called()
-        assert auth_result == UserAPIKeyAuth()
+        assert isinstance(auth_result, MCPUnsignedCaller)
         assert mcp_server_auth_headers == {}
 
     @pytest.mark.parametrize(
@@ -6873,6 +7597,37 @@ class TestMCPDcrBridgeDelegateAdmission:
             "bridge_delegate_server": {"Authorization": "Bearer inner-upstream-access-token"}
         }
 
+    async def test_valid_envelope_caller_keeps_a_stdio_bridge_server(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stdio_bridge: Final = MCPServer(
+            server_id="bridge-server-id",
+            name="bridge_delegate_server",
+            server_name="bridge_delegate_server",
+            transport="stdio",
+            command="python",
+            auth_type=MCPAuth.oauth_delegate,
+            dcr_bridge=True,
+            allow_all_keys=True,
+        )
+        envelope: Final = self._mint_bridge_envelope(key_hash=self._KEY_HASH)
+        scope: Final = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/bridge_delegate_server",
+            "headers": [(b"authorization", f"Bearer {envelope}".encode("latin-1"))],
+        }
+        manager: Final = MCPServerManager()
+        manager.registry = {stdio_bridge.server_id: stdio_bridge}
+        TestMCPDelegateAuthToUpstream._serve_as_the_gateway_registry(monkeypatch, manager)
+        with (
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            patch("litellm.proxy.proxy_server.should_load_db_object", return_value=False),
+            self._patch_key_reload(return_value=self._reloaded_key(object_permission=None)),
+        ):
+            admitted, *_rest = await MCPRequestHandler.process_mcp_request(scope)
+        allowed: Final = await manager.get_allowed_mcp_servers(admitted)
+
+        assert allowed == ["bridge-server-id"]
+
     async def test_user_subject_envelope_admits_under_the_reloaded_user(self):
         """An interactively-minted (user_id) envelope admits under the reloaded USER, not a key: the
         reload is keyed by the sealed user_id, the admitted auth carries that user_id, the raw-key
@@ -6912,6 +7667,40 @@ class TestMCPDcrBridgeDelegateAdmission:
         assert mcp_server_auth_headers == {
             "bridge_delegate_server": {"Authorization": "Bearer inner-upstream-access-token"}
         }
+
+    async def test_user_subject_envelope_carries_the_users_parallel_request_cap(self):
+        envelope = self._mint_bridge_envelope(user_id="sso-user-7")
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/bridge_delegate_server",
+            "headers": [(b"authorization", f"Bearer {envelope}".encode("latin-1"))],
+        }
+        with (
+            patch(
+                "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+                new_callable=AsyncMock,
+            ),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_mgr,
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            self._patch_user_reload(
+                return_value=MagicMock(
+                    user_id="sso-user-7",
+                    organization_id=None,
+                    metadata={"scim_active": True},
+                    user_role=None,
+                    object_permission=None,
+                    object_permission_id=None,
+                    tpm_limit=None,
+                    rpm_limit=None,
+                    max_parallel_requests=3,
+                )
+            ),
+        ):
+            mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server()
+            (auth_result, _h, _s, _headers, _o, _r) = await MCPRequestHandler.process_mcp_request(scope)
+
+        assert auth_result.user_max_parallel_requests == 3
 
     async def test_user_subject_envelope_carries_the_users_mcp_object_permission(self):
         """The admitted user's own MCP object permission rides on the returned auth so the shared
@@ -9076,7 +9865,12 @@ class TestUserSubjectTeamUnion:
         one cross-team user drain several teams' buckets on a single call, blocking their other
         members for access those teams did not provide. Exactly one source is charged, and it is the
         SAME source billing picks — one owner for both, so they cannot disagree."""
-        from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+        from litellm.proxy.hooks.parallel_request_limiter_v3 import (
+            PROXY_MaxParallelRequestsHandler_v3,
+            _mcp_scope,
+            run_scoped,
+        )
+        from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
         t1 = _make_team("t1", ["srv1"])
         t1.metadata = {"mcp_rpm_limit": {"srv1": 5}}
@@ -9089,10 +9883,14 @@ class TestUserSubjectTeamUnion:
         assert auth.mcp_source_team_rpm_limits == {"t1": {"srv1": 5}}, "t2's shared bucket is untouched"
         assert billed is not None and billed.team_id == "t1", "throttling and billing pick the same source"
 
-        descriptors: list = []
+        server = MCPServer(server_id="srv1", name="srv1", server_name="srv1", transport="http")
         limiter = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
-        limiter._add_mcp_per_team_rate_limit_descriptor(auth, "srv1", descriptors)
-        charged = {d["value"]: d["rate_limit"]["requests_per_unit"] for d in descriptors}
+        scoped = await run_scoped(
+            limiter, auth, {}, {"kind": "mcp", **_mcp_scope(auth, server)}, {"kind": "build"}, lookups=False
+        )
+        charged = {
+            d["value"]: d["rate_limit"]["requests_per_unit"] for d in scoped.descriptors if d["key"] == "mcp_per_team"
+        }
         assert charged == {"t1:srv1": 5}, "only the attributing team's bucket is charged"
 
     async def test_direct_user_grant_charges_no_team_bucket(self):
@@ -9809,6 +10607,32 @@ class TestAdmittedSubjectPerTeamOrgCap:
         # patch missed (it returned the full registry before capping).
         assert set(result) == {"srv1"}
 
+    async def test_fresh_org_ceiling_is_read_once_per_snapshot_across_team_checks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.auth import auth_checks
+
+        teams: Final = {
+            "team-a": _make_team("team-a", ["srv1"], org_id="org-a"),
+            "team-b": _make_team("team-b", ["srv2"], org_id="org-a"),
+        }
+        ceiling: Final = LiteLLM_ObjectPermissionTable(object_permission_id="orgop-org-a", mcp_servers=["srv1"])
+        auth: Final = _make_admitted_subject("sso-user")
+        auth.requires_fresh_policy = True
+        read_org_permission: Final = AsyncMock(return_value=ceiling)
+
+        with (
+            self._patch(teams_by_id=teams, user_teams=list(teams), org_perms={"org-a": ceiling}),
+            monkeypatch.context() as permission_patch,
+        ):
+            permission_patch.setattr(auth_checks, "get_object_permission", read_org_permission)
+            with CatalogEntitlements().bind():
+                result: Final = await MCPRequestHandler.get_allowed_mcp_servers(auth)
+
+        assert result == ["srv1"]
+        read_org_permission.assert_awaited_once()
+        assert read_org_permission.await_args.kwargs["check_db_only"] is True
+
     async def test_org_row_without_object_permission_does_not_cap(self):
         teams = {"team-a": _make_team("team-a", ["srv1", "srv2"], org_id="org-a")}
         auth = _make_admitted_subject("sso-user")
@@ -10142,443 +10966,99 @@ class TestSessionBearerEgressScrub:
         assert per_server == {"github": {"Authorization": "Bearer gh_injected_upstream"}}
 
     @pytest.mark.parametrize(
-        "context",
-        ["per_server", "mcp_auth", "oauth2_authorization", "raw_authorization"],
-    )
-    @pytest.mark.parametrize(
         "caller_value",
-        ["sk-caller-admission-key-123", "Bearer sk-caller-admission-key-123"],
+        [
+            "sk-caller-admission-key-123",
+            "Bearer sk-caller-admission-key-123",
+            "BEARER sk-caller-admission-key-123",
+            "Bearer  sk-caller-admission-key-123",
+            "Basic sk-caller-admission-key-123",
+        ],
     )
-    async def test_scrub_removes_caller_admission_key_from_each_egress_context(
-        self,
-        context: Literal["per_server", "mcp_auth", "oauth2_authorization", "raw_authorization"],
-        caller_value: str,
-    ) -> None:
+    async def test_scrub_drops_caller_key_only_from_implicit_authorization(self, caller_value: str) -> None:
         caller_key: Final = "sk-caller-admission-key-123"
-        upstream_token: Final = "Bearer real-upstream-token"
-        oauth2_headers: Final = {"Authorization": caller_value if context == "oauth2_authorization" else upstream_token}
         raw_headers: Final = {
             "x-litellm-api-key": f"Bearer {caller_key}",
-            "authorization": caller_value if context == "raw_authorization" else upstream_token,
-            "x-upstream-token": upstream_token,
-        }
-        mcp_auth_header: Final = caller_value if context == "mcp_auth" else upstream_token
-        mcp_server_auth_headers: Final = {
-            "echo_srv": {
-                "Authorization": caller_value if context == "per_server" else upstream_token,
-            }
+            "authorization": caller_value,
+            "x-tenant": caller_value,
         }
 
         oauth2, raw, mcp_auth, per_server = MCPRequestHandler.scrub_gateway_admission_credentials(
             admitted=False,
-            oauth2_headers=oauth2_headers,
+            oauth2_headers={"Authorization": caller_value},
             raw_headers=raw_headers,
-            mcp_auth_header=mcp_auth_header,
-            mcp_server_auth_headers=mcp_server_auth_headers,
+            mcp_auth_header=caller_value,
+            mcp_server_auth_headers={"echo_srv": {"Authorization": caller_value}},
             admitted_credential=caller_key,
         )
 
-        assert raw["x-litellm-api-key"] == f"Bearer {caller_key}"
-        assert raw["x-upstream-token"] == upstream_token
-        if context == "raw_authorization":
-            assert "authorization" not in raw
-        else:
-            assert raw["authorization"] == upstream_token
-        if context == "oauth2_authorization":
-            assert oauth2 is None
-        else:
-            assert oauth2 == {"Authorization": upstream_token}
-        if context == "mcp_auth":
-            assert mcp_auth is None
-        else:
-            assert mcp_auth == upstream_token
-        if context == "per_server":
-            assert not per_server
-        else:
-            assert per_server == {"echo_srv": {"Authorization": upstream_token}}
+        assert oauth2 is None
+        assert raw == raw_headers
+        assert mcp_auth == caller_value
+        assert per_server == {"echo_srv": {"Authorization": caller_value}}
 
-    async def test_scrub_keeps_non_ascii_per_server_token(self) -> None:
-        upstream_token: Final = "Bearer t\u00f6ken"
-        _oauth2, _raw, _mcp_auth, per_server = MCPRequestHandler.scrub_gateway_admission_credentials(
+    async def test_scrub_keeps_distinct_upstream_authorization(self) -> None:
+        upstream_token: Final = "Bearer real-upstream-token"
+        oauth2, _raw, _mcp_auth, _per_server = MCPRequestHandler.scrub_gateway_admission_credentials(
             admitted=False,
-            admitted_credential="sk-caller-admission-key-123",
-            oauth2_headers=None,
+            oauth2_headers={"Authorization": upstream_token},
             raw_headers={},
             mcp_auth_header=None,
-            mcp_server_auth_headers={"echo_srv": {"Authorization": upstream_token}},
+            mcp_server_auth_headers=None,
+            admitted_credential="sk-caller-admission-key-123",
         )
 
-        assert per_server == {"echo_srv": {"Authorization": upstream_token}}
-
-    async def test_scrub_keeps_caller_key_when_admission_credential_is_missing(self) -> None:
-        caller_key: Final = "Bearer sk-caller-admission-key-123"
-        oauth2, raw, mcp_auth, per_server = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers={"Authorization": caller_key},
-            raw_headers={"x-litellm-api-key": caller_key, "authorization": caller_key},
-            mcp_auth_header=caller_key,
-            mcp_server_auth_headers={"echo_srv": {"Authorization": caller_key}},
-            admitted_credential=None,
-        )
-
-        assert oauth2 == {"Authorization": caller_key}
-        assert raw == {"x-litellm-api-key": caller_key, "authorization": caller_key}
-        assert mcp_auth == caller_key
-        assert per_server == {"echo_srv": {"Authorization": caller_key}}
+        assert oauth2 == {"Authorization": upstream_token}
 
     @pytest.mark.parametrize(
-        "admission_value,per_server_value",
-        (
-            ("Bearer sk-caller-admission-key-123", "BEARER sk-caller-admission-key-123"),
-            ("Bearer sk-caller-admission-key-123", "Bearer  sk-caller-admission-key-123"),
-            ("Bearer sk-caller-admission-key-123", "Basic sk-caller-admission-key-123"),
-            ("Basic sk-caller-admission-key-123", "sk-caller-admission-key-123"),
-            ("Bearer sk-caller-admission-key-123", "bearer sk-caller-admission-key-123"),
-        ),
+        ("headers", "custom_key_header_name", "expected"),
+        [
+            (
+                {
+                    "x-litellm-api-key": "Bearer sk-caller",
+                    "authorization": "Bearer upstream",
+                    SpecialHeaders.azure_authorization.value: "provider",
+                },
+                None,
+                "sk-caller",
+            ),
+            (
+                {"authorization": "Bearer sk-caller", SpecialHeaders.azure_authorization.value: "provider"},
+                None,
+                "sk-caller",
+            ),
+            (
+                {"x-custom-api-key": "Bearer sk-caller", "x-litellm-api-key": "Bearer standard"},
+                "x-custom-api-key",
+                "sk-caller",
+            ),
+            ({"x-litellm-api-key": "", "authorization": "sk-caller"}, None, "sk-caller"),
+            ({"authorization": "", "api-key": "sk-caller"}, None, "sk-caller"),
+            (
+                {
+                    SpecialHeaders.azure_authorization.value: "azure-key",
+                    SpecialHeaders.anthropic_authorization.value: "anthropic-key",
+                    SpecialHeaders.google_ai_studio_authorization.value: "google-key",
+                    SpecialHeaders.azure_apim_authorization.value: "apim-key",
+                },
+                None,
+                "azure-key",
+            ),
+            ({SpecialHeaders.anthropic_authorization.value: "anthropic-key"}, None, "anthropic-key"),
+            ({SpecialHeaders.google_ai_studio_authorization.value: "google-key"}, None, "google-key"),
+            ({SpecialHeaders.azure_apim_authorization.value: "apim-key"}, None, "apim-key"),
+        ],
     )
-    async def test_caller_admission_credential_scrubs_bearer_variants_and_basic(
-        self,
-        admission_value: str,
-        per_server_value: str,
+    async def test_caller_admission_credential_matches_admission_header_precedence(
+        self, headers: dict[str, str], custom_key_header_name: str | None, expected: str
     ) -> None:
-        upstream_authorization: Final = "Bearer unrelated-upstream-token"
-        headers: Final = Headers(
-            {
-                "x-litellm-api-key": admission_value,
-                "authorization": upstream_authorization,
-                "x-mcp-auth": per_server_value,
-                "x-mcp-echo_srv-authorization": per_server_value,
-                "x-upstream-token": upstream_authorization,
-            }
-        )
-        user_api_key_auth: Final = UserAPIKeyAuth(api_key="stored-key-hash")
         admitted_credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers,
-            user_api_key_auth,
-            custom_key_header_name=None,
-        )
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers={"Authorization": upstream_authorization},
-            raw_headers=dict(headers),
-            mcp_auth_header=per_server_value,
-            mcp_server_auth_headers={
-                "echo_srv": {"Authorization": per_server_value},
-                "other_srv": {"Authorization": upstream_authorization},
-            },
-            admitted_credential=admitted_credential,
-        )
-
-        assert result == (
-            {"Authorization": upstream_authorization},
-            {
-                "x-litellm-api-key": admission_value,
-                "authorization": upstream_authorization,
-                "x-upstream-token": upstream_authorization,
-            },
-            None,
-            {"other_srv": {"Authorization": upstream_authorization}},
-        )
-
-    @pytest.mark.parametrize(
-        ("empty_header", "admission_header"),
-        (("x-litellm-api-key", "authorization"), ("authorization", "api-key")),
-    )
-    async def test_empty_admission_header_falls_back_to_authenticated_key(
-        self, empty_header: str, admission_header: str
-    ) -> None:
-        caller_key: Final = "sk-caller-admission-key-123"
-        headers: Final = Headers({empty_header: "", admission_header: caller_key})
-        credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers, UserAPIKeyAuth(api_key="stored-key-hash"), custom_key_header_name=None
-        )
-        assert credential == caller_key
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers={"Authorization": f"Bearer {caller_key}"},
-            raw_headers={**dict(headers), "x-upstream-token": caller_key, "x-tenant": "tenant-control"},
-            mcp_auth_header=caller_key,
-            mcp_server_auth_headers={"echo": {"Authorization": caller_key}},
-            admitted_credential=credential,
-        )
-        assert result == (None, {empty_header: "", "x-tenant": "tenant-control"}, None, {})
-
-    @pytest.mark.parametrize("claims", [None, {"sub": "caller"}])
-    @pytest.mark.parametrize("bearer", ["validated-jwt", "sk-admission-key"])
-    async def test_scrubbing_preserves_only_validated_jwt_admission(
-        self, claims: dict[str, str] | None, bearer: str
-    ) -> None:
-        headers: Final = Headers({"Authorization": f"Bearer {bearer}"})
-        auth: Final = UserAPIKeyAuth(api_key="stored-key-hash", jwt_claims=claims)
-        credential: Final = MCPRequestHandler.caller_admission_credential(headers, auth, custom_key_header_name=None)
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers={"Authorization": f"Bearer {bearer}"},
-            raw_headers={**dict(headers), "x-mcp-echo-authorization": f"Bearer {bearer}"},
-            mcp_auth_header=bearer,
-            mcp_server_auth_headers={"echo": {"Authorization": f"Bearer {bearer}"}},
-            admitted_credential=credential,
-            preserve_jwt_subject=bool(claims),
-        )
-        expected: Final = {"Authorization": f"Bearer {bearer}"} if claims and not bearer.startswith("sk-") else None
-        assert result == (None, dict(headers) if expected else {}, None, {})
-
-    async def test_caller_admission_credential_prefers_x_litellm_header(self) -> None:
-        caller_key: Final = "sk-caller-admission-key-123"
-        upstream_authorization: Final = "Bearer unrelated-upstream-token"
-        provider_key: Final = "provider-key-not-admitted"
-        headers: Final = Headers(
-            {
-                "x-litellm-api-key": f"Bearer {caller_key}",
-                "authorization": upstream_authorization,
-                SpecialHeaders.azure_authorization.value: provider_key,
-                "x-mcp-auth": f"Bearer {caller_key}",
-                "x-mcp-echo_srv-authorization": f"Bearer {caller_key}",
-            }
-        )
-        admitted_credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers,
+            Headers(headers),
             UserAPIKeyAuth(api_key="stored-key-hash"),
-            custom_key_header_name=None,
-        )
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers={"Authorization": upstream_authorization},
-            raw_headers=dict(headers),
-            mcp_auth_header=f"Bearer {caller_key}",
-            mcp_server_auth_headers={
-                "echo_srv": {"Authorization": f"Bearer {caller_key}"},
-                "other_srv": {"Authorization": upstream_authorization},
-            },
-            admitted_credential=admitted_credential,
+            custom_key_header_name=custom_key_header_name,
         )
 
-        assert result == (
-            {"Authorization": upstream_authorization},
-            {
-                "x-litellm-api-key": f"Bearer {caller_key}",
-                "authorization": upstream_authorization,
-                "api-key": provider_key,
-            },
-            None,
-            {"other_srv": {"Authorization": upstream_authorization}},
-        )
-
-    async def test_caller_admission_credential_prefers_authorization_before_provider_headers(self) -> None:
-        caller_key: Final = "sk-caller-admission-key-123"
-        provider_key: Final = "provider-key-not-admitted"
-        headers: Final = Headers(
-            {
-                "authorization": f"Bearer {caller_key}",
-                SpecialHeaders.azure_authorization.value: provider_key,
-                "x-mcp-auth": f"Bearer {caller_key}",
-                "x-mcp-echo_srv-authorization": f"Bearer {caller_key}",
-            }
-        )
-        admitted_credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers,
-            UserAPIKeyAuth(api_key="stored-key-hash"),
-            custom_key_header_name=None,
-        )
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers={"Authorization": f"Bearer {caller_key}"},
-            raw_headers=dict(headers),
-            mcp_auth_header=f"Bearer {caller_key}",
-            mcp_server_auth_headers={"echo_srv": {"Authorization": f"Bearer {caller_key}"}},
-            admitted_credential=admitted_credential,
-        )
-
-        assert result == (
-            None,
-            {"api-key": provider_key},
-            None,
-            {},
-        )
-
-    async def test_caller_admission_credential_uses_configured_custom_header(self) -> None:
-        caller_key: Final = "sk-caller-admission-key-123"
-        standard_key: Final = "Bearer standard-key-not-admitted"
-        upstream_authorization: Final = "Bearer unrelated-upstream-token"
-        headers: Final = Headers(
-            {
-                "x-custom-api-key": f"Bearer {caller_key}",
-                "x-litellm-api-key": standard_key,
-                "authorization": upstream_authorization,
-                "x-mcp-auth": f"Bearer {caller_key}",
-                "x-mcp-echo_srv-authorization": f"Bearer {caller_key}",
-            }
-        )
-        admitted_credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers,
-            UserAPIKeyAuth(api_key="stored-key-hash"),
-            custom_key_header_name="x-custom-api-key",
-        )
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers={"Authorization": upstream_authorization},
-            raw_headers=dict(headers),
-            mcp_auth_header=f"Bearer {caller_key}",
-            mcp_server_auth_headers={"echo_srv": {"Authorization": f"Bearer {caller_key}"}},
-            admitted_credential=admitted_credential,
-        )
-
-        assert result == (
-            {"Authorization": upstream_authorization},
-            {
-                "x-litellm-api-key": standard_key,
-                "authorization": upstream_authorization,
-            },
-            None,
-            {},
-        )
-
-    async def test_caller_admission_credential_falls_back_to_standard_headers_when_custom_header_is_absent(
-        self,
-    ) -> None:
-        caller_value: Final = "Bearer sk-caller-admission-key-123"
-        headers: Final = Headers(
-            {
-                "x-litellm-api-key": caller_value,
-                "authorization": caller_value,
-                "x-mcp-auth": caller_value,
-                "x-mcp-echo_srv-authorization": caller_value,
-            }
-        )
-        admitted_credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers,
-            UserAPIKeyAuth(api_key="stored-key-hash"),
-            custom_key_header_name="x-custom-api-key",
-        )
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers={"Authorization": caller_value},
-            raw_headers=dict(headers),
-            mcp_auth_header=caller_value,
-            mcp_server_auth_headers={"echo_srv": {"Authorization": caller_value}},
-            admitted_credential=admitted_credential,
-        )
-
-        assert admitted_credential == "sk-caller-admission-key-123"
-        assert result == (
-            None,
-            {"x-litellm-api-key": caller_value},
-            None,
-            {},
-        )
-
-    async def test_caller_admission_credential_uses_master_key_alias_as_admission_gate(self) -> None:
-        master_key: Final = "sk-" + "1234"
-        headers: Final = Headers(
-            {
-                "x-litellm-api-key": f"Bearer {master_key}",
-                "authorization": f"Bearer {master_key}",
-                "x-mcp-auth": f"Bearer {master_key}",
-                "x-mcp-echo_srv-authorization": f"Bearer {master_key}",
-            }
-        )
-        admitted_credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers,
-            UserAPIKeyAuth(api_key="litellm_proxy_master_key"),
-            custom_key_header_name=None,
-        )
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers={"Authorization": f"Bearer {master_key}"},
-            raw_headers=dict(headers),
-            mcp_auth_header=f"Bearer {master_key}",
-            mcp_server_auth_headers={"echo_srv": {"Authorization": f"Bearer {master_key}"}},
-            admitted_credential=admitted_credential,
-        )
-
-        assert result == (
-            None,
-            {"x-litellm-api-key": f"Bearer {master_key}"},
-            None,
-            {},
-        )
-
-    @pytest.mark.parametrize(
-        "provider_header_name",
-        (
-            SpecialHeaders.azure_authorization.value,
-            SpecialHeaders.anthropic_authorization.value,
-            SpecialHeaders.google_ai_studio_authorization.value,
-            SpecialHeaders.azure_apim_authorization.value,
-        ),
-    )
-    async def test_caller_admission_credential_scrubs_provider_header(
-        self,
-        provider_header_name: str,
-    ) -> None:
-        provider_key: Final = "provider-admission-key"
-        headers: Final = Headers(
-            {
-                provider_header_name: provider_key,
-                "x-mcp-auth": f"Bearer {provider_key}",
-                "x-mcp-echo_srv-authorization": f"Bearer {provider_key}",
-                "x-upstream-token": "Bearer unrelated-upstream-token",
-            }
-        )
-        admitted_credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers,
-            UserAPIKeyAuth(api_key="stored-key-hash"),
-            custom_key_header_name=None,
-        )
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers=None,
-            raw_headers=dict(headers),
-            mcp_auth_header=f"Bearer {provider_key}",
-            mcp_server_auth_headers={
-                "echo_srv": {"Authorization": f"Bearer {provider_key}"},
-                "other_srv": {"Authorization": "Bearer unrelated-upstream-token"},
-            },
-            admitted_credential=admitted_credential,
-        )
-
-        assert result == (
-            None,
-            {"x-upstream-token": "Bearer unrelated-upstream-token"},
-            None,
-            {"other_srv": {"Authorization": "Bearer unrelated-upstream-token"}},
-        )
-
-    async def test_caller_admission_credential_follows_provider_header_precedence(self) -> None:
-        azure_key: Final = "azure-admission-key"
-        headers: Final = Headers(
-            {
-                SpecialHeaders.azure_authorization.value: azure_key,
-                SpecialHeaders.anthropic_authorization.value: "anthropic-not-admitted",
-                SpecialHeaders.google_ai_studio_authorization.value: "google-not-admitted",
-                SpecialHeaders.azure_apim_authorization.value: "apim-not-admitted",
-                "x-mcp-echo_srv-authorization": f"Bearer {azure_key}",
-            }
-        )
-        admitted_credential: Final = MCPRequestHandler.caller_admission_credential(
-            headers,
-            UserAPIKeyAuth(api_key="stored-key-hash"),
-            custom_key_header_name=None,
-        )
-        result: Final = MCPRequestHandler.scrub_gateway_admission_credentials(
-            admitted=False,
-            oauth2_headers=None,
-            raw_headers=dict(headers),
-            mcp_auth_header=f"Bearer {azure_key}",
-            mcp_server_auth_headers={"echo_srv": {"Authorization": f"Bearer {azure_key}"}},
-            admitted_credential=admitted_credential,
-        )
-
-        assert result == (
-            None,
-            {
-                "x-api-key": "anthropic-not-admitted",
-                "x-goog-api-key": "google-not-admitted",
-                "ocp-apim-subscription-key": "apim-not-admitted",
-            },
-            None,
-            {},
-        )
+        assert admitted_credential == expected
 
     async def test_caller_admission_credential_returns_none_without_admitted_api_key(self) -> None:
         caller_value: Final = "Bearer sk-caller-admission-key-123"
@@ -10851,30 +11331,28 @@ class TestUserMCPEntitlement:
 class TestGetUserObjectPermission:
     """Resolution of the ``user_id -> object_permission_id -> grants`` chain."""
 
-    def _prisma_with_user(self, user_row):
+    def _prisma_with_user(self, stores: RustAuthStores, user_row, user_id: str):
         prisma_client = MagicMock()
         from litellm.proxy._types import LiteLLM_UserTable
 
-        row = (
-            LiteLLM_UserTable(user_id="human", object_permission_id=user_row.object_permission_id)
-            if user_row is not None
-            else None
-        )
-        prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=row)
+        if user_row is not None:
+            stores.user.rows[user_id] = LiteLLM_UserTable(
+                user_id=user_id, object_permission_id=user_row.object_permission_id
+            ).model_dump()
         return prisma_client
 
-    async def test_resolves_through_the_shared_permission_cache(self):
+    async def test_resolves_through_the_shared_permission_cache(self, rust_auth_stores: RustAuthStores):
         from litellm.caching.dual_cache import DualCache
 
         user_row = MagicMock()
         user_row.object_permission_id = "perm-1"
-        prisma_client = self._prisma_with_user(user_row)
+        prisma_client = self._prisma_with_user(rust_auth_stores, user_row, "human-shared")
         auth = UserAPIKeyAuth(api_key="sk-test", user_id="human-shared")
         expected = MagicMock()
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", DualCache()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
             patch(
                 "litellm.proxy.proxy_server.proxy_logging_obj",
                 MagicMock(service_logging_obj=MagicMock(async_service_success_hook=AsyncMock())),
@@ -10889,22 +11367,21 @@ class TestGetUserObjectPermission:
             assert mock_get_perm.await_args.kwargs["object_permission_id"] == "perm-1"
 
             # The user_id -> object_permission_id link is cached, so the user row is read once.
-            prisma_client.db.litellm_usertable.find_unique.reset_mock()
+            reads = len(rust_auth_stores.user.sign_ins)
             await MCPRequestHandler._get_user_object_permission(auth)
-            prisma_client.db.litellm_usertable.find_unique.assert_not_called()
+            assert len(rust_auth_stores.user.sign_ins) == reads
 
-    async def test_caches_a_sentinel_for_a_human_with_no_entitlement(self):
+    async def test_caches_a_sentinel_for_a_human_with_no_entitlement(self, rust_auth_stores: RustAuthStores):
         """A human without an entitlement is the common case and must cost no DB read per request."""
-        from litellm.caching.dual_cache import DualCache
 
         user_row = MagicMock()
         user_row.object_permission_id = None
-        prisma_client = self._prisma_with_user(user_row)
+        prisma_client = self._prisma_with_user(rust_auth_stores, user_row, "human-no-perm")
         auth = UserAPIKeyAuth(api_key="sk-test", user_id="human-no-perm")
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", DualCache()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
             patch(
                 "litellm.proxy.proxy_server.proxy_logging_obj",
                 MagicMock(service_logging_obj=MagicMock(async_service_success_hook=AsyncMock())),
@@ -10914,22 +11391,21 @@ class TestGetUserObjectPermission:
             assert await MCPRequestHandler._get_user_object_permission(auth) is None
             assert await MCPRequestHandler._get_user_object_permission(auth) is None
             mock_get_perm.assert_not_awaited()
-            prisma_client.db.litellm_usertable.find_unique.assert_awaited_once()
+            assert len(rust_auth_stores.user.sign_ins) == 1
 
     @pytest.mark.parametrize("fresh_policy", [False, True])
-    async def test_missing_user_row_places_no_ceiling(self, fresh_policy):
+    async def test_missing_user_row_places_no_ceiling(self, rust_auth_stores: RustAuthStores, fresh_policy):
         """Whether this human is entitled at all is unknown when their row is absent, which is the
         state before the level existed, so it must not deny."""
-        from litellm.caching.dual_cache import DualCache
 
-        prisma_client = self._prisma_with_user(None)
+        prisma_client = self._prisma_with_user(rust_auth_stores, None, "ghost")
         auth = UserAPIKeyAuth(api_key="sk-test", user_id="ghost")
         auth.requires_fresh_policy = fresh_policy
         prisma_client.writer_db = prisma_client.db
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", DualCache()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
             patch(
                 "litellm.proxy.proxy_server.proxy_logging_obj",
                 MagicMock(service_logging_obj=MagicMock(async_service_success_hook=AsyncMock())),
@@ -10937,16 +11413,16 @@ class TestGetUserObjectPermission:
         ):
             assert await MCPRequestHandler._get_user_object_permission(auth) is None
 
-    async def test_unreadable_user_row_places_no_ceiling(self):
+    async def test_unreadable_user_row_places_no_ceiling(self, rust_auth_stores: RustAuthStores):
         from litellm.caching.dual_cache import DualCache
 
         prisma_client = MagicMock()
-        prisma_client.db.litellm_usertable.find_unique = AsyncMock(side_effect=Exception("db down"))
+        rust_auth_stores.user.error = Exception("db down")
         auth = UserAPIKeyAuth(api_key="sk-test", user_id="human-db-down")
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", DualCache()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
             patch(
                 "litellm.proxy.proxy_server.proxy_logging_obj",
                 MagicMock(service_logging_obj=MagicMock(async_service_success_hook=AsyncMock())),
@@ -10954,19 +11430,18 @@ class TestGetUserObjectPermission:
         ):
             assert await MCPRequestHandler._get_user_object_permission(auth) is None
 
-    async def test_named_but_unreadable_permission_raises(self):
+    async def test_named_but_unreadable_permission_raises(self, rust_auth_stores: RustAuthStores):
         """A KNOWN entitlement with unknown contents is indeterminate: it must surface so the callers
         can deny rather than serve the wider key scope."""
-        from litellm.caching.dual_cache import DualCache
 
         user_row = MagicMock()
         user_row.object_permission_id = "perm-gone"
-        prisma_client = self._prisma_with_user(user_row)
+        prisma_client = self._prisma_with_user(rust_auth_stores, user_row, "human-dangling")
         auth = UserAPIKeyAuth(api_key="sk-test", user_id="human-dangling")
 
         with (
             patch("litellm.proxy.proxy_server.prisma_client", prisma_client),
-            patch("litellm.proxy.proxy_server.user_api_key_cache", DualCache()),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
             patch(
                 "litellm.proxy.proxy_server.proxy_logging_obj",
                 MagicMock(service_logging_obj=MagicMock(async_service_success_hook=AsyncMock())),
@@ -11014,11 +11489,10 @@ def _agent_prisma(object_permission_id=None, side_effect=None):
 
 @contextlib.contextmanager
 def _entitlement_fault_globals(prisma_client=None, user_api_key_cache=None):
-    from litellm.caching.dual_cache import DualCache
 
     with (
         patch("litellm.proxy.proxy_server.prisma_client", prisma_client or MagicMock()),
-        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache or DualCache()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache or UserApiKeyCache()),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", _proxy_logging_with_awaitable_hooks()),
     ):
         yield
@@ -11167,17 +11641,15 @@ class TestEntitlementFaultSemantics:
 
 
 async def _cache_with_end_user(end_user_id, *, mcp_tool_permissions=None, object_permission_id=None):
-    """A real DualCache already holding the end user row, so ``get_end_user_object`` answers from
+    """A real UserApiKeyCache already holding the end user row, so ``get_end_user_object`` answers from
     cache and no ``litellm.`` internal has to be patched. ``object_permission_id`` without a
     permission body models a row that NAMES an entitlement the DB then fails to serve."""
-    from litellm.caching.dual_cache import DualCache
     from litellm.models.end_user import LiteLLM_EndUserTable
-    from litellm.proxy.common_utils.user_api_key_cache import end_user_cache_key
 
-    cache = DualCache()
+    cache = UserApiKeyCache()
     await cache.async_set_cache(
-        key=end_user_cache_key(end_user_id),
-        value=LiteLLM_EndUserTable(
+        AuthObject.end_user(end_user_id),
+        LiteLLM_EndUserTable(
             user_id=end_user_id,
             blocked=False,
             object_permission_id=object_permission_id or ("op-eu" if mcp_tool_permissions else None),
@@ -11298,22 +11770,25 @@ class TestScopedSessionAdmission:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [RuntimeError("unavailable"), ValueError("User doesn't exist in db")])
-async def test_fresh_mcp_user_permission_link_ignores_cached_and_replica_grants(monkeypatch, failure):
+async def test_fresh_mcp_user_permission_link_ignores_cached_and_replica_grants(
+    monkeypatch, rust_auth_stores: RustAuthStores, failure
+):
     from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_UserTable
 
     cached = LiteLLM_UserTable(user_id="fresh-human", object_permission_id="revoked")
     current = LiteLLM_UserTable(user_id="fresh-human", object_permission_id="current")
-    cache = DualCache()
-    await cache.async_set_cache(key="fresh-human", value=cached)
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(AuthObject.user("fresh-human"), cached)
     database = MagicMock()
-    database.writer_db.litellm_usertable.find_unique = AsyncMock(return_value=current)
-    database.db.litellm_usertable.find_unique = AsyncMock(return_value=cached)
+    users = rust_auth_stores.user
+    users.writer = {"fresh-human": current.model_dump()}
+    users.rows = {"fresh-human": cached.model_dump()}
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     assert await MCPRequestHandler._user_object_permission_id("fresh-human", database, check_db_only=True) == "current"
-    database.db.litellm_usertable.find_unique.assert_not_awaited()
-    database.writer_db.litellm_usertable.find_unique.side_effect = failure
+    assert all(writer for _, writer in users.sign_ins)
+    users.writer["fresh-human"] = failure
     with pytest.raises(HTTPException) as denied:
         await MCPRequestHandler._user_object_permission_id("fresh-human", database, check_db_only=True)
     assert denied.value.status_code == 503
@@ -11383,20 +11858,21 @@ async def test_catalog_refresh_preserves_non_database_admission_and_resource_sco
 
 
 @pytest.mark.asyncio
-async def test_catalog_refresh_reads_current_user_org_without_losing_resource_scope(monkeypatch):
+async def test_catalog_refresh_reads_current_user_org_without_losing_resource_scope(
+    monkeypatch, rust_auth_stores: RustAuthStores
+):
     from types import SimpleNamespace
 
-    from litellm.caching.dual_cache import DualCache
     from litellm.proxy import proxy_server
     from litellm.proxy._types import LiteLLM_UserTable
 
     current = LiteLLM_UserTable(
         user_id="catalog-user", organization_id="current-org", user_role="internal_user", teams=[]
     )
-    table = SimpleNamespace(find_unique=AsyncMock(return_value=current))
-    database = SimpleNamespace(writer_db=SimpleNamespace(litellm_usertable=table))
+    rust_auth_stores.user.rows = {"catalog-user": current.model_dump()}
+    database = SimpleNamespace(writer_db=SimpleNamespace())
     monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     caller = UserAPIKeyAuth(user_id="catalog-user", org_id="previous-org", user_role="proxy_admin")
     caller.mcp_admitted_user_subject = True
     caller.mcp_session_resource_server_ids = ("scoped-server",)
@@ -11424,7 +11900,7 @@ async def test_catalog_refresh_uses_current_virtual_key_policy_and_keeps_session
         litellm_mcptoolsettable=SimpleNamespace(find_many=AsyncMock(return_value=[toolset]))
     )
     monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=tables, writer_db=tables))
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     current = UserAPIKeyAuth(
         object_permission=permission,
         object_permission_id="current-policy",
@@ -11469,6 +11945,55 @@ async def test_catalog_refresh_uses_current_virtual_key_policy_and_keeps_session
     assert caller.team_id == "old-team" and not caller.requires_fresh_policy
     assert refreshed.access_group_ids == current_groups
     assert caller.access_group_ids == ["original-group"]
+
+
+def _agent_caller(case: str) -> UserAPIKeyAuth:
+    from litellm.types.agents import AgentResponse
+    from litellm.types.proxy.agent_identity import ManagedAgentContext
+
+    policy: Final = AgentResponse(agent_id="runner", agent_name="Runner", agent_card_params={}, identity_managed=True)
+    mode: Final = "delegated" if case == "managed-delegated" else "autonomous"
+    context: Final = ManagedAgentContext(
+        agent_id="runner", binding_revision="current", mode=mode, user_id="reader" if mode == "delegated" else None
+    )
+    caller: Final = UserAPIKeyAuth(api_key="fixture", agent_id="runner")
+    caller.via_virtual_key = case in ("key-bound", "key-rebound")
+    if case.startswith("managed"):
+        return caller.model_copy(update={"managed_agent_policy": policy, "managed_agent_context": context})
+    return caller.model_copy(update={"jwt_claims": {"agent": "runner"}}) if case == "jwt" else caller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "key-bound",
+        "key-rebound",
+        "jwt",
+        "managed-autonomous",
+        "managed-delegated",
+        "no-database",
+        "managed-no-database",
+    ],
+)
+async def test_catalog_refresh_of_an_agent_caller_reads_no_agent_policy(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores, case: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    database: Final = None if case.endswith("no-database") else MagicMock()
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    bound: Final = "other" if case == "key-rebound" else "runner"
+    rust_auth_stores.key.writer = {"fixture": {"token": "fixture", "agent_id": bound}}
+    caller: Final = _agent_caller(case)
+
+    refreshed: Final = await MCPRequestHandler.refresh_catalog_authority(caller)
+
+    assert refreshed is not None and refreshed.requires_fresh_policy
+    assert (refreshed.agent_id, refreshed.managed_agent_policy) == (caller.agent_id, caller.managed_agent_policy)
+    assert database is None or database.mock_calls == []
+    assert rust_auth_stores.user.sign_ins == []
 
 
 @pytest.mark.asyncio
@@ -11935,12 +12460,12 @@ class TestAccessGroupToolOwnershipAndFaults:
         ):
             assert await MCPRequestHandler.get_allowed_tools_for_server("srv", auth) == ["read"]
 
-    async def test_duplicate_agent_group_ids_do_not_deny(self):
+    async def test_duplicate_agent_group_ids_do_not_deny(self, rust_auth_stores: RustAuthStores):
         auth = _key_auth_reaching("srv", agent_id="agent-1")
         groups = [_access_group("g", ["srv"], {"srv": ["read"]})]
         agent = MagicMock(access_group_ids=["g", "g"])
         with (
-            _entitlement_fault_globals(self._agent_prisma_with_own_tools(["read", "write"])),
+            _entitlement_fault_globals(self._agent_prisma_with_own_tools(rust_auth_stores, ["read", "write"])),
             patch(
                 "litellm.proxy.common_utils.registry_read_through.get_agent_with_read_through",
                 AsyncMock(return_value=agent),
@@ -11988,11 +12513,13 @@ class TestAccessGroupToolOwnershipAndFaults:
         ):
             assert await MCPRequestHandler.get_allowed_tools_for_server("srv", auth) == []
 
-    async def test_agent_group_fault_denies_rather_than_shedding_the_agents_own_allowlist(self):
+    async def test_agent_group_fault_denies_rather_than_shedding_the_agents_own_allowlist(
+        self, rust_auth_stores: RustAuthStores
+    ):
         auth = _key_auth_reaching("srv", agent_id="agent-1")
         agent = MagicMock(access_group_ids=["g"])
         with (
-            _entitlement_fault_globals(self._agent_prisma_with_own_tools(["read"])),
+            _entitlement_fault_globals(self._agent_prisma_with_own_tools(rust_auth_stores, ["read"])),
             patch(
                 "litellm.proxy.common_utils.registry_read_through.get_agent_with_read_through",
                 AsyncMock(return_value=agent),
@@ -12018,21 +12545,18 @@ class TestAccessGroupToolOwnershipAndFaults:
         assert sorted(capped) == ["read"]
 
     @staticmethod
-    def _agent_prisma_with_own_tools(tools: Sequence[str]) -> MagicMock:
-        prisma_client = _agent_prisma(object_permission_id="op-agent")
-        prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(
-            return_value=LiteLLM_ObjectPermissionTable(
-                object_permission_id="op-agent", mcp_servers=["srv"], mcp_tool_permissions={"srv": tools}
-            )
+    def _agent_prisma_with_own_tools(stores: RustAuthStores, tools: Sequence[str]) -> MagicMock:
+        stores.object_permission.reader["op-agent"] = LiteLLM_ObjectPermissionTable(
+            object_permission_id="op-agent", mcp_servers=["srv"], mcp_tool_permissions={"srv": tools}
         )
-        return prisma_client
+        return _agent_prisma(object_permission_id="op-agent")
 
-    async def test_agent_group_ceiling_caps_the_agents_own_tools(self):
+    async def test_agent_group_ceiling_caps_the_agents_own_tools(self, rust_auth_stores: RustAuthStores):
         auth = _key_auth_reaching("srv", agent_id="agent-1")
         groups = [_access_group("g", ["srv"], {"srv": ["read"]})]
         agent = MagicMock(access_group_ids=["g"])
         with (
-            _entitlement_fault_globals(self._agent_prisma_with_own_tools(["read", "write"])),
+            _entitlement_fault_globals(self._agent_prisma_with_own_tools(rust_auth_stores, ["read", "write"])),
             patch(
                 "litellm.proxy.common_utils.registry_read_through.get_agent_with_read_through",
                 AsyncMock(return_value=agent),
@@ -12041,12 +12565,12 @@ class TestAccessGroupToolOwnershipAndFaults:
         ):
             assert await MCPRequestHandler.get_allowed_tools_for_server("srv", auth) == ["read"]
 
-    async def test_agent_group_tools_outside_the_agents_own_grant_are_denied(self):
+    async def test_agent_group_tools_outside_the_agents_own_grant_are_denied(self, rust_auth_stores: RustAuthStores):
         auth = _key_auth_reaching("srv", agent_id="agent-1")
         groups = [_access_group("g", ["srv"], {"srv": ["write"]})]
         agent = MagicMock(access_group_ids=["g"])
         with (
-            _entitlement_fault_globals(self._agent_prisma_with_own_tools(["read"])),
+            _entitlement_fault_globals(self._agent_prisma_with_own_tools(rust_auth_stores, ["read"])),
             patch(
                 "litellm.proxy.common_utils.registry_read_through.get_agent_with_read_through",
                 AsyncMock(return_value=agent),
@@ -12088,9 +12612,6 @@ class _EmptyTables:
     ``reload_admitted_user`` reads, and every other table (keys, MCP servers, config) empty, so the
     real ``_reload_admitted_key`` fails closed, since a session credential has no key row."""
 
-    def __init__(self, live_user: LiteLLM_UserTable) -> None:
-        self.litellm_usertable = SimpleNamespace(find_unique=AsyncMock(return_value=live_user))
-
     def __getattr__(self, table: str) -> SimpleNamespace:
         empty: Final = SimpleNamespace(
             find_unique=AsyncMock(return_value=None),
@@ -12102,22 +12623,26 @@ class _EmptyTables:
         return empty
 
 
-def _session_credential_storage(live_user: LiteLLM_UserTable) -> SimpleNamespace:
-    tables: Final = _EmptyTables(live_user)
+def _session_credential_storage(stores: RustAuthStores, live_user: LiteLLM_UserTable) -> SimpleNamespace:
+    stores.user.rows[live_user.user_id] = live_user.model_dump()
+    tables: Final = _EmptyTables()
     return SimpleNamespace(db=tables, writer_db=tables)
 
 
 @pytest.mark.asyncio
-async def test_catalog_refresh_reloads_session_credential_through_its_user_and_keeps_token_grants(monkeypatch):
+async def test_catalog_refresh_reloads_session_credential_through_its_user_and_keeps_token_grants(
+    monkeypatch, rust_auth_stores: RustAuthStores
+):
     """A ``/token``-minted or ``lite login`` credential has no key row: the catalog refresh must read the live
     user policy, never the key table, and keep the team, routes and models sealed in the token."""
     from litellm.proxy import proxy_server
 
     database = _session_credential_storage(
-        LiteLLM_UserTable(user_id="session-user", organization_id="live-org", user_role="internal_user", teams=[])
+        rust_auth_stores,
+        LiteLLM_UserTable(user_id="session-user", organization_id="live-org", user_role="internal_user", teams=[]),
     )
     monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     caller = UserAPIKeyAuth(
         api_key="session-token-hash",
         user_id="session-user",
@@ -12130,7 +12655,7 @@ async def test_catalog_refresh_reloads_session_credential_through_its_user_and_k
     )
     caller.via_virtual_key = True
     refreshed = await MCPRequestHandler.refresh_catalog_authority(caller)
-    assert database.writer_db.litellm_usertable.find_unique.await_count >= 1
+    assert rust_auth_stores.user.sign_ins
     database.writer_db.litellm_verificationtoken.find_unique.assert_not_awaited()
     assert (refreshed.object_permission, refreshed.object_permission_id) == (None, None)
     assert (refreshed.user_role, refreshed.org_id) == ("internal_user", "live-org")
@@ -12145,7 +12670,9 @@ async def test_catalog_refresh_reloads_session_credential_through_its_user_and_k
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["litellm:mcp litellm:llm", "litellm:mcp", None])
-async def test_token_minted_credential_lists_tools_for_every_scope_shape(monkeypatch, scope):
+async def test_token_minted_credential_lists_tools_for_every_scope_shape(
+    monkeypatch, rust_auth_stores: RustAuthStores, scope
+):
     """``tools/list`` with the credential ``/token`` mints (a session token the shared auth marks
     ``via_virtual_key`` at the key-cache boundary) returns the tool list instead of the JSON-RPC
     credential error, for the combined, MCP-only and unscoped ID-JAG shapes."""
@@ -12178,9 +12705,10 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(monkeyp
         url="https://upstream.example.com/mcp",
         transport=MCPTransport.http,
     )
-    database = _session_credential_storage(user)
+    database = _session_credential_storage(rust_auth_stores, user)
+    rust_auth_stores.team.rows["team-eng"] = LiteLLM_TeamTable(team_id="team-eng").model_dump()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     tool = Tool(name="eng_server-list_repos", description="list repos", inputSchema={"type": "object"})
     with (
         patch.object(operations, "_get_allowed_mcp_servers", AsyncMock(return_value=[server])),
@@ -12192,7 +12720,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(monkeyp
     ):
         result = await GatewayOperations().execute(ListToolsRequest(), prepare_context(user_api_key_auth=credential))
     assert [listed.name for listed in result.tools] == ["eng_server-list_repos"]
-    assert database.writer_db.litellm_usertable.find_unique.await_count >= 1
+    assert rust_auth_stores.user.sign_ins
     database.writer_db.litellm_verificationtoken.find_unique.assert_not_awaited()
     assert credential.team_id == "team-eng" and credential.allowed_routes == list(granted.allowed_routes or ())
 
@@ -12821,7 +13349,8 @@ async def test_personal_key_team_mcp_rpm_limit_charges_granting_team(
     from litellm.proxy.auth import auth_checks
     from litellm.proxy.hooks.parallel_request_limiter_v3 import (
         PROXY_MaxParallelRequestsHandler_v3,
-        RateLimitDescriptor,
+        _mcp_scope,
+        run_scoped,
     )
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
@@ -12844,9 +13373,11 @@ async def test_personal_key_team_mcp_rpm_limit_charges_granting_team(
     assert limits == {"team-b": {"srv-b": 3}}
 
     stamped: Final = personal_key_owner_teams.model_copy(update={"mcp_source_team_rpm_limits": limits})
-    descriptors: list[RateLimitDescriptor] = []
     limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
-    limiter._add_mcp_per_team_rate_limit_descriptor(stamped, server_b.name, descriptors)
+    scoped: Final = await run_scoped(
+        limiter, stamped, {}, {"kind": "mcp", **_mcp_scope(stamped, server_b)}, {"kind": "build"}, lookups=False
+    )
+    descriptors: Final = [d for d in scoped.descriptors if d["key"] == "mcp_per_team"]
     assert len(descriptors) == 1
     assert descriptors[0]["key"] == "mcp_per_team"
     assert descriptors[0]["value"] == f"team-b:{server_b.name}"
@@ -13235,7 +13766,11 @@ async def test_admin_owned_team_key_reaches_only_its_team_mcp_servers(
         update={"team_id": key_team_id, "user_role": owner_role, **credential_shape}
     )
 
-    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers
+    from litellm.proxy.mcp_server.artifact_tools import ARTIFACTS_MCP_ID
+
+    assert set(await global_mcp_server_manager.get_allowed_mcp_servers(team_key)) == expected_servers | {
+        ARTIFACTS_MCP_ID
+    }
 
 
 @pytest.mark.asyncio
@@ -13252,3 +13787,186 @@ async def test_admin_dashboard_session_keeps_the_whole_mcp_registry(
     assert set(await global_mcp_server_manager.get_allowed_mcp_servers(dashboard_session)) == set(
         global_mcp_server_manager.get_registry()
     )
+
+
+def _passthrough_server(name: str, *, auth_type: str = "true_passthrough", dcr_bridge: bool = False) -> MCPServer:
+    from litellm.types.mcp import MCPAuth
+
+    return MCPServer(
+        server_id=f"{name}-id",
+        name=name,
+        url=f"https://mcp.example/{name}",
+        transport="http",
+        auth_type=MCPAuth(auth_type),
+        dcr_bridge=dcr_bridge,
+        available_on_public_internet=True,
+    )
+
+
+def _mcp_http_scope(path: str, headers: list[tuple[bytes, bytes]]) -> dict[str, object]:
+    return {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "headers": headers,
+        "client": ("127.0.0.1", 12345),
+    }
+
+
+def _auth_header_value(token: str) -> str:
+    return " ".join(("Bearer", token))
+
+
+@pytest.mark.asyncio
+async def test_passthrough_team_header_ignored_when_flag_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    server: Final = _passthrough_server("network")
+    upstream_auth: Final = _auth_header_value("upstream-token")
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+
+    auth, _, _, _, oauth_headers, _ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/network",
+            [(b"authorization", upstream_auth.encode()), (b"x-litellm-team-id", b"network-team")],
+        )
+    )
+
+    assert auth.team_id is None
+    assert auth.mcp_passthrough_team_id is None
+    assert oauth_headers == {"Authorization": upstream_auth}
+    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+    assert metadata["user_api_key_team_id"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "extra_headers", "servers"),
+    [
+        ("/mcp/network", (), (_passthrough_server("network"),)),
+        (
+            "/mcp",
+            ((b"x-mcp-servers", b"net-a,net-b"),),
+            (_passthrough_server("net-a"), _passthrough_server("net-b")),
+        ),
+        (
+            "/mcp/delegated",
+            (),
+            (_passthrough_server("delegated", auth_type="oauth_delegate", dcr_bridge=True),),
+        ),
+    ],
+)
+async def test_passthrough_team_header_plumbs_to_spend_metadata_when_flag_enabled(
+    path: str,
+    extra_headers: tuple[tuple[bytes, bytes], ...],
+    servers: tuple[MCPServer, ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_passthrough_trust_team_header": True})
+    for server in servers:
+        monkeypatch.setitem(global_mcp_server_manager.registry, server.server_id, server)
+
+    is_all_passthrough: Final = all(s.is_true_passthrough for s in servers)
+    upstream_auth: Final = _auth_header_value("upstream-token")
+    auth_headers: Final[tuple[tuple[bytes, bytes], ...]] = (
+        ((b"authorization", upstream_auth.encode()),) if is_all_passthrough else ()
+    )
+    headers: Final[list[tuple[bytes, bytes]]] = [
+        (b"x-litellm-team-id", b"  network-team  "),
+        *extra_headers,
+        *auth_headers,
+    ]
+
+    auth, _, _, _, oauth_headers, _ = await MCPRequestHandler.process_mcp_request(_mcp_http_scope(path, headers))
+
+    assert auth.team_id is None
+    assert auth.mcp_passthrough_team_id == "network-team"
+    if is_all_passthrough:
+        assert oauth_headers == {"Authorization": upstream_auth}
+    metadata: Final = LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(auth)
+    assert metadata["user_api_key_team_id"] == "network-team"
+
+
+@pytest.mark.asyncio
+async def test_passthrough_team_header_does_not_override_authenticated_team_or_apply_to_non_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    passthrough: Final = _passthrough_server("network")
+    static_server: Final = _passthrough_server("static", auth_type="bearer_token")
+    gateway_auth: Final = _auth_header_value("fake-key").encode()
+    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_passthrough_trust_team_header": True})
+    monkeypatch.setitem(global_mcp_server_manager.registry, passthrough.server_id, passthrough)
+    monkeypatch.setitem(global_mcp_server_manager.registry, static_server.server_id, static_server)
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+        AsyncMock(return_value=UserAPIKeyAuth(api_key="fake-key", team_id="real-team")),
+    )
+
+    key_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/network",
+            [(b"x-litellm-api-key", gateway_auth), (b"x-litellm-team-id", b"spoofed-team")],
+        )
+    )
+    assert key_auth.team_id == "real-team"
+    assert key_auth.mcp_passthrough_team_id is None
+
+    monkeypatch.setattr(
+        "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+        AsyncMock(return_value=UserAPIKeyAuth(api_key="fake-key")),
+    )
+    non_pt_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/static",
+            [(b"x-litellm-api-key", gateway_auth), (b"x-litellm-team-id", b"spoofed-team")],
+        )
+    )
+    assert non_pt_auth.mcp_passthrough_team_id is None
+
+    blank_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope("/mcp/network", [(b"x-litellm-team-id", b"   ")])
+    )
+    assert blank_auth.mcp_passthrough_team_id is None
+
+    dup_auth, *_ = await MCPRequestHandler.process_mcp_request(
+        _mcp_http_scope(
+            "/mcp/network",
+            [(b"x-litellm-team-id", b"team-a"), (b"x-litellm-team-id", b"team-b")],
+        )
+    )
+    assert dup_auth.mcp_passthrough_team_id == "team-b"
+
+    forged: Final = UserAPIKeyAuth.model_validate({"mcp_passthrough_team_id": "forged-team"})
+    assert forged.mcp_passthrough_team_id is None
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("550e8400-e29b-41d4-a716-446655440000", "550e8400-e29b-41d4-a716-446655440000"),
+        ("  att.network_team-01  ", "att.network_team-01"),
+        ("a" * 255, "a" * 255),
+        ("a" * 256, None),
+        ("team:window:2026-12-08", None),
+        ("team with space", None),
+        ("-leading-dash", None),
+        (".leading-dot", None),
+        ("team/slash", None),
+        ("team\nnewline", None),
+        ("team-\u00e9", None),
+        ("", None),
+        ("   ", None),
+    ],
+)
+def test_passthrough_team_header_allowlist_and_length_bounds(raw_value: str, expected: str | None) -> None:
+    assert MCPRequestHandler.parse_trusted_passthrough_team_id({"x-litellm-team-id": raw_value}) == expected

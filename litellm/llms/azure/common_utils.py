@@ -7,10 +7,11 @@ import re
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import closing
 from types import MappingProxyType
-from typing import Final, Literal, NamedTuple, NoReturn, cast
+from typing import Final, Literal, NamedTuple, NoReturn, TypeVar, cast, overload
 
 import httpx
-from openai import APIError, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
+from aiohttp import ClientSession
+from openai import DEFAULT_TIMEOUT, APIError, AsyncAzureOpenAI, AsyncOpenAI, AzureOpenAI, OpenAI
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import ReadOnly, TypedDict
 
@@ -18,10 +19,10 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_MAX_RETRIES
+from litellm.litellm_core_utils.core_helpers import SupportsGet, as_str_mapping, str_param
 from litellm.litellm_core_utils.single_flight import SingleFlight, single_flight_lru_cache
-from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError
+from litellm.llms.custom_httpx.http_handler import HTTPHandler, MaskedHTTPStatusError, normalize_keepalive_timeout
 from litellm.llms.openai.common_utils import BaseOpenAILLM, OpenAIAsyncHTTPClient, OpenAIHTTPClient
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
@@ -34,6 +35,7 @@ from litellm.utils import add_path_to_api_base
 
 azure_ad_cache: Final = DualCache()
 _LAST_OPENAI_PATH_SEGMENT: Final = re.compile(r"^(.*/openai)(?=/|$)")
+_FOUNDRY_PROJECT_V1_BASE_PATH: Final = re.compile(r"/api/projects/[^/]+/openai/v1/?$")
 
 
 class _AzureAdTokenJson(TypedDict, total=False):
@@ -72,8 +74,8 @@ class _AzureGatewayClientParams(TypedDict, total=False, extra_items=object):
 class AzureOpenAIError(BaseLLMException):
     def __init__(
         self,
-        status_code,
-        message,
+        status_code: int,
+        message: str,
         request: httpx.Request | None = None,
         response: httpx.Response | None = None,
         headers: httpx.Headers | dict | None = None,
@@ -163,6 +165,12 @@ def entra_rejection_as_auth_error(error: Exception) -> EntraRejectionError | Non
     return None if reason is None else _entra_rejection(reason)
 
 
+def azure_ad_token_failure(error: Exception) -> Exception:
+    """What `get_azure_ad_token` raises from a token provider's failure."""
+    auth_error: Final = entra_rejection_as_auth_error(error)
+    return auth_error if auth_error is not None else RuntimeError(f"Failed to get Azure AD token: {error}")
+
+
 def _raise_entra_rejection_as_auth_error(error: Exception) -> NoReturn:
     auth_error: Final = entra_rejection_as_auth_error(error)
     if auth_error is None:
@@ -243,8 +251,8 @@ def _entra_rejections_as_auth_errors(
     return call_provider
 
 
-def process_azure_headers(headers: httpx.Headers | dict) -> dict:
-    openai_headers: Final = {}
+def process_azure_headers(headers: httpx.Headers | Mapping[str, str]) -> dict[str, str]:
+    openai_headers: Final[dict[str, str]] = {}
     if "x-ratelimit-limit-requests" in headers:
         openai_headers["x-ratelimit-limit-requests"] = headers["x-ratelimit-limit-requests"]
     if "x-ratelimit-remaining-requests" in headers:
@@ -305,6 +313,58 @@ def _cached_default_azure_credential_provider(scope: str) -> Callable[[], str]:
 
 def cached_azure_ad_token_refresh_provider(scope: str) -> Callable[[], str]:
     return _cached_azure_ad_token_refresh_provider(scope)
+
+
+def _param_or_env_set(
+    litellm_params: Mapping[str, object], environ: Mapping[str, str], param_key: str, env_var_key: str
+) -> bool:
+    param_value: Final = litellm_params.get(param_key)
+    return bool(param_value if param_value is not None else environ.get(env_var_key))
+
+
+def uses_azure_entra_id_auth(
+    litellm_params: Mapping[str, object], environ: Mapping[str, str], token_refresh_enabled: bool
+) -> bool:
+    client_id_set: Final = _param_or_env_set(litellm_params, environ, "client_id", "AZURE_CLIENT_ID")
+    return (
+        litellm_params.get("azure_ad_token_provider") is not None
+        or bool(litellm_params.get("azure_ad_token"))
+        or (
+            client_id_set
+            and _param_or_env_set(litellm_params, environ, "tenant_id", "AZURE_TENANT_ID")
+            and _param_or_env_set(litellm_params, environ, "client_secret", "AZURE_CLIENT_SECRET")
+        )
+        or (
+            client_id_set
+            and _param_or_env_set(litellm_params, environ, "azure_username", "AZURE_USERNAME")
+            and _param_or_env_set(litellm_params, environ, "azure_password", "AZURE_PASSWORD")
+        )
+        or token_refresh_enabled
+    )
+
+
+def has_explicit_azure_entra_credentials(params: SupportsGet | None) -> bool:
+    return params is not None and (
+        params.get("azure_ad_token_provider") is not None
+        or bool(str_param(params, "azure_ad_token"))
+        or all(str_param(params, field) for field in ("tenant_id", "client_id", "client_secret"))
+    )
+
+
+def resolve_azure_api_key(
+    api_key: str | None,
+    litellm_params: SupportsGet | None = None,
+) -> str | None:
+    if api_key:
+        return api_key
+    if has_explicit_azure_entra_credentials(litellm_params):
+        return None
+    return (
+        litellm.api_key
+        or litellm.azure_key
+        or get_secret_str("AZURE_OPENAI_API_KEY")
+        or get_secret_str("AZURE_API_KEY")
+    )
 
 
 def _async_azure_ad_token_provider(
@@ -535,6 +595,19 @@ def get_azure_ad_token_from_oidc(
     )
 
 
+AZURE_V1_API_VERSION: Final = "v1"
+
+
+def is_azure_openai_v1_base(api_base: str | None) -> bool:
+    return api_base is not None and httpx.URL(api_base).path.rstrip("/").endswith("/openai/v1")
+
+
+def default_azure_api_version(api_base: str | None, env_api_version: str | None) -> str:
+    if is_azure_openai_v1_base(api_base):
+        return AZURE_V1_API_VERSION
+    return env_api_version or litellm.AZURE_DEFAULT_API_VERSION
+
+
 def select_azure_base_url_or_endpoint(azure_client_params: dict):
     azure_endpoint: Final = azure_client_params.get("azure_endpoint", None)
     if azure_endpoint is not None:
@@ -577,18 +650,15 @@ def get_azure_ad_token(
     # Extract parameters
     # Use `or` instead of default parameter to handle cases where key exists but value is None
     azure_ad_token_provider = litellm_params.get("azure_ad_token_provider")
-    azure_ad_token = litellm_params.get("azure_ad_token") or get_secret_str("AZURE_AD_TOKEN")
-    tenant_id: Final = litellm_params.get("tenant_id") or os.getenv("AZURE_TENANT_ID")
-    client_id: Final = litellm_params.get("client_id") or os.getenv("AZURE_CLIENT_ID")
-    client_secret: Final = litellm_params.get("client_secret") or os.getenv("AZURE_CLIENT_SECRET")
-    azure_username: Final = litellm_params.get("azure_username") or os.getenv("AZURE_USERNAME")
-    azure_password: Final = litellm_params.get("azure_password") or os.getenv("AZURE_PASSWORD")
-    scope = litellm_params.get("azure_scope") or os.getenv(
+    azure_ad_token = str_param(litellm_params, "azure_ad_token") or get_secret_str("AZURE_AD_TOKEN")
+    tenant_id: Final = str_param(litellm_params, "tenant_id") or os.getenv("AZURE_TENANT_ID")
+    client_id: Final = str_param(litellm_params, "client_id") or os.getenv("AZURE_CLIENT_ID")
+    client_secret: Final = str_param(litellm_params, "client_secret") or os.getenv("AZURE_CLIENT_SECRET")
+    azure_username: Final = str_param(litellm_params, "azure_username") or os.getenv("AZURE_USERNAME")
+    azure_password: Final = str_param(litellm_params, "azure_password") or os.getenv("AZURE_PASSWORD")
+    scope = str_param(litellm_params, "azure_scope") or os.getenv(
         "AZURE_SCOPE", "https://cognitiveservices.azure.com/.default"
     )
-    if scope is None:
-        scope = "https://cognitiveservices.azure.com/.default"
-
     # Try to get token provider from Entra ID
     if azure_ad_token_provider is None and tenant_id and client_id and client_secret:
         verbose_logger.debug("Using Azure AD Token Provider from Entra ID for Azure Auth")
@@ -657,14 +727,12 @@ def get_azure_ad_token(
             raise
         except Exception as e:
             verbose_logger.error("Error calling Azure AD token provider: %s", e)
-            auth_error: Final = entra_rejection_as_auth_error(e)
-            if auth_error is not None:
-                raise auth_error from e
-            raise RuntimeError(f"Failed to get Azure AD token: {e}") from e
+            raise azure_ad_token_failure(e) from e
 
     return azure_ad_token
 
 
+_AzureHeaders = TypeVar("_AzureHeaders", bound="dict[str, str] | dict[str, object]")
 _AZURE_AUTH_HEADER_NAMES: Final = frozenset(("api-key", "authorization"))
 _REDACTED_AZURE_HEADER_VALUE: Final = "***REDACTED***"
 
@@ -698,6 +766,41 @@ def redact_azure_auth_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
         name: (_REDACTED_AZURE_HEADER_VALUE if name.lower() in _AZURE_AUTH_HEADER_NAMES else value)
         for name, value in headers.items()
     }
+
+
+def _call_timeout(timeout: object) -> float | httpx.Timeout:
+    match timeout:
+        case httpx.Timeout() | float() | int():
+            return timeout
+        case str() if timeout.strip():
+            return float(timeout)
+        case _:
+            return DEFAULT_TIMEOUT
+
+
+def _requested_max_retries(max_retries: object) -> int | None:
+    match max_retries:
+        case int():
+            return max_retries
+        case float() if max_retries.is_integer():
+            return int(max_retries)
+        case str() if max_retries.strip():
+            return int(max_retries)
+        case _:
+            return None
+
+
+def _call_max_retries(max_retries: object) -> int:
+    requested: Final = _requested_max_retries(max_retries)
+    return requested if requested is not None and requested >= 0 else DEFAULT_MAX_RETRIES
+
+
+def _with_call_options(
+    client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI, timeout: float | httpx.Timeout, max_retries: int
+) -> AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI:
+    if client.timeout == timeout and client.max_retries == max_retries:
+        return client
+    return client.with_options(timeout=timeout, max_retries=max_retries)
 
 
 class BaseAzureLLM(BaseOpenAILLM):
@@ -737,12 +840,12 @@ class BaseAzureLLM(BaseOpenAILLM):
         api_base: str | None,
         api_version: str | None = None,
         client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None,
-        litellm_params: dict | None = None,
+        litellm_params: dict[str, object] | None = None,
         _is_async: bool = False,
         model: str | None = None,
     ) -> AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None:
         openai_client: AzureOpenAI | AsyncAzureOpenAI | OpenAI | AsyncOpenAI | None = None
-        client_initialization_params: Final[dict] = locals()
+        client_initialization_params: Final[dict[str, object]] = locals()
         client_initialization_params["is_async"] = _is_async
         _lp: Final = litellm_params or {}
         _ad_provider: Final = _lp.get("azure_ad_token_provider")
@@ -761,6 +864,7 @@ class BaseAzureLLM(BaseOpenAILLM):
             f"|azure_password={hashlib.sha256(_azure_password.encode()).hexdigest() if isinstance(_azure_password, str) else None}"
             f"|azure_scope={_lp.get('azure_scope')}"
         )
+        client_initialization_params["keepalive_timeout"] = normalize_keepalive_timeout(_lp.get("keepalive_timeout"))
         if client is not None:
             if (
                 api_version is not None
@@ -771,24 +875,20 @@ class BaseAzureLLM(BaseOpenAILLM):
                 client._custom_query.setdefault(  # pyright: ignore[reportPrivateUsage]  # SDK query internals
                     "api-version", api_version
                 )
-            self.set_cached_openai_client(
-                openai_client=client,
-                client_initialization_params=client_initialization_params,
-                client_type="azure",
-                litellm_owned_client=False,
-            )
             return client
 
+        call_timeout: Final = _call_timeout(_lp.get("timeout"))
+        call_max_retries: Final = _call_max_retries(_lp.get("max_retries"))
         cached_client: Final = self.get_cached_openai_client(
             client_initialization_params=client_initialization_params,
             client_type="azure",
         )
         if cached_client:
             if isinstance(cached_client, (AzureOpenAI, AsyncAzureOpenAI, OpenAI, AsyncOpenAI)):
-                return cached_client
+                return _with_call_options(cached_client, call_timeout, call_max_retries)
 
         azure_client_params: Final = self.initialize_azure_sdk_client(
-            litellm_params=litellm_params or {},
+            litellm_params={**_lp, "timeout": call_timeout, "max_retries": call_max_retries},
             api_key=api_key,
             api_base=api_base,
             model_name=model,
@@ -819,9 +919,16 @@ class BaseAzureLLM(BaseOpenAILLM):
                 else v1_token_provider
             )
 
+            v1_base: Final = httpx.URL(api_base or "")
+            v1_query: Final = v1_base.params.remove("api-version")
+            v1_trimmed: Final = str(v1_base.copy_with(query=None)).rstrip("/")
+            v1_root: Final = (
+                v1_trimmed if v1_trimmed.endswith("/openai/v1") else f"{v1_trimmed.removesuffix('/openai')}/openai/v1"
+            )
             v1_params: Final[_AzureV1ClientParams] = {
-                "api_key": v1_api_key,
-                "base_url": f"{ensure_api_route(api_base or '', 'openai/v1')}/",
+                "api_key": v1_api_key or "",
+                "base_url": f"{v1_root}/",
+                "default_query": dict(v1_query),
             }
             if "timeout" in azure_client_params:
                 v1_params["timeout"] = azure_client_params["timeout"]
@@ -888,8 +995,7 @@ class BaseAzureLLM(BaseOpenAILLM):
         if scope is None:
             scope = "https://cognitiveservices.azure.com/.default"
 
-        configured_max_retries: Final = litellm_params.get("max_retries")
-        max_retries: Final = DEFAULT_MAX_RETRIES if configured_max_retries is None else configured_max_retries
+        max_retries: Final = _call_max_retries(litellm_params.get("max_retries"))
         timeout: Final = litellm_params.get("timeout")
         if not api_key and azure_ad_token_provider is None and tenant_id and client_id and client_secret:
             verbose_logger.debug("Using Azure AD Token Provider from Entra ID for Azure Auth")
@@ -943,7 +1049,13 @@ class BaseAzureLLM(BaseOpenAILLM):
         }
         # init http client + SSL Verification settings
         if is_async is True:
-            azure_client_params["http_client"] = self._get_async_http_client()
+            lp_map: Final = as_str_mapping(litellm_params)  # pyright: ignore[reportUnknownArgumentType]  # initialize_azure_openai_client takes untyped dict
+            shared_session_val: Final[object] = lp_map.get("shared_session") if lp_map is not None else None
+            keepalive_val: Final[object] = lp_map.get("keepalive_timeout") if lp_map is not None else None
+            azure_client_params["http_client"] = self._get_async_http_client(
+                shared_session=shared_session_val if isinstance(shared_session_val, ClientSession) else None,
+                keepalive_timeout=normalize_keepalive_timeout(keepalive_val),
+            )
         else:
             azure_client_params["http_client"] = self._get_sync_http_client()
 
@@ -1019,7 +1131,9 @@ class BaseAzureLLM(BaseOpenAILLM):
         return client
 
     @staticmethod
-    def _base_validate_azure_environment(headers: dict, litellm_params: GenericLiteLLMParams | None) -> dict:
+    def _base_validate_azure_environment(
+        headers: _AzureHeaders, litellm_params: GenericLiteLLMParams | None, *, prefer_deployment_entra: bool = True
+    ) -> _AzureHeaders:
         litellm_params = litellm_params or GenericLiteLLMParams()
 
         # Check if api-key is already in headers; if so, use it
@@ -1027,11 +1141,9 @@ class BaseAzureLLM(BaseOpenAILLM):
             return headers
 
         api_key: Final = (
-            litellm_params.api_key
-            or litellm.api_key
-            or litellm.azure_key
-            or get_secret_str("AZURE_OPENAI_API_KEY")
-            or get_secret_str("AZURE_API_KEY")
+            resolve_azure_api_key(litellm_params.api_key, litellm_params)
+            if prefer_deployment_entra
+            else resolve_azure_api_key(litellm_params.api_key)
         )
 
         if api_key:
@@ -1046,13 +1158,37 @@ class BaseAzureLLM(BaseOpenAILLM):
 
         return headers
 
+    @overload
     @classmethod
     def base_validate_azure_environment(
         cls,
         headers: dict[str, str],  # mutable-ok: mirrors override contract
         litellm_params: GenericLiteLLMParams | None,
-    ) -> dict[str, str]:  # mutable-ok: mirrors override contract
-        return cls._base_validate_azure_environment(headers, litellm_params)
+        *,
+        prefer_deployment_entra: bool = True,
+    ) -> dict[str, str]: ...  # mutable-ok: mirrors override contract
+
+    @overload
+    @classmethod
+    def base_validate_azure_environment(
+        cls,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+        litellm_params: GenericLiteLLMParams | None,
+        *,
+        prefer_deployment_entra: bool = True,
+    ) -> dict[str, object]: ...  # mutable-ok: mirrors override contract
+
+    @classmethod
+    def base_validate_azure_environment(
+        cls,
+        headers: _AzureHeaders,
+        litellm_params: GenericLiteLLMParams | None,
+        *,
+        prefer_deployment_entra: bool = True,
+    ) -> _AzureHeaders:
+        return cls._base_validate_azure_environment(
+            headers, litellm_params, prefer_deployment_entra=prefer_deployment_entra
+        )
 
     @staticmethod
     def resolve_azure_api_base(api_base: str | None) -> str | None:
@@ -1152,6 +1288,24 @@ class BaseAzureLLM(BaseOpenAILLM):
             return False
         return api_version in {"preview", "latest", "v1"}
 
+    @staticmethod
+    def is_foundry_project_v1_base(api_base: str | None) -> bool:
+        return api_base is not None and _FOUNDRY_PROJECT_V1_BASE_PATH.search(httpx.URL(api_base).path) is not None
+
+    @staticmethod
+    def is_api_version_opt_out(api_version: str | None) -> bool:
+        return api_version is not None and api_version.lower() == "none"
+
+    @classmethod
+    def opt_out_client_api_version(cls, api_version: str | None) -> str | None:
+        return "v1" if cls.is_api_version_opt_out(api_version) else api_version
+
+    @classmethod
+    def chat_client_api_version(cls, api_base: str | None, api_version: str | None) -> str | None:
+        if cls.is_foundry_project_v1_base(api_base):
+            return "v1"
+        return cls.opt_out_client_api_version(api_version)
+
     def _resolve_env_var(
         self, litellm_params: Mapping[str, str | None], param_key: str, env_var_key: str
     ) -> str | None:
@@ -1177,17 +1331,12 @@ def get_azure_credentials(
     api_base: str | None = None,
     api_key: str | None = None,
     api_version: str | None = None,
+    litellm_params: SupportsGet | None = None,
 ) -> AzureCredentials:
     """Resolve Azure credentials from params, litellm globals, and env vars."""
     resolved_api_base: Final = api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
     resolved_api_version: Final = api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
-    resolved_api_key: Final = (
-        api_key
-        or litellm.api_key
-        or litellm.azure_key
-        or get_secret_str("AZURE_OPENAI_API_KEY")
-        or get_secret_str("AZURE_API_KEY")
-    )
+    resolved_api_key: Final = resolve_azure_api_key(api_key=api_key, litellm_params=litellm_params)
     return AzureCredentials(
         api_base=resolved_api_base,
         api_key=resolved_api_key,

@@ -7,18 +7,24 @@ middleware is a transparent pass-through when no recorder is injected.
 """
 
 import asyncio
+import re
 import threading
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Final, List, Optional, Tuple
 
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
+from starlette.routing import BaseRoute, Match, Route
 from starlette.testclient import TestClient
 
+from litellm.constants import OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX
+from litellm.proxy._types import LiteLLMRoutes
 from litellm.proxy.db.gateway_request_tracking import GatewayRequestAccumulator
 from litellm.proxy.middleware.billable_request_metrics_middleware import (
     BillableCategory,
@@ -29,6 +35,7 @@ from litellm.proxy.middleware.billable_request_metrics_middleware import (
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
 )
+from litellm.rust_bridge._rust import billable_route_passthrough_prefixes
 from litellm.types.proxy.gateway_requests import GatewayRequestCounts, GatewayRequestKey
 
 
@@ -97,6 +104,7 @@ def test_is_pure_asgi_not_base_http_middleware():
         ("/v1/messages", (BillableCategory.LLM, "/v1/messages")),
         ("/interactions", (BillableCategory.LLM, "/interactions")),
         ("/v1beta/interactions", (BillableCategory.LLM, "/v1beta/interactions")),
+        ("/v1/interactions", (BillableCategory.LLM, "/v1/interactions")),
         ("/v1/videos", (BillableCategory.LLM, "/videos")),
         ("/v1/videos/video_123/remix", (BillableCategory.LLM, "/remix")),
         ("/v1/ocr", (BillableCategory.LLM, "/ocr")),
@@ -105,6 +113,7 @@ def test_is_pure_asgi_not_base_http_middleware():
         # SpendLogs-producing routes surfaced by the route-inventory audit
         ("/v1/search", (BillableCategory.LLM, "/search")),
         ("/v1/vector_stores/vs_1/search", (BillableCategory.LLM, "/search")),
+        ("/opensearch/docs/_search", (BillableCategory.LLM, "/opensearch")),
         ("/v1/rag/query", (BillableCategory.LLM, "/rag/query")),
         ("/rag/ingest", (BillableCategory.LLM, "/rag/ingest")),
         # Provider passthrough carries real inference and writes SpendLogs
@@ -162,8 +171,22 @@ def test_classify_billable(path: str, expected: Tuple[BillableCategory, str]):
         "/v1beta/interactions/int_123",
         "/interactions/int_123/cancel",
         "/v1beta/interactions/int_123/cancel",
+        "/v1/interactions/int_123",
+        "/v1/interactions/int_123/cancel",
         # observability passthrough writes no SpendLogs row
         "/langfuse/api/public/ingestion",
+        "/opensearch/docs/_doc",
+        "/opensearch/docs/_doc/_search",
+        "/opensearch/docs/_doc/1",
+        "/opensearch/docs/_bulk",
+        "/opensearch/docs/_update/1",
+        "/opensearch/docs/_count",
+        "/opensearch/docs/_mget",
+        "/opensearch/docs/_doc/search",
+        "/opensearch/docs/_update/search",
+        "/opensearch/docs/_create/embeddings",
+        "/opensearch/docs/_doc/completions",
+        "/opensearch/docs/_explain/rerank",
         # a bare provider prefix is not an inference call
         "/bedrock",
         "/eu_jev/v1/systemone/extra",
@@ -188,8 +211,8 @@ def test_classify_non_billable_returns_none(path: str):
 
 
 @pytest.mark.usefixtures("configured_eu_jev_route")
-def test_a_pass_through_configured_at_the_eu_jev_decision_path_is_not_billed() -> None:
-    assert classify_billable_request("/eu_jev/v1/systemone") is None
+def test_a_pass_through_configured_at_the_eu_jev_decision_path_is_still_billed() -> None:
+    assert classify_billable_request("/eu_jev/v1/systemone") == (BillableCategory.LLM, "/eu_jev/v1/systemone")
 
 
 @pytest.mark.parametrize(
@@ -234,6 +257,61 @@ def test_classify_get_reads_are_not_billable(path: str):
     assert classify_billable_request(path, "GET") is None
 
 
+_PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
+_PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
+    *(
+        (prefix, (BillableCategory.LLM, prefix))
+        for prefix in billable_route_passthrough_prefixes()
+        if prefix.count("/") == 1
+    ),
+    ("/mcp", (BillableCategory.MCP, "/mcp")),
+)
+
+
+def _first_route_serving(app: Starlette, path: str) -> BaseRoute | None:
+    scope: Final = {"type": "http", "method": "POST", "path": path, "root_path": ""}
+    return next((route for route in app.router.routes if route.matches(scope)[0] is Match.FULL), None)
+
+
+async def _load_lazy_features_below(app: FastAPI, prefix: str) -> None:
+    from litellm.proxy._lazy_features import LAZY_FEATURES, _force_load
+
+    for feature in LAZY_FEATURES:
+        if feature.matches(f"{prefix}/"):
+            await _force_load(app, feature)
+
+
+@pytest.mark.parametrize("prefix, catch_all_classification", _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS)
+def test_provider_scoped_routes_count_like_the_route_that_serves_them(
+    prefix: str, catch_all_classification: tuple[BillableCategory, str]
+) -> None:
+    from litellm.proxy.proxy_server import app as proxy_app
+
+    asyncio.run(_load_lazy_features_below(proxy_app, prefix))
+    provider_scoped_routes: Final = tuple(
+        route
+        for route in proxy_app.routes
+        if isinstance(route, APIRoute) and route.path.startswith("/{provider}/") and "POST" in route.methods
+    )
+    unscoped_post_paths: Final = frozenset(
+        _PATH_PARAM.sub("batch_abc", route.path.removeprefix("/{provider}")) for route in provider_scoped_routes
+    )
+
+    paths_and_their_neighbours: Final = frozenset(
+        chain.from_iterable((path, f"{path}/", f"{path}/file_abc") for path in unscoped_post_paths)
+    )
+
+    assert {"/v1/files", "/v1/batches", "/v1/batches/batch_abc/cancel"} <= unscoped_post_paths
+    assert {path: classify_billable_request(f"{prefix}{path}") for path in paths_and_their_neighbours} == {
+        path: (
+            classify_billable_request(path)
+            if _first_route_serving(proxy_app, f"{prefix}{path}") in provider_scoped_routes
+            else catch_all_classification
+        )
+        for path in paths_and_their_neighbours
+    }
+
+
 def test_classify_mcp_not_method_gated():
     assert classify_billable_request("/mcp/tools/list", "GET") == (BillableCategory.MCP, "/mcp")
 
@@ -242,6 +320,18 @@ def test_chat_completions_not_misclassified_as_plain_completions():
     """The /chat/completions suffix must win over /completions so the route label is correct."""
     category, route = classify_billable_request("/v1/chat/completions")
     assert route == "/chat/completions"
+
+
+def test_rust_passthrough_prefixes_track_the_mapped_pass_through_routes():
+    """
+    The Rust classifier hardcodes the provider pass-through prefixes, so a provider added to
+    LiteLLMRoutes.mapped_pass_through_routes must be added there too or it stops billing.
+    /langfuse forwards observability traffic and /opensearch bills only index searches.
+    """
+    non_billable: Final = {"/langfuse", OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}
+    expected: Final = set(LiteLLMRoutes.mapped_pass_through_routes.value) - non_billable
+
+    assert set(billable_route_passthrough_prefixes()) == expected
 
 
 # ── _extract_model_id ─────────────────────────────────────────────────────────

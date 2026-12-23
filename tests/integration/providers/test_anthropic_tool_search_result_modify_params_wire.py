@@ -54,8 +54,10 @@ from integration.providers._tool_search_support import (
     first_messages,
     hand_built_assistant,
     replay_messages,
+    request_messages,
     scripted_peer,
     wire_assistant,
+    wire_content,
 )
 from pydantic import JsonValue, TypeAdapter
 
@@ -434,7 +436,7 @@ def test_modify_params_drops_a_tool_answer_that_answers_no_call_of_the_latest_as
     _assert_only_the_latest_turn_answers_reach_the_upstream(received[0], marker, stray_kept)
 
 
-def test_modify_params_responses_input_drops_an_output_for_an_earlier_function_call(
+def test_modify_params_responses_input_sends_an_output_for_an_earlier_function_call_as_user_text(
     modify_params_gateway: Gateway,
 ) -> None:
     marker: Final = uuid.uuid4().hex
@@ -453,7 +455,19 @@ def test_modify_params_responses_input_drops_an_output_for_an_earlier_function_c
         received: Final = wire.drain()
     assert response.status_code == 200, response.text
     assert len(received) == 1, received
-    _assert_only_the_latest_turn_answers_reach_the_upstream(received[0], marker, False)
+    assert marker_of(received[0]) == marker, received[0].body
+    assert [wire_content(message) for message in request_messages(received[0]) if message["role"] == "user"] == [
+        [{"type": "text", "text": ASK}],
+        [
+            {"type": "tool_result", "tool_use_id": call_id("London"), "content": "sunny."},
+            {"type": "text", "text": "And Paris?"},
+        ],
+        [
+            {"type": "text", "text": _STRAY_ANSWER},
+            {"type": "tool_result", "tool_use_id": call_id("Paris"), "content": "sunny."},
+            {"type": "text", "text": final_text(marker)},
+        ],
+    ], received[0].body
 
 
 def _with_tokyo_call(identity: JsonValue) -> dict[str, JsonValue]:

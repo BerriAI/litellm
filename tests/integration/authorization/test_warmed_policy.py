@@ -117,6 +117,10 @@ def _model_is_available(gateway: Gateway, model: str) -> bool:
     return model in tuple(entry.id for entry in models.data)
 
 
+def _key_is_refused(worker: Gateway, key: str) -> bool:
+    return worker.request("GET", "/v1/models", key=key).status_code == 401
+
+
 @pytest.mark.parametrize("hashed", (False, True), ids=("plaintext", "hashed"))
 def test_key_block_and_unblock_reach_both_warmed_workers(gateway: Gateway, peer: Gateway, hashed: bool) -> None:
     backend: Final = "integration-keys-auth-block"
@@ -160,11 +164,9 @@ def test_key_block_and_unblock_reach_both_warmed_workers(gateway: Gateway, peer:
         assert _ErrorResponse.model_validate_json(primary_refusal.content).error.type == "auth_error", (
             primary_refusal.text
         )
-        peer_refusal: Final = eventually(
-            lambda: _wire_chat(peer, model, key, prompts[3]),
-            lambda response: response.status_code == 401,
-            seconds=3,
-        )
+        eventually(lambda: _key_is_refused(peer, key), bool, seconds=3)
+        peer_refusal: Final = _wire_chat(peer, model, key, prompts[3])
+        assert peer_refusal.status_code == 401, peer_refusal.text
         assert _ErrorResponse.model_validate_json(peer_refusal.content).error.type == "auth_error", peer_refusal.text
         assert wire.drain() == (), "blocked requests reached the upstream"
         blocked_info: Final = gateway.request("GET", "/key/info", params={"key": key})
@@ -178,6 +180,7 @@ def test_key_block_and_unblock_reach_both_warmed_workers(gateway: Gateway, peer:
         unblocked: Final = gateway.request("POST", "/key/unblock", {"key": endpoint_key})
         assert unblocked.status_code == 200, unblocked.text
         assert _KeyInfo.model_validate_json(unblocked.content).blocked is False, unblocked.text
+        eventually(lambda: not _key_is_refused(peer, key), bool, seconds=3)
         served: Final = tuple(
             _assert_wire_success(_wire_chat(worker, model, key, prompt))
             for worker, prompt in zip((gateway, peer), prompts[4:], strict=True)
@@ -194,6 +197,7 @@ def test_key_block_and_unblock_reach_both_warmed_workers(gateway: Gateway, peer:
 
 
 SCIM_CORE_USER_SCHEMA: Final = "urn:ietf:params:scim:schemas:core:2.0:User"
+SCIM_ERROR_SCHEMA: Final = "urn:ietf:params:scim:api:messages:2.0:Error"
 
 
 class ScimNameResponse(BaseModel):
@@ -673,15 +677,12 @@ def test_scim_put_without_active_keeps_a_deactivated_user_blocked(gateway: Gatew
 def _expected_scim_write_denial(route: str, user_id: str, user_role: str) -> dict[str, JsonValue]:
     masked_user_id: Final = f"{user_id[:6]}{'*' * (len(user_id) - 8)}{user_id[-2:]}"
     return {
-        "error": {
-            "message": (
-                "Authentication Error, Only proxy admin can be used to generate, delete, update info for new "
-                f"keys/users/teams. Route={route}. Your role={user_role}. Your user_id={masked_user_id}"
-            ),
-            "type": "auth_error",
-            "param": None,
-            "code": "401",
-        }
+        "schemas": [SCIM_ERROR_SCHEMA],
+        "status": "401",
+        "detail": (
+            "Authentication Error, Only proxy admin can be used to generate, delete, update info for new "
+            f"keys/users/teams. Route={route}. Your role={user_role}. Your user_id={masked_user_id}"
+        ),
     }
 
 

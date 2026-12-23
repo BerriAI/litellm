@@ -6,22 +6,27 @@ import copy
 import io
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Union, cast
+from typing import TYPE_CHECKING, Final, Literal, Union, cast
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
+from litellm._logging import verbose_logger
 from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
 )
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.cost.shared.guardrail_cost import is_str_keyed_dict, object_mapping
+from litellm.exceptions import with_provider_reply
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
 from litellm.llms.base_llm.base_utils import (
     RESPONSE_FORMAT_ENVELOPE_NAME_KEYS,
@@ -49,6 +54,7 @@ from litellm.types.llms.anthropic import (
     MessageStartBlock,
 )
 from litellm.types.llms.openai import (
+    AllMessageValues,
     ChatCompletionRedactedThinkingBlock,
     ChatCompletionThinkingBlock,
     ChatCompletionToolCallChunk,
@@ -74,22 +80,51 @@ from litellm.types.utils import (
 from ...base import BaseLLM
 from ..common_utils import (
     AnthropicError,
+    is_anthropic_tool_use_id_pattern_error,
+    is_claude_strict_tools_rejection,
+    messages_with_renamed_tool_use_ids,
     process_anthropic_headers,
     refusal_params,
     stop_reason_provider_specific_fields,
+    supports_per_turn_effort,
+    validated_object_list,
 )
-from .transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY, AnthropicConfig, JsonModeRequest
+from .transformation import (
+    ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
+    STRICT_FORWARDED_TOOL_NAMES_PARAM,
+    AnthropicConfig,
+    JsonModeRequest,
+    with_extra_body_fields,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
     from litellm.llms.base_llm.chat.transformation import BaseConfig
 
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+_DECODED_JSON: Final = TypeAdapter(object)
+_STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK: Final = (
+    "Schema is too complex",
+    "disallowed feature structured_outputs",
+)
+_STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
+_STR_LIST: Final = TypeAdapter(list[str])
 
 
-def _loads_stream_chunk(payload: str) -> dict[str, object]:
-    return json.loads(payload)
+def _loads_stream_chunk(payload: str) -> dict[str, object] | None:
+    if not payload.lstrip().startswith("{"):
+        verbose_logger.debug("Skipping an Anthropic stream data line that is not a JSON object: %.100s", payload)
+        return None
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(payload))
+    except json.JSONDecodeError:
+        raise
+    except (ValueError, RecursionError):
+        verbose_logger.debug("Skipping an Anthropic stream data line that cannot be decoded: %.100s", payload)
+        return None
+    return decoded if is_str_keyed_dict(decoded) else None
 
 
 _EnvelopeVerdict = Literal["undecided", "pass_through", "hold"]
@@ -206,11 +241,11 @@ def _envelope_verdict(buffered_json: str, schema: ResponseFormatSchema, tool_nam
 async def make_call(
     client: AsyncHTTPHandler | None,
     api_base: str,
-    headers: dict,
+    headers: dict[str, object],
     data: str,
     model: str,
-    messages: list,
-    logging_obj,
+    messages: Sequence[object],
+    logging_obj: "LiteLLMLoggingObj",
     timeout: float | httpx.Timeout | None,
     json_mode: bool,
     speed: str | None = None,
@@ -234,10 +269,13 @@ async def make_call(
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
             error_headers = getattr(error_response, "headers", None)
-        raise AnthropicError(
-            status_code=e.response.status_code,
-            message=await e.response.aread(),
-            headers=error_headers,
+        raise with_provider_reply(
+            AnthropicError(
+                status_code=e.response.status_code,
+                message=await e.response.aread(),
+                headers=error_headers,
+            ),
+            e.response,
         )
     except Exception as e:
         for exception in litellm.LITELLM_EXCEPTION_TYPES:
@@ -269,11 +307,11 @@ async def make_call(
 def make_sync_call(
     client: HTTPHandler | None,
     api_base: str,
-    headers: dict,
+    headers: Mapping[str, object],
     data: str,
     model: str,
-    messages: list,
-    logging_obj,
+    messages: Sequence[object],
+    logging_obj: "LiteLLMLoggingObj",
     timeout: float | httpx.Timeout | None,
     json_mode: bool,
     speed: str | None = None,
@@ -297,10 +335,13 @@ def make_sync_call(
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
             error_headers = getattr(error_response, "headers", None)
-        raise AnthropicError(
-            status_code=e.response.status_code,
-            message=e.response.read(),
-            headers=error_headers,
+        raise with_provider_reply(
+            AnthropicError(
+                status_code=e.response.status_code,
+                message=e.response.read(),
+                headers=error_headers,
+            ),
+            e.response,
         )
     except Exception as e:
         for exception in litellm.LITELLM_EXCEPTION_TYPES:
@@ -310,10 +351,13 @@ def make_sync_call(
 
     if response.status_code != 200:
         response_headers: Final = getattr(response, "headers", None)
-        raise AnthropicError(
-            status_code=response.status_code,
-            message=response.read(),
-            headers=response_headers,
+        raise with_provider_reply(
+            AnthropicError(
+                status_code=response.status_code,
+                message=response.read(),
+                headers=response_headers,
+            ),
+            response,
         )
 
     completion_stream: Final = ModelResponseIterator(
@@ -337,6 +381,106 @@ def make_sync_call(
     return completion_stream, response.headers
 
 
+def _request_with_renamed_tool_use_ids(
+    request: Mapping[str, object], error: AnthropicError
+) -> Mapping[str, object] | None:
+    renamed: Final = (
+        messages_with_renamed_tool_use_ids(request.get("messages"))
+        if error.status_code == 400 and is_anthropic_tool_use_id_pattern_error(str(error))
+        else None
+    )
+    return None if renamed is None else {**request, "messages": list(renamed)}
+
+
+def _request_without_rejected_strict_tools(
+    request: Mapping[str, object], error: AnthropicError, strict_forwarded_tool_names: frozenset[str]
+) -> Mapping[str, object] | None:
+    """
+    Claude compiles strict tools on its side, and no local check predicts every schema or pattern it turns down, so
+    under ``drop_params`` a request it rejects for its strict tools goes out once more without the ``strict`` litellm
+    forwarded from an OpenAI tool. ``strict`` the caller wrote on an Anthropic tool stays, and so does Claude's
+    rejection of it. Without ``drop_params`` no tool name is passed in, and Claude's rejection reaches the caller.
+    """
+    message: Final[object] = error.message
+    error_text: Final = message.decode(errors="replace") if isinstance(message, bytes) else str(message)
+    tools: Final = validated_object_list(request.get("tools")) or ()
+    forwarded: Final = tuple(
+        (fields := object_mapping(tool)) is not None
+        and fields.get("strict") is True
+        and fields.get("name") in strict_forwarded_tool_names
+        for tool in tools
+    )
+    if not any(forwarded) or not (
+        is_claude_strict_tools_rejection(error.status_code, error_text)
+        or (
+            error.status_code == 400
+            and any(rejection in error_text for rejection in _STRICT_TOOL_REJECTIONS_BEYOND_THE_SHARED_CHECK)
+        )
+    ):
+        return None
+    verbose_logger.warning(
+        "Claude rejected the request's strict tools, so under drop_params litellm sent it again without the `strict` it forwarded from "
+        "%d OpenAI tools and the provider does not enforce their schemas. Claude said: %s",
+        sum(forwarded),
+        error_text,
+    )
+    return {
+        **request,
+        "tools": [
+            {key: value for key, value in (object_mapping(tool) or {}).items() if key != "strict"} if drop else tool
+            for tool, drop in zip(tools, forwarded, strict=True)
+        ],
+    }
+
+
+def _recovered_request(
+    request: Mapping[str, object], error: AnthropicError, strict_forwarded_tool_names: frozenset[str]
+) -> Mapping[str, object] | None:
+    return _request_with_renamed_tool_use_ids(request, error) or _request_without_rejected_strict_tools(
+        request, error, strict_forwarded_tool_names
+    )
+
+
+def _send_renaming_rejected_tool_use_ids(
+    send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"],
+    request: Mapping[str, object],
+    strict_forwarded_tool_names: frozenset[str],
+) -> "ModelResponse | CustomStreamWrapper":
+    try:
+        return send(request)
+    except AnthropicError as error:
+        once_recovered: Final = _recovered_request(request, error, strict_forwarded_tool_names)
+        if once_recovered is None:
+            raise
+    try:
+        return send(once_recovered)
+    except AnthropicError as error:
+        twice_recovered: Final = _recovered_request(once_recovered, error, strict_forwarded_tool_names)
+        if twice_recovered is None:
+            raise
+    return send(twice_recovered)
+
+
+async def _asend_renaming_rejected_tool_use_ids(
+    send: Callable[[Mapping[str, object]], Awaitable["ModelResponse | CustomStreamWrapper"]],
+    request: Mapping[str, object],
+    strict_forwarded_tool_names: frozenset[str],
+) -> "ModelResponse | CustomStreamWrapper":
+    try:
+        return await send(request)
+    except AnthropicError as error:
+        once_recovered: Final = _recovered_request(request, error, strict_forwarded_tool_names)
+        if once_recovered is None:
+            raise
+    try:
+        return await send(once_recovered)
+    except AnthropicError as error:
+        twice_recovered: Final = _recovered_request(once_recovered, error, strict_forwarded_tool_names)
+        if twice_recovered is None:
+            raise
+    return await send(twice_recovered)
+
+
 class AnthropicChatCompletion(BaseLLM):
     def __init__(self) -> None:
         super().__init__()
@@ -344,23 +488,23 @@ class AnthropicChatCompletion(BaseLLM):
     async def acompletion_stream_function(
         self,
         model: str,
-        messages: list,
+        messages: Sequence[object],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, object],
         model_response: ModelResponse,
-        print_verbose: Callable,
+        print_verbose: Callable[..., object],
         timeout: float | httpx.Timeout,
         client: AsyncHTTPHandler | None,
-        encoding,
-        api_key,
+        encoding: object,
+        api_key: object,
         logging_obj: "LiteLLMLoggingObj",
-        stream,
-        _is_function_call,
-        data: dict,
+        stream: object,
+        _is_function_call: object,
+        data: dict[str, object],
         json_mode: bool,
         optional_params=None,
-        litellm_params=None,
-        logger_fn=None,
+        litellm_params: object = None,
+        logger_fn: object = None,
         headers={},
     ):
         from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -397,23 +541,23 @@ class AnthropicChatCompletion(BaseLLM):
     async def acompletion_function(
         self,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str,
-        custom_prompt_dict: dict,
+        custom_prompt_dict: Mapping[str, object],
         model_response: ModelResponse,
-        print_verbose: Callable,
+        print_verbose: Callable[..., object],
         timeout: float | httpx.Timeout,
-        encoding,
-        api_key,
-        logging_obj,
-        stream,
-        _is_function_call,
-        data: dict,
-        optional_params: dict,
+        encoding: "Tokenizer | None",
+        api_key: str | None,
+        logging_obj: "LiteLLMLoggingObj",
+        stream: object,
+        _is_function_call: object,
+        data: dict[str, object],
+        optional_params: dict[str, object],
         json_mode: bool,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
         provider_config: "BaseConfig",
-        logger_fn=None,
+        logger_fn: object = None,
         headers={},
         client: AsyncHTTPHandler | None = None,
     ) -> Union[ModelResponse, "CustomStreamWrapper"]:
@@ -443,10 +587,13 @@ class AnthropicChatCompletion(BaseLLM):
                 error_headers = getattr(error_response, "headers", None)
             if error_response and hasattr(error_response, "text"):
                 error_text = getattr(error_response, "text", error_text)
-            raise AnthropicError(
-                message=error_text,
-                status_code=status_code,
-                headers=error_headers,
+            raise with_provider_reply(
+                AnthropicError(
+                    message=error_text,
+                    status_code=status_code,
+                    headers=error_headers,
+                ),
+                error_response,
             )
 
         return provider_config.transform_response(
@@ -466,20 +613,20 @@ class AnthropicChatCompletion(BaseLLM):
     def completion(
         self,
         model: str,
-        messages: list,
+        messages: list[AllMessageValues],
         api_base: str,
         custom_llm_provider: str,
         custom_prompt_dict: dict,
         model_response: ModelResponse,
-        print_verbose: Callable,
+        print_verbose: Callable[..., object],
         encoding,
-        api_key,
+        api_key: str | None,
         logging_obj: "LiteLLMLoggingObj",
         optional_params: dict,
         timeout: float | httpx.Timeout,
         litellm_params: dict,
-        acompletion=None,
-        logger_fn=None,
+        acompletion: object = None,
+        logger_fn: object = None,
         headers={},
         client=None,
     ):
@@ -488,17 +635,32 @@ class AnthropicChatCompletion(BaseLLM):
 
         optional_params = copy.deepcopy(optional_params)
         stream: Final = optional_params.pop("stream", None)
-        json_mode: Final[bool] = optional_params.pop("json_mode", False)
+        json_mode: Final = bool(optional_params.pop("json_mode", False))
         is_vertex_request: Final[bool] = optional_params.pop("is_vertex_request", False)
         optional_params.pop("vertex_count_tokens_location", None)
+        strict_forwarded_tool_names: Final = frozenset(
+            _STR_LIST.validate_python(
+                _STR_KEYED_MAPPING.validate_python(optional_params).get(STRICT_FORWARDED_TOOL_NAMES_PARAM, [])
+            )
+        )
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)
-        headers = AnthropicConfig().validate_environment(
+        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
+
+        auth_config: Final = (
+            ClaudeSubscriptionConfig()
+            if _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
+            else AnthropicConfig()
+        )
+        headers = auth_config.validate_environment(
             api_key=api_key,
             headers=headers,
             model=model,
             messages=messages,
-            optional_params={**optional_params, "is_vertex_request": is_vertex_request},
+            optional_params={
+                **with_extra_body_fields(_STR_KEYED_MAPPING.validate_python(optional_params)),
+                "is_vertex_request": is_vertex_request,
+            },
             litellm_params=litellm_params,
             api_base=api_base,
         )
@@ -512,7 +674,19 @@ class AnthropicChatCompletion(BaseLLM):
 
         transform_params: Final = {**optional_params, "is_vertex_request": is_vertex_request}
 
-        def finish_request(request_data: dict) -> tuple[dict, dict]:  # mutable-ok: rewritten in place downstream
+        def strict_tool_names_drop_params_may_drop() -> frozenset[str]:
+            """``transform_request`` rewrites tool names Anthropic does not accept, after strict was forwarded."""
+            params: Final = _STR_KEYED_MAPPING.validate_python(litellm_params)
+            if not (litellm.drop_params or params.get("drop_params") is True):
+                return frozenset()
+            sent_to_original: Final = object_mapping(params.get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY)) or {}
+            return strict_forwarded_tool_names | frozenset(
+                sent for sent, original in sent_to_original.items() if original in strict_forwarded_tool_names
+            )
+
+        def finish_request(
+            request_data: dict,  # mutable-ok: dict-typed callees take it
+        ) -> tuple[dict[str, str], dict]:  # mutable-ok: rewritten in place downstream
             """Filter beta headers and emit pre_call, returning `(headers, data)`.
 
             The pair stays mutable because the streaming path rewrites it in
@@ -531,6 +705,11 @@ class AnthropicChatCompletion(BaseLLM):
                     drop_params=litellm_params.get("drop_params"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # litellm_params is the handler's bare dict
                     model=model,
                     provider=custom_llm_provider,
+                    supports_per_turn_effort=supports_per_turn_effort(
+                        model,
+                        custom_llm_provider,
+                        litellm_params,  # pyright: ignore[reportUnknownArgumentType]  # litellm_params is the handler's bare dict
+                    ),
                 )
             )
             logging_obj.pre_call(
@@ -547,7 +726,7 @@ class AnthropicChatCompletion(BaseLLM):
 
         async def acompletion_dispatch() -> "ModelResponse | CustomStreamWrapper":
             """Translate then send, so the provider config can inline remote media off the event loop."""
-            request_headers, data = finish_request(
+            request: Final = _STR_KEYED_MAPPING.validate_python(
                 await config.async_transform_request(
                     model=model,
                     messages=messages,
@@ -556,6 +735,10 @@ class AnthropicChatCompletion(BaseLLM):
                     headers=headers,
                 )
             )
+            return await _asend_renaming_rejected_tool_use_ids(asend, request, strict_tool_names_drop_params_may_drop())
+
+        async def asend(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
+            request_headers, data = finish_request(dict(request))
             if (
                 stream is True
             ):  # if function call - fake the streaming (need complete blocks for output parsing in openai format)
@@ -605,27 +788,16 @@ class AnthropicChatCompletion(BaseLLM):
                 timeout=timeout,
             )
 
-        if acompletion is True:
-            return acompletion_dispatch()
-        else:
-            headers, data = finish_request(
-                config.transform_request(
-                    model=model,
-                    messages=messages,
-                    optional_params=transform_params,
-                    litellm_params=litellm_params,
-                    headers=headers,
-                )
-            )
-            ## COMPLETION CALL
+        def send(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
+            request_headers, data = finish_request(dict(request))
             if (
                 stream is True
             ):  # if function call - fake the streaming (need complete blocks for output parsing in openai format)
                 data["stream"] = stream
-                completion_stream, headers = make_sync_call(
+                completion_stream, response_headers = make_sync_call(
                     client=client,
                     api_base=api_base,
-                    headers=headers,
+                    headers=request_headers,
                     data=json.dumps(data),
                     model=model,
                     messages=messages,
@@ -647,51 +819,63 @@ class AnthropicChatCompletion(BaseLLM):
                     model=model,
                     custom_llm_provider="anthropic",
                     logging_obj=logging_obj,
-                    _response_headers=process_anthropic_headers(headers),
+                    _response_headers=process_anthropic_headers(response_headers),
                 )
 
-            else:
-                if client is None or not isinstance(client, HTTPHandler):
-                    client = get_httpx_client(params={"timeout": timeout})
-                else:
-                    client = client
-
-                try:
-                    response: Final = client.post(
-                        api_base,
-                        headers=headers,
-                        data=json.dumps(data),
-                        timeout=timeout,
-                        logging_obj=logging_obj,
-                    )
-                except Exception as e:
-                    status_code: Final = getattr(e, "status_code", 500)
-                    error_headers = getattr(e, "headers", None)
-                    error_text = getattr(e, "text", str(e))
-                    error_response: Final[object] = getattr(e, "response", None)
-                    if error_headers is None and error_response:
-                        error_headers = getattr(error_response, "headers", None)
-                    if error_response and hasattr(error_response, "text"):
-                        error_text = getattr(error_response, "text", error_text)
-                    raise AnthropicError(
+            sync_client: Final = (
+                client if isinstance(client, HTTPHandler) else get_httpx_client(params={"timeout": timeout})
+            )
+            try:
+                response: Final = sync_client.post(
+                    api_base,
+                    headers=request_headers,
+                    data=json.dumps(data),
+                    timeout=timeout,
+                    logging_obj=logging_obj,
+                )
+            except Exception as e:
+                status_code: Final = getattr(e, "status_code", 500)
+                error_headers = getattr(e, "headers", None)
+                error_text = getattr(e, "text", str(e))
+                error_response: Final[object] = getattr(e, "response", None)
+                if error_headers is None and error_response:
+                    error_headers = getattr(error_response, "headers", None)
+                if error_response and hasattr(error_response, "text"):
+                    error_text = getattr(error_response, "text", error_text)
+                raise with_provider_reply(
+                    AnthropicError(
                         message=error_text,
                         status_code=status_code,
                         headers=error_headers,
-                    )
+                    ),
+                    error_response,
+                )
+            return config.transform_response(
+                model=model,
+                raw_response=response,
+                model_response=model_response,
+                logging_obj=logging_obj,
+                api_key=api_key,
+                request_data=data,
+                messages=messages,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                encoding=encoding,
+                json_mode=json_mode,
+            )
 
-        return config.transform_response(
-            model=model,
-            raw_response=response,
-            model_response=model_response,
-            logging_obj=logging_obj,
-            api_key=api_key,
-            request_data=data,
-            messages=messages,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            encoding=encoding,
-            json_mode=json_mode,
+        if acompletion is True:
+            return acompletion_dispatch()
+        request: Final = _STR_KEYED_MAPPING.validate_python(
+            config.transform_request(
+                model=model,
+                messages=messages,
+                optional_params=transform_params,
+                litellm_params=litellm_params,
+                headers=headers,
+            )
         )
+        return _send_renaming_rejected_tool_use_ids(send, request, strict_tool_names_drop_params_may_drop())
 
     def embedding(self):
         # logic for parsing in - calling - parsing out model embedding calls
@@ -765,12 +949,12 @@ class ModelResponseIterator:
         self.reasoning_content_chunks: list[str] = []
 
         # Track server tool use inputs and results for code_interpreter_results
-        self._server_tool_inputs: dict[str, object] = {}
-        self.tool_results: list[dict[str, Any]] = []
+        self._server_tool_inputs: dict[object, object] = {}
+        self.tool_results: list[dict[str, object]] = []
         self._current_server_tool_id: str | None = None
         self._current_server_tool_name: str = ""
         self._server_tool_calls: tuple[ChatCompletionToolCallChunk, ...] = ()
-        self._container_id: str | None = None
+        self._container_id: object = None
 
     @property
     def accumulated_json(self) -> str:
@@ -812,8 +996,9 @@ class ModelResponseIterator:
             reasoning_content=reasoning_content,
             speed=self.speed,
         )
-        if usage.speed is not None:
-            self.speed = usage.speed
+        reported_speed: Final = self._cumulative_usage.get("speed")
+        if isinstance(reported_speed, str):
+            self.speed = reported_speed
         return usage
 
     def _content_block_delta_helper(
@@ -864,9 +1049,11 @@ class ModelResponseIterator:
             provider_specific_fields["citation"] = content_block["delta"]["citation"]
         elif "thinking" in content_block["delta"] or "signature" in content_block["delta"]:
             thinking_content: Final = content_block["delta"].get("thinking")
+            if isinstance(thinking_content, str):
+                # Anthropic sends empty thinking deltas as heartbeats until the summary is ready
+                reasoning_content = thinking_content
             if isinstance(thinking_content, str) and thinking_content:
                 self.reasoning_content_chunks.append(thinking_content)
-                reasoning_content = thinking_content
                 thinking_blocks = [
                     ChatCompletionThinkingBlock(
                         type="thinking",
@@ -960,7 +1147,7 @@ class ModelResponseIterator:
 
     def _complete_web_search_call(self, result: dict[str, object], tool_name: str) -> None:
         tool_use_id: Final = result.get("tool_use_id")
-        if not isinstance(tool_use_id, str) or tool_use_id not in self._web_search_calls:
+        if not isinstance(tool_use_id, str):
             return
         self._web_search_calls[tool_use_id] = build_web_search_call(
             tool_id=tool_use_id,
@@ -969,7 +1156,7 @@ class ModelResponseIterator:
             tool_name=tool_name,
         )
 
-    def _build_code_interpreter_results(self) -> list:
+    def _build_code_interpreter_results(self) -> list[OutputCodeInterpreterCall]:
         """Convert accumulated tool_results to OutputCodeInterpreterCall objects.
 
         Called during streaming to produce provider-neutral code_interpreter_results
@@ -981,7 +1168,7 @@ class ModelResponseIterator:
         wins" for list-valued provider_specific_fields keys, so the last
         emission must contain every result.
         """
-        results: Final = []
+        results: Final[list[OutputCodeInterpreterCall]] = []
         for tr in self.tool_results:
             if tr.get("type") != "bash_code_execution_tool_result":
                 continue
@@ -989,15 +1176,17 @@ class ModelResponseIterator:
             content = tr.get("content", {})
             log_outputs = build_code_interpreter_log_outputs(content)
             tool_input = self._server_tool_inputs.get(call_id, {})
-            code = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
+            code = tool_input.get("command", "") if is_str_keyed_dict(tool_input) else ""
             results.append(
-                OutputCodeInterpreterCall(
-                    type="code_interpreter_call",
-                    id=call_id,
-                    code=code,
-                    container_id=self._container_id,
-                    status="completed",
-                    outputs=log_outputs,
+                OutputCodeInterpreterCall.model_validate(
+                    {
+                        "type": "code_interpreter_call",
+                        "id": call_id,
+                        "code": code,
+                        "container_id": self._container_id,
+                        "status": "completed",
+                        "outputs": log_outputs,
+                    }
                 )
             )
         return results
@@ -1041,7 +1230,9 @@ class ModelResponseIterator:
                 if self.current_content_block_type in _THINKING_BLOCK_TYPES:
                     self.thinking_block_index += 1
                 if content_block_start["content_block"]["type"] == "text":
-                    text = self._release_answer_close() + self._hold_prose(content_block_start["content_block"]["text"])
+                    text = self._release_answer_close() + self._hold_prose(
+                        content_block_start["content_block"].get("text") or ""
+                    )
                 elif (
                     content_block_start["content_block"]["type"] == "tool_use"
                     or content_block_start["content_block"]["type"] == "server_tool_use"
@@ -1204,7 +1395,7 @@ class ModelResponseIterator:
                     # Store container_id and re-emit code_interpreter_results
                     # so stream_chunk_builder's last-value-wins picks up the
                     # version with container_id populated.
-                    container_id: Final = container.get("id") if isinstance(container, dict) else None
+                    container_id: Final = container.get("id") if is_str_keyed_dict(container) else None
                     if container_id and self.tool_results:
                         self._container_id = container_id
                         provider_specific_fields["code_interpreter_results"] = self._build_code_interpreter_results()
@@ -1272,6 +1463,8 @@ class ModelResponseIterator:
                 id=self.response_id,
                 model=self.served_model,
             )
+            if type_chunk == "message_start":
+                set_hidden_params(returned_chunk, {"anthropic_message_start": True})
 
             return returned_chunk
 
@@ -1434,9 +1627,7 @@ class ModelResponseIterator:
             model=self.served_model,
         )
 
-    def _handle_message_delta(
-        self, chunk: dict
-    ) -> tuple[str, Usage | None, dict[str, Any] | None, Mapping[str, object]]:
+    def _handle_message_delta(self, chunk: dict) -> tuple[str, Usage | None, object, Mapping[str, object]]:
         """
         Handle message_delta event for finish_reason, usage, and container.
 
@@ -1512,11 +1703,15 @@ class ModelResponseIterator:
         # Try to parse as valid JSON first
         try:
             data_json: Final = _loads_stream_chunk(data_str)
-            return self.chunk_parser(chunk=data_json)
+            return None if data_json is None else self.chunk_parser(chunk=data_json)
         except json.JSONDecodeError:
             # Switch to accumulation mode and start accumulating
             self.chunk_type = "accumulated_json"
             return self._handle_accumulated_json_chunk(data_str)
+
+    @property
+    def response(self) -> httpx.Response | None:
+        return self._response
 
     # Sync iterator
     def close(self) -> None:
@@ -1631,7 +1826,7 @@ class ModelResponseIterator:
             except ValueError as e:
                 raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
 
-    def convert_str_chunk_to_generic_chunk(self, chunk: str) -> ModelResponseStream:
+    def convert_str_chunk_to_generic_chunk(self, chunk: str) -> ModelResponseStream | None:
         """
         Convert a string chunk to a GenericStreamingChunk
 
@@ -1652,6 +1847,6 @@ class ModelResponseIterator:
 
         if str_line.startswith("data:"):
             data_json: Final = _loads_stream_chunk(str_line[5:])
-            return self.chunk_parser(chunk=data_json)
+            return None if data_json is None else self.chunk_parser(chunk=data_json)
         else:
             return ModelResponseStream(id=self.response_id)

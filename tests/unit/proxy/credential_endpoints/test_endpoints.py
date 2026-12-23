@@ -1,6 +1,8 @@
 """Tests for the credential management endpoints."""
 
+import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from functools import reduce
 from types import SimpleNamespace
@@ -19,12 +21,25 @@ import litellm
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.litellm_logging import get_masked_values
 from litellm.llms.github_copilot.per_user_auth import _SESSION_CACHE, _session_cache_key
-from litellm.models.credentials import CredentialSource, UserConnectionFlowHandle
+from litellm.models.credentials import (
+    CreateCredentialItem,
+    CredentialSource,
+    ResolvedCredentialItem,
+    UpdateCredentialItem,
+    UserConnectionFlowHandle,
+)
 from litellm.proxy._types import LiteLLM_UserTable, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
-from litellm.proxy.credential_endpoints.endpoints import _decode_flow_handle, get_llm_router
+from litellm.proxy.credential_endpoints.endpoints import (
+    _decode_flow_handle,
+    create_credential,
+    delete_credential,
+    get_llm_router,
+    update_credential,
+)
 from litellm.proxy.proxy_server import app
+from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CredentialItem
 
 client = TestClient(app)
@@ -1075,7 +1090,9 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         stored = CredentialItem(credential_name="existing", credential_values={"api_key": "sk-old"}, credential_info={})
         update_by_name = AsyncMock(return_value=None)
         router = MagicMock()
-        router.registry.return_value.deployment.return_value = {"model_name": "claude-opus-5-5"}
+        router.registry.return_value.deployment.return_value = Deployment(
+            model_name="claude-opus-5-5", litellm_params=LiteLLM_Params(model="claude-opus-5-5")
+        )
         router.registry.return_value.credentials.return_value = {
             "anthropic_keycloak_token_url": "https://keycloak.internal/token",
             "anthropic_keycloak_client_secret_ref": "os.environ/KEYCLOAK_CLIENT_SECRET",
@@ -1095,7 +1112,9 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         stored = CredentialItem(credential_name="existing", credential_values={"api_key": "sk-old"}, credential_info={})
         update_by_name = AsyncMock(return_value=None)
         router = MagicMock()
-        router.registry.return_value.deployment.return_value = {"model_name": "claude-opus-5-5"}
+        router.registry.return_value.deployment.return_value = Deployment(
+            model_name="claude-opus-5-5", litellm_params=LiteLLM_Params(model="claude-opus-5-5")
+        )
         router.registry.return_value.credentials.return_value = {
             "anthropic_keycloak_token_url": "https://keycloak.internal/token"
         }
@@ -1691,6 +1710,44 @@ def test_create_credential_still_answers_200_for_a_name_that_is_free(credential_
     find_by_name.assert_not_awaited(), "the unique index is the guard; create must not add a lookup"
 
 
+def test_create_credential_stores_the_name_without_surrounding_whitespace(credential_store):
+    """Regression for #46598: a padded name was stored verbatim, so the trimmed name a browser
+    sends on delete and update never matched it."""
+    create: Final = AsyncMock(return_value=None)
+    credential_store(create=create)
+
+    response: Final = _create_credential(
+        {
+            "credential_name": "  Openrouter 11/08 ",
+            "credential_values": {"api_base": "https://example.com"},
+            "credential_info": {},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert create.await_args.kwargs["data"]["credential_name"] == "Openrouter 11/08"
+    served_names: Final = [credential.credential_name for credential in litellm.credential_list]
+    assert served_names == ["Openrouter 11/08"], f"memory must serve the stored name: {served_names}"
+
+
+@pytest.mark.parametrize("blank_name", ("", "   ", "\t\n"))
+def test_create_credential_rejects_a_blank_name(credential_store, blank_name):
+    create: Final = AsyncMock(return_value=None)
+    credential_store(create=create)
+
+    response: Final = _create_credential(
+        {
+            "credential_name": blank_name,
+            "credential_values": {"api_base": "https://example.com"},
+            "credential_info": {},
+        },
+    )
+
+    assert response.status_code == 400, f"blank name answered {response.status_code}: {response.text}"
+    assert response.json()["error"]["param"] == "credential_name", response.text
+    create.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "host",
     ["https://x.ghe.com", "ghes.example.com", "x.ghe.com:443", "a.b.ghe.com"],
@@ -1808,9 +1865,10 @@ def test_update_credential_purges_connections_when_github_host_changes(monkeypat
             return cached_values.get(key)
 
         redis_cache: Final = MagicMock()
+        redis_cache.store_settings = None
         redis_cache.async_set_cache = AsyncMock(side_effect=set_cache)
         redis_cache.async_get_cache = AsyncMock(side_effect=get_cache)
-        monkeypatch.setattr(proxy_server, "user_api_key_cache", shared_cache(connection=redis_cache)[0])
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", _auth_cache_on(redis_cache))
 
         session_key: Final = _session_cache_key("user-a", "copilot", "github.com")
         _SESSION_CACHE.set_cache(
@@ -1993,7 +2051,9 @@ def test_update_credential_resolves_credential_values_from_model_id_like_create(
     )
     update_by_name = AsyncMock(return_value=None)
     router = MagicMock()
-    router.registry.return_value.deployment.return_value = {"model_name": "gpt-5.2"}
+    router.registry.return_value.deployment.return_value = Deployment(
+        model_name="gpt-5.2", litellm_params=LiteLLM_Params(model="gpt-5.2")
+    )
     router.registry.return_value.credentials.return_value = {"api_key": "sk-from-deployment"}
     credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=update_by_name, llm_router=router)
 
@@ -2063,10 +2123,10 @@ def test_update_credential_still_accepts_a_body_without_credential_values(creden
 
 from contextlib import contextmanager as _ctx
 
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from tests.unit.redis.stores.auth_cache_double import shared_cache
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.credential_endpoints import user_provider_credentials as upc
+from tests.unit.redis.stores.auth_cache_double import shared_cache
 
 _DEVICE_CODE_URL = "https://github.com/login/device/code"
 _ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token"
@@ -2075,6 +2135,12 @@ _COPILOT_API_BASE = "https://api.githubcopilot.com"
 _COPILOT_MODELS_URL = f"{_COPILOT_API_BASE}/models"
 _COPILOT_USER_RESPONSE = {"endpoints": {"api": _COPILOT_API_BASE}}
 _GITHUB_USER_URL = "https://api.github.com/user"
+
+
+def _auth_cache_on(redis: object) -> UserApiKeyCache:
+    cache: Final = shared_cache()[0]
+    cache.attach_redis_cache(redis)  # pyright: ignore[reportArgumentType]  # duck-typed Redis stand-in
+    return cache
 
 
 def _as_user(user_id="user-a"):
@@ -2911,11 +2977,12 @@ def test_delete_user_connection_fails_closed_when_the_tombstone_write_fails(monk
     from litellm.proxy import proxy_server
 
     failing_redis = SimpleNamespace(
+        store_settings=None,
         async_set_cache=AsyncMock(side_effect=ConnectionError("redis down")),
         async_get_cache=AsyncMock(return_value=None),
         async_delete_cache=AsyncMock(return_value=None),
     )
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", shared_cache(connection=failing_redis)[0])
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", _auth_cache_on(failing_redis))
 
     response = _call_as("DELETE", "/credentials/copilot-cred/user_connection", auth=_as_user())
     assert response.status_code == 503, response.text
@@ -2933,11 +3000,12 @@ def test_delete_user_connection_fails_when_the_tombstone_write_silently_noops(mo
 
     store: dict = {}
     silent_redis = SimpleNamespace(
+        store_settings=None,
         async_set_cache=AsyncMock(return_value=None),  # reports success, writes nothing
         async_get_cache=AsyncMock(side_effect=lambda key: store.get(key)),
         async_delete_cache=AsyncMock(return_value=None),
     )
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", shared_cache(connection=silent_redis)[0])
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", _auth_cache_on(silent_redis))
 
     response = _call_as("DELETE", "/credentials/copilot-cred/user_connection", auth=_as_user())
     assert response.status_code == 503, response.text
@@ -2954,11 +3022,12 @@ def test_user_connection_poll_reports_503_when_the_cache_overwrite_cannot_land(m
     from litellm.proxy import proxy_server
 
     stale_redis = SimpleNamespace(
+        store_settings=None,
         async_set_cache=AsyncMock(return_value=None),
         async_get_cache=AsyncMock(return_value="stale-value"),
         async_delete_cache=AsyncMock(return_value=None),
     )
-    monkeypatch.setattr(proxy_server, "user_api_key_cache", shared_cache(connection=stale_redis)[0])
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", _auth_cache_on(stale_redis))
 
     with _github_http(
         {
@@ -3345,3 +3414,511 @@ def test_get_credential_by_model_masks_the_deployment_credentials(monkeypatch):
     with pytest.raises(ProxyException) as missing:
         asyncio.run(get_credential_by_model(MagicMock(), MagicMock(), "no-such-id", caller))
     assert missing.value.code == "404"
+
+
+class TestCredentialWritesHoldTheReconcileLock:
+    """A config reload snapshots the credential table, awaits the config rows, then prunes and
+    upserts ``litellm.credential_list`` from that snapshot. A credential write that lands inside
+    that gap is undone in memory until the next reload, so each write has to queue behind
+    DB_RECONCILE_LOCK, the lock the reload already holds."""
+
+    @staticmethod
+    async def _assert_write_waits_for_the_lock(
+        monkeypatch: pytest.MonkeyPatch, call_endpoint: Callable[[], Awaitable[dict[str, object]]], write: str
+    ) -> dict[str, object]:
+        lock: Final = asyncio.Lock()
+        monkeypatch.setattr("litellm.proxy.proxy_server.DB_RECONCILE_LOCK", lock)
+        async with lock:
+            task: Final = asyncio.create_task(call_endpoint())
+            for _ in range(50):
+                await asyncio.sleep(0)
+            assert not task.done(), (
+                f"{write} did not wait for DB_RECONCILE_LOCK, so an in-flight config reload can undo it in memory"
+            )
+        return await asyncio.wait_for(task, timeout=5)
+
+    async def test_create_credential_waits_for_an_in_flight_reload(
+        self, monkeypatch: pytest.MonkeyPatch, credential_store: Callable[..., None]
+    ) -> None:
+        credential_store(create=AsyncMock(return_value=None))
+
+        async def call_endpoint() -> dict[str, object]:
+            return await create_credential(
+                request=MagicMock(spec=Request),
+                fastapi_response=MagicMock(),
+                credential=CreateCredentialItem(
+                    credential_name="fresh",
+                    credential_values={"api_key": "sk-new"},
+                    credential_info={"custom_llm_provider": "openai"},
+                ),
+                user_api_key_dict=_as_admin(),
+                llm_router=None,
+            )
+
+        response: Final = await self._assert_write_waits_for_the_lock(monkeypatch, call_endpoint, "create")
+
+        assert response["success"] is True
+        assert [credential.credential_name for credential in litellm.credential_list] == ["fresh"]
+
+    async def test_update_credential_waits_for_an_in_flight_reload(
+        self, monkeypatch: pytest.MonkeyPatch, credential_store: Callable[..., None]
+    ) -> None:
+        stored: Final = CredentialItem(
+            credential_name="existing",
+            display_name="before",
+            credential_values={"api_key": "sk-old"},
+            credential_info={"custom_llm_provider": "openai"},
+        )
+        credential_store(
+            in_memory=(stored,),
+            find_by_name=AsyncMock(return_value=stored),
+            update_by_name=AsyncMock(return_value=None),
+        )
+
+        async def call_endpoint() -> dict[str, object]:
+            return await update_credential(
+                request=MagicMock(spec=Request),
+                fastapi_response=MagicMock(),
+                credential=UpdateCredentialItem(display_name="after", credential_info={}),
+                credential_name="existing",
+                user_api_key_dict=_as_admin(),
+                llm_router=None,
+            )
+
+        response: Final = await self._assert_write_waits_for_the_lock(monkeypatch, call_endpoint, "update")
+
+        assert response["success"] is True
+        assert [credential.display_name for credential in litellm.credential_list] == ["after"]
+
+    async def test_delete_credential_waits_for_an_in_flight_reload(
+        self, monkeypatch: pytest.MonkeyPatch, credential_store: Callable[..., None]
+    ) -> None:
+        stored: Final = CredentialItem(
+            credential_name="doomed",
+            credential_values={"api_key": "sk-old"},
+            credential_info={"custom_llm_provider": "openai"},
+        )
+        credential_store(in_memory=(stored,), delete_by_name=AsyncMock(return_value=MagicMock()))
+
+        async def call_endpoint() -> dict[str, object]:
+            return await delete_credential(
+                request=MagicMock(spec=Request),
+                fastapi_response=MagicMock(),
+                credential_name="doomed",
+                user_api_key_dict=_as_admin(),
+            )
+
+        response: Final = await self._assert_write_waits_for_the_lock(monkeypatch, call_endpoint, "delete")
+
+        assert response["success"] is True
+        assert litellm.credential_list == []
+
+
+def _github_app_values() -> dict[str, str]:
+    return {
+        "github_copilot_auth_type": "github_app",
+        "github_copilot_app_id": "test-client",
+        "github_copilot_app_installation_id": "123",
+        "github_copilot_app_private_key_ref": "oidc/file//run/secrets/copilot-app.pem",
+    }
+
+
+@pytest.mark.parametrize("credential_info", [{"custom_llm_provider": "GITHUB_COPILOT"}, {}])
+@pytest.mark.parametrize("invalid", ["-----BEGIN PRIVATE KEY-----", "oidc/https://attacker.example", ""])
+def test_create_github_app_rejects_invalid_key_reference_before_storage(
+    credential_store: _InstallCredentialStore, invalid: str, credential_info: dict[str, str]
+) -> None:
+    create: Final = AsyncMock()
+    credential_store(create=create)
+    response: Final = _create_credential(
+        {
+            "credential_name": "copilot-app",
+            "credential_values": {**_github_app_values(), "github_copilot_app_private_key_ref": invalid},
+            "credential_info": credential_info,
+        }
+    )
+    assert response.status_code == 400
+    create.assert_not_awaited()
+
+
+def test_create_github_app_preserves_the_secret_reference(credential_store: _InstallCredentialStore) -> None:
+    create: Final = AsyncMock()
+    credential_store(create=create)
+    response: Final = _create_credential(
+        {
+            "credential_name": "copilot-app",
+            "credential_values": _github_app_values(),
+            "credential_info": {"custom_llm_provider": "GITHUB_COPILOT"},
+        }
+    )
+    assert response.status_code == 200, response.text
+    assert CredentialAccessor.find_credential("copilot-app").credential_values == _github_app_values()
+    create.assert_awaited_once()
+
+
+def test_update_github_app_validates_merged_values_before_storage(credential_store: _InstallCredentialStore) -> None:
+    stored: Final = CredentialItem(
+        credential_name="copilot-app",
+        credential_values=_github_app_values(),
+        credential_info={"custom_llm_provider": "github_copilot"},
+    )
+    update: Final = AsyncMock()
+    credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=update)
+    response: Final = _patch_credential(
+        "copilot-app",
+        {
+            "credential_info": {},
+            "credential_values": {"github_copilot_app_private_key_ref": "-----BEGIN PRIVATE KEY-----"},
+        },
+    )
+    assert response.status_code == 400
+    update.assert_not_awaited()
+    rotated: Final = _patch_credential(
+        "copilot-app",
+        {
+            "credential_info": {},
+            "credential_values": {"github_copilot_app_private_key_ref": "oidc/file//run/secrets/rotated.pem"},
+        },
+    )
+    assert rotated.status_code == 200, rotated.text
+    update.assert_awaited_once()
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_create_github_app_never_stores_a_blank_app_field(
+    credential_store: _InstallCredentialStore, blank: str
+) -> None:
+    credential_store(create=AsyncMock())
+    response: Final = _create_credential(
+        {
+            "credential_name": "copilot-app",
+            "credential_values": {**_github_app_values(), "github_copilot_app_private_key": blank},
+            "credential_info": {"custom_llm_provider": "github_copilot"},
+        }
+    )
+    assert response.status_code == 200, response.text
+    listed: Final = _list_credentials()
+    assert listed.status_code == 200
+    assert "github_copilot_app_private_key" not in listed.json()["credentials"][0]["credential_values"]
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_non_admin_cannot_create_a_credential_with_a_blank_app_field(
+    credential_store: _InstallCredentialStore, blank: str
+) -> None:
+    create: Final = AsyncMock()
+    credential_store(create=create)
+    response: Final = _post_credential(
+        {
+            "credential_name": "copilot-app",
+            "credential_values": {"github_copilot_app_private_key": blank},
+            "credential_info": {"custom_llm_provider": "github_copilot"},
+        },
+        auth=_as_non_admin,
+    )
+    assert response.status_code == 403, response.text
+    create.assert_not_awaited()
+
+
+@pytest.fixture
+def app_pem() -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    return (
+        rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        .private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        .decode()
+    )
+
+
+def test_uploaded_app_key_is_encrypted_at_rest_and_masked_on_read(
+    credential_store: _InstallCredentialStore, app_pem: str
+) -> None:
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+    create: Final = AsyncMock()
+    credential_store(create=create)
+    values: Final = {key: value for key, value in _github_app_values().items() if not key.endswith("_ref")}
+    response: Final = _create_credential(
+        {
+            "credential_name": "copilot-upload",
+            "credential_values": {**values, "github_copilot_app_private_key": app_pem},
+            "credential_info": {"custom_llm_provider": "github_copilot"},
+        }
+    )
+    assert response.status_code == 200, response.text
+    encrypted: Final = json.loads(create.call_args.kwargs["data"]["credential_values"])[
+        "github_copilot_app_private_key"
+    ]
+    assert app_pem not in encrypted
+    assert decrypt_value_helper(encrypted, "github_copilot_app_private_key") == app_pem
+    listed: Final = _list_credentials()
+    assert listed.status_code == 200
+    assert app_pem not in listed.text
+    assert app_pem.splitlines()[1] not in listed.text
+    assert "****" in listed.json()["credentials"][0]["credential_values"]["github_copilot_app_private_key"]
+
+
+def test_uploaded_app_key_replaces_reference_with_explicit_deletion(
+    credential_store: _InstallCredentialStore, app_pem: str
+) -> None:
+    stored: Final = _encrypted_row(
+        CredentialItem(
+            credential_name="copilot-app",
+            credential_values=_github_app_values(),
+            credential_info={"custom_llm_provider": "github_copilot"},
+        )
+    )
+    update: Final = AsyncMock()
+    credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=update)
+    response: Final = _patch_credential(
+        "copilot-app",
+        {
+            "credential_info": {"custom_llm_provider": "github_copilot"},
+            "credential_values": {"github_copilot_app_private_key": app_pem},
+            "credential_values_to_delete": ["github_copilot_app_private_key_ref"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert _written_values(update) == {
+        "github_copilot_auth_type": "github_app",
+        "github_copilot_app_id": "test-client",
+        "github_copilot_app_installation_id": "123",
+        "github_copilot_app_private_key": app_pem,
+    }
+    assert app_pem not in update.await_args.kwargs["data"]["credential_values"]
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_update_github_app_treats_a_blank_app_field_as_a_deletion(
+    credential_store: _InstallCredentialStore, app_pem: str, blank: str
+) -> None:
+    uploaded: Final = {key: value for key, value in _github_app_values().items() if not key.endswith("_ref")}
+    stored: Final = _encrypted_row(
+        CredentialItem(
+            credential_name="copilot-app",
+            credential_values={**uploaded, "github_copilot_app_private_key": app_pem},
+            credential_info={"custom_llm_provider": "github_copilot"},
+        )
+    )
+    update: Final = AsyncMock()
+    credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=update)
+    response: Final = _patch_credential(
+        "copilot-app",
+        {
+            "credential_info": {"custom_llm_provider": "github_copilot"},
+            "credential_values": {
+                "github_copilot_app_private_key_ref": _github_app_values()["github_copilot_app_private_key_ref"],
+                "github_copilot_app_private_key": blank,
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert _written_values(update) == _github_app_values()
+
+
+def test_update_github_app_keeps_a_stored_key_sent_as_null(
+    credential_store: _InstallCredentialStore, app_pem: str
+) -> None:
+    uploaded: Final = {key: value for key, value in _github_app_values().items() if not key.endswith("_ref")}
+    stored_values: Final = {**uploaded, "github_copilot_app_private_key": app_pem}
+    stored: Final = _encrypted_row(
+        CredentialItem(
+            credential_name="copilot-app",
+            credential_values=stored_values,
+            credential_info={"custom_llm_provider": "github_copilot"},
+        )
+    )
+    update: Final = AsyncMock()
+    credential_store(find_by_name=AsyncMock(return_value=stored), update_by_name=update)
+    response: Final = _patch_credential(
+        "copilot-app",
+        {
+            "credential_info": {"custom_llm_provider": "github_copilot"},
+            "credential_values": {"github_copilot_app_private_key": None},
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert _written_values(update) == stored_values
+
+
+@pytest.mark.parametrize("pem", ["not-a-private-key", "x" * 16385, "-----BEGIN PRIVATE KEY----- secret-invalid"])
+def test_invalid_uploaded_app_key_is_rejected_without_echoing_it(
+    credential_store: _InstallCredentialStore, pem: str
+) -> None:
+    create: Final = AsyncMock()
+    credential_store(create=create)
+    values: Final = {key: value for key, value in _github_app_values().items() if not key.endswith("_ref")}
+    response: Final = _create_credential(
+        {
+            "credential_name": "copilot-upload",
+            "credential_values": {**values, "github_copilot_app_private_key": pem},
+            "credential_info": {"custom_llm_provider": "github_copilot"},
+        }
+    )
+    assert response.status_code == 400
+    assert pem not in response.text
+    create.assert_not_awaited()
+
+
+_PROVIDER_KEY_ENV: Final = "CREDENTIAL_ENDPOINT_REFERENCE_KEY"
+_PROVIDER_KEY_REFERENCE: Final = f"os.environ/{_PROVIDER_KEY_ENV}"
+
+
+def _masked(values: dict[str, object]) -> dict[str, object]:
+    return get_masked_values(values, unmasked_length=4, number_of_asterisks=4)
+
+
+def test_a_credential_saved_with_a_reference_serves_the_secret_and_reads_back_the_reference(
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROVIDER_KEY_ENV, "secret-read-through-the-reference")
+    credential_store(create=AsyncMock(return_value=None))
+
+    created = _post_credential(
+        {
+            "credential_name": "vault-cred",
+            "credential_values": {"api_key": _PROVIDER_KEY_REFERENCE},
+            "credential_info": {},
+        }
+    )
+    listed = _list_credentials()
+    by_name = _call_as("GET", "/credentials/by_name/vault-cred")
+
+    assert (created.status_code, CredentialAccessor.get_credential_values("vault-cred")) == (
+        200,
+        {"api_key": "secret-read-through-the-reference"},
+    )
+    assert [credential["credential_values"] for credential in listed.json()["credentials"]] == [
+        _masked({"api_key": _PROVIDER_KEY_REFERENCE})
+    ]
+    assert by_name.json()["credential_values"] == _masked({"api_key": _PROVIDER_KEY_REFERENCE})
+
+
+def test_editing_a_credential_that_holds_a_reference_keeps_the_reference_and_serves_the_secret(
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_PROVIDER_KEY_ENV, "secret-read-through-the-reference")
+    served = CredentialItem(
+        credential_name="vault-cred", credential_values={"api_key": _PROVIDER_KEY_REFERENCE}, credential_info={}
+    )
+    loaded_before = ResolvedCredentialItem(
+        credential_name="vault-cred",
+        credential_values={"api_key": "secret-read-through-the-reference"},
+        credential_info={},
+        references={"api_key": _PROVIDER_KEY_REFERENCE},
+    )
+    update_by_name = _serve_credential(credential_store, served, in_memory=(loaded_before,))
+
+    response = _patch_credential(
+        "vault-cred", {"credential_values": {"api_base": "https://provider.example"}, "credential_info": {}}
+    )
+
+    loaded = CredentialAccessor.find_credential("vault-cred")
+    assert response.status_code == 200, response.text
+    assert loaded is not None
+    assert (_written_values(update_by_name), loaded.credential_values, loaded.written_values) == (
+        {"api_key": _PROVIDER_KEY_REFERENCE, "api_base": "https://provider.example"},
+        {"api_key": "secret-read-through-the-reference", "api_base": "https://provider.example"},
+        {"api_key": _PROVIDER_KEY_REFERENCE, "api_base": "https://provider.example"},
+    )
+
+
+@pytest.mark.parametrize("auth, expected_status", [(_as_admin, 200), (_as_non_admin, 403)])
+@pytest.mark.parametrize("write", ["create", "update"])
+def test_only_a_proxy_admin_can_add_a_reference_to_a_credential(
+    credential_store: _InstallCredentialStore,
+    auth: Callable[[], UserAPIKeyAuth],
+    expected_status: int,
+    write: str,
+) -> None:
+    served = CredentialItem(
+        credential_name="plain-cred", credential_values={"api_key": "<API_KEY>"}, credential_info={}
+    )
+    update_by_name = AsyncMock(return_value=None)
+    create = AsyncMock(return_value=None)
+    credential_store(
+        find_by_name=AsyncMock(side_effect=lambda name: _encrypted_row(served) if name == "plain-cred" else None),
+        update_by_name=update_by_name,
+        create=create,
+    )
+    body = {"credential_values": {"api_key": _PROVIDER_KEY_REFERENCE}, "credential_info": {}}
+
+    response = (
+        _post_credential({**body, "credential_name": "new-cred"}, auth=auth)
+        if write == "create"
+        else _patch_credential("plain-cred", body, auth=auth)
+    )
+
+    assert response.status_code == expected_status, response.text
+    assert (update_by_name.await_count + create.await_count) == (expected_status == 200)
+
+
+@pytest.mark.parametrize("auth, expected_status", [(_as_admin, 200), (_as_non_admin, 403)])
+@pytest.mark.parametrize(
+    "edited_values",
+    [{"api_base": "https://provider.example"}, {"api_key": None, "api_base": "https://provider.example"}],
+    ids=["new-api-base", "null-api-key-and-new-api-base"],
+)
+def test_only_a_proxy_admin_can_edit_a_credential_that_holds_a_reference(
+    credential_store: _InstallCredentialStore,
+    auth: Callable[[], UserAPIKeyAuth],
+    expected_status: int,
+    edited_values: dict[str, str | None],
+) -> None:
+    served = CredentialItem(
+        credential_name="vault-cred", credential_values={"api_key": _PROVIDER_KEY_REFERENCE}, credential_info={}
+    )
+    update_by_name = _serve_credential(credential_store, served)
+
+    response = _patch_credential(
+        "vault-cred",
+        {"credential_values": edited_values, "credential_info": {}},
+        auth=auth,
+    )
+
+    assert (response.status_code, update_by_name.await_count) == (expected_status, int(expected_status == 200))
+
+
+def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.credential_endpoints.endpoints import get_credential_by_model
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            ResolvedCredentialItem(
+                credential_name="vault-cred",
+                credential_values={"api_key": "secret-read-through-the-reference"},
+                credential_info={},
+                references={"api_key": _PROVIDER_KEY_REFERENCE},
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt",
+                    "litellm_params": {"model": "openai/gpt-4o-mini", "litellm_credential_name": "vault-cred"},
+                    "model_info": {"id": "dep-1"},
+                }
+            ]
+        ),
+    )
+
+    credential: Final = asyncio.run(
+        get_credential_by_model(
+            MagicMock(), MagicMock(), "dep-1", UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+    )
+
+    assert credential.credential_values["api_key"] == _masked({"api_key": _PROVIDER_KEY_REFERENCE})["api_key"]
