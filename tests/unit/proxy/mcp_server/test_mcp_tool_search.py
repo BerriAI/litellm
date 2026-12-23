@@ -2384,3 +2384,21 @@ class TestProxySearchModes:
         text: Final = result.content[0].text
         got: Final = text[: len(str(expected[1]))] if result.is_error else [hit["name"] for hit in json.loads(text)]
         assert (result.is_error, got) == expected
+
+
+@pytest.mark.asyncio
+async def test_proxy_search_hits_carry_the_input_schema_so_the_agent_can_call_without_another_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "mcp_tool_search", None)
+    with patch(  # test-quality-ok: the authorized catalog is the seam every virtual tool shares; the ranking under test stays real
+        "litellm.proxy.mcp_server.operations._list_mcp_tools", new_callable=AsyncMock, side_effect=_catalog_for
+    ):
+        result: Final = await _proxy_search(_caller(), "foreign")
+
+    hits: Final = json.loads(result.content[0].text)
+    assert (result.is_error, [(hit["name"], hit["inputSchema"]) for hit in hits]) == (
+        False,
+        [(FX_TOOL.name, FX_TOOL.input_schema)],
+    )
+    assert "inputSchema" in get_mcp_proxy_tool_definitions()[0]["description"]

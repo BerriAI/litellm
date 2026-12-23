@@ -342,11 +342,12 @@ def mcp_proxy_tool_id(tool: Tool) -> str:
     return hashlib.sha256(f"{identity['server_id']}\0{identity['tool_name']}".encode()).hexdigest()[:32]
 
 
-def _proxy_search_result(hit: MCPToolSearchHit) -> MCPProxySearchResult:
-    base: Final[MCPProxySearchResult] = {
+def _proxy_search_result(hit: MCPToolSearchHit) -> MCPProxySchemaResult:
+    base: Final[MCPProxySchemaResult] = {
         "tool_id": mcp_proxy_tool_id(hit.tool),
         "name": hit.tool.name,
         "description": hit.tool.description or "",
+        "inputSchema": hit.tool.input_schema,
     }
     return {**base, "score": hit.score} if hit.score is not None else base
 
@@ -691,7 +692,10 @@ _SKILL_SEARCH_DEFINITION: Final[VirtualToolDefinition] = {
 
 _MCP_PROXY_SEARCH_DEFINITION: Final[VirtualToolDefinition] = {
     "name": MCP_PROXY_SEARCH_TOOL_NAME,
-    "description": "Search accessible MCP tools by describing what you need. Returns opaque tool IDs.",
+    "description": (
+        "Search accessible MCP tools by describing what you need. Each result has an opaque tool ID and the tool's "
+        "inputSchema, so you can pass it straight to call_tool."
+    ),
     "inputSchema": {
         "type": "object",
         "properties": {"query": {"type": "string", "description": "What the tool should do."}},
@@ -704,7 +708,8 @@ _MCP_PROXY_REGEX_SEARCH_DEFINITION: Final[VirtualToolDefinition] = {
     "description": (
         "Search accessible MCP tools with a regular expression, matched case-insensitively against each tool's "
         "name and description. The query is a pattern, not a sentence, so join words with .* or alternation. "
-        "Returns opaque tool IDs, name matches first, and an empty list when nothing matches."
+        "Returns opaque tool IDs with each tool's inputSchema, name matches first, and an empty list when nothing "
+        "matches."
     ),
     "inputSchema": {
         "type": "object",
@@ -723,7 +728,7 @@ _MCP_PROXY_REGEX_SEARCH_DEFINITION: Final[VirtualToolDefinition] = {
 
 _MCP_PROXY_SCHEMA_DEFINITION: Final[VirtualToolDefinition] = {
     "name": MCP_PROXY_SCHEMA_TOOL_NAME,
-    "description": "Return the complete schema for an accessible MCP tool ID.",
+    "description": "Return the complete schema for an accessible MCP tool ID, including any outputSchema.",
     "inputSchema": {
         "type": "object",
         "properties": {"tool_id": {"type": "string", "description": "Opaque ID from search_tools."}},
