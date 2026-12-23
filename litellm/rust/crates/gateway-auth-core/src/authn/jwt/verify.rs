@@ -3070,6 +3070,7 @@ z3POqharHd7mXhrNdEhmcRexhPXJqAeTnpACXtV2PeBXXVfQqzK+ApDygw81M7yf
         assert_eq!(result, Err(VerifyDenial::Invalid(expected).into()));
     }
 
+    #[rstest]
     #[tokio::test]
     async fn aws_sts_wildcard_rejects_disallowed_issuer_without_fetching_discovery() {
         let settings = aws_sts_settings();

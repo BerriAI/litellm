@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(loaded.is_ok(), ok, "result: {loaded:?}");
     }
 
-    #[test]
+    #[rstest]
     fn exact_issuer_takes_precedence_over_aws_sts_wildcard() {
         let settings: JwtAuthSettings = serde_json::from_value(json!({
             "issuers": [
