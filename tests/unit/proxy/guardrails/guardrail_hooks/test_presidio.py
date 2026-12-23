@@ -7902,7 +7902,6 @@ async def test_apply_to_output_ends_a_responses_stream_cut_short_mid_tool_call_b
         await anext(released)
 
 
-_EMAIL_PATTERN: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
 @pytest.mark.asyncio
@@ -9027,6 +9026,57 @@ async def test_reversible_presidio_restores_finished_responses_tool_item_without
         delta: Final = sent[0]
         assert isinstance(delta, FunctionCallArgumentsDeltaEvent)
         assert json.loads(delta.delta) == {"name": original}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("presidio_is_down", (False, True), ids=("provider-disconnects", "presidio-down"))
+@pytest.mark.parametrize(
+    ("scope", "reversible"), ((None, True), ("both", True), ("output", False)), ids=("default", "both", "output-only")
+)
+async def test_chat_stream_that_output_masking_cannot_check_fails_without_releasing_the_raw_text(
+    monkeypatch: pytest.MonkeyPatch, scope: Literal["output", "both"] | None, reversible: bool, presidio_is_down: bool
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    delivered: Final[list[ModelResponseStream]] = []
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_text_chunk(f"Write to {_EMAIL} ", finish_reason="stop" if presidio_is_down else None)
+        if not presidio_is_down:
+            raise ConnectionError("upstream disconnected")
+
+    async def read_stream() -> None:
+        async for chunk in ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+            response=upstream(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key", request_route="/v1/chat/completions"),
+            request_data={"metadata": {"pii_tokens": {"<EMAIL_ADDRESS_1>": _REVERSIBLE_EMAIL}}},
+        ):
+            delivered.append(chunk)
+
+    async with TestServer(_regex_presidio_app(PiiEntityType.EMAIL_ADDRESS, _EMAIL_PATTERN)) as server:
+        base_url: Final = "http://127.0.0.1:9" if presidio_is_down else str(server.make_url("/"))
+        callbacks: Final = initialize_presidio(
+            LitellmParams(
+                guardrail="presidio",
+                mode=["pre_call", "post_call"],
+                default_on=True,
+                output_parse_pii=reversible,
+                presidio_filter_scope=scope,
+                presidio_analyzer_api_base=base_url,
+                presidio_anonymizer_api_base=base_url,
+                pii_entities_config={PiiEntityType.EMAIL_ADDRESS: PiiAction.MASK},
+            ),
+            {"guardrail_name": "presidio-broken-stream"},
+        )
+        try:
+            failure: Final = "Presidio PII analysis failed" if presidio_is_down else "upstream disconnected"
+            with pytest.raises(Exception, match=failure):
+                await read_stream()
+        finally:
+            for callback in callbacks:
+                if isinstance(callback, OPTIONAL_PresidioPIIMasking):
+                    await callback._close_http_session()
+
+    assert _EMAIL not in "".join(chunk.model_dump_json() for chunk in delivered)
 
 
 @pytest.mark.asyncio

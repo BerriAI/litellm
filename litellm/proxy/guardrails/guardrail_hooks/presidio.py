@@ -2167,11 +2167,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 yield masked_chunk
 
         except Exception as e:
-            if not all_chunks or isinstance(e, BlockedPiiEntityError):
-                raise
-            verbose_proxy_logger.error("Error masking streaming PII output: %s", e)
-            for chunk in all_chunks:
-                yield chunk
+            if all_chunks and not isinstance(e, BlockedPiiEntityError):
+                verbose_proxy_logger.error("Error masking streaming PII output: %s", e)
+            raise
 
     def _whole_stream_masking(
         self,
