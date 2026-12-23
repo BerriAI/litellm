@@ -1637,6 +1637,7 @@ async def test_execute_tool_calls_marks_a_result_the_mcp_server_flagged_as_an_er
             return_value=CallToolResult(content=[TextContent(type="text", text="disk full")], is_error=is_error)
         ),
         guardrails_for_tool_call=MagicMock(return_value=()),
+        server_for_tool_call=MagicMock(return_value=None),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
