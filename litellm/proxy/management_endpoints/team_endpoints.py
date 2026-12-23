@@ -1420,6 +1420,7 @@ async def _check_org_team_limits(
                             model=m,
                             llm_router=llm_router,
                             models=org_table.models,
+                            team_id=data.team_id,
                         )
                     except re.error:
                         is_allowed = False

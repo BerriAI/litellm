@@ -20763,9 +20763,8 @@ async def test_org_throughput_check_counts_the_updated_team_once(
         await _check_org_team_limits(org_table=org_table, data=request_data, prisma_client=prisma_client)
 
 
-@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True)])
-def test_moving_a_team_into_an_org_reads_only_that_teams_deployments(team_id: str, allowed: bool) -> None:
-    router: Final = litellm.Router(
+def _two_teams_sharing_a_model_name() -> litellm.Router:
+    return litellm.Router(
         model_list=[
             {
                 "model_name": "dup-name",
@@ -20775,6 +20774,11 @@ def test_moving_a_team_into_an_org_reads_only_that_teams_deployments(team_id: st
             for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
         ]
     )
+
+
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True)])
+def test_moving_a_team_into_an_org_reads_only_that_teams_deployments(team_id: str, allowed: bool) -> None:
+    router: Final = _two_teams_sharing_a_model_name()
     team: Final = LiteLLM_TeamTable(team_id=team_id, models=["dup-name"])
     organization: Final = LiteLLM_OrganizationTableWithMembers(
         organization_id="org-my-tag",
@@ -20795,3 +20799,28 @@ def test_moving_a_team_into_an_org_reads_only_that_teams_deployments(team_id: st
     with pytest.raises(ProxyException) as denied:
         move()
     assert denied.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_type", [NewTeamRequest, UpdateTeamRequest])
+@pytest.mark.parametrize(("team_id", "allowed"), [("team-x", False), ("team-y", True), ("team-new", False)])
+async def test_org_team_model_limit_reads_only_that_teams_deployments(
+    request_type: type[NewTeamRequest] | type[UpdateTeamRequest], team_id: str, allowed: bool
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import _check_org_team_limits
+
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-my-tag", budget_id="org-budget", models=["my-tag"], created_by="admin", updated_by="admin"
+    )
+    check: Final = _check_org_team_limits(
+        org_table=org_table,
+        data=request_type(team_id=team_id, organization_id=org_table.organization_id, models=["dup-name"]),
+        prisma_client=MagicMock(),
+        llm_router=_two_teams_sharing_a_model_name(),
+    )
+    if allowed:
+        await check
+        return
+    with pytest.raises(HTTPException) as denied:
+        await check
+    assert denied.value.status_code == 400
