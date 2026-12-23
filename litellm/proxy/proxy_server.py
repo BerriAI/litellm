@@ -28,6 +28,7 @@ from collections.abc import (
     Coroutine,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -13588,8 +13589,11 @@ class ProxyStartupEvent:
                 default_days=lambda: configured_key_expiry_alert_days(current_general_settings()),
                 pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
             )
-        except Exception:  # noqa: BLE001  # a setup failure must not stop later background jobs registering
-            verbose_proxy_logger.exception("Failed to set up key expiry alert job")
+        except Exception as e:  # noqa: BLE001  # a setup failure must not stop later background jobs registering
+            if isinstance(e, ModuleNotFoundError) and e.name == "litellm_enterprise":
+                verbose_proxy_logger.debug("Enterprise package not installed, skipping key expiry alerts")
+            else:
+                verbose_proxy_logger.exception("Failed to set up key expiry alert job")
             return None
 
     @classmethod
@@ -18269,6 +18273,14 @@ async def non_admin_all_models(
     return unique_models
 
 
+def _ids_and_owning_teams(deployments: Iterable[DeploymentTypedDict]) -> Iterator[tuple[str, str | None]]:
+    for deployment in deployments:
+        model_id: object = deployment.get("model_info", {}).get("id")
+        owning_team: object = deployment.get("model_info", {}).get("team_id")
+        if isinstance(model_id, str):
+            yield model_id, owning_team if isinstance(owning_team, str) else None
+
+
 def _add_team_models_to_all_models(
     team_db_objects_typed: list[LiteLLM_TeamTable],
     llm_router: Router,
@@ -18279,32 +18291,29 @@ def _add_team_models_to_all_models(
     team_models: Final[dict[str, set[str]]] = {}
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names()
+    deployed_model_names: Final = frozenset(proxy_model_list)
     model_access_groups: Final = registry.access_groups()
+    any_team_reaches_every_model: Final = any(
+        not team.models or SpecialModelNames.all_proxy_models.value in team.models for team in team_db_objects_typed
+    )
+    deployment_ids_and_owning_teams: Final = tuple(
+        _ids_and_owning_teams((registry.deployments() or ()) if any_team_reaches_every_model else ())
+    )
 
     for team_object in team_db_objects_typed:
         if (
             not team_object.models  # None or empty list = all model access
             or SpecialModelNames.all_proxy_models.value in team_object.models
         ):
-            model_list = registry.deployments()
-            if model_list is not None:
-                for model in model_list:
-                    model_id = model.get("model_info", {}).get("id", None)
-                    if model_id is None:
-                        continue
-                    # if team model id set, check if team id in user_teams
-                    team_model_id = model.get("model_info", {}).get("team_id", None)
-                    can_add_model = False
-                    if team_model_id is None or team_model_id in team_object.team_id:
-                        can_add_model = True
-
-                    if can_add_model:
-                        team_models.setdefault(model_id, set()).add(team_object.team_id)
+            for model_id, team_model_id in deployment_ids_and_owning_teams:
+                if team_model_id is None or team_model_id in team_object.team_id:
+                    team_models.setdefault(model_id, set()).add(team_object.team_id)
         else:
             resolved_model_names = get_team_models(
                 team_models=team_object.models,
                 proxy_model_list=proxy_model_list,
                 model_access_groups=model_access_groups,
+                deployed_model_names=deployed_model_names,
             )
             for model_name in resolved_model_names:
                 _models = registry.deployments(model_name=model_name, team_id=team_object.team_id)
