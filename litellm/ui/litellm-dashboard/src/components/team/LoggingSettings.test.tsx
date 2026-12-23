@@ -270,7 +270,27 @@ describe("LoggingSettings", () => {
     ]);
   });
 
-  it("hides the Arize OTLP protocol picker on a failure-only Arize callback", () => {
+  it("records the Arize project name typed on a success Arize callback", () => {
+    const mockOnChange = vi.fn();
+    const initialValue = [
+      {
+        callback_name: "arize",
+        callback_type: "success",
+        callback_vars: { arize_space_id: "s" },
+      },
+    ];
+
+    renderWithProviders(<LoggingSettings value={initialValue} onChange={mockOnChange} />);
+
+    fireEvent.change(screen.getByPlaceholderText("os.environ/ARIZE_PROJECT_NAME"), {
+      target: { value: "checkout-service" },
+    });
+
+    const lastCall = mockOnChange.mock.calls[mockOnChange.mock.calls.length - 1];
+    expect(lastCall[0][0].callback_vars).toEqual({ arize_space_id: "s", arize_project_name: "checkout-service" });
+  });
+
+  it("hides the Arize OTLP protocol picker and project name on a failure-only Arize callback", () => {
     const mockOnChange = vi.fn();
     const initialValue = [
       {
@@ -283,18 +303,19 @@ describe("LoggingSettings", () => {
     renderWithProviders(<LoggingSettings value={initialValue} onChange={mockOnChange} />);
 
     expect(screen.queryByRole("combobox", { name: "arize otlp protocol" })).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("os.environ/ARIZE_PROJECT_NAME")).not.toBeInTheDocument();
     expect(screen.getByPlaceholderText("os.environ/ARIZE_API_KEY")).toBeInTheDocument();
     expect(screen.getByPlaceholderText("os.environ/ARIZE_SPACE_ID")).toBeInTheDocument();
   });
 
-  it("drops the Arize OTLP protocol from callback_vars when the event type switches to failure", async () => {
+  it("drops the Arize OTLP protocol and project name from callback_vars when the event type switches to failure", async () => {
     const user = userEvent.setup({ delay: null });
     const mockOnChange = vi.fn();
     const initialValue = [
       {
         callback_name: "arize",
         callback_type: "success",
-        callback_vars: { arize_space_id: "s", arize_otlp_protocol: "http/protobuf" },
+        callback_vars: { arize_space_id: "s", arize_project_name: "p", arize_otlp_protocol: "http/protobuf" },
       },
     ];
 

@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import REASONING_PARAMS, 
 from litellm.litellm_core_utils.token_counter import token_counter, usage_tokenizer_model
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, RelayOnlyBodyLLMException
 from litellm.llms.custom_httpx.accept_encoding import ACCEPT_ENCODING_HEADER
+from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.llms.custom_httpx.http_handler import (
     _DEFAULT_TTL_FOR_HTTPX_CLIENTS,
@@ -48,6 +49,8 @@ from litellm.llms.custom_httpx.http_handler import (
     http2_enabled,
     normalize_keepalive_timeout,
 )
+from litellm.llms.openai_like.common_utils import accepts_openai_key
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.custom_http import VerifyTypes
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
 
@@ -347,6 +350,7 @@ class OpenAIHTTPClient(httpx.Client):
             limits=_OPENAI_HTTPX_CONNECTION_LIMITS,
             follow_redirects=True,
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     def __del__(self) -> None:
@@ -755,6 +759,7 @@ class BaseOpenAILLM:
             follow_redirects=True,
             http2=use_http2,
             headers=ACCEPT_ENCODING_HEADER,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     @classmethod
@@ -768,21 +773,40 @@ class OpenAICredentials(NamedTuple):
     organization: str | None
 
 
-def get_openai_credentials(
-    api_base: str | None = None,
-    api_key: str | None = None,
-    organization: str | None = None,
-) -> OpenAICredentials:
-    """Resolve OpenAI credentials from params, litellm globals, and env vars."""
-    resolved_api_base: Final = (
+def resolve_openai_compatible_api_base(api_base: str | None) -> str:
+    return (
         api_base
         or litellm.api_base
         or os.getenv("OPENAI_BASE_URL")
         or os.getenv("OPENAI_API_BASE")
         or "https://api.openai.com/v1"
     )
+
+
+def resolve_openai_compatible_api_key(
+    api_key: str | None,
+    custom_llm_provider: str | None,
+    api_base: str | None = None,
+    read_openai_key: Callable[[str], str | None] = os.getenv,
+) -> str | None:
+    own_api_key: Final = api_key or litellm.api_key
+    if custom_llm_provider == "hosted_vllm" and (api_base or litellm.api_base):
+        return own_api_key or get_secret_str("HOSTED_VLLM_API_KEY") or "fake-api-key"
+    if accepts_openai_key(custom_llm_provider) or custom_llm_provider == "hosted_vllm":
+        return own_api_key or litellm.openai_key or read_openai_key("OPENAI_API_KEY")
+    return own_api_key
+
+
+def get_openai_credentials(
+    api_base: str | None = None,
+    api_key: str | None = None,
+    organization: str | None = None,
+    custom_llm_provider: str | None = None,
+) -> OpenAICredentials:
+    """Resolve OpenAI credentials from params, litellm globals, and env vars."""
+    resolved_api_base: Final = resolve_openai_compatible_api_base(api_base)
     resolved_organization = organization or litellm.organization or os.getenv("OPENAI_ORGANIZATION", None) or None
-    resolved_api_key: Final = api_key or litellm.api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
+    resolved_api_key: Final = resolve_openai_compatible_api_key(api_key, custom_llm_provider, api_base)
     return OpenAICredentials(
         api_base=resolved_api_base,
         api_key=resolved_api_key,

@@ -37,10 +37,13 @@ from litellm.integrations.otel.model.semconv import (
     Error,
     GenAI,
     Metric,
+    MetricBuckets,
     resolve_operation,
     resolve_provider,
 )
 from litellm.integrations.otel.model.utils import to_seconds
+from litellm.integrations.otel.plumbing.histograms import create_histogram
+from litellm.litellm_core_utils.batch_utils import defers_batch_cost
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -75,35 +78,47 @@ class GenAIMetrics:
 
 def create_genai_metrics(meter: Meter) -> GenAIMetrics:
     return GenAIMetrics(
-        operation_duration=meter.create_histogram(
+        operation_duration=create_histogram(
+            meter,
             name=Metric.OPERATION_DURATION,
             unit="s",
             description="GenAI operation duration",
+            boundaries=MetricBuckets.OPERATION_DURATION,
         ),
-        token_usage=meter.create_histogram(
+        token_usage=create_histogram(
+            meter,
             name=Metric.TOKEN_USAGE,
             unit="{token}",
             description="GenAI token usage",
+            boundaries=MetricBuckets.TOKEN_USAGE,
         ),
-        token_cost=meter.create_histogram(
+        token_cost=create_histogram(
+            meter,
             name=Metric.TOKEN_COST,
             unit="USD",
             description="GenAI request cost",
+            boundaries=MetricBuckets.TOKEN_COST,
         ),
-        time_to_first_token=meter.create_histogram(
+        time_to_first_token=create_histogram(
+            meter,
             name=Metric.TIME_TO_FIRST_TOKEN,
             unit="s",
             description="Time to first token for streaming requests",
+            boundaries=MetricBuckets.TIME_TO_FIRST_TOKEN,
         ),
-        time_per_output_token=meter.create_histogram(
+        time_per_output_token=create_histogram(
+            meter,
             name=Metric.TIME_PER_OUTPUT_TOKEN,
             unit="s",
             description="Average time per output token (generation time / completion tokens)",
+            boundaries=MetricBuckets.TIME_PER_OUTPUT_TOKEN,
         ),
-        response_duration=meter.create_histogram(
+        response_duration=create_histogram(
+            meter,
             name=Metric.RESPONSE_DURATION,
             unit="s",
             description="Total LLM API generation time (excludes LiteLLM overhead)",
+            boundaries=MetricBuckets.RESPONSE_DURATION,
         ),
     )
 
@@ -192,6 +207,7 @@ class _MetricKwargs(TypedDict, total=False):
     call_type: ReadOnly[str | None]
     litellm_params: ReadOnly[Mapping[str, object] | None]
     response_cost: ReadOnly[float | None]
+    response_price_is_known: ReadOnly[bool]
     completion_start_time: ReadOnly[datetime | float | str | None]
     api_call_start_time: ReadOnly[datetime | float | str | None]
     end_time: ReadOnly[datetime | float | str | None]
@@ -291,7 +307,12 @@ class GenAIMetricRecorder:
             self._record_token_usage(response_obj, common_attrs)
 
         cost: Final = kwargs.get("response_cost")
-        if cost:
+        cost_is_not_this_calls: Final = (
+            usage_is_replayed
+            or defers_batch_cost(kwargs, response_obj)
+            or kwargs.get("response_price_is_known") is False
+        )
+        if cost is not None and not cost_is_not_this_calls:
             self._metrics.token_cost.record(cost, attributes=common_attrs)
 
         self._record_time_to_first_token(kwargs, common_attrs)
