@@ -24,6 +24,34 @@ interface ContentFilterSnapshot {
   competitorIntentConfig?: any;
 }
 
+const TOP_LEVEL_FIRST: ReadonlySet<string> = new Set([
+  "zscaler_ai_guard",
+  "azure/text_moderations",
+  "deepkeep",
+  "collieai",
+  "conduct",
+  "pangea",
+  "pillar.on_flagged_action",
+  "generic_guardrail_api.additional_provider_specific_params",
+  "generic_guardrail_api.unreachable_fallback",
+  "generic_guardrail_api.fail_on_error",
+  "generic_guardrail_api.num_retries",
+  "generic_guardrail_api.forward_messages_as_sent",
+]);
+
+const effectiveOptionalParams = (storedParams: Record<string, unknown>): Record<string, unknown> => {
+  const guardrail = asText(storedParams.guardrail);
+  return Object.fromEntries(
+    Object.entries(storedParams.optional_params ?? {}).map(([name, nested]) => {
+      const topLevel = storedParams[name];
+      const topLevelFirst = TOP_LEVEL_FIRST.has(guardrail) || TOP_LEVEL_FIRST.has(`${guardrail}.${name}`);
+      return [name, (topLevelFirst ? topLevel ?? nested : nested ?? topLevel) ?? null];
+    }),
+  );
+};
+
+const blankToNull = (value: unknown): unknown => (value === undefined || value === "" ? null : value);
+
 export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValues => {
   const storedParams = guardrailData.litellm_params;
   const values: GuardrailFormValues = {
@@ -37,7 +65,7 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
     guardrail_info: guardrailData.guardrail_info ? JSON.stringify(guardrailData.guardrail_info, null, 2) : "",
   };
   if (storedParams?.optional_params) {
-    values.optional_params = storedParams.optional_params;
+    values.optional_params = effectiveOptionalParams(storedParams);
   }
   return values;
 };
@@ -192,6 +220,9 @@ export const buildGuardrailUpdatePayload = ({
       });
     }
 
+    const nestedParams = new Map<string, unknown>(Object.entries(guardrailData.litellm_params?.optional_params ?? {}));
+    let nestedChanged = false;
+
     allowedParams.forEach((paramName) => {
       if (paramName === "patterns" || paramName === "blocked_words" || paramName === "categories") {
         return;
@@ -212,7 +243,24 @@ export const buildGuardrailUpdatePayload = ({
           updateData.litellm_params[paramName] = null;
         }
       }
+
+      const nextValue = blankToNull(paramValue);
+      if (
+        nestedParams.has(paramName) &&
+        JSON.stringify(nextValue) !== JSON.stringify(blankToNull(nestedParams.get(paramName)))
+      ) {
+        nestedChanged = true;
+        if (nextValue === null) {
+          nestedParams.delete(paramName);
+        } else {
+          nestedParams.set(paramName, nextValue);
+        }
+      }
     });
+
+    if (nestedChanged) {
+      updateData.litellm_params.optional_params = Object.fromEntries(nestedParams);
+    }
   }
 
   if (Object.keys(updateData.litellm_params).length === 0) {

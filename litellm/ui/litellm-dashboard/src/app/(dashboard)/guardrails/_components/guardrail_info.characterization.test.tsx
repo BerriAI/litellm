@@ -3,6 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import GuardrailInfoView from "./guardrail_info";
+import { populateGuardrailProviderMap } from "./guardrail_info_helpers";
 import { chooseSelectOption } from "@/../tests/test-utils";
 
 vi.mock("@/components/networking", () => ({
@@ -309,6 +310,83 @@ describe("GuardrailInfoView update payload characterization", () => {
 
     await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
     expect(lastPayload()).toEqual({ litellm_params: { severity_threshold: 4 } });
+  });
+
+  describe.each([
+    { type: "zscaler_ai_guard", setting: "streaming_sampling_rate", running: "top-level", topLevel: 7, nested: 2 },
+    { type: "generic_guardrail_api", setting: "num_retries", running: "top-level", topLevel: 7, nested: 2 },
+    {
+      type: "generic_guardrail_api",
+      setting: "streaming_sampling_rate",
+      running: "optional_params",
+      topLevel: 2,
+      nested: 7,
+    },
+    { type: "cisco_ai_defense", setting: "timeout", running: "optional_params", topLevel: 2, nested: 7 },
+  ])("$type with $setting stored at both levels, running the $running value", ({ type, setting, topLevel, nested }) => {
+    const openStoredTwice = async (user: ReturnType<typeof userEvent.setup>) => {
+      const providerParams = {
+        [type]: {
+          ui_friendly_name: type,
+          optional_params: { type: "nested", fields: { [setting]: { description: "Stored twice", type: "number" } } },
+        },
+      };
+      populateGuardrailProviderMap(providerParams);
+      vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue(providerParams);
+      vi.mocked(networking.getGuardrailInfo).mockResolvedValue(
+        guardrail({
+          guardrail: type,
+          [setting]: topLevel,
+          optional_params: { [setting]: nested, untouched: "kept" },
+        }),
+      );
+      renderView();
+      await openEditor(user);
+      return screen.getByPlaceholderText("Stored twice");
+    };
+
+    const storedAfterSave = async () => {
+      await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+      return {
+        [setting]: topLevel,
+        optional_params: { [setting]: nested, untouched: "kept" },
+        ...lastPayload()?.litellm_params,
+      };
+    };
+
+    it("shows the running value and keeps it when another field is saved", async () => {
+      const user = userEvent.setup({ delay: null });
+      expect(await openStoredTwice(user)).toHaveValue(7);
+
+      await user.type(screen.getByLabelText("Guardrail Name"), " renamed");
+      await saveChanges(user);
+
+      expect(await storedAfterSave()).toEqual({
+        [setting]: 7,
+        optional_params: { [setting]: 7, untouched: "kept" },
+      });
+    });
+
+    it.each([2, 5])("saves an edit to %i at both levels", async (edited) => {
+      const user = userEvent.setup({ delay: null });
+      const threshold = await openStoredTwice(user);
+
+      await user.type(threshold, String(edited), { initialSelectionStart: 0, initialSelectionEnd: 1 });
+      await saveChanges(user);
+
+      expect(await storedAfterSave()).toEqual({
+        [setting]: edited,
+        optional_params: { [setting]: edited, untouched: "kept" },
+      });
+    });
+
+    it("clears both levels", async () => {
+      const user = userEvent.setup({ delay: null });
+      await user.clear(await openStoredTwice(user));
+      await saveChanges(user);
+
+      expect(await storedAfterSave()).toEqual({ [setting]: null, optional_params: { untouched: "kept" } });
+    });
   });
 
   it("keeps a dotted nested provider field out of the payload entirely", async () => {
