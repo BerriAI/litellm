@@ -1,11 +1,19 @@
 from collections.abc import Iterable
-from datetime import datetime, timezone
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote
 
 from litellm.accounting.projection import Contribution, project
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES
 from litellm.repositories.accounting_delivery_repository import DeliveryProjection
+
+_DAILY_USAGE_TABLES: Final = frozenset(
+    (
+        *(table.name for table in DAILY_SPEND_TABLES.values()),
+        "LiteLLM_DailyModelUsage",
+        "LiteLLM_DailyGuardrailUsageUnits",
+    )
+)
 
 
 def _destination(contribution: Contribution) -> tuple[str, tuple[tuple[str, str], ...], str]:
@@ -46,39 +54,14 @@ def _sum(contributions: tuple[Contribution, ...]) -> Contribution:
     return Contribution(first.table, first.key, increments, values)
 
 
-def _start(delivery: DeliveryProjection) -> datetime | None:
-    written: Final = delivery.row.get("startTime")
-    if isinstance(written, datetime):
-        return written
-    if not isinstance(written, str):
-        return None
-    try:
-        return datetime.fromisoformat(written.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def _started_before(delivery: DeliveryProjection, instant: datetime) -> bool:
-    started: Final = _start(delivery)
-    if started is None:
-        return False
-    return (started if started.tzinfo else started.replace(tzinfo=timezone.utc)) < instant
-
-
-def _projected(delivery: DeliveryProjection, backlog_before: datetime | None) -> tuple[Contribution, ...]:
-    contributions: Final = project(delivery.row)
-    if backlog_before is None or not _started_before(delivery, backlog_before):
-        return contributions
-    return tuple(item for item in contributions if item.table != "LiteLLM_BudgetWindowSpend")
-
-
 def project_deliveries(
-    deliveries: Iterable[DeliveryProjection], *, backlog_before: datetime | None = None
+    deliveries: Iterable[DeliveryProjection], *, daily_usage_only: bool = False
 ) -> tuple[Contribution, ...]:
-    """A request that started before `backlog_before` adds to no budget window, since the window it was sent in has
-    usually ended and charging it now would count old spend against the current one."""
+    """`daily_usage_only` keeps what reports read and drops every spend total and budget window a budget is checked
+    against, for a backlog whose requests ran in budget periods that have since ended."""
+    projected: Final = chain.from_iterable(project(delivery.row) for delivery in deliveries)
     ordered: Final = sorted(
-        chain.from_iterable(_projected(delivery, backlog_before) for delivery in deliveries), key=_destination
+        (item for item in projected if not daily_usage_only or item.table in _DAILY_USAGE_TABLES), key=_destination
     )
     return tuple(_sum(tuple(group)) for _, group in groupby(ordered, key=_destination))
 

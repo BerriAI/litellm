@@ -18,7 +18,7 @@ from litellm.constants import DEFAULT_CRON_JOB_LOCK_TTL_SECONDS
 from litellm.proxy.db.db_spend_update_writer import charged_team_ids
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner, is_conflict_key_mismatch
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
-from litellm.proxy.spend_tracking.spend_logs_ledger_setting import spend_logs_backlog_before
+from litellm.proxy.spend_tracking.spend_logs_ledger_setting import drains_spend_logs_backlog
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryBatchResult,
@@ -75,6 +75,11 @@ def _drain_seconds() -> float:
     )
 
 
+def _backlog_active_query_limit() -> int:
+    """A backlog drain starts no batch while other sessions run at least this many statements on the database."""
+    return int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BACKLOG_MAX_ACTIVE_QUERIES", "5"))
+
+
 async def flush_accounting_deliveries(
     writer: "DBSpendUpdateWriter", prisma_client: "PrismaClient", proxy_logging_obj: "ProxyLogging"
 ) -> None:
@@ -121,6 +126,7 @@ async def _apply_pending_deliveries(
     commits still reaches the cache refresh and the budget alerts, and one that hangs is ended by its transaction
     timeout, which records the attempt. The caller cancels whatever is still running shortly before the drain lock
     expires."""
+    backlog_drain: Final = drains_spend_logs_backlog(os.environ)
     apply_errors: Final[list[Exception]] = []  # mutable-ok: the key is rechecked once the transaction has released
 
     async def apply(
@@ -134,7 +140,7 @@ async def _apply_pending_deliveries(
                 prisma_client=prisma_client,
                 writer=writer,
                 proxy_logging_obj=proxy_logging_obj,
-                backlog_before=spend_logs_backlog_before(os.environ),
+                daily_usage_only=backlog_drain,
             )
         except Exception as apply_error:
             apply_errors.append(apply_error)
@@ -143,6 +149,11 @@ async def _apply_pending_deliveries(
     batch_size: Final = int(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_BATCH_SIZE", "500"))
 
     async def run_batch(*, retry_only: bool) -> DeliveryBatchResult[AppliedDeliveries]:
+        if backlog_drain and (active := await repository.active_queries()) >= _backlog_active_query_limit():
+            verbose_proxy_logger.info(
+                "Accounting backlog drain waits for a later flush: the database is running %d other queries", active
+            )
+            return DeliveryBatchResult()
         try:
             result: Final = await repository.apply_pending(
                 apply,

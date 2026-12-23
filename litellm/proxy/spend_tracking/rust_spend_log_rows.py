@@ -39,7 +39,7 @@ from litellm.litellm_core_utils.secret_redaction import (
 from litellm.proxy._types import SpendLogsMetadata, SpendLogsPayload
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import (
-    spend_logs_backlog_before,
+    drains_spend_logs_backlog,
     spend_logs_ledger_drains,
     spend_logs_ledger_enabled,
 )
@@ -529,10 +529,9 @@ def drains_spend_logs_ledger() -> bool:
     from litellm.proxy.proxy_server import general_settings_view
     from litellm.proxy.rust_forward.mode import served_behind_rust_gateway
 
-    return (
-        spend_logs_ledger_drains(general_settings_view(), behind_rust_gateway=served_behind_rust_gateway(os.environ))
-        or spend_logs_backlog_before(os.environ) is not None
-    )
+    return spend_logs_ledger_drains(
+        general_settings_view(), behind_rust_gateway=served_behind_rust_gateway(os.environ)
+    ) or drains_spend_logs_backlog(os.environ)
 
 
 @lru_cache(maxsize=8)

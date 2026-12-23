@@ -1,11 +1,9 @@
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
-from functools import lru_cache
 from typing import Final
 
-from litellm._logging import verbose_proxy_logger
+from litellm.secret_managers.main import str_to_bool
 
-BACKLOG_BEFORE_ENV: Final = "LITELLM_ACCOUNTING_DELIVERY_BACKLOG_BEFORE"
+DRAIN_BACKLOG_ENV: Final = "LITELLM_ACCOUNTING_DELIVERY_DRAIN_BACKLOG"
 
 
 class _StartupSetting:
@@ -72,31 +70,18 @@ def spend_logs_ledger_drains(live_settings: Mapping[str, object], *, behind_rust
     return spend_logs_ledger_enabled(live_settings) or behind_rust_gateway or _PROCESS.stored
 
 
-@lru_cache(maxsize=4)
-def _instant(written: str) -> datetime | None:
-    try:
-        parsed: Final = datetime.fromisoformat(written.strip().replace("Z", "+00:00"))
-    except ValueError:
-        verbose_proxy_logger.error(
-            "%s=%r is not an ISO 8601 time, so stored deliveries are left as they are", BACKLOG_BEFORE_ENV, written
-        )
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
-def spend_logs_backlog_before(environ: Mapping[str, str]) -> datetime | None:
-    """The time an operator set to drain a leftover backlog: a process with it applies stored deliveries whatever
-    the setting says, and a request that started before it adds to spend totals and daily usage but to no budget
-    window."""
-    written: Final = environ.get(BACKLOG_BEFORE_ENV)
-    return _instant(written) if written else None
+def drains_spend_logs_backlog(environ: Mapping[str, str]) -> bool:
+    """An operator turned on the drain of a leftover backlog: a process with it applies stored deliveries whatever the
+    setting says, and each one adds to daily usage only, never to a spend total or budget window a budget is checked
+    against."""
+    return str_to_bool(environ.get(DRAIN_BACKLOG_ENV)) is True
 
 
 __all__ = [
-    "BACKLOG_BEFORE_ENV",
+    "DRAIN_BACKLOG_ENV",
     "capture_spend_logs_ledger_setting",
+    "drains_spend_logs_backlog",
     "note_spend_logs_delivery_stored",
-    "spend_logs_backlog_before",
     "spend_logs_ledger_drains",
     "spend_logs_ledger_enabled",
 ]

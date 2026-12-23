@@ -1052,3 +1052,48 @@ async def test_a_batch_still_running_at_the_drain_time_limit_finishes_and_is_cha
     )
 
     assert (ledger.pending, ledger.spend) == (False, 0.25), "the batch that outran the limit was not rolled back"
+
+
+@dataclass
+class _SharedDatabaseLedger(_Ledger):
+    active_queries: int = 0
+
+    async def query(self, query: str, *args: object) -> tuple[Mapping[str, object], ...]:
+        if "pg_stat_activity" in query:
+            return ({"active": self.active_queries},)
+        return await super().query(query, *args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("active_queries", "drained"), [(0, True), (2, True), (3, False), (40, False)])
+async def test_a_backlog_drain_waits_while_the_database_is_busy_and_never_adds_to_a_key_total(
+    monkeypatch: pytest.MonkeyPatch, active_queries: int, drained: bool
+) -> None:
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_BACKLOG", "true")
+    monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_BACKLOG_MAX_ACTIVE_QUERIES", "3")
+    ledger: Final = _SharedDatabaseLedger(pending=True, unavailable=False, active_queries=active_queries)
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert ledger.pending is not drained
+    assert ledger.spend == 0.0, "a drained backlog charge is left out of the key's spend total"
+
+
+@pytest.mark.asyncio
+async def test_a_busy_database_does_not_hold_back_deliveries_outside_a_backlog_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LITELLM_ACCOUNTING_DELIVERY_DRAIN_BACKLOG", raising=False)
+    ledger: Final = _SharedDatabaseLedger(pending=True, unavailable=False, active_queries=40)
+
+    await flush_accounting_deliveries(
+        DBSpendUpdateWriter(accounting_clock=lambda: 0.0),
+        _database_over(ledger),
+        ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+    )
+
+    assert (ledger.pending, ledger.spend) == (False, 0.25)

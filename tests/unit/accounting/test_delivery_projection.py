@@ -238,23 +238,19 @@ def test_group_totals_and_history_use_each_requests_snapshot_after_membership_ch
     }
 
 
-def test_a_request_that_started_before_the_backlog_time_adds_to_totals_but_to_no_budget_window() -> None:
-    old: Final = DeliveryProjection(_payload(1.0, _NOW - timedelta(days=40), _NOW - timedelta(days=40)))
-    current: Final = DeliveryProjection(_payload(2.0))
+def test_a_backlog_drain_adds_to_daily_usage_and_to_nothing_a_budget_is_checked_against() -> None:
+    delivery: Final = DeliveryProjection(
+        {**_payload(1.5), "model": "model", "custom_llm_provider": "provider", "model_group": "model"}
+    )
+    charged: Final = {item.table for item in project_deliveries((delivery,))}
 
-    drained: Final = project_deliveries((old, current), backlog_before=_NOW)
+    drained: Final = project_deliveries((delivery, delivery), daily_usage_only=True)
 
-    assert _spend(drained, "LiteLLM_BudgetWindowSpend") == (2.0,)
-    assert [
-        (table, _spend(drained, table))
-        for table in ("LiteLLM_VerificationToken", "LiteLLM_TeamTable", "LiteLLM_UserTable")
-    ] == [("LiteLLM_VerificationToken", (3.0,)), ("LiteLLM_TeamTable", (3.0,)), ("LiteLLM_UserTable", (3.0,))]
-    assert sorted(_spend(project_deliveries((old, current)), "LiteLLM_BudgetWindowSpend")) == [1.0, 2.0]
-
-
-def test_a_request_with_no_readable_start_keeps_its_budget_window_during_a_backlog_drain() -> None:
-    unreadable: Final = DeliveryProjection({**_payload(1.0), "startTime": "not a time"})
-    text: Final = DeliveryProjection({**_payload(2.0), "startTime": "2026-11-01T00:00:00Z"})
-
-    assert _spend(project_deliveries((unreadable,), backlog_before=_NOW), "LiteLLM_BudgetWindowSpend") == (1.0,)
-    assert _spend(project_deliveries((text,), backlog_before=_NOW), "LiteLLM_BudgetWindowSpend") == ()
+    assert {item.table for item in drained} == {
+        "LiteLLM_DailyUserSpend",
+        "LiteLLM_DailyTeamSpend",
+        "LiteLLM_DailyOrganizationSpend",
+        "LiteLLM_DailyModelUsage",
+    }, "a backlog drain writes daily usage only"
+    assert {"LiteLLM_VerificationToken", "LiteLLM_TeamTable", "LiteLLM_BudgetWindowSpend"} <= charged
+    assert all(_spend(drained, table) == (3.0,) for table in {item.table for item in drained})
