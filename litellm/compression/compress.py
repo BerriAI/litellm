@@ -343,10 +343,11 @@ def _compress_around_replayed_thinking(
     """
     A model that binds each thinking signature to the tools and messages it was generated after rejects any rewrite
     of them, so the history before the first replayed thinking block is compressed exactly as on the request that
-    produced it and the turns from it on stay verbatim. Once the session has grown past both the trigger and the
-    room compression made before that block, which stays so on every later turn, every replayed thinking block is
-    dropped and the whole history compressed, since each later turn's thinking was then signed after a history with
-    none. The size checks score without embeddings, so a request makes one embedding call either way.
+    produced it and the turns from it on stay verbatim. Once the session grows past the trigger, or past the room
+    compression made when that history was already over it, which stays so on every later turn, every replayed
+    thinking block is dropped and the whole history compressed, since each later turn's thinking was then signed
+    after a history with none. The size checks score without embeddings, so a request makes one embedding call
+    either way.
     """
     if _cache_marker_after(original_messages, replayed_thinking_index):
         return _keep_replayed_thinking_turns(None, original_messages, replayed_thinking_index, original_tokens, model)
@@ -355,7 +356,11 @@ def _compress_around_replayed_thinking(
     sized_kept: Final = _keep_replayed_thinking_turns(
         sized_prefix, original_messages, replayed_thinking_index, original_tokens, model
     )
-    drop_threshold: Final = max(compression_trigger, sized_prefix["compressed_tokens"] + compression_headroom)
+    drop_threshold: Final = (
+        compression_trigger
+        if sized_prefix["compressed_tokens"] <= compression_trigger
+        else sized_prefix["compressed_tokens"] + compression_headroom
+    )
     if sized_kept["compressed_tokens"] > drop_threshold:
         stripped: Final = _without_replayed_thinking(original_messages)
         sized_without_thinking: Final = compress_history(stripped, None)

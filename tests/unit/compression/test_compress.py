@@ -696,3 +696,38 @@ def test_a_bound_follow_up_with_nothing_left_to_cut_still_makes_one_embedding_ca
 
     assert _replays_any_thinking(result["messages"])
     assert route.call_count == 1
+
+
+def test_session_whose_first_thinking_turn_was_under_the_trigger_drops_thinking_as_soon_as_it_passes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    history: Final = [
+        {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 180},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Call get_weather for Paris."},
+    ]
+    model_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Rainy all week. " * 100}],
+    }
+    messages: Final = [*history, model_turn, tool_result]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1600,
+        compression_target=1000,
+    )
+
+    assert token_counter(model="gpt-4o", messages=history) <= 1600 < token_counter(model="gpt-4o", messages=messages)
+    assert result["replayed_thinking_dropped"] is True
+    assert not _replays_any_thinking(result["messages"])
