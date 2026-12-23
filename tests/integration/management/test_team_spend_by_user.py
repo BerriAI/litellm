@@ -118,6 +118,11 @@ USER_HEADER: Final = "x-integration-internal-user"
 USER_HEADER_MAPPINGS: Final[list[JsonValue]] = [{"header_name": USER_HEADER, "litellm_user_role": "internal_user"}]
 SIGNED_IN_USER_HEADER: Final = "x-integration-signed-in-user"
 SIGNED_IN_TEAM_HEADER: Final = "x-integration-signed-in-team"
+TRUSTED_HEADER_SIGN_IN: Final[Mapping[str, JsonValue]] = {
+    "enable_oauth2_proxy_auth": True,
+    "trusted_proxy_ranges": ["127.0.0.1/32"],
+    "oauth2_config_mappings": {"user_id": SIGNED_IN_USER_HEADER, "team_id": SIGNED_IN_TEAM_HEADER},
+}
 CUSTOM_AUTH_WITHOUT_A_KEY: Final = f"""
 import os
 
@@ -507,14 +512,11 @@ def test_jwt_spend_is_reported_under_each_jwt_user(gateway: Gateway, tmp_path: P
             {"custom_auth": "keyless_custom_auth.user_api_key_auth", "user_header_mappings": USER_HEADER_MAPPINGS},
             id="custom_auth_of_a_team_with_a_mapped_user",
         ),
+        pytest.param(SIGNED_IN_USER_HEADER, TRUSTED_HEADER_SIGN_IN, id="trusted_header"),
         pytest.param(
-            SIGNED_IN_USER_HEADER,
-            {
-                "enable_oauth2_proxy_auth": True,
-                "trusted_proxy_ranges": ["127.0.0.1/32"],
-                "oauth2_config_mappings": {"user_id": SIGNED_IN_USER_HEADER, "team_id": SIGNED_IN_TEAM_HEADER},
-            },
-            id="trusted_header",
+            USER_HEADER,
+            {**TRUSTED_HEADER_SIGN_IN, "user_header_mappings": USER_HEADER_MAPPINGS},
+            id="trusted_header_of_a_team_with_a_mapped_user",
         ),
     ],
 )
