@@ -20,7 +20,17 @@ EntityType: TypeAlias = Literal[
 ]
 
 MOVE_KEY_BUDGETS_SQL: Final[LiteralString] = """
-UPDATE "LiteLLM_AppliedBudget" SET entity_id = $2 WHERE entity_type = 'key' AND entity_id = $1
+WITH own_rule AS (
+    UPDATE "LiteLLM_BudgetTable" SET budget_id = 'applied-own:key:' || $2::text
+    WHERE budget_id = 'applied-own:key:' || $1::text
+)
+UPDATE "LiteLLM_AppliedBudget"
+SET entity_id = $2::text,
+    id = CASE WHEN id = 'legacy-link:key:' || $1::text THEN 'legacy-link:key:' || $2::text ELSE id END,
+    budget_id = CASE
+        WHEN budget_id = 'applied-own:key:' || $1::text THEN 'applied-own:key:' || $2::text ELSE budget_id
+    END
+WHERE entity_type = 'key' AND entity_id = $1::text
 """
 
 

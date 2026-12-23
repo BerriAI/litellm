@@ -15,6 +15,7 @@ from litellm.proxy.applied_budgets.entities import (
     END_USER,
     KEY,
     MODEL_ACCESS_GROUP,
+    MOVE_KEY_BUDGETS_SQL,
     ORGANIZATION,
     ORGANIZATION_MEMBER,
     PROJECT,
@@ -957,3 +958,35 @@ async def test_applied_budgets_of_a_deleted_key_are_dropped_and_its_shared_rule_
         await database.rows("""SELECT entity_id FROM "LiteLLM_AppliedBudget" WHERE entity_type = 'key'"""),
         await database.rows("""SELECT budget_id FROM "LiteLLM_BudgetTable" ORDER BY budget_id"""),
     ) == ([{"entity_id": "overlap"}], [{"budget_id": "applied-own:key:overlap"}, {"budget_id": "shared"}])
+
+
+async def test_a_regenerated_key_keeps_charging_the_applied_budgets_it_had(database: Database) -> None:
+    await database.enter("on", "done")
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+           VALUES ('shared', 50, 't', 't', NOW())"""
+    )
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_VerificationToken" (token, max_budget, budget_id)
+           VALUES ('own', 5, NULL), ('linked', NULL, 'shared'), ('overlap', 7, 'shared'), ('unlimited', NULL, NULL)"""
+    )
+    await _charge_keys(database, 0.25)
+
+    for token in ("linked", "own"):
+        _ = await database.execute_raw(
+            """UPDATE "LiteLLM_VerificationToken" SET token = $2 WHERE token = $1""", token, f"new-{token}"
+        )
+        _ = await database.execute_raw(MOVE_KEY_BUDGETS_SQL, token, f"new-{token}")
+    flush: Final = Flush(database, [])
+    add_linked_spend(flush, KEY, [((token,), 0.5) for token in ("new-linked", "new-own")])
+    for statement in flush.waiting:
+        _ = await statement
+
+    assert await database.rows(
+        """SELECT entity_id, budget_id, spend FROM "LiteLLM_AppliedBudget" WHERE entity_type = 'key'
+           ORDER BY entity_id"""
+    ) == [
+        {"entity_id": "new-linked", "budget_id": "shared", "spend": 0.75},
+        {"entity_id": "new-own", "budget_id": "applied-own:key:new-own", "spend": 0.75},
+        {"entity_id": "overlap", "budget_id": "applied-own:key:overlap", "spend": 0.25},
+    ]
