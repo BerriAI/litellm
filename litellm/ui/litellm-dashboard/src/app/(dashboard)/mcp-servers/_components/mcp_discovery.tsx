@@ -25,6 +25,7 @@ const CATEGORY_LABELS = new Map<string, ParseKeys>([
   ["System", "mcpServers.discovery.categories.system"],
   ["Finance", "mcpServers.discovery.categories.finance"],
   ["E-Commerce", "mcpServers.discovery.categories.eCommerce"],
+  ["Google Workspace", "mcpServers.discovery.categories.googleWorkspace"],
   ["Other", "mcpServers.discovery.otherCategory"],
 ]);
 
@@ -36,7 +37,9 @@ interface MCPDiscoveryProps {
   accessToken: string | null;
   canInstall: boolean;
   existing: MCPServer[];
+  accessGroups: string[];
   onInstalled: () => Promise<{ data?: MCPServer[] } | undefined>;
+  onAddClient: (client: NonNullable<DiscoverableMCPServer["oauth_client"]>) => void;
 }
 
 const INITIAL_COLORS = [
@@ -101,7 +104,9 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   accessToken,
   canInstall,
   existing,
+  accessGroups,
   onInstalled,
+  onAddClient,
 }) => {
   const { t } = useTranslation();
   const categoryLabel = (category: string) => {
@@ -110,6 +115,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
   };
   const [servers, setServers] = useState<DiscoverableMCPServer[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
+  const [showProxyUrlWarning, setShowProxyUrlWarning] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -123,6 +129,7 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
         .then((data: DiscoverMCPServersResponse) => {
           setServers(data.servers || []);
           setCategories(data.categories || []);
+          setShowProxyUrlWarning(data.proxy_base_url_configured === false);
         })
         .catch((err: Error) => {
           setError(err.message || t("mcpServers.discovery.errors.loadFailed"));
@@ -250,10 +257,13 @@ const MCPDiscovery: React.FC<MCPDiscoveryProps> = ({
               accessToken={accessToken}
               servers={filteredServers}
               existing={existing}
+              accessGroups={accessGroups}
+              showProxyUrlWarning={showProxyUrlWarning}
               renderLogo={(server) => <ServerLogo server={server} />}
               categoryLabel={categoryLabel}
               onInstalled={onInstalled}
               onOpenForm={onSelectServer}
+              onAddClient={onAddClient}
             />
           )}
 

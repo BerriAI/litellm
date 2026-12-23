@@ -463,12 +463,10 @@ class LoggingCallbackManager:
     def without_custom_logger_keys(
         self, callbacks: Iterable[str | Callable[..., object] | CustomLogger], keys: frozenset[str]
     ) -> Iterator[str | Callable[..., object] | CustomLogger]:
-        def _replaced(callback: object) -> bool:
-            return (
-                isinstance(callback, (CustomLogger, CustomLoggerV2)) and self._get_custom_logger_key(callback) in keys
-            )
+        return (callback for callback in callbacks if not self._has_custom_logger_key(callback, keys))
 
-        return (callback for callback in callbacks if not _replaced(callback))
+    def _has_custom_logger_key(self, callback: object, keys: frozenset[str]) -> bool:
+        return isinstance(callback, (CustomLogger, CustomLoggerV2)) and self._get_custom_logger_key(callback) in keys
 
     def _reset_all_callbacks(self):
         """
@@ -496,6 +494,9 @@ class LoggingCallbackManager:
         )
 
     _get_all_callbacks = get_all_callbacks
+
+    def get_success_callbacks(self) -> tuple[CustomLogger | Callable[..., object] | str, ...]:
+        return (*litellm.success_callback, *litellm._async_success_callback)  # pyright: ignore[reportPrivateUsage]  # the list this manager owns
 
     def get_failure_callbacks(self) -> tuple[CustomLogger | Callable[..., object] | str, ...]:
         return (*litellm.failure_callback, *litellm._async_failure_callback)

@@ -1,6 +1,8 @@
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from itertools import product
 from typing import Final
 
 import pytest
@@ -36,11 +38,18 @@ class FakeDatabase:
     def writer_db(self) -> "FakeDatabase":
         return self
 
-    async def query_raw(self, query: str, user_id: str) -> Sequence[Mapping[str, object]]:
-        self.reads.append(user_id)
+    @asynccontextmanager
+    async def tx(self, **limits: object) -> AsyncIterator["FakeDatabase"]:
+        yield self
+
+    async def execute_raw(self, query: str) -> int:
+        return 0
+
+    async def query_raw(self, query: str, user_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        self.reads.extend(user_ids)
         if self.failure is not None:
             raise self.failure
-        return self.rows
+        return [{**row, "user_id": user_id} for user_id, row in product(user_ids, self.rows)]
 
 
 def _caller(**fields: object) -> UserAPIKeyAuth:
@@ -189,7 +198,7 @@ def test_a_read_past_the_deadline_grants_nothing(monkeypatch: pytest.MonkeyPatch
     from litellm.proxy.db import db_lookup_gate
 
     class Stuck(FakeDatabase):
-        async def query_raw(self, query: str, user_id: str) -> Sequence[Mapping[str, object]]:
+        async def query_raw(self, query: str, user_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
             await asyncio.Event().wait()
             return ()
 
@@ -205,7 +214,10 @@ def test_a_route_limited_key_does_not_get_what_would_add_to_a_route_it_can_reach
     assert set(Permission) - held == {
         Permission.MCP_SERVER_READ,
         Permission.MCP_SERVER_HEALTH_RUN,
+        Permission.MCP_SERVER_LIMITS_UPDATE,
+        Permission.MCP_SERVER_METADATA_UPDATE,
         Permission.MCP_SUBMISSION_READ,
+        Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,

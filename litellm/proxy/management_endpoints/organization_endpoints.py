@@ -88,6 +88,7 @@ from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.types.integrations.s3_v2 import OrgS3LoggingEntry
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
@@ -769,34 +770,24 @@ def _parse_organization_update(payload: dict[str, object]) -> LiteLLM_Organizati
         raise RequestValidationError(exc.errors(include_input=False, include_context=False)) from exc
 
 
-def _validate_org_logging_entry(entry: Mapping[str, object], *, status_code: int) -> None:
+def _org_logging_error(metadata: Mapping[str, object] | None) -> str | None:
+    entries: Final = normalize_logging_entries((metadata or MappingProxyType({})).get("logging"))
+    if isinstance(entries, InvalidLoggingMetadata):
+        return entries.message
+    if len(entries) > 1:
+        return "An organization's metadata.logging takes a single s3_v2 entry"
     try:
-        validated: Final = AddTeamCallback.model_validate(dict(entry), context={ORG_CALLBACK_ENTRY: True})
+        _ = tuple(map(OrgS3LoggingEntry.model_validate, entries))
     except ValidationError as exc:
-        raise HTTPException(
-            status_code=status_code,
-            detail={"error": f"Invalid organization logging callback: {exc.errors(include_url=False)}"},
-        ) from exc
-    if validated.callback_name == "s3_v2" and not validated.callback_vars.get("s3_bucket_name"):
-        raise HTTPException(
-            status_code=status_code,
-            detail={"error": "An s3_v2 organization logging destination requires s3_bucket_name."},
-        )
+        problems: Final = (f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in exc.errors())
+        return f"Invalid organization metadata.logging entry, {', '.join(problems)}"
+    return None
 
 
 def _validate_org_logging_metadata(metadata: Mapping[str, object] | None, *, status_code: int = 400) -> None:
-    """Reject an organization's ``metadata.logging`` write the runtime cannot honor.
-
-    Validated with the organization context, so S3 destination fields are accepted here (and only
-    here). An ``s3_v2`` destination must name a bucket.
-    """
-    if not metadata or "logging" not in metadata:
-        return
-    entries: Final = normalize_logging_entries(metadata.get("logging"))
-    if isinstance(entries, InvalidLoggingMetadata):
-        raise HTTPException(status_code=status_code, detail={"error": entries.message})
-    for entry in entries:
-        _validate_org_logging_entry(entry, status_code=status_code)
+    error: Final = _org_logging_error(metadata)
+    if error is not None:
+        raise HTTPException(status_code=status_code, detail={"error": error})
 
 
 @router.patch(

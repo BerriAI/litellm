@@ -1,10 +1,11 @@
-from typing import Final
+from typing import Final, cast
 
 import pytest
 from pydantic import ValidationError
 
 from litellm.proxy.agent_endpoints.change_refusal import Refused
-from litellm.proxy.agent_endpoints.change_requests import Submit, invalid_field
+from litellm.proxy.agent_endpoints.change_requests import Actor, Decision, Submit, decide, invalid_field
+from litellm.proxy.utils import PrismaClient
 
 _EDIT: Final = {
     "resource_type": "agent",
@@ -62,3 +63,40 @@ def test_the_base_version_reaches_the_edge_of_what_is_stored(version: int) -> No
 
 def test_a_request_never_prints_its_change() -> None:
     assert "hidden-name" not in repr(Submit.model_validate(_EDIT))
+
+
+@pytest.mark.parametrize(
+    ("body", "code", "field", "message"),
+    [
+        ({"deploy": False}, "invalid_note", "note", "Enter a reason for rejection."),
+        ({"deploy": False, "note": "  "}, "invalid_note", "note", "Enter a reason for rejection."),
+        ({"deploy": True, "note": "n" * 2001}, "invalid_note", "note", "Enter a note of at most 2,000 characters."),
+        ({"deploy": True, "note": "a\x00"}, "invalid_note", "note", "Remove the NUL character."),
+        ({"deploy": True, "note": 1}, "invalid_note", "note", "Enter a note of at most 2,000 characters."),
+        ({"deploy": "yes"}, "invalid_field", "deploy", _GENERIC),
+        ({}, "invalid_field", "deploy", _GENERIC),
+        ({"deploy": True, "hidden-extra": 1}, "invalid_field", "hidden-extra", _GENERIC),
+    ],
+)
+def test_a_wrong_decision_names_its_field(body: dict[str, object], code: str, field: str, message: str) -> None:
+    with pytest.raises(ValidationError) as error:
+        Decision.model_validate(body)
+    assert invalid_field(error.value) == Refused(code, message, field)
+
+
+@pytest.mark.parametrize(
+    "body", [{"deploy": True}, {"deploy": True, "note": ""}, {"deploy": False, "note": "n" * 2000}]
+)
+def test_an_approval_needs_no_note_and_a_rejection_takes_a_long_one(body: dict[str, object]) -> None:
+    assert Decision.model_validate(body).deploy is body["deploy"]
+
+
+def test_a_proposal_has_no_note_of_its_own_to_get_wrong() -> None:
+    assert _refused(note="x").code == "invalid_field"
+
+
+@pytest.mark.asyncio
+async def test_an_approval_is_refused_before_anything_is_read() -> None:
+    answer: Final = await decide(cast(PrismaClient, None), Actor("reviewer", admin=True), "any", Decision(deploy=True))
+
+    assert isinstance(answer, Refused) and answer.code == "approval_unavailable"

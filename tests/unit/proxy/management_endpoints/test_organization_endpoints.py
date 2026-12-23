@@ -2737,3 +2737,59 @@ async def test_find_member_if_email_never_falls_back_to_somebody_else_in_another
     with pytest.raises(HTTPException) as exc_info:
         await find_member_if_email("twin@example.com", "org-1", tables)
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "callback_vars, problem",
+    [
+        ({}, "s3_bucket_name"),
+        ({"s3_bucket_name": ""}, "s3_bucket_name"),
+        ({"s3_bucket_name": "bucket/key"}, "s3_bucket_name"),
+        ({"s3_bucket_name": "bucket", "s3_region_name": "us-east-1.example.com/"}, "s3_region_name"),
+        ({"s3_bucket_name": "bucket", "s3_path": "logs/../other"}, "s3_path"),
+        ({"s3_bucket_name": "bucket", "s3_path": "os.environ/PREFIX"}, "s3_path"),
+        ({"s3_bucket_name": "bucket", "s3_aws_role_name": "os.environ/ROLE"}, "s3_aws_role_name"),
+        ({"s3_bucket_name": "bucket", "s3_aws_session_name": "os.environ/SESSION"}, "s3_aws_session_name"),
+        ({"s3_bucket_name": "bucket", "s3_aws_secret_access_key": "never-echoed"}, "s3_aws_secret_access_key"),
+    ],
+)
+def test_org_logging_names_the_field_it_refuses_without_its_value(callback_vars: dict[str, str], problem: str) -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import _validate_org_logging_metadata
+
+    entry: Final = {"callback_name": "s3_v2", "callback_vars": callback_vars}
+    with pytest.raises(HTTPException) as refused:
+        _validate_org_logging_metadata({"logging": [entry]})
+    assert refused.value.status_code == 400
+    assert problem in str(refused.value.detail)
+    assert "never-echoed" not in str(refused.value.detail)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        None,
+        {},
+        {"cost_center": "cc-1"},
+        {"logging": []},
+        {"logging": None},
+        {
+            "logging": [
+                {
+                    "callback_name": "s3_v2",
+                    "callback_type": None,
+                    "callback_vars": {
+                        "s3_bucket_name": "org.logs-1",
+                        "s3_region_name": "eu-west-1",
+                        "s3_path": "litellm/prod",
+                        "s3_aws_role_name": "arn:aws:iam::123456789012:role/org-logs",
+                        "s3_aws_session_name": None,
+                    },
+                }
+            ]
+        },
+    ],
+)
+def test_org_metadata_without_a_problem_is_accepted(metadata: dict[str, object] | None) -> None:
+    from litellm.proxy.management_endpoints.organization_endpoints import _org_logging_error
+
+    assert _org_logging_error(metadata) is None

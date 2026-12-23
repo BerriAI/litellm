@@ -65,7 +65,6 @@ from litellm.types.integrations.compression_interception import (
 from litellm.types.integrations.otel_span_attributes import (
     SpanAttributes as SpanAttributes,  # noqa: PLC0414  # public re-export
 )
-from litellm.types.integrations.s3_v2 import S3_DESTINATION_CALLBACK_VARS
 from litellm.types.integrations.slack_alerting import AlertType as AlertType  # noqa: PLC0414  # re-exported
 from litellm.types.integrations.slack_alerting import ConfigurableAlertType
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -551,6 +550,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/mcp/server",
         "/v1/mcp/server/{path:path}",
         "/v1/mcp/sessions",
+        "/v1/mcp/logs",
     ]
 
     # Backwards-compat union — virtual keys may be configured with
@@ -584,6 +584,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/change_requests",
         "/v1/change_requests/{change_id}",
         "/v1/change_requests/{change_id}/withdraw",
+        "/v1/change_requests/{change_id}/decide",
     )
 
     # Backwards-compat union — virtual keys may be configured with
@@ -2286,14 +2287,6 @@ has, so a callback that works today is not dropped at request time.
 """
 
 
-ORG_CALLBACK_ENTRY: Final = "org_callback_entry"
-"""Validation context key set only when validating an organization's logging entry.
-
-S3 destination fields route an org's request logs to its own bucket and account, so they are
-accepted only on an organization entry. A key or team entry carrying any of them is rejected.
-"""
-
-
 class AddTeamCallback(LiteLLMPydanticObjectBase):
     callback_name: str
     callback_type: Literal["success", "failure", "success_and_failure"] | None = "success_and_failure"
@@ -2305,16 +2298,10 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
         if isinstance(values, bytes):
             return values
         is_stored_entry: Final = bool(info.context and info.context.get(STORED_CALLBACK_ENTRY))
-        is_org_entry: Final = bool(info.context and info.context.get(ORG_CALLBACK_ENTRY))
         callback_vars: Final = values.get("callback_vars", {})
         for key, value in callback_vars.items():
             if key not in CALLBACK_VAR_NAMES:
                 raise ValueError(f"Invalid callback variable: {key}. Must be one of {set(CALLBACK_VAR_NAMES)}")
-            if key in S3_DESTINATION_CALLBACK_VARS and not is_org_entry:
-                raise ValueError(
-                    f"{key} can only be set on an organization's logging callback, not on a key or team entry. "
-                    "Configure a per-organization S3 destination through /organization/update instead."
-                )
             if key in OTEL_DESTINATION_VARS and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string, got {type(value).__name__}")
             if key == "arize_project_name" and value is not None and not isinstance(value, str):

@@ -13,6 +13,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StrictStr,
     TypeAdapter,
     ValidationError,
@@ -34,7 +35,7 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
 )
 from litellm.proxy.agent_endpoints.agent_transaction import transaction
 from litellm.proxy.agent_endpoints.agent_versions import LiveAgent, config_at, hold_live
-from litellm.proxy.agent_endpoints.change_refusal import NOT_FOUND, Refused, UnreadableRevision
+from litellm.proxy.agent_endpoints.change_refusal import ALREADY_DECIDED, NOT_FOUND, Refused, UnreadableRevision
 from litellm.proxy.agent_endpoints.proposal_config import proposed
 from litellm.proxy.agent_endpoints.team_grant import TeamIdentity, access_of_author
 
@@ -46,8 +47,8 @@ if TYPE_CHECKING:
 # The message of a validation error of this type is shown to the caller.
 _EXPLAINED: Final = "explained"
 _READ_ONLY: Final = Refused("read_only_agent", "Edit this agent in the proxy configuration.", "resource_id")
-_ALREADY_DECIDED: Final = Refused("already_decided", "This proposal has already been decided. Reload it.")
 _WRONG_ACTOR: Final = Refused("wrong_actor", "Only the author can withdraw. A different full proxy admin must review.")
+_APPROVAL_LATER: Final = Refused("approval_unavailable", "Proposals cannot be approved yet.")
 _PROPOSALS: Final = ("proposal_create", "proposal_edit")
 _COLUMNS: Final = (
     "id, resource_type, resource_id, team_id, kind, made_from, version, restored_from, status, created_by, "
@@ -65,8 +66,8 @@ _OWN: Final = (
     "(SELECT u.created_at AT TIME ZONE 'UTC' FROM \"LiteLLM_UserTable\" u WHERE u.user_id = $2), "
     "'-infinity'::timestamptz)"
 )
-_WITHDRAW: Final = (
-    "UPDATE \"LiteLLM_AgentRevision\" SET status = 'withdrawn', decided_by = $2, "
+_CLOSE: Final = (
+    'UPDATE "LiteLLM_AgentRevision" SET status = $3, decided_by = $2, note = $4, '
     "decided_at = GREATEST(clock_timestamp(), created_at) WHERE id = $1 AND status = 'proposed' "
     f"RETURNING {_COLUMNS}"
 )
@@ -122,6 +123,21 @@ class Submit(BaseModel):
         return value
 
 
+class Decision(BaseModel):
+    """An admin's answer to a proposal. A rejection says why."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    deploy: StrictBool
+    note: Annotated[_Text | None, Field(max_length=2000, validate_default=True)] = None
+
+    @field_validator("note")
+    @classmethod
+    def _reason(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if info.data.get("deploy") is False and not (value or "").strip():
+            raise _explained("Enter a reason for rejection.")
+        return value
+
+
 @dataclass(frozen=True, slots=True)
 class Actor:
     """Who reads or closes a change. An admin sees every change, anyone else their own proposals."""
@@ -174,8 +190,10 @@ def invalid_field(error: ValidationError) -> Refused:
     """The first thing wrong with a request body, without repeating what was sent there."""
     first: Final = error.errors(include_input=False)[0]
     name: Final = ".".join(map(str, first["loc"])) or "body"
-    message: Final = first["msg"] if first["type"] == _EXPLAINED else "Check this field and try again."
-    return Refused("invalid_field", message, name)
+    explained: Final = first["msg"] if first["type"] == _EXPLAINED else None
+    if error.title == Decision.__name__ and name == "note":
+        return Refused("invalid_note", explained or "Enter a note of at most 2,000 characters.", name)
+    return Refused("invalid_field", explained or "Check this field and try again.", name)
 
 
 def _stale(current_version: int | None) -> Refused:
@@ -337,26 +355,41 @@ async def read(client: PrismaClient, actor: Actor, change_id: str) -> AgentChang
     return await transaction(client, work)
 
 
-def _decidable(change: _Change | None, actor: Actor) -> Refused | None:
-    """Why ``actor`` may not withdraw this change."""
+def _decidable(change: _Change | None, actor: Actor, *, withdrawing: bool) -> _Change | Refused:
+    """The proposal, if ``actor`` may close it now. Its author may withdraw it, and another admin may decide it."""
     if change is None or change.kind not in _PROPOSALS:
         return NOT_FOUND
     # For a proxy admin, an equal ID is the author even if it was deleted and made again. Otherwise recreating an
     # account would let an admin approve their own change, and withdrawing gives nothing a rejection does not.
-    if change.created_by != actor.user_id:
+    own: Final = change.created_by == actor.user_id
+    if not (own if withdrawing else actor.admin and not own):
         return _WRONG_ACTOR
-    return None if change.status == "proposed" else _ALREADY_DECIDED
+    return change if change.status == "proposed" else ALREADY_DECIDED
+
+
+async def _close(
+    client: PrismaClient, actor: Actor, proposal_id: str, status: Literal["withdrawn", "rejected"], note: str | None
+) -> AgentChangeDetail | Refused:
+    async def work(tx: PrismaTransaction) -> AgentChangeDetail | Refused:
+        held: Final = await _find(tx, proposal_id, actor, " FOR UPDATE")
+        pending: Final = _decidable(held, actor, withdrawing=status == "withdrawn")
+        if isinstance(pending, Refused):
+            return pending
+        row: Final = next(iter(await tx.query_raw(_CLOSE, proposal_id, actor.user_id, status, note)), None)
+        return ALREADY_DECIDED if row is None else await _detail(tx, actor, _CHANGE.validate_python(row))
+
+    return await transaction(client, work)
 
 
 async def withdraw(client: PrismaClient, actor: Actor, proposal_id: str) -> AgentChangeDetail | Refused:
     """Close a proposal its author no longer wants. It leaves ``proposed`` at most once."""
+    return await _close(client, actor, proposal_id, "withdrawn", None)
 
-    async def work(tx: PrismaTransaction) -> AgentChangeDetail | Refused:
-        held: Final = await _find(tx, proposal_id, actor, " FOR UPDATE")
-        refusal: Final = _decidable(held, actor)
-        if refusal is not None:
-            return refusal
-        row: Final = next(iter(await tx.query_raw(_WITHDRAW, proposal_id, actor.user_id)), None)
-        return _ALREADY_DECIDED if row is None else await _detail(tx, actor, _CHANGE.validate_python(row))
 
-    return await transaction(client, work)
+async def decide(
+    client: PrismaClient, actor: Actor, proposal_id: str, decision: Decision
+) -> AgentChangeDetail | Refused:
+    """Reject a proposal with the reviewer's reason. Approving one is refused, and nothing is read or written."""
+    if decision.deploy:
+        return _APPROVAL_LATER
+    return await _close(client, actor, proposal_id, "rejected", decision.note)

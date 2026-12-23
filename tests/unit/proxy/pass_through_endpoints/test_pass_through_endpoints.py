@@ -12013,6 +12013,7 @@ async def test_resolve_team_callback_wiring_fails_open_on_operational_error():
         resolve_team_callback_wiring,
     )
     from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.types.utils import TRUSTED_CALLBACK_VARS_FIELD
 
     class RaisingTeamConfig(ProxyConfig):
         def load_team_config(self, team_id: str) -> dict:
@@ -12027,6 +12028,19 @@ async def test_resolve_team_callback_wiring_fails_open_on_operational_error():
     assert wiring.success_callbacks is None
     assert wiring.failure_callbacks is None
     assert wiring.logging_kwargs is None
+
+    org_entry = {"callback_name": "s3_v2", "callback_vars": {"s3_bucket_name": "org-bucket"}}
+    with_org = resolve_team_callback_wiring(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="test-key", team_id="test-team", organization_metadata={"logging": [org_entry]}
+        ),
+        proxy_config=RaisingTeamConfig(),
+        route_description="pass_through_endpoint",
+    )
+    assert with_org.success_callbacks == with_org.failure_callbacks == ["s3_v2"]
+    assert with_org.logging_kwargs is not None
+    assert with_org.logging_kwargs[TRUSTED_CALLBACK_VARS_FIELD] == {"s3_bucket_name": "org-bucket"}
+    assert "s3_bucket_name" not in with_org.logging_kwargs
 
 
 @pytest.mark.asyncio

@@ -705,7 +705,7 @@ async def test_get_guardrail_info_masks_header_secrets_but_not_user_chosen_names
         }
     )
 
-    params = (await get_guardrail_info("test-db-guardrail")).litellm_params.model_dump(mode="json")
+    params = (await get_guardrail_info("test-db-guardrail", request=_REQUEST)).litellm_params.model_dump(mode="json")
 
     assert params["headers"] == {"Authorization": "be****ne", "X-Trace": "visible"}
     assert params["custom_headers"] == {"X-Api-Token": "be****ne"}
