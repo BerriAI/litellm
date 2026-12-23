@@ -31,6 +31,7 @@ JWT_ENVIRONMENT: Final = ("JWT_AUDIENCE", "JWT_PUBLIC_KEY_URL", "JWT_ISSUER")
 ROUTES: Final = ("/v1/models", "/v1/chat/completions", "/v1/messages")
 ANTHROPIC_MODEL: Final = "claude-opus-5-5"
 ANTHROPIC_KEY: Final = "synthetic-anthropic-key"
+ADMIN_TOOL_LIST_TIMEOUT_SECONDS: Final = 120
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +217,8 @@ def _rig(
     environment_audience: str | None,
     environment_keys: str,
     header: str | None = None,
+    general_settings: Mapping[str, JsonValue] = MappingProxyType({}),
+    environment: Mapping[str, str] = MappingProxyType({}),
 ) -> Iterator[Rig]:
     signer: Final = _signer()
     environment_signer: Final = _signer()
@@ -227,13 +230,19 @@ def _rig(
     ):
         models: Final = Models.registered(scenario, anthropic)
         config: Final = _config(
-            directory, {"public_key_url": jwks.url, "audience": CLIENT_ID} if config_keys else {}, header=header
+            directory,
+            {"public_key_url": jwks.url, "audience": CLIENT_ID} if config_keys else {},
+            header=header,
+            general_settings=general_settings,
         )
-        overrides: Final = (
-            {}
-            if environment_audience is None
-            else {"JWT_PUBLIC_KEY_URL": environment_jwks.url, "JWT_AUDIENCE": environment_audience}
-        )
+        overrides: Final = {
+            **environment,
+            **(
+                {}
+                if environment_audience is None
+                else {"JWT_PUBLIC_KEY_URL": environment_jwks.url, "JWT_AUDIENCE": environment_audience}
+            ),
+        }
         with owned_proxy(
             session_gateway,
             directory,
@@ -522,6 +531,41 @@ def mcp_authorization_jwt(session_gateway: Gateway, tmp_path_factory: pytest.Tem
         header="Authorization",
     ) as rig:
         yield rig
+
+
+@pytest.fixture(scope="module")
+def admin_mcp_jwt(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
+    with _rig(
+        session_gateway,
+        tmp_path_factory.mktemp("admin-mcp-jwt"),
+        config_keys=True,
+        environment_audience=None,
+        environment_keys="own",
+        general_settings={"strip_user_id_affixes": [{"suffix": "_example"}]},
+        environment={"LITELLM_ENABLE_ADMIN_MCP": "true"},
+    ) as rig:
+        yield rig
+
+
+@pytest.mark.parametrize(
+    ("sent_as_active", "status"), [(True, 200), (False, 401)], ids=["sent_as_active", "sent_as_deactivated"]
+)
+def test_admin_mcp_refuses_a_jwt_sent_as_an_affixed_id_that_scim_deactivated(
+    admin_mcp_jwt: Rig, sent_as_active: bool, status: int
+) -> None:
+    rig: Final = admin_mcp_jwt
+    user: Final = rig.scenario.user(user_role="proxy_admin")
+    sent_as: Final = rig.scenario.user(user_id=f"{user}_example", metadata={"scim_active": sent_as_active})
+    listed: Final = rig.proxy.client.post(
+        "/admin/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        headers={
+            "Authorization": f"Bearer {rig.signer.token(CLIENT_ID, sent_as)}",
+            "Accept": "application/json, text/event-stream",
+        },
+        timeout=ADMIN_TOOL_LIST_TIMEOUT_SECONDS,
+    )
+    assert listed.status_code == status, listed.text[:500]
 
 
 @pytest.mark.parametrize("route", ["/mcp", "/mcp-rest/tools/list"])
