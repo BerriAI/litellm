@@ -594,7 +594,13 @@ def _map_openai_exception(
             response=_upstream_reply(response, 408),
         )
     elif (
-        ("invalid_request_error" in error_str and "content_policy_violation" in error_str)
+        (
+            getattr(original_exception, "status_code", None) in (400, 403)
+            and (sdk_error := as_str_mapping(body)) is not None
+            and sdk_error.get("type") == "invalid_request_error"
+            and sdk_error.get("code") == "content_policy_violation"
+        )
+        or ("invalid_request_error" in error_str and "content_policy_violation" in error_str)
         or ("Invalid prompt" in error_str and "violating our usage policy" in error_str)
         or ("request was rejected as a result of the safety system" in error_str.lower())
         or _openai_moderation_blocked(original_exception, response, custom_llm_provider, request_kwargs)

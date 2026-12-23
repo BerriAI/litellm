@@ -228,6 +228,38 @@ def test_moderation_blocked_code_outside_a_400_keeps_its_status_mapping(
     assert caught.value.status_code == status_code
 
 
+@pytest.mark.parametrize(
+    ("status", "error_type", "code", "expected"),
+    [
+        (400, "invalid_request_error", "content_policy_violation", litellm.ContentPolicyViolationError),
+        (403, "invalid_request_error", "content_policy_violation", litellm.ContentPolicyViolationError),
+        (400, "invalid_request_error", "invalid_value", litellm.BadRequestError),
+        (400, "invalid_request_error", None, litellm.BadRequestError),
+        (400, "server_error", "content_policy_violation", litellm.BadRequestError),
+        (429, "invalid_request_error", "content_policy_violation", litellm.RateLimitError),
+    ],
+)
+def test_openai_policy_code_with_message_only_sdk_error(
+    status: int, error_type: str, code: str | None, expected: type[openai.APIStatusError]
+) -> None:
+    request: Final = httpx.Request("POST", "https://provider.example/v1/chat/completions")
+    body: Final = {"message": "Request rejected", "type": error_type, "code": code, "param": "input"}
+    original: Final = OpenAIError(
+        status_code=status,
+        message=f"Error code: {status} - Request rejected",
+        response=httpx.Response(status, request=request, headers={"x-request-id": "policy-test"}),
+        body=body,
+    )
+
+    with pytest.raises(openai.APIStatusError) as caught:
+        exception_type(model="gpt-4", original_exception=original, custom_llm_provider="openai")
+
+    assert type(caught.value) is expected
+    if expected is litellm.ContentPolicyViolationError:
+        assert caught.value.body == body
+        assert caught.value.response.headers["x-request-id"] == "policy-test"
+
+
 @pytest.mark.parametrize("shape", ["sdk", "http"])
 @pytest.mark.parametrize("code", ["cyber_policy", "invalid_prompt"])
 def test_openai_cyber_policy_uses_the_structured_error_code(shape: str, code: str) -> None:
