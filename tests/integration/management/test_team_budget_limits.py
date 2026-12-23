@@ -20,14 +20,14 @@ are pinned as enforced below. The `models` subset guard reads
 """
 
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Final, Optional
 
 import pytest
 
 from litellm.proxy.utils import hash_token
 
-from tests.integration._support.actors import Actor
-from tests.integration._support.actors import create_scratch_org, create_scratch_team
+from tests.integration._support.actors import Actor, ActorSet, GatewayClient, ManagementDatabase, ScratchResources
+from tests.integration._support.actors import create_scratch_org, create_scratch_team, create_scratch_user
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -157,27 +157,62 @@ async def test_check_org_team_limits_models_subset(
     ],
 )
 async def test_no_default_models_passes_org_check_on_update_and_move(
-    team_models: list[str], update_status: int, move_status: int, gateway_client, db, resources, actors
-):
-    org_id = await create_scratch_org(db, resources.prefix, models=["allowed-model"])
-    org_team = await create_scratch_team(
+    team_models: list[str],
+    update_status: int,
+    move_status: int,
+    gateway_client: GatewayClient,
+    db: ManagementDatabase,
+    resources: ScratchResources,
+    actors: ActorSet,
+) -> None:
+    org_id: Final = await create_scratch_org(db, resources.prefix, models=["allowed-model"])
+    org_team: Final = await create_scratch_team(
         db, resources.tag("org-team"), organization_id=org_id, models=["allowed-model"]
     )
-    outside_team = await create_scratch_team(db, resources.tag("outside-team"), models=team_models)
-    headers = {"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"}
+    outside_team: Final = await create_scratch_team(db, resources.tag("outside-team"), models=team_models)
+    headers: Final = {"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"}
 
-    updated = await gateway_client.post(
+    updated: Final = await gateway_client.post(
         "/team/update", headers=headers, json={"team_id": org_team, "models": team_models}
     )
-    moved = await gateway_client.post(
+    moved: Final = await gateway_client.post(
         "/team/update", headers=headers, json={"team_id": outside_team, "organization_id": org_id}
     )
 
     assert (updated.status_code, moved.status_code) == (update_status, move_status), (updated.text, moved.text)
-    updated_row = await db.db.litellm_teamtable.find_unique(where={"team_id": org_team})
-    moved_row = await db.db.litellm_teamtable.find_unique(where={"team_id": outside_team})
+    updated_row: Final = await db.db.litellm_teamtable.find_unique(where={"team_id": org_team})
+    moved_row: Final = await db.db.litellm_teamtable.find_unique(where={"team_id": outside_team})
     assert updated_row.models == (team_models if update_status == 200 else ["allowed-model"])
     assert moved_row.organization_id == (org_id if move_status == 200 else None)
+
+
+@pytest.mark.parametrize("requested_model,status", [("allowed-model", 200), ("forbidden-model", 400)])
+async def test_only_an_accepted_team_move_adds_members_to_the_org(
+    requested_model: str,
+    status: int,
+    gateway_client: GatewayClient,
+    db: ManagementDatabase,
+    resources: ScratchResources,
+    actors: ActorSet,
+) -> None:
+    org_id: Final = await create_scratch_org(db, resources.prefix, models=["allowed-model"])
+    member_id: Final = await create_scratch_user(db, resources.prefix, suffix="member")
+    team_id: Final = await create_scratch_team(
+        db, resources.tag("team"), models=["no-default-models"], member_user_ids=[member_id]
+    )
+
+    moved: Final = await gateway_client.post(
+        "/team/update",
+        headers={"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"},
+        json={"team_id": team_id, "organization_id": org_id, "models": [requested_model]},
+    )
+
+    assert moved.status_code == status, moved.text
+    memberships: Final = await db.db.litellm_organizationmembership.find_many(where={"organization_id": org_id})
+    team_row: Final = await db.db.litellm_teamtable.find_unique(where={"team_id": team_id})
+    accepted: Final = status == 200
+    assert [m.user_id for m in memberships] == ([member_id] if accepted else [])
+    assert team_row.organization_id == (org_id if accepted else None)
 
 
 # ---------------------------------------------------------------------------

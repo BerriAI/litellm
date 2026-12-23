@@ -2492,7 +2492,7 @@ async def fetch_and_validate_organization(
     llm_router: Router | None,
     prisma_client: PrismaClient,
     user_api_key_dict: UserAPIKeyAuth | None = None,
-) -> "prisma_models.LiteLLM_OrganizationTable":
+) -> LiteLLM_OrganizationTableWithMembers:
     """
     Fetch and validate an organization for team update operations.
 
@@ -2503,7 +2503,7 @@ async def fetch_and_validate_organization(
         prisma_client: The Prisma database client
 
     Returns:
-        The organization row from the database
+        The validated organization, with its members
 
     Raises:
         HTTPException: If llm_router is None, organization not found, or validation fails
@@ -2531,14 +2531,7 @@ async def fetch_and_validate_organization(
         is_proxy_admin=is_proxy_admin,
     )
 
-    if is_proxy_admin:
-        await _auto_add_team_members_to_organization(
-            team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
-            organization=organization,
-            prisma_client=prisma_client,
-        )
-
-    return organization_row
+    return organization
 
 
 def validate_team_org_change(
@@ -3012,7 +3005,11 @@ async def update_team(
                             )
                         },
                     )
+        elif data.organization_id is not None and len(data.organization_id) == 0:
+            # unsetting the organization_id
+            data.organization_id = None
 
+        destination_org: Final = (
             await fetch_and_validate_organization(
                 organization_id=data.organization_id,
                 existing_team_row=existing_team_row,
@@ -3020,9 +3017,9 @@ async def update_team(
                 prisma_client=prisma_client,
                 user_api_key_dict=user_api_key_dict,
             )
-        elif data.organization_id is not None and len(data.organization_id) == 0:
-            # unsetting the organization_id
-            data.organization_id = None
+            if data.organization_id is not None
+            else None
+        )
 
         # check org team limits - if updating team that belongs to an org
         org_id_to_check: Final[object] = _as_object(
@@ -3254,6 +3251,12 @@ async def update_team(
 
         updated_kv = prisma_client.jsonify_team_object(db_data=updated_kv)
         team_update_data: Final[Mapping[str, object]] = updated_kv
+        if destination_org is not None and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            await _auto_add_team_members_to_organization(
+                team=LiteLLM_TeamTable.model_validate(existing_team_row.model_dump()),
+                organization=destination_org,
+                prisma_client=prisma_client,
+            )
         team_row: Final = await _write_team_update(
             prisma_client, data.team_id, team_update_data, max_budget_guard, existing_team.budget_limits
         )
