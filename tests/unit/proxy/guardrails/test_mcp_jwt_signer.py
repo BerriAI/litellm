@@ -2374,7 +2374,7 @@ def _idp_token(
         "sub": "user-123",
     }
     if include_exp:
-        claims["exp"] = int(time.time()) + 3600
+        claims["exp"] = _A2A_FIXED_NOW + 3600
     return jwt.encode(claims, key, algorithm="RS256", headers={"kid": kid} if kid else None)
 
 
@@ -2392,6 +2392,7 @@ async def test_a2a_idp_jwt_with_kid_exp_audience_and_issuer_is_accepted(
 ) -> None:
     first: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     second: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     _mock_a2a_idp_with_keys(respx_mock, {"k1": first, "k2": second})
     signer: Final = _make_a2a_signer(monkeypatch)
 
@@ -2416,6 +2417,7 @@ async def test_a2a_idp_jwt_verification_fails_closed_with_401(
     first: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     second: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     keys: Final = {"k1": first, "k2": second} if scenario == "multi_key_without_kid" else {"k1": first}
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     _mock_a2a_idp_with_keys(respx_mock, keys)
     signer: Final = _make_a2a_signer(monkeypatch)
     if scenario == "no_verify_audience":
@@ -2531,6 +2533,7 @@ async def test_idp_verification_enforces_list_valued_audience_and_issuer(
     accepted: bool,
 ) -> None:
     key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     _mock_a2a_idp_with_keys(respx_mock, {"k1": key})
     signer: Final = _make_a2a_signer(monkeypatch)
     monkeypatch.setattr(signer, "verify_audience", verify_audience)
@@ -2789,6 +2792,7 @@ async def test_gateway_chained_a2a_token_verifies_against_any_active_signer(
 
     monkeypatch.delenv("MCP_JWT_SIGNING_KEY", raising=False)
     idp_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     _mock_a2a_idp_with_keys(respx_mock, {"k1": idp_key})
     first_hop_signer: Final = _make_a2a_signer(monkeypatch, guardrail_name="a2a-team-sup", audience="mcp-team-sup")
     removed_signer: Final = _signer_mod.MCPJWTSigner(
@@ -2866,6 +2870,7 @@ async def test_gateway_chained_a2a_token_rejects_every_configured_mcp_audience(
     from litellm.proxy._types import UserAPIKeyAuth
 
     idp_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     _mock_a2a_idp_with_keys(respx_mock, {"k1": idp_key})
     signer: Final = _make_a2a_signer(monkeypatch, audience=("mcp-a", "mcp-b"))
 
@@ -2901,6 +2906,7 @@ async def test_gateway_chained_a2a_token_rejects_every_configured_mcp_audience(
 def test_a2a_claims_ignore_set_and_remove_operations_on_security_claims(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
 
+    _freeze_clock(monkeypatch, lambda: float(_A2A_FIXED_NOW))
     signer: Final = _make_a2a_signer(monkeypatch)
     monkeypatch.setattr(
         signer,
@@ -2918,8 +2924,7 @@ def test_a2a_claims_ignore_set_and_remove_operations_on_security_claims(monkeypa
     assert claims["iss"] == _A2A_GATEWAY_ISSUER
     assert claims["sub"] == "user-123"
     assert claims["act"] == {"sub": "team-a"}
-    assert isinstance(claims["exp"], int) and claims["exp"] > time.time()
-    assert {"iat", "nbf"} <= claims.keys()
+    assert (claims["iat"], claims["nbf"], claims["exp"]) == (_A2A_FIXED_NOW, _A2A_FIXED_NOW, _A2A_FIXED_NOW + 300)
     assert claims["tenant"] == "acme"
 
 
