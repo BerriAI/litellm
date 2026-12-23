@@ -1442,20 +1442,30 @@ class AmazonConverseConfig(BaseConfig):
         """
         return self._is_deepseek_r1_model(model=model, base_model=base_model)
 
+    @staticmethod
+    def _declared_sampling_support(model: str) -> bool | None:
+        return next(
+            (
+                flag
+                for key in ("bedrock_converse_supports_sampling_params", "supports_sampling_params")
+                if (
+                    flag := AnthropicModelInfo._get_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
+                        model, key
+                    )
+                )
+                is not None
+            ),
+            None,
+        )
+
     @classmethod
     def _supports_sampling_params(cls, model: str) -> bool:
-        from litellm.llms.anthropic.common_utils import AnthropicModelInfo
-
         base_model: Final = BedrockModelInfo.get_base_model(model)
         if base_model.startswith("anthropic"):
             return True
         candidates: Final = (model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
         for candidate in candidates:
-            if (
-                flag := AnthropicModelInfo._get_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
-                    candidate, "supports_sampling_params"
-                )
-            ) is not None:
+            if (flag := cls._declared_sampling_support(candidate)) is not None:
                 return flag
         routed_model: Final = model.removeprefix("converse_like/")
         return routed_model == model or cls._supports_sampling_params(routed_model)

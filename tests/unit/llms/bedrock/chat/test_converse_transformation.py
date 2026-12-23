@@ -10842,14 +10842,15 @@ def test_converse_like_honors_a_sampling_row_registered_under_the_prefixed_name(
     assert dropped == {"maxTokens": 50, "stream": False}
 
 
+@pytest.mark.parametrize("flag", ["supports_sampling_params", "bedrock_converse_supports_sampling_params"])
 @pytest.mark.parametrize("route_prefix", ["", "converse/", "converse_like/"])
 def test_every_converse_route_drops_sampling_params_the_cost_map_row_rejects(
-    monkeypatch: pytest.MonkeyPatch, route_prefix: str
+    monkeypatch: pytest.MonkeyPatch, route_prefix: str, flag: str
 ) -> None:
     monkeypatch.setitem(
         litellm.model_cost,
         "sampling-free-test-model",
-        {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_sampling_params": False},
+        {"litellm_provider": "bedrock_converse", "mode": "chat", flag: False},
     )
     model: Final = f"{route_prefix}sampling-free-test-model"
 
@@ -10867,6 +10868,28 @@ def test_every_converse_route_drops_sampling_params_the_cost_map_row_rejects(
         litellm.utils.get_optional_params(
             model=model, custom_llm_provider="bedrock", temperature=0.2, drop_params=False
         )
+
+
+@pytest.mark.parametrize(("general", "converse", "sends_temperature"), [(True, False, False), (False, True, True)])
+def test_converse_sampling_flag_wins_over_the_general_one(
+    monkeypatch: pytest.MonkeyPatch, general: bool, converse: bool, sends_temperature: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "split-sampling-test-model",
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "supports_sampling_params": general,
+            "bedrock_converse_supports_sampling_params": converse,
+        },
+    )
+
+    sent: Final = litellm.utils.get_optional_params(
+        model="split-sampling-test-model", custom_llm_provider="bedrock", temperature=0.2, drop_params=True
+    )
+
+    assert ("temperature" in sent) is sends_temperature, sent
 
 
 def test_converse_sampling_params_forwarded_on_models_that_accept_them():
@@ -10904,13 +10927,13 @@ def test_converse_sampling_params_forwarded_on_models_that_accept_them():
         "in.moonshotai.kimi-k3.1",
     ],
 )
-def test_converse_drops_temperature_for_grok_and_kimi(model):
+def test_converse_drops_temperature_for_grok_and_kimi(model: str) -> None:
     """Grok 4.6 / 4.7 and Kimi K3 / K3.1 answer any temperature or top_p on Converse with
     ``This model doesn't support the temperature field``."""
-    config = AmazonConverseConfig()
+    config: Final = AmazonConverseConfig()
 
     assert "temperature" not in config.get_supported_openai_params(model)
-    result = config.map_openai_params(
+    result: Final = config.map_openai_params(
         non_default_params={"temperature": 0.2, "top_p": 0.9},
         optional_params={},
         model=model,
