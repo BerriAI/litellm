@@ -37,6 +37,7 @@ from tests.integration._support.agent_changes import (
 from tests.integration._support.client import (
     JSON_OBJECT,
     gateway_from_environment,
+    list_value,
     object_value,
     string_value,
 )
@@ -46,6 +47,8 @@ from tests.integration._support.process import graceful_stop_seconds
 pytestmark: Final = pytest.mark.timeout(8 * graceful_stop_seconds() + 120)
 
 TRANSACTION: Final = b"SET LOCAL lock_timeout"
+# An approval's last transaction begins by locking the proposal, after every check made outside one.
+BEFORE_THE_SAVE: Final = (b"FOR UPDATE",)
 _ITEMS: Final = TypeAdapter(tuple[dict[str, JsonValue], ...])
 
 
@@ -91,6 +94,21 @@ def _code(response: httpx.Response) -> str:
     detail: Final = JSON_OBJECT.validate_json(response.content).get("detail")
     assert detail is not None, response.text
     return "not_found" if detail == "Not Found" else string_value(object_value(detail)["code"])
+
+
+def _while_held(
+    world: World, steps: tuple[bytes, ...], act: Callable[[], object], call: Callable[[], httpx.Response]
+) -> tuple[State, httpx.Response]:
+    world.fleet.relay.arm(StatementFault(steps, hold=True))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending: Final = pool.submit(call)
+        try:
+            world.fleet.relay.wait()
+            act()
+            before: Final = world.state()
+        finally:
+            world.fleet.relay.release()
+        return before, pending.result(timeout=20)
 
 
 def _unreadable(world: World, query: str, *args: object) -> None:
@@ -351,6 +369,16 @@ def _read_one(world: World, case: Case) -> Seen:
     return Seen(before, world.send(actor, "GET", f"{ROOT}/{proposal}", headers=headers))
 
 
+def _listed(world: World, case: Case) -> Seen:
+    _state_of_proposal(world, "proposed")
+    actor, headers = _identity(world, case)
+    filters: Final = case.fixture.get("query") or {"status": "proposed", "resource_id": world.agent}
+    assert isinstance(filters, Mapping)
+    before: Final = world.state()
+    params: Final = {name: str(value) for name, value in filters.items()}
+    return Seen(before, world.send(actor, "GET", ROOT, params=params, headers=headers))
+
+
 def _withdraw(world: World, case: Case) -> Seen:
     path: Final = f"{ROOT}/{_state_of_proposal(world, case.text('state') or 'proposed')}/withdraw"
     actor, headers = _identity(world, case)
@@ -456,6 +484,209 @@ def _assert_refreshed(world: World) -> None:
     assert served["description"] == object_value(world.live()["agent_card_params"])["description"]
 
 
+def _permission_of_team(world: World) -> str:
+    return string_value(
+        world.row('SELECT * FROM "LiteLLM_TeamTable" WHERE team_id=%s', world.team)["object_permission_id"]
+    )
+
+
+def _access_group(world: World, *agents: str) -> str:
+    identity: Final = "group-" + uuid.uuid4().hex
+    world.execute(
+        'INSERT INTO "LiteLLM_AccessGroupTable" (access_group_id, access_group_name, access_agent_ids) VALUES (%s,%s,%s)',
+        identity,
+        identity,
+        list(agents),
+    )
+    return identity
+
+
+def _link(world: World, *agents: str) -> str:
+    identity: Final = str(uuid.uuid4())
+    world.execute(
+        'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, agents) VALUES (%s,%s)',
+        identity,
+        list(agents),
+    )
+    world.execute('UPDATE "LiteLLM_TeamTable" SET object_permission_id=%s WHERE team_id=%s', identity, world.team)
+    return identity
+
+
+def _shape_team(world: World, shape: str, reserved: str) -> None:
+    permission: Final = _permission_of_team(world)
+
+    def declare(agents: tuple[str, ...] = (), groups: tuple[str, ...] = ()) -> None:
+        world.execute(
+            'UPDATE "LiteLLM_ObjectPermissionTable" SET agents=%s, agent_access_groups=%s WHERE object_permission_id=%s',
+            list(agents),
+            list(groups),
+            permission,
+        )
+
+    def unify(*agents: str) -> None:
+        declare()
+        world.execute(
+            'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s',
+            [_access_group(world, *agents)],
+            world.team,
+        )
+
+    match shape:
+        case "absent":
+            _unlink(world)
+        case "empty_arrays":
+            declare()
+        case "direct_other":
+            declare(agents=(world.agent,))
+        case "direct_has":
+            declare(agents=(world.agent, reserved))
+        case "group_misses":
+            world.execute(
+                "UPDATE \"LiteLLM_AgentsTable\" SET agent_access_groups='{legacy}' WHERE agent_id=%s", world.agent
+            )
+            declare(groups=("legacy",))
+        case "declared_no_members":
+            declare(groups=("empty",))
+        case "unified_hits":
+            unify(world.agent, reserved)
+        case "unified_misses":
+            unify(world.agent)
+        case _:
+            raise AssertionError(f"Unknown team shape {shape}")
+
+
+def _deploy_create(world: World, case: Case) -> Seen:
+    site: Final[Site] = "deny" if case.fixture.get("default_deny") else "on"
+    variation, broken, after_commit = case.text("variation"), case.text("fault"), case.text("after_commit")
+    name: Final = "created-" + uuid.uuid4().hex
+    change: Final[dict[str, JsonValue]] = {
+        "agent_name": name,
+        "agent_card_params": card(name, "created", world.fleet.peer.url + "/"),
+        "litellm_params": {"cost_per_query": 0.5},
+    }
+    proposal: Final = world.propose("owner", change, made_from=None)
+    reserved: Final = string_value(proposal["resource_id"])
+    path: Final = f"{ROOT}/{string_value(proposal['id'])}/decide"
+    shape: Final = case.text("shape")
+    if shape is not None:
+        _shape_team(world, shape, reserved)
+
+    def call(where: Site = site) -> httpx.Response:
+        return world.send("reviewer", "POST", path, {"deploy": True}, where)
+
+    meanwhile: Final[Mapping[str, Callable[[], object]]] = {
+        "link_replaced": lambda: _link(world, world.agent),
+        "lost_link_insert": lambda: _link(world, world.agent),
+        "unified_changed": lambda: world.execute(
+            'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s',
+            [_access_group(world, reserved)],
+            world.team,
+        ),
+        "direct_changed": lambda: _direct_agents(world, world.agent, reserved),
+        "group_changed": lambda: world.execute(
+            "UPDATE \"LiteLLM_ObjectPermissionTable\" SET agent_access_groups='{late}' WHERE object_permission_id=%s",
+            _permission_of_team(world),
+        ),
+    }
+    if variation in meanwhile:
+        if variation == "lost_link_insert":
+            _unlink(world)
+            world.execute(
+                'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s',
+                [_access_group(world)],
+                world.team,
+            )
+        return Seen(*_while_held(world, BEFORE_THE_SAVE, meanwhile[variation], call))
+    match variation:
+        case None:
+            pass
+        case "team_recreated" | "team_deleted":
+            world.admin("POST", "/team/delete", {"team_ids": [world.team]})
+            if variation == "team_recreated":
+                world.admin("POST", "/team/new", {"team_id": world.team, "team_alias": "recreated-" + world.team})
+                member: Final[dict[str, JsonValue]] = {"role": "user", "user_id": world.people["owner"].user_id}
+                world.admin("POST", "/team/member_add", {"team_id": world.team, "member": member})
+        case "team_blocked":
+            world.admin("POST", "/team/block", {"team_id": world.team})
+        case "member_removed":
+            world.admin(
+                "POST", "/team/member_delete", {"team_id": world.team, "user_id": world.people["owner"].user_id}
+            )
+        case "duplicate_name":
+            world.admin("POST", "/v1/agents", {"agent_name": name, "agent_card_params": card(name, "taken")})
+        case _:
+            raise AssertionError(f"Unknown create variation {variation}")
+    if broken in ("link_insert", "link_update"):
+        _unlink(world)
+        world.execute(
+            'UPDATE "LiteLLM_TeamTable" SET access_group_ids=%s WHERE team_id=%s', [_access_group(world)], world.team
+        )
+    faults: Final[Mapping[str | None, Callable[[], AbstractContextManager[None]]]] = {
+        None: nullcontext,
+        "grant_update": lambda: world.failing_write("LiteLLM_ObjectPermissionTable", "UPDATE"),
+        "link_insert": lambda: world.failing_write("LiteLLM_ObjectPermissionTable", "INSERT"),
+        "link_update": lambda: world.failing_write("LiteLLM_TeamTable", "UPDATE"),
+        "commit_aborted": lambda: world.failing_write("LiteLLM_AgentRevision", "UPDATE", at_commit=True),
+        "cache": world.failing_cache_deletes,
+    }
+    reads: Final = {
+        "read_team": b'FROM "LiteLLM_TeamTable"',
+        "read_permission": b'FROM "LiteLLM_ObjectPermissionTable"',
+    }
+    before: Final = world.state()
+    if broken in reads:
+        return Seen(before, _losing_the_database(world, call, (*BEFORE_THE_SAVE, reads[broken])))
+    with faults[broken or after_commit]():
+        response: Final = call()
+    return Seen(before, response)
+
+
+def _restore(world: World, case: Case) -> Seen:
+    """An admin brings an earlier version back. The agent is at version 3, and version 1 is what it was first."""
+    variation: Final = case.text("variation")
+    version: Final = {"current": 3, "unknown": 9, "legacy_zero": 0}.get(variation or "", 1)
+    body: Final[dict[str, JsonValue]] = {
+        "version": version,
+        "expected_version": {"behind": 2, "legacy_zero": 0}.get(variation or "", 3),
+        **({"force": True} if variation == "extra_field" else {}),
+    }
+    agent: str = world.agent  # rebind-ok: cases replace it
+    fault: AbstractContextManager[object] = nullcontext()  # rebind-ok: cases replace it
+    match variation:
+        case None | "current" | "unknown" | "behind" | "extra_field" | "db_unavailable":
+            pass
+        case "legacy_zero":
+            _make_legacy(world)
+        case "missing_agent":
+            agent = str(uuid.uuid4())
+        case "yaml":
+            agents: Final = _ITEMS.validate_json(world.send("reviewer", "GET", "/v1/agents").content)
+            (agent,) = (str(item["agent_id"]) for item in agents if item["agent_name"] == CONFIGURED_AGENT)
+        case "unreadable":
+            _unreadable(world, "resource_id=%s AND version=1", world.agent)
+        case "lock_timeout":
+            fault = world.locked('SELECT 1 FROM "LiteLLM_AgentsTable" WHERE agent_id=%s FOR UPDATE', world.agent)
+        case "commit_aborted":
+            fault = world.failing_write("LiteLLM_AgentRevision", "INSERT", at_commit=True)
+        case "after_commit_error":
+            fault = world.failing_cache_deletes()
+        case _:
+            raise AssertionError(f"Unknown restore variation {variation}")
+    sender, headers = _identity(world, case) if case.text("caller") else (case.text("actor") or "reviewer", {})
+
+    def call() -> httpx.Response:
+        return world.send(sender, "POST", f"/v1/agents/{agent}/rollback", body, headers=headers)
+
+    before: Final = world.state()
+    if variation == "db_unavailable":
+        return Seen(before, _losing_the_database(world, call, (TRANSACTION,)))
+    with fault:
+        response: Final = call()
+    if variation == "after_commit_error":
+        _assert_refreshed(world)
+    return Seen(before, response)
+
+
 def _gated(world: World, case: Case) -> Seen:
     mode: Final = case.text("gate") or ""
     site: Final[Site] = "unreadable" if mode == "unreadable" else "off"
@@ -472,11 +703,11 @@ def _gated(world: World, case: Case) -> Seen:
         "withdraw": (f"{ROOT}/{proposal}/withdraw", {}),
         "deploy": (f"{ROOT}/{proposal}/decide", {"deploy": True}),
         "reject": (f"{ROOT}/{proposal}/decide", {"deploy": False, "note": "Please revise"}),
+        "restore": (f"/v1/agents/{world.agent}/rollback", {"version": 1, "expected_version": 3}),
     }
     before: Final = world.state()
-    response, unknown = _beside_an_unknown_route(
-        world, posts.get(case.operation), f"{ROOT}/{proposal}", mode == "off_bad_input", site
-    )
+    read: Final = ROOT if case.operation == "list" else f"{ROOT}/{proposal}"
+    response, unknown = _beside_an_unknown_route(world, posts.get(case.operation), read, mode == "off_bad_input", site)
     assert (response.status_code, response.json()) == (unknown.status_code, unknown.json())
     return Seen(before, response)
 
@@ -506,6 +737,12 @@ def _effect(world: World, case: Case, seen: Seen) -> str:
     match agents.shape, revisions.shape:
         case (0, 0, 1), ((0, 0, 1) | (1, 0, 1)) if access == untouched:
             return _deployed(world, seen, agents.changed[0], revisions.changed[0], after, body)
+        case (0, 0, 1), (1, 0, 0) if access == untouched:
+            return _restored(world, seen, agents.changed[0], revisions.added[0], body)
+        case (1, 0, 0), (0, 0, 1) if groups.shape == (0, 0, 0):
+            _assert_promoted(world, seen, *revisions.changed[0], 1)
+            _assert_matches_live(world, revisions.changed[0][1], agents.added[0])
+            return "create_" + _grant(world, string_value(agents.added[0]["agent_id"]), seen.before, after)
         case _:
             pass
     assert agents.shape == (0, 0, 0) and access == untouched, seen.response.text
@@ -517,11 +754,18 @@ def _effect(world: World, case: Case, seen: Seen) -> str:
     for recorded in revisions.added:
         if recorded["status"] == "deployed":
             assert (recorded["kind"], recorded["version"], recorded["resource_id"]) == ("baseline", 0, world.agent)
+    if case.operation == "list":
+        assert revisions.added == ()
+        return (
+            f"listed_{len(_ITEMS.validate_python(_fields(seen.response)['items']))}"
+            if seen.response.is_success
+            else "none"
+        )
     if case.operation in ("get", "withdraw"):
         assert revisions.added == ()
         return f"read_{body['status']}" if seen.response.is_success else "none"
-    if not proposals or case.operation in ("deploy", "reject"):
-        assert case.operation in ("deploy", "reject") or not proposals
+    if not proposals or case.operation in ("deploy", "reject", "deploy_create"):
+        assert case.operation in ("deploy", "reject", "deploy_create") or not proposals
         return "none"
     (proposal,) = proposals
     return _proposed(world, case, proposal, body)
@@ -579,6 +823,24 @@ def _deployed(
     return f"deploy{version}"
 
 
+def _restored(world: World, seen: Seen, agent: tuple[Row, Row], added: Row, body: Row) -> str:
+    old, new = agent
+    version: Final = new["version"]
+    assert isinstance(version, int) and version == body["version"] == old["version"] + 1
+    assert (added["kind"], added["status"], added["version"], added["restored_from"]) == (
+        "rollback",
+        "deployed",
+        version,
+        1,
+    )
+    assert added["created_by"] == added["decided_by"] == world.people["reviewer"].user_id
+    _assert_matches_live(world, added, new)
+    assert differing(old, new) <= {"version", "agent_card_params", "litellm_params", "updated_at", "updated_by"}
+    assert object_value(new["agent_card_params"])["description"] == "first"
+    assert object_value(world.config(added)["litellm_params"])["api_key"] == world.marker
+    return f"restore{version}"
+
+
 def _assert_baseline(world: World, old: Row, after: State) -> None:
     """An agent saved before versions existed has version 0 recorded as what it was."""
     baselines: Final = tuple(
@@ -588,6 +850,23 @@ def _assert_baseline(world: World, old: Row, after: State) -> None:
         (baseline,) = baselines
         assert baseline["version"] == 0
         _assert_matches_live(world, baseline, old)
+
+
+def _grant(world: World, agent: str, before: State, after: State) -> str:
+    teams, permissions = delta(before, after, "teams"), delta(before, after, "permissions")
+    if teams.shape == permissions.shape == (0, 0, 0):
+        return "keep"
+    if teams.shape == (0, 0, 0) and permissions.shape == (0, 0, 1):
+        ((old, new),) = permissions.changed
+        assert differing(old, new) == {"agents"}
+        assert new["agents"] == [*list_value(old["agents"] or []), agent]
+        return "append"
+    assert teams.shape == (0, 0, 1) and permissions.shape == (1, 0, 0)
+    ((unlinked, linked),), (permission,) = teams.changed, permissions.added
+    assert differing(unlinked, linked) <= {"object_permission_id", "updated_at"}
+    assert (linked["team_id"], linked["object_permission_id"]) == (world.team, permission["object_permission_id"])
+    assert permission["agents"] == [agent]
+    return "link"
 
 
 def _fields(response: httpx.Response) -> Mapping[str, JsonValue]:
@@ -629,6 +908,9 @@ OPERATIONS: Final[Mapping[str, Callable[[World, Case], Seen]]] = {
     "withdraw": _withdraw,
     "deploy": _decide,
     "reject": _decide,
+    "list": _listed,
+    "deploy_create": _deploy_create,
+    "restore": _restore,
 }
 
 

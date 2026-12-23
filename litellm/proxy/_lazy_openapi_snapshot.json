@@ -32056,10 +32056,7 @@
               "type": "string"
             },
             "tools": {
-              "items": {
-                "additionalProperties": true,
-                "type": "object"
-              },
+              "items": {},
               "title": "Tools",
               "type": "array"
             },

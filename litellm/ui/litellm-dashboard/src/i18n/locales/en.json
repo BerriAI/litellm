@@ -597,6 +597,7 @@
       "notSet": "Not set",
       "proposedValue": "Proposed",
       "destination": "Destination",
+      "destinationSame": "Not changed: {{value}}",
       "headers": "Header names",
       "protected": "Protected values",
       "unchanged": "No protected values changed.",
@@ -604,7 +605,130 @@
         "added": "Added",
         "removed": "Removed",
         "modified": "Changed"
-      }
+      },
+      "loading": "Loading…",
+      "emptyQueue": "No changes here.",
+      "emptyHistory": "This agent has no saved versions.",
+      "deletedAgent": "Deleted agent",
+      "version": "Version {{version}}",
+      "author": "{{author}}, {{time}}",
+      "more": "Show more",
+      "reload": "Reload",
+      "retry": "Try again",
+      "checked": "I checked, send again",
+      "aSetting": "one of the settings",
+      "state": {
+        "proposed": "Waiting for review",
+        "rejected": "Rejected",
+        "withdrawn": "Withdrawn",
+        "deployed": "Applied",
+        "live": "Live",
+        "wasLive": "Was live"
+      },
+      "done": {
+        "approved": "Approved. The change is live.",
+        "restored": "Restored. The version is live."
+      },
+      "kind": {
+        "baseline": "Starting version",
+        "admin_create": "Created by an admin",
+        "admin_edit": "Edited by an admin",
+        "delete": "Deleted",
+        "rollback": "Restored",
+        "proposal_create": "New agent",
+        "proposal_edit": "Edit"
+      },
+      "refusal": {
+        "invalid_field": "The proxy did not accept {{field}}. Change it and send again.",
+        "forbidden_field": "Only an admin can change {{field}}. Remove it and send again.",
+        "invalid_body": "The proxy could not read this request. Reload the page and try again.",
+        "invalid_note": "Write a reason of 2,000 characters or fewer.",
+        "invalid_page": "This list moved on. Reload it.",
+        "read_only_agent": "This agent is set in the proxy's configuration file. Ask whoever runs the proxy to edit it there.",
+        "membership_required": "Pick an active team you belong to.",
+        "agent_not_allowed": "Your team or key cannot use this agent. Pick another one, or ask an admin for access.",
+        "wrong_actor": "Only the author can withdraw a change, and only another admin can approve or reject it.",
+        "forbidden": "Your account cannot do this. Sign in as yourself, or ask an admin.",
+        "not_found": "This is no longer available. Go back and pick another.",
+        "already_decided": "Someone already decided this change. Reload to see the result.",
+        "invalid_source": "That version cannot be restored. Pick another version.",
+        "name_conflict": "Another agent already has this name. Pick a different name.",
+        "retry_transaction": "Someone else is saving this agent. Wait a moment and try again.",
+        "review_required": "This cannot go live as it is. Reject it and tell the author why.",
+        "stale_version": "The agent changed in the meantime. Reload and check it again.",
+        "team_changed": "The team's access changed. Check the team, then try again.",
+        "unreadable_version": "A saved version cannot be read. Ask whoever runs the proxy to check the encryption key.",
+        "config_too_large": "This is too large. Shorten it to under 256 KiB and send again.",
+        "history_key_unavailable": "The proxy has no encryption key for saved versions. Ask whoever runs it to set one.",
+        "access_unavailable": "Access could not be checked. Try again in a moment.",
+        "membership_unavailable": "Team membership could not be checked. Try again in a moment.",
+        "store_unavailable": "The database did not answer, so this may or may not be saved. Check before trying again.",
+        "unanswered": "No answer came back, so this may or may not be saved. Check before trying again.",
+        "not_loaded": "This could not be loaded. Try again.",
+        "restore_refused": "This version cannot be restored as it is. Pick another version, or edit the agent.",
+        "signed_out": "Your session ended. Sign in again.",
+        "failed": "That did not work. Try again."
+      },
+      "sending": "Sending…",
+      "team": "Team {{team}}",
+      "restored": "Restored version {{version}}",
+      "decisionBy": "Decided by {{actor}}",
+      "you": "You",
+      "decidedByYou": "Decided by you",
+      "decidedByAdmin": "Decided by an admin",
+      "snapshot": "Full configuration",
+      "yours": "What you proposed",
+      "noDiff": "This change cannot be read, so it can only be rejected.",
+      "stale": "The agent changed after this was written, so it can no longer be approved.",
+      "gone": "This agent was deleted after this was written.",
+      "selfReview": "Another admin has to review your own change.",
+      "note": "Note to the author (needed to reject)",
+      "deploy": "Approve",
+      "reject": "Reject",
+      "withdraw": "Withdraw",
+      "queue": "Change requests",
+      "mine": "My changes",
+      "queueHint": "Review what members want to change.",
+      "mineHint": "What you proposed, and what became of it.",
+      "requests": "Requests",
+      "versions": "Versions",
+      "show": "Show",
+      "all": "All",
+      "back": "Back to the list",
+      "historyAgent": "Agent",
+      "pickAgent": "Pick an agent",
+      "restore": "Restore this version",
+      "confirmRestore": "Restore",
+      "cancel": "Cancel",
+      "restoreHint": "The card and model settings of version {{source}} go live as a new version. Keys and headers stay as they are now. Version {{expected}} stays in the history.",
+      "moved": "The agent changed while you were editing. What you typed is kept. Check it, then send.",
+      "nowOnAgent": "Now on the agent: {{value}}",
+      "advanced": "More settings",
+      "advancedHint": "Written as JSON. Hidden values are never shown here; type one only to replace it.",
+      "emptyChange": "Change something to send it.",
+      "invalid": "Check the field: {{field}}.",
+      "fields": {
+        "name": "Name",
+        "description": "Description",
+        "url": "Agent URL",
+        "streaming": "Supports streaming",
+        "model": "Model",
+        "cost": "Cost per request (USD)",
+        "skills": "Skills",
+        "options": "Other model settings",
+        "headers": "Headers to send",
+        "forward": "Headers to forward"
+      },
+      "submit": "Send for review",
+      "propose": "Propose a change",
+      "proposeHint": "An admin reviews it before anything changes.",
+      "revise": "Edit and send again",
+      "teamLabel": "Team",
+      "selectTeam": "Pick a team",
+      "agent": "Agent",
+      "create": "A new agent",
+      "noTeams": "You need to be in a team to propose a change. Ask an admin to add you.",
+      "cannotEdit": "This team cannot edit this agent. Pick another team."
     },
     "discovery": {
       "title": "Discovered",
@@ -5168,26 +5292,32 @@
     },
     "cacheLeakage": {
       "sortBy": "Sort by {{label}}",
-      "subjects": {
-        "models": "Models",
-        "keys": "Keys"
-      },
       "columns": {
         "model": "Model",
         "key": "Key",
         "uncachedTokens": {
-          "label": "Uncached input tokens",
-          "info": "Input tokens you sent in this range that weren't served from or written to the cache"
+          "label": "Uncached / total input",
+          "info": "Uncached input tokens out of total input tokens and the uncached percentage (total input minus cache reads and cache writes)."
+        },
+        "cacheReads": {
+          "label": "Cache reads",
+          "info": "Input tokens read from the provider cache in this range."
+        },
+        "cacheWrites": {
+          "label": "Cache writes",
+          "info": "Input tokens written to the provider cache in this range."
         },
         "cacheHitRate": {
           "label": "Cache hit rate",
-          "info": "Share of your input tokens that were served from the cache"
+          "info": "Share of total input tokens read from the provider cache (cache reads ÷ total input tokens). Cache writes are shown separately and do not count as hits."
         },
         "potentialSavings": {
-          "label": "Potential savings",
-          "info": "About how much you'd save if this uncached input used prompt caching. Estimated as uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Blank when caching is not currently saving anything overall."
+          "label": "Est. potential savings",
+          "info": "Estimated savings if this uncached input used prompt caching: uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Shows a dash when caching is not currently saving anything overall."
         }
       },
+      "uncachedOfTotal": "{{uncached}} / {{total}}",
+      "uncachedShare": "({{percent}})",
       "nouns": {
         "model": "model",
         "key": "key",
@@ -5196,7 +5326,10 @@
       "keyLoadFailed": "Could not load key usage for this range.",
       "empty": "No {{noun}} usage in this range.",
       "title": "Cache leakage by {{dimension}}",
-      "description": "{{subject}} sending large volumes of uncached input with a low cache hit rate are likely missing prompt caching. Potential savings is approximate: uncached input priced at what your cached traffic nets per cached token, after cache-write premiums.",
+      "descriptions": {
+        "key": "Up to 10 keys with uncached input from the top 20 candidate keys by non-cache-read input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; keys with all writes and no uncached input are excluded. Potential savings is an estimate.",
+        "model": "Top 10 models with uncached input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; models with all writes and no uncached input are excluded. Potential savings is an estimate."
+      },
       "tabs": {
         "byKey": "By Virtual Key",
         "byModel": "By model"
@@ -7929,6 +8062,8 @@
       "enterpriseFeature": "✨ Enterprise Feature",
       "saveChanges": "Save Changes",
       "testAlerts": "Test Alerts",
+      "loadFailed": "Could not load the saved alert settings, so saving is turned off until they load",
+      "retryLoad": "Retry",
       "toasts": {
         "saved": "Alerts updated successfully",
         "testTriggered": "Alert test triggered. Test request to slack made - check logs/alerts on slack to verify"

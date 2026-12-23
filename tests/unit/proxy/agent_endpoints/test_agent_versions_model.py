@@ -385,7 +385,7 @@ class _RecordingTransaction:
         if step == "set_version" and self.row is not None:
             self.row = (cast(int, args[1]), self.row[1])
         if step == "record":
-            _, _, kind, _, version, _, _, _, config = args
+            _, _, kind, _, version, _, _, _, config, _ = args
             self.history |= {(version, config, kind)}
         return 1
 
