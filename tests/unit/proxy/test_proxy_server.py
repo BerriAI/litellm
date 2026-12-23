@@ -763,7 +763,7 @@ _LEAKED_INTERNALS: Final = ("Traceback", 'File "', "/litellm/")
 _USER_HI: Final = ({"role": "user", "content": "hi"},)
 _USER_CONFIG_DEPLOYMENT: Final = {
     "model_name": "test_openai_models",
-    "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+    "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
 }
 
 
@@ -847,22 +847,19 @@ def test_server_side_attribute_error_on_messages_leaves_anthropic_sdk_retries_on
     assert "x-should-retry" not in response.headers, response.headers
 
 
+class _ConnectionRefusedProvider(litellm.CustomLLM):
+    async def acompletion(self, *args: object, **kwargs: object) -> NoReturn:
+        raise litellm.APIConnectionError(message="Connection refused", llm_provider="unreachable", model="m")
+
+
 def test_unreachable_provider_500_leaves_sdk_retries_on(
     client_no_auth: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "unreachable", "custom_handler": _ConnectionRefusedProvider()}]
+    )
     router: Final = litellm.Router(
-        model_list=[
-            {
-                "model_name": "unreachable",
-                "litellm_params": {
-                    "model": "openai/gpt-4o-mini",
-                    "api_key": "fake-openai-key",
-                    "api_base": "http://127.0.0.1:9/v1",
-                    "max_retries": 0,
-                },
-            }
-        ],
-        num_retries=0,
+        model_list=[{"model_name": "unreachable", "litellm_params": {"model": "unreachable/m"}}], num_retries=0
     )
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
 
