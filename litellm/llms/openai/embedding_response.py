@@ -1,10 +1,14 @@
 from collections.abc import Mapping, Sequence
 from typing import Final, cast  # noqa: TID251  # narrows decoded JSON the isinstance checks already verified
 
-import meteorjson
 from openai._legacy_response import LegacyAPIResponse
 from openai._models import construct_type
 from openai.types import CreateEmbeddingResponse
+
+try:
+    from meteorjson import loads as _loads
+except ImportError:
+    from json import loads as _loads
 
 _FLOAT_ONLY: Final = frozenset({float})
 _NO_VECTOR: Final[Sequence[object]] = ()
@@ -42,7 +46,7 @@ def embedding_response_dict(
     if getattr(getattr(raw_response, "_client", None), "_strict_response_validation", False):
         return None
     try:
-        payload: Final[object] = meteorjson.loads(http_response.content)
+        payload: Final[object] = _loads(http_response.content)
     except ValueError:
         return None
     items: Final = _items(payload)
