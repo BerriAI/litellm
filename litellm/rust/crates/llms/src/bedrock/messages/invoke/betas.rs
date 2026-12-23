@@ -101,6 +101,24 @@ fn user_betas(headers: &Headers) -> BTreeSet<String> {
         .collect()
 }
 
+pub(super) fn without_dangerous_tool_use_betas(headers: Headers) -> Headers {
+    headers
+        .into_iter()
+        .filter_map(|(name, value)| {
+            if !name.eq_ignore_ascii_case(BETA_HEADER) {
+                return Some((name, value));
+            }
+            let kept = value
+                .split(',')
+                .map(str::trim)
+                .filter(|beta| !beta.is_empty() && !is_dangerous_tool_use(beta))
+                .collect::<Vec<_>>()
+                .join(",");
+            (!kept.is_empty()).then_some((name, kept))
+        })
+        .collect()
+}
+
 fn tools(value: Option<&Value>) -> &[Value] {
     match value {
         Some(Value::Array(tools)) => tools,
@@ -658,40 +676,53 @@ mod tests {
     #[case::with_safeguards(
         json!({"safeguards": {"mode": "block"}}),
         "anthropic-beta",
-        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"])
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"]),
+        Some("context-1m-2025-08-07")
     )]
     #[case::without_safeguards(
         json!({}),
         "anthropic-beta",
-        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"]),
+        Some("context-1m-2025-08-07")
     )]
     #[case::capitalized_header(
         json!({}),
         "Anthropic-Beta",
-        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"]),
+        Some("context-1m-2025-08-07")
     )]
-    fn the_callers_betas_reach_the_body_and_the_header(
+    #[case::only_a_newer_one_with_safeguards(
+        json!({"safeguards": []}),
+        "anthropic-beta",
+        "dangerous-tool-use-2099-01-01",
+        json!(["dangerous-tool-use-2099-01-01"]),
+        None
+    )]
+    #[case::only_dangerous_tool_use_betas_without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
+        json!(["dangerous-tool-use-2099-01-01"]),
+        None
+    )]
+    fn dangerous_tool_use_betas_reach_only_the_body(
         #[case] params: Value,
         #[case] name: &str,
-        #[case] expected: Value,
+        #[case] sent: &str,
+        #[case] expected_body: Value,
+        #[case] expected_header: Option<&str>,
     ) {
         let (body, headers) = sent_with_headers(
             params,
             MessagesModelCapabilities::default(),
-            vec![(
-                name.to_string(),
-                "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07"
-                    .to_string(),
-            )],
+            vec![(name.to_string(), sent.to_string())],
             false,
         );
-        assert_eq!(body["anthropic_beta"], expected);
-        assert_eq!(
-            beta_header(&headers),
-            Some(
-                "context-1m-2025-08-07,dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01"
-            )
-        );
+        assert_eq!(body["anthropic_beta"], expected_body);
+        assert_eq!(beta_header(&headers), expected_header);
     }
 
     #[rstest]

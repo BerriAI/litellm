@@ -901,6 +901,66 @@ async fn safeguards_forward_a_newer_dangerous_tool_use_beta_alone(
 }
 
 #[rstest]
+#[case::invoke_newer_beside_another(
+    "bedrock",
+    json!({"safeguards": []}),
+    "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
+    Some("context-1m-2025-08-07"),
+    json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])
+)]
+#[case::invoke_newer_alone(
+    "bedrock",
+    json!({"safeguards": []}),
+    "dangerous-tool-use-2099-01-01",
+    None,
+    json!(["dangerous-tool-use-2099-01-01"])
+)]
+#[case::invoke_default_and_newer_without_safeguards(
+    "bedrock",
+    json!({}),
+    "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
+    None,
+    json!(["dangerous-tool-use-2099-01-01"])
+)]
+#[case::mantle_keeps_the_header(
+    "bedrock_mantle",
+    json!({"safeguards": []}),
+    "dangerous-tool-use-2099-01-01",
+    Some("dangerous-tool-use-2099-01-01"),
+    Value::Null
+)]
+#[tokio::test]
+async fn bedrock_sends_a_dangerous_tool_use_beta_once(
+    call: MessagesCall,
+    #[case] provider: &str,
+    #[case] fields: Value,
+    #[case] sent: &str,
+    #[case] header: Option<&str>,
+    #[case] body: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some(provider.into()),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            extra_headers: headers([("anthropic-beta", sent)]),
+            ..call
+        },
+        fields,
+    ))
+    .await;
+
+    let request = only_request(&upstream).await;
+    assert_eq!(
+        request.header_values("anthropic-beta"),
+        header.into_iter().collect::<Vec<_>>()
+    );
+    assert_eq!(request.json()["anthropic_beta"], body);
+}
+
+#[rstest]
 #[tokio::test]
 async fn null_safeguards_are_dropped_instead_of_sent_without_their_beta(
     call: MessagesCall,

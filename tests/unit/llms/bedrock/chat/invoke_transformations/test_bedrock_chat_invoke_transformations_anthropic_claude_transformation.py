@@ -2644,20 +2644,49 @@ def _text_reply(request: httpx.Request) -> httpx.Response:
 
 @pytest.mark.usefixtures("local_model_cost_map", "local_beta_headers_config")
 @pytest.mark.parametrize(
-    ("model", "body_betas"),
+    ("model", "request_params", "client_betas", "sent_header", "body_betas"),
     [
         pytest.param(
             "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            ["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"],
+            {},
+            f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            "context-1m-2025-08-07",
+            ["context-1m-2025-08-07", NEWER_DANGEROUS_TOOL_USE_BETA],
             id="invoke",
         ),
-        pytest.param("bedrock/mantle/anthropic.claude-scripted-9", None, id="mantle"),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {"safeguards": []},
+            NEWER_DANGEROUS_TOOL_USE_BETA,
+            None,
+            [NEWER_DANGEROUS_TOOL_USE_BETA],
+            id="invoke-newer-alone-with-safeguards",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {},
+            f"{DANGEROUS_TOOL_USE_BETA},{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            None,
+            [NEWER_DANGEROUS_TOOL_USE_BETA],
+            id="invoke-default-and-newer-without-safeguards",
+        ),
+        pytest.param(
+            "bedrock/mantle/anthropic.claude-scripted-9",
+            {},
+            f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            None,
+            id="mantle",
+        ),
     ],
 )
-def test_bedrock_claude_chat_sends_the_callers_beta_header_and_the_invoke_body_betas(
-    model: str, body_betas: list[str] | None
+def test_bedrock_claude_chat_invoke_sends_a_dangerous_tool_use_beta_once_in_the_body(
+    model: str,
+    request_params: dict[str, object],
+    client_betas: str,
+    sent_header: str | None,
+    body_betas: list[str] | None,
 ) -> None:
-    client_betas: Final = "context-1m-2025-08-07,dangerous-tool-use-2099-01-01"
     respond: Final = MagicMock(wraps=_text_reply)
 
     litellm.completion(
@@ -2669,8 +2698,9 @@ def test_bedrock_claude_chat_sends_the_callers_beta_header_and_the_invoke_body_b
         aws_secret_access_key="fake-secret",
         aws_region_name="us-east-1",
         client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **request_params,
     )
 
     (sent,) = respond.call_args.args
-    assert sent.headers.get("anthropic-beta") == client_betas
+    assert sent.headers.get("anthropic-beta") == sent_header
     assert json.loads(sent.content).get("anthropic_beta") == body_betas

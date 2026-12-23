@@ -117,21 +117,23 @@ def test_invoke_messages_with_safeguards_keeps_the_dangerous_beta(gateway: Gatew
     assert {KEPT_BETA, DANGEROUS_TOOL_USE_BETA} <= sent, sent
 
 
-def test_invoke_messages_with_safeguards_forwards_a_newer_dangerous_beta_alone(gateway: Gateway) -> None:
+@pytest.mark.parametrize(
+    ("client_betas", "header_betas"),
+    [(f"{KEPT_BETA},{NEWER_DANGEROUS_TOOL_USE_BETA}", {KEPT_BETA}), (NEWER_DANGEROUS_TOOL_USE_BETA, None)],
+    ids=["beside_another_beta", "alone"],
+)
+def test_invoke_messages_with_safeguards_forwards_a_newer_dangerous_beta_once_in_the_body(
+    gateway: Gateway, client_betas: str, header_betas: set[str] | None
+) -> None:
     with wire_server(_peer) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(
             model=f"bedrock/{CLAUDE_ID}", api_key=TOKEN, aws_region_name="us-east-1", api_base=wire.url
         )
-        sent: Final = _invoke_body_betas(
-            _delivered(
-                gateway,
-                wire,
-                "/v1/messages",
-                _messages_body(model, safeguards=SAFEGUARDS),
-                f"{KEPT_BETA},{NEWER_DANGEROUS_TOOL_USE_BETA}",
-            )
+        sent: Final = _delivered(
+            gateway, wire, "/v1/messages", _messages_body(model, safeguards=SAFEGUARDS), client_betas
         )
-    assert sent == {KEPT_BETA, NEWER_DANGEROUS_TOOL_USE_BETA}, sent
+    assert (_header_betas(sent) if "anthropic-beta" in sent.headers else None) == header_betas, sent.headers
+    assert _invoke_body_betas(sent) == {*(header_betas or ()), NEWER_DANGEROUS_TOOL_USE_BETA}
 
 
 @pytest.mark.parametrize(
@@ -163,7 +165,7 @@ def test_invoke_chat_shaped_routes_without_safeguards_drop_only_the_dangerous_be
     ],
     ids=["messages", "chat_completions", "responses"],
 )
-def test_invoke_without_safeguards_keeps_a_newer_dangerous_beta_and_the_beta_header(
+def test_invoke_without_safeguards_keeps_a_newer_dangerous_beta_in_the_body_only(
     gateway: Gateway, route: str, path: str, build: Callable[[str], dict[str, JsonValue]]
 ) -> None:
     with wire_server(_peer) as wire, gateway.scenario() as scenario:
@@ -177,7 +179,7 @@ def test_invoke_without_safeguards_keeps_a_newer_dangerous_beta_and_the_beta_hea
             build(model),
             f"{KEPT_BETA},{NEWER_DANGEROUS_TOOL_USE_BETA},{DANGEROUS_TOOL_USE_BETA}",
         )
-    assert KEPT_BETA in _header_betas(sent), sent.headers
+    assert _header_betas(sent) == {KEPT_BETA}, sent.headers
     assert _invoke_body_betas(sent) == {KEPT_BETA, NEWER_DANGEROUS_TOOL_USE_BETA}
 
 

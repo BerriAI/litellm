@@ -664,9 +664,22 @@ _PROVIDERS: Final = MappingProxyType(
             client_beta=f"{NEWER_BETA},{_CONTEXT_1M_BETA}",
             target="/model/anthropic.claude-sonnet-4-5-20250929-v1:0/invoke",
             auth=("authorization", "Bearer synthetic-bedrock-bearer"),
-            expected_beta=f"{_CONTEXT_1M_BETA},{NEWER_BETA}",
+            expected_beta=_CONTEXT_1M_BETA,
             keys=frozenset({"anthropic_beta", "anthropic_version", "max_tokens", "messages"}),
             body_beta=[_CONTEXT_1M_BETA, NEWER_BETA],
+        ),
+        "D35_bedrock_invoke_with_only_a_newer_dangerous_tool_use_header": _ProviderCase(
+            parameters={
+                "model": "bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                "api_key": "synthetic-bedrock-bearer",
+                "aws_region_name": "us-east-1",
+            },
+            client_beta=NEWER_BETA,
+            target="/model/anthropic.claude-sonnet-4-5-20250929-v1:0/invoke",
+            auth=("authorization", "Bearer synthetic-bedrock-bearer"),
+            expected_beta=None,
+            keys=frozenset({"anthropic_beta", "anthropic_version", "max_tokens", "messages"}),
+            body_beta=[NEWER_BETA],
         ),
         "D34_bedrock_mantle_with_a_newer_dangerous_tool_use_header": _ProviderCase(
             parameters={

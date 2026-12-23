@@ -128,6 +128,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         return frozenset()
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
+    SENDS_DANGEROUS_TOOL_USE_BETA_HEADER = False
 
     def get_error_class(
         self,

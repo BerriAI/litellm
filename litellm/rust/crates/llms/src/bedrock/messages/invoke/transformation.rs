@@ -54,7 +54,7 @@ use crate::bedrock::{
     request_metadata::{bedrock_request_metadata_headers, merge_bedrock_invoke_headers},
 };
 
-use super::{request, stream};
+use super::{betas, request, stream};
 
 const INVOKE_MODEL_PREFIX: &str = "invoke/";
 
@@ -383,12 +383,13 @@ impl MessagesDialect for BedrockInvokeMessagesConfig {
         headers: Headers,
         context: &MessagesTransformContext,
     ) -> Result<(MessagesRequest, Headers), Error> {
-        request::transform_anthropic_messages_request(
+        let (request, headers) = request::transform_anthropic_messages_request(
             request,
             context,
             headers,
             &request::BEDROCK_INVOKE_REQUEST_SETTINGS,
-        )
+        )?;
+        Ok((request, betas::without_dangerous_tool_use_betas(headers)))
     }
 
     fn wire_body(&self, body: Value) -> Value {
