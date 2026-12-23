@@ -115,6 +115,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (
     validate_key_list_check,
     validate_key_team_change,
 )
+from litellm.proxy.management_helpers.holder_permissions import PermissionEdit
 from litellm.proxy.proxy_server import app, budget_windows_absent_cache_key
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.cache_invalidation import PythonCaches
@@ -1262,13 +1263,7 @@ async def test_key_generation_with_mcp_tool_permissions(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_key_update_prepares_existing_object_permission_without_writing():
-    from unittest.mock import AsyncMock, MagicMock
-
-    from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_VerificationToken
-    from litellm.proxy.management_endpoints.key_management_endpoints import (
-        _prepare_key_update_object_permission,
-        _write_prepared_key_update_object_permission,
-    )
+    from litellm.proxy._types import LiteLLM_ObjectPermissionBase
 
     mock_prisma_client = AsyncMock()
     existing_key_row = LiteLLM_VerificationToken(
@@ -1286,47 +1281,31 @@ async def test_key_update_prepares_existing_object_permission_without_writing():
     permission_upsert = AsyncMock()
     mock_prisma_client.db.litellm_objectpermissiontable.upsert = permission_upsert
 
-    object_permission_data = LiteLLM_ObjectPermissionBase(vector_stores=["new_store"]).model_dump(
-        exclude_unset=True, exclude_none=True
-    )
-    upsert = await _prepare_key_update_object_permission(
-        object_permission_data=object_permission_data,
-        existing_key_row=existing_key_row,
-        prisma_client=mock_prisma_client,
+    edit: Final = await _plan_key_permission(
+        LiteLLM_ObjectPermissionBase(vector_stores=["new_store"]).model_dump(exclude_unset=True, exclude_none=True),
+        existing_key_row,
+        mock_prisma_client,
     )
 
-    assert upsert is not None
-    assert upsert.object_permission_id == "existing_perm_id_123"
-    assert upsert.record["vector_stores"] == ["new_store"]
+    assert edit.write.object_permission_id == "existing_perm_id_123"
+    assert edit.write.record["vector_stores"] == ["new_store"]
     permission_upsert.assert_not_awaited()
     mock_prisma_client.db.litellm_objectpermissiontable.find_unique.assert_awaited_once_with(
         where={"object_permission_id": "existing_perm_id_123"}
     )
 
-    result = await _write_prepared_key_update_object_permission(
-        data_json={"user_id": "user123"},
-        upsert=upsert,
-        prisma_client=mock_prisma_client,
-    )
+    written: Final = await _write_key_with_permission(mock_prisma_client, existing_key_row, edit)
 
-    assert result == {"user_id": "user123", "object_permission_id": "existing_perm_id_123"}
+    assert written["user_id"] == "user123"
+    assert written["object_permission_id"] == "existing_perm_id_123"
     permission_upsert.assert_awaited_once_with(
         where={"object_permission_id": "existing_perm_id_123"},
-        data={"create": upsert.record, "update": upsert.record},
+        data={"create": edit.write.record, "update": edit.write.record},
     )
 
 
 @pytest.mark.asyncio
 async def test_key_update_prepares_json_object_permission_and_upserts_new_row():
-    import json
-    from unittest.mock import AsyncMock
-
-    from litellm.proxy._types import LiteLLM_VerificationToken
-    from litellm.proxy.management_endpoints.key_management_endpoints import (
-        _prepare_key_update_object_permission,
-        _write_prepared_key_update_object_permission,
-    )
-
     mock_prisma_client = AsyncMock()
     existing_key_row = LiteLLM_VerificationToken(
         token="test_token_hash_2",
@@ -1338,37 +1317,25 @@ async def test_key_update_prepares_json_object_permission_and_upserts_new_row():
     permission_upsert = AsyncMock()
     mock_prisma_client.db.litellm_objectpermissiontable.upsert = permission_upsert
 
-    upsert = await _prepare_key_update_object_permission(
-        object_permission_data=json.dumps({"vector_stores": ["brand_new_store"]}),
-        existing_key_row=existing_key_row,
-        prisma_client=mock_prisma_client,
+    edit: Final = await _plan_key_permission(
+        json.dumps({"vector_stores": ["brand_new_store"]}), existing_key_row, mock_prisma_client
     )
 
-    assert upsert is not None
-    assert upsert.record["vector_stores"] == ["brand_new_store"]
+    assert edit.write.record["vector_stores"] == ["brand_new_store"]
     permission_upsert.assert_not_awaited()
-    result = await _write_prepared_key_update_object_permission(
-        data_json={},
-        upsert=upsert,
-        prisma_client=mock_prisma_client,
-    )
 
-    assert result["object_permission_id"] == upsert.object_permission_id
+    written: Final = await _write_key_with_permission(mock_prisma_client, existing_key_row, edit)
+
+    assert written["object_permission_id"] == edit.write.object_permission_id
     permission_upsert.assert_awaited_once_with(
-        where={"object_permission_id": upsert.object_permission_id},
-        data={"create": upsert.record, "update": upsert.record},
+        where={"object_permission_id": edit.write.object_permission_id},
+        data={"create": edit.write.record, "update": edit.write.record},
     )
 
 
 @pytest.mark.asyncio
 async def test_key_update_recreates_missing_object_permission_with_existing_id():
-    from unittest.mock import AsyncMock
-
-    from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_VerificationToken
-    from litellm.proxy.management_endpoints.key_management_endpoints import (
-        _prepare_key_update_object_permission,
-        _write_prepared_key_update_object_permission,
-    )
+    from litellm.proxy._types import LiteLLM_ObjectPermissionBase
 
     mock_prisma_client = AsyncMock()
     existing_key_row = LiteLLM_VerificationToken(
@@ -1381,26 +1348,88 @@ async def test_key_update_recreates_missing_object_permission_with_existing_id()
     permission_upsert = AsyncMock()
     mock_prisma_client.db.litellm_objectpermissiontable.upsert = permission_upsert
 
-    upsert = await _prepare_key_update_object_permission(
-        object_permission_data=LiteLLM_ObjectPermissionBase(vector_stores=["recreated_store"]).model_dump(
+    edit: Final = await _plan_key_permission(
+        LiteLLM_ObjectPermissionBase(vector_stores=["recreated_store"]).model_dump(
             exclude_unset=True, exclude_none=True
         ),
-        existing_key_row=existing_key_row,
-        prisma_client=mock_prisma_client,
+        existing_key_row,
+        mock_prisma_client,
     )
 
-    assert upsert is not None
-    assert upsert.object_permission_id == "missing_perm_id_789"
+    assert edit.write.object_permission_id == "missing_perm_id_789"
     permission_upsert.assert_not_awaited()
-    await _write_prepared_key_update_object_permission(
-        data_json={},
-        upsert=upsert,
-        prisma_client=mock_prisma_client,
-    )
+    await _write_key_with_permission(mock_prisma_client, existing_key_row, edit)
     permission_upsert.assert_awaited_once_with(
         where={"object_permission_id": "missing_perm_id_789"},
-        data={"create": upsert.record, "update": upsert.record},
+        data={"create": edit.write.record, "update": edit.write.record},
     )
+
+
+@pytest.mark.asyncio
+async def test_key_update_answers_a_vanished_key_as_main_does():
+    """A key deleted mid-request is answered with no fields and no error, permission or not."""
+    from litellm.proxy.management_endpoints.key_management_endpoints import _update_key_row_in_transaction
+
+    mock_prisma_client = AsyncMock()
+    existing_key_row = LiteLLM_VerificationToken(token="vanished-token", object_permission_id=None)
+    mock_prisma_client.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=None)
+    edit: Final = await _plan_key_permission({"vector_stores": ["vs-1"]}, existing_key_row, mock_prisma_client)
+    _save_permissions_on_db(mock_prisma_client, None)
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=None)
+
+    result: Final = await _update_key_row_in_transaction(
+        prisma_client=mock_prisma_client,
+        key=existing_key_row.token,
+        data=UpdateKeyRequest(key=existing_key_row.token),
+        non_default_values={},
+        existing_key_row=existing_key_row,
+        changed_by="admin-user",
+        permission=edit,
+    )
+
+    assert result["data"] == {}
+
+
+async def _plan_key_permission(
+    sent: object, existing_key_row: LiteLLM_VerificationToken, prisma_client: AsyncMock
+) -> PermissionEdit:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _plan_key_permission_edit
+
+    edit: Final = await _plan_key_permission_edit(sent, existing_key_row, prisma_client)
+    assert edit is not None
+    return edit
+
+
+async def _write_key_with_permission(
+    prisma_client: AsyncMock, existing_key_row: LiteLLM_VerificationToken, edit: PermissionEdit
+) -> Mapping[str, object]:
+    """The key row as the update's transaction writes it, after saving ``edit`` in that transaction."""
+    from litellm.proxy.management_endpoints.key_management_endpoints import _update_key_row_in_transaction
+
+    _save_permissions_on_db(prisma_client, existing_key_row.object_permission_id)
+    await _update_key_row_in_transaction(
+        prisma_client=prisma_client,
+        key=existing_key_row.token,
+        data=UpdateKeyRequest(key=existing_key_row.token),
+        non_default_values={"user_id": existing_key_row.user_id},
+        existing_key_row=existing_key_row,
+        changed_by="admin-user",
+        permission=edit,
+    )
+    return prisma_client.db.litellm_verificationtoken.update.await_args.kwargs["data"]
+
+
+def _save_permissions_on_db(prisma_client: AsyncMock, held_permission_id: str | None) -> None:
+    """A key update with a permission runs in one transaction; the mock runs it on ``db``, whose locked
+    key row names ``held_permission_id``."""
+    _run_transactions_on_db(prisma_client)
+
+    async def query_raw(query: str, *_args: object) -> list[dict[str, str | None]]:
+        locks: Final = query.startswith("SELECT object_permission_id ")
+        return [{"object_permission_id": held_permission_id}] if locks else []
+
+    prisma_client.db.query_raw = AsyncMock(side_effect=query_raw)
+    prisma_client.jsonify_object = MagicMock(side_effect=lambda data: dict(data))
 
 
 @pytest.mark.asyncio
@@ -2839,7 +2868,7 @@ async def test_key_window_writers_keep_committed_resets_without_merging_admin_ed
     current_reset: str, expected_reset: str,
 ) -> None:
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        _update_key_row, _update_key_row_with_soft_budget, _write_key_update,
+        _update_key_row, _update_key_row_in_transaction, _write_key_update,
     )
     from litellm.proxy.utils import PrismaClient
 
@@ -2870,7 +2899,7 @@ async def test_key_window_writers_keep_committed_resets_without_merging_admin_ed
     elif writer == "project":
         await _update_key_row_assigning_project(database, existing.token, {**payload, "project_id": "p"}, existing)
     elif writer == "soft_budget":
-        await _update_key_row_with_soft_budget(
+        await _update_key_row_in_transaction(
             database, existing.token, UpdateKeyRequest(key=existing.token, soft_budget=5.0), payload, existing, "admin",
         )
     else:
@@ -8107,7 +8136,13 @@ async def _run_bulk_update_on_one_key(
     mock_prisma_client.tx = MagicMock()
     transaction: Final = mock_prisma_client.tx.return_value.__aenter__.return_value
     transaction.query_raw = AsyncMock(return_value=[key_in_db.model_dump()])
-    transaction.litellm_verificationtoken.update = AsyncMock(return_value=key_in_db)
+    transaction.execute_raw = AsyncMock()
+    transaction.litellm_objectpermissiontable.upsert = mock_prisma_client.db.litellm_objectpermissiontable.upsert
+    transaction.litellm_verificationtoken.update = AsyncMock(
+        side_effect=lambda **written: key_in_db.model_copy(
+            update={"object_permission_id": written["data"].get("object_permission_id")}
+        )
+    )
     _setup_update_key_mocks(monkeypatch, mock_prisma_client)
     if user_api_key_cache is not None:
         monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache)
@@ -14950,6 +14985,10 @@ def _record_object_permission_writes(mock_prisma_client: AsyncMock, events: list
         return MagicMock(object_permission_id=_OBJECT_PERMISSION_ID_AFTER_POLICY)
 
     mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock(side_effect=upsert)
+    _save_permissions_on_db(mock_prisma_client, _OBJECT_PERMISSION_ID_AFTER_POLICY)
+    updated_row: Final = MagicMock()
+    updated_row.model_dump.return_value = {"max_budget": 50.0, "team_id": "team-a"}
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=updated_row)
 
 
 def _recording_policy(events: list[str], allowed: bool):
@@ -14969,6 +15008,7 @@ def _assert_permission_row_written_after_policy(events: list[str], written: Mapp
 def _assert_permission_row_untouched(mock_prisma_client: AsyncMock, events: list[str]) -> None:
     assert events == ["policy"]
     mock_prisma_client.db.litellm_objectpermissiontable.upsert.assert_not_awaited()
+    mock_prisma_client.db.litellm_verificationtoken.update.assert_not_awaited()
 
 
 def _update_with_object_permission(max_budget: float) -> UpdateKeyRequest:
@@ -15007,7 +15047,7 @@ async def test_update_key_fn_writes_the_object_permission_row_only_after_the_pol
 
     await _update_key_fn_with_object_permission(max_budget=50.0)
 
-    _assert_permission_row_written_after_policy(events, mock_prisma_client.update_data.await_args.kwargs["data"])
+    _assert_permission_row_written_after_policy(events, mock_prisma_client.db.litellm_verificationtoken.update.await_args.kwargs["data"])
 
 
 @pytest.mark.asyncio
@@ -15025,9 +15065,6 @@ async def test_update_key_fn_denied_by_the_policy_leaves_the_object_permission_r
 @pytest.mark.asyncio
 async def test_process_single_key_update_writes_the_object_permission_row_only_after_the_policy_allows():
     mock_prisma_client = AsyncMock()
-    updated_row = MagicMock()
-    updated_row.model_dump.return_value = {"max_budget": 50.0, "team_id": "team-a"}
-    mock_prisma_client.update_data = AsyncMock(return_value={"data": updated_row})
     events: list[str] = []
     _record_object_permission_writes(mock_prisma_client, events)
 
@@ -15035,7 +15072,7 @@ async def test_process_single_key_update_writes_the_object_permission_row_only_a
         mock_prisma_client, _update_with_object_permission(max_budget=50.0), _recording_policy(events, allowed=True)
     )
 
-    _assert_permission_row_written_after_policy(events, mock_prisma_client.update_data.await_args.kwargs["data"])
+    _assert_permission_row_written_after_policy(events, mock_prisma_client.db.litellm_verificationtoken.update.await_args.kwargs["data"])
 
 
 @pytest.mark.asyncio
@@ -15059,7 +15096,9 @@ async def test_process_single_key_update_denied_by_the_policy_leaves_the_object_
 async def test_regenerate_writes_the_object_permission_row_only_after_the_policy_allows():
     mock_prisma_client = _make_regenerate_mock_prisma()
     events: list[str] = []
+    rotate: Final = mock_prisma_client.db.litellm_verificationtoken.update
     _record_object_permission_writes(mock_prisma_client, events)
+    mock_prisma_client.db.litellm_verificationtoken.update = rotate
     data = RegenerateKeyRequest(max_budget=50.0, object_permission=LiteLLM_ObjectPermissionBase(vector_stores=["vs-1"]))
     existing_key: Final = _make_regenerate_existing_key().model_copy(
         update={"object_permission_id": _OBJECT_PERMISSION_ID_AFTER_POLICY}
@@ -21307,6 +21346,9 @@ async def test_regenerate_key_that_lost_a_concurrent_rotation_writes_nothing(
     database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
     tx.litellm_verificationtoken.update = AsyncMock(return_value=None)
     tx.litellm_budgettable.create = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    tx.query_raw = AsyncMock(return_value=[])
+    tx.execute_raw = AsyncMock()
+    tx.litellm_objectpermissiontable.upsert = AsyncMock()
     database.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=None)
 
     with (
@@ -22893,9 +22935,9 @@ async def test_apply_soft_budget_update_keeps_existing_budget_id_out_of_token_up
 
 
 @pytest.mark.asyncio
-async def test_update_key_row_with_soft_budget_updates_budget_and_key_in_transaction():
+async def test_update_key_row_in_transaction_updates_budget_and_key_in_transaction():
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        _update_key_row_with_soft_budget,
+        _update_key_row_in_transaction,
     )
 
     existing_key = LiteLLM_VerificationToken(token="test-token", budget_id=None)
@@ -22916,7 +22958,7 @@ async def test_update_key_row_with_soft_budget_updates_budget_and_key_in_transac
     prisma_client.tx.return_value = tx_context
     prisma_client.jsonify_object = lambda data: dict(data)
 
-    result = await _update_key_row_with_soft_budget(
+    result = await _update_key_row_in_transaction(
         prisma_client=prisma_client,
         key="sk-test",
         data=UpdateKeyRequest(key="sk-test", soft_budget=25.0),
@@ -22940,9 +22982,9 @@ async def test_update_key_row_with_soft_budget_updates_budget_and_key_in_transac
 
 
 @pytest.mark.asyncio
-async def test_update_key_row_with_soft_budget_propagates_transaction_error():
+async def test_update_key_row_in_transaction_propagates_transaction_error():
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        _update_key_row_with_soft_budget,
+        _update_key_row_in_transaction,
     )
 
     existing_key = LiteLLM_VerificationToken(token="test-token", budget_id=None)
@@ -22958,7 +23000,7 @@ async def test_update_key_row_with_soft_budget_propagates_transaction_error():
     prisma_client.jsonify_object = lambda data: dict(data)
 
     with pytest.raises(RuntimeError, match="update failed"):
-        await _update_key_row_with_soft_budget(
+        await _update_key_row_in_transaction(
             prisma_client=prisma_client,
             key="sk-test",
             data=UpdateKeyRequest(key="sk-test", soft_budget=25.0),
@@ -23348,31 +23390,40 @@ async def test_project_assignment_write_rejects_when_row_gained_project():
 
 @pytest.mark.asyncio
 async def test_project_assignment_write_upserts_object_permission_in_same_tx():
+    from litellm.proxy.management_endpoints.key_management_endpoints import _update_key_row_in_transaction
+
     database = MagicMock()
     database.jsonify_object = lambda data: dict(data)
     database.db.litellm_objectpermissiontable.find_unique = AsyncMock(return_value=None)
     tx: Final = database.tx.return_value.__aenter__.return_value
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    tx.query_raw = AsyncMock(return_value=[{"object_permission_id": None}])
+    tx.execute_raw = AsyncMock()
     tx.litellm_verificationtoken.update_many = AsyncMock(return_value=1)
-    permission_row = MagicMock()
-    permission_row.object_permission_id = "perm-lit-01"
-    tx.litellm_objectpermissiontable.upsert = AsyncMock(return_value=permission_row)
+    tx.litellm_objectpermissiontable.upsert = AsyncMock()
     row = MagicMock()
     row.model_dump = MagicMock(return_value={"project_id": "project-orbit"})
     tx.litellm_verificationtoken.find_unique = AsyncMock(return_value=row)
     existing: Final = LiteLLM_VerificationToken(
         token="project-assign-token", project_id=None, team_id="team-lit-5823"
     )
+    edit: Final = await _plan_key_permission({"agents": ["agent-a"]}, existing, database)
 
-    result: Final = await _update_key_row_assigning_project(
+    result: Final = await _update_key_row_in_transaction(
         prisma_client=database,
         key="sk-assign",
-        non_default_values={"project_id": "project-orbit", "object_permission": {"agents": ["agent-a"]}},
+        data=UpdateKeyRequest(key="sk-assign", project_id="project-orbit"),
+        non_default_values={"project_id": "project-orbit"},
         existing_key_row=existing,
+        changed_by="admin-user",
+        expect_unassigned_project=True,
+        permission=edit,
     )
 
     tx.litellm_objectpermissiontable.upsert.assert_awaited_once()
+    saved_id: Final = tx.litellm_objectpermissiontable.upsert.await_args.kwargs["where"]["object_permission_id"]
     update_data: Final = tx.litellm_verificationtoken.update_many.await_args.kwargs["data"]
-    assert update_data["object_permission_id"] == "perm-lit-01"
+    assert update_data["object_permission_id"] == saved_id
     assert "object_permission" not in update_data
     assert result["data"] == {"project_id": "project-orbit"}
 
@@ -23403,35 +23454,38 @@ async def test_project_assignment_write_matches_null_models_column():
     assert result["data"]["project_id"] == "project-orbit"
 
 
-@pytest.mark.usefixtures("project_assignment_team")
 @pytest.mark.asyncio
-async def test_project_assignment_write_strips_explicit_null_object_permission():
+async def test_project_assignment_write_strips_explicit_null_object_permission(
+    monkeypatch: pytest.MonkeyPatch, project_assignment_team: RustAuthStores
+):
     stored: Final = {
         "token": _hash_token_if_needed("sk-assign"),
         "project_id": None,
         "team_id": "team-lit-5823",
-        "models": None,
+        "models": ["model-orbit"],
         "max_budget": None,
         "object_permission_id": None,
     }
-    database: Final = _project_assignment_prisma(stored_row=stored)
     existing: Final = LiteLLM_VerificationToken(
-        token=stored["token"], project_id=None, team_id="team-lit-5823", models=[]
+        token=stored["token"], project_id=None, team_id="team-lit-5823", models=["model-orbit"]
     )
-    update_values: Final = await prepare_key_update_data(
+    database: Final = _assignment_project_update_prisma(project_assignment_team, stored)
+    database.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing)
+    _setup_assignment_update_mocks(monkeypatch, database, await _cache_with_project("project-orbit", ["model-orbit"]))
+
+    result: Final = await update_key_fn(
+        request=MagicMock(),
         data=UpdateKeyRequest(key="sk-assign", project_id="project-orbit", object_permission=None),
-        existing_key_row=existing,
-    )
-    assert "object_permission" in update_values
-
-    result: Final = await _update_key_row_assigning_project(
-        prisma_client=database,
-        key="sk-assign",
-        non_default_values=update_values,
-        existing_key_row=existing,
+        user_api_key_dict=UserAPIKeyAuth(
+            user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin", user_id="admin-user"
+        ),
+        litellm_changed_by=None,
     )
 
-    assert result["data"]["project_id"] == "project-orbit"
+    written: Final = database.tx.return_value.__aenter__.return_value.litellm_verificationtoken.update_many
+    written.assert_awaited_once()
+    assert "object_permission" not in written.await_args.kwargs["data"]
+    assert result["project_id"] == "project-orbit"
 
 
 @pytest.mark.usefixtures("project_assignment_team")
@@ -24939,8 +24993,9 @@ async def test_key_update_invalidates_cached_object_permission(monkeypatch):
         return_value=existing_key_row
     )
     updated_key = MagicMock()
-    updated_key.model_dump.return_value = {"user_id": "user-123"}
-    mock_prisma_client.update_data = AsyncMock(return_value={"data": updated_key})
+    updated_key.model_dump.return_value = {"user_id": "user-123", "object_permission_id": permission_id}
+    _save_permissions_on_db(mock_prisma_client, permission_id)
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=updated_key)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
     user_api_key_cache = UserApiKeyCache()
@@ -25034,6 +25089,12 @@ async def test_key_regeneration_invalidates_cached_object_permission(
     existing_key = _make_regenerate_existing_key()
     if key_has_permission:
         existing_key.object_permission_id = permission_id
+
+    async def lock_row(query: str, *_args: object) -> list[dict[str, str | None]]:
+        locks: Final = query.startswith("SELECT object_permission_id ")
+        return [{"object_permission_id": existing_key.object_permission_id}] if locks else []
+
+    mock_prisma_client.db.query_raw = AsyncMock(side_effect=lock_row)
     user_api_key_cache = UserApiKeyCache()
     assert (
         await get_object_permission(
@@ -25158,8 +25219,9 @@ async def test_key_update_evicts_object_permission_before_key_object(monkeypatch
     )
     mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=existing_key_row)
     updated_key = MagicMock()
-    updated_key.model_dump.return_value = {"user_id": "user-123"}
-    mock_prisma_client.update_data = AsyncMock(return_value={"data": updated_key})
+    updated_key.model_dump.return_value = {"user_id": "user-123", "object_permission_id": permission_id}
+    _save_permissions_on_db(mock_prisma_client, permission_id)
+    mock_prisma_client.db.litellm_verificationtoken.update = AsyncMock(return_value=updated_key)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
     with patch(
@@ -26673,7 +26735,7 @@ async def test_key_duration_edits_use_the_writers_current_schedule(
 ) -> None:
     import time_machine
     from litellm.proxy.management_endpoints.key_management_endpoints import (
-        _update_key_row, _update_key_row_with_soft_budget, _write_key_update,
+        _update_key_row, _update_key_row_in_transaction, _write_key_update,
     )
     from litellm.proxy.utils import PrismaClient
 
@@ -26697,7 +26759,7 @@ async def test_key_duration_edits_use_the_writers_current_schedule(
         elif writer == "project":
             await _update_key_row_assigning_project(database, stale.token, {**payload, "project_id": "p"}, stale)
         elif writer == "soft_budget":
-            await _update_key_row_with_soft_budget(database, stale.token, request, payload, stale, "admin")
+            await _update_key_row_in_transaction(database, stale.token, request, payload, stale, "admin")
         else:
             await _write_key_update(database, stale.token, {**payload, "token": "rotated"}, stale)
     write: Final = tx.litellm_verificationtoken.update_many if writer == "project" else tx.litellm_verificationtoken.update

@@ -1,0 +1,79 @@
+"""The object permission of a key: planned before anything is written, saved in the key's own transaction."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Literal
+
+from typing_extensions import LiteralString
+
+from litellm.proxy.management_helpers.object_permission_utils import (
+    ObjectPermissionUpsert,
+    prepare_object_permission_upsert,
+)
+from litellm.repositories.prisma_protocols import DatabaseClient, TransactionDatabase
+
+if TYPE_CHECKING:
+    from litellm.proxy.db.prisma_client import PrismaTransaction
+
+_LOCK: Final[Mapping[Literal["key"], LiteralString]] = MappingProxyType(
+    {"key": 'SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token = $1 FOR UPDATE'}
+)
+_LINK: Final[Mapping[Literal["key"], LiteralString]] = MappingProxyType(
+    {"key": 'UPDATE "LiteLLM_VerificationToken" SET object_permission_id = $1 WHERE token = $2'}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionHolder:
+    """A row that links a permission row. ``permission_id`` is the link when the edit was planned."""
+
+    kind: Literal["key"]
+    id: str | None
+    permission_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionEdit:
+    """A planned edit, not yet written. ``fields`` is what ``write`` merged over the stored row."""
+
+    holder: PermissionHolder
+    fields: Mapping[str, object]
+    write: ObjectPermissionUpsert
+
+
+async def plan_permission_edit(
+    client: DatabaseClient, holder: PermissionHolder, fields: Mapping[str, object] | None
+) -> PermissionEdit | None:
+    """Read and check an ``object_permission`` edit, writing nothing. None when the request sends none."""
+    if fields is None:
+        return None
+    return PermissionEdit(holder, fields, await prepare_object_permission_upsert(fields, holder.permission_id, client))
+
+
+async def save_permission_edit(tx: "PrismaTransaction", edit: PermissionEdit) -> str:
+    """Write the permission row and the holder's link, in the holder's transaction. Returns the permission id.
+
+    Takes the holder's row lock first. A holder whose link changed since the plan is planned again, so two first
+    edits share one row instead of one of them being orphaned.
+    """
+    holder: Final = edit.holder
+    found: Final = await tx.query_raw(_LOCK[holder.kind], holder.id)
+    current: Final = found[0]["object_permission_id"] if found else None
+    planned: Final = (
+        await plan_permission_edit(
+            TransactionDatabase(tx),
+            replace(holder, permission_id=None if current is None else str(current)),
+            edit.fields,
+        )
+        if found and current != holder.permission_id
+        else edit
+    )
+    write: Final = (planned or edit).write
+    await tx.litellm_objectpermissiontable.upsert(
+        where={"object_permission_id": write.object_permission_id},
+        data={"create": write.record, "update": write.record},
+    )
+    if found and current is None:
+        await tx.execute_raw(_LINK[holder.kind], write.object_permission_id, holder.id)
+    return write.object_permission_id
