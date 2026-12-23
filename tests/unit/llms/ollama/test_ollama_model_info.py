@@ -1469,3 +1469,11 @@ class TestOllamaAuthHeaders:
                 pytest.fail(
                     f"Ollama completion with ollama.com without api_key failed: {e}"
                 )
+
+
+def test_ollama_api_key_ignores_the_openai_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", "openai-canary")
+
+    assert OllamaModelInfo.get_api_key() is None
