@@ -1472,9 +1472,7 @@ async def organization_member_add(
         )
 
         cross_org_scope: Final = (
-            await caller_org_admin_scope(user_api_key_dict, prisma_client)
-            if strict_org_membership_enabled()
-            else None
+            await caller_org_admin_scope(user_api_key_dict, prisma_client) if strict_org_membership_enabled() else None
         )
 
         # Check if organization exists
@@ -1847,9 +1845,7 @@ async def _other_organization_ids(prisma_client: PrismaClient, user_id: str, org
         where={"user_id": user_id}
     )
     return frozenset(
-        membership.organization_id
-        for membership in memberships
-        if membership.organization_id != organization_id
+        membership.organization_id for membership in memberships if membership.organization_id != organization_id
     )
 
 

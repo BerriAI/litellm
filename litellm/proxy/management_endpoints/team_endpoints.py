@@ -2525,14 +2525,15 @@ async def _enforce_strict_org_membership_for_team_add(
 
     member_user_ids: Final = frozenset(member.user_id for member in addable if member.user_id is not None)
     already_members: Final = (
-        frozenset(
+        member_user_ids
+        & frozenset(
             row.user_id
             for row in await OrganizationMembershipRepository(prisma_client, use_writer=True).table.find_many(
                 where={"organization_id": organization_id, "user_id": {"in": sorted(member_user_ids)}}
             )
         )
         if member_user_ids
-        else frozenset()
+        else member_user_ids
     )
 
     for member in addable:
