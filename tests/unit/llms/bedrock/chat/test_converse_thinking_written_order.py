@@ -5,6 +5,7 @@ wrote thinking after text goes back with the thinking moved ahead of the text.
 """
 
 import asyncio
+from typing import Final
 
 import pytest
 
@@ -15,22 +16,22 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
 
-MODEL = "us.anthropic.claude-opus-5-6"
-TOOL_CALLS = [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]
+MODEL: Final = "us.anthropic.claude-opus-5-6"
+TOOL_CALLS: Final[list[dict[str, object]]] = [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]
 
 
-def _reasoning(text: str, signature: str) -> dict:
+def _reasoning(text: str, signature: str) -> dict[str, object]:
     return {"reasoningContent": {"reasoningText": {"text": text, "signature": signature}}}
 
 
-def _thinking(text: str, signature: str, **extra: int) -> dict:
+def _thinking(text: str, signature: str, **extra: int) -> dict[str, object]:
     return {"type": "thinking", "thinking": text, "signature": signature, **extra}
 
 
 def _assistant_content(
-    assistant_message: dict, use_async: bool, earlier_text: str | None = None, model: str = MODEL
-) -> list:
-    messages = [
+    assistant_message: dict[str, object], use_async: bool, earlier_text: str | None = None, model: str = MODEL
+) -> list[dict[str, object]]:
+    messages: Final[list[dict[str, object]]] = [
         {"role": "user", "content": "hi"},
         *([{"role": "assistant", "content": earlier_text}] if earlier_text else []),
         {**assistant_message, "role": "assistant", "tool_calls": TOOL_CALLS},
