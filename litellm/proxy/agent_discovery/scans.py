@@ -1,11 +1,12 @@
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from typing import Final
 from uuid import UUID, uuid4
 
 from .contracts import Agent, Failed
 from .database import Store
-from .records import Quotas, Record, Result, Transaction, Unavailable
+from .records import Connection, Quotas, Record, Result, Transaction, Unavailable
 
 # Seconds a claim lasts, and how long before its end the scan is stopped.
 LEASE: Final = 30
@@ -78,12 +79,16 @@ async def release(store: Store, work: Claim) -> None:
             await tx.end(record, None)
 
 
-async def _publish(tx: Transaction, record: Record, agents: tuple[Agent, ...]) -> None:
-    await tx.db.execute("""CREATE TEMP TABLE observed(
+async def _observe(db: Connection, agents: tuple[Agent, ...]) -> None:
+    """Load a scan's agents into the temporary table that `_publish` reads."""
+    await db.execute("""CREATE TEMP TABLE observed(
          external_id text PRIMARY KEY, name text NOT NULL, version text) ON COMMIT DROP""")
-    async with tx.db.cursor() as cursor, cursor.copy("COPY observed FROM STDIN") as stream:
+    async with db.cursor() as cursor, cursor.copy("COPY observed FROM STDIN") as stream:
         for agent in agents:
             await stream.write_row((agent.external_id, agent.name, agent.version))
+
+
+async def _publish(tx: Transaction, record: Record) -> None:
     missing: Final = await tx.db.execute(
         """UPDATE "LiteLLM_ResourceDiscoveryInventory" i
         SET missing_since=%s WHERE source_id=%s AND resource_type='agent' AND missing_since IS NULL
@@ -118,7 +123,8 @@ class Expired(Exception):
 
 async def finish(store: Store, work: Claim, result: Result, limit: float = 10.0) -> bool:
     """Save a scan's result if the claim is still owned. A provider wait is saved either way."""
-    async with store.transaction(limit=limit) as tx:
+    observe: Final = partial(_observe, agents=result) if isinstance(result, tuple) else None
+    async with store.transaction(limit=limit, prepare=observe) as tx:
         record: Final = tx.find(work.record.source_id)
         if record is None or not tx.owns(record, work.scan_id):
             if isinstance(result, Failed) and result.wait:
@@ -129,7 +135,7 @@ async def finish(store: Store, work: Claim, result: Result, limit: float = 10.0)
                 )
             return False
         if isinstance(result, tuple):
-            await _publish(tx, record, result)
+            await _publish(tx, record)
         # Saving takes time, and a claim that ran out meanwhile must roll all of it back.
         live: Final = await tx.db.execute(
             'SELECT 1 FROM "LiteLLM_ResourceDiscoverySource" WHERE source_id=%s AND expires>clock_timestamp()',

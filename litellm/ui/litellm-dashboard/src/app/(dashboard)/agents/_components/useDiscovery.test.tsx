@@ -289,6 +289,23 @@ describe("useDiscovery", () => {
     expect(result.current.page).toBeUndefined();
   });
 
+  it.each(accessLoss)("stays refused when an earlier read answers after sync returns %s", async (_, response) => {
+    const { request, result } = await opened();
+    let answer: (read: Response) => void = () => {};
+    request.mockReturnValueOnce(new Promise<Response>((resolve) => (answer = resolve)));
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    poll();
+    request.mockResolvedValueOnce(response());
+    await act(async () => {
+      await result.current.sync(eastId);
+      // The read finishes before React has rerendered for the refusal.
+      answer(Response.json(first));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(result.current.revoked).toBe(true);
+    expect(result.current.page).toBeUndefined();
+  });
+
   it.each(accessLoss)("shows the inventory again once a later read succeeds after %s", async (_, response) => {
     const { request, result } = await opened();
     request.mockImplementation(async () => response());

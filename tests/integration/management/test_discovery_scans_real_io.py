@@ -27,6 +27,8 @@ from tests.integration.management._discovery import (
     OTHER,
     ROWS,
     WEST,
+    Pooler,
+    Stall,
     age,
     inventory_rows,
     isolated_schema,
@@ -716,6 +718,66 @@ async def test_publishing_a_large_inventory_keeps_giving_the_event_loop_turns(st
     assert len(await inventory_rows(store, source.source_id)) == 100_000
 
 
+async def test_replica_frozen_while_streaming_its_result_cannot_block_stop(store: Store) -> None:
+    source: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+    async with Pooler(store.connection()[0], Stall(1, "copy")) as pooler:
+        saving: Final = asyncio.create_task(finish(replace(store, connection=pooler.connection), work, ROWS))
+        try:
+            await asyncio.wait_for(pooler.stalled.wait(), 5)
+            assert (await stop(store, True, "operator")).stopped
+            pooler.heal()
+            assert not await saving, "a save held back past Stop was applied"
+        finally:
+            saving.cancel()
+            await asyncio.gather(saving, return_exceptions=True)
+    assert await inventory_rows(store, source.source_id) == {}
+    stopped: Final = await saved(store, source.source_id)
+    assert (stopped.result, stopped.scan_id, stopped.successful_finish) == ("cancelled", None, None)
+
+
+async def test_replica_frozen_while_saving_loses_its_locks_to_the_idle_limit(store: Store) -> None:
+    source: Final = await create(store, AWS)
+    work: Final = await require_claim(store)
+
+    async def stop_when_possible() -> None:
+        while True:
+            try:
+                assert (await stop(store, True, "operator")).stopped
+                return
+            except psycopg.errors.LockNotAvailable:
+                continue
+
+    async with Pooler(store.connection()[0], Stall(1, "publish")) as pooler:
+        # A limit longer than the server's, so that only the server can free the locks in time.
+        saving: Final = asyncio.create_task(finish(replace(store, connection=pooler.connection), work, ROWS, limit=40))
+        try:
+            await asyncio.wait_for(pooler.stalled.wait(), 5)
+            await asyncio.wait_for(stop_when_possible(), 20)
+            assert not saving.done()
+        finally:
+            saving.cancel()
+            await asyncio.gather(saving, return_exceptions=True)
+    assert await inventory_rows(store, source.source_id) == {}
+
+
+@pytest.mark.parametrize(("failure", "scans"), [("limit", 1), ("crash", 3)])
+async def test_an_edit_begun_before_an_automatic_pause_cannot_resume_the_source(
+    store: Store, failure: Failure, scans: int
+) -> None:
+    source: Final = await create(store, AWS)
+    for _ in range(scans):
+        before = await saved(store, source.source_id)
+        assert before.revision == source.revision, "an end that leaves the source active moved its revision"
+        await sync(store, source.source_id)
+        assert await finish(store, await require_claim(store), Failed(failure=failure, wait=0))
+    with pytest.raises(Conflict) as refused:
+        await edit(store, source.source_id, DiscoverySourceEdit(revision=source.revision, state="active"))
+    assert refused.value.code == "source_changed"
+    paused: Final = await saved(store, source.source_id)
+    assert (paused.state, paused.revision) == ("paused", source.revision + 1)
+
+
 async def test_publication_rollback_preserves_claim_and_history(store: Store) -> None:
     first: Final = await create(store, AWS)
     await scan(store, first, ROWS)
@@ -787,9 +849,10 @@ class Model:
         crashes: Final = source.crashes + 1 if result.failure == "crash" else 0
         paused: Final = result.failure == "limit" or crashes >= 3
         state: Final = "paused" if paused else source.state
-        return released.source(source_id, replace(source, crashes=crashes, state=state)).wait(
-            source_id, start, result.wait
-        )
+        revision: Final = source.revision + (state != source.state)
+        return released.source(
+            source_id, replace(source, crashes=crashes, state=state, revision=revision)
+        ).wait(source_id, start, result.wait)
 
     def aged(self, seconds: int) -> "Model":
         passed: Final = timedelta(seconds=seconds)

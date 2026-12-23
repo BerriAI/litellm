@@ -87,11 +87,13 @@ def _foundry_scope(source: DiscoverySource, endpoint: object) -> bool | None:
     try:
         base: Final = httpx.URL(endpoint)
         raw: Final = urlsplit(endpoint)
+        # Decoded on each read, and malformed punycode raises only here.
+        host: Final = base.host
     except (httpx.InvalidURL, ValueError):
         return None
-    if base.scheme != "https" or raw.netloc.lower() != base.host or "#" in endpoint:
+    if base.scheme != "https" or raw.netloc.lower() != host or "#" in endpoint:
         return None
-    account: Final = re.fullmatch(r"([\w-]+)\.services\.ai\.azure\.com", base.host)
+    account: Final = re.fullmatch(r"([\w-]+)\.services\.ai\.azure\.com", host)
     root: Final = foundry_project_root(base)
     if not account or len(root) != 3:
         return None
