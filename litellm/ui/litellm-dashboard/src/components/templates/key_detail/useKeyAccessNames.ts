@@ -3,7 +3,11 @@ import { useQuery } from "@tanstack/react-query";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
 import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
-import { mcpAllowedToolsFor, mcpServersForIdentifier } from "@/components/mcp_server_management/effectiveMcpServers";
+import {
+  mcpAllowedToolsFor,
+  mcpServersForIdentifier,
+  mcpToolsetsMayGrantToolsOn,
+} from "@/components/mcp_server_management/effectiveMcpServers";
 import { getAgentsList, vectorStoreListCall } from "@/components/networking";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
@@ -63,18 +67,13 @@ export function useKeyAccessNames(access: KeyAccess): KeyAccessNames {
 
   const serverCatalog = servers ?? [];
   const keyToolsetIds = access.mcp.kind === "list" ? access.mcp.toolsets : [];
-  const keyToolsets = (toolsets ?? []).filter((toolset) => keyToolsetIds.includes(toolset.toolset_id));
-  const toolsetsUnresolved = keyToolsets.length < keyToolsetIds.length;
   const mcpServers =
     access.mcp.kind === "list"
       ? access.mcp.servers.map((identifier) => {
           const [detail] = mcpServersForIdentifier(serverCatalog, identifier);
-          const serverId = detail?.server_id ?? identifier;
           return {
             identifier,
-            toolsetsMayGrantTools:
-              toolsetsUnresolved ||
-              keyToolsets.some((toolset) => toolset.tools.some((tool) => tool.server_id === serverId)),
+            toolsetsMayGrantTools: mcpToolsetsMayGrantToolsOn(identifier, serverCatalog, keyToolsetIds, toolsets ?? []),
             name: detail ? detail.alias || detail.server_name || detail.server_id : identifier,
             allowedTools: detail
               ? mcpAllowedToolsFor(detail, access.mcpToolPermissions, serverCatalog)

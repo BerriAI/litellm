@@ -207,6 +207,30 @@ describe("MCPServerPermissions", () => {
     },
   );
 
+  it("should follow the toolset selection when it changes after mount", async () => {
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { server_id: mockServerId1, server_name: mockServerName1, alias: mockServerName1 },
+    ]);
+    vi.mocked(networking.fetchMCPToolsets).mockResolvedValue([
+      { toolset_id: "toolset-1", toolset_name: "readers", tools: [{ server_id: mockServerId1, tool_name: "list" }] },
+      { toolset_id: "toolset-2", toolset_name: "others", tools: [{ server_id: mockServerId2, tool_name: "list" }] },
+    ]);
+    const props = {
+      mcpServers: [mockServerId1],
+      mcpToolPermissions: { [mockServerId1]: [] },
+      accessToken: mockAccessToken,
+    };
+
+    const { rerender } = render(<MCPServerPermissions {...props} mcpToolsets={["toolset-1"]} />);
+    expect(await screen.findByText("0 tools", { exact: true })).toBeInTheDocument();
+
+    rerender(<MCPServerPermissions {...props} mcpToolsets={["toolset-2"]} />);
+    expect(await screen.findByText("0 tools (all denied)")).toBeInTheDocument();
+
+    rerender(<MCPServerPermissions {...props} mcpToolsets={[]} />);
+    expect(await screen.findByText("0 tools (all denied)")).toBeInTheDocument();
+  });
+
   it("should display access groups correctly", async () => {
     /**
      * Tests that access groups are displayed with the correct styling

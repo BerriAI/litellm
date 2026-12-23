@@ -125,6 +125,19 @@ export const mcpAllowedToolsFor = (
 // An allowed-tools union carrying the wildcard grants every current and future tool on the
 // server; `undefined` (no entry at all) is unrestricted for a different reason and is not a
 // wildcard grant the editor should expand.
+export const mcpToolsetsMayGrantToolsOn = (
+  serverIdentifier: string,
+  allServers: readonly MCPServer[],
+  toolsetIds: readonly string[],
+  allToolsets: readonly MCPToolset[],
+): boolean => {
+  const toolsets = allToolsets.filter((toolset) => toolsetIds.includes(toolset.toolset_id));
+  if (toolsets.length < toolsetIds.length) return true;
+  const toolServerIds = toolsets.flatMap((toolset) => toolset.tools.map((tool) => tool.server_id));
+  const serverIds = mcpServersForIdentifier(allServers, serverIdentifier).map((server) => server.server_id);
+  return serverIds.length === 0 ? toolServerIds.length > 0 : toolServerIds.some((id) => serverIds.includes(id));
+};
+
 export const mcpGrantsAllTools = (allowed: readonly string[] | undefined): boolean =>
   allowed !== undefined && allowed.includes(MCP_ALL_TOOLS_WILDCARD);
 

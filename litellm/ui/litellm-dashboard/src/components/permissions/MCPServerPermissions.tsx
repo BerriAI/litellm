@@ -6,7 +6,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { fetchMCPServers, fetchMCPToolsets } from "../networking";
 import { MCPServer, MCPToolset } from "../mcp_tools/types";
 import { ALL_PROXY_MCP_SERVERS_SENTINEL, NO_MCP_SERVERS_SENTINEL } from "../mcp_tools/constants";
-import { mcpAllowedToolsFor, mcpServersForIdentifier } from "../mcp_server_management/effectiveMcpServers";
+import {
+  mcpAllowedToolsFor,
+  mcpServersForIdentifier,
+  mcpToolsetsMayGrantToolsOn,
+} from "../mcp_server_management/effectiveMcpServers";
 import { InheritedGrant, inheritedGrantTooltip } from "./inheritedGrants";
 
 interface MCPServerPermissionsProps {
@@ -81,13 +85,15 @@ export function MCPServerPermissions({
     fetchMCPServerDetails();
   }, [accessToken, serverIdCount]);
 
+  const toolsetIdsKey = mcpToolsets.join(",");
   // Fetch toolset details
   useEffect(() => {
+    const toolsetIds = toolsetIdsKey ? toolsetIdsKey.split(",") : [];
     const fetchToolsets = async () => {
-      if (accessToken && mcpToolsets.length > 0) {
+      if (accessToken && toolsetIds.length > 0) {
         try {
           const all = await fetchMCPToolsets(accessToken);
-          const filtered = Array.isArray(all) ? all.filter((t: MCPToolset) => mcpToolsets.includes(t.toolset_id)) : [];
+          const filtered = Array.isArray(all) ? all.filter((t: MCPToolset) => toolsetIds.includes(t.toolset_id)) : [];
           setToolsetDetails(filtered);
         } catch (error) {
           console.error("Error fetching toolsets:", error);
@@ -95,7 +101,7 @@ export function MCPServerPermissions({
       }
     };
     fetchToolsets();
-  }, [accessToken, mcpToolsets.length]);
+  }, [accessToken, toolsetIdsKey]);
 
   // A grant may name a server by id, name or alias, resolved the way the backend resolves it.
   const getMCPServerDisplayName = (serverIdentifier: string) => {
@@ -136,14 +142,6 @@ export function MCPServerPermissions({
     ...mcpAccessGroups.map((group) => ({ type: "accessGroup", value: group, tooltip: "" })),
   ];
   const totalCount = mergedItems.length + mcpToolsets.length;
-  const toolsetsUnresolved = toolsetDetails.length < mcpToolsets.length;
-  const toolsetsMayGrantToolsOn = (serverIdentifier: string) => {
-    const [serverDetail] = mcpServersForIdentifier(mcpServerDetails, serverIdentifier);
-    const serverId = serverDetail?.server_id ?? serverIdentifier;
-    return (
-      toolsetsUnresolved || toolsetDetails.some((toolset) => toolset.tools.some((tool) => tool.server_id === serverId))
-    );
-  };
 
   return (
     <div className="space-y-3">
@@ -175,7 +173,8 @@ export function MCPServerPermissions({
             const toolsForServer = item.type === "server" ? getToolPermissionsFor(item.value) : undefined;
             const hasToolRestrictions = toolsForServer && toolsForServer.length > 0;
             const hasNoDirectTools = toolsForServer !== undefined && toolsForServer.length === 0;
-            const hasOtherToolGrants = hasNoDirectTools && toolsetsMayGrantToolsOn(item.value);
+            const hasOtherToolGrants =
+              hasNoDirectTools && mcpToolsetsMayGrantToolsOn(item.value, mcpServerDetails, mcpToolsets, toolsetDetails);
             const isExpanded = expandedServers.has(item.value);
 
             return (

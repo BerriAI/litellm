@@ -7,6 +7,7 @@ import {
   mcpGrantsAllTools,
   mcpServersForIdentifier,
   mcpToolPermissionKeyFor,
+  mcpToolsetsMayGrantToolsOn,
   resolveEffectiveMcpServers,
 } from "./effectiveMcpServers";
 
@@ -64,6 +65,33 @@ describe("mcpServersForIdentifier", () => {
     const catalog = idOwnerFirst ? [byId, byName] : [byName, byId];
 
     expect(mcpServersForIdentifier(catalog, "collide").map((match) => match.server_id)).toEqual(["collide"]);
+  });
+});
+
+describe("mcpToolsetsMayGrantToolsOn", () => {
+  const notes = server({ server_id: "uuid-1", server_name: "notes", alias: "Notes" });
+  const twin = server({ server_id: "uuid-2", server_name: "notes" });
+  const onNotes = toolset({ toolset_id: "ts-1", tools: [{ server_id: "uuid-1", tool_name: "list" }] });
+  const onTwin = toolset({ toolset_id: "ts-2", tools: [{ server_id: "uuid-2", tool_name: "list" }] });
+  const onOther = toolset({ toolset_id: "ts-3", tools: [{ server_id: "uuid-9", tool_name: "list" }] });
+
+  it("is true when a selected toolset has a tool on the server, however the server is named", () => {
+    expect(mcpToolsetsMayGrantToolsOn("uuid-1", [notes], ["ts-1"], [onNotes])).toBe(true);
+    expect(mcpToolsetsMayGrantToolsOn("Notes", [notes], ["ts-1"], [onNotes])).toBe(true);
+  });
+
+  it("is true when the toolset covers any server sharing the name", () => {
+    expect(mcpToolsetsMayGrantToolsOn("notes", [notes, twin], ["ts-2"], [onTwin])).toBe(true);
+  });
+
+  it("is false when the selected toolsets only cover other servers or none are selected", () => {
+    expect(mcpToolsetsMayGrantToolsOn("uuid-1", [notes], ["ts-3"], [onNotes, onOther])).toBe(false);
+    expect(mcpToolsetsMayGrantToolsOn("uuid-1", [notes], [], [onNotes])).toBe(false);
+  });
+
+  it("is true while a selected toolset or the server itself cannot be resolved yet", () => {
+    expect(mcpToolsetsMayGrantToolsOn("uuid-1", [notes], ["ts-1"], [])).toBe(true);
+    expect(mcpToolsetsMayGrantToolsOn("Notes", [], ["ts-1"], [onNotes])).toBe(true);
   });
 });
 
