@@ -386,6 +386,17 @@
     "api_key_env": "HUAWEI_MAAS_API_KEY",
     "api_base_env": "HUAWEI_MAAS_API_BASE"
   },
+  "uncensoredlabs": {
+    "base_url": "https://uncensoredlabs.dev/v1",
+    "api_key_env": "UNCENSOREDLABS_API_KEY",
+    "api_base_env": "UNCENSOREDLABS_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true,
+      "supports_response_schema": true,
+      "supports_prompt_caching": true
+    }
+  },
   "wally": {
     "base_url": "https://inference.runanywhere.ai/v1",
     "api_key_env": "WALLY_API_KEY",
