@@ -39,6 +39,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_
 LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
 redacted_provider_specific_fields: Final = _redacted_provider_specific_fields
 SHOULD_RETRY_HEADER: Final = "x-should-retry"
+_RETRY_SIGNAL_HEADER_NAMES: Final = frozenset({SHOULD_RETRY_HEADER, "retry-after"})
 _SERVER_IS_OVERLOADED_CODE: Final = "server_is_overloaded"
 
 _OPENAI_ERROR_TYPE_BY_STATUS: Final[Mapping[int, str]] = MappingProxyType(
@@ -439,8 +440,12 @@ def _with_create_notice(exc: ProxyException, error: BaseException, notice: str) 
     )
 
 
-def no_retry_headers_for_attribute_errors(exc: BaseException, answered_status: int) -> Mapping[str, str]:
+def no_retry_headers_for_attribute_errors(
+    exc: BaseException, answered_status: int, answer_headers: Mapping[str, str]
+) -> Mapping[str, str]:
     if answered_status != status.HTTP_500_INTERNAL_SERVER_ERROR:
+        return MappingProxyType({})
+    if any(name.lower() in _RETRY_SIGNAL_HEADER_NAMES for name in answer_headers):
         return MappingProxyType({})
     links: Final = tuple(exception_chain(exc))
     wrapped_links: Final = chain.from_iterable(

@@ -5517,6 +5517,23 @@ class TestHandleLLMApiExceptionDictDetail:
         assert proxy_exc.code == "500"
         assert proxy_exc.headers["x-should-retry"] == "false"
 
+    @pytest.mark.parametrize("raised_headers", [{"x-should-retry": "true"}, {"Retry-After": "17"}])
+    async def test_a_500_a_hook_raised_from_an_attribute_error_keeps_the_retry_signal_it_set(
+        self, raised_headers: dict[str, str]
+    ) -> None:
+        exc: Final = litellm.InternalServerError(message="policy check failed", llm_provider="", model="")
+        exc.headers = {**raised_headers, "x-policy-id": "p1"}
+        exc.__cause__ = AttributeError("'list' object has no attribute 'get'")
+        proxy_exc: Final = await self._invoke(exc)
+        retry_signals: Final = {
+            name.lower(): value
+            for name, value in proxy_exc.headers.items()
+            if name.lower() in ("x-should-retry", "retry-after")
+        }
+        assert proxy_exc.code == "500"
+        assert retry_signals == {name.lower(): value for name, value in raised_headers.items()}
+        assert proxy_exc.headers["x-policy-id"] == "p1"
+
     async def test_an_attribute_error_whose_fallback_has_no_deployment_left_answers_a_retryable_429(self) -> None:
         cooled_backup: Final = str(
             RouterRateLimitError(

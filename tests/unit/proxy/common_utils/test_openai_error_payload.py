@@ -1049,7 +1049,7 @@ def test_a_server_attribute_error_a_stream_wrapped_still_tells_sdks_not_to_retry
         is_pre_first_chunk=True,
     )
 
-    assert no_retry_headers_for_attribute_errors(wrapped, 500) == {"x-should-retry": "false"}
+    assert no_retry_headers_for_attribute_errors(wrapped, 500, {}) == {"x-should-retry": "false"}
 
 
 def test_a_stream_wrapped_provider_error_leaves_sdk_retries_on() -> None:
@@ -1063,7 +1063,7 @@ def test_a_stream_wrapped_provider_error_leaves_sdk_retries_on() -> None:
         is_pre_first_chunk=True,
     )
 
-    assert no_retry_headers_for_attribute_errors(wrapped, 500) == {}
+    assert no_retry_headers_for_attribute_errors(wrapped, 500, {}) == {}
 
 
 @pytest.mark.parametrize("answered_status", [400, 429, 503])
@@ -1073,4 +1073,29 @@ def test_a_status_the_failure_carries_after_an_attribute_error_leaves_sdk_retrie
     failure: Final = litellm.RateLimitError(message="slow down", model="m", llm_provider="openai")
     failure.__context__ = AttributeError("'NoneType' object has no attribute 'get'")
 
-    assert no_retry_headers_for_attribute_errors(failure, answered_status) == {}
+    assert no_retry_headers_for_attribute_errors(failure, answered_status, {}) == {}
+
+
+def _internal_error_raised_from_an_attribute_error() -> litellm.InternalServerError:
+    failure: Final = litellm.InternalServerError(message="policy check failed", model="m", llm_provider="openai")
+    failure.__cause__ = AttributeError("'list' object has no attribute 'get'")
+    return failure
+
+
+@pytest.mark.parametrize(
+    "answer_headers",
+    [{"x-should-retry": "true"}, {"X-Should-Retry": "true"}, {"Retry-After": "17"}, {"retry-after": "17"}],
+)
+def test_a_retry_signal_already_on_the_answer_wins_over_the_attribute_error_default(
+    answer_headers: dict[str, str],
+) -> None:
+    failure: Final = _internal_error_raised_from_an_attribute_error()
+
+    assert no_retry_headers_for_attribute_errors(failure, 500, answer_headers) == {}
+
+
+def test_answer_headers_without_a_retry_signal_keep_the_attribute_error_default() -> None:
+    failure: Final = _internal_error_raised_from_an_attribute_error()
+    answer_headers: Final = {"x-policy-id": "p1", "x-litellm-call-id": "c1"}
+
+    assert no_retry_headers_for_attribute_errors(failure, 500, answer_headers) == {"x-should-retry": "false"}

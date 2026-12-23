@@ -6259,7 +6259,10 @@ class ProxyBaseLLMRequestProcessing:
                 openai_code=getattr(failure, "code", None),
                 code=_code,
                 provider_specific_fields=provider_specific_fields,
-                headers={**response_headers, **no_retry_headers_for_attribute_errors(failure, answered_status)},
+                headers={
+                    **response_headers,
+                    **no_retry_headers_for_attribute_errors(failure, answered_status, response_headers),
+                },
             ),
             e,
             created,
