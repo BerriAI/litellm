@@ -10316,7 +10316,7 @@ def bundled_provider_models(provider: str) -> tuple[str, ...]:
 AZURE_MODEL_PLACEHOLDER: Final = "Azure-LLM"
 
 
-def _resolve_check_provider_endpoint(
+def resolve_check_provider_endpoint(
     check_provider_endpoint: bool | None,
     litellm_params: LiteLLM_Params,
 ) -> bool:
@@ -10361,7 +10361,7 @@ def get_valid_models(
             litellm_params.api_base = api_base
         #################################
 
-        resolved_check_provider_endpoint: Final = _resolve_check_provider_endpoint(
+        resolved_check_provider_endpoint: Final = resolve_check_provider_endpoint(
             check_provider_endpoint, litellm_params
         )
         # get keys set in .env

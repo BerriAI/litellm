@@ -42,6 +42,7 @@ from litellm.utils import (
     get_valid_models,
     looks_up_model_info_at_runtime,
     potential_model_names_in_lookup_order,
+    resolve_check_provider_endpoint,
 )
 
 LLM_PROVIDER_PREFIXES: Final = frozenset(llm_provider.value for llm_provider in LlmProviders)
@@ -139,24 +140,37 @@ def get_provider_models(provider: str, litellm_params: LiteLLM_Params | None = N
     """
     Returns the list of known models by provider
     """
-    if provider == "*":
-        return get_valid_models(litellm_params=litellm_params)
+    listing_provider: Final = _listing_provider(provider, litellm_params)
+    if listing_provider == "*":
+        return get_valid_models(litellm_params=_env_credentials_listing_params(litellm_params))
 
-    if provider in litellm.models_by_provider:
-        provider_models: Final = get_valid_models(custom_llm_provider=provider, litellm_params=litellm_params)
+    if listing_provider in litellm.models_by_provider:
+        provider_models: Final = get_valid_models(custom_llm_provider=listing_provider, litellm_params=litellm_params)
         return provider_models
 
     try:
-        llm_provider: Final = LlmProviders(provider)
+        llm_provider: Final = LlmProviders(listing_provider)
     except ValueError:
         return None
     if ProviderConfigManager.get_provider_model_info(model=None, provider=llm_provider) is None:
         return None
     return get_valid_models(
         check_provider_endpoint=True if llm_provider == LlmProviders.LITELLM_PROXY else None,
-        custom_llm_provider=provider,
+        custom_llm_provider=listing_provider,
         litellm_params=litellm_params,
     )
+
+
+def _listing_provider(provider: str, litellm_params: LiteLLM_Params | None) -> str:
+    if provider != "*" or litellm_params is None or not litellm_params.custom_llm_provider:
+        return provider
+    return litellm_params.custom_llm_provider if resolve_check_provider_endpoint(None, litellm_params) else provider
+
+
+def _env_credentials_listing_params(litellm_params: LiteLLM_Params | None) -> LiteLLM_Params | None:
+    if litellm_params is None:
+        return None
+    return LiteLLM_Params(model=litellm_params.model, check_provider_endpoint=litellm_params.check_provider_endpoint)
 
 
 def _get_models_from_access_groups(

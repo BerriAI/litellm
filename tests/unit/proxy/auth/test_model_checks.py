@@ -3083,6 +3083,106 @@ def test_partial_alias_over_a_pinned_catch_all_asks_the_provider_for_its_models_
     assert models_route.call_count == 1
 
 
+def _hosts_sent(secret: str) -> frozenset[str]:
+    return frozenset(
+        call.request.url.host
+        for call in respx.calls
+        if secret in str(call.request.url) or any(secret in value for value in call.request.headers.values())
+    )
+
+
+@respx.mock
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_bare_catch_all_lists_each_env_provider_with_its_own_env_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    openai_route: Final = respx.get("https://api.openai.com/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "gpt-env-listed"}]})
+    )
+    anthropic_route: Final = respx.get("https://api.anthropic.com/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "claude-env-listed"}], "has_more": False})
+    )
+    respx.route().mock(return_value=httpx.Response(401))
+
+    listed: Final = get_known_models_from_wildcard(
+        "openai/*",
+        LiteLLM_Params(
+            model="*",
+            api_key="sk-deployment-own",
+            api_base="http://deployment-own.test/v1",
+            check_provider_endpoint=True,
+        ),
+    )
+
+    assert _hosts_sent("sk-deployment-own") == frozenset()
+    assert "deployment-own.test" not in {call.request.url.host for call in respx.calls}
+    assert openai_route.calls.last.request.headers["authorization"] == "Bearer sk-env-openai"
+    assert anthropic_route.calls.last.request.headers["x-api-key"] == "sk-env-anthropic"
+    assert "openai/gpt-env-listed" in listed
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_bare_catch_all_without_a_deployment_lists_the_env_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.model_checks import get_provider_models
+    from litellm.utils import get_valid_models
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
+
+    assert get_provider_models("*") == get_valid_models()
+    assert get_valid_models(custom_llm_provider="openai")[0] in get_provider_models("*")
+
+
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_pinned_bare_catch_all_keeps_the_unpinned_listing_when_live_listing_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
+
+    pinned: Final = get_known_models_from_wildcard(
+        "azure-route/*",
+        LiteLLM_Params(
+            model="*", custom_llm_provider="azure", api_base="https://pinned.openai.azure.test", api_key="sk-azure"
+        ),
+    )
+
+    assert pinned
+    assert pinned == get_known_models_from_wildcard("azure-route/*", LiteLLM_Params(model="*"))
+
+
+@respx.mock
+@pytest.mark.usefixtures("fresh_available_models_cache")
+def test_whole_name_alias_over_a_pinned_catch_all_sends_its_key_only_to_the_pinned_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.router import LiteLLM_Params
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    pinned_route: Final = respx.get("http://pinned-whole-name.test/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "pinned-whole-name-model"}]})
+    )
+    respx.route().mock(return_value=httpx.Response(401))
+
+    listed: Final = get_known_models_from_wildcard(
+        "team-pinned-route/*",
+        LiteLLM_Params(
+            model="*",
+            custom_llm_provider="openai",
+            api_base="http://pinned-whole-name.test/v1",
+            api_key="sk-pinned-own",
+            check_provider_endpoint=True,
+        ),
+    )
+
+    assert "team-pinned-route/pinned-whole-name-model" in listed
+    assert pinned_route.calls.last.request.headers["authorization"] == "Bearer sk-pinned-own"
+    assert _hosts_sent("sk-pinned-own") == {"pinned-whole-name.test"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "requested_model, token_aliases",
