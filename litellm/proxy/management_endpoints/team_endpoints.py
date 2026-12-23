@@ -37,7 +37,7 @@ from typing import (
 import fastapi
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, TypedDict, assert_never
+from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -7885,26 +7885,65 @@ def aggregated_date_range_error(start_date: str | None, end_date: str | None) ->
     return None
 
 
-def _daily_spend_sql(table: str, entity: str, filtered_by: str) -> str:
-    return f"""
-    SELECT
-        COALESCE({entity}, '') AS entity_id,
-        api_key,
+_SPEND_SUMS: Final = """
         SUM(spend)::float AS spend,
         SUM(prompt_tokens)::bigint AS prompt_tokens,
         SUM(completion_tokens)::bigint AS completion_tokens,
         SUM(api_requests)::bigint AS api_requests,
         SUM(successful_requests)::bigint AS successful_requests,
-        SUM(failed_requests)::bigint AS failed_requests
+        SUM(failed_requests)::bigint AS failed_requests"""
+
+
+def _daily_spend_sql(table: str, entity: str, filtered_by: str, ids: str = "$1") -> str:
+    return f"""
+    SELECT COALESCE({entity}, '') AS entity_id, api_key, {_SPEND_SUMS}
     FROM "{table}"
-    WHERE {filtered_by} = ANY($1::text[]) AND date >= $2 AND date <= $3
+    WHERE {filtered_by} = ANY({ids}::text[]) AND date >= $2 AND date <= $3
     GROUP BY {entity}, api_key
 """
 
 
-_TEAM_KEYS_SQL: Final = _daily_spend_sql("LiteLLM_DailyTeamSpend", "team_id", filtered_by="team_id")
+_TEAM_KEYS_SQL: Final = f"""
+    SELECT DISTINCT api_key FROM "LiteLLM_DailyTeamSpend"
+    WHERE team_id = ANY($1::text[]) AND date >= $2 AND date <= $3 AND api_key NOT IN ('', '{PTU_SENTINEL_API_KEY}')
+"""
 _KEY_TEAMS_SQL: Final = _daily_spend_sql("LiteLLM_DailyTeamSpend", "team_id", filtered_by="api_key")
 _KEY_USERS_SQL: Final = _daily_spend_sql("LiteLLM_DailyUserSpend", "user_id", filtered_by="api_key")
+_TEAM_SPEND_SQL: Final = f"""
+    WITH usage AS (
+        SELECT -1 AS side, *
+        FROM ({_daily_spend_sql("LiteLLM_DailyTeamSpend", "team_id", filtered_by="team_id", ids="$4")}) of_teams
+        UNION ALL
+        SELECT -1, * FROM ({_KEY_TEAMS_SQL}) of_other_teams WHERE entity_id <> ALL($4::text[])
+        UNION ALL
+        SELECT 1, * FROM ({_KEY_USERS_SQL}) of_users
+    ),
+    checked AS (
+        SELECT
+            *,
+            MAX(entity_id) FILTER (WHERE side = -1) OVER of_key AS team_id,
+            COUNT(*) FILTER (WHERE side = -1) OVER of_key = 1
+            AND BOOL_AND(
+                entity_id <> ''
+                AND api_requests = successful_requests + failed_requests
+                AND (spend >= 5e-10 OR prompt_tokens + completion_tokens + api_requests > 0)
+            ) OVER of_key
+            AND ABS(SUM(side * spend) OVER of_key) < 5e-10
+            AND SUM(side * prompt_tokens) OVER of_key = 0
+            AND SUM(side * completion_tokens) OVER of_key = 0
+            AND SUM(side * successful_requests) OVER of_key = 0
+            AND SUM(side * failed_requests) OVER of_key = 0 AS agreed
+        FROM usage
+        WINDOW of_key AS (PARTITION BY api_key)
+    )
+    SELECT
+        CASE WHEN agreed THEN team_id ELSE entity_id END AS entity_id,
+        CASE WHEN agreed THEN entity_id END AS user_id,
+        CASE WHEN agreed THEN '' ELSE api_key END AS api_key, {_SPEND_SUMS}
+    FROM checked
+    WHERE CASE WHEN agreed THEN side = 1 ELSE side = -1 AND entity_id = ANY($4::text[]) END
+    GROUP BY 1, 2, 3
+"""
 
 
 class _SpendCounters(TypedDict):
@@ -7916,9 +7955,13 @@ class _SpendCounters(TypedDict):
     failed_requests: ReadOnly[int]
 
 
-class _KeySpendDbRow(_SpendCounters):
-    entity_id: ReadOnly[str]
+class _KeyDbRow(TypedDict):
     api_key: ReadOnly[str]
+
+
+class _KeySpendDbRow(_KeyDbRow, _SpendCounters):
+    entity_id: ReadOnly[str]
+    user_id: NotRequired[ReadOnly[str | None]]
 
 
 class _UserSpend(NamedTuple):
@@ -7927,6 +7970,7 @@ class _UserSpend(NamedTuple):
     counters: _SpendCounters
 
 
+_KEY_ROWS: Final = TypeAdapter(tuple[_KeyDbRow, ...])
 _KEY_SPEND_ROWS: Final = TypeAdapter(tuple[_KeySpendDbRow, ...])
 _NO_SPEND: Final = _SpendCounters(
     spend=0.0, prompt_tokens=0, completion_tokens=0, api_requests=0, successful_requests=0, failed_requests=0
@@ -7966,14 +8010,36 @@ def _split_by_user(team_row: _KeySpendDbRow, user_rows: Sequence[_KeySpendDbRow]
 
 
 async def _daily_rows(
-    prisma_client: PrismaClient, table: str, sql: str, ids: Iterable[str], start_date: str, end_date: str
+    prisma_client: PrismaClient,
+    table: str,
+    sql: str,
+    ids: Iterable[str],
+    start_date: str,
+    end_date: str,
+    *team_ids: Sequence[str],
 ) -> tuple[_KeySpendDbRow, ...]:
     async with db_span("team_user_spend", table):
         return _KEY_SPEND_ROWS.validate_python(
             await query_raw_within_statement_timeout(
-                prisma_client, sql, sorted(ids), start_date, end_date, what="Spend per user"
+                prisma_client, sql, sorted(ids), start_date, end_date, *team_ids, what="Spend per user"
             )
         )
+
+
+async def _rows_of_teams(
+    prisma_client: PrismaClient, team_ids: Sequence[str], start_date: str, end_date: str
+) -> tuple[_KeySpendDbRow, ...]:
+    """One row per team and user for the keys on which both rollups agree, one per key for the rest.
+    The keys are read first because a join on them turns quadratic while Postgres has no statistics for today."""
+    table: Final = "LiteLLM_DailyTeamSpend"
+    async with db_span("team_user_spend", table):
+        keys: Final = _KEY_ROWS.validate_python(
+            await query_raw_within_statement_timeout(
+                prisma_client, _TEAM_KEYS_SQL, team_ids, start_date, end_date, what="Spend per user"
+            )
+        )
+    key_ids: Final = (row["api_key"] for row in keys)
+    return await _daily_rows(prisma_client, table, _TEAM_SPEND_SQL, key_ids, start_date, end_date, team_ids)
 
 
 def _by_key(rows: Iterable[_KeySpendDbRow]) -> Mapping[str, tuple[_KeySpendDbRow, ...]]:
@@ -8022,7 +8088,8 @@ def spend_per_team_and_user(
         return spend.team_id, spend.user_id
 
     spends: Final = chain.from_iterable(
-        spend_of_shared_keys.get(row["api_key"]) or (_UserSpend(row["entity_id"], owners.get(row["api_key"], ""), row),)
+        spend_of_shared_keys.get(row["api_key"])
+        or (_UserSpend(row["entity_id"], row.get("user_id") or owners.get(row["api_key"], ""), row),)
         for row in key_rows
         if row["api_key"] != PTU_SENTINEL_API_KEY
     )
@@ -8086,9 +8153,7 @@ async def get_team_spend_by_user(
         return TeamUserSpendResponse(start_date=start_date, end_date=end_date, results=())
 
     own_user_only: Final = scope.api_key_filter is not None
-    key_rows: Final = await _daily_rows(
-        prisma_client, "LiteLLM_DailyTeamSpend", _TEAM_KEYS_SQL, scoped_team_ids, start_date, end_date
-    )
+    key_rows: Final = await _rows_of_teams(prisma_client, scoped_team_ids, start_date, end_date)
     keys: Final = frozenset(row["api_key"] for row in key_rows if row["api_key"] not in ("", PTU_SENTINEL_API_KEY))
     key_metadata: Final = await get_api_key_metadata(prisma_client, keys)
     owners: Final = {api_key: metadata.get("user_id") or "" for api_key, metadata in key_metadata.items()}

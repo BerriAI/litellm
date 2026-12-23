@@ -18121,10 +18121,14 @@ def _served_requests(entity_id: str, api_key: str, requests: int, price: float =
 def _daily_rollups(
     team_rows: Sequence[Mapping[str, object]] | Exception, user_rows: Sequence[Mapping[str, object]] | Exception
 ) -> AsyncMock:
-    async def query_raw(sql: str, ids: Sequence[str], *_dates: str) -> list[Mapping[str, object]]:
+    async def query_raw(
+        sql: str, ids: Sequence[str], _start: str, _end: str, *team_ids: Sequence[str]
+    ) -> list[Mapping[str, object]]:
         rows: Final = user_rows if sql_relation(sql) == "LiteLLM_DailyUserSpend" else team_rows
         if isinstance(rows, Exception):
             raise rows
+        if team_ids:
+            return [row for row in rows if row["entity_id"] in team_ids[0]]
         column: Final = "api_key" if "WHERE api_key" in sql else "entity_id"
         return [row for row in rows if row[column] in ids]
 
