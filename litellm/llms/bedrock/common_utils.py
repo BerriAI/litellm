@@ -439,6 +439,7 @@ _BEDROCK_NATIVE_OUTPUT_UNSUPPORTED: Final = (
     "output_config.format: Extra inputs are not permitted",
     "output_config: Extra inputs are not permitted",
     "doesn't support the outputConfig field",
+    "does not support output format",
 )
 _BEDROCK_NATIVE_OUTPUT_REJECTIONS: Final = (
     *_BEDROCK_NATIVE_OUTPUT_UNSUPPORTED,

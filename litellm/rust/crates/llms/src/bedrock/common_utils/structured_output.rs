@@ -608,14 +608,18 @@ pub(crate) fn sent_output_config_format(body: &Value) -> bool {
     body.as_object().is_some_and(requests_output_config_format)
 }
 
-const NATIVE_OUTPUT_UNSUPPORTED: [&str; 2] = [
+const NATIVE_OUTPUT_UNSUPPORTED: [&str; 4] = [
     "output_config.format: Extra inputs are not permitted",
     "output_config: Extra inputs are not permitted",
+    "doesn't support the outputConfig field",
+    "does not support output format",
 ];
 
-const NATIVE_OUTPUT_REJECTIONS: [&str; 5] = [
+const NATIVE_OUTPUT_REJECTIONS: [&str; 7] = [
     NATIVE_OUTPUT_UNSUPPORTED[0],
     NATIVE_OUTPUT_UNSUPPORTED[1],
+    NATIVE_OUTPUT_UNSUPPORTED[2],
+    NATIVE_OUTPUT_UNSUPPORTED[3],
     "compilation exceeded limits: Schema is too complex",
     "The compiled grammar is too large",
     "output_config.format.schema:",
@@ -889,6 +893,16 @@ mod tests {
     )]
     #[case::too_complex(400, "compilation exceeded limits: Schema is too complex", true)]
     #[case::grammar_too_large(400, "The compiled grammar is too large", true)]
+    #[case::converse_model_without_output_config(
+        400,
+        "This model doesn't support the outputConfig field.",
+        true
+    )]
+    #[case::invoke_model_without_output_format(
+        400,
+        "'claude-opus-4-1-20250805' does not support output format.",
+        true
+    )]
     #[case::schema_error(400, "output_config.format.schema: bad", true)]
     #[case::other_400(400, "messages: bad", false)]
     #[case::not_a_400(500, "output_config.format: Extra inputs are not permitted", false)]
