@@ -1,0 +1,114 @@
+import json
+import uuid
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Final
+
+import pytest
+import yaml
+from integration._support.client import Gateway, eventually, gateway_from_environment
+from integration._support.process import owned_proxy
+from integration._support.wire import Reply, Request, Wire, wire_server
+from pydantic import JsonValue
+
+pytestmark: Final = pytest.mark.timeout(180)
+
+ANTHROPIC_MESSAGE: Final = {
+    "id": "msg_session",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-6",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 7, "output_tokens": 2},
+}
+
+
+def _anthropic(_request: Request) -> Reply:
+    return Reply(body=json.dumps(ANTHROPIC_MESSAGE).encode())
+
+
+def _llm_obs_intake(request: Request) -> Reply:
+    assert request.target == "/api/intake/llm-obs/v1/trace/spans", request.target
+    return Reply(status=202, body=b"{}")
+
+
+@pytest.fixture(scope="module")
+def intake() -> Iterator[Wire]:
+    with wire_server(_llm_obs_intake) as wire:
+        yield wire
+
+
+@pytest.fixture(scope="module")
+def proxy(tmp_path_factory: pytest.TempPathFactory, intake: Wire) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("datadog_llm_obs")
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    settings: Final = {**config.get("litellm_settings", {}), "callbacks": ["datadog_llm_observability"]}
+    path: Final = directory / "config.yaml"
+    path.write_text(yaml.safe_dump({**config, "litellm_settings": settings}))
+    environment: Final = {"DD_API_KEY": "integration-dd-key", "DD_SITE": "datadog.invalid", "DD_BASE_URL": intake.url}
+    with (
+        gateway_from_environment() as base,
+        owned_proxy(base, directory, environment, config=path, workers=2) as owned,
+    ):
+        yield owned
+
+
+def _spans_mentioning(intake: Wire, seen: list[Request], marker: str) -> tuple[Mapping[str, JsonValue], ...]:
+    seen.extend(intake.drain())
+    return tuple(
+        span
+        for request in seen
+        for span in json.loads(request.body)["data"]["attributes"]["spans"]
+        if marker in json.dumps(span["meta"]["input"])
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "headers", "body", "expected"),
+    [
+        ("/v1/messages", {"x-claude-code-session-id": "{session}"}, {}, True),
+        ("/v1/chat/completions", {"x-litellm-session-id": "{session}"}, {}, True),
+        ("/v1/chat/completions", {}, {"metadata": {"session_id": "{session}"}}, True),
+        ("/v1/messages", {}, {}, False),
+        ("/v1/chat/completions", {"x-litellm-trace-id": "{session}"}, {}, False),
+        ("/v1/chat/completions", {}, {"metadata": {"trace_id": "{session}"}}, False),
+    ],
+    ids=[
+        "claude-code-header",
+        "litellm-session-header",
+        "body-metadata",
+        "no-session",
+        "trace-id-header-is-not-a-session",
+        "trace-id-metadata-is-not-a-session",
+    ],
+)
+def test_llm_obs_spans_carry_the_callers_session_id_and_only_that(
+    proxy: Gateway,
+    intake: Wire,
+    path: str,
+    headers: Mapping[str, str],
+    body: Mapping[str, JsonValue],
+    expected: bool,
+) -> None:
+    session: Final = str(uuid.uuid4())
+    marker: Final = f"marker-{uuid.uuid4().hex}"
+    seen: Final[list[Request]] = []
+    with wire_server(_anthropic) as provider, proxy.scenario() as scenario:
+        model: Final = scenario.model(model="anthropic/claude-sonnet-5-6", api_base=provider.url)
+        for _ in range(2):
+            response = proxy.request(
+                "POST",
+                path,
+                {
+                    "model": model,
+                    "max_tokens": 20,
+                    "messages": [{"role": "user", "content": marker}],
+                    **json.loads(json.dumps(body).replace("{session}", session)),
+                },
+                headers={name: value.replace("{session}", session) for name, value in headers.items()},
+            )
+            assert response.status_code == 200, response.text
+        spans: Final = eventually(lambda: _spans_mentioning(intake, seen, marker), lambda found: len(found) == 2, 40)
+    assert [span.get("session_id", "absent") for span in spans] == [session if expected else "absent"] * 2

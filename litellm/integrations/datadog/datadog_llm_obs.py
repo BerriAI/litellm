@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
     handle_any_messages_to_chat_completion_str_messages_conversion,
 )
+from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -812,6 +813,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
         }
 
         metrics: Final = self._assemble_metrics(standard_logging_payload, tool_output_tokens)
+        session_id: Final = get_caller_session_id(kwargs.get("litellm_params"))
 
         payload: Final[LLMObsPayload] = LLMObsPayload(
             parent_id=metadata_parent_id if metadata_parent_id else "undefined",
@@ -824,6 +826,7 @@ class DataDogLLMObsLogger(CustomBatchLogger):
             metrics=metrics,
             status="error" if error_info else "ok",
             tags=span_tags,
+            **({"session_id": session_id} if session_id else {}),
         )
 
         apm_trace_id: Final = self._get_apm_trace_id()
