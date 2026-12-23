@@ -888,6 +888,7 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                     LiteLLM_Proxy_MCP_Handler.extract_tool_calls_from_response(self.collected_response),
                     self.tool_choice,
                     self.gateway,
+                    self.tool_server_map,
                 )
                 if self.collected_response is not None
                 else ()

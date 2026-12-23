@@ -878,10 +878,16 @@ class LiteLLM_Proxy_MCP_Handler:
         )
 
     @staticmethod
-    def tool_calls_to_run(tool_calls: Sequence[object], tool_choice: object, gateway: GatewayTools) -> Sequence[object]:
+    def tool_calls_to_run(
+        tool_calls: Sequence[object], tool_choice: object, gateway: GatewayTools, tool_server_map: Mapping[str, str]
+    ) -> Sequence[object]:
+        """The calls the gateway runs itself. A call to one of the client's own tools hands the whole response back to
+        the client, since only the client can run that tool and the provider expects every call answered together."""
         names: Final = tuple(
             LiteLLM_Proxy_MCP_Handler.extract_tool_call_details(tool_call)[0] or "" for tool_call in tool_calls
         )
+        if any(name not in tool_server_map for name in names):
+            return ()
         return () if tool_calls_the_choice_excludes(tool_choice, names, gateway) else tool_calls
 
     @staticmethod
@@ -1024,7 +1030,7 @@ class LiteLLM_Proxy_MCP_Handler:
     @staticmethod
     @catalog_operation(global_manager)
     async def execute_tool_calls(
-        tool_server_map: dict[str, str],
+        tool_server_map: Mapping[str, str],
         tool_calls: Sequence[object],
         user_api_key_auth: "UserAPIKeyAuth | None",
         mcp_auth_header: str | None = None,

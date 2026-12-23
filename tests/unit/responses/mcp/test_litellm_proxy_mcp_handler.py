@@ -2773,6 +2773,7 @@ async def _calls_the_entries_run(
             ({"type": "function_call", "name": name, "call_id": f"call_{name}", "arguments": "{}"},),
             tool_choice,
             gateway,
+            {**tool_server_map, **unresolvable_tools},
         )
     )
 
@@ -3802,3 +3803,25 @@ async def test_access_groups_that_grant_no_server_are_dropped_from_the_scoped_re
     )
 
     assert (scoped.access_group_ids or []) == groups_kept
+
+
+@pytest.mark.parametrize(
+    ("called", "runs"),
+    [
+        pytest.param(("catalog-jira_get_project",), True, id="gateway_tool"),
+        pytest.param(("get_weather",), False, id="client_tool"),
+        pytest.param(("catalog-jira_get_project", "get_weather"), False, id="mixed"),
+    ],
+)
+def test_the_gateway_runs_a_turn_only_when_every_call_names_one_of_its_tools(called: tuple[str, ...], runs: bool) -> None:
+    from litellm.litellm_core_utils.allowed_tools_tool_choice import NO_GATEWAY_TOOLS
+
+    calls: Final = tuple(
+        {"type": "function_call", "name": name, "call_id": f"call_{name}", "arguments": "{}"} for name in called
+    )
+
+    to_run: Final = LiteLLM_Proxy_MCP_Handler.tool_calls_to_run(
+        calls, None, NO_GATEWAY_TOOLS, {"catalog-jira_get_project": "catalog"}
+    )
+
+    assert bool(to_run) is runs
