@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     CallType, Checked, Error,
+    call_controls::RequestTimeouts,
     error::ErrorFormat,
     model_restamp::ReportedModel,
     record::Recorder,
@@ -133,6 +134,7 @@ impl RouteAttempt for OcrAttempt<'_> {
                 api_base: deployment.params.api_base.clone(),
                 timeout: routing::timeout(
                     deployment,
+                    RequestTimeouts::default(),
                     attempt.timeout,
                     <Self as Endpoint>::is_streaming(&self.options),
                     None,

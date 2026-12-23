@@ -6,12 +6,14 @@
 
 mod base_model_billing;
 mod caching;
+pub mod call_controls;
 mod checked;
 pub mod client_headers;
 mod error;
 mod group_usage;
 mod headers;
 mod hooks;
+pub mod latest_alias;
 pub mod messages;
 mod model_restamp;
 mod observed_stream;

@@ -1,24 +1,28 @@
 //! What a Messages request carries in its body.
 
-use litellm_gateway_inference::messages::REQUEST_SETTINGS;
+use litellm_gateway_inference::{call_controls, messages::REQUEST_SETTINGS};
 use litellm_llms_types::formats::messages::MessagesOptionalParams;
 use litellm_python_compat::unicode::isspace;
 use serde_json::{Map, Value};
 
-use super::{Admit, Reason, Refused};
+use super::{Admit, Reason, Refused, metadata};
 
 const REQUIRED: [&str; 2] = ["model", "messages"];
 const HOSTED_TOOLS: [&str; 2] = ["mcp", "advisor_20260301"];
 
 /// A key the Messages request type does not name is sent on to the provider by the Rust route,
-/// and the proxy reads its own (`user`, `tags`, `timeout`, `fallbacks`). The Rust route reads
-/// the request's messages settings (`drop_params`, `additional_drop_params`) as the proxy does.
-/// The rest are Messages params the proxy acts on before the provider sees them.
+/// and the proxy reads its own (`user`, `tags`, `fallbacks`). The Rust route reads the request's
+/// messages settings (`drop_params`, `additional_drop_params`) and its call controls (`timeout`,
+/// `num_retries`) as the proxy does.
+/// The rest are Messages params the proxy acts on before the provider sees them. `thread` and
+/// `diagnostics` can each name an earlier message, and the proxy keeps which key each message was
+/// answered to (`MessageThreadOwnership`).
 pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option<Reason> {
     let sent = |key: &str| fields.get(key).filter(|value| !value.is_null());
     let is_read = |key: &str| {
         REQUIRED.contains(&key)
             || REQUEST_SETTINGS.contains(&key)
+            || call_controls::BODY_KEYS.contains(&key)
             || MessagesOptionalParams::fields().any(|name| name == key)
     };
     [
@@ -27,15 +31,16 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
             !fields.get("model").is_some_and(Value::is_string),
         ),
         ("unread_key", fields.keys().any(|key| !is_read(key))),
-        ("cache_control", sent("cache_control").is_some()),
+        ("call_controls", call_controls::unread_key(fields).is_some()),
         ("thread", sent("thread").is_some()),
+        ("diagnostics", sent("diagnostics").is_some()),
         (
             "skills",
             sent("container").is_some_and(|container| container.get("skills").is_some()),
         ),
         (
             "metadata",
-            sent("metadata").is_some_and(|metadata| !is_a_user_id(metadata)),
+            sent("metadata").is_some_and(|metadata| !metadata::is_served(metadata)),
         ),
         ("hosted_tool", names_a_hosted_tool(fields)),
     ]
@@ -63,15 +68,6 @@ pub(in crate::admit) fn end_user_id(fields: &Map<String, Value>) -> Option<&str>
     Some(named.trim_matches(isspace)).filter(|end_user_id| !end_user_id.is_empty())
 }
 
-/// Any other `metadata` is in a shape the proxy rewrites before the provider sees it.
-fn is_a_user_id(metadata: &Value) -> bool {
-    metadata.as_object().is_some_and(|fields| {
-        fields
-            .iter()
-            .all(|(key, value)| key == "user_id" && value.is_string())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use litellm_config::Config;
@@ -91,15 +87,18 @@ mod tests {
 
     #[rstest]
     #[case::a_user_id(r#","metadata":{"user_id":"user_1_account__session_2"}"#)]
+    #[case::metadata_beyond_the_user_id(r#","metadata":{"user_id":"u","trace":"t"}"#)]
     #[case::empty_metadata(r#","metadata":{}"#)]
     #[case::a_tool_the_provider_runs(
         r#","tools":[{"name":"get_weather","input_schema":{"type":"object"}},{"type":"web_search_20250305","name":"web_search"}]"#
     )]
+    #[case::automatic_caching(r#","cache_control":{"type":"ephemeral","ttl":"1h"}"#)]
+    #[case::the_calls_controls(r#","timeout":30,"num_retries":0,"disable_fallbacks":true"#)]
     #[case::a_container_by_id(r#","container":"container_1""#)]
     #[case::safeguards_the_provider_answers(
         r#","safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1}}]"#
     )]
-    #[case::a_param_sent_as_null(r#","thread":null,"metadata":null"#)]
+    #[case::a_param_sent_as_null(r#","thread":null,"diagnostics":null,"metadata":null"#)]
     #[case::the_requests_messages_settings(
         r#","drop_params":"yes","additional_drop_params":["metadata.user_id"]"#
     )]
@@ -109,17 +108,21 @@ mod tests {
 
     #[rstest]
     #[case::an_unknown_param(r#","not_a_param":1"#, "unread_key")]
-    #[case::cache_control(r#","cache_control":{"type":"ephemeral"}"#, "cache_control")]
+    #[case::a_timeout_that_is_no_number(r#","timeout":"30""#, "call_controls")]
     #[case::thread(r#","thread":{"type":"create"}"#, "thread")]
+    #[case::diagnostics_of_an_earlier_message(
+        r#","diagnostics":{"previous_message_id":"msg_1"}"#,
+        "diagnostics"
+    )]
+    #[case::the_first_of_the_compared_messages(
+        r#","diagnostics":{"previous_message_id":null}"#,
+        "diagnostics"
+    )]
     #[case::skills(
         r#","container":{"skills":[{"skill_id":"litellm_skill_1"}]}"#,
         "skills"
     )]
-    #[case::a_user_id_the_proxy_rewrites(
-        r#","metadata":{"user_id":{"session_id":"abc"}}"#,
-        "metadata"
-    )]
-    #[case::metadata_beyond_the_user_id(r#","metadata":{"user_id":"u","trace":"t"}"#, "metadata")]
+    #[case::metadata_the_proxy_reads(r#","metadata":{"user_id":"u","tags":["t"]}"#, "metadata")]
     #[case::metadata_as_text(r#","metadata":"{\"user_id\":\"u\"}""#, "metadata")]
     #[case::the_advisor(
         r#","tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}]"#,

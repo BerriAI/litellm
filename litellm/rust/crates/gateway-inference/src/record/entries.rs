@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use super::{AttemptRecord, CallFailure, RequestFacts, ServedDeployment, ServedMessage};
 use crate::{
     CallType, ServedCall,
+    call_controls::CallControls,
     headers::Routing,
     hooks::{Charge, HeldStream},
 };
@@ -163,6 +164,8 @@ pub struct CallState {
     /// Whether the call's attempts run under a deployment's stream timeout, by the route's own
     /// rule.
     pub stream_timeout: bool,
+    /// The timeouts, the retries and the fallback switch the request sets for itself.
+    pub controls: CallControls,
     /// The served response is a stream, whose head goes out before its body.
     pub stream_response: bool,
     /// The time the callbacks spent on the call's hooks so far.
@@ -213,6 +216,7 @@ impl CallState {
             error_response: None,
             failure: None,
             stream_timeout: false,
+            controls: CallControls::default(),
             stream_response: false,
             callback_time: Duration::ZERO,
             held: None,

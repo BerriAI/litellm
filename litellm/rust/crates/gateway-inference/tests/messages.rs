@@ -277,6 +277,61 @@ async fn deployment_cache_points_reach_the_provider_as_breakpoints(
     assert_eq!(response.status(), 200);
 }
 
+#[rstest]
+#[tokio::test]
+async fn automatic_caching_the_client_asks_for_leaves_three_breakpoints_for_the_deployments_points()
+{
+    let upstream = MockServer::start().await;
+    let marked = |text: &str| json!([{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]);
+    let unmarked = |text: &str| json!([{"type": "text", "text": text}]);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_json(json!({
+            "model": "test-model",
+            "max_tokens": 16,
+            "cache_control": {"type": "ephemeral"},
+            "messages": [
+                {"role": "user", "content": unmarked("1")},
+                {"role": "user", "content": unmarked("2")},
+                {"role": "user", "content": marked("3")},
+                {"role": "user", "content": marked("4")},
+                {"role": "user", "content": marked("5")},
+            ],
+        })))
+        .respond_with(message_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = support::app_with_litellm_params(
+        "anthropic/test-model",
+        &upstream.uri(),
+        json!({
+            "model": "anthropic/test-model",
+            "cache_control_injection_points": [{"location": "message", "role": "user"}],
+        }),
+    );
+
+    let response = support::post(
+        app,
+        "/v1/messages",
+        json!({
+            "model": "public/model",
+            "max_tokens": 16,
+            "cache_control": {"type": "ephemeral"},
+            "messages": [
+                {"role": "user", "content": "1"},
+                {"role": "user", "content": "2"},
+                {"role": "user", "content": "3"},
+                {"role": "user", "content": "4"},
+                {"role": "user", "content": "5"},
+            ],
+        }),
+    )
+    .await;
+
+    assert_eq!(response.status(), 200);
+}
+
 #[tokio::test]
 async fn a_tool_config_point_marks_the_last_tool_the_provider_caches() {
     let upstream = MockServer::start().await;
@@ -580,6 +635,39 @@ async fn a_cost_map_installed_after_boot_shapes_the_next_call() {
         .map(|request| request.body_json::<Value>().unwrap()["speed"].clone())
         .collect();
     assert_eq!(sent, [Value::Null, json!("fast")]);
+}
+
+#[rstest]
+#[case::an_alias(json!({"claude-9": {"litellm_provider": "anthropic"}, "claude-latest": {"alias_of": "claude-9"}}), "claude-9")]
+#[case::another_providers_alias(
+    json!({"claude-9": {"litellm_provider": "openrouter"}, "claude-latest": {"alias_of": "claude-9"}}),
+    "claude-latest"
+)]
+#[tokio::test]
+async fn a_deployment_named_by_an_alias_is_sent_the_model_it_stands_for(
+    #[case] cost_map: Value,
+    #[case] sent: &str,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(message_response())
+        .mount(&upstream)
+        .await;
+    let (app, gateway) =
+        support::app_and_gateway("anthropic/claude-latest", &upstream.uri(), json!({}));
+    gateway.install(support::cost_map(cost_map));
+
+    let response = support::post(
+        app,
+        "/v1/messages",
+        messages_request("public/model", json!({"max_tokens": 16})),
+    )
+    .await;
+
+    assert_eq!(response.status().as_u16(), 200);
+    let received = upstream.received_requests().await.unwrap();
+    assert_eq!(received[0].body_json::<Value>().unwrap()["model"], sent);
 }
 
 fn message_response() -> ResponseTemplate {
@@ -887,6 +975,152 @@ async fn a_call_waits_for_the_first_timeout_python_reads(
         } else {
             (408, json!("api_error"))
         }
+    );
+}
+
+/// The caller's own timeout and retries, by header and in the body, against a provider that never
+/// answers in time: how many requests it was sent, and the timeout the answer names.
+#[rstest]
+#[case::by_header(&[("x-litellm-timeout", "0.1"), ("x-litellm-num-retries", "1")], json!({}), 2)]
+#[case::in_the_body(&[], json!({"timeout": 0.1, "num_retries": 2}), 3)]
+#[case::a_header_over_the_body(
+    &[("x-litellm-timeout", "0.1"), ("x-litellm-num-retries", "0")],
+    json!({"timeout": 5, "num_retries": 2}),
+    1
+)]
+#[tokio::test]
+async fn a_request_sets_its_own_timeout_and_retries(
+    #[case] headers: &[(&str, &str)],
+    #[case] params: Value,
+    #[case] sent: usize,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(message_response().set_delay(Duration::from_secs(1)))
+        .mount(&upstream)
+        .await;
+    let app = support::app_with_litellm_params(
+        "anthropic/test-model",
+        &upstream.uri(),
+        json!({"timeout": 5, "num_retries": 0}),
+    );
+    let request = headers
+        .iter()
+        .fold(
+            Request::post("/v1/messages").header("content-type", "application/json"),
+            |request, (name, value)| request.header(*name, *value),
+        )
+        .body(Body::from(
+            messages_request("public/model", with_param(params, "max_tokens", json!(16)))
+                .to_string(),
+        ))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+
+    let answered = (
+        response.status().as_u16(),
+        response.headers()["x-litellm-timeout"].to_str().unwrap(),
+    );
+    assert_eq!(answered, (408, "0.1"));
+    let requests = upstream.received_requests().await.unwrap();
+    assert_eq!(requests.len(), sent);
+    assert!(requests.iter().all(|request| {
+        let body: Value = request.body_json().unwrap();
+        body.get("timeout").is_none() && body.get("num_retries").is_none()
+    }));
+}
+
+/// A deployment cools down for a provider that times out, but not for a time its caller named, so
+/// one of two or both answer the calls after it.
+#[rstest]
+#[case::the_deployments_time(json!({}), 1)]
+#[case::the_callers_time(json!({"timeout": 0.1}), 2)]
+#[tokio::test]
+async fn a_time_the_caller_named_does_not_cool_the_deployment_down(
+    #[case] params: Value,
+    #[case] answering: usize,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(message_response().set_delay(Duration::from_secs(1)))
+        .up_to_n_times(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(message_response())
+        .mount(&upstream)
+        .await;
+    let deployment = |id: &str| {
+        json!({"model_name": "public/model", "model_info": {"id": id}, "litellm_params": {
+            "model": "anthropic/test-model", "api_key": "test-key", "api_base": upstream.uri(),
+            "timeout": 0.3}})
+    };
+    let app = support::app_with_models(
+        json!([deployment("a"), deployment("b")]),
+        json!({"num_retries": 0, "allowed_fails": 0}),
+    );
+    let ask = |params: Value| {
+        support::post(
+            app.clone(),
+            "/v1/messages",
+            messages_request("public/model", with_param(params, "max_tokens", json!(16))),
+        )
+    };
+
+    assert_eq!(ask(params).await.status(), 408);
+    let answers = futures_util::future::join_all((0..24).map(|_| ask(json!({})))).await;
+    let answered: std::collections::HashSet<_> = answers
+        .iter()
+        .map(|answer| answer.headers()["x-litellm-model-id"].clone())
+        .collect();
+    assert_eq!(answered.len(), answering);
+}
+
+#[rstest]
+#[case::left_on(json!({}), 200, 1)]
+#[case::left_on_streamed(json!({"stream": true}), 200, 1)]
+#[case::turned_off(json!({"disable_fallbacks": true}), 500, 0)]
+#[case::turned_off_streamed(json!({"disable_fallbacks": true, "stream": true}), 500, 0)]
+#[tokio::test]
+async fn a_request_that_turns_fallbacks_off_ends_at_its_own_group(
+    #[case] params: Value,
+    #[case] status: u16,
+    #[case] fallback_calls: usize,
+) {
+    let (failing, fallback) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&failing)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(message_response())
+        .mount(&fallback)
+        .await;
+    let deployment = |group: &str, upstream: &MockServer| {
+        json!({"model_name": group, "litellm_params": {
+            "model": "anthropic/test-model", "api_key": "test-key", "api_base": upstream.uri()}})
+    };
+    let app = support::app_with_models(
+        json!([
+            deployment("public/model", &failing),
+            deployment("backup", &fallback)
+        ]),
+        json!({"num_retries": 0, "fallbacks": [{"public/model": ["backup"]}]}),
+    );
+
+    let response = support::post(
+        app,
+        "/v1/messages",
+        messages_request("public/model", with_param(params, "max_tokens", json!(16))),
+    )
+    .await;
+
+    assert_eq!(response.status().as_u16(), status);
+    assert_eq!(
+        fallback.received_requests().await.unwrap().len(),
+        fallback_calls
     );
 }
 

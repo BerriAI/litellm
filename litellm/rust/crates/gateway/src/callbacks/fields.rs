@@ -351,6 +351,7 @@ fn spend_log_input(entries: &CallState) -> Option<Value> {
         user_agent: entries.user_agent.as_deref(),
         deployment_tags: &deployment_tags,
         call: entries.served_call()?,
+        spend_logs_metadata: entries.request_facts.spend_logs_metadata.as_ref(),
         cache_key: entries.attempt.as_ref().and_then(AttemptRecord::cache_key),
         injected_cache: entries
             .attempt

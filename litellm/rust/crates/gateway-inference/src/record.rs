@@ -25,6 +25,7 @@ use std::{
 use axum::{
     body::{Body, Bytes, HttpBody},
     extract::{Request, State},
+    http::HeaderMap,
     middleware::Next,
     response::Response,
 };
@@ -32,13 +33,15 @@ use http_body::{Frame, SizeHint};
 use litellm_call_scope::Call;
 use litellm_router_core::Deployment;
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::task::futures::TaskLocalFuture;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use self::attempt::test_deployment;
 pub(crate) use self::failure::denied_type;
 pub(crate) use self::request_facts::as_sent;
+pub use self::request_facts::{SPEND_LOGS_METADATA_HEADER, SpendLogsMetadata};
+pub use self::trace::{SESSION_HEADER, TRACE_HEADER, holds_unread_trace};
 pub use self::{
     attempt::{AttemptRecord, Recorder, ServedDeployment},
     entries::{CallState, Charged, Ended, ErrorResponse, HeadSent, unix},
@@ -75,6 +78,20 @@ pub fn write<R>(change: impl FnOnce(&mut CallState) -> R) -> Option<R> {
     litellm_call_scope::with(|record: &CallRecord| change(&mut record.0.lock()))
         .map_err(|error| report_missing_scope("call record", error))
         .ok()
+}
+
+/// Puts the call under the session or trace its body's `metadata` names, when none of its headers
+/// names one, and leaves a `user_id` object that names it as that session's id, the text Python
+/// sends the provider and logs.
+pub(crate) fn name_session(headers: &HeaderMap, metadata: &mut Map<String, Value>) {
+    if let Some(named) = trace::named_by_body(headers, metadata) {
+        write(|state| state.trace_id = named);
+    }
+    if let Some(session) = trace::user_id_session(headers, metadata).map(str::to_owned)
+        && let Some(user_id @ Value::Object(_)) = metadata.get_mut("user_id")
+    {
+        *user_id = Value::from(session);
+    }
 }
 
 /// Reads the record of the call this code runs in. `None` outside a call, which is a bug.
@@ -131,6 +148,11 @@ where
 /// scope.
 pub(crate) fn stream_head(headers: Vec<(String, String)>) {
     note(|record| record.provider_headers = headers);
+}
+
+/// The model called for the alias the deployment of the attempt in scope names.
+pub(crate) fn alias_target(model: &str) {
+    note(|record| record.alias_target = Some(model.to_owned()));
 }
 
 /// Changes what the attempt this code runs in recorded. Outside an attempt, which is a bug, it

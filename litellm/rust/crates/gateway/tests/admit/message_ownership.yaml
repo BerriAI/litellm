@@ -1,0 +1,38 @@
+# `thread` and `diagnostics` can name a message an earlier call was answered with. Python keeps which
+# key each of those answers went to, so a request that names one, or whose answer a later one can
+# name, goes to Python.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: neither
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], thread: null, diagnostics: null}
+    expect: rust
+
+  - name: a thread
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], thread: {type: create}}
+    expect: python
+    reason: body
+    over: thread
+
+  - name: diagnostics against an earlier message
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], diagnostics: {previous_message_id: msg_1}}
+    expect: python
+    reason: body
+    over: diagnostics
+
+  - name: diagnostics a later request can compare against
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], diagnostics: {previous_message_id: null}}
+    expect: python
+    reason: body
+    over: diagnostics

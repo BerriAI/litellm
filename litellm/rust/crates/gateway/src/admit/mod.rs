@@ -31,7 +31,11 @@ use crate::{
     AppState, Gateway, McpServers, StoredConfig,
     callbacks::{budgets, parallel_request_limiter, registration},
     host::{self, RustHost, RustRows, auth::AuthStore},
-    middleware::{ModelRefused, body_limit, request_allowlist, root_path},
+    middleware::{
+        ModelRefused, body_limit,
+        decompression::{self, Decoder, Held},
+        request_allowlist, root_path,
+    },
 };
 use checks::Fields;
 pub use checks::Reason;
@@ -100,6 +104,8 @@ pub struct Admit {
     /// How much of a body is read before its caller is authenticated: the proxy's
     /// `max_request_size_mb` when it applies, and never more than the Rust route reads.
     unauthenticated_body_limit: usize,
+    /// Decodes a compressed body to read it.
+    decoder: Decoder,
     /// The Rust app's inference, which tells whether a caller may call the model it asks for.
     /// `None` leaves every caller with a model list to Python.
     inference: Option<Arc<Gateway>>,
@@ -139,7 +145,8 @@ fn rejected(mut parts: Parts, body: Body, error: AuthError) -> Request {
     Request::from_parts(parts, body)
 }
 
-fn refuse(request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
+fn refuse(mut request: Parts, body: Body, reason: Reason) -> (Box<Request>, Reason) {
+    request.extensions.remove::<Held>();
     tracing::debug!(why = %reason.why, over = %reason.over, "admit refused a request over this");
     (Box::new(Request::from_parts(request, body)), reason)
 }
@@ -199,6 +206,7 @@ impl Admit {
         Self {
             unserved_exclusion: state.metrics.unserved_exclusion(&config.litellm_settings),
             environment: state.variables.clone(),
+            decoder: Decoder::new(decompression::Settings::from_environment(&state.variables)),
             stored,
             auth: state.auth(config),
             end_users: match (&state.auth_store, state.database_unread) {
@@ -255,6 +263,7 @@ impl Admit {
             unauthenticated_body_limit: MAX_BODY_BYTES,
             config: config.clone(),
             environment: Environment::default(),
+            decoder: Decoder::new(decompression::Settings::default()),
             stored: StoredConfig::Unused,
             deployed,
             host: RustHost::default(),
@@ -413,8 +422,8 @@ impl Admit {
     }
 
     /// [`body::parsed`], with a Claude Code model id read as the route it stands for.
-    async fn fields(&self, parts: &Parts, body: Body, limit: usize) -> (Body, Option<Fields>) {
-        let (body, fields) = body::read_json_fields(parts, body, limit).await;
+    async fn fields(&self, parts: &mut Parts, body: Body, limit: usize) -> (Body, Option<Fields>) {
+        let (body, fields) = body::read_json_fields(parts, body, limit, &self.decoder).await;
         let Some(mut fields) = fields else {
             return (body, None);
         };
@@ -472,7 +481,7 @@ impl Admit {
         let body_first = self.auth.reads_model(&parts);
         let (body, read_first) = match body_first {
             true => {
-                self.fields(&parts, body, self.unauthenticated_body_limit)
+                self.fields(&mut parts, body, self.unauthenticated_body_limit)
                     .await
             }
             false => (body, None),
@@ -499,7 +508,7 @@ impl Admit {
         }
         let (body, fields) = match read_first {
             Some(fields) => (body, Some(fields)),
-            None => self.fields(&parts, body, MAX_BODY_BYTES).await,
+            None => self.fields(&mut parts, body, MAX_BODY_BYTES).await,
         };
         let Some(mut fields) = fields else {
             return Err(refuse(
@@ -635,6 +644,41 @@ mod tests {
     const ADDRESSES: &str = "litellm_settings:\n  callbacks: [prometheus]\ngeneral_settings:\n  master_key: gateway-key\n  allowed_ips: [10.0.0.1]\n";
     const OPEN_ADDRESSES: &str = "litellm_settings:\n  callbacks: [prometheus]\n  require_auth_for_metrics_endpoint: false\ngeneral_settings:\n  master_key: gateway-key\n  allowed_ips: [10.0.0.1]\n";
     const PYTHON: Option<&str> = Some("http://python:4000");
+
+    fn gzip(data: &str) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, data.as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[rstest]
+    #[case::a_served_model("claude", None)]
+    #[case::a_model_python_serves(
+        "gpt",
+        Some("model_list.litellm_params.model of provider openai")
+    )]
+    #[tokio::test]
+    async fn a_compressed_body_is_judged_by_what_it_holds_and_sent_on_as_it_came(
+        #[case] model: &str,
+        #[case] over: Option<&str>,
+    ) {
+        let sent = gzip(&json!({"model": model, "max_tokens": 16, "messages": []}).to_string());
+        let request = Request::post("/v1/messages")
+            .header(MASTER_KEY.0, MASTER_KEY.1)
+            .header("content-encoding", "gzip")
+            .body(Body::from(sent.clone()))
+            .unwrap();
+
+        let (request, reason) = match admit().admit(request).await {
+            Ok(request) => (request, None),
+            Err((request, reason)) => (*request, Some(String::from(reason.over))),
+        };
+        let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+            .await
+            .unwrap();
+
+        assert_eq!((body.as_ref(), reason.as_deref()), (sent.as_slice(), over));
+    }
 
     #[rstest]
     #[case::bare(LOGGED, "", "/metrics", None, None)]

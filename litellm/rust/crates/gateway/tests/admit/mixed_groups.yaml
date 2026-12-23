@@ -75,11 +75,29 @@ requests:
     expect: python
     reason: headers
 
-  - name: compressed body
+  - name: a body that is neither the gzip it says nor JSON
     headers: {authorization: Bearer gateway-key, content-encoding: gzip}
     raw: not gzip
     expect: python
+    reason: body
+    over: unreadable
+
+  - name: JSON that is not the gzip it says
+    headers: {authorization: Bearer gateway-key, content-encoding: gzip}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
+
+  - name: a coding the proxy does not decode
+    headers: {authorization: Bearer gateway-key, content-encoding: br}
+    raw: not brotli
+    expect: python
     reason: headers
+    over: content_encoding
+
+  - name: JSON under another label
+    headers: {authorization: Bearer gateway-key, content-type: text/plain}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: rust
 
   - name: other caller
     headers: {authorization: Bearer sk-someone-else}
@@ -102,12 +120,6 @@ requests:
     headers: {authorization: Bearer gateway-key}
     body: {model: claude, max_tokens: 16, messages: [], metadata: {user_id: eu-1}}
     expect: rust
-
-  - name: metadata object
-    headers: {authorization: Bearer gateway-key}
-    body: {model: claude, max_tokens: 16, messages: [], metadata: {user_id: {session_id: abc}}}
-    expect: python
-    reason: body
 
   - name: hosted tool
     headers: {authorization: Bearer gateway-key}

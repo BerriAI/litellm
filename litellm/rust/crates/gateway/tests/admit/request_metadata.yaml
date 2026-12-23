@@ -1,0 +1,47 @@
+# A body's `metadata` is logged as the caller sent it, and its session or trace names the call's.
+# A key the proxy reads, or takes out of what a caller sends, goes to Python.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+
+requests:
+  - name: a user id object that names a session
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], metadata: {user_id: {device_id: d, session_id: abc}}}
+    expect: rust
+
+  - name: keys of the caller's own
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], metadata: {user_id: eu-1, session_id: s, trace_id: t, job: {step: 2}}}
+    expect: rust
+
+  - name: a user id that is null
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], metadata: {user_id: null}}
+    expect: rust
+
+  - name: tags
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], metadata: {tags: [batch]}}
+    expect: python
+    reason: body
+    over: metadata
+
+  - name: a key the proxy keeps for itself
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], metadata: {user_api_key_alias: admin}}
+    expect: python
+    reason: body
+    over: metadata
+
+  - name: metadata written as JSON text
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], metadata: '{"user_id": "eu-1"}'}
+    expect: python
+    reason: body
+    over: metadata

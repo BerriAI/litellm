@@ -1,6 +1,6 @@
 //! `POST /v1/messages`, as the Python proxy's `anthropic_response` serves it.
 
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use axum::{Json, body::Bytes, http::HeaderMap, response::Response};
 use futures_util::StreamExt;
@@ -32,7 +32,9 @@ use serde_json::{Map, Value};
 
 use crate::{
     CallType, Checked, Error, Gateway, JsonObject,
+    call_controls::{self, CallControls},
     error::ErrorFormat,
+    latest_alias,
     model_restamp::{ReportedModel, Stamp},
     observed_stream::ObservedStream,
     pricing,
@@ -60,18 +62,21 @@ pub const REQUEST_SETTINGS: [&str; 2] = ["drop_params", "additional_drop_params"
 pub const INCLUDE_COST_HEADER: &str = "x-litellm-include-cost-in-streaming-usage";
 
 pub async fn create<H: Host>(Checked { call, body }: Checked<H, JsonObject>) -> Response {
-    if let Ok(JsonObject(body)) = &body {
+    let body = body.map(|JsonObject(mut body)| {
+        if let Some(Value::Object(metadata)) = body.get_mut("metadata") {
+            record::name_session(&call.headers, metadata);
+        }
         let max_base64_length = call.gateway.max_base64_length_for_logging;
+        let controls = CallControls::of(&call.headers, &body);
         record::write(|entries| {
+            entries.controls = controls;
             entries
                 .logged_request
-                .record_request_body(body, max_base64_length)
+                .record_request_body(&body, max_base64_length)
         });
-    }
-    serve::run(&call, body.map(|JsonObject(body)| body), |body| {
-        MessagesAttempt::new(&call, body)
-    })
-    .await
+        body
+    });
+    serve::run(&call, body, |body| MessagesAttempt::new(&call, body)).await
 }
 
 /// Where a Messages stream names its model: the `message_start` event, the first one that is
@@ -185,8 +190,12 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
     }
 
     async fn run(&self, attempt: &Attempt) -> Result<Self::Output, Error> {
-        let deployment = &attempt.deployment;
         let cost_map = self.gateway.cost_map();
+        let called = latest_alias::resolved(&attempt.deployment, cost_map.catalog());
+        if let Cow::Owned(target) = &called {
+            record::alias_target(target.served_model().model);
+        }
+        let deployment = &*called;
         let mut shaping = shaping(
             deployment,
             cost_map.catalog(),
@@ -201,6 +210,7 @@ impl<H: Host> RouteAttempt for MessagesAttempt<'_, H> {
         let call = MessagesCall {
             timeout: routing::timeout(
                 deployment,
+                record::read(|entries| entries.controls.timeouts).unwrap_or_default(),
                 attempt.timeout,
                 <Self as Endpoint>::is_streaming(&self.body),
                 shaping.settings.request_timeout(),
@@ -328,7 +338,10 @@ fn project(
     let params = &deployment.params;
     let client_params = body
         .into_iter()
-        .filter(|(name, _)| !REQUEST_SETTINGS.contains(&name.as_str()))
+        .filter(|(name, _)| {
+            !REQUEST_SETTINGS.contains(&name.as_str())
+                && !call_controls::BODY_KEYS.contains(&name.as_str())
+        })
         .map(|(name, value)| match name.as_str() {
             "model" => (name, Value::from(params.model.as_str())),
             _ => (name, value),
