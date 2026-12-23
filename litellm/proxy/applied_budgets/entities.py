@@ -131,6 +131,13 @@ TEAM: Final = EntitySpec(
     ),
 )
 
+KEY_HAS_OWN_LIMIT: Final[LiteralString] = (
+    "{a}.max_budget IS NOT NULL OR {a}.budget_duration IS NOT NULL OR {a}.tpm_limit IS NOT NULL"
+    " OR {a}.rpm_limit IS NOT NULL OR {a}.tpd_limit IS NOT NULL OR {a}.max_parallel_requests IS NOT NULL"
+    " OR COALESCE({a}.model_max_budget, '{{}}') <> '{{}}'"
+    " OR COALESCE({a}.budget_fallbacks, '{{}}') <> '{{}}'"
+)
+
 KEY: Final = EntitySpec(
     entity_type="key",
     table='"LiteLLM_VerificationToken"',
@@ -150,12 +157,7 @@ KEY: Final = EntitySpec(
                 "budget_fallbacks",
             ),
             progress_columns=("budget_reset_at", "soft_budget_cooldown"),
-            limited=(
-                "{a}.max_budget IS NOT NULL OR {a}.budget_duration IS NOT NULL OR {a}.tpm_limit IS NOT NULL"
-                " OR {a}.rpm_limit IS NOT NULL OR {a}.tpd_limit IS NOT NULL OR {a}.max_parallel_requests IS NOT NULL"
-                " OR COALESCE({a}.model_max_budget, '{{}}') <> '{{}}'"
-                " OR COALESCE({a}.budget_fallbacks, '{{}}') <> '{{}}'"
-            ),
+            limited=KEY_HAS_OWN_LIMIT,
         ),
         column="budget_id",
         effective=(

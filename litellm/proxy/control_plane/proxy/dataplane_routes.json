@@ -106,6 +106,7 @@
 {"path": "/bespoke/v1/systemone", "methods": ["POST"], "category": "inference"},
 {"path": "/budget/applied/migration", "methods": ["GET"], "category": "management"},
 {"path": "/budget/applied/migration", "methods": ["POST"], "category": "management"},
+{"path": "/budget/applied/overlapping_keys", "methods": ["GET"], "category": "management"},
 {"path": "/budget/delete", "methods": ["POST"], "category": "management"},
 {"path": "/budget/info", "methods": ["POST"], "category": "management"},
 {"path": "/budget/list", "methods": ["GET"], "category": "management"},

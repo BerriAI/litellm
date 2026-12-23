@@ -26,7 +26,12 @@ from litellm.proxy.applied_budgets.entities import (
     compound_entity_id,
 )
 from litellm.proxy.applied_budgets.job import run_migration, run_step
-from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_applied_budgets
+from litellm.proxy.applied_budgets.limits import (
+    OverlappingKey,
+    apply_user_limits,
+    delete_applied_budgets,
+    overlapping_keys,
+)
 from litellm.proxy.applied_budgets.spend import (
     USER_SPEND_SQL,
     add_linked_spend,
@@ -990,3 +995,28 @@ async def test_a_regenerated_key_keeps_charging_the_applied_budgets_it_had(datab
         {"entity_id": "new-own", "budget_id": "applied-own:key:new-own", "spend": 0.75},
         {"entity_id": "overlap", "budget_id": "applied-own:key:overlap", "spend": 0.25},
     ]
+
+
+async def test_only_keys_with_a_limit_of_their_own_and_a_shared_rule_are_listed_as_overlapping(
+    database: Database,
+) -> None:
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id, max_budget, created_by, updated_by, updated_at)
+           VALUES ('shared', 50, 't', 't', NOW())"""
+    )
+    _ = await database.connection.execute(
+        """INSERT INTO "LiteLLM_VerificationToken" (token, key_alias, max_budget, rpm_limit, budget_id)
+           VALUES ('own', NULL, 5, NULL, NULL), ('linked', NULL, NULL, NULL, 'shared'),
+               ('overlap-a', 'first', 7, NULL, 'shared'), ('overlap-b', NULL, NULL, 10, 'shared'),
+               ('overlap-c', NULL, 1, NULL, 'shared')"""
+    )
+
+    first_page: Final = await overlapping_keys(database, "", 2)
+
+    assert (first_page, await overlapping_keys(database, first_page[-1].token, 2)) == (
+        (
+            OverlappingKey(token="overlap-a", key_alias="first", budget_id="shared"),
+            OverlappingKey(token="overlap-b", key_alias=None, budget_id="shared"),
+        ),
+        (OverlappingKey(token="overlap-c", key_alias=None, budget_id="shared"),),
+    )

@@ -2,10 +2,11 @@
 
 from typing import Annotated, Final
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.applied_budgets.limits import OverlappingKey, overlapping_keys
 from litellm.proxy.applied_budgets.state import MigrationState, Mode, Phase, TransitionRefused, request_mode
 from litellm.proxy.applied_budgets.store import StateDatabase, load_state, save_state, worker_counts
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -26,6 +27,13 @@ class AppliedBudgetsMigrationRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     use_applied_budgets: Mode
+
+
+class OverlappingKeys(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    keys: tuple[OverlappingKey, ...]
+    next_after: str | None
 
 
 def _admin_database(user_api_key_dict: UserAPIKeyAuth) -> StateDatabase:
@@ -79,3 +87,19 @@ async def set_applied_budgets_migration(
             status_code=409, detail={"error": "The migration state changed while this request ran. Try again."}
         )
     return await _migration(database, requested)
+
+
+@router.get("/budget/applied/overlapping_keys", tags=["budget management"], dependencies=[Depends(user_api_key_auth)])
+async def applied_budgets_overlapping_keys(
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    after: Annotated[str, Query(description="The `next_after` of the previous page. Leave empty for the first.")] = "",
+    limit: Annotated[int, Query(ge=1, le=1000, description="The most keys to return.")] = 100,
+) -> OverlappingKeys:
+    """Keys that hold a limit of their own and also name a shared budget. Proxy admins only.
+
+    With applied budgets on, each of these keys is charged on a budget only it uses, which holds the key's own
+    values and the shared budget's values for the fields the key leaves empty. `token` is the hashed key.
+    `next_after` is null on the last page.
+    """
+    keys: Final = await overlapping_keys(_admin_database(user_api_key_dict), after, limit)
+    return OverlappingKeys(keys=keys, next_after=keys[-1].token if len(keys) == limit else None)
