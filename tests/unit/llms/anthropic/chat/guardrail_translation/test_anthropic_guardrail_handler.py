@@ -49,7 +49,8 @@ CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER: Final = (
     "cc_turn_origin=task_notification; cc_prompt_index=2; cc_turn_index=3;"
 )
 HEADER_SHAPED_CLIENT_PROSE: Final = "x-anthropic-billing-header: cc_version=The deploy key is POISON; cc_entrypoint=cli;"
-HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=POISON;"
+HEADER_SHAPED_UNKNOWN_CC_FIELD: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_note=the key is POISON;"
+CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_team={CALLER_WORD};"
 HEADER_SHAPED_KNOWN_FIELD_WRONG_VALUE: Final = f"{CLAUDE_CODE_BILLING_HEADER} cc_is_subagent=POISON;"
 
 
@@ -3192,14 +3193,11 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     @pytest.mark.parametrize(
         "header_line",
         [
-            CLAUDE_CODE_WORKLOAD_BILLING_HEADER,
             f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;",
-            CLAUDE_CODE_PREV_REQ_BILLING_HEADER,
-            CLAUDE_CODE_PROJECT_BILLING_HEADER,
             f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;",
             HEADER_SHAPED_CLIENT_TEXT,
         ],
-        ids=["workload", "unlisted-turn-origin", "prev-req", "project", "repeated-field", "unknown-field"],
+        ids=["unlisted-turn-origin", "repeated-field", "unknown-field"],
     )
     async def test_structured_rewrite_of_a_string_system_with_a_scanned_header_line_keeps_it_a_string(
         self, header_line: str
@@ -3223,8 +3221,23 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
             CLAUDE_CODE_GATEWAY_BILLING_HEADER,
             CLAUDE_CODE_SDK_BILLING_HEADER,
             CLAUDE_CODE_FIRST_PARTY_BILLING_HEADER,
+            CLAUDE_CODE_WORKLOAD_BILLING_HEADER,
+            CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER,
+            CLAUDE_CODE_UNKNOWN_FIELD_BILLING_HEADER,
+            CLAUDE_CODE_PREV_REQ_BILLING_HEADER,
+            CLAUDE_CODE_PROJECT_BILLING_HEADER,
         ],
-        ids=["subagent", "gateway", "sdk-entrypoint", "first-party-turn-fields"],
+        ids=[
+            "subagent",
+            "gateway",
+            "sdk-entrypoint",
+            "first-party-turn-fields",
+            "workload",
+            "custom-entrypoint",
+            "unknown-cc-field",
+            "prev-req",
+            "project",
+        ],
     )
     async def test_claude_code_billing_header_with_optional_fields_stays_out_of_the_scan(self, billing_header: str):
         handler: Final = AnthropicMessagesHandler()
@@ -3251,14 +3264,13 @@ class TestAnthropicMessagesTopLevelSystemAndToolUseInputs:
     @pytest.mark.parametrize(
         ("billing_header", "caller_word"),
         [
-            (CLAUDE_CODE_WORKLOAD_BILLING_HEADER, CALLER_WORD),
-            (CLAUDE_CODE_CUSTOM_ENTRYPOINT_BILLING_HEADER, CALLER_WORD),
             (f"{CLAUDE_CODE_BILLING_HEADER} cc_turn_origin=falcon;", "falcon"),
-            (CLAUDE_CODE_PREV_REQ_BILLING_HEADER, CALLER_WORD),
-            (CLAUDE_CODE_PROJECT_BILLING_HEADER, "SECRETTKN"),
             (f"{CLAUDE_CODE_BILLING_HEADER} cch=decaf;", "decaf"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload=the falcon project;", "falcon"),
+            (CLAUDE_CODE_BILLING_HEADER.replace("cc_entrypoint=cli", "cc_entrypoint=the falcon project"), "falcon"),
+            (f"{CLAUDE_CODE_BILLING_HEADER} cc_workload={'a' * 65};", "a" * 65),
         ],
-        ids=["workload", "custom-entrypoint", "unlisted-turn-origin", "prev-req", "project", "repeated-field"],
+        ids=["unlisted-turn-origin", "repeated-field", "workload-prose", "entrypoint-prose", "workload-too-long"],
     )
     async def test_claude_code_billing_header_carrying_a_callers_word_is_scanned_in_place(
         self, as_blocks: bool, billing_header: str, caller_word: str
