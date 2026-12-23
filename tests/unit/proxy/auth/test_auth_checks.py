@@ -3287,3 +3287,58 @@ def test_all_team_models_on_an_end_user_list_still_admits_no_model(team_id: str 
             valid_token=UserAPIKeyAuth(api_key="sk-caller", team_id=team_id),
         )
     assert denied.value.code == "403"
+
+
+def _api_created_team_models() -> "litellm.Router":
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-y_byok",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {
+                    "id": "byok-team-y",
+                    "team_id": "team-y",
+                    "team_public_model_name": "byok-name",
+                    "access_groups": ["my-tag"],
+                },
+            },
+            {
+                "model_name": "shared-global",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": "shared-global-1", "access_groups": ["my-tag"]},
+            },
+            {
+                "model_name": "model_name_team-y_shadow",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": "shadow-team-y", "team_id": "team-y", "team_public_model_name": "shared-global"},
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "team_id", "allowed"),
+    [
+        ("byok-name", "team-y", True),
+        ("byok-name", "team-x", False),
+        ("shared-global", "team-x", True),
+        ("shared-global", "team-y", False),
+    ],
+)
+def test_end_user_model_limit_judges_the_team_model_the_call_reaches(model: str, team_id: str, allowed: bool) -> None:
+    from litellm.proxy.auth.auth_checks import can_customer_access_model
+
+    def check() -> Literal[True]:
+        return can_customer_access_model(
+            model=model,
+            end_user_object=LiteLLM_EndUserTable(user_id="end-user", blocked=False, models=["my-tag"]),
+            llm_router=_api_created_team_models(),
+            valid_token=UserAPIKeyAuth(api_key="sk-caller", team_id=team_id),
+        )
+
+    if allowed:
+        assert check() is True
+        return
+    with pytest.raises(ProxyException) as denied:
+        check()
+    assert denied.value.code == "403"
