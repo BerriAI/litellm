@@ -3667,3 +3667,32 @@ async def test_a_client_that_leaves_a_restored_stream_closes_the_stream_of_the_o
 
     assert open_while_reading and callback.closed.is_set()
     assert not token_maps.restores_reply()
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_the_failure_hook_replaced_fails_a_responses_stream_with_the_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ReplacesClientErrors()])
+
+    async def upstream() -> AsyncIterator[object]:
+        raise ModifyResponseException(
+            message="blocked by policy", model="local-model", request_data={"stream": True}, guardrail_name="g"
+        )
+        yield
+
+    frames: Final = "".join(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in select_data_generator(
+                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+            )
+        ]
+    )
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == ["response.failed"], frames
+    assert "Request blocked by policy" in events[0]["response"]["error"]["message"], frames
+    assert "blocked by policy" not in frames.replace("Request blocked by policy", ""), frames

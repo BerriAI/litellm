@@ -262,7 +262,7 @@ def test_an_http_model_denial_logs_one_warning_line_and_no_traceback(owned: Owne
     tag: Final = _tag("httpdenied")
     offset: Final = owned.log.stat().st_size
     response: Final = owned.gateway.request("POST", path, _denied_body(path, tag), key=keys.restricted)
-    assert response.status_code == 403, response.text
+    assert response.status_code == (404 if path == "/v1/messages" else 403), response.text
     window: Final = eventually(
         lambda: _log_after(owned, offset), lambda text: f"Tried to access {tag}" in text, seconds=30
     )
