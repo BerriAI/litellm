@@ -10,7 +10,7 @@ legacy internal names with `general_settings.use_team_public_model_name: false`.
 
 from __future__ import annotations
 
-from collections.abc import Container, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import chain
@@ -64,38 +64,35 @@ def configured_descriptions(
     team_id: str | None,
     include_all_teams: bool = False,
 ) -> Mapping[str, str]:
+    """response_id -> the first non-empty `model_info.description` among the deployments a request from
+    `team_id` routes to for the entry's lookup id: a team's own copy of a shared name, a team-only model
+    under its public name, or a wildcard route for a name it expands to. Entries with none are omitted."""
     if llm_router is None:
         return MappingProxyType({})
     registry: Final = llm_router.registry()
-    deployments: Final = (
+    descriptions: Final = (
         (
             response_id,
-            next(
-                (
-                    deployment
-                    for deployment in registry.deployments(lookup_id, source="named") or ()
-                    if include_all_teams or registry.includes(deployment, team_id=team_id)
-                ),
-                None,
+            _first_description(
+                deployment
+                for deployment in registry.deployments(lookup_id, source="group", team_id=team_id) or ()
+                if include_all_teams or registry.includes(deployment, team_id=team_id)
             ),
         )
         for response_id, lookup_id in entries
     )
-    descriptions: Final = (
-        (
-            response_id,
-            cast(Mapping[object, object], deployment["model_info"]).get("description"),  # cast-ok: dict field
-        )
-        for response_id, deployment in deployments
-        if deployment is not None and "model_info" in deployment
-    )
     return MappingProxyType(
-        {
-            response_id: description
-            for response_id, description in descriptions
-            if isinstance(description, str) and description
-        }
+        {response_id: description for response_id, description in descriptions if description is not None}
     )
+
+
+def _first_description(deployments: Iterable[Mapping[str, object]]) -> str | None:
+    descriptions: Final = (
+        cast(Mapping[object, object], deployment["model_info"]).get("description")  # cast-ok: dict field
+        for deployment in deployments
+        if "model_info" in deployment
+    )
+    return next((description for description in descriptions if isinstance(description, str) and description), None)
 
 
 def is_claude_code_client(headers: Mapping[str, str]) -> bool:

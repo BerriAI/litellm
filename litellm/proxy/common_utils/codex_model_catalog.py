@@ -38,7 +38,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cache
 from itertools import accumulate, pairwise
 from pathlib import Path
@@ -610,6 +610,20 @@ class CodexCatalogBody:
     left_out: tuple[str, ...]
 
 
+_DESCRIPTIONS_LEFT_OUT: Final = (
+    "Codex model catalog left out every configured model_info.description to keep %d more models within "
+    "Codex's %d byte limit"
+)
+
+
+def _describes_any(rows: Sequence[CodexCatalogRow]) -> bool:
+    return any(row.description is not None for row in rows)
+
+
+def _without_descriptions(rows: Sequence[CodexCatalogRow]) -> tuple[CodexCatalogRow, ...]:
+    return tuple(replace(row, description=None) for row in rows)
+
+
 def codex_catalog_byte_limit(client_version: str | None) -> int | None:
     """None, no limit, for a Codex that reads a catalog of any size since https://github.com/openai/codex/pull/56525.
     An older Codex, or one sending no version, drops a catalog over 1 MiB. 0.165.0 still has the limit."""
@@ -644,9 +658,31 @@ def codex_models_response_json(
     model's own name. Codex's own service tiers stay on a known model's entry only when no deployment
     behind the row prices tokens without pricing them, and only while the operator configures none. `client_version` is the
     requesting Codex's version, which decides the reasoning levels a fallback entry may offer; None counts
-    as a version too old for custom levels.
+    as a version too old for custom levels. A configured description never costs a model its place: when
+    the catalog leaves models out and the same rows without their configured descriptions keep more of them,
+    every configured description is left out, while Codex's own text for a model it knows stays.
     """
     drivable: Final = tuple(row for row in rows if _codex_can_drive(row.id, row.mode))
+    body: Final = _response_body(drivable, stock, instructions, byte_limit, alias_defaults, client_version)
+    if not body.left_out or not _describes_any(drivable):
+        return body
+    plain: Final = _response_body(
+        _without_descriptions(drivable), stock, instructions, byte_limit, alias_defaults, client_version
+    )
+    if len(plain.listed) <= len(body.listed):
+        return body
+    verbose_proxy_logger.warning(_DESCRIPTIONS_LEFT_OUT, len(plain.listed) - len(body.listed), byte_limit)
+    return plain
+
+
+def _response_body(
+    drivable: Sequence[CodexCatalogRow],
+    stock: Mapping[str, CodexStockModel] | None,
+    instructions: str | None,
+    byte_limit: int | None,
+    alias_defaults: CodexAliasDefaults,
+    client_version: str | None,
+) -> CodexCatalogBody:
     entries: Final = _entries(drivable, stock, instructions, 0, alias_defaults, client_version)
     serialized: Final = tuple(_serialized(entry) for entry in entries)
     kept: Final = _kept_positions(
@@ -681,6 +717,8 @@ def merged_codex_catalog(
     byte_limit: int | None = CODEX_CATALOG_BYTE_LIMIT,
     client_version: str | None = None,
 ) -> str | None:
+    """`upstream_body`'s catalog with the `rows` it lacks added after its own models, cut to the byte limit the way
+    `codex_models_response_json` cuts, so a configured description never costs an added model its place."""
     try:
         top: Final = _JSON_OBJECT.validate_json(upstream_body)
         upstream: Final = _JSON_OBJECTS.validate_python(top.get("models"))
@@ -689,21 +727,54 @@ def merged_codex_catalog(
     slugs: Final = frozenset(model.get("slug") for model in upstream)
     added: Final = tuple(row for row in rows if _codex_can_drive(row.id, row.mode) and row.id not in slugs)
     first_priority: Final = max((_priority(model) for model in upstream), default=-1) + 1
-    entries: Final = _entries(added, stock, instructions, first_priority, _NATIVE_ALIAS_DEFAULTS, client_version)
-    added_models: Final = tuple(_entry_json(entry) for entry in entries)
-    serialized: Final = tuple(_compact_json(model) for model in added_models)
     budget: Final = None if byte_limit is None else byte_limit - len(_compact_json({**top, "models": upstream}))
-    kept: Final = tuple(sorted(_kept_positions(entries, serialized, budget)))
-    if len(kept) < len(entries):
-        verbose_proxy_logger.warning(
-            "Codex native model catalog left out %d of %d LiteLLM models to stay within Codex's %d byte limit",
-            len(entries) - len(kept),
-            len(entries),
+    described: Final = _added_models(added, stock, instructions, first_priority, client_version, budget)
+    chosen: Final = (
+        described
+        if len(described.kept) == len(added) or not _describes_any(added)
+        else _keeping_more(
+            described,
+            _added_models(_without_descriptions(added), stock, instructions, first_priority, client_version, budget),
             byte_limit,
         )
-    if not kept:
+    )
+    if len(chosen.kept) < len(added):
+        verbose_proxy_logger.warning(
+            "Codex native model catalog left out %d of %d LiteLLM models to stay within Codex's %d byte limit",
+            len(added) - len(chosen.kept),
+            len(added),
+            byte_limit,
+        )
+    if not chosen.kept:
         return None
-    return _compact_json({**top, "models": [*upstream, *(added_models[position] for position in kept)]})
+    return _compact_json({**top, "models": [*upstream, *(chosen.models[position] for position in chosen.kept)]})
+
+
+@dataclass(frozen=True, slots=True)
+class _AddedModels:
+    models: tuple[Mapping[str, object], ...]
+    kept: tuple[int, ...]
+
+
+def _added_models(
+    added: Sequence[CodexCatalogRow],
+    stock: Mapping[str, CodexStockModel] | None,
+    instructions: str | None,
+    first_priority: int,
+    client_version: str | None,
+    budget: int | None,
+) -> _AddedModels:
+    entries: Final = _entries(added, stock, instructions, first_priority, _NATIVE_ALIAS_DEFAULTS, client_version)
+    models: Final = tuple(_entry_json(entry) for entry in entries)
+    serialized: Final = tuple(_compact_json(model) for model in models)
+    return _AddedModels(models, tuple(sorted(_kept_positions(entries, serialized, budget))))
+
+
+def _keeping_more(described: _AddedModels, plain: _AddedModels, byte_limit: int | None) -> _AddedModels:
+    if len(plain.kept) <= len(described.kept):
+        return described
+    verbose_proxy_logger.warning(_DESCRIPTIONS_LEFT_OUT, len(plain.kept) - len(described.kept), byte_limit)
+    return plain
 
 
 def _canonical_value(value: object) -> object:

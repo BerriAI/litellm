@@ -354,6 +354,26 @@ def router_with_model_descriptions(monkeypatch: pytest.MonkeyPatch) -> Router:
                     "description": "A team model description",
                 },
             },
+            {
+                "model_name": "model_name_team-3_coder",
+                "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"},
+                "model_info": {
+                    "team_id": "team-3",
+                    "team_public_model_name": "team-coder",
+                    "description": "Only team 3 sees this",
+                },
+            },
+            {
+                "model_name": "model_name_team-4_shared",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "model_info": {"team_id": "team-4", "team_public_model_name": "shared", "description": "Team 4's copy"},
+            },
+            {"model_name": "balanced", "litellm_params": {"model": "openai/gpt-4", "api_key": "sk-test"}},
+            {
+                "model_name": "balanced",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "model_info": {"description": "Set on the second deployment"},
+            },
         ]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -403,6 +423,7 @@ def test_listing_only_includes_configured_descriptions(
     descriptions = listing.descriptions(response)
     assert descriptions["described"] == "A configured model description"
     assert descriptions["undescribed"] == listing.unset_description
+    assert descriptions["balanced"] == "Set on the second deployment"
 
 
 @pytest.mark.usefixtures("router_with_model_descriptions")
@@ -427,6 +448,31 @@ def test_description_uses_team_eligible_deployment(
 
     assert response.status_code == 200
     assert listing.descriptions(response) == {"shared": "A shared description"}
+
+
+@pytest.mark.usefixtures("router_with_model_descriptions")
+@pytest.mark.parametrize("listing", _DESCRIBED_LISTINGS)
+@pytest.mark.parametrize(
+    ("team_id", "team_models", "expected"),
+    [
+        ("team-3", ["team-coder"], {"team-coder": "Only team 3 sees this"}),
+        ("team-4", ["shared"], {"shared": "Team 4's copy"}),
+    ],
+    ids=["team_only_model_under_its_public_name", "team_copy_of_a_shared_name"],
+)
+def test_a_team_key_reads_the_description_of_the_deployment_it_routes_to(
+    client: TestClient,
+    auth_as: _AuthAs,
+    listing: _DescribedListing,
+    team_id: str,
+    team_models: list[str],
+    expected: Mapping[str, str],
+) -> None:
+    with auth_as(LitellmUserRoles.INTERNAL_USER, team_id=team_id, team_models=team_models):
+        response = listing.get(client, {})
+
+    assert response.status_code == 200
+    assert listing.descriptions(response) == expected
 
 
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])

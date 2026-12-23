@@ -16,6 +16,7 @@ from litellm.llms.bedrock.common_utils import bedrock_model_name_without_provide
 from litellm.proxy.common_utils.codex_model_catalog import (
     CODEX_BEDROCK_MODELS_MINIMAL_CLIENT_VERSION,
     CODEX_CATALOG_BYTE_LIMIT,
+    CodexCatalogBody,
     CodexCatalogRow,
     CodexStockModel,
     CodexStockUpgrade,
@@ -505,6 +506,65 @@ def test_description_is_configured_then_stock_then_none(row, expected):
     ]
 
     assert entry.get("description") == expected
+
+
+_LIMITED_IDS: Final = ("gpt-5.5", *(f"model-{index}" for index in range(4)))
+
+
+def _limited_catalog(described: bool, byte_limit: int | None) -> CodexCatalogBody:
+    rows: Final = tuple(
+        _row(model_id, **({"description": f"About {model_id}"} if described else {})) for model_id in _LIMITED_IDS
+    )
+    return codex_models_response_json(rows, stock=_DESCRIBED_STOCK, instructions=_PROMPT, byte_limit=byte_limit)
+
+
+def _descriptions(body: str) -> list[object]:
+    return [entry.get("description") for entry in json.loads(body)["models"]]
+
+
+def test_at_the_byte_limit_configured_descriptions_are_left_out_before_any_model() -> None:
+    limit: Final = len(_limited_catalog(described=False, byte_limit=None).json.encode())
+
+    capped: Final = _limited_catalog(described=True, byte_limit=limit)
+    unlimited: Final = _limited_catalog(described=True, byte_limit=None)
+
+    assert (capped.listed, capped.left_out) == (_LIMITED_IDS, ())
+    assert _descriptions(capped.json) == ["Codex's own words", None, None, None, None]
+    assert _descriptions(unlimited.json) == [f"About {model_id}" for model_id in _LIMITED_IDS]
+
+
+def test_descriptions_stay_when_leaving_them_out_would_keep_no_more_models() -> None:
+    four_plain: Final = codex_models_response_json(
+        tuple(_row(model_id) for model_id in _LIMITED_IDS[:4]),
+        stock=_DESCRIBED_STOCK,
+        instructions=_PROMPT,
+        byte_limit=None,
+    )
+    limit: Final = len(four_plain.json.encode()) + 100
+
+    capped: Final = _limited_catalog(described=True, byte_limit=limit)
+
+    assert (capped.listed, capped.left_out) == (_LIMITED_IDS[:4], _LIMITED_IDS[4:])
+    assert _descriptions(capped.json) == [f"About {model_id}" for model_id in _LIMITED_IDS[:4]]
+
+
+def test_merged_catalog_leaves_out_configured_descriptions_before_any_added_model() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    plain_rows: Final = tuple(_row(f"model-{index}") for index in range(4))
+    described_rows: Final = tuple(replace(row, description=f"About {row.id}") for row in plain_rows)
+    limit: Final = len(
+        merged_codex_catalog(upstream, plain_rows, stock=_STOCK, instructions=_PROMPT, byte_limit=None).encode()
+    )
+
+    capped: Final = merged_codex_catalog(upstream, described_rows, stock=_STOCK, instructions=_PROMPT, byte_limit=limit)
+    unlimited: Final = merged_codex_catalog(
+        upstream, described_rows, stock=_STOCK, instructions=_PROMPT, byte_limit=None
+    )
+
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(capped)["models"][1:]] == [
+        (row.id, None) for row in plain_rows
+    ]
+    assert _descriptions(unlimited)[1:] == [f"About {row.id}" for row in plain_rows]
 
 
 def test_priority_is_listing_order():
