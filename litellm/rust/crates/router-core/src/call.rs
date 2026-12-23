@@ -107,6 +107,8 @@ struct FallbackChain {
     reached_a_deployment: bool,
     /// A guardrail blocked a retry: the block is the caller's answer, whichever hop it came on.
     guardrail_blocked_a_retry: bool,
+    /// A deployment of the chain failed with a status a retry is due for, or with none.
+    a_retry_is_due: bool,
     /// The order tier the chain's latest hop serves, of whichever group walked it, unset when
     /// that hop is a fallback group.
     last_hop_tier: Option<(String, i64)>,
@@ -538,6 +540,9 @@ impl<H: RouterHost> Call<'_, H> {
             raised_while_picking,
         } = failed;
         let error = *error;
+        level.chain.a_retry_is_due |= failed_on_a_deployment
+            && !matches!(&error, Error::Attempt { failure, .. }
+                if failure.status.is_some_and(|status| !should_retry_status(status)));
         let last_resort = matches!(
             error,
             Error::ContextWindowExceeded {
@@ -654,7 +659,8 @@ impl<H: RouterHost> Call<'_, H> {
         // window or content policy error stays the one the caller sees, and so does a refusal with
         // its own status that the host raised while picking (a routing filter's, with its headers)
         // when no tier of the chain reached a deployment and the last one had none to try. A
-        // deployment's own answer stays too when no retry is due for its status and the chain ends
+        // deployment's own answer stays too when no deployment of the chain failed with a status a
+        // retry is due for and the chain ends
         // on a tier of this order walk that had none to try and none of its deployments is out
         // only for now, since no wait makes that tier serve the request.
         let refused_before_any_attempt = raised_while_picking
@@ -670,8 +676,7 @@ impl<H: RouterHost> Call<'_, H> {
         let keeps_original = (last_tier_was_empty
             && (refused_before_any_attempt
                 || (failed_on_a_deployment
-                    && matches!(&error, Error::Attempt { failure, .. }
-                        if failure.status.is_some_and(|status| !should_retry_status(status)))
+                    && !level.chain.a_retry_is_due
                     && match &level.chain.last_hop_tier {
                         Some(tier) if tier.0 == order_group => {
                             !self.is_out_for_now(&level, tier).await

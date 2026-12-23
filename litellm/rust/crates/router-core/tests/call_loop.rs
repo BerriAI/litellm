@@ -2165,23 +2165,57 @@ async fn an_order_chain_past_a_filtered_out_tier_raises_by_where_it_ends(
     }));
 }
 
-/// Order 2 of `primary` is ruled out by the request's tags: the deployment's own answer stays
-/// only when no retry is due for its status.
+/// The last order of `primary` is ruled out by the request's tags: a deployment's own answer
+/// stays only when no deployment of the chain failed with a status a retry is due for.
 #[rstest]
-#[case::a_bad_request_stays(failure(FailureKind::BadRequest, 400), Some(400))]
-#[case::a_server_error_gives_way_to_the_empty_tier(server_error(), None)]
-#[case::a_timeout_gives_way_to_the_empty_tier(failure(FailureKind::Timeout, 408), None)]
-#[case::a_rate_limit_gives_way_to_the_empty_tier(failure(FailureKind::RateLimit, 429), None)]
+#[case::a_bad_request_stays(
+    vec![failure(FailureKind::BadRequest, 400)],
+    &["p2", "p3"],
+    Some(400),
+    &["p1"]
+)]
+#[case::a_server_error_gives_way_to_the_empty_tier(vec![server_error()], &["p2", "p3"], None, &["p1"])]
+#[case::a_timeout_gives_way_to_the_empty_tier(
+    vec![failure(FailureKind::Timeout, 408)],
+    &["p2", "p3"],
+    None,
+    &["p1"]
+)]
+#[case::a_rate_limit_gives_way_to_the_empty_tier(
+    vec![failure(FailureKind::RateLimit, 429)],
+    &["p2", "p3"],
+    None,
+    &["p1"]
+)]
+#[case::a_later_tiers_server_error_gives_way_to_the_empty_tier(
+    vec![failure(FailureKind::Authentication, 401), server_error()],
+    &["p3"],
+    None,
+    &["p1", "p2"]
+)]
+#[case::an_earlier_tiers_server_error_gives_way_to_the_empty_tier(
+    vec![server_error(), failure(FailureKind::Authentication, 401)],
+    &["p3"],
+    None,
+    &["p1", "p2"]
+)]
 #[tokio::test]
 async fn an_order_chain_past_a_filtered_out_tier_raises_by_whether_a_retry_is_due(
-    #[case] deployment_failure: AttemptError,
+    #[case] deployment_failures: Vec<AttemptError>,
+    #[case] untagged_ids: &'static [&'static str],
     #[case] kept_status: Option<u16>,
+    #[case] selected: &[&str],
 ) {
     let host = Arc::new(ScriptedHost {
-        untagged_ids: &["p2"],
-        ..ScriptedHost::failing("primary", vec![deployment_failure])
+        untagged_ids,
+        ..ScriptedHost::failing("primary", deployment_failures)
     });
-    let router = router(tiers(true), json!({"num_retries": 0}), host.clone());
+    let mut config = tiers(true);
+    config.model_list.push(
+        serde_json::from_value(json!({"model_name": "primary", "litellm_params": {"model": "openai/p3", "order": 3}, "model_info": {"id": "p3"}}))
+            .unwrap(),
+    );
+    let router = router(config, json!({"num_retries": 0}), host.clone());
 
     let refused = router
         .call(
@@ -2201,7 +2235,7 @@ async fn an_order_chain_past_a_filtered_out_tier_raises_by_whether_a_retry_is_du
         other => panic!("{other:?}"),
     };
     assert_eq!(raised_status, kept_status, "{refused:?}");
-    assert_eq!(host.selected(), ["p1"]);
+    assert_eq!(host.selected(), selected);
 }
 
 /// The health checks last failed order 2 of `primary`: a wait helps only while that failure is
