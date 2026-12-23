@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment jsdom
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { withNuqsTestingAdapter, type UrlUpdateEvent } from "nuqs/adapters/testing";
+import { describe, expect, it, vi } from "vitest";
 
-import { logFilterParsers, logsSessionsHref, parseAsIsoTimestamp } from "./logFilterRouting";
+import { logFilterParsers, logsSessionsHref, parseAsIsoTimestamp, useLogFilterUrlState } from "./logFilterRouting";
+import { LOG_FILTER_IDS } from "./useLogFilterLogic";
 
 describe("logFilterRouting", () => {
   describe("logsSessionsHref", () => {
@@ -48,6 +52,46 @@ describe("logFilterRouting", () => {
       expect(logFilterParsers.status.parse("failure")).toBe("failure");
       expect(logFilterParsers.status.parse("success")).toBe("success");
       expect(logFilterParsers.status.parse("error")).toBeNull();
+    });
+  });
+
+  describe("useLogFilterUrlState", () => {
+    it("syncs adding, clearing, and re-adding user_id and status filters from a clean URL", async () => {
+      const onUrlUpdate = vi.fn<(event: UrlUpdateEvent) => void>();
+      const wrapper = withNuqsTestingAdapter({ searchParams: "", onUrlUpdate });
+      const { result } = renderHook(() => useLogFilterUrlState(), { wrapper });
+
+      act(() => {
+        result.current.syncUrlFilters([{ id: LOG_FILTER_IDS.MODEL, value: "gpt-4o" }]);
+      });
+      expect(onUrlUpdate).not.toHaveBeenCalled();
+
+      act(() => {
+        result.current.syncUrlFilters([
+          { id: LOG_FILTER_IDS.USER_ID, value: "user-alice" },
+          { id: LOG_FILTER_IDS.STATUS, value: "failure" },
+        ]);
+      });
+      await waitFor(() => {
+        expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("user_id")).toBe("user-alice");
+      });
+      expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("status")).toBe("failure");
+
+      act(() => {
+        result.current.syncUrlFilters([]);
+      });
+      await waitFor(() => {
+        expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("user_id")).toBeNull();
+      });
+      expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("status")).toBeNull();
+
+      act(() => {
+        result.current.syncUrlFilters([{ id: LOG_FILTER_IDS.USER_ID, value: "user-bob" }]);
+      });
+      await waitFor(() => {
+        expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("user_id")).toBe("user-bob");
+      });
+      expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("status")).toBeNull();
     });
   });
 });
