@@ -3404,7 +3404,8 @@ def test_get_data_reset_query_skips_rows_with_no_budget_duration(table_name):
     """
     find_many = _run_reset_query(table_name)
 
-    assert find_many.await_args.kwargs["where"]["NOT"] == {"budget_duration": None}
+    excluded = find_many.await_args.kwargs["where"]["NOT"]
+    assert {"budget_duration": None} in (excluded if isinstance(excluded, list) else [excluded])
 
 
 @pytest.mark.parametrize("table_name", ["user", "team", "budget", "key"])

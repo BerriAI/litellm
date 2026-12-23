@@ -18,6 +18,7 @@ from litellm.proxy._types import (
     user_api_key_has_admin_view,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.db.applied_budget_writer import KEY_BUDGET_ID_PREFIX
 from litellm.proxy.list_api.common import (
     PROBLEM_TYPE_BASE,
     ManagementProblem,
@@ -105,6 +106,12 @@ _BUDGET_DURATION_SECONDS: Final = f"""(
 )"""
 
 
+def _listed(clauses: str) -> str:
+    """Leaves out the rows that only mirror one key's own limits."""
+    created_by_people: Final = f"budget_id NOT LIKE '{KEY_BUDGET_ID_PREFIX}%'"
+    return f"{clauses} AND {created_by_people}" if clauses else created_by_people
+
+
 @dataclass(frozen=True, slots=True)
 class PrismaBudgetListExecutor:
     """The database half of the budgets list. Every caller-supplied value is bound to a
@@ -114,7 +121,7 @@ class PrismaBudgetListExecutor:
 
     async def count(self, where: tuple[Predicate, ...]) -> int:
         clauses, params = where_sql(where)
-        sql: Final = f"SELECT COUNT(*) AS count FROM {BUDGET_TABLE}" + (f" WHERE {clauses}" if clauses else "")
+        sql: Final = f"SELECT COUNT(*) AS count FROM {BUDGET_TABLE} WHERE {_listed(clauses)}"
         counted: Final = _ROW_COUNTS.validate_python(await query_raw_rows(self.prisma_client.db, sql, *params))
         return counted[0].count if counted else 0
 
@@ -127,8 +134,7 @@ class PrismaBudgetListExecutor:
             for key in plan.order
         ).replace('"budget_duration"', _BUDGET_DURATION_SECONDS)
         sql: Final = (
-            f"SELECT {SELECTED_COLUMNS} FROM {BUDGET_TABLE}"
-            + (f" WHERE {clauses}" if clauses else "")
+            f"SELECT {SELECTED_COLUMNS} FROM {BUDGET_TABLE} WHERE {_listed(clauses)}"
             + f" ORDER BY {ordering}"
             + f" LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
         )

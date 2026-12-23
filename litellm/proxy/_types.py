@@ -2768,6 +2768,16 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     def validate_access_group_rules(cls, value: object) -> tuple[AccessGroupRule, ...] | None:
         return _validate_rules(value) if value is not None else None
 
+    applied_budgets_mode: Literal["off", "copy"] | None = Field(
+        None,
+        description="'copy' also writes each key's budget and current spend to LiteLLM_AppliedBudget whenever its spend is saved. Budgets are still enforced from the existing columns. Unset or 'off' writes nothing there.",
+    )
+
+    @field_validator("applied_budgets_mode", mode="before")
+    @classmethod
+    def read_unquoted_yaml_off(cls, value: object) -> object:
+        return "off" if value is False else value
+
     use_spend_logs_ledger: bool | None = Field(
         None,
         description="Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.",

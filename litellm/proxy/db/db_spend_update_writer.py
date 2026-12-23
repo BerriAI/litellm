@@ -60,6 +60,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
+from litellm.proxy.db.applied_budget_writer import copies_applied_budgets, copy_key_budgets
 from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
@@ -2730,7 +2731,14 @@ class DBSpendUpdateWriter:
         Commits all the spend `UPDATE` transactions to the Database
 
         """
+        from litellm.proxy.proxy_server import (
+            general_settings,  # pyright: ignore[reportUnknownVariableType]  # legacy proxy configuration is narrowed below
+        )
         from litellm.proxy.utils import ProxyUpdateSpend
+
+        proxy_settings: Final = cast(  # cast-ok: proxy settings use string keys
+            Mapping[str, object], general_settings
+        )
 
         ### UPDATE ORG TABLE ###
         org_list_transactions: Final = db_spend_update_transactions["org_list_transactions"]
@@ -2950,6 +2958,8 @@ class DBSpendUpdateWriter:
                                         "last_active": datetime.now(timezone.utc),
                                     },
                                 )
+                        if copies_applied_budgets(proxy_settings):
+                            await copy_key_budgets(transaction, key_list_transactions)
                     break
                 except Exception as e:
                     if outer_transaction is not None:

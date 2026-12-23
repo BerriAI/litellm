@@ -273,7 +273,9 @@ def test_admins_and_admin_viewers_may_read_every_budget(query_raw, role):
 
     assert response.status_code == 200
     assert [row["budget_id"] for row in response.json()["data"]] == ["b-1"]
-    assert "WHERE" not in _select_call(query_raw)[0]
+    sql, *params = _select_call(query_raw)
+    assert "created_by" not in sql
+    assert params == [50, 0]
 
 
 def test_a_denied_caller_stays_denied_whatever_they_filter_on(query_raw):

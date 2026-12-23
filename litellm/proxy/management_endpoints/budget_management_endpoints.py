@@ -47,6 +47,7 @@ from litellm.proxy.common_utils.timezone_utils import (
     get_budget_reset_time,
     keeps_budget_reset,
 )
+from litellm.proxy.db.applied_budget_writer import KEY_BUDGET_ID_PREFIX
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -591,7 +592,9 @@ async def list_budget(
             detail={"error": f"{CommonProxyErrors.not_allowed_access.value}, your role={user_api_key_dict.user_role}"},
         )
 
-    response: Final = await BudgetRepository(prisma_client).table.find_many()
+    response: Final = await BudgetRepository(prisma_client).table.find_many(
+        where={"NOT": {"budget_id": {"startswith": KEY_BUDGET_ID_PREFIX}}}
+    )
 
     return tuple(_budget_response(row) for row in response)
 

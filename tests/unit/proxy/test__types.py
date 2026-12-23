@@ -4,6 +4,7 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
+import yaml
 from pydantic import BaseModel, ValidationError
 
 from litellm.proxy._types import (
@@ -926,3 +927,10 @@ def test_config_update_keeps_the_request_parser_setting() -> None:
 
     settings: Final = ConfigGeneralSettings.model_validate({"parse_request_body_like_route": False})
     assert settings.model_dump(exclude_unset=True)["parse_request_body_like_route"] is False
+
+
+@pytest.mark.parametrize(("written", "read"), [("off", "off"), ("'off'", "off"), ("copy", "copy"), ("null", None)])
+def test_applied_budgets_mode_reads_what_an_operator_writes_in_yaml(written: str, read: str | None):
+    settings = yaml.safe_load(f"applied_budgets_mode: {written}")
+
+    assert ConfigGeneralSettings(**settings).applied_budgets_mode == read

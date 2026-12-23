@@ -34330,6 +34330,11 @@ export interface components {
              */
             allowed_routes?: unknown[] | null;
             /**
+             * Applied Budgets Mode
+             * @description 'copy' also writes each key's budget and current spend to LiteLLM_AppliedBudget whenever its spend is saved. Budgets are still enforced from the existing columns. Unset or 'off' writes nothing there.
+             */
+            applied_budgets_mode?: ("off" | "copy") | null;
+            /**
              * Apply User Budget To Team Keys
              * @description If True, a user's personal max_budget is enforced on every request they make, including requests made with a team-scoped key. Defaults to False, where a team-scoped key is governed only by the team and team-member budgets and the key owner's personal max_budget does not apply (see GitHub issue #12905).
              */
