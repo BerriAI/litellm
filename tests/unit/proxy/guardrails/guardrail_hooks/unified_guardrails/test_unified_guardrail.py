@@ -3799,9 +3799,9 @@ def _tool_calls_end() -> ModelResponseStream:
 
 
 _SPLIT_NAME: Final = (
-    _tool_call_chunk(0, call_id="a", name="send_"),
-    _tool_call_chunk(0, name="email", arguments='{"to": "<EMA'),
-    _tool_call_chunk(0, arguments='IL_k7f>"}'),
+    _tool_call_chunk(0, call_id="a", name="send_", arguments='{"to": "<EMA'),
+    _tool_call_chunk(0, name="email", arguments="IL_k"),
+    _tool_call_chunk(0, arguments='7f>"}'),
 )
 _SPLIT_NAME_ID_REPEATED: Final = (
     _tool_call_chunk(0, call_id="a", name="send_", arguments='{"to": "<EMA'),
