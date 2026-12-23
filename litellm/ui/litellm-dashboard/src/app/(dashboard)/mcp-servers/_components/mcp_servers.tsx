@@ -541,6 +541,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           onInstalled={refetch}
           canInstall={canWriteServers(userRole, isViewOnly)}
           existing={mcpServers ?? []}
+          accessGroups={uniqueMcpAccessGroups}
         />
         <Tabs
           value={controlPlane && tab !== "toolsets" ? "servers" : tab}

@@ -1,6 +1,7 @@
 import { Check } from "lucide-react";
 import React from "react";
 import { useTranslation } from "react-i18next";
+import { Alert, AlertDescription } from "@/components/shared/Alert";
 import type { DiscoverableMCPServer, MCPServer } from "@/components/mcp_tools/types";
 import { Button } from "@/components/ui/button";
 import { namesakesOf, useCatalogInstall } from "./CatalogInstall";
@@ -9,6 +10,8 @@ interface CatalogServersProps {
   accessToken: string | null;
   servers: DiscoverableMCPServer[];
   existing: MCPServer[];
+  accessGroups: string[];
+  showProxyUrlWarning: boolean;
   renderLogo: (server: DiscoverableMCPServer) => React.ReactNode;
   categoryLabel: (category: string) => string;
   onInstalled: () => Promise<{ data?: MCPServer[] } | undefined>;
@@ -53,6 +56,7 @@ const Row: React.FC<RowProps> = ({ server, logo, need, problem, onOpenForm, chil
 interface SectionProps {
   title: string;
   description: string;
+  options?: React.ReactNode;
   children: React.ReactNode;
 }
 
@@ -65,17 +69,26 @@ const Section: React.FC<SectionProps> = (section) => (
   <section aria-label={section.title} className="mb-6">
     <h3 className="text-sm font-semibold">{section.title}</h3>
     <p className="mb-2 text-xs text-muted-foreground">{section.description}</p>
+    {section.options}
     <div className="border-t border-border">{section.children}</div>
   </section>
 );
 
 export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
-  const { accessToken, servers, existing, onInstalled, onOpenForm, renderLogo } = props;
+  const { accessToken, servers, existing, accessGroups, onInstalled, onOpenForm, renderLogo } = props;
   const { t } = useTranslation();
-  const install = useCatalogInstall({ accessToken, onInstalled });
+  const install = useCatalogInstall({ accessToken, accessGroups, onInstalled });
 
   const isDone = (server: DiscoverableMCPServer) =>
     install.isAdded(server.name) || namesakesOf(server, existing).length > 0;
+
+  /** Who the server's own settings open it to. Access given to a team or key is not in the list, so it is not named. */
+  const doneLabel = (saved: MCPServer | undefined) => {
+    if (!saved) return t("mcpServers.catalog.added");
+    if (saved.allow_all_keys) return t("mcpServers.catalog.addedForEveryone");
+    const count = saved.mcp_access_groups?.length ?? 0;
+    return count > 0 ? t("mcpServers.catalog.addedForGroups", { count }) : t("mcpServers.catalog.addedForAdmins");
+  };
 
   const needOf = (server: DiscoverableMCPServer) => {
     if (server.oauth_client) return t("mcpServers.catalog.needs.client");
@@ -86,6 +99,7 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
 
   const row = (server: DiscoverableMCPServer, need?: string) => {
     const title = server.title || server.name;
+    const saved = namesakesOf(server, existing).at(0);
     const label = need ? "mcpServers.catalog.setUp" : "mcpServers.catalog.add";
     return (
       <Row
@@ -99,7 +113,7 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
         {isDone(server) ? (
           <span className="flex items-center gap-1 text-xs text-muted-foreground">
             <Check aria-hidden className="size-3.5" />
-            {t("mcpServers.catalog.added")}
+            {doneLabel(saved)}
           </span>
         ) : (
           <Button
@@ -130,8 +144,17 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
   const needsSetup = servers.filter((server) => !isReady(server));
   return (
     <>
+      {props.showProxyUrlWarning && (
+        <Alert variant="warning" className="mb-4">
+          <AlertDescription>{t("mcpServers.catalogInstall.proxyUrlWarning")}</AlertDescription>
+        </Alert>
+      )}
       {ready.length > 0 && (
-        <Section title={t("mcpServers.catalog.ready")} description={t("mcpServers.catalog.readyDescription")}>
+        <Section
+          title={t("mcpServers.catalog.ready")}
+          description={t("mcpServers.catalog.readyDescription")}
+          options={install.accessPicker}
+        >
           {grouped(ready, (server) => row(server))}
         </Section>
       )}

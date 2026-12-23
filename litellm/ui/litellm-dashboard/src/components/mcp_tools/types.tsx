@@ -603,6 +603,7 @@ export interface DiscoverableMCPServer {
 }
 
 export interface DiscoverMCPServersResponse {
+  proxy_base_url_configured?: boolean;
   servers: DiscoverableMCPServer[];
   categories: string[];
 }

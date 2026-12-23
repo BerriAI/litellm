@@ -15315,7 +15315,15 @@
     "catalogInstall": {
       "adding": "正在安装...",
       "requestFailed": "无法确认 {{servers}} 的安装结果。请先检查服务器列表和代理日志再重试。",
-      "addedServer": "已安装 {{server}}"
+      "addedServer": "已安装 {{server}}",
+      "access": {
+        "label": "安装给",
+        "admins": "仅管理员",
+        "everyone": "所有人",
+        "groups": "MCP 访问组",
+        "groupsPlaceholder": "选择或输入 MCP 访问组"
+      },
+      "proxyUrlWarning": "此代理未设置 PROXY_BASE_URL，用户可能需要反复登录，部分供应商会拒绝登录。请将其设置为用户访问的 HTTPS URL。"
     },
     "catalog": {
       "ready": "一键安装",
@@ -15331,7 +15339,11 @@
         "keys": "需要密钥或连接信息",
         "command": "在您的网关上运行命令",
         "localhost": "仅支持在 localhost 网关上登录"
-      }
+      },
+      "addedForEveryone": "已为所有人安装",
+      "addedForAdmins": "已为管理员安装",
+      "addedForGroups_one": "已为 {{count}} 个组安装",
+      "addedForGroups_other": "已为 {{count}} 个组安装"
     }
   },
   "mcpTools": {

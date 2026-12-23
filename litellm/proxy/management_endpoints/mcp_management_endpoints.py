@@ -284,6 +284,7 @@ if MCP_AVAILABLE:
     )
     from litellm.proxy.mcp_server.oauth_utils import (
         ADMIN_CONFIGURED_OAUTH_URL_FIELDS,
+        configured_proxy_base_url,
         stamp_admin_oauth_url_trust,
         strip_admin_oauth_url_trust,
     )
@@ -3776,6 +3777,7 @@ if MCP_AVAILABLE:
         dependencies=[Depends(user_api_key_auth)],
     )
     async def discover_mcp_servers(
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
         query: str | None = Query(None, description="Search filter for server names and descriptions"),
         category: str | None = Query(None, description="Filter by category"),
         deployment_mode: Literal["remote", "self_hosted"] | None = Query(
@@ -3806,6 +3808,11 @@ if MCP_AVAILABLE:
             if mcp_catalog_enabled()
             else found,
             "categories": sorted({server["category"] for server in in_mode}),
+            **(
+                {"proxy_base_url_configured": configured_proxy_base_url() is not None}
+                if mcp_catalog_enabled() and user_api_key_has_admin_view(user_api_key_dict)
+                else {}
+            ),
         }
 
     # --- OpenAPI Registry ---

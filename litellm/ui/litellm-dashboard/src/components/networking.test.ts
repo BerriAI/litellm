@@ -886,7 +886,7 @@ describe("installMCPServers", () => {
   it.each([400, 401, 403, 422])("keeps every selected server retryable after HTTP %i", async (status) => {
     const send = vi.fn().mockResolvedValue(Response.json({ detail: "Install rejected" }, { status }));
     vi.stubGlobal("fetch", send);
-    const payload = { servers: ["notion", "linear"] };
+    const payload = { servers: ["notion", "linear"], access_groups: [], allow_all_keys: false };
     await expect(Networking.installMCPServers("token", payload)).resolves.toEqual({
       imported: [],
       skipped: [],
@@ -900,14 +900,14 @@ describe("installMCPServers", () => {
 
   it.each([408, 503])("keeps an uncertain HTTP %i outcome unconfirmed", async (status) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status })));
-    const payload = { servers: ["notion"] };
+    const payload = { servers: ["notion"], access_groups: [], allow_all_keys: false };
     await expect(Networking.installMCPServers("token", payload)).resolves.toBeNull();
   });
 
   it("reports a lost response as unconfirmed without sending another install", async () => {
     const send = vi.fn().mockRejectedValue(new TypeError("offline"));
     vi.stubGlobal("fetch", send);
-    const payload = { servers: ["notion"] };
+    const payload = { servers: ["notion"], access_groups: [], allow_all_keys: false };
     await expect(Networking.installMCPServers("token", payload)).resolves.toBeNull();
     expect(send).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledWith(

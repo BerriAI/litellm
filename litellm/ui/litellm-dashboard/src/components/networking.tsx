@@ -4665,7 +4665,7 @@ export const importMCPServers = async (accessToken: string, payload: Record<stri
 
 export const installMCPServers = async (
   accessToken: string,
-  payload: { servers: string[] },
+  payload: { servers: string[]; access_groups: string[]; allow_all_keys: boolean },
 ): Promise<components["schemas"]["MCPConnectorImportResponse"] | null> => {
   try {
     return await apiClient.post(`/v1/mcp/server/install`, { accessToken, body: payload });
