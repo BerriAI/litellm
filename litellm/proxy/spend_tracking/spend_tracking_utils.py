@@ -526,7 +526,7 @@ def _scrub_raw_model_from_error_text(text: str, spellings: tuple[str, ...]) -> s
 def _scrub_raw_model_from_error_information(
     error_information: StandardLoggingPayloadErrorInformation | None, raw_model: str
 ) -> StandardLoggingPayloadErrorInformation | None:
-    if error_information is None or not raw_model:
+    if not isinstance(error_information, Mapping) or not raw_model:
         return error_information
     spellings: Final = _raw_model_spellings(raw_model)
     return cast(
