@@ -3117,6 +3117,36 @@ def _serve_managed_fallback(
     monkeypatch.setitem(app.dependency_overrides, user_api_key_auth_websocket, lambda: caller)
 
 
+def _assert_managed_socket_answers_turns(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, turn_models: tuple[str, str], primary_down: bool
+) -> None:
+    _serve_managed_fallback(
+        monkeypatch,
+        caller,
+        ("managed-group", "anthropic/claude-sonnet-5-6"),
+        ("managed-backup", "anthropic/claude-sonnet-5-6"),
+    )
+
+    with respx.mock(assert_all_called=False) as transport:
+        transport.post(_PRIMARY_BASE + "/v1/messages").mock(
+            side_effect=httpx.ConnectError("primary is down") if primary_down else _anthropic_turn
+        )
+        transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+        if primary_down:
+            prime: Final = TestClient(app).post(
+                "/v1/responses", json={"model": turn_models[0], "input": "prime", "stream": True}
+            )
+            assert prime.headers["x-litellm-model-group"] == "managed-backup"
+        with TestClient(app).websocket_connect("/v1/responses") as websocket:
+            turn_endings: Final = tuple(
+                _turn_ending(websocket, turn_model, word) for turn_model, word in zip(turn_models, ("one", "two"))
+            )
+        sent_models: Final = {json.loads(call.request.content)["model"] for call in transport.calls}
+
+    assert turn_endings == ("response.completed", "response.completed")
+    assert sent_models == {"claude-sonnet-5-6"}
+
+
 class TestResponsesWSFirstFrameModelAuth:
     @pytest.mark.parametrize("query_model", [None, "gpt-6.1-sol"])
     @pytest.mark.parametrize("nested", [False, True])
@@ -3306,31 +3336,17 @@ class TestResponsesWSFirstFrameModelAuth:
         turn_models: tuple[str, str],
         primary_down: bool,
     ) -> None:
-        _serve_managed_fallback(
-            monkeypatch,
-            caller,
-            ("managed-group", "anthropic/claude-sonnet-5-6"),
-            ("managed-backup", "anthropic/claude-sonnet-5-6"),
+        _assert_managed_socket_answers_turns(monkeypatch, caller, turn_models, primary_down)
+
+    @pytest.mark.parametrize("primary_down", [False, True], ids=["primary-up", "after-fallback"])
+    def test_managed_websocket_later_turn_naming_a_model_alias_map_name_of_the_group_is_answered(
+        self, monkeypatch: pytest.MonkeyPatch, primary_down: bool
+    ) -> None:
+        monkeypatch.setattr(litellm, "model_alias_map", {"mapped": "managed-group"})
+
+        _assert_managed_socket_answers_turns(
+            monkeypatch, UserAPIKeyAuth(api_key="hashed-fixture-key"), ("managed-group", "mapped"), primary_down
         )
-
-        with respx.mock(assert_all_called=False) as transport:
-            transport.post(_PRIMARY_BASE + "/v1/messages").mock(
-                side_effect=httpx.ConnectError("primary is down") if primary_down else _anthropic_turn
-            )
-            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
-            if primary_down:
-                prime: Final = TestClient(app).post(
-                    "/v1/responses", json={"model": turn_models[0], "input": "prime", "stream": True}
-                )
-                assert prime.headers["x-litellm-model-group"] == "managed-backup"
-            with TestClient(app).websocket_connect("/v1/responses") as websocket:
-                turn_endings: Final = tuple(
-                    _turn_ending(websocket, turn_model, word) for turn_model, word in zip(turn_models, ("one", "two"))
-                )
-            sent_models: Final = {json.loads(call.request.content)["model"] for call in transport.calls}
-
-        assert turn_endings == ("response.completed", "response.completed")
-        assert sent_models == {"claude-sonnet-5-6"}
 
     def test_managed_websocket_turns_naming_a_fallen_back_group_named_like_a_model_get_the_backup_model_like_http(
         self, monkeypatch: pytest.MonkeyPatch
