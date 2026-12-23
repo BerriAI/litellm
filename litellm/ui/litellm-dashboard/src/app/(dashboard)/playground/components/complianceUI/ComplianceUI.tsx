@@ -52,6 +52,7 @@ import type { ParseKeys, TFunction } from "i18next";
 import Papa from "papaparse";
 import { Trans, useTranslation } from "react-i18next";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { isSubmitEnterKey } from "@/utils/keyboardUtils";
 
 const CATEGORY_ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   lock: Lock,
@@ -567,7 +568,7 @@ export default function ComplianceUI({
   ]);
 
   const handleQuickTestKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (isSubmitEnterKey(e)) {
       e.preventDefault();
       runQuickTest();
     }
