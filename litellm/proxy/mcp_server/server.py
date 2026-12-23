@@ -889,13 +889,29 @@ if MCP_AVAILABLE:
 
         return len(_live_session_ids()) < limit
 
+    def _pool_session_limit(pool: str) -> int:
+        """A pool grows past one caller's limit only while half the worker's sessions are free.
+
+        In a fuller worker its limit is what it already holds, so it swaps its oldest idle session for the
+        new one instead of losing every session above one caller's limit at once.
+        """
+        server_instances: Final = _stateful_server_instances()
+        capacity: Final = session_manager_stateful.max_sessions
+        if capacity is None or len(server_instances) * 2 < capacity:
+            return _MAX_STATEFUL_SESSIONS_PER_API_KEY_POOL
+        held: Final = sum(
+            held_by == pool and session_id in server_instances
+            for session_id, held_by in _stateful_session_pools.items()
+        )
+        return min(max(held, _MAX_STATEFUL_SESSIONS_PER_OWNER), _MAX_STATEFUL_SESSIONS_PER_API_KEY_POOL)
+
     async def _enforce_stateful_session_cap_for_owner(owner: str, pool: str | None = None) -> bool:
         """Make room for one more session under the caller's own limit and, for API-key owners, their pool's."""
+        # Read before the caller's own eviction, or a fuller worker would cost the pool two sessions.
+        pool_limit: Final = 0 if pool is None else _pool_session_limit(pool)
         if not await _evict_idle_sessions_below(_stateful_session_owners, owner, _MAX_STATEFUL_SESSIONS_PER_OWNER):
             return False
-        return pool is None or await _evict_idle_sessions_below(
-            _stateful_session_pools, pool, _MAX_STATEFUL_SESSIONS_PER_API_KEY_POOL
-        )
+        return pool is None or await _evict_idle_sessions_below(_stateful_session_pools, pool, pool_limit)
 
     async def _cleanup_expired_stateful_session_auth_contexts() -> None:
         while True:

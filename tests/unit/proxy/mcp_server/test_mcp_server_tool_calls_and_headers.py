@@ -4010,13 +4010,16 @@ class _SessionTransport:
 
 
 @contextlib.contextmanager
-def _session_table(per_owner: int, per_pool: int) -> Iterator[dict[str, _SessionTransport]]:
+def _session_table(
+    per_owner: int, per_pool: int, max_sessions: int | None = 10_000
+) -> Iterator[dict[str, _SessionTransport]]:
     """The gateway's session tracking, empty and with small limits. Yields the live transports."""
     from litellm.proxy.mcp_server import server as mcp_server
 
     transports: Final[dict[str, _SessionTransport]] = {}
     with (
         patch.object(mcp_server.session_manager_stateful, "_server_instances", transports),
+        patch.object(mcp_server.session_manager_stateful, "max_sessions", max_sessions),
         patch.object(mcp_server, "_SESSION_MANAGERS_INITIALIZED", True),
         patch.object(mcp_server, "_MAX_STATEFUL_SESSIONS_PER_OWNER", per_owner),
         patch.object(mcp_server, "_MAX_STATEFUL_SESSIONS_PER_API_KEY_POOL", per_pool, create=True),
@@ -4100,6 +4103,83 @@ async def test_many_api_keys_behind_one_ip_share_a_session_ceiling() -> None:
         mcp_server._stateful_session_active_request_counts.update({held: 1 for held in (*idle[1:], newest)})
         assert await _initialize(transports, UserAPIKeyAuth(), _api_key()) is None
         assert set(transports) == {*bystanders, busy, *idle[1:], newest}
+
+
+@pytest.mark.asyncio
+async def test_api_key_pools_grow_past_a_callers_limit_only_while_half_the_sessions_are_free() -> None:
+    with _session_table(per_owner=2, per_pool=8, max_sessions=20) as transports:
+        pools: Final = tuple(
+            [
+                [
+                    await _initialize(transports, UserAPIKeyAuth(), _api_key(), client_ip=f"10.0.1.{ip}")
+                    for _ in range(10)
+                ]
+                for ip in range(4)
+            ]
+        )
+        held: Final = tuple(sum(session in transports for session in opened) for opened in pools)
+        assert held == (8, 2, 2, 2)
+
+        others: Final = frozenset(transports)
+        keyed: Final = UserAPIKeyAuth(api_key=uuid.uuid4().hex)
+        bearer: Final = "Bearer " + uuid.uuid4().hex
+        opened_after: Final = [
+            await _initialize(transports, keyed, {}),
+            await _initialize(transports, keyed, {}),
+            await _initialize(transports, UserAPIKeyAuth(), {}, bearer),
+            await _initialize(transports, UserAPIKeyAuth(), {}, bearer),
+            await _initialize(transports, UserAPIKeyAuth(), _api_key(), client_ip="10.0.2.1"),
+            await _initialize(transports, UserAPIKeyAuth(), _api_key(), client_ip="10.0.2.1"),
+        ]
+        assert set(transports) == {*others, *opened_after}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_key", [False, True], ids=["new-key", "key-at-its-own-limit"])
+async def test_a_fuller_worker_swaps_one_idle_session_of_a_large_pool(same_key: bool) -> None:
+    with _session_table(per_owner=2, per_pool=8, max_sessions=10) as transports:
+        repeated: Final = _api_key()
+        busy: Final = await _initialize(transports, UserAPIKeyAuth(), _api_key(), busy=True)
+        first: Final = await _initialize(transports, UserAPIKeyAuth(), repeated)
+        second: Final = await _initialize(transports, UserAPIKeyAuth(), repeated)
+        rest: Final = [await _initialize(transports, UserAPIKeyAuth(), _api_key()) for _ in range(2)]
+
+        newest: Final = await _initialize(transports, UserAPIKeyAuth(), repeated if same_key else _api_key())
+
+        assert set(transports) == {busy, second, *rest, newest}
+        assert first not in transports
+
+
+@pytest.mark.asyncio
+async def test_a_fuller_worker_refuses_a_large_pool_with_no_idle_session() -> None:
+    with _session_table(per_owner=2, per_pool=8, max_sessions=10) as transports:
+        held: Final = [await _initialize(transports, UserAPIKeyAuth(), _api_key(), busy=True) for _ in range(5)]
+
+        assert await _initialize(transports, UserAPIKeyAuth(), _api_key()) is None
+        assert set(transports) == set(held)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_sessions", [20, None], ids=["half-free", "no-worker-limit"])
+async def test_a_pool_reaches_its_ceiling_while_the_worker_has_room(max_sessions: int | None) -> None:
+    with _session_table(per_owner=2, per_pool=8, max_sessions=max_sessions) as transports:
+        opened: Final = [await _initialize(transports, UserAPIKeyAuth(), _api_key()) for _ in range(9)]
+
+        assert set(transports) == set(opened[1:])
+
+
+@pytest.mark.asyncio
+async def test_a_fuller_worker_still_gives_a_small_pool_one_callers_room() -> None:
+    with _session_table(per_owner=2, per_pool=8, max_sessions=6) as transports:
+        keyed: Final = UserAPIKeyAuth(api_key=uuid.uuid4().hex)
+        others: Final = [await _initialize(transports, keyed, {}) for _ in range(2)]
+        others += [await _initialize(transports, UserAPIKeyAuth(), {}, "Bearer " + uuid.uuid4().hex)]
+        pooled: Final = [await _initialize(transports, UserAPIKeyAuth(), _api_key()) for _ in range(2)]
+        assert set(transports) == {*others, *pooled}
+
+        replaced: Final = await _initialize(transports, keyed, {})
+
+        assert set(transports) == {others[1], others[2], *pooled, replaced}
 
 
 @pytest.mark.asyncio
