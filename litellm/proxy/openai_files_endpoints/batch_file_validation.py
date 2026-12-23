@@ -1,8 +1,8 @@
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import chain
-from typing import BinaryIO, Final, NoReturn
+from typing import BinaryIO, Final, Literal, NoReturn, TypeAlias
 
 from pydantic import TypeAdapter
 from typing_extensions import assert_never
@@ -15,10 +15,23 @@ _MB: Final = 1024 * 1024
 _DECODED_LINE: Final = TypeAdapter(object)
 
 
+PassthroughBatchProvider: TypeAlias = Literal["vertex_ai", "bedrock"]
+
+
+def _validate_bedrock_passthrough_fields(parsed: Mapping[str, object]) -> tuple[str, str] | None:
+    record_id: Final = parsed.get("recordId")
+    if not isinstance(record_id, str) or not record_id.strip():
+        return ("recordId", "must be a non-empty string")
+    if as_str_mapping(parsed.get("modelInput")) is None:
+        return ("modelInput", "must be a JSON object")
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class BatchLineShape:
     required_keys: tuple[str, ...]
     hint: str
+    field_validator: Callable[[Mapping[str, object]], tuple[str, str] | None] | None = None
 
 
 BATCH_LINE_SHAPE: Final = BatchLineShape(
@@ -29,6 +42,20 @@ PASSTHROUGH_BATCH_LINE_SHAPE: Final = BatchLineShape(
     required_keys=("request",),
     hint="A passthrough upload takes native Vertex batch rows, so each line must be a JSON object with a request key",
 )
+BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE: Final = BatchLineShape(
+    required_keys=("recordId", "modelInput"),
+    hint=(
+        "A Bedrock passthrough upload takes native Bedrock batch rows, "
+        "so each line must be a JSON object with string recordId and object modelInput"
+    ),
+    field_validator=_validate_bedrock_passthrough_fields,
+)
+
+
+def passthrough_batch_line_shape(provider: PassthroughBatchProvider) -> BatchLineShape:
+    if provider == "bedrock":
+        return BEDROCK_PASSTHROUGH_BATCH_LINE_SHAPE
+    return PASSTHROUGH_BATCH_LINE_SHAPE
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +96,14 @@ class BatchFileMissingLineKey:
     line_shape: BatchLineShape = BATCH_LINE_SHAPE
 
 
+@dataclass(frozen=True, slots=True)
+class BatchFileInvalidLineField:
+    line_number: int
+    key: str
+    reason: str
+    line_shape: BatchLineShape = BATCH_LINE_SHAPE
+
+
 BatchFileValidationFailure = (
     BatchFileTooLarge
     | BatchFileTooManyRecords
@@ -77,6 +112,7 @@ BatchFileValidationFailure = (
     | BatchFileInvalidJsonLine
     | BatchFileLineNotObject
     | BatchFileMissingLineKey
+    | BatchFileInvalidLineField
 )
 
 
@@ -104,9 +140,14 @@ def _check_line(line_number: int, raw_line: bytes, line_shape: BatchLineShape) -
     if parsed is None:
         return BatchFileLineNotObject(line_number=line_number)
     missing: Final = next((key for key in line_shape.required_keys if key not in parsed), None)
-    if missing is None:
-        return None
-    return BatchFileMissingLineKey(line_number=line_number, key=missing, line_shape=line_shape)
+    if missing is not None:
+        return BatchFileMissingLineKey(line_number=line_number, key=missing, line_shape=line_shape)
+    if line_shape.field_validator is not None:
+        invalid_field: Final = line_shape.field_validator(parsed)
+        if invalid_field is not None:
+            key, reason = invalid_field
+            return BatchFileInvalidLineField(line_number=line_number, key=key, reason=reason, line_shape=line_shape)
+    return None
 
 
 def _check_record(
@@ -224,6 +265,17 @@ def raise_batch_file_validation_failure(failure: BatchFileValidationFailure) -> 
             raise ProxyException(
                 message=(
                     f"Missing required parameter: '{key}' (batch input file line {line_number}). "
+                    f"{line_shape.hint}. "
+                    "The file was not forwarded to the provider."
+                ),
+                type="invalid_request_error",
+                param=key,
+                code=400,
+            )
+        case BatchFileInvalidLineField(line_number=line_number, key=key, reason=reason, line_shape=line_shape):
+            raise ProxyException(
+                message=(
+                    f"Invalid parameter '{key}' (batch input file line {line_number}): {reason}. "
                     f"{line_shape.hint}. "
                     "The file was not forwarded to the provider."
                 ),

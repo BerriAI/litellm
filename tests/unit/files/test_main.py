@@ -158,7 +158,13 @@ async def test_afile_retrieve_rejects_a_provider_file_without_its_size():
 
 VLLM_ROUTER_API_BASE: Final = "http://vllm-router.test/v1"
 VLLM_ROUTER_FILE: Final = MappingProxyType(
-    {"id": "file-b73f4c", "bytes": 156, "created_at": 1793238707, "filename": "batch_requests.jsonl", "purpose": "batch"}
+    {
+        "id": "file-b73f4c",
+        "bytes": 156,
+        "created_at": 1793238707,
+        "filename": "batch_requests.jsonl",
+        "purpose": "batch",
+    }
 )
 
 
@@ -435,9 +441,7 @@ async def test_a_resent_file_upload_carries_only_the_retry_count_the_caller_set(
         )
 
     assert upload_route.call_count == 3
-    assert {tuple(call.request.headers.get_list("x-stainless-retry-count")) for call in upload_route.calls} == {
-        ("7",)
-    }
+    assert {tuple(call.request.headers.get_list("x-stainless-retry-count")) for call in upload_route.calls} == {("7",)}
 
 
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
@@ -627,7 +631,6 @@ async def _call_azure_files(operation: str, sync_mode: bool, call_kwargs: Mappin
             await _read_azure_files(operation, sync_mode, call_kwargs)
 
 
-
 @pytest.mark.parametrize("credentials, bearer_token, env, expected_auth", _AZURE_AUTH_CASES)
 @pytest.mark.parametrize("operation, method, path, answer", _AZURE_FILE_CALLS)
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
@@ -712,7 +715,9 @@ async def test_azure_file_reads_use_the_callers_client_for_that_call_only(
 
 
 # Azure's FileState values, per https://learn.microsoft.com/en-us/rest/api/azureopenai/files/upload (read 2026-12-04)
-@pytest.mark.parametrize("azure_file_state", ["uploaded", "pending", "running", "processed", "error", "deleting", "deleted"])
+@pytest.mark.parametrize(
+    "azure_file_state", ["uploaded", "pending", "running", "processed", "error", "deleting", "deleted"]
+)
 async def test_azure_file_retrieve_returns_a_file_in_any_state_azure_reports(
     azure_file_state: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
@@ -720,9 +725,9 @@ async def test_azure_file_retrieve_returns_a_file_in_any_state_azure_reports(
         monkeypatch.delenv(env_var, raising=False)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     api_base: Final = f"https://file-state-{azure_file_state}.openai.azure.test"
-    respx_mock.get(
-        f"{api_base}/openai/files/file-abc123", params={"api-version": _AZURE_FILES_API_VERSION}
-    ).respond(200, json={**_FINE_TUNE_FILE_JSON, "status": azure_file_state})
+    respx_mock.get(f"{api_base}/openai/files/file-abc123", params={"api-version": _AZURE_FILES_API_VERSION}).respond(
+        200, json={**_FINE_TUNE_FILE_JSON, "status": azure_file_state}
+    )
 
     file_object: Final = await litellm.afile_retrieve(
         file_id="file-abc123",
@@ -969,3 +974,38 @@ def test_openai_files_keep_the_environment_key_when_a_secret_manager_is_configur
         litellm.file_retrieve(file_id="file-1", custom_llm_provider="openai")
 
     assert route.calls.last.request.headers["authorization"] == "Bearer openai-canary"
+
+
+def test_create_file_passthrough_allows_bedrock_batch_and_rejects_non_batch(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    native_jsonl = b'{"recordId": "r1", "modelInput": {"prompt": "hi"}}\n'
+
+    with pytest.raises(litellm.exceptions.BadRequestError) as exc_info:
+        litellm.create_file(
+            file=("native.jsonl", native_jsonl, "application/jsonl"),
+            purpose="assistants",
+            custom_llm_provider="bedrock",
+            passthrough=True,
+        )
+    assert exc_info.value.status_code == 400
+    assert "bedrock" in exc_info.value.message
+
+    with respx.mock() as upstream:
+        put_route: Final = upstream.put(
+            url__regex=r"https://s3\.us-east-1\.amazonaws\.com/my-bucket/.*\.jsonl$"
+        ).respond(200, headers={"ETag": '"etag-1"'})
+        file_obj = litellm.create_file(
+            file=("native.jsonl", native_jsonl, "application/jsonl"),
+            purpose="batch",
+            custom_llm_provider="bedrock",
+            model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            s3_bucket_name="my-bucket",
+            passthrough=True,
+        )
+
+    assert put_route.called
+    assert put_route.calls.last.request.content == native_jsonl
+    assert file_obj.id.startswith("s3://my-bucket/litellm-bedrock-files-")

@@ -65,7 +65,7 @@ from litellm.llms.bedrock.common_utils import bedrock_service_tier_name
 from litellm.llms.bedrock.web_identity_session_policy import BEDROCK_FILES_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.llms.bedrock import AwsAuthParams, BedrockBatchRecordKind
+from litellm.types.llms.bedrock import AwsAuthParams, BedrockBatchRecordKind, BedrockNativeBatchRecord
 from litellm.types.llms.openai import (
     AllMessageValues,
     BatchInputFormat,
@@ -243,9 +243,16 @@ class _OpenAIBatchRecordFields(ExtraItemsTypedDict, total=False, extra_items=obj
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-class _BedrockBatchRecord(TypedDict):
-    recordId: ReadOnly[str]
-    modelInput: ReadOnly[Mapping[str, object]]
+_BedrockBatchRecord: TypeAlias = BedrockNativeBatchRecord
+
+
+def is_bedrock_passthrough_batch_upload(
+    create_file_data: Mapping[str, object],
+    litellm_params: Mapping[str, object],
+) -> bool:
+    return create_file_data.get("purpose") == "batch" and (
+        litellm_params.get("passthrough") is True or create_file_data.get("passthrough") is True
+    )
 
 
 class _S3UploadResponse(TypedDict, total=False):
@@ -748,7 +755,14 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
 
         return _decode_batch_input(content)
 
-    def get_object_name(self, extracted_file_data: ExtractedFileData, purpose: str) -> str:
+    def get_object_name(
+        self,
+        extracted_file_data: ExtractedFileData,
+        purpose: str,
+        *,
+        passthrough: bool = False,
+        model: str | None = None,
+    ) -> str:
         """
         Get the object name for the request
         """
@@ -758,6 +772,8 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
             raise ValueError("file content is required")
 
         if purpose == "batch":
+            if passthrough:
+                return _batch_s3_object_name(model or "")
             ## 1. If jsonl, check if there's a model name
             file_content: Final = self._get_content_from_openai_file(extracted_file_data_content)
             batch_model: Final = _batch_file_model(file_content)
@@ -802,9 +818,15 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         if purpose is None:
             raise ValueError("purpose is required")
         extracted_file_data: Final = extract_file_data(file_data)
-        object_name = self.get_object_name(extracted_file_data, purpose)
-        if object_prefix:
-            object_name = f"{object_prefix}/{object_name}"
+        request_model: Final = request_params.get("model")
+        target_model: Final = model or (request_model if isinstance(request_model, str) else "")
+        base_object_name: Final = self.get_object_name(
+            extracted_file_data,
+            purpose,
+            passthrough=is_bedrock_passthrough_batch_upload(data, request_params),
+            model=target_model,
+        )
+        object_name: Final = f"{object_prefix}/{base_object_name}" if object_prefix else base_object_name
         encoded_object_name: Final = encode_s3_object_key_for_url(object_name)
 
         # S3 endpoint URL format
@@ -1400,6 +1422,38 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
     ) -> list[_BedrockBatchRecord]:  # mutable-ok: mirrors override contract
         return self._transform_openai_jsonl_content_to_bedrock_jsonl_content(openai_jsonl_content, target_model)
 
+    def _resolve_create_file_content(
+        self,
+        *,
+        create_file_data: CreateFileRequest,
+        extracted_file_data: ExtractedFileData,
+        extracted_file_data_content: FileTypes,
+        model: str,
+        litellm_params: Mapping[str, object],
+    ) -> str:
+        if is_bedrock_passthrough_batch_upload(create_file_data, litellm_params):
+            return self._get_content_from_openai_file(extracted_file_data_content)
+        if FilesAPIUtils.is_batch_jsonl_file(
+            create_file_data=create_file_data,
+            extracted_file_data=extracted_file_data,
+        ):
+            original_file_content: Final = self._get_content_from_openai_file(extracted_file_data_content)
+            batch_input_lines: Final = _parse_batch_jsonl(original_file_content)
+            litellm_params_model: Final = litellm_params.get("model")
+            target_model: Final = model or (litellm_params_model if isinstance(litellm_params_model, str) else "")
+            bedrock_jsonl_content: Final = self.transform_batch_input_lines(
+                batch_input_lines,
+                target_model=target_model,
+                model_info=_upload_deployment_model_info(litellm_params),
+                deployment_drop_params=litellm_params.get("drop_params"),
+            )
+            return "\n".join(json.dumps(item) for item in bedrock_jsonl_content)
+        if isinstance(extracted_file_data_content, bytes):
+            return extracted_file_data_content.decode("utf-8")
+        if isinstance(extracted_file_data_content, str):
+            return extracted_file_data_content
+        raise ValueError("Unsupported file content type")
+
     def transform_create_file_request(
         self,
         model: str,
@@ -1421,28 +1475,13 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
             raise ValueError("file content is required")
 
         # Get and transform the file content
-        if FilesAPIUtils.is_batch_jsonl_file(
+        file_content: Final = self._resolve_create_file_content(
             create_file_data=create_file_data,
             extracted_file_data=extracted_file_data,
-        ):
-            ## Transform JSONL content to Bedrock format
-            original_file_content: Final = self._get_content_from_openai_file(extracted_file_data_content)
-            batch_input_lines: Final = _parse_batch_jsonl(original_file_content)
-            litellm_params_model: Final = litellm_params.get("model")
-            target_model: Final = model or (litellm_params_model if isinstance(litellm_params_model, str) else "")
-            bedrock_jsonl_content: Final = self.transform_batch_input_lines(
-                batch_input_lines,
-                target_model=target_model,
-                model_info=_upload_deployment_model_info(litellm_params),
-                deployment_drop_params=litellm_params.get("drop_params"),
-            )
-            file_content = "\n".join(json.dumps(item) for item in bedrock_jsonl_content)
-        elif isinstance(extracted_file_data_content, bytes):
-            file_content = extracted_file_data_content.decode("utf-8")
-        elif isinstance(extracted_file_data_content, str):
-            file_content = extracted_file_data_content
-        else:
-            raise ValueError("Unsupported file content type")
+            extracted_file_data_content=extracted_file_data_content,
+            model=model,
+            litellm_params=litellm_params,
+        )
 
         # Get the S3 URL for upload
         api_base: Final = self.get_complete_file_url(

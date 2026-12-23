@@ -5362,3 +5362,41 @@ def test_batch_row_with_a_null_drop_params_takes_its_deployments_drop_params(
     assert "get_weather" in model_input
     assert "deepwiki" not in model_input
     assert "drop_params" not in model_input
+
+
+def test_bedrock_passthrough_create_file_uploads_raw_native_jsonl_and_uses_deployment_model_for_s3_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
+
+    native_content = (
+        '{"recordId": "rec-1",   "modelInput": {"anthropic_version": "bedrock-2023-05-31", '
+        '"max_tokens": 64, "messages": [{"role": "user", "content": "hello"}]}}\n'
+        '{"recordId": "rec-2", "modelInput": {"prompt": "llama raw", "max_gen_len": 32}}'
+    )
+    config: Final = BedrockFilesConfig()
+    litellm_params: dict[str, object] = {
+        "model": "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "aws_region_name": "us-east-1",
+        "aws_access_key_id": "test-access-key",
+        "aws_secret_access_key": "test-secret-key",
+        "s3_bucket_name": "my-bedrock-batch-bucket",
+        "passthrough": True,
+    }
+    request = config.transform_create_file_request(
+        model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        create_file_data={
+            "file": ("native.jsonl", native_content.encode("utf-8"), "application/jsonl"),
+            "purpose": "batch",
+        },
+        optional_params={},
+        litellm_params=litellm_params,
+    )
+
+    assert isinstance(request, dict)
+    assert request["method"] == "PUT"
+    assert request["data"] == native_content
+    assert "/my-bedrock-batch-bucket/litellm-bedrock-files-us.anthropic.claude-haiku-4-5-20251001-v1-0-" in str(
+        request["url"]
+    )
+    assert str(request["url"]).endswith(".jsonl")

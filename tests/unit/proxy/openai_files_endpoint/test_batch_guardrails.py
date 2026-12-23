@@ -407,9 +407,12 @@ async def test_a_file_the_upload_validation_accepts_is_a_file_the_scan_can_read(
 
 @pytest.mark.asyncio
 async def test_a_bom_file_is_rewritten_without_losing_the_untouched_records():
-    source = io.BytesIO(b"\xef\xbb\xbf" + ("\n".join(
-        json.dumps(r) for r in (_record("keep"), _record("dirty", content="my secret is here"))
-    ) + "\n").encode())
+    source = io.BytesIO(
+        b"\xef\xbb\xbf"
+        + (
+            "\n".join(json.dumps(r) for r in (_record("keep"), _record("dirty", content="my secret is here"))) + "\n"
+        ).encode()
+    )
 
     result = await _scan_full(source, FakeProxyLogging(_redact_containing("secret")))
     rewritten = rewrite_batch_input_file(source, result).read().decode("utf-8-sig")
@@ -437,7 +440,9 @@ def test_load_balancing_finds_the_routing_record_in_any_file_the_upload_accepts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("url", ["http://[", "http://[::1", "https://["], ids=["open_bracket", "unclosed_v6", "https_bracket"])
+@pytest.mark.parametrize(
+    "url", ["http://[", "http://[::1", "https://["], ids=["open_bracket", "unclosed_v6", "https_bracket"]
+)
 async def test_a_malformed_url_does_not_escape_the_scan(url):
     """Validation only checks the url key is present, and urlsplit rejects some authorities."""
     record = {**_record("m"), "url": url}
@@ -802,9 +807,7 @@ async def test_raising_a_native_block_exception_drops_whatever_status_it_carries
 
     def _hook(data):
         if "tripwire" in data["messages"][0]["content"]:
-            raise GuardrailRaisedException(
-                guardrail_name="g", message="refused", status_code=503, blocked_content=True
-            )
+            raise GuardrailRaisedException(guardrail_name="g", message="refused", status_code=503, blocked_content=True)
 
     result = await _scan_full(_jsonl(_record("b", content="tripwire")), FakeProxyLogging(_hook))
 
@@ -920,7 +923,7 @@ async def test_the_rewrite_closes_its_own_output_when_it_cannot_finish():
     original_read = bg._read_spooled
     bg._read_spooled = _boom
     try:
-        with pytest.raises(OSError, match='no space left on device'):
+        with pytest.raises(OSError, match="no space left on device"):
             rewrite_batch_input_file(source, result)
     finally:
         bg.tempfile.SpooledTemporaryFile = real
@@ -1208,3 +1211,205 @@ async def test_a_dropped_record_without_a_named_guardrail_reports_none():
     result = await _scan_full(_jsonl(_record("b", content="tripwire")), FakeProxyLogging(_hook))
 
     assert result.changes == (RecordDropped(line_number=1, custom_id="b", guardrail=None),)
+
+
+@pytest.mark.asyncio
+async def test_native_bedrock_anthropic_and_converse_rows_redact_in_place_preserving_native_fields():
+    claude_row = {
+        "recordId": "rec-claude",
+        "modelInput": {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 128,
+            "system": [{"type": "text", "text": "sys secret", "cache_control": {"type": "ephemeral"}}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "user secret", "cache_control": {"type": "ephemeral"}},
+                    ],
+                }
+            ],
+        },
+    }
+    nova_row = {
+        "recordId": "rec-nova",
+        "modelInput": {
+            "schemaVersion": "messages-v1",
+            "inferenceConfig": {"maxTokens": 64},
+            "system": [{"text": "be brief"}, {"cachePoint": {"type": "default"}}],
+            "messages": [{"role": "user", "content": [{"text": "nova secret"}, {"cachePoint": {"type": "default"}}]}],
+        },
+    }
+    untouched_row = {
+        "recordId": "rec-clean",
+        "modelInput": {"prompt": "clean llama prompt", "max_gen_len": 32},
+    }
+    raw_lines = [
+        json.dumps(claude_row).encode("utf-8"),
+        json.dumps(nova_row).encode("utf-8"),
+        b'{"recordId": "rec-clean",   "modelInput": {"prompt": "clean llama prompt", "max_gen_len": 32}}',
+    ]
+    source = io.BytesIO(b"\n".join(raw_lines) + b"\n")
+
+    def _redact(data):
+        for msg in data["messages"]:
+            if "secret" in msg["content"]:
+                msg["content"] = msg["content"].replace("secret", "[REDACTED]")
+        return data
+
+    result = await scan_batch_input_file(
+        file_source=source,
+        request_metadata={},
+        user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+        proxy_logging_obj=FakeProxyLogging(_redact),
+        native_provider="bedrock",
+    )
+
+    assert isinstance(result, BatchScanResult)
+    assert result.submitted_records == 3
+    assert [c.custom_id for c in result.changes] == ["rec-claude", "rec-nova"]
+    rewritten_lines = rewrite_batch_input_file(source, result).read().splitlines()
+    assert len(rewritten_lines) == 3
+
+    out_claude = json.loads(rewritten_lines[0])
+    assert out_claude["recordId"] == "rec-claude"
+    assert out_claude["modelInput"]["anthropic_version"] == "bedrock-2023-05-31"
+    assert out_claude["modelInput"]["max_tokens"] == 128
+    assert out_claude["modelInput"]["system"][0] == {
+        "type": "text",
+        "text": "sys [REDACTED]",
+        "cache_control": {"type": "ephemeral"},
+    }
+    assert out_claude["modelInput"]["messages"][0]["content"][0] == {
+        "type": "text",
+        "text": "user [REDACTED]",
+        "cache_control": {"type": "ephemeral"},
+    }
+
+    out_nova = json.loads(rewritten_lines[1])
+    assert out_nova["modelInput"]["inferenceConfig"] == {"maxTokens": 64}
+    assert out_nova["modelInput"]["system"] == [{"text": "be brief"}, {"cachePoint": {"type": "default"}}]
+    assert out_nova["modelInput"]["messages"][0]["content"] == [
+        {"text": "nova [REDACTED]"},
+        {"cachePoint": {"type": "default"}},
+    ]
+    # Untouched row keeps exact original spacing/bytes
+    assert rewritten_lines[2] == raw_lines[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "expected_model_input"),
+    [
+        (
+            {"recordId": "r-llama", "modelInput": {"prompt": "hi secret", "max_gen_len": 16}},
+            {"prompt": "hi [REDACTED]", "max_gen_len": 16},
+        ),
+        (
+            {"recordId": "r-titan", "modelInput": {"inputText": "embed secret", "dimensions": 512}},
+            {"inputText": "embed [REDACTED]", "dimensions": 512},
+        ),
+        (
+            {"recordId": "r-cohere", "modelInput": {"texts": ["ok", "cohere secret"], "input_type": "search_document"}},
+            {"texts": ["ok", "cohere [REDACTED]"], "input_type": "search_document"},
+        ),
+    ],
+    ids=["llama-prompt", "titan-inputText", "cohere-texts"],
+)
+async def test_native_bedrock_non_chat_families_redact_in_place(row, expected_model_input):
+    source = _jsonl(row)
+
+    def _redact(data):
+        for msg in data["messages"]:
+            msg["content"] = msg["content"].replace("secret", "[REDACTED]")
+        return data
+
+    result = await scan_batch_input_file(
+        file_source=source,
+        request_metadata={},
+        user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+        proxy_logging_obj=FakeProxyLogging(_redact),
+        native_provider="bedrock",
+    )
+
+    assert isinstance(result, BatchScanResult)
+    rewritten = json.loads(rewrite_batch_input_file(source, result).read().decode("utf-8"))
+    assert rewritten["recordId"] == row["recordId"]
+    assert rewritten["modelInput"] == expected_model_input
+
+
+@pytest.mark.asyncio
+async def test_native_bedrock_blocked_row_drops_and_reports_record_id():
+    source = _jsonl(
+        {"recordId": "rec-ok", "modelInput": {"prompt": "hello"}},
+        {"recordId": "rec-bad", "modelInput": {"prompt": "contains BLOCK_ME"}},
+    )
+
+    def _block(data):
+        if any("BLOCK_ME" in m["content"] for m in data["messages"]):
+            raise HTTPException(status_code=400, detail={"error": "blocked", "guardrail_name": "pii-guard"})
+        return data
+
+    result = await scan_batch_input_file(
+        file_source=source,
+        request_metadata={},
+        user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+        proxy_logging_obj=FakeProxyLogging(_block),
+        native_provider="bedrock",
+    )
+
+    assert isinstance(result, BatchScanResult)
+    assert result.changes == (RecordDropped(line_number=2, custom_id="rec-bad", guardrail="pii-guard"),)
+    assert result.submitted_records == 1
+    remaining = rewrite_batch_input_file(source, result).read().splitlines()
+    assert len(remaining) == 1
+    assert json.loads(remaining[0])["recordId"] == "rec-ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_model_input",
+    [
+        {"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "AA=="}}]}]},
+        {"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}]},
+        {"messages": [{"role": "assistant", "content": "hi", "tool_calls": [{"id": "1"}]}]},
+        {"unknownField": "cannot-read"},
+        {"texts": ["ok", 123]},
+    ],
+    ids=["image-block", "tool-result-block", "extra-turn-key", "unknown-schema", "non-str-cohere-texts"],
+)
+async def test_native_bedrock_unreadable_model_input_fails_closed(bad_model_input):
+    source = _jsonl({"recordId": "rec-unsafe", "modelInput": bad_model_input})
+
+    failure = await scan_batch_input_file(
+        file_source=source,
+        request_metadata={},
+        user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+        proxy_logging_obj=FakeProxyLogging(),
+        native_provider="bedrock",
+    )
+
+    assert failure == UnscannableRecord(line_number=1, custom_id="rec-unsafe", url=None, native_provider="bedrock")
+    with pytest.raises(HTTPException) as exc_info:
+        raise_public(failure)
+    assert exc_info.value.status_code == 400
+    assert "native Bedrock 'modelInput'" in exc_info.value.detail["error"]
+
+
+@pytest.mark.asyncio
+async def test_native_bedrock_non_dict_model_input_fails_as_unparseable():
+    source = _jsonl({"recordId": "rec-bad", "modelInput": "raw-string"})
+
+    failure = await scan_batch_input_file(
+        file_source=source,
+        request_metadata={},
+        user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+        proxy_logging_obj=FakeProxyLogging(),
+        native_provider="bedrock",
+    )
+
+    assert failure == UnparseableRecord(line_number=1, field="modelInput")
+    with pytest.raises(HTTPException) as exc_info:
+        raise_public(failure)
+    assert exc_info.value.status_code == 400
+    assert "'modelInput'" in exc_info.value.detail["error"]

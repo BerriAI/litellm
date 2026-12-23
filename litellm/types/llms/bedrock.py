@@ -1224,3 +1224,54 @@ class BedrockBatchRecordKind(Enum):
     TEXT_COMPLETION = "text_completion"
     RESPONSES = "responses"
     EMBEDDING = "embedding"
+
+
+class BedrockNativeBatchInputFamily(Enum):
+    """
+    Provider-native ``modelInput`` schema family carried by a Bedrock batch
+    passthrough JSONL record.
+    """
+
+    MESSAGES = "messages"
+    PROMPT = "prompt"
+    INPUT_TEXT = "input_text"
+    COHERE_TEXTS = "cohere_texts"
+
+
+class BedrockNativeTextBlock(TypedDict, total=False):
+    """Text content block used by Anthropic Messages and Bedrock Converse/Nova bodies."""
+
+    type: ReadOnly[Literal["text"]]
+    text: ReadOnly[str]
+    cache_control: ReadOnly[Mapping[str, object]]
+    cachePoint: ReadOnly[Mapping[str, object]]
+
+
+class BedrockNativeMessage(TypedDict):
+    """Single message turn inside a native Bedrock ``modelInput.messages`` list."""
+
+    role: ReadOnly[str]
+    content: ReadOnly[str | Sequence[BedrockNativeTextBlock | Mapping[str, object]]]
+
+
+class BedrockNativeBatchRecord(TypedDict):
+    """One JSONL input record for an AWS Bedrock batch inference job."""
+
+    recordId: ReadOnly[str]
+    modelInput: ReadOnly[Mapping[str, object]]
+
+
+class BedrockNativeBatchOutputRecord(TypedDict, total=False):
+    """One JSONL output record produced by an AWS Bedrock batch inference job."""
+
+    recordId: ReadOnly[str]
+    modelInput: ReadOnly[Mapping[str, object]]
+    modelOutput: ReadOnly[Mapping[str, object]]
+    error: ReadOnly[Mapping[str, object]]
+
+
+class BedrockLlamaBatchOutputUsage(TypedDict):
+    """Top-level token count fields emitted by Meta Llama Bedrock batch outputs."""
+
+    prompt_token_count: ReadOnly[int]
+    generation_token_count: ReadOnly[int]

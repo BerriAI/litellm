@@ -48,7 +48,12 @@ from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model, sh
 from litellm.litellm_core_utils.cloud_storage_security import (
     is_managed_cloud_storage_uri,
 )
-from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket, has_attributes, int_of
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    get_or_create_metadata_bucket,
+    has_attributes,
+    int_of,
+)
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import build_list_page
@@ -84,8 +89,9 @@ from litellm.proxy.common_utils.openai_error_payload import (
 )
 from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     BATCH_LINE_SHAPE,
-    PASSTHROUGH_BATCH_LINE_SHAPE,
+    PassthroughBatchProvider,
     check_batch_file_upload,
+    passthrough_batch_line_shape,
     raise_batch_file_validation_failure,
 )
 from litellm.proxy.openai_files_endpoints.batch_guardrails import (
@@ -262,14 +268,42 @@ def _deployment_provider(llm_router: Router, model_id: str, team_id: str | None)
     return None if credentials is None else credentials.get("custom_llm_provider")
 
 
-def _resolves_to_vertex_deployments_only(llm_router: Router | None, model_name: str, team_id: str | None) -> bool:
-    if llm_router is None or _deployment_provider(llm_router, model_name, team_id) != "vertex_ai":
-        return False
-    return all(
-        _deployment_provider(llm_router, str(deployment["model_info"]["id"]), team_id) == "vertex_ai"
-        for deployment in llm_router.registry().deployments(model_name, team_id=team_id) or ()
-        if "id" in deployment.get("model_info", {})
-    )
+def _as_passthrough_provider(provider: str | None) -> PassthroughBatchProvider | None:
+    if provider == "vertex_ai":
+        return "vertex_ai"
+    if provider == "bedrock":
+        return "bedrock"
+    return None
+
+
+def _deployment_id(deployment: Mapping[str, object]) -> str | None:
+    model_info: Final = as_str_mapping(deployment.get("model_info"))
+    if model_info is None:
+        return None
+    deployment_id: Final = model_info.get("id")
+    return str(deployment_id) if deployment_id is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedPassthroughTarget:
+    param: str
+    name: str
+    provider: PassthroughBatchProvider | None
+
+
+def _resolve_passthrough_provider_for_model(
+    llm_router: Router | None, model_name: str, team_id: str | None
+) -> PassthroughBatchProvider | None:
+    if llm_router is None:
+        return None
+    provider: Final = _as_passthrough_provider(_deployment_provider(llm_router, model_name, team_id))
+    if provider is None:
+        return None
+    deployments: Final = llm_router.registry().deployments(model_name, team_id=team_id) or ()
+    raw_ids: Final = tuple(_deployment_id(dep) for dep in deployments)
+    deployment_ids: Final = tuple(dep_id for dep_id in raw_ids if dep_id is not None)
+    all_match: Final = all(_deployment_provider(llm_router, dep_id, team_id) == provider for dep_id in deployment_ids)
+    return provider if all_match else None
 
 
 def _validate_passthrough_upload(
@@ -280,11 +314,11 @@ def _validate_passthrough_upload(
     target_storage: str | None,
     llm_router: Router | None,
     team_id: str | None,
-) -> None:
+) -> PassthroughBatchProvider:
     if purpose != "batch":
         raise ProxyException(
             message=(
-                "`passthrough` uploads the file bytes unchanged for a native Vertex batch, "
+                "`passthrough` uploads the file bytes unchanged for a native Vertex AI or Bedrock batch, "
                 f"so purpose must be 'batch', got '{purpose}'."
             ),
             type="invalid_request_error",
@@ -294,7 +328,7 @@ def _validate_passthrough_upload(
     if target_storage and target_storage != "default":
         raise ProxyException(
             message=(
-                "`passthrough` writes the native batch file to the Vertex AI deployment's GCS bucket, "
+                "`passthrough` writes the native batch file to the deployment's native bucket, "
                 f"so it cannot be combined with target_storage='{target_storage}'."
             ),
             type="invalid_request_error",
@@ -308,40 +342,59 @@ def _validate_passthrough_upload(
     if not named_deployments:
         raise ProxyException(
             message=(
-                "`passthrough` needs the Vertex AI deployment that will run the batch, "
+                "`passthrough` needs the Vertex AI or Bedrock deployment that will run the batch, "
                 "since native rows carry no model: pass `target_model_names` or `model`."
             ),
             type="invalid_request_error",
             param="target_model_names",
             code=400,
         )
-    offending: Final = next(
-        (
-            (param, name)
-            for param, name in named_deployments
-            if not _resolves_to_vertex_deployments_only(llm_router, name, team_id)
-        ),
-        None,
+    resolved_targets: Final = tuple(
+        _ResolvedPassthroughTarget(
+            param=param,
+            name=name,
+            provider=_resolve_passthrough_provider_for_model(llm_router, name, team_id),
+        )
+        for param, name in named_deployments
     )
-    if offending is None:
-        return
-    param, name = offending
-    raise ProxyException(
-        message=(
-            f"`passthrough` is only supported for Vertex AI deployments; '{name}' does not resolve "
-            "to vertex_ai deployments only."
-        ),
-        type="invalid_request_error",
-        param=param,
-        code=400,
-    )
+    unsupported: Final = next((target for target in resolved_targets if target.provider is None), None)
+    if unsupported is not None:
+        raise ProxyException(
+            message=(
+                f"`passthrough` is only supported for Vertex AI or Bedrock deployments; '{unsupported.name}' does not resolve "
+                "to vertex_ai-only or bedrock-only deployments."
+            ),
+            type="invalid_request_error",
+            param=unsupported.param,
+            code=400,
+        )
+    first_provider: Final = resolved_targets[0].provider
+    if first_provider is None:
+        raise ProxyException(
+            message="`passthrough` could not resolve a supported Vertex AI or Bedrock deployment.",
+            type="invalid_request_error",
+            param="target_model_names",
+            code=400,
+        )
+    mismatched: Final = next((target for target in resolved_targets if target.provider != first_provider), None)
+    if mismatched is not None:
+        raise ProxyException(
+            message=(
+                "`passthrough` requires all target deployments to use the same native provider "
+                f"(got both '{first_provider}' and '{mismatched.provider}' via '{mismatched.name}')."
+            ),
+            type="invalid_request_error",
+            param=mismatched.param,
+            code=400,
+        )
+    return first_provider
 
 
 async def _scan_batch_upload(
     *,
     file_source: bytes | BinaryIO,
     purpose: str,
-    passthrough: bool,
+    passthrough_provider: PassthroughBatchProvider | None,
     request_metadata: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
@@ -353,7 +406,7 @@ async def _scan_batch_upload(
         or not proxy_logging_obj.has_pre_call_guardrails(request_metadata)
     ):
         return None
-    if passthrough:
+    if passthrough_provider == "vertex_ai":
         raise ProxyException(
             message=(
                 "Batch guardrails cannot scan native Vertex batch rows, so a `passthrough` upload is refused "
@@ -369,6 +422,7 @@ async def _scan_batch_upload(
         request_metadata=request_metadata,
         user_api_key_dict=user_api_key_dict,
         proxy_logging_obj=proxy_logging_obj,
+        native_provider="bedrock" if passthrough_provider == "bedrock" else None,
     )
     if not isinstance(outcome, BatchScanResult):
         raise_public(outcome)
@@ -800,7 +854,7 @@ async def create_file(
         if blocked_extension_failure is not None:
             raise_upload_validation_failure(blocked_extension_failure)
 
-        if passthrough:
+        passthrough_provider: Final[PassthroughBatchProvider | None] = (
             _validate_passthrough_upload(
                 purpose=purpose,
                 target_model_names=target_model_names_list,
@@ -809,6 +863,9 @@ async def create_file(
                 llm_router=llm_router,
                 team_id=user_api_key_dict.team_id,
             )
+            if passthrough
+            else None
+        )
 
         if purpose == "batch":
             batch_file_failure: Final = await asyncio.to_thread(
@@ -816,7 +873,11 @@ async def create_file(
                 file.filename,
                 file_source,
                 _MAX_BATCH_FILE_SIZE_MB_ADAPTER.validate_python(general_settings.get("max_batch_file_size_mb")),
-                PASSTHROUGH_BATCH_LINE_SHAPE if passthrough else BATCH_LINE_SHAPE,
+                (
+                    passthrough_batch_line_shape(passthrough_provider)
+                    if passthrough_provider is not None
+                    else BATCH_LINE_SHAPE
+                ),
                 batch_file_record_limit(user_api_key_dict, general_settings_view()),
             )
             if batch_file_failure is not None:
@@ -938,7 +999,7 @@ async def create_file(
         scan_result: Final = await _scan_batch_upload(
             file_source=file_source,
             purpose=purpose,
-            passthrough=passthrough,
+            passthrough_provider=passthrough_provider,
             request_metadata=request_metadata,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
