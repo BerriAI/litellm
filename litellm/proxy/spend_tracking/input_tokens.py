@@ -82,6 +82,8 @@ _INPUT_SIZE_FIELDS: Final = (
     "system_instruction",
     "toolConfig",
     "tool_config",
+    "state",
+    "questions",
     *GOOGLE_GENAI_CONFIG_FIELDS,
 )
 
@@ -108,7 +110,9 @@ async def count_input_tokens(
         (model, rust_tokenizer(model)) for model in models
     )
     groups: Final[tuple[RustTokenizer | None, ...]] = tuple(dict.fromkeys(tokenizer for _, tokenizer in tokenizers))
-    counted_raw_body: Final = None if holds_compaction_summary(request_body.get("input")) else raw_body
+    counted_raw_body: Final = (
+        None if holds_compaction_summary(request_body.get("input")) or "questions" in request_body else raw_body
+    )
     group_counts: Final = [
         await _count_group(
             request_body=request_body,
@@ -296,9 +300,16 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
         if "prompt" in request_body:
             return _count_text_tokens(model=model, text=request_body.get("prompt"))
         if "input" in request_body:
-            return _count_text_tokens(
+            input_tokens: Final = _count_text_tokens(
                 model=model, text=billable_input_since_newest_compaction(request_body.get("input"))
             )
+            if "questions" in request_body:
+                return input_tokens + _count_text_tokens(model=model, text=request_body.get("questions"))
+            return input_tokens
+        if "state" in request_body or "questions" in request_body:
+            state_tokens: Final = _count_text_tokens(model=model, text=request_body.get("state"))
+            question_tokens: Final = _count_text_tokens(model=model, text=request_body.get("questions"))
+            return state_tokens + question_tokens
         if "query" in request_body or "documents" in request_body:
             query_tokens: Final = _count_text_tokens(model=model, text=request_body.get("query"))
             document_tokens: Final = _count_text_tokens(
