@@ -707,7 +707,9 @@ async def test_missing_callback_does_not_poison_healthy_replica(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ("pre_call", "post_call"))
-async def test_pipeline_balanced_step_splits_traffic_once_per_request(mode, monkeypatch):
+async def test_pipeline_balanced_step_splits_traffic_once_per_request(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     copies: Final = tuple(
         MockGuardrail("pipeline-lb", region, event_hook=GuardrailEventHooks(mode))
         for region in ("east", "west")
@@ -741,7 +743,9 @@ async def test_pipeline_balanced_step_splits_traffic_once_per_request(mode, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ("stream_scope", "none", "weights", "single"))
-async def test_pipeline_balancing_respects_eligibility_weights_and_single_copy(scenario, monkeypatch):
+async def test_pipeline_balancing_respects_eligibility_weights_and_single_copy(
+    scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     first: Final = MockGuardrail(
         "pipeline-scoped", "east",
         event_hook=GuardrailEventHooks.post_call,
@@ -783,7 +787,9 @@ async def test_pipeline_balancing_respects_eligibility_weights_and_single_copy(s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deployment_count", (1, 2))
-async def test_balanced_pipeline_step_runs_a_copy_whatever_its_own_mode(deployment_count, monkeypatch):
+async def test_balanced_pipeline_step_runs_a_copy_whatever_its_own_mode(
+    deployment_count: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     copies: Final = tuple(
         MockGuardrail("mcp-guard", region, event_hook=GuardrailEventHooks.pre_mcp_call, fail=True)
         for region in ("east", "west")
@@ -812,7 +818,9 @@ async def test_balanced_pipeline_step_runs_a_copy_whatever_its_own_mode(deployme
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outside_position", (0, 2))
-async def test_same_name_guardrail_outside_the_router_pool_still_runs(outside_position, monkeypatch):
+async def test_same_name_guardrail_outside_the_router_pool_still_runs(
+    outside_position: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pooled: Final = tuple(MockGuardrail("pii", region, default_on=True) for region in ("east", "west"))
     outside: Final = MockGuardrail("pii", "db", default_on=True)
     router: Final = Router(
@@ -919,7 +927,9 @@ async def test_pre_call_runs_a_copy_on_every_request_when_the_copies_look_alike(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail", (False, True))
-async def test_streamed_pipeline_selects_supported_replica_and_preserves_errors(fail, monkeypatch):
+async def test_streamed_pipeline_selects_supported_replica_and_preserves_errors(
+    fail: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     unsupported: Final = MockGuardrail("relay-lb", "native", event_hook=GuardrailEventHooks.post_call)
     supported: Final = RelayGuardrail("unified", fail=fail)
     supported.default_on = False
@@ -964,7 +974,9 @@ async def test_streamed_pipeline_selects_supported_replica_and_preserves_errors(
 @pytest.mark.parametrize("fail", (False, True))
 @pytest.mark.parametrize("empty", (False, True))
 @pytest.mark.parametrize("route", ("/v1/chat/completions", "/v1beta/models/gemini-2.5-flash:streamGenerateContent"))
-async def test_streamed_pipeline_selects_replica_compatible_with_endpoint(route, empty, fail, monkeypatch):
+async def test_streamed_pipeline_selects_replica_compatible_with_endpoint(
+    route: str, empty: bool, fail: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     legacy: Final = LegacyPostCallGuardrail(fail=fail)
     unified: Final = RelayGuardrail("unified", fail=fail)
     router: Final = Router(
@@ -1027,8 +1039,8 @@ async def test_streamed_pipeline_selects_replica_compatible_with_endpoint(route,
 @pytest.mark.parametrize("scenario", ("stream_scope", "overlap", "none"))
 @pytest.mark.parametrize("output", ("normal", "empty", "error"))
 async def test_streaming_pipeline_falls_back_when_eligible_and_capable_replicas_do_not_overlap(
-    scenario, output, monkeypatch,
-):
+    scenario: str, output: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     unified: Final = RelayGuardrail("unified", fail=output == "error")
     unified.apply_stream_scope("both" if scenario == "overlap" else "non_streaming")
     native: Final = FallbackIteratorGuardrail(fail=output == "error")
@@ -1075,8 +1087,8 @@ async def test_streaming_pipeline_falls_back_when_eligible_and_capable_replicas_
 @pytest.mark.parametrize("first_balanced", (False, True))
 @pytest.mark.parametrize("output", ("normal", "empty", "error"))
 async def test_skipped_streaming_step_does_not_drop_later_policy_only_guardrail(
-    first_balanced, output, monkeypatch,
-):
+    first_balanced: bool, output: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     skipped: Final = tuple(RelayGuardrail(region) for region in (("east", "west") if first_balanced else ("east",)))
     for callback in skipped:
         callback.guardrail_name = "skipped-step"
@@ -1125,7 +1137,9 @@ async def test_skipped_streaming_step_does_not_drop_later_policy_only_guardrail(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fail", (False, True))
-async def test_passthrough_balanced_relay_splits_traffic_once_per_request(fail, monkeypatch):
+async def test_passthrough_balanced_relay_splits_traffic_once_per_request(
+    fail: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     copies: Final = tuple(RelayGuardrail(region, fail=fail) for region in ("east", "west"))
     router: Final = Router(
         model_list=[],
@@ -1159,7 +1173,9 @@ async def test_passthrough_balanced_relay_splits_traffic_once_per_request(fail, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ("mode", "stream_scope", "default_off", "none", "weights", "single"))
-async def test_passthrough_balancing_respects_eligible_layers_and_weights(scenario, monkeypatch):
+async def test_passthrough_balancing_respects_eligible_layers_and_weights(
+    scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     first: Final = RelayGuardrail("east")
     second: Final = RelayGuardrail("west")
     if scenario == "mode":
@@ -1205,7 +1221,7 @@ async def test_passthrough_balancing_respects_eligible_layers_and_weights(scenar
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("hook", ("post_mcp_call", "deferred_stream"))
-async def test_result_hooks_run_one_balanced_copy_per_request(hook, monkeypatch):
+async def test_result_hooks_run_one_balanced_copy_per_request(hook: str, monkeypatch: pytest.MonkeyPatch) -> None:
     copies: Final = tuple(
         McpResultGuardrail() if hook == "post_mcp_call" else LegacyPostCallGuardrail(fail=False) for _ in range(2)
     )

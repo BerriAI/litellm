@@ -10,6 +10,7 @@ import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { useTags } from "@/app/(dashboard)/hooks/tags/useTags";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useRefreshCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import useCan from "@/app/(dashboard)/hooks/useCan";
 import { parseTeamAdminEditableFields } from "@/components/team/teamAdminEditAccess";
 import { useQueryClient } from "@tanstack/react-query";
@@ -338,6 +339,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   });
   const mountedForm = useMemo(() => ({ control: form.control, registry }), [form.control, registry]);
   const [isModalVisible, setIsModalVisible] = useState(false);
+  const refreshCurrentUser = useRefreshCurrentUser();
+  useEffect(() => {
+    if (isModalVisible) void refreshCurrentUser();
+  }, [isModalVisible, refreshCurrentUser]);
   const [apiKey, setApiKey] = useState(null);
   const [userModels, setUserModels] = useState<string[]>([]);
   const [modelsToPick, setModelsToPick] = useState<string[]>([]);
@@ -1159,7 +1164,11 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
                         </SelectTrigger>
                         <SelectContent>
                           {keyTypeOptions.map((option) => (
-                            <SelectItem key={option.value} value={option.value}>
+                            <SelectItem
+                              key={option.value}
+                              value={option.value}
+                              disabled={option.value === "management" && !isProxyAdminRole(userRole ?? "")}
+                            >
                               <div className="py-1">
                                 <div className="font-medium">{option.label}</div>
                                 <div className="mt-0.5 text-[11px] text-muted-foreground">{option.hint}</div>

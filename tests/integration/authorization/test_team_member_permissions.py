@@ -387,9 +387,13 @@ def test_default_member_permissions_only_allow_reading_team_keys(gateway: Gatewa
         assert _team_key_count(member.team_id) == 1
 
 
-def test_update_and_delete_permissions_let_a_member_edit_but_not_create_delete_or_regenerate(gateway: Gateway) -> None:
+def test_update_and_delete_permissions_let_a_member_edit_and_delete_but_not_create_or_regenerate(
+    gateway: Gateway,
+) -> None:
     with gateway.scenario() as scenario:
         member: Final = _member(scenario, ["/key/update", "/key/delete", "/key/info"])
+        spare: Final = string_value(gateway.post("/key/generate", {"team_id": member.team_id})["key"])
+        scenario.cleanups.callback(delete_key_if_present, gateway, spare)
         updated: Final = gateway.request(
             "POST",
             "/key/update",
@@ -398,7 +402,9 @@ def test_update_and_delete_permissions_let_a_member_edit_but_not_create_delete_o
         )
         assert updated.status_code == 200, updated.text
         assert _team_key_row(member.team_key) == [{"team_id": member.team_id, "metadata": {"owner": "member"}}]
-        _refused(gateway.request("POST", "/key/delete", {"keys": [member.team_key]}, key=member.member_key), 403)
+        deleted: Final = gateway.request("POST", "/key/delete", {"keys": [spare]}, key=member.member_key)
+        assert deleted.status_code == 200, deleted.text
+        assert _team_key_row(spare) == []
         generated: Final = gateway.request("POST", "/key/generate", {"team_id": member.team_id}, key=member.member_key)
         _refused(generated, 401, PERMISSION_ERROR)
         regenerated: Final = gateway.request(

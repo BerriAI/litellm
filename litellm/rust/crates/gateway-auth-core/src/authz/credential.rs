@@ -483,6 +483,24 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::list("/v1/fine_tuning/jobs", true)]
+    #[case::provider_id("/v1/fine_tuning/jobs/ftjob-abc123", false)]
+    #[case::managed_id("/v1/fine_tuning/jobs/bGl0ZWxsbV9wcm94eTtqb2I7MQ", true)]
+    fn an_admin_limited_to_a_route_group_reads_no_fine_tuning_job_by_provider_id(
+        #[case] route: &str,
+        #[case] expected: bool,
+    ) {
+        let settings = JwtSettings {
+            config: JwtAuthSettings {
+                admin_allowed_routes: strings(&["openai_routes"]),
+                ..JwtAuthSettings::default()
+            },
+            ..defaults()
+        };
+        assert_eq!(check_admin_route(route, &settings).is_ok(), expected);
+    }
+
     #[test]
     fn admin_route_denial_lists_expanded_routes() {
         let settings = JwtSettings {
