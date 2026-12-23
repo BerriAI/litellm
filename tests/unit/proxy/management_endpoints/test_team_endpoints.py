@@ -18105,11 +18105,11 @@ def _team_key_spend(team_id: str, api_key: str, spend: float, requests: int) -> 
     }
 
 
-def _served_requests(entity_id: str, api_key: str, requests: int) -> dict[str, object]:
+def _served_requests(entity_id: str, api_key: str, requests: int, price: float = 0.1) -> dict[str, object]:
     return {
         "entity_id": entity_id,
         "api_key": api_key,
-        "spend": 0.1 * requests,
+        "spend": price * requests,
         "prompt_tokens": 10 * requests,
         "completion_tokens": 5 * requests,
         "api_requests": requests,
@@ -18242,8 +18242,10 @@ async def test_get_team_spend_by_user_spans_name_the_tables_they_read(
 
     admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
     alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
-    _team_spend_by_user_database(mock_db_client, teams=[alpha], key_spend=())
-    query_raw = engine_call([])
+    _team_spend_by_user_database(
+        mock_db_client, teams=[alpha], key_spend=(), keys=[_team_spend_by_user_key("sk-shared", "alice")]
+    )
+    query_raw = engine_call([_served_requests("bob", "sk-shared", 1)])
     statement_timeout_reads(mock_db_client, query_raw)
 
     await get_team_spend_by_user(
@@ -18251,7 +18253,7 @@ async def test_get_team_spend_by_user_spans_name_the_tables_they_read(
     )
 
     tables = tuple(sql_relation(call.args[0]) for call in query_raw.await_args_list)
-    assert tables == ("LiteLLM_DailyTeamSpend", "LiteLLM_DailyUserSpend")
+    assert set(tables) == {"LiteLLM_DailyTeamSpend", "LiteLLM_DailyUserSpend"}
     assert await postgres_span_names() == tuple(f"postgres.select {table}" for table in tables)
 
 
@@ -18342,6 +18344,7 @@ async def test_get_team_spend_by_user_folds_rows_without_a_key_owner_into_one_un
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("price", [0.1, 0.0], ids=["priced", "free"])
 @pytest.mark.parametrize(
     "owner,requests_of_team,requests_of_user,expected",
     [
@@ -18373,6 +18376,7 @@ async def test_get_team_spend_by_user_splits_a_shared_key_without_changing_the_t
     requests_of_team: Mapping[str, int],
     requests_of_user: Mapping[str, int],
     expected: Mapping[str, int],
+    price: float,
 ):
     from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
 
@@ -18381,8 +18385,8 @@ async def test_get_team_spend_by_user_splits_a_shared_key_without_changing_the_t
     _team_spend_by_user_database(
         mock_db_client,
         teams=[alpha],
-        key_spend=[_served_requests(team, "sk-shared", requests) for team, requests in requests_of_team.items()],
-        user_spend=[_served_requests(user, "sk-shared", requests) for user, requests in requests_of_user.items()],
+        key_spend=[_served_requests(team, "sk-shared", count, price) for team, count in requests_of_team.items()],
+        user_spend=[_served_requests(user, "sk-shared", count, price) for user, count in requests_of_user.items()],
         keys=[_team_spend_by_user_key("sk-shared", owner)],
     )
 
@@ -18397,7 +18401,7 @@ async def test_get_team_spend_by_user_splits_a_shared_key_without_changing_the_t
                 "team_id": "team-alpha",
                 "team_alias": "Team Alpha",
                 "user_id": user,
-                "spend": 0.1 * requests,
+                "spend": price * requests,
                 "prompt_tokens": 10 * requests,
                 "completion_tokens": 5 * requests,
                 "total_tokens": 15 * requests,
@@ -18528,7 +18532,10 @@ async def test_get_team_spend_by_user_team_admin_sees_every_member(mock_db_clien
 
 
 @pytest.mark.asyncio
-async def test_get_team_spend_by_user_plain_member_only_sees_own_row(mock_db_client, rust_auth_stores: RustAuthStores):
+@pytest.mark.parametrize("keys_of_bob,expected", [(("sk-bob",), 0.75), ((), 0.5)], ids=["own-key", "no-key-of-his-own"])
+async def test_get_team_spend_by_user_plain_member_only_sees_own_row(
+    mock_db_client, rust_auth_stores: RustAuthStores, keys_of_bob: Sequence[str], expected: float
+):
     from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
 
     caller = UserAPIKeyAuth(user_id="bob", user_role=LitellmUserRoles.INTERNAL_USER)
@@ -18540,8 +18547,8 @@ async def test_get_team_spend_by_user_plain_member_only_sees_own_row(mock_db_cli
         user_spend=[_team_key_spend("carol", "sk-shared", 0.25, 2), _team_key_spend("bob", "sk-shared", 0.5, 4)],
         keys=[
             _team_spend_by_user_key("sk-alice", "alice"),
-            _team_spend_by_user_key("sk-bob", "bob"),
             _team_spend_by_user_key("sk-shared", "alice"),
+            *(_team_spend_by_user_key(key, "bob") for key in keys_of_bob),
         ],
         users=[_team_spend_by_user_user("alice"), _team_spend_by_user_user("bob")],
     )
@@ -18552,7 +18559,7 @@ async def test_get_team_spend_by_user_plain_member_only_sees_own_row(mock_db_cli
     )
 
     assert [(row.user_id, row.user_email, row.spend) for row in response.results] == [
-        ("bob", "bob@example.com", 0.75)
+        ("bob", "bob@example.com", expected)
     ]
 
 

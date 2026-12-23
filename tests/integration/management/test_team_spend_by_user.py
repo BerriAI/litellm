@@ -111,6 +111,8 @@ SPEND_OF_A_REQUEST: Final = PROMPT_TOKENS_OF_A_REPLY * INPUT_RATE + COMPLETION_T
 SPEND_OF_A_SEEDED_ROW: Final = 0.25
 PROMPT_TOKENS_OF_A_SEEDED_ROW: Final = 10
 COMPLETION_TOKENS_OF_A_SEEDED_ROW: Final = 5
+DAY_BEFORE: Final = "2026-02-02"
+DAY_AFTER: Final = "2026-02-04"
 JWT_KEY_ID: Final = "integration-team-spend-by-user"
 USER_HEADER: Final = "x-integration-internal-user"
 USER_HEADER_MAPPINGS: Final[list[JsonValue]] = [{"header_name": USER_HEADER, "litellm_user_role": "internal_user"}]
@@ -472,16 +474,27 @@ def test_jwt_spend_is_reported_under_each_jwt_user(gateway: Gateway, tmp_path: P
     once_with_two_dots: Final = f"integration.jwt-{uuid.uuid4().hex}@example.com"
     with wire_server(lambda _request: Reply(body=jwks_body)) as jwks, gateway.scenario() as scenario:
         team: Final = scenario.team()
+        other_team: Final = scenario.team()
         with owned_proxy(gateway, tmp_path, {"JWT_PUBLIC_KEY_URL": jwks.url}, config=path) as candidate:
             model: Final = scenario.model()
             scenario.cleanups.callback(scenario.delete_user, twice)
             scenario.cleanups.callback(scenario.delete_user, once_with_two_dots)
-            for subject in (twice, twice, once_with_two_dots):
-                candidate.chat(model, key=_jwt_of(private_key, subject, team), text=_prompt())
-            _rolled_up(team, 3)
-            _delete_spend_logs_once_logged(team, 3)
-            rows: Final = _reported(_spend_by_user(candidate, (team,), *_around_today()))
-    assert {str(row["user_id"]): row["api_requests"] for row in rows} == {twice: 2, once_with_two_dots: 1}
+            for subject, team_of_request in (
+                (twice, team),
+                (twice, team),
+                (once_with_two_dots, team),
+                (twice, other_team),
+            ):
+                candidate.chat(model, key=_jwt_of(private_key, subject, team_of_request), text=_prompt())
+            for team_id, requests in ((team, 3), (other_team, 1)):
+                _rolled_up(team_id, requests)
+                _delete_spend_logs_once_logged(team_id, requests)
+            rows: Final = _reported(_spend_by_user(candidate, (team, other_team), *_around_today()))
+    assert {(row["team_id"], row["user_id"]): row["api_requests"] for row in rows} == {
+        (team, twice): 2,
+        (team, once_with_two_dots): 1,
+        (other_team, twice): 1,
+    }
 
 
 @pytest.mark.shares_worker_state
@@ -636,28 +649,42 @@ def test_a_key_used_in_a_team_the_caller_cannot_see_stays_with_its_owner(gateway
     ]
 
 
+def test_a_session_key_used_in_two_teams_stays_with_its_user_who_has_no_user_row(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    first, _ = _team_with_rollup_rows(scenario, 0)
+    second, _ = _team_with_rollup_rows(scenario, 0)
+    user: Final = f"integration-without-a-row-{uuid.uuid4().hex}"
+    session_key: Final = f"jwt-session-{user}"
+    rows_of_key: Final = (
+        *_requests_of_teams(session_key, {first: 2, second: 1}),
+        *_requests_of_users(session_key, {user: 3}),
+    )
+    with daily_rows(rows_of_key):
+        rows: Final = _reported(_spend_by_user(gateway, (first, second), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(first, user, None, 2)), pytest.approx(_seeded(second, user, None, 1))]
+
+
 def test_a_key_moved_between_teams_is_split_in_a_range_with_only_one_of_them(
     gateway: Gateway, scenario: Scenario
 ) -> None:
-    before, _ = _team_with_rollup_rows(scenario, 0)
-    after, _ = _team_with_rollup_rows(scenario, 0)
-    owner: Final = _member(scenario, after)
-    user: Final = _member(scenario, after)
-    earlier: Final = tuple(
-        replace(row, date="2026-02-02")
-        for row in (
-            *_requests_of_teams(owner.stored_key, {before: 1}),
-            *_requests_of_users(owner.stored_key, {owner.user: 1}),
-        )
+    team, _ = _team_with_rollup_rows(scenario, 0)
+    other_team, _ = _team_with_rollup_rows(scenario, 0)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    in_other_team: Final = (
+        *_requests_of_teams(owner.stored_key, {other_team: 1}),
+        *_requests_of_users(owner.stored_key, {owner.user: 1}),
     )
     rows_of_key: Final = (
-        *earlier,
-        *_requests_of_teams(owner.stored_key, {after: 2}),
+        *(replace(row, date=DAY_BEFORE) for row in in_other_team),
+        *_requests_of_teams(owner.stored_key, {team: 2}),
         *_requests_of_users(owner.stored_key, {user.user: 2}),
+        *(replace(row, date=DAY_AFTER) for row in in_other_team),
     )
     with daily_rows(rows_of_key):
-        rows: Final = _reported(_spend_by_user(gateway, (after,), DAY, DAY))
-    assert rows == [pytest.approx(_seeded(after, user.user, user.email, 2))]
+        rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(team, user.user, user.email, 2))]
 
 
 def test_the_empty_key_stays_unattributed_when_its_daily_user_spend_names_a_user(
