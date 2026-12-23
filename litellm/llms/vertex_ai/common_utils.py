@@ -199,8 +199,11 @@ def normalize_youtube_url(url: str) -> str:
     return urlunsplit(parts._replace(scheme=parts.scheme.lower(), netloc=parts.hostname or parts.netloc))
 
 
-def map_vertex_image_size(size: object, model: str) -> Mapping[str, str] | None:
-    if not isinstance(size, str) or (image_config := map_openai_size_to_gemini_image_config(size, model)) is None:
+def map_vertex_image_size(size: object, model: str, drop_params: bool) -> Mapping[str, str] | None:
+    if (
+        not isinstance(size, str)
+        or (image_config := map_openai_size_to_gemini_image_config(size, model, drop_params)) is None
+    ):
         return None
 
     width, height = map(int, size.lower().split("x"))

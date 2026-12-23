@@ -62,6 +62,7 @@ class GoogleImageGenConfig(BaseImageGenerationConfig):
             params=non_default_params,
             model=model,
             supported_params=self.get_supported_openai_params(model),
+            drop_params=drop_params,
             optional_params=optional_params,
         )
         return map_gemini_image_tools_params(non_default_params, mapped_params)
