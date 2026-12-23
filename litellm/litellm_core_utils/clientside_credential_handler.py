@@ -93,12 +93,16 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     return any(key in request_kwargs for key in clientside_credential_keys)
 
 
-_CONFIGURABLE_CREDENTIAL_KEYS: Final = (*clientside_credential_keys, "litellm_credential_name", "organization")
+CONFIGURABLE_CREDENTIAL_KEYS: Final = (*clientside_credential_keys, "litellm_credential_name", "organization")
 _ENDPOINT_KEYS: Final = ("api_base", "base_url")
 
 
 def is_blank_credential(value: object) -> bool:
     return value is None or value == ""
+
+
+def is_blank_configurable_credential(key: str, value: object) -> bool:
+    return key in CONFIGURABLE_CREDENTIAL_KEYS and is_blank_credential(value)
 
 
 def _named_credential_values(
@@ -117,7 +121,7 @@ def blank_request_credentials_over_configured(
     request: Mapping[str, object], *configured: Mapping[str, object]
 ) -> frozenset[str]:
     blank: Final = tuple(
-        key for key in _CONFIGURABLE_CREDENTIAL_KEYS if key in request and is_blank_credential(request[key])
+        key for key in CONFIGURABLE_CREDENTIAL_KEYS if key in request and is_blank_credential(request[key])
     )
     if not blank:
         return frozenset()

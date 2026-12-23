@@ -72,7 +72,10 @@ from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
 from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
-from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    is_blank_configurable_credential,
+    is_blank_credential,
+)
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
     as_object_list,
@@ -3620,7 +3623,9 @@ def refresh_proxy_server_request_body_snapshot(
         | _CALLBACK_CREDENTIAL_KEYS
     )
     body: Final = {
-        k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude
+        k: v
+        for k, v in without_server_streaming_classification(data).items()
+        if k not in _body_snapshot_exclude and not is_blank_configurable_credential(k, v)
     }
     proxy_server_request["body"] = body
     if guardrails_applied and isinstance(logging_obj, Logging):
@@ -3810,7 +3815,11 @@ async def add_litellm_data_to_request(
         "headers": _logging_safe_headers,
         "body": None,  # filled in post-strip; see below
         "credential_fields": tuple(
-            sorted(name for name in _TRANSPORT_ONLY_CREDENTIAL_KEYS if not is_blank_credential(sent_fields.get(name)))
+            sorted(
+                name
+                for name in _TRANSPORT_ONLY_CREDENTIAL_KEYS
+                if name in sent_fields and not is_blank_configurable_credential(name, sent_fields[name])
+            )
         ),
         "arrival_time": arrival_time,  # Track when request arrived at proxy
     }

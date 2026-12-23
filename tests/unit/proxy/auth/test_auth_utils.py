@@ -7882,6 +7882,19 @@ def test_a_credential_document_in_api_key_is_refused_whatever_the_model(
     _assert_refused({**routing, "api_key": document}, router, {})
 
 
+@pytest.mark.parametrize("api_key", [" ", "   ", "\t\n"])
+@pytest.mark.parametrize("nested", [False, True], ids=["body", "extra-body"])
+def test_a_whitespace_only_api_key_is_refused(api_key: str, nested: bool) -> None:
+    body: Final = {"model": "openai-grp", **({"extra_body": {"api_key": api_key}} if nested else {"api_key": api_key})}
+    with pytest.raises(ValueError, match="api_key is only whitespace"):
+        _is_safe(body, _NO_FALLBACKS, {})
+
+
+@pytest.mark.parametrize("api_key", [None, "", "sk-caller"])
+def test_a_null_empty_or_real_api_key_passes_the_body_check(api_key: str | None) -> None:
+    assert _is_safe({"model": "openai-grp", "api_key": api_key}, _NO_FALLBACKS, {}) is True
+
+
 @pytest.mark.parametrize("document", _DOCUMENTS.values(), ids=_DOCUMENTS.keys())
 @pytest.mark.parametrize(
     ("routing", "router"),

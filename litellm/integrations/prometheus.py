@@ -59,7 +59,7 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
-from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_configurable_credential
 from litellm.litellm_core_utils.core_helpers import (
     finite_cost,
     float_of,
@@ -638,7 +638,7 @@ def _sent_a_provider_credential_or_endpoint(caller_body: Mapping[str, object]) -
 
 
 def _set_fields(fields: Mapping[str, object]) -> frozenset[str]:
-    return frozenset(key for key, value in fields.items() if not is_blank_credential(value))
+    return frozenset(key for key, value in fields.items() if not is_blank_configurable_credential(key, value))
 
 
 def _used_a_caller_credential(logged_call: Mapping[str, object]) -> bool:

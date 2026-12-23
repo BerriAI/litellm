@@ -959,6 +959,13 @@ def _is_credential_document(api_key: object) -> bool:
         return True
 
 
+def reject_whitespace_api_key(api_key: object) -> None:
+    if isinstance(api_key, str) and api_key and not api_key.strip():
+        raise ValueError(
+            "Rejected Request: api_key is only whitespace. Send a real key, or leave api_key out to use the model's own."
+        )
+
+
 def reject_unopted_credential_document(api_key: object, general_settings: Mapping[str, object]) -> None:
     """A fallback may use a different provider, so a model group's permission cannot authorize a document."""
     if general_settings.get("allow_client_side_credentials") is not True and _is_credential_document(api_key):
@@ -1000,6 +1007,7 @@ def _check_banned_params(
         if rejects_secret_references:
             _reject_secret_references(body)
     if "api_key" in body:
+        reject_whitespace_api_key(body["api_key"])
         reject_unopted_credential_document(body["api_key"], general_settings)
     for param in banned_params:
         if param not in body:
