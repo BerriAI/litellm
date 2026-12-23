@@ -4,6 +4,7 @@ Unit tests for WebSearch Interception Handler
 Tests the WebSearchInterceptionLogger class and helper functions.
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from itertools import chain
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ import pytest
 import respx
 
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
@@ -418,21 +420,27 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
     ],
 )
 async def test_execute_search_does_not_take_the_parents_trace_header_for_a_session(
-    monkeypatch: pytest.MonkeyPatch, trace_header: str, beside_it: dict[str, str], expected: str | None
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    trace_header: str,
+    beside_it: dict[str, str],
+    expected: str | None,
 ) -> None:
     import litellm
     from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
     from litellm.proxy import proxy_server
 
-    sessions: list[str | None] = []
+    sessions: Final = asyncio.Queue[str | None]()
 
-    async def search(**forwarded: object) -> SearchResponse:
-        sessions.append(get_caller_session_id(forwarded))
-        return SearchResponse(object="search", results=[])
+    class SessionLogger(CustomLogger):
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            sessions.put_nowait(get_caller_session_id(kwargs["litellm_params"]))
 
-    logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="perplexity-sonar-pro")
+    respx_mock.post("https://api.perplexity.ai/search").respond(json={"results": []})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [SessionLogger()])
     monkeypatch.setattr(proxy_server, "llm_router", _perplexity_router())
-    monkeypatch.setattr(litellm, "asearch", search)
+    logger: Final = WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="perplexity-sonar-pro")
 
     await logger._execute_search(
         "what is litellm",
@@ -446,7 +454,7 @@ async def test_execute_search_does_not_take_the_parents_trace_header_for_a_sessi
         },
     )
 
-    assert sessions == [expected]
+    assert await asyncio.wait_for(sessions.get(), timeout=10) == expected
 
 
 @pytest.mark.asyncio
