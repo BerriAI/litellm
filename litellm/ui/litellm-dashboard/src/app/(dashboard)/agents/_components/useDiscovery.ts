@@ -88,12 +88,14 @@ export function useDiscovery(token: string) {
 
   const revoke = useCallback(() => {
     setPage(undefined);
+    setConflict(undefined);
     setRevoked(true);
   }, []);
   const { beginRead, ...syncRequests } = useSyncRequests(token, revoke);
 
+  // Polls go on while access is refused, since a proxy that cannot reach its database answers that way too.
+  // A change of `revoked` restarts this effect, so the next read asks for the whole inventory.
   useEffect(() => {
-    if (revoked) return;
     const controller = new AbortController();
     const { signal } = controller;
     const query = { state, source_id: source || undefined, cursor: cursor || undefined };
@@ -126,6 +128,7 @@ export function useDiscovery(token: string) {
           setConflict(undefined);
           setUnknownSource(undefined);
           setNotice(undefined);
+          setRevoked(false);
           observe(data);
         }
       } catch (error) {

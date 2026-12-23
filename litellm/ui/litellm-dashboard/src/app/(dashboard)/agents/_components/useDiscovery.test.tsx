@@ -288,4 +288,27 @@ describe("useDiscovery", () => {
     expect(result.current.revoked).toBe(true);
     expect(result.current.page).toBeUndefined();
   });
+
+  it.each(accessLoss)("shows the inventory again once a later read succeeds after %s", async (_, response) => {
+    const { request, result } = await opened();
+    request.mockImplementation(async () => response());
+    poll();
+    await waitFor(() => expect(result.current.revoked).toBe(true));
+    expect(result.current.page).toBeUndefined();
+    request.mockImplementation(async () => Response.json(first));
+    poll();
+    await waitFor(() => expect(result.current.page?.rows[0].name).toBe("Billing"));
+    expect(result.current.revoked).toBe(false);
+  });
+
+  it("reads the inventory again after access is lost behind a changed page", async () => {
+    const { request, result } = await openChangedInventory();
+    request.mockImplementation(async () => Response.json({ error: { message: "Expired" } }, { status: 401 }));
+    await act(() => result.current.sync(eastId));
+    await waitFor(() => expect(result.current.revoked).toBe(true));
+    request.mockImplementation(async () => Response.json(first));
+    poll();
+    await waitFor(() => expect(result.current.page?.rows[0].name).toBe("Billing"));
+    expect(result.current.revoked).toBe(false);
+  });
 });
