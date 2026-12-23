@@ -1229,7 +1229,7 @@ describe("useAutoRouterModelGroups", () => {
     expect(result.current.has("claude-haiku")).toBe(false);
   });
 
-  it("requests a single large page when the proxy reports only one page of deployments", async () => {
+  it("asks the proxy for auto-router deployments only, in a single large page when there is one page", async () => {
     (modelInfoCall as any).mockResolvedValue({
       data: [],
       total_count: 0,
@@ -1241,7 +1241,15 @@ describe("useAutoRouterModelGroups", () => {
     renderHook(() => useAutoRouterModelGroups(), { wrapper });
 
     await waitFor(() => expect(modelInfoCall).toHaveBeenCalled());
-    expect(modelInfoCall).toHaveBeenCalledWith("test-access-token", "test-user-id", "Admin", 1, 1000);
+    expect(modelInfoCall).toHaveBeenCalledWith(
+      "test-access-token",
+      "test-user-id",
+      "Admin",
+      1,
+      1000,
+      ...Array.from({ length: 10 }, () => undefined),
+      { autoRoutersOnly: true },
+    );
     expect(modelInfoCall).toHaveBeenCalledTimes(1);
   });
 
@@ -1279,7 +1287,15 @@ describe("useAutoRouterModelGroups", () => {
     await waitFor(() => expect(result.current.size).toBe(1));
     expect(result.current.has("late-router")).toBe(true);
     expect(modelInfoCall).toHaveBeenCalledTimes(3);
-    expect(modelInfoCall).toHaveBeenCalledWith("test-access-token", "test-user-id", "Admin", 3, 1000);
+    expect(modelInfoCall).toHaveBeenCalledWith(
+      "test-access-token",
+      "test-user-id",
+      "Admin",
+      3,
+      1000,
+      ...Array.from({ length: 10 }, () => undefined),
+      { autoRoutersOnly: true },
+    );
   });
 
   it("uses every page for configured chat groups and keeps custom deployments without mode metadata", async () => {

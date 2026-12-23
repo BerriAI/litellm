@@ -17940,8 +17940,11 @@ def _matches_model_info_filters(
     access_group: str | None,
     wildcard_only: bool | None,
     blocked: bool | None = None,
+    auto_routers_only: bool | None = None,
 ) -> bool:
     if exclude_auto_routers is True and _is_auto_router_model(model):
+        return False
+    if auto_routers_only is True and not _is_auto_router_model(model):
         return False
     if isinstance(access_group, str) and not _model_in_access_group(model, access_group):
         return False
@@ -18309,6 +18312,14 @@ async def model_info_v2(
         False,
         description="Only return wildcard deployments, i.e. those whose `model_name` contains `*`",
     ),
+    auto_routers_only: bool | None = fastapi.Query(
+        False,
+        description=(
+            "Only return auto-router deployments (litellm model prefixed `auto_router/`), so a "
+            "caller that only needs to know which model groups are auto-routed does not have "
+            "to page through every deployment"
+        ),
+    ),
 ):
     """
     Paginated model metadata for proxy deployments (pricing, provider, team access).
@@ -18505,7 +18516,7 @@ async def model_info_v2(
     all_models = [
         m
         for m in all_models
-        if _matches_model_info_filters(m, exclude_auto_routers, access_group, wildcard_only, blocked)
+        if _matches_model_info_filters(m, exclude_auto_routers, access_group, wildcard_only, blocked, auto_routers_only)
     ]
 
     # Update total count to include agents

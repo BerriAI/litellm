@@ -1717,7 +1717,12 @@ export const modelInfoCall = async (
   accessGroup?: string,
   wildcardOnly?: boolean,
   blocked?: boolean,
-  options: { useStoredParams?: boolean; includeTeamModels?: boolean; suppressToast?: boolean } = {},
+  options: {
+    useStoredParams?: boolean;
+    includeTeamModels?: boolean;
+    suppressToast?: boolean;
+    autoRoutersOnly?: boolean;
+  } = {},
 ) => {
   /**
    * Get all models on proxy
@@ -1757,6 +1762,9 @@ export const modelInfoCall = async (
     }
     if (wildcardOnly) {
       params.append("wildcard_only", "true");
+    }
+    if (options.autoRoutersOnly) {
+      params.append("auto_routers_only", "true");
     }
     if (blocked !== undefined) {
       params.append("blocked", blocked ? "true" : "false");

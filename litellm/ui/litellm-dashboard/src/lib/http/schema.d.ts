@@ -100047,6 +100047,8 @@ export interface operations {
                 access_group?: string | null;
                 /** @description Only return wildcard deployments, i.e. those whose `model_name` contains `*` */
                 wildcard_only?: boolean | null;
+                /** @description Only return auto-router deployments (litellm model prefixed `auto_router/`), so a caller that only needs to know which model groups are auto-routed does not have to page through every deployment */
+                auto_routers_only?: boolean | null;
             };
             header?: never;
             path?: never;
