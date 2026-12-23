@@ -19868,8 +19868,9 @@ export interface paths {
         };
         /**
          * Get Team Spend By User
-         * @description Spend per user within the given teams, read from the daily team rollup and attributed to the
-         *     current owner of each key or session. Keys that have no owner share one row with an empty user id.
+         * @description Spend per user within the given teams, read from the daily rollups. A key's spend goes to the users who
+         *     made its requests. Spend that names no user, and all spend of a key used in more than one team in the
+         *     range, goes to the key's current owner. Spend without a key or an owner shares one row with an empty user id.
          *
          *     Proxy admins may query any team. Team admins and members holding the
          *     `/team/daily/activity` permission see every user of the requested teams;

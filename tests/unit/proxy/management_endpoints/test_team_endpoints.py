@@ -18094,7 +18094,7 @@ def _team_spend_by_user_user(user_id: str, user_alias: str | None = None) -> Sim
 
 def _team_key_spend(team_id: str, api_key: str, spend: float, requests: int) -> dict[str, object]:
     return {
-        "team_id": team_id,
+        "entity_id": team_id,
         "api_key": api_key,
         "spend": spend,
         "prompt_tokens": 10 * requests,
@@ -18105,11 +18105,38 @@ def _team_key_spend(team_id: str, api_key: str, spend: float, requests: int) -> 
     }
 
 
+def _served_requests(entity_id: str, api_key: str, requests: int) -> dict[str, object]:
+    return {
+        "entity_id": entity_id,
+        "api_key": api_key,
+        "spend": 0.1 * requests,
+        "prompt_tokens": 10 * requests,
+        "completion_tokens": 5 * requests,
+        "api_requests": requests,
+        "successful_requests": requests,
+        "failed_requests": 0,
+    }
+
+
+def _daily_rollups(
+    team_rows: Sequence[Mapping[str, object]] | Exception, user_rows: Sequence[Mapping[str, object]] | Exception
+) -> AsyncMock:
+    async def query_raw(sql: str, ids: Sequence[str], *_dates: str) -> list[Mapping[str, object]]:
+        rows: Final = user_rows if sql_relation(sql) == "LiteLLM_DailyUserSpend" else team_rows
+        if isinstance(rows, Exception):
+            raise rows
+        column: Final = "api_key" if "WHERE api_key" in sql else "entity_id"
+        return [row for row in rows if row[column] in ids]
+
+    return AsyncMock(side_effect=query_raw)
+
+
 def _team_spend_by_user_database(
     prisma: MagicMock,
     *,
     teams: Sequence[MagicMock],
     key_spend: Sequence[Mapping[str, object]] | Exception,
+    user_spend: Sequence[Mapping[str, object]] | Exception = (),
     keys: Sequence[SimpleNamespace] = (),
     deleted_keys: Sequence[SimpleNamespace] = (),
     users: Sequence[SimpleNamespace] = (),
@@ -18122,10 +18149,7 @@ def _team_spend_by_user_database(
     prisma.db.tx = MagicMock(
         return_value=statement_timeout_reads(MagicMock(), AsyncMock(return_value=list(daily_user_spend_owners)))
     )
-    return statement_timeout_reads(
-        prisma,
-        AsyncMock(side_effect=key_spend) if isinstance(key_spend, Exception) else AsyncMock(return_value=key_spend),
-    )
+    return statement_timeout_reads(prisma, _daily_rollups(key_spend, user_spend))
 
 
 def _reported_team_user_spend(response: TeamUserSpendResponse) -> list[tuple[str, str, float, int]]:
@@ -18211,7 +18235,7 @@ async def test_get_team_spend_by_user_folds_the_daily_rollup_per_team_and_key_ow
 
 
 @pytest.mark.asyncio
-async def test_get_team_spend_by_user_span_names_the_table_it_reads(
+async def test_get_team_spend_by_user_spans_name_the_tables_they_read(
     mock_db_client, postgres_span_names: Callable[[], Awaitable[tuple[str, ...]]]
 ):
     from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
@@ -18226,8 +18250,9 @@ async def test_get_team_spend_by_user_span_names_the_table_it_reads(
         user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
     )
 
-    (statement, *_) = query_raw.await_args.args
-    assert await postgres_span_names() == (f"postgres.select {sql_relation(statement)}",)
+    tables = tuple(sql_relation(call.args[0]) for call in query_raw.await_args_list)
+    assert tables == ("LiteLLM_DailyTeamSpend", "LiteLLM_DailyUserSpend")
+    assert await postgres_span_names() == tuple(f"postgres.select {table}" for table in tables)
 
 
 @pytest.mark.asyncio
@@ -18305,6 +18330,7 @@ async def test_get_team_spend_by_user_folds_rows_without_a_key_owner_into_one_un
         ],
         keys=[_team_spend_by_user_key("sk-ownerless", None)],
         daily_user_spend_owners=[{"api_key": "", "first_owner": "carol", "last_owner": "carol"}],
+        user_spend=[_team_key_spend("carol", "", 0.5, 4), _team_key_spend("", "sk-ownerless", 0.25, 2)],
     )
 
     response = await get_team_spend_by_user(
@@ -18313,6 +18339,76 @@ async def test_get_team_spend_by_user_folds_rows_without_a_key_owner_into_one_un
 
     assert _reported_team_user_spend(response) == [("team-alpha", "", 1.5, 9), ("team-beta", "", 0.125, 1)]
     assert [(row.user_email, row.user_alias) for row in response.results] == [(None, None), (None, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "owner,requests_of_team,requests_of_user,expected",
+    [
+        ("olga", {"team-alpha": 3}, {"alice": 2, "bob": 1}, {"alice": 2, "bob": 1}),
+        ("olga", {"team-alpha": 6}, {"alice": 2, "bob": 1, "olga": 3}, {"alice": 2, "bob": 1, "olga": 3}),
+        ("olga", {"team-alpha": 6}, {"alice": 2, "bob": 1, "": 2}, {"alice": 2, "bob": 1, "olga": 3}),
+        (None, {"team-alpha": 6}, {"alice": 2, "bob": 1, "": 2}, {"alice": 2, "bob": 1, "": 3}),
+        ("olga", {"team-alpha": 3}, {"alice": 3}, {"alice": 3}),
+        ("olga", {"team-alpha": 5}, {"alice": 5, "bob": 2}, {"alice": 3, "olga": 2}),
+        ("olga", {"team-alpha": 5}, {"alice": 4, "bob": 3, "": 1}, {"alice": 1, "olga": 4}),
+        ("olga", {"team-alpha": 2, "team-hidden": 1}, {"alice": 2, "bob": 1}, {"olga": 2}),
+        ("olga", {"team-alpha": 2, "": 1}, {"alice": 2, "bob": 1}, {"olga": 2}),
+    ],
+    ids=[
+        "every-request-names-a-user",
+        "the-owner-is-one-of-the-users",
+        "requests-without-a-user-stay-with-the-owner",
+        "requests-without-a-user-stay-unattributed-when-the-key-has-no-owner",
+        "the-key-changed-owner",
+        "spend-outside-the-team-is-never-shown",
+        "spend-outside-the-team-counts-requests-without-a-user",
+        "a-key-of-two-teams-stays-with-its-owner",
+        "a-key-with-spend-of-an-unknown-team-stays-with-its-owner",
+    ],
+)
+async def test_get_team_spend_by_user_splits_a_shared_key_without_changing_the_team_total(
+    mock_db_client,
+    owner: str | None,
+    requests_of_team: Mapping[str, int],
+    requests_of_user: Mapping[str, int],
+    expected: Mapping[str, int],
+):
+    from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
+
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
+    _team_spend_by_user_database(
+        mock_db_client,
+        teams=[alpha],
+        key_spend=[_served_requests(team, "sk-shared", requests) for team, requests in requests_of_team.items()],
+        user_spend=[_served_requests(user, "sk-shared", requests) for user, requests in requests_of_user.items()],
+        keys=[_team_spend_by_user_key("sk-shared", owner)],
+    )
+
+    response = await get_team_spend_by_user(
+        user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
+    )
+
+    counted = {row.user_id: row.model_dump(exclude={"user_email", "user_alias"}) for row in response.results}
+    assert counted == {
+        user: pytest.approx(
+            {
+                "team_id": "team-alpha",
+                "team_alias": "Team Alpha",
+                "user_id": user,
+                "spend": 0.1 * requests,
+                "prompt_tokens": 10 * requests,
+                "completion_tokens": 5 * requests,
+                "total_tokens": 15 * requests,
+                "api_requests": requests,
+                "successful_requests": requests,
+                "failed_requests": 0,
+            }
+        )
+        for user, requests in expected.items()
+    }
+    assert len(response.results) == len(expected)
 
 
 @pytest.mark.asyncio
@@ -18329,6 +18425,7 @@ async def test_get_team_spend_by_user_leaves_out_ptu_flat_cost_rows(mock_db_clie
             _team_key_spend("team-alpha", "", 0.5, 4),
             _team_key_spend("team-alpha", PTU_SENTINEL_API_KEY, 100.0, 1),
         ],
+        user_spend=[_team_key_spend("carol", PTU_SENTINEL_API_KEY, 100.0, 1)],
     )
 
     response = await get_team_spend_by_user(
@@ -18412,8 +18509,13 @@ async def test_get_team_spend_by_user_plain_member_only_sees_own_row(mock_db_cli
     _team_spend_by_user_database(
         mock_db_client,
         teams=[alpha],
-        key_spend=_MEMBERS_AND_KEYLESS_SPEND,
-        keys=[_team_spend_by_user_key("sk-alice", "alice"), _team_spend_by_user_key("sk-bob", "bob")],
+        key_spend=(*_MEMBERS_AND_KEYLESS_SPEND, _team_key_spend("team-alpha", "sk-shared", 0.75, 6)),
+        user_spend=[_team_key_spend("carol", "sk-shared", 0.25, 2), _team_key_spend("bob", "sk-shared", 0.5, 4)],
+        keys=[
+            _team_spend_by_user_key("sk-alice", "alice"),
+            _team_spend_by_user_key("sk-bob", "bob"),
+            _team_spend_by_user_key("sk-shared", "alice"),
+        ],
         users=[_team_spend_by_user_user("alice"), _team_spend_by_user_user("bob")],
     )
     rust_auth_stores.user.writer = {"bob": _team_spend_by_user_caller("bob", ["team-alpha"]).model_dump()}
@@ -18423,7 +18525,7 @@ async def test_get_team_spend_by_user_plain_member_only_sees_own_row(mock_db_cli
     )
 
     assert [(row.user_id, row.user_email, row.spend) for row in response.results] == [
-        ("bob", "bob@example.com", 0.25)
+        ("bob", "bob@example.com", 0.75)
     ]
 
 
@@ -18431,7 +18533,7 @@ async def test_get_team_spend_by_user_plain_member_only_sees_own_row(mock_db_cli
 def test_rows_of_user_gives_a_caller_without_a_user_id_no_rows(caller_user_id: str | None):
     from litellm.proxy.management_endpoints.team_endpoints import rows_of_user, spend_per_team_and_user
 
-    rows = spend_per_team_and_user(_MEMBERS_AND_KEYLESS_SPEND, {"sk-alice": "alice", "sk-bob": "bob"})
+    rows = spend_per_team_and_user(_MEMBERS_AND_KEYLESS_SPEND, {"sk-alice": "alice", "sk-bob": "bob"}, {})
 
     assert {row.user_id for row in rows} == {"", "alice", "bob"}
     assert rows_of_user(rows, caller_user_id) == ()
@@ -18483,12 +18585,22 @@ async def test_get_team_spend_by_user_rejects_bad_input(mock_db_client, team_ids
 
 
 @pytest.mark.asyncio
-async def test_get_team_spend_by_user_statement_timeout_returns_503(mock_db_client):
+@pytest.mark.parametrize(
+    "rollups",
+    [
+        {"key_spend": statement_timeout_error()},
+        {"key_spend": [_served_requests("team-alpha", "sk-shared", 1)], "user_spend": statement_timeout_error()},
+    ],
+    ids=["team-rollup", "user-rollup"],
+)
+async def test_get_team_spend_by_user_statement_timeout_returns_503(
+    mock_db_client, rollups: Mapping[str, Sequence[Mapping[str, object]] | Exception]
+):
     from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
 
     admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
     alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
-    _team_spend_by_user_database(mock_db_client, teams=[alpha], key_spend=statement_timeout_error())
+    _team_spend_by_user_database(mock_db_client, teams=[alpha], **rollups)
 
     with pytest.raises(HTTPException) as exc_info:
         await get_team_spend_by_user(

@@ -2,6 +2,7 @@ import json
 import os
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -31,8 +32,10 @@ from tests.integration._support.daily_activity import (
     DAY,
     SPEND_LOGS_TABLE,
     TEAM_SPEND,
+    USER_SPEND,
     DailyRow,
     SpendLogRow,
+    daily_rows,
     digest_no_key_table_holds,
     insert_daily_rows,
     key_no_key_table_holds,
@@ -109,6 +112,7 @@ SPEND_OF_A_SEEDED_ROW: Final = 0.25
 PROMPT_TOKENS_OF_A_SEEDED_ROW: Final = 10
 COMPLETION_TOKENS_OF_A_SEEDED_ROW: Final = 5
 JWT_KEY_ID: Final = "integration-team-spend-by-user"
+USER_HEADER: Final = "x-integration-internal-user"
 REPORTED: Final = (
     "team_id",
     "user_id",
@@ -130,6 +134,7 @@ LOGGED: Final = 'SELECT COUNT(*)::int AS logged FROM "LiteLLM_SpendLogs" WHERE t
 KEYS_ROLLED_UP: Final = 'SELECT DISTINCT api_key FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
 DELETE_SPEND_LOGS_OF_TEAM: Final = 'DELETE FROM "LiteLLM_SpendLogs" WHERE team_id = %s'
 DELETE_ROLLUP_OF_TEAM: Final = 'DELETE FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
+DELETE_USER_ROLLUP_OF_USER: Final = 'DELETE FROM "LiteLLM_DailyUserSpend" WHERE user_id = %s'
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +179,28 @@ def _team_with_rollup_rows(scenario: Scenario, rows_of_team: int) -> tuple[str, 
     return team, tuple(
         replace(seeded_row(TEAM_SPEND, "team_id", team, "", DAY), model=f"seeded-model-{index}")
         for index in range(rows_of_team)
+    )
+
+
+def _requests_of_key(table: str, entity_column: str, entity: str | None, key: str, requests: int) -> DailyRow:
+    return replace(
+        seeded_row(table, entity_column, entity, key, DAY),
+        spend=SPEND_OF_A_SEEDED_ROW * requests,
+        prompt_tokens=PROMPT_TOKENS_OF_A_SEEDED_ROW * requests,
+        completion_tokens=COMPLETION_TOKENS_OF_A_SEEDED_ROW * requests,
+        successful_requests=requests,
+    )
+
+
+def _requests_of_teams(key: str, requests_of_team: Mapping[str, int]) -> tuple[DailyRow, ...]:
+    return tuple(
+        _requests_of_key(TEAM_SPEND, "team_id", team, key, requests) for team, requests in requests_of_team.items()
+    )
+
+
+def _requests_of_users(key: str, requests_of_user: Mapping[str | None, int]) -> tuple[DailyRow, ...]:
+    return tuple(
+        _requests_of_key(USER_SPEND, "user_id", user, key, requests) for user, requests in requests_of_user.items()
     )
 
 
@@ -437,3 +464,131 @@ def test_jwt_spend_is_reported_under_each_jwt_user(gateway: Gateway, tmp_path: P
             _delete_spend_logs_once_logged(team, 3)
             rows: Final = _reported(_spend_by_user(candidate, (team,), *_around_today()))
     assert {str(row["user_id"]): row["api_requests"] for row in rows} == {twice: 2, once_with_two_dots: 1}
+
+
+@pytest.mark.shares_worker_state
+def test_a_key_shared_by_header_mapped_users_is_split_between_them(gateway: Gateway, tmp_path: Path) -> None:
+    shipped: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    mappings: Final = [{"header_name": USER_HEADER, "litellm_user_role": "internal_user"}]
+    path: Final = tmp_path / "shared_key_team_spend_by_user.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {**shipped, "general_settings": {**shipped["general_settings"], "user_header_mappings": mappings}}
+        )
+    )
+    with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
+        model: Final = _priced_model(scenario, wire.url)
+        team: Final = scenario.team(models=[model])
+        owner: Final = _member(scenario, team)
+        twice: Final = _member(scenario, team)
+        once: Final = _member(scenario, team)
+        with owned_proxy(gateway, tmp_path, {}, config=path) as candidate:
+            for user in (twice.user, twice.user, once.user):
+                sent: httpx.Response = candidate.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": model, "messages": [{"role": "user", "content": _prompt()}]},
+                    key=owner.key,
+                    headers={USER_HEADER: user},
+                )
+                assert sent.status_code == 200, sent.text
+            _rolled_up(team, 3)
+            _delete_spend_logs_once_logged(team, 3)
+            every: Final = _reported(_spend_by_user(candidate, (team,), *_around_today()))
+            own: Final = _reported(_spend_by_user(candidate, (team,), *_around_today(), key=twice.key))
+            of_owner: Final = _reported(_spend_by_user(candidate, (team,), *_around_today(), key=owner.key))
+    assert every == [pytest.approx(_served(team, twice, 2)), pytest.approx(_served(team, once, 1))]
+    assert own == [pytest.approx(_served(team, twice, 2))]
+    assert of_owner == []
+
+
+def test_spend_a_shared_key_does_not_explain_stays_with_its_owner(gateway: Gateway, scenario: Scenario) -> None:
+    team, _ = _team_with_rollup_rows(scenario, 0)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    rows_of_key: Final = (
+        *_requests_of_teams(owner.stored_key, {team: 7}),
+        *_requests_of_users(owner.stored_key, {user.user: 2, None: 1}),
+    )
+    with daily_rows(rows_of_key):
+        rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
+    assert rows == [
+        pytest.approx(_seeded(team, owner.user, owner.email, 5)),
+        pytest.approx(_seeded(team, user.user, user.email, 2)),
+    ]
+
+
+def test_spend_on_a_shared_key_outside_the_team_is_never_shown_as_the_teams(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    team, _ = _team_with_rollup_rows(scenario, 0)
+    owner: Final = _member(scenario, team)
+    inside: Final = _member(scenario, team)
+    outside: Final = _member(scenario, team)
+    rows_of_key: Final = (
+        *_requests_of_teams(owner.stored_key, {team: 5}),
+        *_requests_of_users(owner.stored_key, {inside.user: 5, outside.user: 2}),
+    )
+    with daily_rows(rows_of_key):
+        rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
+        of_outside: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY, key=outside.key))
+    assert rows == [
+        pytest.approx(_seeded(team, inside.user, inside.email, 3)),
+        pytest.approx(_seeded(team, owner.user, owner.email, 2)),
+    ]
+    assert of_outside == []
+
+
+def test_a_key_used_in_a_team_the_caller_cannot_see_stays_with_its_owner(gateway: Gateway, scenario: Scenario) -> None:
+    visible, _ = _team_with_rollup_rows(scenario, 0)
+    hidden, _ = _team_with_rollup_rows(scenario, 0)
+    admin: Final = _member(scenario, visible, role="admin")
+    owner: Final = _member(scenario, visible)
+    user: Final = _member(scenario, visible)
+    rows_of_key: Final = (
+        *_requests_of_teams(owner.stored_key, {visible: 3, hidden: 1}),
+        *_requests_of_users(owner.stored_key, {user.user: 4}),
+    )
+    with daily_rows(rows_of_key):
+        rows: Final = _reported(_spend_by_user(gateway, (visible,), DAY, DAY, key=admin.key))
+        of_both: Final = _reported(_spend_by_user(gateway, (visible, hidden), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(visible, owner.user, owner.email, 3))]
+    assert of_both == [
+        pytest.approx(_seeded(visible, owner.user, owner.email, 3)),
+        pytest.approx(_seeded(hidden, owner.user, owner.email, 1)),
+    ]
+
+
+def test_a_key_moved_between_teams_is_split_in_a_range_with_only_one_of_them(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    before, _ = _team_with_rollup_rows(scenario, 0)
+    after, _ = _team_with_rollup_rows(scenario, 0)
+    owner: Final = _member(scenario, after)
+    user: Final = _member(scenario, after)
+    earlier: Final = tuple(
+        replace(row, date="2026-02-02")
+        for row in (
+            *_requests_of_teams(owner.stored_key, {before: 1}),
+            *_requests_of_users(owner.stored_key, {owner.user: 1}),
+        )
+    )
+    rows_of_key: Final = (
+        *earlier,
+        *_requests_of_teams(owner.stored_key, {after: 2}),
+        *_requests_of_users(owner.stored_key, {user.user: 2}),
+    )
+    with daily_rows(rows_of_key):
+        rows: Final = _reported(_spend_by_user(gateway, (after,), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(after, user.user, user.email, 2))]
+
+
+def test_the_empty_key_stays_unattributed_when_its_daily_user_spend_names_a_user(
+    gateway: Gateway, scenario: Scenario
+) -> None:
+    team, keyless = _team_with_rollup_rows(scenario, 1)
+    user: Final = scenario.user()
+    scenario.cleanups.callback(write_rows, DELETE_USER_ROLLUP_OF_USER, (user,))
+    insert_daily_rows((*keyless, *_requests_of_users("", {user: 1})))
+    rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
+    assert rows == [pytest.approx(_seeded(team, "", None, 1))]
