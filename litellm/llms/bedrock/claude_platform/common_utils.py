@@ -82,7 +82,7 @@ def conflicting_extra_body_settings(
 
     def dropped_top_level_params(override: frozenset[str] | None) -> frozenset[str]:
         unsupported: Final = CLAUDE_PLATFORM_ON_AWS_UNSUPPORTED_REQUEST_PARAMS if override is None else override
-        return unsupported & optional_params.keys()
+        return (unsupported & optional_params.keys()) - extra_body.keys()
 
     def conflicts(key: str, value: object) -> bool:
         if key in CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS:

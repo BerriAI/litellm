@@ -687,6 +687,25 @@ def test_chat_completion_claude_platform_drops_rejected_keys_nested_under_extra_
     assert requests[0]["headers"]["anthropic-workspace-id"] == "wrkspc_test"
 
 
+def test_chat_completion_claude_platform_accepts_nested_override_for_a_param_extra_body_sends_itself() -> None:
+    import litellm
+
+    requests: Final[list[dict[str, object]]] = []
+
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "hello"}],
+        max_tokens=10,
+        temperature=0.5,
+        workspace_id="wrkspc_test",
+        extra_body={"temperature": 0.5, "claude_platform_unsupported_params": ["temperature"]},
+        client=_sync_gateway_client(requests),
+        **API_KEY_KWARGS,
+    )
+
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "temperature": 0.5}
+
+
 @pytest.mark.parametrize(
     ("top_level", "nested"),
     [
