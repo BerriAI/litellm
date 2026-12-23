@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import uuid
+from collections.abc import Callable, Mapping
 from typing import Final, cast
 
 import pytest
@@ -32,6 +33,7 @@ from litellm.router_utils.prompt_caching_cache import PROMPT_CACHE_PIN_TTL_SECON
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import StandardLoggingPayload
 from litellm.utils import get_prompt_cache_min_tokens, is_prompt_caching_valid_prompt, token_counter
+from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE
 
 MODEL_GROUP_ALIAS = "my-claude-group"
 OPUS_4_6_MIN_TOKENS = 4096
@@ -153,6 +155,40 @@ def test_bedrock_application_profile_uses_its_base_model_for_one_hour_ttl() -> N
             {"model": None, "base_model": "bedrock/us.anthropic.claude-sonnet-5-5"},
         )
         is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("model_info", "map_rows", "honored"),
+    [
+        pytest.param({"supports_prompt_cache_ttl": True}, {}, True, id="deployment-declares-support"),
+        pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, True, id="deployment-prices-the-hour"),
+        pytest.param(
+            {"supports_prompt_cache_ttl": False},
+            {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
+            False,
+            id="deployment-declares-none-over-the-map-price",
+        ),
+        pytest.param(None, {}, False, id="neither"),
+    ],
+)
+def test_bedrock_one_hour_pin_follows_the_deployment_ttl_verdict(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_rows: Mapping[str, Mapping[str, object]],
+    honored: bool,
+) -> None:
+    map_bedrock_rows(map_rows)
+    standard_logging_object: Final = cast(
+        StandardLoggingPayload,
+        {"custom_llm_provider": "bedrock", "model": f"bedrock/converse/us.{BEDROCK_TTL_PROBE}"},
+    )
+
+    assert (
+        _honors_one_hour_cache_ttl(
+            standard_logging_object, {"model_info": None if model_info is None else dict(model_info)}
+        )
+        is honored
     )
 
 

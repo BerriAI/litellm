@@ -184,24 +184,26 @@ class AmazonAnthropicClaudeMessagesConfig(
         )
 
     def _remove_ttl_from_cache_control(
-        self, anthropic_messages_request: Mapping[str, object], model: str | None = None
+        self,
+        anthropic_messages_request: Mapping[str, object],
+        model: str | None = None,
+        model_info: Mapping[str, object] | None = None,
     ) -> None:
         """
         Remove unsupported fields from cache_control for Bedrock.
 
         Bedrock only supports `type` and `ttl` in cache_control. It does NOT support:
         - `scope` (e.g., "global") - always removed
-        - `ttl` - removed for older models; Claude 4.5+ supports "5m" and "1h"
+        - `ttl` - "5m" and "1h" kept where `supports_bedrock_prompt_cache_ttl` says the model takes them, else removed
 
         Processes `tools`, `system`, and `messages` content blocks.
 
         Args:
             anthropic_messages_request: The request dictionary to modify in-place
             model: The model name to check if it supports ttl
+            model_info: The deployment's model_info, whose verdict on ttl support wins over the cost map's
         """
-        supports_ttl = False
-        if model:
-            supports_ttl = self._supports_prompt_cache_ttl(model)
+        supports_ttl: Final = self._supports_prompt_cache_ttl(model, model_info) if model else False
 
         def _sanitize_cache_control(cache_control: object) -> None:
             if not isinstance(cache_control, dict):
@@ -415,9 +417,9 @@ class AmazonAnthropicClaudeMessagesConfig(
         ]
         return any(pattern in model_lower for pattern in opus_4_5_patterns)
 
-    def _supports_prompt_cache_ttl(self, model: str) -> bool:
+    def _supports_prompt_cache_ttl(self, model: str, model_info: Mapping[str, object] | None = None) -> bool:
         """Whether Bedrock accepts a ``ttl`` on prompt ``cache_control`` for ``model``."""
-        return supports_bedrock_prompt_cache_ttl(model)
+        return supports_bedrock_prompt_cache_ttl(model, model_info)
 
     def _supports_tool_search_on_bedrock(self, model: str) -> bool:
         """
@@ -791,7 +793,11 @@ class AmazonAnthropicClaudeMessagesConfig(
         )
 
         # 4. Remove `ttl` field from cache_control in messages (Bedrock doesn't support it for older models)
-        self._remove_ttl_from_cache_control(anthropic_messages_request=anthropic_messages_request, model=model)
+        self._remove_ttl_from_cache_control(
+            anthropic_messages_request=anthropic_messages_request,
+            model=model,
+            model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
+        )
 
         # 5. Route structured-output params (`output_format` /
         # `output_config.format`) to native enforcement or the inline-schema

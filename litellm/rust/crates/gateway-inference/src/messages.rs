@@ -14,7 +14,7 @@ use litellm_inference_messages::{
     messages_body, route::Messages,
 };
 use litellm_llms::anthropic::model_capabilities::{
-    messages_model_info, messages_route_capabilities,
+    declared_capability, messages_model_info, messages_route_capabilities,
 };
 use litellm_llms::prompt_cache::{CacheLimits, Policy};
 use litellm_llms::vertex_ai::common_utils::supported_regions;
@@ -294,13 +294,7 @@ fn shaping(
             &params.model,
             params.custom_llm_provider.as_deref(),
             base_model,
-            &|capability| {
-                deployment
-                    .model_info
-                    .raw
-                    .get(capability)
-                    .and_then(Value::as_bool)
-            },
+            &|capability| declared_capability(&deployment.model_info.raw, capability),
         ),
         cache_policy: Policy::from(&params.cache_control_injection_points),
         cache_limits: cost_map_model
@@ -667,6 +661,29 @@ mod tests {
             shaping(&deployment, &catalog(), &MessagesSettings::default()).capabilities;
 
         assert_eq!(capabilities.supports_reasoning, expected);
+    }
+
+    #[rstest]
+    #[case::hour_price(json!({"cache_creation_input_token_cost_above_1hr": 6e-06}), true)]
+    #[case::declared_on(json!({"supports_prompt_cache_ttl": true}), true)]
+    #[case::declared_off_over_the_hour_price(
+        json!({"supports_prompt_cache_ttl": false, "cache_creation_input_token_cost_above_1hr": 6e-06}),
+        false
+    )]
+    #[case::silent(json!({}), false)]
+    fn the_deployments_model_info_decides_bedrock_cache_ttls(
+        #[case] model_info: Value,
+        #[case] expected: bool,
+    ) {
+        let deployment = deployment(
+            json!({"model": "bedrock/invoke/us.anthropic.claude-ttl-probe-9"}),
+            model_info,
+        );
+
+        let capabilities =
+            shaping(&deployment, &catalog(), &MessagesSettings::default()).capabilities;
+
+        assert_eq!(capabilities.bedrock.supports_prompt_cache_ttl, expected);
     }
 
     #[test]

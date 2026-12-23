@@ -6956,7 +6956,7 @@ def add_cache_point_tool_block(
             cache_point_block: Final[CachePointBlock] = {"type": "default"}
             if isinstance(cache_control, dict) and "ttl" in cache_control:
                 ttl: Final = cache_control["ttl"]
-                if ttl in ["5m", "1h"] and bedrock_cache_point_ttl_supported(model, deployment_model):
+                if ttl in ["5m", "1h"] and bedrock_cache_point_ttl_supported(model, deployment_model, model_info):
                     cache_point_block["ttl"] = ttl
             return {"cachePoint": cache_point_block}
     return None

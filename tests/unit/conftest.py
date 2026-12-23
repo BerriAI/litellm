@@ -587,6 +587,22 @@ def declare_mid_conversation_system(monkeypatch: pytest.MonkeyPatch) -> Callable
     return declare
 
 
+BEDROCK_TTL_PROBE: Final = "anthropic.claude-ttl-probe-9"
+ONE_HOUR_CACHE_WRITE_PRICE: Final = MappingProxyType({"cache_creation_input_token_cost_above_1hr": 6e-06})
+
+
+@pytest.fixture
+def map_bedrock_rows(monkeypatch: pytest.MonkeyPatch) -> Callable[[Mapping[str, Mapping[str, object]]], None]:
+    def write(rows: Mapping[str, Mapping[str, object]]) -> None:
+        for model_cost_key, fields in rows.items():
+            monkeypatch.setitem(
+                litellm.model_cost, model_cost_key, {"litellm_provider": "bedrock", "mode": "chat", **fields}
+            )
+        litellm.get_model_info.cache_clear()
+
+    return write
+
+
 NativeStructuredOutputKey: TypeAlias = Literal["legacy", "bedrock", "default"] | None
 
 

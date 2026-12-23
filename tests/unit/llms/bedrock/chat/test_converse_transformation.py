@@ -45,7 +45,13 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponseStream
-from tests.unit.conftest import NativeStructuredOutputKey, remove_cost_map_field, write_cost_map_field
+from tests.unit.conftest import (
+    BEDROCK_TTL_PROBE,
+    ONE_HOUR_CACHE_WRITE_PRICE,
+    NativeStructuredOutputKey,
+    remove_cost_map_field,
+    write_cost_map_field,
+)
 
 
 @pytest.mark.parametrize(
@@ -9471,6 +9477,86 @@ def test_cache_control_injection_tool_config_honors_ttl_for_regional_model_lacki
             os.environ.pop("LITELLM_LOCAL_MODEL_COST_MAP", None)
         else:
             monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", old_env)
+
+
+_FIVE_MINUTES: Final = {"type": "ephemeral", "ttl": "5m"}
+_KEPT_CACHE_POINTS: Final = (
+    {"type": "default", "ttl": "1h"},
+    {"type": "default", "ttl": "5m"},
+    {"type": "default", "ttl": "1h"},
+)
+_UNTIMED_CACHE_POINTS: Final = ({"type": "default"},) * 3
+_CACHED_HOUR_PRICED_ROW: Final = {**ONE_HOUR_CACHE_WRITE_PRICE, "supports_prompt_caching": True}
+_TTL_SUPPORT_CASES: Final = (
+    pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, True, id="deployment-prices-the-hour"),
+    pytest.param({"supports_prompt_cache_ttl": True}, {}, True, id="deployment-declares-support"),
+    pytest.param(
+        {"supports_prompt_cache_ttl": False},
+        {BEDROCK_TTL_PROBE: _CACHED_HOUR_PRICED_ROW},
+        False,
+        id="deployment-declares-none-over-the-map-price",
+    ),
+    pytest.param(None, {BEDROCK_TTL_PROBE: _CACHED_HOUR_PRICED_ROW}, True, id="map-prices-the-hour"),
+    pytest.param(None, {}, False, id="neither"),
+)
+_LOOKUP_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}},
+}
+
+
+@pytest.mark.parametrize(("model_info", "map_rows", "supported"), _TTL_SUPPORT_CASES)
+def test_converse_cache_points_keep_ttls_where_the_deployment_or_the_map_supports_them(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_rows: Mapping[str, Mapping[str, object]],
+    supported: bool,
+) -> None:
+    map_bedrock_rows(map_rows)
+
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=f"us.{BEDROCK_TTL_PROBE}",
+        messages=[
+            {
+                "role": "system",
+                "content": [{"type": "text", "text": "sys", "cache_control": dict(_CACHED_FOR_AN_HOUR)}],
+            },
+            {"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": dict(_FIVE_MINUTES)}]},
+        ],
+        optional_params={"tools": [{**_LOOKUP_TOOL, "cache_control": dict(_CACHED_FOR_AN_HOUR)}]},
+        litellm_params={} if model_info is None else {"model_info": dict(model_info)},
+    )
+
+    sent: Final = (
+        *_cache_points(request["system"]),
+        *_cache_points(request["messages"]),
+        *_cache_points(request["toolConfig"]["tools"]),
+    )
+    assert sent == (_KEPT_CACHE_POINTS if supported else _UNTIMED_CACHE_POINTS)
+
+
+@pytest.mark.parametrize(("model_info", "map_rows", "supported"), _TTL_SUPPORT_CASES)
+def test_cache_control_injection_tool_config_keeps_its_ttl_where_the_deployment_or_the_map_supports_it(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_rows: Mapping[str, Mapping[str, object]],
+    supported: bool,
+) -> None:
+    map_bedrock_rows(map_rows)
+
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=f"us.{BEDROCK_TTL_PROBE}",
+        messages=[{"role": "user", "content": "What is the weather?"}],
+        optional_params={
+            "tools": [dict(_LOOKUP_TOOL)],
+            "cache_control_injection_points": [{"location": "tool_config", "control": dict(_CACHED_FOR_AN_HOUR)}],
+        },
+        litellm_params={} if model_info is None else {"model_info": dict(model_info)},
+    )
+
+    assert request["toolConfig"]["tools"][-1] == {
+        "cachePoint": {"type": "default", "ttl": "1h"} if supported else {"type": "default"}
+    }
 
 
 def test_cache_control_injection_tool_config_drops_ttl_for_unsupported_model():

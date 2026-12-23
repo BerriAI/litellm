@@ -148,6 +148,81 @@ async def test_bedrock_invoke_drops_a_thread_under_drop_params_as_python_does(se
     assert_served_natively(server)
 
 
+_TTL_PROBE: Final = "anthropic.claude-ttl-probe-9"
+_HOUR: Final = {"type": "ephemeral", "ttl": "1h"}
+_FIVE_MINUTES: Final = {"type": "ephemeral", "ttl": "5m"}
+_UNTIMED: Final = {"type": "ephemeral"}
+_HOUR_PRICE: Final = {"cache_creation_input_token_cost_above_1hr": 6e-06}
+
+
+@pytest.fixture
+def hour_priced_ttl_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(litellm.model_cost, _TTL_PROBE, {"litellm_provider": "bedrock", "mode": "chat", **_HOUR_PRICE})
+    model_cost_table.changed_in_place()
+
+
+def _sent_cache_controls(body: object) -> tuple[object, ...]:
+    sent: Final = _OBJECT.validate_python(body)
+    blocks: Final = (
+        *_BLOCKS.validate_python(sent["tools"]),
+        *_BLOCKS.validate_python(sent["system"]),
+        *_BLOCKS.validate_python(_OBJECT.validate_python(_BLOCKS.validate_python(sent["messages"])[0])["content"]),
+    )
+    return tuple(_OBJECT.validate_python(block).get("cache_control") for block in blocks)
+
+
+_BLOCKS: Final = TypeAdapter(tuple[object, ...])
+_KEPT_TTLS: Final = (_HOUR, _HOUR, _FIVE_MINUTES, _UNTIMED, _UNTIMED)
+_STRIPPED_TTLS: Final = (_UNTIMED,) * 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model_info", "map_prices_the_hour", "sent"),
+    (
+        pytest.param(_HOUR_PRICE, False, _KEPT_TTLS, id="deployment-prices-the-hour"),
+        pytest.param({"supports_prompt_cache_ttl": True}, False, _KEPT_TTLS, id="deployment-declares-support"),
+        pytest.param(
+            {"supports_prompt_cache_ttl": False, **_HOUR_PRICE}, True, _STRIPPED_TTLS, id="deployment-declares-none"
+        ),
+        pytest.param(None, True, _KEPT_TTLS, id="map-prices-the-hour"),
+        pytest.param(None, False, _STRIPPED_TTLS, id="neither"),
+    ),
+)
+async def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_supports_them(
+    server: RecordingServer,
+    request: pytest.FixtureRequest,
+    model_info: Mapping[str, object] | None,
+    map_prices_the_hour: bool,
+    sent: tuple[object, ...],
+) -> None:
+    if map_prices_the_hour:
+        request.getfixturevalue("hour_priced_ttl_probe")
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+
+    await _rust(
+        server,
+        model=f"bedrock/invoke/us.{_TTL_PROBE}",
+        model_info=None if model_info is None else dict(model_info),
+        tools=[{"name": "lookup", "input_schema": {"type": "object"}, "cache_control": {**_HOUR, "scope": "global"}}],
+        system=[{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}],
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hello", "cache_control": dict(_FIVE_MINUTES)},
+                    {"type": "text", "text": "again", "cache_control": dict(_UNTIMED)},
+                    {"type": "text", "text": "later", "cache_control": {"type": "ephemeral", "ttl": "2h"}},
+                ],
+            }
+        ],
+    )
+
+    [rust_sent] = server.requests
+    assert _sent_cache_controls(rust_sent.body) == sent
+    assert_served_natively(server)
+
+
 class _GuardrailBilling(CustomLogger):
     def __init__(self) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]  # CustomLogger's untyped init

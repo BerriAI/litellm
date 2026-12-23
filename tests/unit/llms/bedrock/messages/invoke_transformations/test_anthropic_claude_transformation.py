@@ -1,7 +1,7 @@
 import copy
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Final
@@ -34,7 +34,7 @@ from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_trans
     AmazonAnthropicClaudeMessagesConfig,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
-from tests.unit.conftest import write_cost_map_field
+from tests.unit.conftest import BEDROCK_TTL_PROBE, ONE_HOUR_CACHE_WRITE_PRICE, write_cost_map_field
 
 REASONING_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
@@ -518,6 +518,65 @@ def test_remove_ttl_from_cache_control_preserves_tools_ttl_for_claude_4_5(local_
     # Both tools and system should preserve ttl for Claude 4.5
     assert request["tools"][0]["cache_control"]["ttl"] == "1h"
     assert request["system"][0]["cache_control"]["ttl"] == "1h"
+
+
+_HOUR: Final = {"type": "ephemeral", "ttl": "1h"}
+_FIVE_MINUTES: Final = {"type": "ephemeral", "ttl": "5m"}
+_UNTIMED: Final = {"type": "ephemeral"}
+_KEPT_TTLS: Final = (_HOUR, _HOUR, _FIVE_MINUTES, _UNTIMED, _UNTIMED)
+_STRIPPED_TTLS: Final = (_UNTIMED,) * 5
+
+
+@pytest.mark.parametrize(
+    ("model_info", "map_rows", "sent"),
+    [
+        pytest.param(dict(ONE_HOUR_CACHE_WRITE_PRICE), {}, _KEPT_TTLS, id="deployment-prices-the-hour"),
+        pytest.param({"supports_prompt_cache_ttl": True}, {}, _KEPT_TTLS, id="deployment-declares-support"),
+        pytest.param(
+            {"supports_prompt_cache_ttl": False, **ONE_HOUR_CACHE_WRITE_PRICE},
+            {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE},
+            _STRIPPED_TTLS,
+            id="deployment-declares-none-over-the-map-price",
+        ),
+        pytest.param(None, {BEDROCK_TTL_PROBE: ONE_HOUR_CACHE_WRITE_PRICE}, _KEPT_TTLS, id="map-prices-the-hour"),
+        pytest.param(None, {}, _STRIPPED_TTLS, id="neither"),
+    ],
+)
+def test_bedrock_invoke_keeps_cache_ttls_where_the_deployment_or_the_map_supports_them(
+    map_bedrock_rows: Callable[[Mapping[str, Mapping[str, object]]], None],
+    model_info: Mapping[str, object] | None,
+    map_rows: Mapping[str, Mapping[str, object]],
+    sent: tuple[object, ...],
+) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    map_bedrock_rows(map_rows)
+
+    body: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=f"us.{BEDROCK_TTL_PROBE}",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hello", "cache_control": dict(_FIVE_MINUTES)},
+                    {"type": "text", "text": "again", "cache_control": dict(_UNTIMED)},
+                    {"type": "text", "text": "later", "cache_control": {"type": "ephemeral", "ttl": "2h"}},
+                ],
+            }
+        ],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 64,
+            "system": [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}],
+            "tools": [
+                {"name": "lookup", "input_schema": {"type": "object"}, "cache_control": {**_HOUR, "scope": "global"}}
+            ],
+        },
+        litellm_params=GenericLiteLLMParams(model_info=None if model_info is None else dict(model_info)),
+        headers={},
+    )
+
+    blocks: Final = (*body["tools"], *body["system"], *body["messages"][0]["content"])
+    assert tuple(block.get("cache_control") for block in blocks) == sent
 
 
 def test_remove_scope_from_cache_control():

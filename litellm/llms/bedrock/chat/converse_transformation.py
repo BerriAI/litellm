@@ -2330,7 +2330,7 @@ class AmazonConverseConfig(BaseConfig):
         if cache_control is None or not bedrock_model_accepts_cache_points(model, deployment_model, model_info):
             return None
 
-        cache_point: Final = self._build_cache_point_block(cache_control, model, deployment_model)
+        cache_point: Final = self._build_cache_point_block(cache_control, model, deployment_model, model_info)
 
         if block_type == "system":
             return SystemContentBlock(cachePoint=cache_point)
@@ -2339,18 +2339,21 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _build_cache_point_block(
-        control: Mapping[str, object] | None, model: str | None = None, deployment_model: str | None = None
+        control: Mapping[str, object] | None,
+        model: str | None = None,
+        deployment_model: str | None = None,
+        model_info: Mapping[str, object] | None = None,
     ) -> CachePointBlock:
         """Build a Bedrock ``cachePoint`` block from an OpenAI-style ``cache_control``/``control`` dict.
 
         ``type`` is always ``"default"`` (the only value Bedrock's Converse API
-        accepts). ``ttl`` is only honored for models that support extended TTL
-        caching (Claude 4.5 family on Bedrock).
+        accepts). ``ttl`` is only honored where ``bedrock_cache_point_ttl_supported``
+        says the deployment or its model takes it.
         """
         cache_point: Final = CachePointBlock(type="default")
         if isinstance(control, dict) and "ttl" in control:
             ttl: Final = control["ttl"]
-            if ttl in ("5m", "1h") and bedrock_cache_point_ttl_supported(model, deployment_model):
+            if ttl in ("5m", "1h") and bedrock_cache_point_ttl_supported(model, deployment_model, model_info):
                 cache_point["ttl"] = ttl
         return cache_point
 
@@ -3153,7 +3156,9 @@ class AmazonConverseConfig(BaseConfig):
         ):
             for point in cache_injection_points:
                 if point.get("location") == "tool_config":
-                    cache_point = self._build_cache_point_block(point.get("control"), model, deployment_model)
+                    cache_point = self._build_cache_point_block(
+                        point.get("control"), model, deployment_model, model_info
+                    )
                     bedrock_tools.append(ToolBlock(cachePoint=cache_point))
                     # Spend attribution credits the gateway only for breakpoints it placed, and
                     # this is the one place a tool_config point becomes one. The hook that reads
