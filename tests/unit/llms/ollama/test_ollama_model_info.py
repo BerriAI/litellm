@@ -1412,3 +1412,20 @@ def test_runtime_model_info_reads_support_from_api_show_capabilities(
     info: Final = OllamaModelInfo().get_runtime_model_info("capability-probe", api_base="http://ollama-call.test:11434")
 
     assert {key: info.get(key) for key in expected_support} == expected_support
+
+
+def test_deployment_registered_without_cost_map_data_still_reads_api_show(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+    monkeypatch.setitem(litellm.model_cost, "ollama_chat/registered-probe", {})
+    respx_mock.post("http://ollama-call.test:11434/api/show").respond(
+        200, json={"capabilities": ["completion", "tools"], "model_info": {}}
+    )
+
+    info: Final = OllamaModelInfo().get_model_info(
+        "ollama_chat/registered-probe", api_base="http://ollama-call.test:11434"
+    )
+
+    assert info is not None and info.get("supports_function_calling") is True
