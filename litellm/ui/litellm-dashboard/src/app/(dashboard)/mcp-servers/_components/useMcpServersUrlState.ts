@@ -31,8 +31,9 @@ export interface McpPageAccess {
 }
 
 export interface McpServerAccess {
-  isProxyAdmin: boolean;
+  canViewSettings: boolean;
   canViewUserCredentials: boolean;
+  canViewTools?: boolean;
 }
 
 const PAGE_TAB_GATES: Record<McpPageTab, (access: McpPageAccess) => boolean> = {
@@ -48,8 +49,8 @@ const PAGE_TAB_GATES: Record<McpPageTab, (access: McpPageAccess) => boolean> = {
 
 const SERVER_TAB_GATES: Record<McpServerTab, (access: McpServerAccess) => boolean> = {
   overview: () => true,
-  tools: () => true,
-  settings: ({ isProxyAdmin }) => isProxyAdmin,
+  tools: ({ canViewTools }) => canViewTools !== false,
+  settings: ({ canViewSettings }) => canViewSettings,
   "user-credentials": ({ canViewUserCredentials }) => canViewUserCredentials,
 };
 

@@ -85,9 +85,9 @@ def test_metrics_app_aggregates_multiproc_dir_and_reports_pid(tmp_path: Path, mo
     other_dir: Final = tmp_path / "other"
     other_dir.mkdir()
 
-    client: Final = TestClient(build_metrics_app(str(tmp_path)))
+    client: Final = TestClient(build_metrics_app(str(tmp_path)), follow_redirects=False)
     metrics: Final = client.get("/metrics")
-    assert metrics.status_code == 200
+    assert metrics.status_code == 200, f"/metrics answered {metrics.status_code} {dict(metrics.headers)}"
     assert metrics.headers[PID_HEADER] == str(os.getpid())
     assert 'litellm_requests_metric_total{model="gpt-5"} 5.0' in metrics.text
 

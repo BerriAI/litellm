@@ -182,6 +182,7 @@ class RustCallContext:
         data_residency: str | None,
         vertex_location: str | None,
         at: datetime,
+        completion_window: str | None = None,
     ) -> RustCallContext: ...
 
 @final
@@ -506,6 +507,18 @@ class ActiveTeams:
     ) -> Future[list[ActiveMember]]: ...
     def touch_local(self, model: str, member: str, priority_class: str, window_seconds: int) -> list[ActiveMember]: ...
     def flush_local(self) -> None: ...
+
+@final
+class TransactionBuffer:
+    def __new__(cls, client: RedisClient | None) -> TransactionBuffer: ...
+    def push(self, queue: str, values: Sequence[str]) -> Future[int]: ...
+    def push_trimmed(self, queue: str, values: Sequence[str], max_len: int, ttl: int = 0) -> Future[int]: ...
+    def push_all(
+        self, entries: Sequence[tuple[str, Sequence[str]]], max_len: int = 0, ttl: int = 0
+    ) -> Future[list[int]]: ...
+    def lengths(self, queues: Sequence[str]) -> Future[list[int]]: ...
+    def pop(self, queue: str, count: int) -> Future[list[str]]: ...
+    def pop_all(self, takes: Sequence[tuple[str, int]]) -> Future[list[list[str]]]: ...
 
 @final
 class SensitiveRoutePins:
@@ -1285,18 +1298,25 @@ class RustDenial:
 
     @final
     class ModelAccess(RustDenial):
-        __match_args__: tuple[Literal["status"], Literal["detail"], Literal["internal_message"]] = (
+        __match_args__: tuple[
+            Literal["status"], Literal["detail"], Literal["internal_message"], Literal["error_type"]
+        ] = (
             "status",
             "detail",
             "internal_message",
+            "error_type",
         )
-        def __new__(cls, status: int, detail: str, internal_message: str) -> RustDenial.ModelAccess: ...
+        def __new__(
+            cls, status: int, detail: str, internal_message: str, error_type: str
+        ) -> RustDenial.ModelAccess: ...
         @property
         def status(self) -> int: ...
         @property
         def detail(self) -> str: ...
         @property
         def internal_message(self) -> str: ...
+        @property
+        def error_type(self) -> str: ...
 
     @final
     class Plain(RustDenial):
@@ -2265,6 +2285,9 @@ class Budgets:
     ) -> Execution: ...
 
 def billable_service_tier(requested: str | None, served: str | None) -> str | None: ...
+def cost_per_second(
+    model: str, custom_llm_provider: str | None, duration: float = 0.0, row: Mapping[str, object] | None = None
+) -> tuple[float, float]: ...
 def budget_check_decision(check: BudgetCheck) -> JsonValue: ...
 
 @final
@@ -2401,6 +2424,7 @@ class RustUserRepository:
         email_verified: bool | None = None,
         links_any_user: bool,
         use_writer: bool = False,
+        read_only: bool = False,
     ) -> Future[str | None]: ...
     def email_belongs_to_another_user(self, user_email: str, user_id: str) -> Future[bool]: ...
     def backfill_email(self, user_id: str, user_email: str, *, links_any_user: bool) -> Future[str | None]: ...
@@ -2795,6 +2819,7 @@ class HuggingFaceEncoding:
 
 def gil_stats() -> dict[str, int]: ...
 def rust_log_lines_delivered() -> Future[None]: ...
+def fips_build() -> bool: ...
 def process_state_started() -> bool: ...
 def reserve_process_for_forking() -> None: ...
 
@@ -2912,6 +2937,7 @@ __all__ = [
     "TokenCounter",
     "TokenRedactor",
     "Tokenizer",
+    "TransactionBuffer",
     "WindowCount",
     "acompletion",
     "aembedding",
@@ -2938,8 +2964,10 @@ __all__ = [
     "claude_code_picker_accepts",
     "claude_code_read_back",
     "completion",
+    "cost_per_second",
     "drain_post_call_redis_batches",
     "embedding",
+    "fips_build",
     "gil_stats",
     "jwt_claims",
     "jwt_is_allowed_domain",
@@ -3091,6 +3119,10 @@ class _AttemptStep(_Step):
     max_retries: int
     model_group_size: int
     shape: AttemptShape
+    refused_ids: list[str]
+    provider_refused_window: bool
+    # The targets the fallback chain tried on the way here, this attempt's own included.
+    attempted_targets: list[str | dict[str, JsonValue]]
 
 class _SleepStep(_Step):
     kind: Literal["sleep"]
@@ -3533,8 +3565,8 @@ class RouterCoreHandle:
     def routing_context(self, model: str, routing_strategy: str | None = None) -> SelectorKey: ...
     def retire(self) -> None: ...
     # A stream that failed before content: what may still take over it, and the retry budget for
-    # a failure of `kind`: {"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback": bool,
-    # "retry_budget": int | None, "policy_applies": bool}.
+    # a failure of `kind`: {"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback",
+    # "context_window_takeover": bool, "retry_budget": int | None, "policy_applies": bool}.
     def stream_policy(
         self, request: _Document, origin: _Document, kind: str | None = None
     ) -> dict[str, bool | int | None]: ...
@@ -3655,6 +3687,8 @@ class ParallelRequestLimiter:
         min_configured_tpm_limit: int | None,
         configured_output_tokens: int | None,
     ) -> int | None: ...
+    def lend_parallel_slot(self, state: ParallelRequestLimiterState) -> bool: ...
+    def return_borrowed_slot(self, state: ParallelRequestLimiterState) -> Future[None]: ...
     def take_parallel_slot(
         self, state: ParallelRequestLimiterState
     ) -> Future[tuple[str, list[tuple[str, str]]] | None]: ...

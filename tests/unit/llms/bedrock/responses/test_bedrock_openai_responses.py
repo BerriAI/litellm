@@ -281,9 +281,10 @@ class TestProviderResolution:
 
 
 class TestUnsupportedToolDrop:
-    """Codex sends a web_search tool on every turn; bedrock-runtime 400s the whole request over it."""
+    """bedrock-runtime accepts hosted web_search; other unsupported built-ins like file_search are dropped."""
 
     _WEB_SEARCH_TOOL = {"type": "web_search", "external_web_access": False}
+    _FILE_SEARCH_TOOL = {"type": "file_search", "vector_store_ids": ["vs_1"]}
     _SHELL_TOOL = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
     _NAMESPACE_TOOL = {
         "type": "namespace",
@@ -302,21 +303,44 @@ class TestUnsupportedToolDrop:
         )
         return body.get("tools")
 
-    def test_codex_default_tools_reach_the_endpoint_without_web_search(self, caplog):
+    def test_codex_default_tools_reach_the_endpoint_with_web_search(self, caplog):
         with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-            outbound = self._outbound_tools([self._SHELL_TOOL, self._WEB_SEARCH_TOOL, self._NAMESPACE_TOOL])
-        assert outbound == [self._SHELL_TOOL, self._NAMESPACE_TOOL]
+            outbound = self._outbound_tools(
+                [self._SHELL_TOOL, self._WEB_SEARCH_TOOL, self._NAMESPACE_TOOL, self._FILE_SEARCH_TOOL]
+            )
+        assert outbound == [self._SHELL_TOOL, self._WEB_SEARCH_TOOL, self._NAMESPACE_TOOL]
         dropped = [r.getMessage() for r in caplog.records if "dropping unsupported tool type" in r.getMessage()]
-        assert len(dropped) == 1 and "web_search" in dropped[0]
+        assert len(dropped) == 1
+        assert "dropping unsupported tool type(s) ['file_search']" in dropped[0]
+
+    def test_web_search_survives_with_its_options(self, caplog):
+        tool = {"type": "web_search", "external_web_access": False, "search_context_size": "low"}
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            outbound = self._outbound_tools([tool])
+        assert outbound == [tool]
+        assert not [r for r in caplog.records if "dropping unsupported tool type" in r.getMessage()]
 
     def test_only_unsupported_tools_means_no_tools_key(self):
-        assert self._outbound_tools([self._WEB_SEARCH_TOOL, {"type": "web_search_preview"}]) is None
+        assert self._outbound_tools([self._FILE_SEARCH_TOOL, {"type": "web_search_preview"}]) is None
 
     def test_supported_tools_are_not_logged_as_dropped(self, caplog):
         with caplog.at_level(logging.WARNING, logger="LiteLLM"):
             outbound = self._outbound_tools([self._SHELL_TOOL, {"type": "custom", "name": "exec"}])
         assert outbound == [self._SHELL_TOOL, {"type": "custom", "name": "exec"}]
         assert not [r for r in caplog.records if "dropping unsupported tool type" in r.getMessage()]
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "bedrock/us.openai.gpt-5.6-sol",
+            "bedrock/global.openai.gpt-5.6-sol",
+            "bedrock/us.openai.gpt-5.6-terra",
+            "bedrock/global.openai.gpt-5.6-terra",
+            "bedrock/us-gov.openai.gpt-5.6-terra",
+        ],
+    )
+    def test_cost_map_advertises_web_search_support(self, model: str, local_model_cost_map: None):
+        assert litellm.supports_web_search(model=model) is True
 
 
 class TestFileSearchEmulation:
@@ -822,3 +846,169 @@ def test_dropped_choice_leaves_schema_tool_selection_intact(bedrock_responses_ro
         )
     omitted, explicitly_dropped = (json.loads(call.request.content) for call in bedrock_responses_route.calls)
     assert explicitly_dropped["tool_choice"] == omitted["tool_choice"]
+
+
+def _pinned_responses_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "pinned",
+                "litellm_params": {
+                    "model": "bedrock/us.moonshotai.kimi-k3.1",
+                    "aws_region_name": "us-east-1",
+                    "api_key": "synthetic-bedrock-token",
+                },
+                "model_info": {"mode": "responses", "supported_endpoints": ["/v1/responses"]},
+            }
+        ],
+        num_retries=0,
+    )
+
+
+@pytest.mark.parametrize("token_limit_param", ["max_tokens", "max_completion_tokens"])
+def test_chat_sampling_params_reach_a_pinned_responses_deployment_of_a_converse_model(
+    bedrock_responses_route: respx.Route, token_limit_param: str
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        tools=[{"type": "function", "function": {"name": "lookup_color", "parameters": {"type": "object"}}}],
+        top_p=0.95,
+        service_tier="flex",
+        parallel_tool_calls=False,
+        **{token_limit_param: 64},
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    sent: Final = {
+        key: request.get(key) for key in ("max_output_tokens", "top_p", "service_tier", "parallel_tool_calls")
+    }
+    assert sent == {"max_output_tokens": 64, "top_p": 0.95, "service_tier": "flex", "parallel_tool_calls": False}
+
+
+def test_chat_param_named_in_additional_drop_params_stays_off_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        top_p=0.5,
+        additional_drop_params=["top_p"],
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert (request.get("max_output_tokens"), "top_p" in request) == (64, False)
+
+
+def test_dropped_token_limit_does_not_override_the_kept_one_on_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        max_completion_tokens=4096,
+        additional_drop_params=["max_completion_tokens"],
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request.get("max_output_tokens") == 64
+
+
+def test_service_tier_bedrock_does_not_serve_stays_dropped_on_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        service_tier="not-a-bedrock-tier",
+        drop_params=True,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert (request.get("max_output_tokens"), "service_tier" in request) == (64, False)
+
+
+@pytest.mark.parametrize(("requested_tier", "bedrock_tier"), [("standard", "default"), ("FLEX", "flex")])
+def test_service_tier_reaches_a_pinned_responses_deployment_under_its_bedrock_name(
+    bedrock_responses_route: respx.Route, requested_tier: str, bedrock_tier: str
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        service_tier=requested_tier,
+    )
+    request: Final = json.loads(bedrock_responses_route.calls.last.request.content)
+    assert request.get("service_tier") == bedrock_tier
+
+
+def test_top_p_kimi_k3_rejects_fails_a_pinned_responses_call_before_any_request(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="top_p"):
+        _pinned_responses_router().completion(
+            model="pinned",
+            messages=[{"role": "user", "content": "Look up blue."}],
+            max_tokens=64,
+            top_p=0.5,
+        )
+    assert bedrock_responses_route.call_count == 0
+
+
+def test_drop_params_keeps_top_p_kimi_k3_rejects_off_a_pinned_responses_deployment(
+    bedrock_responses_route: respx.Route,
+) -> None:
+    _pinned_responses_router().completion(
+        model="pinned",
+        messages=[{"role": "user", "content": "Look up blue."}],
+        max_tokens=64,
+        top_p=0.5,
+        drop_params=True,
+    )
+    requests: Final = [json.loads(call.request.content) for call in bedrock_responses_route.calls]
+    assert [(request.get("max_output_tokens"), "top_p" in request) for request in requests] == [(64, False)]
+
+
+@pytest.mark.parametrize("drop_params", [True, False])
+@pytest.mark.parametrize("prefix, model_info", [("bedrock/responses/", None), ("bedrock/", {"mode": "responses"})])
+@pytest.mark.parametrize(
+    "model, inference_config",
+    [
+        ("us.moonshotai.kimi-k3.1", {"maxTokens": 64}),
+        ("us-gov-west-1/moonshotai.kimi-k3", {"maxTokens": 64}),
+        ("us.amazon.nova-lite-v1:0", {"maxTokens": 64, "topP": 0.95}),
+    ],
+)
+def test_responses_call_that_ends_on_converse_sends_only_the_sampling_params_the_model_takes(
+    respx_mock: respx.MockRouter,
+    model: str,
+    inference_config: dict[str, float],
+    prefix: str,
+    model_info: dict[str, str] | None,
+    drop_params: bool,
+) -> None:
+    converse: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-(east|gov-west)-1\.amazonaws\.com/.*/converse"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hi"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+    )
+    litellm.completion(
+        model=f"{prefix}{model}",
+        model_info=model_info,
+        aws_region_name="us-east-1",
+        api_key="synthetic-bedrock-token",
+        messages=[{"role": "user", "content": "Say hi."}],
+        max_tokens=64,
+        top_p=0.95,
+        drop_params=drop_params,
+    )
+    assert json.loads(converse.calls.last.request.content)["inferenceConfig"] == inference_config
+
+
+def test_top_p_reaches_a_bedrock_responses_model_other_than_kimi_k3() -> None:
+    mapped: Final = BedrockOpenAIResponsesConfig().map_openai_params(
+        response_api_optional_params={"top_p": 0.5}, model="us.deepseek.v3.2", drop_params=False
+    )
+    assert mapped == {"top_p": 0.5}

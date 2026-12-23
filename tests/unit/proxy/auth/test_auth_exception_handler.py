@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import sys
 from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -39,7 +40,11 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_exception_handler import UserAPIKeyAuthExceptionHandler, _as_proxy_exception
+from litellm.proxy.auth.auth_exception_handler import (
+    DB_UNAVAILABLE_FALLBACK_USER_ID,
+    UserAPIKeyAuthExceptionHandler,
+    _as_proxy_exception,
+)
 from litellm.proxy.auth.auth_utils import is_invalid_virtual_key_error
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
@@ -420,6 +425,59 @@ async def test_handle_authentication_error_genuine_auth_failure_stays_401(auth_e
             )
 
     assert int(exc_info.value.code) == status.HTTP_401_UNAUTHORIZED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_requests_on_db_unavailable", [True, False])
+@pytest.mark.parametrize(
+    "auth_error",
+    [
+        ProxyException(
+            message="Authentication Error, No api key passed in.",
+            type=ProxyErrorTypes.auth_error,
+            param=None,
+            code=status.HTTP_401_UNAUTHORIZED,
+        ),
+        Exception("No api key passed in."),
+    ],
+)
+async def test_auth_failure_stays_401_when_prisma_is_not_installed(
+    auth_error: Exception, allow_requests_on_db_unavailable: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    with (
+        patch(
+            "litellm.proxy.proxy_server.proxy_logging_obj.post_call_failure_hook",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch("litellm.proxy.auth.auth_exception_handler.seed_request_identity"),
+        patch(
+            "litellm.proxy.proxy_server.general_settings",
+            {"allow_requests_on_db_unavailable": allow_requests_on_db_unavailable},
+        ),
+        pytest.raises(ProxyException) as exc_info,
+    ):
+        await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            auth_error, MagicMock(), {}, "/v1/models", None, ""
+        )
+
+    assert int(exc_info.value.code) == status.HTTP_401_UNAUTHORIZED, exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_database_outage_still_gets_fallback_identity_when_prisma_is_not_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    with patch("litellm.proxy.proxy_server.general_settings", {"allow_requests_on_db_unavailable": True}):
+        identity: Final = await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            httpx.ConnectError("connection refused"), MagicMock(), {}, "/v1/models", None, ""
+        )
+
+    assert identity.user_id == DB_UNAVAILABLE_FALLBACK_USER_ID
 
 
 @pytest.mark.asyncio
@@ -1512,6 +1570,7 @@ def _denied_jwt_exception() -> ModelAccessDeniedHTTPException:
         "Allowed models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=_DENIED_CLIENT_MESSAGE,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
 
 
@@ -1551,18 +1610,19 @@ async def test_handle_authentication_error_keeps_internal_message_on_model_acces
     assert [r for r in caplog.records if r.levelname == "WARNING" and "internal-models" in r.getMessage()] == []
 
 
-def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape():
+def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape_and_types_it_as_a_model_denial():
     detail = {"error": _DENIED_CLIENT_MESSAGE}
     denial = ModelAccessDeniedHTTPException(
         internal_message="model=gpt-5.6 not allowed. Allowed_models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=detail,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
     plain = _as_proxy_exception(HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail))
 
     converted = _as_proxy_exception(denial)
 
-    assert converted.to_dict() == plain.to_dict()
+    assert converted.to_dict() == {**plain.to_dict(), "type": ProxyErrorTypes.key_model_access_denied}
     assert converted.internal_message == denial.internal_message
 
 

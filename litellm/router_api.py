@@ -37,12 +37,13 @@ import hashlib
 import inspect
 import json
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, overload
 
+from litellm.litellm_core_utils.attribute_shapes import require_attributes
 from litellm.router_config import detached
 from litellm.router_utils.endpoint_eligibility import deployment_allows_native_endpoint
 
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
 
     from litellm.caching.caching import DualCache, RedisCache
     from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.litellm_core_utils.model_cost_table import ModelCostVersion
     from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
     from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -180,6 +182,7 @@ GroupField: TypeAlias = Literal[
     "pinned_reasoning_efforts",
     "max_input_tokens",
     "deployment_model_info",
+    "supported_endpoints",
     "token_limits",
     "listing_info",
 ]
@@ -382,6 +385,9 @@ class _RegistryHost(Protocol):
     def _registry_version(self) -> int: ...
 
     @property
+    def _deployment_prices_version(self) -> "ModelCostVersion": ...
+
+    @property
     def _core_model_list(self) -> "HostedModelList": ...
 
     @property
@@ -560,6 +566,10 @@ class _RegistryHost(Protocol):
         self, model_name: str, team_id: str | None = None
     ) -> "tuple[ModelMapInfo | None, ...]": ...
 
+    def _core_get_routable_supported_endpoints(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[tuple[str, ...] | None, ...]: ...
+
     def _core_get_configured_token_limits(self, model_name: str) -> tuple[int | None, int | None]: ...
 
     def _core_get_model_listing_info(
@@ -611,6 +621,10 @@ class RouterRegistry:
     @property
     def version(self) -> int:
         return self._router._registry_version
+
+    @property
+    def prices_version(self) -> "ModelCostVersion":
+        return self._router._deployment_prices_version
 
     # -- one deployment -------------------------------------------------------------------------
 
@@ -1234,6 +1248,16 @@ class RouterRegistry:
         self,
         name: str,
         *,
+        field: Literal["supported_endpoints"],
+        include_hidden: bool = False,
+        team_id: str | None = None,
+    ) -> tuple[tuple[str, ...] | None, ...]: ...
+
+    @overload
+    def group(
+        self,
+        name: str,
+        *,
         field: Literal["token_limits"],
         include_hidden: bool = False,
         team_id: str | None = None,
@@ -1269,6 +1293,8 @@ class RouterRegistry:
         - ``pinned_reasoning_efforts``: the ``reasoning_effort`` each routable deployment pins
         - ``max_input_tokens``: each routable deployment's own ``model_info.max_input_tokens``
         - ``deployment_model_info``: each routable deployment's model info, merged with the pricing map
+        - ``supported_endpoints``: each routable deployment's own ``model_info.supported_endpoints``, else its
+          underlying model's catalog list, never one another deployment of that model declared
         """
         r: Final = self._router
         if field == "info":
@@ -1287,6 +1313,8 @@ class RouterRegistry:
             return r._core_get_configured_max_input_tokens(name, team_id=team_id)
         if field == "deployment_model_info":
             return r._core_get_routable_deployment_model_info(name, team_id=team_id)
+        if field == "supported_endpoints":
+            return r._core_get_routable_supported_endpoints(name, team_id=team_id)
         if field == "token_limits":
             return r._core_get_configured_token_limits(name)
         if field == "listing_info":
@@ -1805,6 +1833,11 @@ class RegistryReader(Protocol):
     def registry(self) -> "RouterRegistry": ...
 
 
+class _FallbackWalkHost(Protocol):
+    @property
+    def async_function_with_fallbacks(self) -> Callable[..., Awaitable[object]]: ...
+
+
 class RoutingContext:
     """
     What a routing plugin (strategy, pre-call check, sub-router) may use of the router. Plugins get
@@ -1873,7 +1906,8 @@ class RoutingContext:
         **kwargs: object,  # kwargs-ok: the router's fallback loop takes the request's own keyword payload
     ) -> object:
         """Run a call through the router's retry and fallback loop (was ``async_function_with_fallbacks``)."""
-        return await self._router.async_function_with_fallbacks(*args, **kwargs)
+        walk_host: Final = require_attributes(self._router, _FallbackWalkHost, "async_function_with_fallbacks")
+        return await walk_host.async_function_with_fallbacks(*args, **kwargs)
 
     async def acompletion(
         self,

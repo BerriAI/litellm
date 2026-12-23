@@ -1045,6 +1045,7 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         self._redis_increment_flush_lock = asyncio.Lock()
         self._detached_increment_operations = None
         self._retired = False
+        self._provider_windows_to_reopen = frozenset()
         self._flush_after_retire = None
         self.deployment_budget_config = None
 

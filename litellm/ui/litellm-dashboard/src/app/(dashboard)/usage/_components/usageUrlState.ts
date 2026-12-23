@@ -103,7 +103,14 @@ const hasEntityValue = (params: UsageUrlParams, key: EntityKey): boolean =>
 export const usageViewFromParams = (params: UsageUrlParams): UsageOption =>
   isUsageOption(params.view) ? params.view : DEFAULT_USAGE_VIEW;
 
-export const usageTabFromParams = (params: UsageUrlParams, isAdmin = true): UsageTab => {
+export const usageTabFromParams = (
+  params: UsageUrlParams,
+  isAdmin = true,
+  canViewErrors = isAdmin,
+  disabledTabs: readonly UsageTab[] = [],
+): UsageTab => {
+  if (params.tab === "errors" && !canViewErrors) return DEFAULT_USAGE_TAB;
+  if (disabledTabs.some((tab) => tab === params.tab)) return DEFAULT_USAGE_TAB;
   return isUsageTab(params.tab) && (isAdmin || !ADMIN_ONLY_TABS.includes(params.tab)) ? params.tab : DEFAULT_USAGE_TAB;
 };
 
@@ -145,10 +152,6 @@ export const dateRangeFromParams = (params: DateParams): DateRangePickerValue | 
 
 export const defaultUsageDateRange = (setting: unknown): { value: DateRangePickerValue; preset: string | null } => {
   const option = getUsageTimeRangeOption(setting);
-  if (option.settingValue === "last_7_days") {
-    const now = new Date();
-    return { value: { from: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000), to: now }, preset: null };
-  }
   return { value: option.getValue(), preset: option.shortLabel };
 };
 

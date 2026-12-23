@@ -34,7 +34,12 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     registration_rows,
 )
 from litellm.rust_bridge._rust import ModelCostMap, RustInstalled, RustRegistered
-from litellm.utils import catalog_with_runtime_registrations, get_model_cost_key, runtime_model_cost_registrations
+from litellm.utils import (
+    catalog_with_runtime_registrations,
+    get_model_cost_key,
+    model_cost_registration_batch,
+    runtime_model_cost_registrations,
+)
 
 FALLBACK_GENERALIZATIONS_KEY: Final = "fallback_generalizations"
 _BUNDLED: Final = GetModelCostMap.read_local_model_cost_map_bytes()
@@ -594,6 +599,60 @@ def test_a_registration_finds_a_key_swapped_in_by_hand_without_moving_the_last_k
     assert get_model_cost_key("lit-swapped-in-by-hand") == "Lit-Swapped-In-By-Hand"
 
 
+def _swap_a_key_in_by_hand(swapped_in: str) -> None:
+    """Replaces the first key with ``swapped_in``, keeping the dict's length and last key."""
+    removed, *_, last = litellm.model_cost
+    del litellm.model_cost[removed]
+    last_row: Final = litellm.model_cost.pop(last)
+    litellm.model_cost[swapped_in] = {"litellm_provider": "openai", "mode": "chat"}
+    litellm.model_cost[last] = last_row
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_only_the_first_registration_of_a_batch_drops_the_name_index():
+    install_model_cost_map(_BUNDLED)
+    first, *_ = litellm.model_cost
+    assert get_model_cost_key(first.upper()) == first
+    _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
+
+    with model_cost_registration_batch():
+        litellm.register_model({"lit-registered-first-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("lit-swapped-before-the-batch") == "Lit-Swapped-Before-The-Batch"
+        _swap_a_key_in_by_hand("Lit-Swapped-Inside-The-Batch")
+        litellm.register_model({"lit-registered-second-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("LIT-REGISTERED-SECOND-IN-THE-BATCH") == "lit-registered-second-in-the-batch"
+        assert get_model_cost_key("lit-swapped-inside-the-batch") is None
+
+    litellm.register_model({"lit-registered-after-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+    assert get_model_cost_key("lit-swapped-inside-the-batch") == "Lit-Swapped-Inside-The-Batch"
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_a_batch_that_registers_nothing_keeps_the_name_index():
+    install_model_cost_map(_BUNDLED)
+    first, *_ = litellm.model_cost
+    assert get_model_cost_key(first.upper()) == first
+    _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
+
+    with model_cost_registration_batch():
+        pass
+
+    assert get_model_cost_key("lit-swapped-before-the-batch") is None
+
+
+@pytest.mark.usefixtures("own_model_cost", "forget_the_models_it_adds")
+def test_an_empty_registration_in_a_batch_leaves_the_drop_to_the_first_one_with_entries():
+    install_model_cost_map(_BUNDLED)
+    first, *_ = litellm.model_cost
+    assert get_model_cost_key(first.upper()) == first
+    _swap_a_key_in_by_hand("Lit-Swapped-Before-The-Batch")
+
+    with model_cost_registration_batch():
+        litellm.register_model({})
+        litellm.register_model({"lit-registered-in-the-batch": {"litellm_provider": "openai", "mode": "chat"}})
+        assert get_model_cost_key("lit-swapped-before-the-batch") == "Lit-Swapped-Before-The-Batch"
+
+
 @pytest.mark.usefixtures("own_model_cost")
 def test_install_hands_the_fallback_rules_to_the_generalization_lookup():
     rules: Final = [{"name": "lit-rule", "pattern": "^lit-family-", "model_info": {"litellm_provider": "openai"}}]
@@ -868,3 +927,22 @@ def test_main_cost_map_helpers_keep_their_side_effects(monkeypatch: pytest.Monke
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     with pytest.warns(DeprecationWarning, match="ignored"):
         asyncio.run(refetch_model_cost_map(url="http://127.0.0.1:9/unused.json", sleep=asyncio.sleep))
+
+
+def test_catalog_model_info_is_built_once_per_model_across_a_listing_wider_than_the_default_lru_cache():
+    from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+
+    models: Final = tuple(
+        name for name, entry in litellm.model_cost.items() if entry.get("litellm_provider") == "openai"
+    )[: DEFAULT_MAX_LRU_CACHE_SIZE + 1]
+    assert len(models) == DEFAULT_MAX_LRU_CACHE_SIZE + 1
+    litellm.utils.get_catalog_model_info.cache_clear()
+
+    def list_models() -> tuple[object, ...]:
+        return tuple(litellm.utils.get_catalog_model_info(model, "openai") for model in models)
+
+    first_listing: Final = list_models()
+    built_by_first_listing: Final = litellm.utils.get_catalog_model_info.cache_info().misses
+
+    assert list_models() == first_listing
+    assert litellm.utils.get_catalog_model_info.cache_info().misses == built_by_first_listing

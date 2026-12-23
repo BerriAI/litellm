@@ -1302,7 +1302,9 @@ async def test_bedrock_converse_lets_modify_params_continue_an_empty_trailing_us
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize(
-    "content", ["", "   ", [{"type": "text", "text": ""}]], ids=["empty-string", "whitespace-string", "empty-text-block"]
+    "content",
+    ["", "   ", [{"type": "text", "text": ""}]],
+    ids=["empty-string", "whitespace-string", "empty-text-block"],
 )
 async def test_bedrock_converse_fills_a_blank_trailing_user_turn_under_a_guardrail(
     use_async: bool, content: object
@@ -2376,24 +2378,30 @@ def test_bedrock_get_document_format_mimetypes_success():
 #     assert result["images"] == ["http://example.com/image.jpg"]
 
 
-def test_vertex_ai_transform_empty_function_call_arguments():
-    """
-    Test that the _transform_parts method handles empty function call arguments correctly
-    """
+@pytest.mark.parametrize(
+    "function",
+    [{"name": "list_directory", "arguments": ""}, {"name": "list_directory"}],
+    ids=["empty_string_arguments", "missing_arguments"],
+)
+@pytest.mark.parametrize("legacy_function_call", [False, True], ids=["tool_calls", "function_call"])
+def test_convert_to_gemini_tool_call_invoke_sends_empty_args_for_a_call_without_arguments(
+    function: dict[str, str], legacy_function_call: bool
+) -> None:
     from litellm.litellm_core_utils.prompt_templates.factory import (
-        VertexFunctionCall,
-        _gemini_tool_call_invoke_helper,
+        convert_to_gemini_tool_call_invoke,
     )
 
-    function_call = {
-        "name": "get_weather",
-        "arguments": "",
-    }
-    result: VertexFunctionCall = _gemini_tool_call_invoke_helper(function_call)
-    print(result)
-    assert result["args"] == {
-        "type": "object",
-    }
+    message: Final = (
+        {"role": "assistant", "content": None, "function_call": function}
+        if legacy_function_call
+        else {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": function}],
+        }
+    )
+    parts: Final = convert_to_gemini_tool_call_invoke(message)
+    assert [part["function_call"] for part in parts] == [{"name": "list_directory", "args": {}}]
 
 
 @pytest.mark.parametrize(
@@ -2516,7 +2524,9 @@ async def test_bedrock_process_image_async_factory():
     image_url = "data:application/pdf; qs=0.001;base64,JVBERi0xLjQKJcOkw7zDtsOfCjIgMCBvYmoKPDwvTGVuZ3RoIDMgMCBSL0ZpbHRlci9GbGF0ZURlY29kZT4"
 
     content_block = await BedrockImageProcessor.process_image_async(image_url=image_url, format=None)
-    print(f"content_block: {content_block}")
+
+    assert content_block["document"]["format"] == "pdf"
+    assert content_block["document"]["source"] == {"bytes": image_url.partition("base64,")[2]}
 
 
 def test_unpack_defs_resolves_nested_ref_inside_anyof_items():
@@ -3199,7 +3209,9 @@ def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(
         {
             "role": "tool",
             "name": "find_clip",
-            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}}],
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "low"}}
+            ],
         },
         None,
         custom_llm_provider="gemini",
@@ -3755,7 +3767,10 @@ def test_bedrock_tools_pt_resolves_a_root_ref_for_claude_and_keeps_its_defs() ->
 def test_bedrock_tools_pt_follows_a_chain_of_root_refs_for_claude() -> None:
     defs: Final = {"Alias": {"$ref": "#/$defs/Address"}, "Address": _ADDRESS_SCHEMA}
     tools: Final = [
-        {"type": "function", "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias", "$defs": defs}}}
+        {
+            "type": "function",
+            "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias", "$defs": defs}},
+        }
     ]
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
@@ -3768,7 +3783,10 @@ def test_bedrock_tools_pt_keeps_the_arguments_of_a_root_ref_chain_past_the_hop_l
     aliases: Final = {f"Alias{i}": {"$ref": f"#/$defs/Alias{i + 1}"} for i in range(hops)}
     defs: Final = {**aliases, f"Alias{hops}": _ADDRESS_SCHEMA}
     tools: Final = [
-        {"type": "function", "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias0", "$defs": defs}}}
+        {
+            "type": "function",
+            "function": {"name": "save_address", "parameters": {"$ref": "#/$defs/Alias0", "$defs": defs}},
+        }
     ]
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
@@ -4112,7 +4130,11 @@ def test_bedrock_tools_pt_sends_no_defs_to_models_that_need_inlining() -> None:
 
 def test_bedrock_tools_pt_inlines_legacy_refs_under_a_root_defs_ref_for_claude() -> None:
     defs: Final = {
-        "Home": {"type": "object", "properties": {"address": {"$ref": "#/definitions/Address"}}, "required": ["address"]}
+        "Home": {
+            "type": "object",
+            "properties": {"address": {"$ref": "#/definitions/Address"}},
+            "required": ["address"],
+        }
     }
     parameters: Final = {"$ref": "#/$defs/Home", "$defs": defs, "definitions": {"Address": _ADDRESS_SCHEMA}}
     tools: Final = [{"type": "function", "function": {"name": "save_home", "parameters": parameters}}]
@@ -4145,11 +4167,19 @@ def test_bedrock_tools_pt_inlines_only_legacy_refs_for_claude() -> None:
 def test_bedrock_tools_pt_keeps_claude_defs_refs_beside_an_empty_definitions_block() -> None:
     depth: Final = 17
     branches: Final = {
-        f"L{i}": {"type": "object", "properties": {"left": {"$ref": f"#/$defs/L{i + 1}"}, "right": {"$ref": f"#/$defs/L{i + 1}"}}}
+        f"L{i}": {
+            "type": "object",
+            "properties": {"left": {"$ref": f"#/$defs/L{i + 1}"}, "right": {"$ref": f"#/$defs/L{i + 1}"}},
+        }
         for i in range(depth)
     }
     defs: Final = {**branches, f"L{depth}": {"type": "string"}}
-    parameters: Final = {"type": "object", "properties": {"root": {"$ref": "#/$defs/L0"}}, "$defs": defs, "definitions": {}}
+    parameters: Final = {
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/L0"}},
+        "$defs": defs,
+        "definitions": {},
+    }
     tools: Final = [{"type": "function", "function": {"name": "tree", "parameters": parameters}}]
 
     sent: Final = _bedrock_tools_pt(tools, model="us.anthropic.claude-sonnet-5-5")[0]["toolSpec"]["inputSchema"]["json"]
@@ -10531,6 +10561,497 @@ def test_anthropic_messages_pt_paused_turn_resent_without_search_results_runs_on
     assert [block["type"] for block in replayed if block["type"] == "thinking"] == []
 
 
+_CODE_EXECUTION_CALLER: Final = {"type": "code_execution_20250825", "tool_id": "srvtoolu_01Code"}
+_RUN_CODE_THINKING: Final = ({"type": "thinking", "thinking": "Run code for the weather", "signature": "sig_1"},)
+_PROGRAMMATIC_THINKING_CASES: Final = pytest.mark.parametrize(
+    "thinking_blocks", [(), _RUN_CODE_THINKING], ids=["without_thinking", "with_thinking"]
+)
+
+
+def _code_execution_call(tool_id: str, code: str) -> dict[str, object]:
+    return {
+        "id": tool_id,
+        "type": "function",
+        "function": {"name": "code_execution", "arguments": json.dumps({"code": code})},
+    }
+
+
+def _weather_call(tool_id: str, city: str, caller: Mapping[str, object] | None) -> dict[str, object]:
+    call: Final = {
+        "id": tool_id,
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+    }
+    return call if caller is None else {**call, "caller": caller}
+
+
+def _server_tool_use(tool_id: str, code: str) -> dict[str, object]:
+    return {"type": "server_tool_use", "id": tool_id, "name": "code_execution", "input": {"code": code}}
+
+
+def _tool_use(tool_id: str, city: str, caller: Mapping[str, object] | None) -> dict[str, object]:
+    block: Final = {"type": "tool_use", "id": tool_id, "name": "get_weather", "input": {"city": city}}
+    return block if caller is None else {**block, "caller": caller}
+
+
+def _programmatic_turn(
+    tool_calls: Sequence[Mapping[str, object]],
+    server_tool_calls: Sequence[Mapping[str, object]],
+    thinking_blocks: Sequence[Mapping[str, object]],
+    content: object = None,
+    tool_results: Sequence[Mapping[str, object]] = (),
+) -> dict[str, object]:
+    turn: Final = {
+        "role": "assistant",
+        "content": content,
+        "tool_calls": list(tool_calls),
+        "provider_specific_fields": {
+            "server_tool_calls": list(server_tool_calls),
+            "container": {"id": "container_01"},
+            **({"tool_results": list(tool_results)} if tool_results else {}),
+        },
+    }
+    return {**turn, "thinking_blocks": list(thinking_blocks)} if thinking_blocks else turn
+
+
+def _tool_blocks(content: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    return [block for block in content if block["type"] in ("server_tool_use", "tool_use")]
+
+
+@_PROGRAMMATIC_THINKING_CASES
+@pytest.mark.parametrize(
+    "content",
+    [None, "", "Let me check.", [{"type": "text", "text": "Let me check."}]],
+    ids=["none", "empty", "text", "text_parts"],
+)
+def test_anthropic_messages_pt_replays_a_programmatic_tool_call_after_the_code_execution_that_called_it(
+    thinking_blocks: Sequence[Mapping[str, object]], content: object
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            _programmatic_turn(
+                [_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+                [_code_execution_call("srvtoolu_01Code", "get_weather('Paris')")],
+                thinking_blocks,
+                content,
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert _tool_blocks(result[1]["content"]) == [
+        _server_tool_use("srvtoolu_01Code", "get_weather('Paris')"),
+        _tool_use("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER),
+    ]
+
+
+def test_anthropic_messages_pt_replays_the_response_message_of_a_programmatic_tool_call_passed_back_whole() -> None:
+    response_message: Final = litellm.Message(
+        content=None,
+        tool_calls=[_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+        thinking_blocks=list(_RUN_CODE_THINKING),
+        provider_specific_fields={
+            "server_tool_calls": [_code_execution_call("srvtoolu_01Code", "get_weather('Paris')")],
+            "container": {"id": "container_01"},
+        },
+    )
+
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            response_message,
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert result[1]["content"] == [
+        *_RUN_CODE_THINKING,
+        _server_tool_use("srvtoolu_01Code", "get_weather('Paris')"),
+        _tool_use("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER),
+    ]
+
+
+@_PROGRAMMATIC_THINKING_CASES
+@pytest.mark.parametrize("caller_type", ["code_execution_20250825", "code_execution_20260120"])
+def test_anthropic_messages_pt_gives_every_tool_call_of_one_code_execution_its_caller(
+    thinking_blocks: Sequence[Mapping[str, object]], caller_type: str
+) -> None:
+    caller: Final = {"type": caller_type, "tool_id": "srvtoolu_01Code"}
+
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Compare the weather in Paris and Rome."},
+            _programmatic_turn(
+                [_weather_call("toolu_01Paris", "Paris", caller), _weather_call("toolu_02Rome", "Rome", caller)],
+                [_code_execution_call("srvtoolu_01Code", "compare('Paris', 'Rome')")],
+                thinking_blocks,
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            {"role": "tool", "tool_call_id": "toolu_02Rome", "content": "rainy"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert _tool_blocks(result[1]["content"]) == [
+        _server_tool_use("srvtoolu_01Code", "compare('Paris', 'Rome')"),
+        _tool_use("toolu_01Paris", "Paris", caller),
+        _tool_use("toolu_02Rome", "Rome", caller),
+    ]
+
+
+def test_anthropic_messages_pt_keeps_the_caller_on_a_later_turn_of_a_code_execution_still_running() -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Compare the weather in Paris and Rome."},
+            _programmatic_turn(
+                [_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+                [_code_execution_call("srvtoolu_01Code", "compare('Paris', 'Rome')")],
+                _RUN_CODE_THINKING,
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [_weather_call("toolu_02Rome", "Rome", _CODE_EXECUTION_CALLER)],
+            },
+            {"role": "tool", "tool_call_id": "toolu_02Rome", "content": "rainy"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert [message["role"] for message in result] == ["user", "assistant", "user", "assistant", "user"]
+    assert result[3]["content"] == [_tool_use("toolu_02Rome", "Rome", _CODE_EXECUTION_CALLER)]
+
+
+_FINISHED_CODE_RESULT: Final = {
+    "type": "code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Done",
+    "content": {"type": "code_execution_result", "stdout": "3\n", "stderr": "", "return_code": 0, "content": []},
+}
+_NEXT_CODE_CALLER: Final = {"type": "code_execution_20250825", "tool_id": "srvtoolu_02Code"}
+_FIRST_CODE_THINKING: Final = {"type": "thinking", "thinking": "Add first", "signature": "sig_1"}
+_NEXT_CODE_THINKING: Final = {"type": "thinking", "thinking": "Now check the weather", "signature": "sig_2"}
+
+
+@pytest.mark.parametrize(
+    ("thinking_blocks", "expected_thinking_before"),
+    [((), ((), ())), ((_FIRST_CODE_THINKING, _NEXT_CODE_THINKING), ((_FIRST_CODE_THINKING,), (_NEXT_CODE_THINKING,)))],
+    ids=["without_thinking", "with_thinking"],
+)
+def test_anthropic_messages_pt_replays_a_finished_code_execution_before_the_next_one_and_its_tool_call(
+    thinking_blocks: Sequence[Mapping[str, object]],
+    expected_thinking_before: tuple[Sequence[Mapping[str, object]], Sequence[Mapping[str, object]]],
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Add 1 and 2, then check the weather in Paris."},
+            _programmatic_turn(
+                [_weather_call("toolu_01Paris", "Paris", _NEXT_CODE_CALLER)],
+                [
+                    _code_execution_call("srvtoolu_01Done", "print(1 + 2)"),
+                    _code_execution_call("srvtoolu_02Code", "get_weather('Paris')"),
+                ],
+                thinking_blocks,
+                tool_results=[_FINISHED_CODE_RESULT],
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    first_thinking, next_thinking = expected_thinking_before
+    assert result[1]["content"] == [
+        *first_thinking,
+        _server_tool_use("srvtoolu_01Done", "print(1 + 2)"),
+        _FINISHED_CODE_RESULT,
+        *next_thinking,
+        _server_tool_use("srvtoolu_02Code", "get_weather('Paris')"),
+        _tool_use("toolu_01Paris", "Paris", _NEXT_CODE_CALLER),
+    ]
+
+
+@_PROGRAMMATIC_THINKING_CASES
+@pytest.mark.parametrize("direct_caller", [None, {"type": "direct"}], ids=["no_caller", "direct_caller"])
+def test_anthropic_messages_pt_sends_a_direct_tool_call_without_a_caller_next_to_a_programmatic_one(
+    thinking_blocks: Sequence[Mapping[str, object]], direct_caller: Mapping[str, object] | None
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Check the weather in Paris and Rome."},
+            _programmatic_turn(
+                [
+                    _weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER),
+                    _weather_call("toolu_02Rome", "Rome", direct_caller),
+                ],
+                [_code_execution_call("srvtoolu_01Code", "get_weather('Paris')")],
+                thinking_blocks,
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            {"role": "tool", "tool_call_id": "toolu_02Rome", "content": "rainy"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert _tool_blocks(result[1]["content"]) == [
+        _server_tool_use("srvtoolu_01Code", "get_weather('Paris')"),
+        _tool_use("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER),
+        _tool_use("toolu_02Rome", "Rome", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "cache_control", [None, {"type": "ephemeral"}], ids=["without_cache_control", "with_cache_control"]
+)
+def test_anthropic_messages_pt_drops_a_caller_whose_code_execution_the_request_does_not_carry(
+    cache_control: Mapping[str, object] | None,
+) -> None:
+    tool_call: Final = _weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)
+
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": "Checking Paris.",
+                "tool_calls": [tool_call if cache_control is None else {**tool_call, "cache_control": cache_control}],
+            },
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    tool_use: Final = _tool_use("toolu_01Paris", "Paris", None)
+    assert result[1]["content"] == [
+        {"type": "text", "text": "Checking Paris."},
+        tool_use if cache_control is None else {**tool_use, "cache_control": cache_control},
+    ]
+
+
+_CODE_RESULT: Final = {
+    "type": "code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Code",
+    "content": {"type": "code_execution_result", "stdout": "sunny\n", "stderr": "", "return_code": 0, "content": []},
+}
+_ANSWER_THINKING: Final = {"type": "thinking", "thinking": "Paris is sunny", "signature": "sig_2"}
+
+
+def _paris_code_turn() -> dict[str, object]:
+    return _programmatic_turn(
+        [_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+        [_code_execution_call("srvtoolu_01Code", "print(get_weather('Paris'))")],
+        (),
+    )
+
+
+def _answer_turn(thinking_blocks: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    turn: Final = {
+        "role": "assistant",
+        "content": "Paris is sunny.",
+        "provider_specific_fields": {"tool_results": [_CODE_RESULT], "container": {"id": "container_01"}},
+    }
+    return {**turn, "thinking_blocks": list(thinking_blocks)} if thinking_blocks else turn
+
+
+@pytest.mark.parametrize("thinking_blocks", [(), (_ANSWER_THINKING,)], ids=["without_thinking", "with_thinking"])
+def test_anthropic_messages_pt_replays_a_code_execution_result_on_the_answer_that_came_after_its_tool_call(
+    thinking_blocks: Sequence[Mapping[str, object]],
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            _paris_code_turn(),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            _answer_turn(thinking_blocks),
+            {"role": "user", "content": "Thanks. And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert result[3]["content"] == [_CODE_RESULT, *thinking_blocks, {"type": "text", "text": "Paris is sunny."}]
+
+
+@_PROGRAMMATIC_THINKING_CASES
+def test_anthropic_messages_pt_replays_a_code_execution_result_before_the_next_code_execution(
+    thinking_blocks: Sequence[Mapping[str, object]],
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Check the weather in Paris, then in Rome."},
+            _paris_code_turn(),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            _programmatic_turn(
+                [_weather_call("toolu_02Rome", "Rome", _NEXT_CODE_CALLER)],
+                [_code_execution_call("srvtoolu_02Code", "print(get_weather('Rome'))")],
+                thinking_blocks,
+                tool_results=[_CODE_RESULT],
+            ),
+            {"role": "tool", "tool_call_id": "toolu_02Rome", "content": "rainy"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert result[3]["content"] == [
+        _CODE_RESULT,
+        *thinking_blocks,
+        _server_tool_use("srvtoolu_02Code", "print(get_weather('Rome'))"),
+        _tool_use("toolu_02Rome", "Rome", _NEXT_CODE_CALLER),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("earlier_turns", "expected_results"),
+    [
+        (
+            [_paris_code_turn(), {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"}, _answer_turn(())],
+            [_CODE_RESULT],
+        ),
+        (
+            [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [_weather_call("toolu_01Paris", "Paris", _CODE_EXECUTION_CALLER)],
+                },
+                {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            ],
+            [],
+        ),
+    ],
+    ids=["result_already_replayed", "code_execution_not_in_request"],
+)
+def test_anthropic_messages_pt_replays_a_code_execution_result_only_once_and_only_after_its_call(
+    earlier_turns: Sequence[Mapping[str, object]], expected_results: Sequence[Mapping[str, object]]
+) -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            *earlier_turns,
+            {"role": "user", "content": "Thanks."},
+            _answer_turn(()),
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assistant_blocks: Final = [block for message in result[:-1] for block in message["content"]]
+    assert [block for block in assistant_blocks if block["type"] == "code_execution_tool_result"] == expected_results
+    assert result[-2]["content"] == [{"type": "text", "text": "Paris is sunny."}]
+
+
+def test_anthropic_messages_pt_sends_a_code_execution_result_once_when_the_answer_content_already_holds_it() -> None:
+    answer_text: Final = {"type": "text", "text": "Paris is sunny."}
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            _paris_code_turn(),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+            {**_answer_turn(()), "content": [_CODE_RESULT, answer_text]},
+            {"role": "user", "content": "Thanks. And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert result[3]["content"] == [_CODE_RESULT, answer_text]
+
+
+def _chained_code_result(code_run: int) -> dict[str, object]:
+    return {**_CODE_RESULT, "tool_use_id": f"srvtoolu_{code_run:05d}"}
+
+
+def _chained_code_turns(code_run: int) -> tuple[dict[str, object], dict[str, object]]:
+    caller: Final = {"type": "code_execution_20260120", "tool_id": f"srvtoolu_{code_run:05d}"}
+    return (
+        _programmatic_turn(
+            [_weather_call(f"toolu_{code_run:05d}", "Paris", caller)],
+            [_code_execution_call(f"srvtoolu_{code_run:05d}", "print(get_weather('Paris'))")],
+            (),
+            tool_results=[_chained_code_result(code_run - 1)] if code_run else (),
+        ),
+        {"role": "tool", "tool_call_id": f"toolu_{code_run:05d}", "content": "sunny"},
+    )
+
+
+def test_anthropic_messages_pt_replays_each_result_of_a_chain_of_code_executions_once_and_in_order() -> None:
+    code_runs: Final = 5
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris every hour."},
+        *chain.from_iterable(map(_chained_code_turns, range(code_runs))),
+    ]
+
+    result: Final = anthropic_messages_pt(messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+
+    assert [block for block in result[-2]["content"] if block["type"] == "code_execution_tool_result"] == [
+        _chained_code_result(code_runs - 2)
+    ]
+    blocks: Final = chain.from_iterable(message["content"] for message in result)
+    assert [block["tool_use_id"] for block in blocks if block["type"] == "code_execution_tool_result"] == [
+        f"srvtoolu_{code_run:05d}" for code_run in range(code_runs - 1)
+    ]
+
+
+def test_anthropic_messages_pt_leaves_a_server_tool_use_with_a_list_id_for_the_provider_to_reject() -> None:
+    list_id_call: Final = {"type": "server_tool_use", "id": ["srvtoolu_01Code"], "name": "code_execution", "input": {}}
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "What is the weather in Paris?"},
+            {"role": "assistant", "content": [list_id_call]},
+            {"role": "user", "content": "Thanks."},
+            _answer_turn(()),
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert [result[1]["content"], result[3]["content"]] == [
+        [list_id_call],
+        [{"type": "text", "text": "Paris is sunny."}],
+    ]
+
+
+def test_anthropic_messages_pt_gives_each_tool_use_split_from_concatenated_arguments_the_caller() -> None:
+    result: Final = anthropic_messages_pt(
+        [
+            {"role": "user", "content": "Compare the weather in Paris and Rome."},
+            _programmatic_turn(
+                [
+                    {
+                        "id": "toolu_01Paris",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}{"city": "Rome"}'},
+                        "caller": _CODE_EXECUTION_CALLER,
+                    }
+                ],
+                [_code_execution_call("srvtoolu_01Code", "compare('Paris', 'Rome')")],
+                (),
+            ),
+            {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"},
+        ],
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    tool_uses: Final = [block for block in result[1]["content"] if block["type"] == "tool_use"]
+    assert [(block["input"], block.get("caller")) for block in tool_uses] == [
+        ({"city": "Paris"}, _CODE_EXECUTION_CALLER),
+        ({"city": "Rome"}, _CODE_EXECUTION_CALLER),
+    ]
+
+
 def test_anthropic_messages_pt_list_content_with_thinking_preserves_order():
     """
     Test that when assistant content is already a list containing interleaved
@@ -10809,9 +11330,7 @@ def _merged_assistant_run_seconds(run_length: int) -> float:
 def test_anthropic_messages_pt_merges_a_long_assistant_run_in_linear_time():
     _merged_assistant_run_seconds(1000)
     _merged_assistant_run_seconds(4000)
-    growth: Final = min(
-        _merged_assistant_run_seconds(4000) / _merged_assistant_run_seconds(1000) for _ in range(5)
-    )
+    growth: Final = min(_merged_assistant_run_seconds(4000) / _merged_assistant_run_seconds(1000) for _ in range(5))
 
     assert growth < 8.0, f"cost grew {growth:.1f}x for 4x the assistant run"
 
@@ -11361,3 +11880,125 @@ def test_custom_prompt_keeps_every_text_part_including_bare_strings():
     )
 
     assert prompt == "[INST] Hello, some text here, and a typed part [/INST]"
+
+
+_DOUBLE_ENCODED_TOOL_INPUT: Final = {"method": "POST", "path": "/studies/test/scenarios", "body": {"title": "SC1"}}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_input"),
+    [
+        pytest.param(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-once"),
+        pytest.param(
+            json.dumps(json.dumps(_DOUBLE_ENCODED_TOOL_INPUT)), _DOUBLE_ENCODED_TOOL_INPUT, id="encoded-twice"
+        ),
+        pytest.param(json.dumps("plain text"), "plain text", id="plain-string-kept"),
+        pytest.param(json.dumps(json.dumps([1, 2])), json.dumps([1, 2]), id="string-holding-a-list-kept"),
+    ],
+)
+def test_anthropic_messages_pt_replays_tool_call_arguments_as_tool_use_input(
+    arguments: str, expected_input: object
+) -> None:
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Create scenario SC1"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "toolu_test", "type": "function", "function": {"name": "execute", "arguments": arguments}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "toolu_test", "content": "done"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=messages, model="claude-haiku-4-5", llm_provider="azure_ai")
+
+    assert [block["input"] for block in replayed[1]["content"] if block["type"] == "tool_use"] == [expected_input]
+
+
+_LATE_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_late",
+    "content": [
+        {"type": "web_search_result", "url": "https://rates.example", "title": "Rates", "encrypted_content": "e"}
+    ],
+}
+
+
+def _search_beside_a_client_tool_then_a_turn_holding(
+    search_results: Sequence[object], later_content: object
+) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Search the rate and run both stages."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "toolu_one", "type": "function", "function": {"name": "exec_command", "arguments": "{}"}}
+            ],
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_late",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": '{"query": "usd to php"}'},
+                    }
+                ]
+            },
+        },
+        {"role": "tool", "tool_call_id": "toolu_one", "content": "one"},
+        {
+            "role": "assistant",
+            "content": later_content,
+            "provider_specific_fields": {"web_search_results": list(search_results)},
+        },
+        {"role": "user", "content": "Summarize."},
+    ]
+
+
+def _assistant_blocks(messages: Sequence[Mapping[str, object]]) -> list[list[tuple[object, object]]]:
+    return [
+        [
+            (block["type"], block.get("id") or block.get("tool_use_id") or block.get("text"))
+            for block in message["content"]
+        ]
+        for message in messages
+        if message["role"] == "assistant"
+    ]
+
+
+_LATE_RESULT_THEN_TEXT: Final = [("web_search_tool_result", "srvtoolu_late"), ("text", "Stage two.")]
+
+
+@pytest.mark.parametrize(
+    ("search_results", "later_content", "second_assistant_turn"),
+    [
+        ([_LATE_SEARCH_RESULT], "Stage two.", _LATE_RESULT_THEN_TEXT),
+        ([{**_LATE_SEARCH_RESULT, "tool_use_id": "srvtoolu_never_sent"}], "Stage two.", [("text", "Stage two.")]),
+        ([{**_LATE_SEARCH_RESULT, "tool_use_id": ["srvtoolu_late"]}], "Stage two.", [("text", "Stage two.")]),
+        (
+            [_LATE_SEARCH_RESULT],
+            [_LATE_SEARCH_RESULT, {"type": "text", "text": "Stage two."}],
+            _LATE_RESULT_THEN_TEXT,
+        ),
+    ],
+    ids=[
+        "answers_the_earlier_search",
+        "has_no_search_to_answer",
+        "has_a_malformed_tool_use_id",
+        "already_answers_it_in_its_content",
+    ],
+)
+def test_anthropic_messages_pt_sends_a_search_result_back_in_the_later_turn_that_received_it(
+    search_results: Sequence[object], later_content: object, second_assistant_turn: list[tuple[str, str]]
+) -> None:
+    sent: Final = anthropic_messages_pt(
+        messages=_search_beside_a_client_tool_then_a_turn_holding(search_results, later_content),
+        model="claude-sonnet-5-5",
+        llm_provider="anthropic",
+    )
+
+    assert _assistant_blocks(sent) == [
+        [("server_tool_use", "srvtoolu_late"), ("tool_use", "toolu_one")],
+        second_assistant_turn,
+    ], "a result is replayed only in answer to a server_tool_use an earlier turn left unanswered"

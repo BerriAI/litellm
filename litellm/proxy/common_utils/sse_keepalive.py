@@ -1,7 +1,7 @@
 import asyncio
 import contextlib
 import math
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from typing import Final
 
 import anyio
@@ -42,10 +42,20 @@ def keepalive_ping_has_fired(elapsed_seconds: float, ping_interval_seconds: floa
     return interval is not None and elapsed_seconds >= interval
 
 
+def _never_holds_the_first_ping() -> bool:
+    return False
+
+
+def _reraise_every_failure(_failure: BaseException) -> None:
+    return None
+
+
 def wrap_sse_stream_with_keepalive_pings(
     stream: AsyncGenerator[str, None],
     ping_interval_seconds: float | str | None,
     ping_chunk: str = ANTHROPIC_PING_SSE_CHUNK,
+    error_frame_after_start: Callable[[BaseException], str | None] = _reraise_every_failure,
+    holds_first_ping: Callable[[], bool] = _never_holds_the_first_ping,
 ) -> AsyncGenerator[str, None]:
     """Fill idle gaps in an SSE stream, including the one before its first chunk.
 
@@ -53,29 +63,49 @@ def wrap_sse_stream_with_keepalive_pings(
     own ``ping`` event because that is the protocol the first caller speaks; a
     stream carrying anything else wants ``SSE_COMMENT_PING``, which is a comment
     every conformant SSE client discards rather than a frame it has to understand.
+
+    A ping ahead of the first chunk sends the response headers. ``holds_first_ping``
+    keeps it back while the headers would still describe an attempt that failed.
     """
     interval: Final = coerce_keepalive_interval(ping_interval_seconds)
     if interval is None:
         return stream
-    return _keepalive_ping_stream(stream=stream, ping_interval_seconds=interval, ping_chunk=ping_chunk)
+    return _keepalive_ping_stream(
+        stream=stream,
+        ping_interval_seconds=interval,
+        ping_chunk=ping_chunk,
+        error_frame_after_start=error_frame_after_start,
+        holds_first_ping=holds_first_ping,
+    )
 
 
 async def _keepalive_ping_stream(
     stream: AsyncGenerator[str, None],
     ping_interval_seconds: float,
     ping_chunk: str,
+    error_frame_after_start: Callable[[BaseException], str | None],
+    holds_first_ping: Callable[[], bool],
 ) -> AsyncGenerator[str, None]:
     pending = asyncio.ensure_future(stream.__anext__())
+    started = False  # rebind-ok: flips once the first frame has sent the response status
     try:
         while True:
             await asyncio.wait({pending}, timeout=ping_interval_seconds)
             if not pending.done():
+                if not started and holds_first_ping():
+                    continue
+                started = True
                 yield ping_chunk
                 continue
-            try:
-                yield pending.result()
-            except StopAsyncIteration:
+            if isinstance(failure := pending.exception(), StopAsyncIteration):
                 return
+            if failure is not None:
+                if not started or (late_frame := error_frame_after_start(failure)) is None:
+                    raise failure
+                yield late_frame
+                return
+            started = True
+            yield pending.result()
             pending = asyncio.ensure_future(stream.__anext__())
     finally:
         pending.cancel()

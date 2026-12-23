@@ -16,7 +16,7 @@ use crate::{
     cache::RouterCache,
     config::{Op, RetryPolicy},
     error::{AttemptError, Error, FailureKind},
-    fallback::Fallbacks,
+    fallback::{FallbackTarget, Fallbacks},
     mock::MockFailure,
     outcome::OutcomeCallbacks,
     precall::PreCallFacts,
@@ -45,6 +45,9 @@ pub struct RouterRequest {
     /// The caller's `models` plus `team_models` (`user_api_key_auth`), which narrow a caller
     /// allowed only through access groups to those groups' deployments.
     pub allowed_models: Vec<String>,
+    /// The key's own `models`, which decide that narrowing when they restrict the key and reach
+    /// the model, so a team's wider list does not reopen another access group's deployments.
+    pub key_models: Vec<String>,
     /// For a proxy admin, the model the request names (`model`, else the metadata
     /// `model_group`), which keeps one team's deployments listed under it (`filter_team_based_models`).
     pub admin_model: Option<String>,
@@ -119,6 +122,10 @@ pub struct RouterRequest {
     /// requested name, inside the level's retries and fallbacks, with no outcome recorded for a
     /// deployment (`_ageneric_api_call_with_fallbacks_helper`).
     pub passthrough_on_no_deployment: bool,
+    /// With `passthrough_on_no_deployment`, a callback filter's refusal is the level's failure
+    /// instead of a pick that failed: the group has deployments, so the caller gets the filter's
+    /// error (`allm_passthrough_route`).
+    pub keep_callback_filter_refusal: bool,
     /// The endpoint's attempt stamps no `failed_deployment_id` on its error (file and batch
     /// creation, whose result belongs to the deployment that served it), so weighted failover
     /// never runs for it.
@@ -319,6 +326,8 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
+    /// The targets the fallback chain tried on the way here, this attempt's own included.
+    pub attempted_targets: Vec<FallbackTarget>,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back
@@ -614,8 +623,9 @@ pub enum RouterEvent {
     },
     /// The order fallback chain of the level at `level` served nothing, so the level raises from
     /// `async_function_with_fallbacks_common_utils`' order path, with no outcome message: what the
-    /// chain's last hop raised when `last_hop`, else its own error (a context window error, or a
-    /// chain no hop of which ran). Weighted failover raising what it does not catch
+    /// chain's last hop raised when `last_hop`, else its own error (a context window error, a
+    /// refusal with its own status raised while picking when no tier reached a deployment and the
+    /// last one had none to try, or a chain no hop of which ran). Weighted failover raising what it does not catch
     /// (`_maybe_run_weighted_failover`) ends the level the same way.
     OrderChainFailed {
         level: u32,
@@ -772,13 +782,14 @@ pub trait RouterHost: Send + Sync {
     /// `async_callback_filter_deployments`: the host's routing callbacks narrow `candidates` in
     /// turn, and may name one deployment they prefer, which the pick takes only when the filters
     /// after the callbacks keep it. A filter that raises fails the try with [`Error::Attempt`],
-    /// which the call retries and falls back from like any attempt failure. A host without
-    /// filters keeps every candidate and prefers none.
+    /// which the call retries and falls back from like any attempt failure, and which a
+    /// `keep_callback_filter_refusal` request raises instead of handing the name to the host. A
+    /// host without filters keeps every candidate and prefers none.
     fn filter_deployments_by_callbacks(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
-    ) -> impl Future<Output = Result<CallbackFiltered, Error>> + Send {
+    ) -> impl Future<Output = Result<CallbackFiltered, AttemptError>> + Send {
         let _ = ctx;
         async {
             Ok(CallbackFiltered {
