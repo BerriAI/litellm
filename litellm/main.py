@@ -163,6 +163,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     reasoning_effort_needs_allowing,
     resolve_chat_reasoning,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import without_dropped_reasoning_fields
 from litellm.litellm_core_utils.request_timeout_resolver import (
     get_configured_request_timeout,
 )
@@ -1207,6 +1208,10 @@ class _AsyncTextCompletionStream:
 
     def __aiter__(self) -> "_AsyncTextCompletionStream":
         return self
+
+    @property
+    def source_stream(self) -> object | None:
+        return self._resolved if self._resolved is not None else self._response
 
     async def _resolve_source(self, source: object) -> object:
         if not asyncio.iscoroutine(source):
@@ -4373,8 +4378,6 @@ def _bridge_params_without_dropped_reasoning_fields(
     optional_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     routing_kwargs: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    from litellm.responses.utils import without_dropped_reasoning_fields
-
     extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
     if extra_body is None:
         return optional_params
@@ -4387,12 +4390,44 @@ def _bridge_params_without_dropped_reasoning_fields(
     return {**optional_params, "extra_body": dict(kept)}
 
 
+_CONVERSE_FIELD_BY_CHAT_PARAM: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "max_tokens": "maxTokens",
+        "max_completion_tokens": "maxTokens",
+        "top_p": "topP",
+        "service_tier": "serviceTier",
+        "parallel_tool_calls": "_parallel_tool_use_config",
+    }
+)
+
+
+def _bridge_params_with_chat_names_for_converse_fields(
+    mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    chat_params: Mapping[str, object],
+    dropped_params: Collection[str],
+) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    restored: Final = {
+        chat_param: chat_params[chat_param]
+        for chat_param, converse_field in _CONVERSE_FIELD_BY_CHAT_PARAM.items()
+        if converse_field in mapped_params
+        and chat_param not in dropped_params
+        and chat_params.get(chat_param) is not None
+    }
+    resolved_tier: Final = as_str_mapping(mapped_params.get("serviceTier"))
+    return {
+        **mapped_params,
+        **restored,
+        **({"service_tier": resolved_tier["type"]} if "service_tier" in restored and resolved_tier else {}),
+    }
+
+
 def _responses_bridge_optional_params(
     mapped_params: dict[str, object],  # mutable-ok: completion's optional_params, which the Responses bridge takes
     summary_alias: object,
     requested: RequestedReasoningEffort,
     *,
     tool_choice: str | Mapping[str, object] | None,
+    chat_params: Mapping[str, object],
     streams_upstream: bool | None,
     routing_kwargs: Mapping[str, object],
     custom_llm_provider: str,
@@ -4403,6 +4438,13 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
+    mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
+        _bridge_params_with_chat_names_for_converse_fields(
+            mapped_params, chat_params, drop_policy(routing_kwargs).additional_drop_params
+        )
+        if custom_llm_provider == "bedrock"
+        else mapped_params
+    )
     mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
     mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
     chat_choice: Final = as_str_mapping(tool_choice) or {}
@@ -5619,6 +5661,7 @@ def completion(
                 rs_val,
                 resolved_reasoning_effort,
                 tool_choice=tool_choice,
+                chat_params=optional_param_args,
                 streams_upstream=dispatch_stream,
                 routing_kwargs=routing_kwargs,
                 custom_llm_provider=custom_llm_provider,
@@ -7903,7 +7946,7 @@ def transcription(
             api_key=api_key,
             api_version=azure_api_version,
             azure_ad_token=azure_ad_token,
-            max_retries=resolved_max_retries,
+            max_retries=max_retries if type(max_retries) is int else None,
             litellm_params=litellm_params_dict,
             custom_llm_provider=custom_llm_provider,
         )

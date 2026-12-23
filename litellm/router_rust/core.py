@@ -151,12 +151,15 @@ from litellm.router_rust.invoke.streaming import (
     FirstOutputMissed,
     StreamAttempt,
     answered_before,
+    answered_before_sync,
     close_unclaimed_attempt_stream,
     close_unclaimed_attempt_stream_sync,
     continuation_flag,
     continuation_routing,
     first_output_deadline,
+    first_output_deadline_sync,
     first_output_expiry,
+    first_output_expiry_sync,
     is_cached_stream_response,
     open_attempt_stream,
     open_attempt_stream_sync,
@@ -185,6 +188,7 @@ from litellm.router_rust.steps.precall import (
     cannot_serve_route,
     declares_no_vision,
     refuses_decisions_media,
+    request_carries_file_input,
     request_carries_image,
     request_carries_json_input,
     serves_route_capability,
@@ -772,6 +776,7 @@ class Resolved:
     retry_after: float
     timeout: float | None
     fallbacks: list[object] | None  # mutable-ok: the setting as Python spells it
+    default_fallbacks: object
     context_window_fallbacks: list[object] | None  # mutable-ok: same
     content_policy_fallbacks: list[object] | None  # mutable-ok: same
     model_group_alias: Mapping[str, object]
@@ -885,6 +890,7 @@ class Resolved:
             timeout=_lenient_float(given_timeout, None) if given_timeout else None,
             given=MappingProxyType(kept),
             fallbacks=fallbacks,
+            default_fallbacks=default_fallbacks,
             context_window_fallbacks=list(_as_list(get("context_window_fallbacks")))
             or (list(dynamic.context_window_fallbacks) if dynamic.context_window_fallbacks else None),
             content_policy_fallbacks=content_policy,
@@ -947,7 +953,9 @@ class Resolved:
                 updates[name] = _optional_bool(value)
             elif name == "enable_pre_call_checks":
                 updates[name] = bool(value)
-            elif name in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+            elif name == "fallbacks":
+                updates[name] = self._with_default_fallbacks(_as_list(value))
+            elif name in ("context_window_fallbacks", "content_policy_fallbacks"):
                 updates[name] = list(_as_list(value)) or None
             elif name == "default_deployment":
                 updates[name] = detached(value)
@@ -967,8 +975,19 @@ class Resolved:
             self,
             **updates,
             assigned=self.assigned | frozenset(values),
-            given=MappingProxyType({**self.given, **kept}),
+            given=MappingProxyType(
+                {**self.given, **kept, **({"fallbacks": updates["fallbacks"]} if "fallbacks" in updates else {})}
+            ),
         )  # pyright: ignore[reportArgumentType]  # each value converted to its field's type above
+
+    def _with_default_fallbacks(
+        self, fallbacks: Sequence[object]
+    ) -> list[object] | None:  # mutable-ok: the setting as Python spells it
+        """The fallbacks a settings change stores: the constructor's ``default_fallbacks`` stay
+        the ``"*"`` entry unless the new list brings its own."""
+        if self.default_fallbacks is None or any(isinstance(entry, Mapping) and "*" in entry for entry in fallbacks):
+            return list(fallbacks) or None
+        return [*fallbacks, {"*": self.default_fallbacks}]
 
     def _number_setting(self, name: str, value: object) -> object:
         """A numeric setting as the crate reads it; the value as given is kept in ``given``."""
@@ -3026,7 +3045,11 @@ class RustCore(
         # drops the others, and a Decisions call carrying media skips the deployments refusing it.
         handler: Final = plan.handler
         decisions_media: Final = handler in DECISIONS_MEDIA_CALL_TYPES and bool(
-            request.get("audio") or request.get("videos") or request_carries_json_input(request.get("input"))
+            request.get("audio")
+            or request.get("videos")
+            or request.get("documents")
+            or request_carries_json_input(request.get("input"))
+            or request_carries_file_input(request.get("input"))
         )
         return {
             **_request_narrowing(request),
@@ -3716,6 +3739,7 @@ class RustCore(
         sent: Final = {**defaults, **request}
         audio: Final = bool(request.get("audio"))
         videos: Final = bool(request.get("videos"))
+        documents: Final = bool(request.get("documents"))
         decision_input: Final = routed_decision_input(request.get("input"))
         return [
             str(id)
@@ -3726,6 +3750,7 @@ class RustCore(
                 sent,
                 audio=audio,
                 videos=videos,
+                documents=documents,
                 decision_input=decision_input,
             )
         ]
@@ -6149,7 +6174,12 @@ class _Driver:
             first_to_log: Final = not failure_already_logged(call.kwargs, "sync_failure")
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
-            answered: Final = self._core._host.invoke(call.host_op)(**bounded)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            invoke: Final = self._core._host.invoke(call.host_op)  # pyright: ignore[reportPrivateUsage]  # a sync endpoint
+            first_output_attempt: Final = self._stream_attempt(step, call.kwargs)
+            first_output: Final = first_output_deadline_sync(self._op, self._request, first_output_attempt)
+            answered: Final = answered_before_sync(lambda: invoke(**bounded), first_output, first_output_attempt)
+            if isinstance(answered, FirstOutputMissed):
+                raise first_output_expiry_sync(first_output_attempt, answered)
             logs_failure = False  # rebind-ok: see attempt
             in_call = False  # rebind-ok: see attempt
             if inspect.isawaitable(answered):
@@ -6163,7 +6193,7 @@ class _Driver:
             logs_failure = first_to_log  # rebind-ok: see attempt
             in_call = True  # rebind-ok: see attempt
             self._reading_first_chunk = True
-            response: Final = open_attempt_stream_sync(stream, answered)
+            response: Final = open_attempt_stream_sync(stream, answered, first_output)
             self._track_pod_stream(response, stream)
             self._reading_first_chunk = False
             logs_failure = False  # rebind-ok: see attempt
