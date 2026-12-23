@@ -4964,7 +4964,8 @@ class BedrockImageProcessor:
 
         # Convert the image content to base64 bytes
         base64_bytes: Final = base64.b64encode(response.content).decode("utf-8")
-        cache_base64_and_media_type(image_url, base64_bytes, content_type)
+        if response.status_code == 200:
+            cache_base64_and_media_type(image_url, base64_bytes, content_type)
 
         return base64_bytes, content_type
 

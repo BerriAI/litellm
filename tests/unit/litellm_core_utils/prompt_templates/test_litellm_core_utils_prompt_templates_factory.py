@@ -12061,3 +12061,25 @@ def test_bedrock_image_over_the_download_limit_is_not_shared_with_other_provider
 
     assert image_handling_module.cached_base64_and_media_type(url) is None
     assert fetched == [url]
+
+
+def test_bedrock_image_answered_with_a_non_200_success_is_downloaded_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    url: Final = f"https://img.example/{uuid.uuid4()}.png"
+    statuses: Final = iter([202, 200])
+
+    def serve(client: object, url: str, **kwargs: object) -> httpx.Response:
+        status: Final = next(statuses)
+        return httpx.Response(
+            status,
+            content=b"\x89PNG\r\n\x1a\n" + (b"placeholder" if status == 202 else b"real"),
+            headers={"content-type": "image/png"},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(prompt_factory_module, "safe_get", serve)
+
+    placeholder: Final = BedrockImageProcessor.process_image_sync(url)
+    real: Final = BedrockImageProcessor.process_image_sync(url)
+
+    assert real != placeholder
+    assert BedrockImageProcessor.process_image_sync(url) == real
