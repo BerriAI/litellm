@@ -307,6 +307,7 @@ describe("provider_info_helpers", () => {
         Providers.PETALS,
         Providers.PG_VECTOR,
         Providers.PREDIBASE,
+        Providers.PrimaLabs,
         Providers.Sail,
         Providers.StreamLake,
         Providers.WANDB,
@@ -457,6 +458,10 @@ describe("provider_info_helpers", () => {
 
     it("should return zerogpu/gpt-oss-120b placeholder for ZeroGPU provider", () => {
       expect(getPlaceholder("ZeroGPU")).toBe("zerogpu/gpt-oss-120b");
+    });
+
+    it("should return primalabs/primalabs-ai/Kimi-K3.1-Pro placeholder for PrimaLabs provider", () => {
+      expect(getPlaceholder("PrimaLabs")).toBe("primalabs/primalabs-ai/Kimi-K3.1-Pro");
     });
 
     it("should return a chatgpt/ placeholder for the CHATGPT dropdown key", () => {
