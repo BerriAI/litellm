@@ -1,5 +1,7 @@
 import hashlib
 import json
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
 
 import pytest
@@ -150,6 +152,42 @@ def test_a_jwt_issuer_must_name_an_audience_or_opt_out_of_one_but_never_both(
 
     with pytest.raises(ValidationError):
         JWTIssuerConfig(**fields)
+
+
+@pytest.mark.parametrize("trust_domain", ("example.org", "a-b_c.0-9"))
+def test_a_spiffe_issuer_loads_with_a_bare_lowercase_trust_domain(trust_domain: str) -> None:
+    from litellm.proxy._types import JWTIssuerConfig
+
+    config: Final = JWTIssuerConfig(
+        issuer="https://spire.example", audience="litellm", spiffe_trust_domain=trust_domain
+    )
+
+    assert config.spiffe_trust_domain == trust_domain
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    (
+        pytest.param({"spiffe_trust_domain": "spiffe://example.org"}, "lowercase SPIFFE trust domain", id="spiffe_id"),
+        pytest.param({"spiffe_trust_domain": "Example.org"}, "lowercase SPIFFE trust domain", id="uppercase"),
+        pytest.param({"spiffe_trust_domain": ""}, "lowercase SPIFFE trust domain", id="empty"),
+        pytest.param({"spiffe_trust_domain": "example.org:8443"}, "lowercase SPIFFE trust domain", id="port"),
+        pytest.param({"spiffe_trust_domain": "example.org\n"}, "lowercase SPIFFE trust domain", id="newline"),
+        pytest.param({"spiffe_trust_domain": "a" * 256}, "lowercase SPIFFE trust domain", id="too_long"),
+        pytest.param(
+            {"spiffe_trust_domain": "example.org", "audience": None, "disable_audience_validation": True},
+            "needs audience validation",
+            id="audience_validation_off",
+        ),
+    ),
+)
+def test_a_spiffe_issuer_that_cannot_be_trusted_fails_to_load(
+    fields: Mapping[str, str | bool | None], message: str
+) -> None:
+    from litellm.proxy._types import JWTIssuerConfig
+
+    with pytest.raises(ValidationError, match=message):
+        JWTIssuerConfig(**{"issuer": "https://spire.example", "audience": "litellm", **fields})
 
 
 @pytest.mark.parametrize("sent", (True, False))
@@ -496,6 +534,74 @@ def test_virtual_key_mapping_counts_as_configured_when_any_issuer_sets_the_claim
     )
 
     assert jwt_auth.is_virtual_key_mapping_configured() is is_configured
+
+
+_SPIFFE_ISSUER: Final[Mapping[str, str]] = MappingProxyType(
+    {"issuer": "https://spire.example", "audience": "litellm", "spiffe_trust_domain": "example.org"}
+)
+_PLAIN_ISSUER: Final[Mapping[str, str]] = MappingProxyType({"issuer": "https://spire.example", "audience": "litellm"})
+_PERMISSIVE_GLOBALS: Final[Mapping[str, str]] = MappingProxyType(
+    {"virtual_key_claim_field": "client_id", "unregistered_jwt_client_behavior": "auto_register"}
+)
+
+
+@pytest.mark.parametrize(
+    ("global_fields", "issuer", "claim_field", "behavior"),
+    (
+        pytest.param({}, _SPIFFE_ISSUER, "sub", "reject", id="spiffe_nothing_set"),
+        pytest.param(_PERMISSIVE_GLOBALS, _SPIFFE_ISSUER, "sub", "reject", id="spiffe_ignores_global_values"),
+        pytest.param(
+            {},
+            {
+                **_SPIFFE_ISSUER,
+                "virtual_key_claim_field": "team",
+                "unregistered_jwt_client_behavior": "fallback_team_mapping",
+            },
+            "team",
+            "fallback_team_mapping",
+            id="spiffe_explicit_values_win",
+        ),
+        pytest.param({}, _PLAIN_ISSUER, None, "fallback_team_mapping", id="plain_nothing_set"),
+        pytest.param(_PERMISSIVE_GLOBALS, _PLAIN_ISSUER, "client_id", "auto_register", id="plain_inherits_global"),
+    ),
+)
+def test_a_spiffe_issuer_maps_sub_and_rejects_unmapped_workloads_unless_it_says_otherwise(
+    global_fields: Mapping[str, str], issuer: Mapping[str, str], claim_field: str | None, behavior: str
+) -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth, UnregisteredJWTClientBehavior
+
+    jwt_auth: Final = LiteLLM_JWTAuth(**global_fields, issuers=[dict(issuer)])
+
+    assert jwt_auth.get_virtual_key_claim_field(issuer["issuer"]) == claim_field
+    assert jwt_auth.get_unregistered_jwt_client_behavior(issuer["issuer"]) is UnregisteredJWTClientBehavior(behavior)
+    assert jwt_auth.is_virtual_key_mapping_configured() is (claim_field is not None)
+
+
+def test_a_null_spiffe_trust_domain_fails_to_load_instead_of_turning_the_checks_off() -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    with pytest.raises(ValidationError, match="must not be null"):
+        _ = LiteLLM_JWTAuth(issuers=[{**_SPIFFE_ISSUER, "spiffe_trust_domain": None}])
+
+
+@pytest.mark.parametrize(
+    "issuers", ((_SPIFFE_ISSUER, _PLAIN_ISSUER), (_PLAIN_ISSUER, _SPIFFE_ISSUER)), ids=("spiffe_first", "spiffe_last")
+)
+def test_a_spiffe_issuer_listed_twice_fails_to_load(issuers: Sequence[Mapping[str, str]]) -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    with pytest.raises(ValidationError, match="listed more than once"):
+        _ = LiteLLM_JWTAuth(issuers=[dict(issuer) for issuer in issuers])
+
+
+def test_ordinary_issuers_listed_twice_still_load_beside_a_spiffe_issuer() -> None:
+    from litellm.proxy._types import LiteLLM_JWTAuth
+
+    plain: Final = {**_PLAIN_ISSUER, "issuer": "https://idp.example"}
+
+    jwt_auth: Final = LiteLLM_JWTAuth(issuers=[plain, plain, dict(_SPIFFE_ISSUER)])
+
+    assert [config.issuer for config in jwt_auth.issuers or ()] == [plain["issuer"]] * 2 + [_SPIFFE_ISSUER["issuer"]]
 
 
 @pytest.mark.parametrize("value", ["", None], ids=["empty", "null"])

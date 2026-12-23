@@ -9,6 +9,8 @@ must be cleared rather than left at its stored value.
 """
 
 import json
+from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -52,6 +54,22 @@ async def _run_update(data: UpdateMCPServerRequest, fields_set=None) -> dict:
     mock_prisma = _mock_prisma()
     await update_mcp_server(mock_prisma, data, "test-user", fields_set=fields_set)
     return mock_prisma.db.litellm_mcpservertable.update.call_args[1]["data"]
+
+
+@pytest.mark.asyncio
+async def test_conditional_write_cannot_commit_without_the_saved_server() -> None:
+    prisma: Final = _mock_prisma()
+    table: Final = prisma.db.litellm_mcpservertable
+    table.update_many.return_value = 1
+    table.find_unique.return_value = None
+    with pytest.raises(RuntimeError, match="read back"):
+        await update_mcp_server(
+            prisma,
+            UpdateMCPServerRequest(server_id="test-server", rpm=42),
+            "operator",
+            expected_updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+    assert prisma.db.tx.return_value.__aexit__.await_args.args[0] is RuntimeError
 
 
 @pytest.mark.asyncio
@@ -331,6 +349,23 @@ async def test_repointing_mcp_server_preserves_only_explicit_oauth_settings_when
     assert data_dict["authorization_url"] is None
     assert json.loads(data_dict["credentials"]) == {}
     assert "preserve_explicit_oauth_settings" not in data_dict
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_update_merges_credentials_into_the_writers_row():
+    mock_prisma = _mock_prisma()
+    table = mock_prisma.db.litellm_mcpservertable
+    table.find_unique = AsyncMock(return_value=_existing_row("api_key", credentials={"auth_value": "replaced"}))
+    table.update_many = AsyncMock(return_value=0)
+    current = _existing_row("api_key", credentials={"auth_value": "current"})
+    mock_prisma.writer_db.litellm_mcpservertable = AsyncMock(find_unique=AsyncMock(return_value=current))
+
+    update = UpdateMCPServerRequest(server_id="my-test-server", credentials={"scopes": ["read"]})
+    read_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    await update_mcp_server(mock_prisma, update, "test-user", expected_updated_at=read_at)
+
+    written = json.loads(table.update_many.call_args[1]["data"]["credentials"])
+    assert written == {"auth_value": "current", "scopes": ["read"]}
 
 
 @pytest.mark.asyncio

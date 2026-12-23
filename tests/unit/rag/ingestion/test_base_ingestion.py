@@ -290,3 +290,14 @@ async def test_an_invalid_s3_vectors_bucket_name_fails_as_a_bad_request(vector_b
 
     assert response["status"] == "failed"
     assert response["error_status_code"] == 400
+
+
+@pytest.mark.parametrize("separators", [None, ["\n\n"]])
+def test_a_chunk_size_below_the_default_overlap_still_splits_the_text(separators: list[str] | None) -> None:
+    ingestion: Final = OpenAIRAGIngestion(
+        ingest_options={"vector_store": {}, "chunking_strategy": {"chunk_size": 100, "separators": separators}}
+    )
+
+    chunks: Final = ingestion.chunk(text="x" * 260, file_content=None, ocr_was_used=False)
+
+    assert chunks == ["x" * 100, "x" * 100, "x" * 100]

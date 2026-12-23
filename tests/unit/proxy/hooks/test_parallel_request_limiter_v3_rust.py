@@ -2197,7 +2197,7 @@ async def test_refunding_a_frame_charge_returns_exactly_that_charge(limit: str) 
 
     refund: Final = await charge()
     assert refund is not None
-    await refund()
+    await refund(0, 0)
 
     await charge()
     with pytest.raises(HTTPException) as over_limit:
@@ -2221,8 +2221,8 @@ async def test_refunding_more_than_was_counted_leaves_no_credit_against_the_limi
 
     refund: Final = await charge()
     assert refund is not None
-    await refund()
-    await refund()
+    await refund(0, 0)
+    await refund(0, 0)
 
     await charge()
     with pytest.raises(HTTPException) as over_limit:
