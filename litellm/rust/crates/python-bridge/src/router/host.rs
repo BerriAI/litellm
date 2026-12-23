@@ -261,6 +261,7 @@ pub(crate) enum HostCall {
         shape: AttemptShape,
         refused_ids: Vec<String>,
         provider_refused_window: bool,
+        attempted_targets: Vec<Value>,
     },
     Sleep {
         seconds: f64,
@@ -891,6 +892,7 @@ impl RouterHost for PythonRouterHost {
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
+            attempted_targets: attempt.attempted_targets.clone(),
         };
         let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
             HostCallResponse::Attempt(result) => (result, 0, None, false, None),

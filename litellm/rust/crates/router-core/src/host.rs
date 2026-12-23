@@ -326,6 +326,7 @@ pub struct Attempt {
     pub model_group_size: usize,
     pub refused_ids: Vec<String>,
     pub provider_refused_window: bool,
+    pub attempted_targets: Vec<serde_json::Value>,
 }
 
 /// What a successful attempt returns: the host's own response, which the core hands back

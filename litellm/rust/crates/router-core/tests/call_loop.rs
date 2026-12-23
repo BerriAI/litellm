@@ -3649,6 +3649,38 @@ fn fallback_list(value: serde_json::Value) -> Fallbacks {
 }
 
 #[rstest]
+fn a_stream_origin_keeps_attempted_fallback_targets(config: RouterConfig) {
+    let router = router(
+        config,
+        json!({"fallbacks": [{"primary": ["backup", "healthy"]}]}),
+        Arc::new(ScriptedHost::default()),
+    );
+    let request = stream_request();
+    let attempted_origin = origin(json!({
+        "depth": 1,
+        "attempted_targets": [{"kind": "target", "value": {"name": "backup"}}],
+    }));
+    assert!(
+        router
+            .stream_policy(&request, &attempted_origin, None)
+            .can_fall_back
+    );
+
+    let exhausted = origin(json!({
+        "depth": 1,
+        "attempted_targets": [
+            {"kind": "target", "value": {"name": "backup"}},
+            {"kind": "target", "value": {"name": "healthy"}},
+        ],
+    }));
+    assert!(
+        !router
+            .stream_policy(&request, &exhausted, None)
+            .can_fall_back
+    );
+}
+
+#[rstest]
 #[case::names(json!(["backup"]))]
 #[case::keyed(json!([{"primary": ["backup"]}]))]
 #[case::star(json!([{"*": ["backup"]}]))]

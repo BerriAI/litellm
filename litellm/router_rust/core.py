@@ -1166,6 +1166,10 @@ def _strings(value: object) -> "tuple[str, ...]":
     return ()
 
 
+def _attempted_targets(value: object) -> tuple[object, ...]:
+    return tuple(value) if isinstance(value, (list, tuple)) else ()
+
+
 def _routed_model(request: Mapping[str, object]) -> object:
     """The request's ``model`` as a recovery of its stream names it (``RustCore.routed_name``)."""
     model: Final = request.get("model")
@@ -5655,6 +5659,7 @@ class _Driver:
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
+            attempted_targets=_attempted_targets(step.get("attempted_targets")),
             slot=slot,
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),

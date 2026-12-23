@@ -6,7 +6,7 @@
 
 use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use tracing::warn;
 
@@ -147,10 +147,60 @@ enum Next {
 
 /// An attempt the chain already made (`fallback_attempt_key`).
 #[derive(Clone, Debug, PartialEq)]
-enum Tried {
+pub(crate) enum Tried {
     Target(FallbackTarget),
     Order(String, i64),
     Failover(String, Vec<String>),
+}
+
+impl Tried {
+    pub(crate) fn wire(&self) -> Value {
+        match self {
+            Self::Target(FallbackTarget::Name(name)) => {
+                json!({"kind": "target", "value": {"name": name}})
+            }
+            Self::Target(FallbackTarget::Params(params)) => {
+                json!({"kind": "target", "value": {"params": params}})
+            }
+            Self::Order(group, order) => json!({"kind": "order", "group": group, "order": order}),
+            Self::Failover(group, ids) => json!({"kind": "failover", "group": group, "ids": ids}),
+        }
+    }
+
+    pub(crate) fn from_wire(value: Value) -> Option<Self> {
+        let Value::Object(mut object) = value else {
+            return None;
+        };
+        match object.remove("kind")?.as_str()? {
+            "target" => {
+                let Value::Object(value) = object.remove("value")? else {
+                    return None;
+                };
+                if let Some(name) = value.get("name").and_then(Value::as_str) {
+                    Some(Self::Target(FallbackTarget::Name(name.to_owned())))
+                } else {
+                    value
+                        .get("params")
+                        .cloned()
+                        .and_then(|params| match params {
+                            Value::Object(params) => {
+                                Some(Self::Target(FallbackTarget::Params(params)))
+                            }
+                            _ => None,
+                        })
+                }
+            }
+            "order" => Some(Self::Order(
+                object.remove("group")?.as_str()?.to_owned(),
+                object.remove("order")?.as_i64()?,
+            )),
+            "failover" => Some(Self::Failover(
+                object.remove("group")?.as_str()?.to_owned(),
+                serde_json::from_value(object.remove("ids")?).ok()?,
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// The fallback lists a call reads: the request's own where it passed them, else the router's.
@@ -1528,6 +1578,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: inputs.refused_ids.clone(),
             provider_refused_window: level.chain.provider_refused_window,
+            attempted_targets: level.chain.attempted.iter().map(Tried::wire).collect(),
         };
         // Every attempt runs through the host; the core records its outcome itself, as far as the
         // request's `OutcomeCallbacks` reach, except a deferred stream's: its request counts now
@@ -1813,6 +1864,7 @@ impl<H: RouterHost> Call<'_, H> {
             model_group_size: snapshot.registry.model_list_len(&target.group),
             refused_ids: Vec::new(),
             provider_refused_window: level.chain.provider_refused_window,
+            attempted_targets: level.chain.attempted.iter().map(Tried::wire).collect(),
         };
         match self.host.attempt(&attempt).await {
             Ok(output) => Ok(RouterResponse {

@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::{
     Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
@@ -43,6 +44,7 @@ pub struct StreamOrigin {
     committed_budget: Option<u32>,
     refused_ids: Vec<String>,
     provider_refused_window: bool,
+    attempted: Vec<Tried>,
 }
 
 /// A [`StreamOrigin`] as the Python host hands it back. It names the level without the params
@@ -63,6 +65,7 @@ struct Document {
     routed: Option<String>,
     refused_ids: Vec<String>,
     provider_refused_window: bool,
+    attempted_targets: Vec<Value>,
 }
 
 impl From<Document> for StreamOrigin {
@@ -81,6 +84,11 @@ impl From<Document> for StreamOrigin {
             committed_budget: document.committed_budget,
             refused_ids: document.refused_ids,
             provider_refused_window: document.provider_refused_window,
+            attempted: document
+                .attempted_targets
+                .into_iter()
+                .filter_map(Tried::from_wire)
+                .collect(),
         }
     }
 }
@@ -141,6 +149,12 @@ impl StreamOrigin {
             committed_budget: None,
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
+            attempted: attempt
+                .attempted_targets
+                .iter()
+                .cloned()
+                .filter_map(Tried::from_wire)
+                .collect(),
         }
     }
 
@@ -185,32 +199,34 @@ impl StreamOrigin {
 
     /// `has_unattempted_fallback_target`. The first attempt carries no attempted targets, so any
     /// resolved chain counts; a fallback hop has already tried its own group and the original one.
-    fn has_unattempted(&self, request: &RouterRequest, chain: Option<Vec<String>>) -> bool {
+    fn has_unattempted(&self, request: &RouterRequest, chain: Option<Vec<FallbackTarget>>) -> bool {
         let Some(chain) = chain else {
             return false;
         };
         if self.depth == 0 {
             return true;
         }
-        chain
-            .iter()
-            .any(|target| *target != self.target.group && *target != request.model)
+        chain.iter().any(|target| {
+            let identity = target.identity();
+            let model = target.model();
+            !self.attempted.contains(&Tried::Target(identity))
+                && model != Some(self.target.group.as_str())
+                && model != Some(request.model.as_str())
+        })
     }
 }
 
 /// The group names a chain targets (a dict target counts by its `model`).
-fn names(chain: Option<Vec<FallbackTarget>>) -> Option<Vec<String>> {
-    chain.map(|targets| {
-        targets
-            .iter()
-            .filter_map(|target| target.model().map(str::to_owned))
-            .collect()
-    })
+fn names(chain: Option<Vec<FallbackTarget>>) -> Option<Vec<FallbackTarget>> {
+    chain
 }
 
 /// The `content_policy_fallbacks` chain for the lookup groups: the request's list where it
 /// passed one, else the router's (`_has_content_policy_fallback`).
-fn content_policy_targets(lists: &Lists<'_>, lookup: &[&str]) -> Option<Option<Vec<String>>> {
+fn content_policy_targets(
+    lists: &Lists<'_>,
+    lookup: &[&str],
+) -> Option<Option<Vec<FallbackTarget>>> {
     lists
         .content_policy
         .map(|list| names(list.lookup_groups(lookup, lists.keys)))
@@ -231,14 +247,16 @@ fn regular_targets(
     request: &RouterRequest,
     lists: &Lists<'_>,
     lookup: &[&str],
-) -> Option<Vec<String>> {
+) -> Option<Vec<FallbackTarget>> {
     let defaults = folded_defaults(snapshot, request);
     names(
         lists
             .fallbacks
             .and_then(|list| list.lookup_groups(lookup, lists.keys)),
     )
-    .or_else(|| (!defaults.is_empty()).then(|| defaults.to_vec()))
+    .or_else(|| {
+        (!defaults.is_empty()).then(|| defaults.iter().cloned().map(FallbackTarget::Name).collect())
+    })
 }
 
 /// `_has_default_fallbacks`: the router's list, whatever the request passed.
@@ -353,6 +371,7 @@ impl<H: RouterHost> Call<'_, H> {
         provider_refused_window: bool,
     ) -> Result<super::RouterResponse<H::Response>, Error> {
         let mut chain = FallbackChain {
+            attempted: origin.attempted.clone(),
             provider_refused_window: provider_refused_window
                 || origin.provider_refused_window
                 || refused_by_provider(&failed.error),
@@ -387,6 +406,7 @@ impl<H: RouterHost> Call<'_, H> {
     ) -> Result<super::RouterResponse<H::Response>, Spent> {
         // A stream's retries start from a chain that has tried nothing.
         let mut chain = FallbackChain {
+            attempted: origin.attempted.clone(),
             provider_refused_window: origin.provider_refused_window
                 || failure.is_a("ContextWindowExceededError"),
             ..FallbackChain::default()
