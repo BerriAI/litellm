@@ -121,7 +121,6 @@ from litellm.proxy.openai_files_endpoints.file_usage_caps import (
     enforce_file_download_limit,
 )
 from litellm.proxy.openai_files_endpoints.general_upload_validation import (
-    MB,
     check_allowed_extension,
     check_blocked_extension,
     check_unsafe_filename,
@@ -736,19 +735,8 @@ async def create_file(
 
         max_file_size_mb: Final = coerce_optional_int_setting(general_settings.get("max_file_size_mb"))
 
-        # Batch uploads can be gigabytes. Starlette has already spooled the upload
-        # to disk, so stream from that handle instead of reading it into memory.
-        # Other uploads stay in-memory bytes, bounded to max_file_size_mb (plus one
-        # byte, to still tell "exactly at the limit" from "over it") when it is set,
-        # so an oversized upload cannot be read to completion before it is rejected.
-        file_source: bytes | BinaryIO
-        if purpose == "batch":
-            await file.seek(0)
-            file_source = file.file
-        elif max_file_size_mb is not None and max_file_size_mb > 0:
-            file_source = await file.read(max_file_size_mb * MB + 1)
-        else:
-            file_source = await file.read()
+        await file.seek(0)
+        file_source: Final[BinaryIO] = file.file
         custom_llm_provider = await _upload_provider(request, provider)
 
         # Extract file creation parameters using utility function

@@ -432,7 +432,7 @@ def test_mock_create_audio_file(mocker: MockerFixture, monkeypatch, llm_router: 
             return OpenAIFileObject(
                 id="dummy-id",
                 object="file",
-                bytes=len(file_data[1]) if file_data else 0,
+                bytes=len(file_data[1].read()) if file_data else 0,
                 created_at=1234567890,
                 filename=file_data[0] if file_data else "test.wav",
                 purpose=purpose_data,
@@ -530,7 +530,7 @@ def test_create_file_batch_streams_from_upload_spool(monkeypatch, llm_router: Ro
     """
     Batch uploads must be passed downstream as the upload's streamable file handle
     (Starlette's already-spooled file), not read into an in-memory bytes object, so
-    the proxy never buffers the whole payload. Non-batch uploads keep the bytes path.
+    the proxy never buffers the whole payload. Non-batch uploads take the same path.
     """
     import litellm.proxy.proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -596,9 +596,12 @@ def test_create_file_batch_streams_from_upload_spool(monkeypatch, llm_router: Ro
             headers={"Authorization": "Bearer test-key"},
         )
         assert resp.status_code == 200, resp.text
-        assert isinstance(
+        assert not isinstance(
             captured["file_elem"], (bytes, bytearray)
-        ), "non-batch upload must stay in-memory bytes"
+        ), "non-batch upload must be a streamable handle, not in-memory bytes"
+        assert (
+            captured["streamed_content"] == content
+        ), "the handle must stream the uploaded bytes"
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 

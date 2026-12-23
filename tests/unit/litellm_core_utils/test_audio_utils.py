@@ -630,3 +630,38 @@ def test_audio_file_name_of_an_open_file_is_its_name(tmp_path: Path) -> None:
     audio_path.write_bytes(_UPLOAD_CONTENT)
     with audio_path.open("rb") as audio_file:
         assert get_audio_file_name(audio_file) == str(audio_path)
+
+
+class _UploadThatRefusesWholeReads(io.BytesIO):
+    def read(self, size: int | None = -1) -> bytes:
+        assert size is not None and 0 <= size <= 1024 * 1024, f"upload was read whole, size={size}"
+        return super().read(size)
+
+
+def _one_second_wav() -> bytes:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(8000)
+        wav.writeframes(b"\x00\x01" * 8000)
+    return buffer.getvalue()
+
+
+def test_content_hash_of_a_seekable_upload_matches_its_bytes_without_reading_it_whole():
+    content: Final = os.urandom(3 * 1024 * 1024 + 17)
+    upload: Final = _UploadThatRefusesWholeReads(content)
+    _ = upload.seek(5)
+
+    assert get_audio_file_content_hash(("a.wav", upload)) == get_audio_file_content_hash(("a.wav", content))
+    assert upload.tell() == 5, "hashing must leave the upload where the caller had it"
+
+
+def test_request_duration_of_a_seekable_upload_matches_its_bytes_without_reading_it_whole():
+    content: Final = _one_second_wav()
+    upload: Final = _UploadThatRefusesWholeReads(content)
+    _ = upload.seek(0, io.SEEK_END)
+
+    assert calculate_request_duration(("a.wav", upload)) == calculate_request_duration(content) == 1.0
+    assert upload.tell() == len(content), "probing the duration must leave the upload where the caller had it"
+    assert not upload.closed, "the upload is still needed for the provider request"

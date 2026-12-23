@@ -4,7 +4,6 @@ import enum
 import gc
 import importlib
 import inspect
-import io
 import itertools
 import logging
 import os
@@ -14351,10 +14350,8 @@ async def audio_transcriptions(
             router_model_names=router_model_names,
         )
 
-        file_content: Final = await file.read()
-        file_object: Final = io.BytesIO(file_content)
-        file_object.name = file.filename
-        data["file"] = file_object
+        await file.seek(0)
+        data["file"] = (file.filename, file.file)
 
         try:
             ### CALL HOOKS ### - modify incoming data / reject request before calling the model
@@ -14374,8 +14371,6 @@ async def audio_transcriptions(
             response: Final = _UNTYPED_VALUE.validate_python(await llm_call)
         except Exception as e:
             raise e
-        finally:
-            file_object.close()  # close the file read in by io library
 
         ### ALERTING ###
         asyncio.create_task(proxy_logging_obj.update_request_status(litellm_call_id=litellm_call_id, status="success"))

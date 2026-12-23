@@ -9,7 +9,7 @@ import io
 import math
 import os
 import wave
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, pairwise, repeat, takewhile
@@ -17,7 +17,7 @@ from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
 from litellm.types.files import (
     AUDIO_FILE_TYPES,
     FILE_EXTENSIONS,
@@ -241,6 +241,31 @@ def get_audio_file_name(file_obj: object) -> str:
     return str(file_obj)
 
 
+_HASH_CHUNK_BYTES: Final = 1024 * 1024
+
+
+class _SeekableUpload(Protocol):
+    def read(self, size: int, /) -> bytes: ...
+
+    def seek(self, offset: int, /) -> object: ...
+
+    def tell(self) -> int: ...
+
+    def seekable(self) -> bool: ...
+
+
+def _seekable_content_hash(handle: _SeekableUpload) -> str:
+    position: Final = handle.tell()
+    _ = handle.seek(0)
+    try:
+        digest: Final = hashlib.sha256()
+        while chunk := handle.read(_HASH_CHUNK_BYTES):
+            digest.update(chunk)
+        return digest.hexdigest()
+    finally:
+        _ = handle.seek(position)
+
+
 def get_audio_file_content_hash(file_obj: object) -> str:
     """
     Compute SHA-256 hash of audio file content for cache keys.
@@ -279,6 +304,14 @@ def get_audio_file_content_hash(file_obj: object) -> str:
                     fallback_filename = str(file_content_obj)
             except OSError:
                 fallback_filename = str(file_content_obj)
+                file_content = None
+        elif (
+            has_attributes(file_content_obj, _SeekableUpload, "read", "seek", "tell", "seekable")
+            and file_content_obj.seekable()
+        ):
+            try:
+                return _seekable_content_hash(file_content_obj)
+            except OSError:
                 file_content = None
         elif file_content_obj is not None and has_attributes(file_content_obj, _ReadableFile, "read"):
             try:
@@ -324,6 +357,26 @@ def get_audio_file_for_health_check() -> FileTypes:
     return open(file_path, "rb")
 
 
+class _SoundFile(Protocol):
+    samplerate: int
+
+    def __len__(self) -> int: ...
+
+    def __enter__(self) -> "_SoundFile": ...
+
+    def __exit__(self, *args: object) -> None: ...
+
+
+class _SoundFileModule(Protocol):
+    SoundFile: Callable[[object], _SoundFile]
+
+
+def _upload_handle(file: object) -> object:
+    parts: Final = _file_tuple(file)
+    content: Final = parts[1] if parts is not None and len(parts) >= 2 else file
+    return None if isinstance(content, (bytes, bytearray, str, os.PathLike)) else content
+
+
 def calculate_request_duration(file: FileTypes) -> float | None:
     """
     Calculate audio duration from file content.
@@ -341,7 +394,18 @@ def calculate_request_duration(file: FileTypes) -> float | None:
         return None
 
     try:
-        import io
+        handle: Final = _upload_handle(file)
+        if has_attributes(handle, _SeekableUpload, "read", "seek", "tell", "seekable") and handle.seekable():
+            position: Final = handle.tell()
+            _ = handle.seek(0)
+            try:
+                with require_attributes(sf, _SoundFileModule, "SoundFile").SoundFile(handle) as seekable_audio:
+                    seekable_frames: Final = len(seekable_audio)
+                    if seekable_frames >= LIBSNDFILE_UNKNOWN_FRAME_COUNT:
+                        return None
+                    return seekable_frames / seekable_audio.samplerate
+            finally:
+                _ = handle.seek(position)
 
         # Handle different file input types
         file_content: bytes | None = None
