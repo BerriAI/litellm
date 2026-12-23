@@ -679,6 +679,7 @@ class _FailureRecorder(CustomLogger):
         super().__init__()
         self.failed: Final = asyncio.Event()
         self.failures: Final[list[tuple[object, object, object]]] = []
+        self.model_ids: Final[list[object]] = []
 
     async def async_log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
@@ -686,6 +687,7 @@ class _FailureRecorder(CustomLogger):
         logged: Final = kwargs.get("standard_logging_object")
         assert isinstance(logged, dict)
         self.failures.append((kwargs.get("call_type"), logged.get("custom_llm_provider"), logged.get("api_base")))
+        self.model_ids.append(logged.get("model_id"))
         self.failed.set()
 
 
@@ -729,6 +731,11 @@ _REFUSED_CONFIGS: Final = [
 ]
 
 
+_ROUTABLE_REFUSED_CONFIGS: Final = [
+    config for config in _REFUSED_CONFIGS if config[1].get("anthropic_auth_type") != "invalid"
+]
+
+
 def _logged_target(model: str, params: dict[str, str]) -> tuple[str, str]:
     return model.split("/", 1)[0], params.get("api_base", "")
 
@@ -766,6 +773,36 @@ async def test_native_messages_reports_a_refused_credential_to_failure_callbacks
     assert recorder.failures == [("anthropic_messages", *_logged_target(model, params))], (
         "the refused /v1/messages call never reached failure callbacks with its provider and api_base"
     )
+
+
+@pytest.mark.usefixtures("saved_subscriptions")
+@pytest.mark.parametrize(("model", "params", "error", "message"), _ROUTABLE_REFUSED_CONFIGS)
+@pytest.mark.asyncio
+async def test_routed_refusal_names_its_deployment_in_failure_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    params: dict[str, str],
+    error: type[litellm.BadRequestError | litellm.AuthenticationError],
+    message: str,
+) -> None:
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-api-key")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "refused",
+                "litellm_params": {"model": model, **params},
+                "model_info": {"id": "refused-deployment"},
+            }
+        ],
+        num_retries=0,
+    )
+    with respx.mock as transport, pytest.raises(error, match=message):
+        await router.aanthropic_messages(model="refused", max_tokens=16, messages=[{"role": "user", "content": "ping"}])
+    assert not transport.calls
+    await asyncio.wait_for(recorder.failed.wait(), timeout=10)
+    assert recorder.model_ids == ["refused-deployment"], "the refused call's failure event lost its deployment"
 
 
 @pytest.mark.usefixtures("saved_subscriptions")
