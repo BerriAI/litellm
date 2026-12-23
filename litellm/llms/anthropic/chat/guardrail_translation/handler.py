@@ -12,13 +12,14 @@ Pattern Overview:
 4. Apply guardrail responses back to the original structure
 """
 
+import asyncio
 import json
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, MutableSequence, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import reduce
+from functools import partial, reduce
 from itertools import chain, filterfalse, groupby, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast, overload, runtime_checkable
@@ -714,6 +715,7 @@ class _StreamedMcpScan:
     scanned: tuple[dict[str, object], ...]  # mutable-ok: guardrail rewrites land in these copies
     text_targets: tuple[tuple[int, int | None, str], ...]
     tool_calls: tuple[ChatCompletionMessageToolCall, ...]
+    tool_call_shapes: tuple[_ToolCallShape, ...]
     streamed_input_indices: frozenset[int]
 
     @classmethod
@@ -724,13 +726,27 @@ class _StreamedMcpScan:
             (index, _with_streamed_input(block, streamed_inputs.get(index))) for index, block in started_blocks
         )
         scanned: Final = tuple(deepcopy(dict(block)) for _, block in blocks)
+        tool_calls: Final = tuple(map(_streamed_mcp_tool_call, filter(_is_mcp_tool_use_block, scanned)))
         return cls(
             blocks=blocks,
             scanned=scanned,
             text_targets=_mcp_result_text_targets(scanned),
-            tool_calls=tuple(map(_streamed_mcp_tool_call, filter(_is_mcp_tool_use_block, scanned))),
+            tool_calls=tool_calls,
+            tool_call_shapes=_tool_call_shapes(tool_calls),
             streamed_input_indices=frozenset(index for index, _ in started_blocks if index in streamed_inputs),
         )
+
+
+async def _guardrailed_each_text(
+    texts: Sequence[str],
+    scan: Callable[[GenericGuardrailAPIInputs], Awaitable[GenericGuardrailAPIInputs]],
+) -> tuple[str, ...]:
+    guardrailed: Final = await asyncio.gather(*(scan(GenericGuardrailAPIInputs(texts=[text])) for text in texts))
+    return tuple(_only_text(inputs.get("texts"), text) for inputs, text in zip(guardrailed, texts, strict=True))
+
+
+def _only_text(returned: Sequence[str] | None, original: str) -> str:
+    return returned[0] if returned is not None and len(returned) == 1 else original
 
 
 def _is_mcp_tool_use_block(block: Mapping[str, object]) -> bool:
@@ -2001,8 +2017,13 @@ class AnthropicMessagesHandler(BaseTranslation):
         mcp_result_count: Final = sum(
             _is_mcp_tool_result(block_fields[content_idx]) for content_idx, _ in task_mappings
         )
-        scanned_texts: Final = [texts_to_check[idx] for idx in scan_order]
-        scanned_mappings: Final = [task_mappings[idx] for idx in scan_order]
+        mcp_texts_alone: Final = mcp_result_count > 0 and not guardrail_to_apply.scans_each_text_separately()
+        batched_mcp_count: Final = 0 if mcp_texts_alone else mcp_result_count
+        mcp_texts: Final = tuple(texts_to_check[idx] for idx in scan_order[:mcp_result_count])
+        mcp_mappings: Final = [task_mappings[idx] for idx in scan_order[:mcp_result_count]]
+        batched_order: Final = scan_order[mcp_result_count:] if mcp_texts_alone else scan_order
+        scanned_texts: Final = [texts_to_check[idx] for idx in batched_order]
+        scanned_mappings: Final = [task_mappings[idx] for idx in batched_order]
 
         # Step 2: Apply guardrail to all texts in batch
         if texts_to_check or tool_calls_to_check or web_search_strings:
@@ -2020,21 +2041,32 @@ class AnthropicMessagesHandler(BaseTranslation):
                 response,
             )
             pre_guardrail_tool_calls: Final = _tool_call_shapes(tool_calls_to_check)
+            guardrail_each_text: Final = partial(
+                _guardrailed_each_text,
+                scan=partial(
+                    guardrail_to_apply.apply_guardrail,
+                    request_data=request_data,
+                    input_type="response",
+                    logging_obj=litellm_logging_obj,
+                ),
+            )
 
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=request_data,
-                input_type="response",
-                logging_obj=litellm_logging_obj,
+            guardrailed_inputs, alone_mcp_rewrites = await asyncio.gather(
+                guardrail_to_apply.apply_guardrail(
+                    inputs=inputs,
+                    request_data=request_data,
+                    input_type="response",
+                    logging_obj=litellm_logging_obj,
+                ),
+                guardrail_each_text(mcp_texts if mcp_texts_alone else ()),
             )
 
             web_search_rewrites, reply_rewrites = _split_web_search_texts(
                 guardrailed_inputs.get("texts", []), len(web_search_strings), len(scanned_texts)
             )
+            reply_count_matches: Final = len(reply_rewrites) == len(scanned_mappings)
             rewritten_mappings: Final = (
-                scanned_mappings
-                if len(reply_rewrites) == len(scanned_mappings)
-                else scanned_mappings[mcp_result_count:]
+                scanned_mappings if reply_count_matches else scanned_mappings[batched_mcp_count:]
             )
 
             # Step 3: Map guardrail responses back to original response structure
@@ -2042,6 +2074,14 @@ class AnthropicMessagesHandler(BaseTranslation):
                 response=response,
                 responses=list(reply_rewrites[: len(rewritten_mappings)]),
                 task_mappings=rewritten_mappings,
+            )
+            mcp_rewrites: Final = (
+                alone_mcp_rewrites if mcp_texts_alone or reply_count_matches else await guardrail_each_text(mcp_texts)
+            )
+            await self._apply_guardrail_responses_to_output(
+                response=response,
+                responses=list(mcp_rewrites),
+                task_mappings=mcp_mappings,
             )
             self._write_back_web_search_strings(
                 response_content, _web_search_rewrites_by_block(web_search_strings, web_search_rewrites)
@@ -2120,9 +2160,12 @@ class AnthropicMessagesHandler(BaseTranslation):
                     self._streamed_content_blocks(responses_so_far, _MCP_BLOCK_TYPES),
                     self._streamed_tool_inputs(responses_so_far),
                 )
+                mcp_texts: Final = tuple(text for _, _, text in mcp_scan.text_targets)
+                mcp_texts_alone: Final = bool(mcp_texts) and not guardrail_to_apply.scans_each_text_separately()
+                batched_mcp_texts: Final = () if mcp_texts_alone else mcp_texts
                 texts_to_check: Final = [
                     *(target.value for target in streamed_web_search_strings),
-                    *(text for _, _, text in mcp_scan.text_targets),
+                    *batched_mcp_texts,
                     *leading_texts,
                 ]
                 if texts_to_check:
@@ -2142,11 +2185,36 @@ class AnthropicMessagesHandler(BaseTranslation):
                         user_api_key_dict,
                         key="response",
                     )
-                    _guardrailed_inputs = await guardrail_to_apply.apply_guardrail(
-                        inputs=guardrail_inputs,
-                        request_data=prepared_request_data,
-                        input_type="response",
-                        logging_obj=litellm_logging_obj,
+                    guardrail_each_text: Final = partial(
+                        _guardrailed_each_text,
+                        scan=partial(
+                            guardrail_to_apply.apply_guardrail,
+                            request_data=prepared_request_data,
+                            input_type="response",
+                            logging_obj=litellm_logging_obj,
+                        ),
+                    )
+                    _guardrailed_inputs, alone_mcp_rewrites = await asyncio.gather(
+                        guardrail_to_apply.apply_guardrail(
+                            inputs=guardrail_inputs,
+                            request_data=prepared_request_data,
+                            input_type="response",
+                            logging_obj=litellm_logging_obj,
+                        ),
+                        guardrail_each_text(mcp_texts if mcp_texts_alone else ()),
+                    )
+                    web_search_rewrites, reply_rewrites, batched_mcp_rewrites = _split_streamed_texts(
+                        _guardrailed_inputs.get("texts") or [],
+                        len(streamed_web_search_strings),
+                        len(batched_mcp_texts),
+                        len(leading_texts),
+                    )
+                    mcp_text_rewrites: Final = (
+                        alone_mcp_rewrites
+                        if mcp_texts_alone
+                        else batched_mcp_rewrites
+                        if len(batched_mcp_rewrites) == len(mcp_texts)
+                        else await guardrail_each_text(mcp_texts)
                     )
                 except ModifyResponseException as e:
                     if e.original_response is None:
@@ -2154,12 +2222,6 @@ class AnthropicMessagesHandler(BaseTranslation):
                             responses_so_far, request_data
                         )
                     raise
-                web_search_rewrites, reply_rewrites, mcp_text_rewrites = _split_streamed_texts(
-                    _guardrailed_inputs.get("texts") or [],
-                    len(streamed_web_search_strings),
-                    len(mcp_scan.text_targets),
-                    len(leading_texts),
-                )
                 returned_tool_calls: Final = _split_returned_tool_calls(
                     as_object_list(_guardrailed_inputs.get("tool_calls")),
                     len(pre_guardrail_tool_calls),
@@ -2564,7 +2626,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         cls._write_back_output_tool_calls(
             mcp_scan.scanned,
             scanned_tool_calls=mcp_scan.tool_calls,
-            pre_guardrail_tool_calls=_tool_call_shapes(mcp_scan.tool_calls),
+            pre_guardrail_tool_calls=mcp_scan.tool_call_shapes,
             returned_tool_calls=returned_tool_calls,
             guardrail_name=guardrail_name,
         )
