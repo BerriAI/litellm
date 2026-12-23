@@ -101,7 +101,16 @@ fn user_betas(headers: &Headers) -> BTreeSet<String> {
         .collect()
 }
 
-pub(super) fn without_dangerous_tool_use_betas(headers: Headers) -> Headers {
+pub(super) fn without_dangerous_tool_use_betas_the_body_sends(
+    headers: Headers,
+    body_betas: Option<&Value>,
+) -> Headers {
+    let body_sends_one = body_betas
+        .and_then(Value::as_array)
+        .is_some_and(|betas| betas.iter().filter_map(Value::as_str).any(is_dangerous_tool_use));
+    if !body_sends_one {
+        return headers;
+    }
     headers
         .into_iter()
         .filter_map(|(name, value)| {
@@ -708,7 +717,14 @@ mod tests {
         json!(["dangerous-tool-use-2099-01-01"]),
         None
     )]
-    fn dangerous_tool_use_betas_reach_only_the_body(
+    #[case::only_the_default_without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        "dangerous-tool-use-2026-09-03",
+        Value::Null,
+        Some("dangerous-tool-use-2026-09-03")
+    )]
+    fn dangerous_tool_use_betas_go_out_once(
         #[case] params: Value,
         #[case] name: &str,
         #[case] sent: &str,

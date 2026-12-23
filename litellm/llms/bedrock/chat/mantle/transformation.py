@@ -38,7 +38,7 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
     Usage: model="bedrock/mantle/anthropic.claude-mythos-preview"
     """
 
-    SENDS_DANGEROUS_TOOL_USE_BETA_HEADER = True
+    REPEATS_BODY_DANGEROUS_TOOL_USE_BETA_IN_HEADER = True
 
     def get_complete_url(
         self,

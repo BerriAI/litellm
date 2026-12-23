@@ -2671,6 +2671,14 @@ def _text_reply(request: httpx.Request) -> httpx.Response:
             id="invoke-default-and-newer-without-safeguards",
         ),
         pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {},
+            DANGEROUS_TOOL_USE_BETA,
+            DANGEROUS_TOOL_USE_BETA,
+            None,
+            id="invoke-default-without-safeguards-stays-in-the-header",
+        ),
+        pytest.param(
             "bedrock/mantle/anthropic.claude-scripted-9",
             {},
             f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
@@ -2680,7 +2688,7 @@ def _text_reply(request: httpx.Request) -> httpx.Response:
         ),
     ],
 )
-def test_bedrock_claude_chat_invoke_sends_a_dangerous_tool_use_beta_once_in_the_body(
+def test_bedrock_claude_chat_invoke_sends_a_dangerous_tool_use_beta_once(
     model: str,
     request_params: dict[str, object],
     client_betas: str,

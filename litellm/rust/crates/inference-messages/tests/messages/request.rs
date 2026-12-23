@@ -922,6 +922,13 @@ async fn safeguards_forward_a_newer_dangerous_tool_use_beta_alone(
     None,
     json!(["dangerous-tool-use-2099-01-01"])
 )]
+#[case::invoke_default_without_safeguards_stays_in_the_header(
+    "bedrock",
+    json!({}),
+    "dangerous-tool-use-2026-09-03",
+    Some("dangerous-tool-use-2026-09-03"),
+    Value::Null
+)]
 #[case::mantle_keeps_the_header(
     "bedrock_mantle",
     json!({"safeguards": []}),

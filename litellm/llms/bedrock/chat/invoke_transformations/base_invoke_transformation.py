@@ -104,6 +104,13 @@ _COHERE_INVOKE_RESPONSE: Final = TypeAdapter(_CohereInvokeResponse)
 _LLAMA_INVOKE_RESPONSE: Final = TypeAdapter(_LlamaInvokeResponse)
 _INVOKE_SERVICE_TIER_PARAMS: Final = TypeAdapter(_InvokeServiceTierParams)
 
+
+class _BodyAnthropicBetas(TypedDict, total=False):
+    anthropic_beta: ReadOnly[tuple[str, ...]]
+
+
+_BODY_ANTHROPIC_BETAS: Final = TypeAdapter(_BodyAnthropicBetas)
+
 _GUARDRAIL_CONFIG_EXPECTED_FORMAT: Final = (
     "{'guardrailIdentifier': str, 'guardrailVersion': str, 'trace': 'enabled'|'disabled'|'enabled_full'}"
 )
@@ -143,9 +150,19 @@ def bedrock_invoke_guardrail_headers(raw_guardrail_config: object) -> "dict[str,
     return {name: value for name, value in candidate_headers.items() if value is not None}
 
 
-def _without_dangerous_tool_use_betas(headers: Mapping[str, object]) -> Mapping[str, object]:
+def _body_sends_a_dangerous_tool_use_beta(body: object) -> bool:
+    try:
+        betas: Final = _BODY_ANTHROPIC_BETAS.validate_python(body).get("anthropic_beta", ())
+    except ValidationError:
+        return False
+    return any(is_dangerous_tool_use_beta(beta) for beta in betas)
+
+
+def _without_dangerous_tool_use_betas_the_body_sends(
+    headers: Mapping[str, object], body: object
+) -> Mapping[str, object]:
     betas: Final = get_anthropic_beta_from_headers(headers)
-    if not any(is_dangerous_tool_use_beta(beta) for beta in betas):
+    if not _body_sends_a_dangerous_tool_use_beta(body) or not any(is_dangerous_tool_use_beta(beta) for beta in betas):
         return headers
     kept: Final = ",".join(beta for beta in betas if beta and not is_dangerous_tool_use_beta(beta))
     others: Final = {name: value for name, value in headers.items() if name != "anthropic-beta"}
@@ -153,7 +170,7 @@ def _without_dangerous_tool_use_betas(headers: Mapping[str, object]) -> Mapping[
 
 
 class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
-    SENDS_DANGEROUS_TOOL_USE_BETA_HEADER: ClassVar[bool] = True
+    REPEATS_BODY_DANGEROUS_TOOL_USE_BETA_IN_HEADER: ClassVar[bool] = True
 
     def __init__(self, **kwargs):
         BaseConfig.__init__(self, **kwargs)
@@ -225,7 +242,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         self,
         headers: dict[str, object],
         optional_params: dict[str, object],
-        request_data: dict,
+        request_data: dict[str, object],
         api_base: str,
         api_key: str | None = None,
         model: str | None = None,
@@ -235,8 +252,8 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         return self._sign_request(
             service_name="bedrock",
             headers=headers
-            if self.SENDS_DANGEROUS_TOOL_USE_BETA_HEADER
-            else dict(_without_dangerous_tool_use_betas(headers)),
+            if self.REPEATS_BODY_DANGEROUS_TOOL_USE_BETA_IN_HEADER
+            else dict(_without_dangerous_tool_use_betas_the_body_sends(headers, request_data)),
             optional_params=optional_params,
             request_data=request_data,
             api_base=api_base,

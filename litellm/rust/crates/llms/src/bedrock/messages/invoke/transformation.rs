@@ -389,7 +389,11 @@ impl MessagesDialect for BedrockInvokeMessagesConfig {
             headers,
             &request::BEDROCK_INVOKE_REQUEST_SETTINGS,
         )?;
-        Ok((request, betas::without_dangerous_tool_use_betas(headers)))
+        let headers = betas::without_dangerous_tool_use_betas_the_body_sends(
+            headers,
+            request.params.extra.get("anthropic_beta"),
+        );
+        Ok((request, headers))
     }
 
     fn wire_body(&self, body: Value) -> Value {
