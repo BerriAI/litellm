@@ -636,7 +636,6 @@ REFUSALS: Final = (openai.OpenAIError, BaseLLMException, ValueError)
 
 CHAT_ROUTE_BUGS: Final = MappingProxyType(
     {
-        "gradient_ai": "BUG: rejects the max_retries that completion() derives from num_retries, before sending",
         "huggingface": "BUG: sends the max_retries that completion() derives from num_retries in the request body",
         "ragflow": "BUG: sends the max_retries that completion() derives from num_retries in the request body",
     }
