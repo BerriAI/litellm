@@ -19405,9 +19405,7 @@ def get_model_group_info(
             llm_router=llm_router,
             native_background_mode=native_background_mode,
         )
-        _model_group_info = (
-            registry.group(model, field="cached_info") if team_id is None else registry.group(model, team_id=team_id)
-        )
+        _model_group_info = registry.group(model, team_id=team_id)
 
         if _model_group_info is not None:
             model_groups.append(

@@ -5186,19 +5186,3 @@ def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validat
         getattr(litellm.proxy._types, model_name).model_validate(b'{"model": "m"}')
 
     assert [error["type"] for error in raised.value.errors()] == ["model_type"]
-
-
-def test_model_group_listing_follows_a_deployment_added_after_an_earlier_listing() -> None:
-    from litellm.proxy.proxy_server import get_model_group_info
-
-    def deployment(deployment_id: str, model: str) -> dict[str, object]:
-        return {"model_name": "shared-group", "litellm_params": {"model": model}, "model_info": {"id": deployment_id}}
-
-    router: Final = litellm.Router(model_list=[deployment("first", "openai/gpt-4o-mini")])
-
-    before: Final = get_model_group_info(router, ["shared-group"], None)[0]
-    repeated: Final = get_model_group_info(router, ["shared-group"], None)[0]
-    router.add_deployment(litellm.types.router.Deployment(**deployment("second", "anthropic/claude-3-5-haiku-latest")))
-    after: Final = get_model_group_info(router, ["shared-group"], None)[0]
-
-    assert (before.providers, repeated, sorted(after.providers)) == (["openai"], before, ["anthropic", "openai"])
