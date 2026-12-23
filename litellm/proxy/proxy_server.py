@@ -10888,6 +10888,7 @@ async def async_data_generator(
     stream_source: AsyncIterator[object] | None = None  # rebind-ok: bound once the keepalive policy resolves
     stream_started: bool = False  # rebind-ok: set once a ping or a hook-cleared chunk is sent, then errors go in-band
     provider_answered = False  # rebind-ok: set once the provider's first chunk arrives
+    provider_output_taken = False  # rebind-ok: set once the consumer took a provider chunk
     try:
         error_message: str | None = None
         requested_model_from_client: Final = _get_client_requested_model_for_streaming(request_data=request_data)
@@ -10952,6 +10953,9 @@ async def async_data_generator(
                 yield ": ping\n\n"
                 continue
             chunk = item
+            # Reading another chunk means the consumer took the one before it. A router that read the
+            # first chunk itself (stream_ttft_timeout) hands it over after the caller may have left.
+            provider_output_taken = provider_answered
             provider_answered = True
             chunk_received_at = time.perf_counter()
             if needs_per_chunk_hook:
@@ -11161,7 +11165,7 @@ async def async_data_generator(
             release_reservation_if_unbilled=client_disconnected
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
             left_before_provider_output=client_disconnected
-            and not provider_answered
+            and not provider_output_taken
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
         )
 
