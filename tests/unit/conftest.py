@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import gc
 import importlib
 import logging
 import os
@@ -281,9 +282,15 @@ def pytest_collectstart() -> None:
     _allow_loopback_only()
 
 
+def pytest_collection_finish() -> None:
+    gc.freeze()
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_setup() -> None:
     _allow_loopback_only()
+    if gc.get_freeze_count() == 0:
+        gc.freeze()
 
 
 def _run_coroutine_if_needed(result: object) -> None:

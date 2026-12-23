@@ -1,10 +1,9 @@
 """Username and password login for the admin configured through UI_USERNAME / UI_PASSWORD."""
 
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import ceil
-from types import MappingProxyType
 from typing import Final, TypeAlias
 
 from litellm.proxy.control_plane.auth.jwt import SessionTokenCodec
@@ -38,7 +37,7 @@ class LoginThrottle:
         self._now = now
         self._failures = failures
         self._lockout_seconds = lockout_seconds
-        self._misses: Mapping[tuple[str, str], tuple[float, ...]] = MappingProxyType({})
+        self._misses: dict[tuple[str, str], tuple[float, ...]] = {}
 
     def _recent(self, key: tuple[str, str]) -> tuple[float, ...]:
         cutoff: Final = self._now() - self._lockout_seconds
@@ -51,34 +50,21 @@ class LoginThrottle:
         return max(0.0, recent[-1] + self._lockout_seconds - self._now())
 
     def record_failure(self, key: tuple[str, str]) -> None:
+        """Keeps keys ordered by their latest miss, which the monotonic clock makes the insertion order."""
         now: Final = self._now()
         cutoff: Final = now - self._lockout_seconds
-        active: Final = {
-            tracked_key: tuple(at for at in misses if at > cutoff)
-            for tracked_key, misses in self._misses.items()
-            if any(at > cutoff for at in misses)
-        }
-        updated: Final = {**active, key: (*active.get(key, ()), now)}
-        self._misses = self._bounded(updated)
-
-    @staticmethod
-    def _bounded(
-        misses: Mapping[tuple[str, str], tuple[float, ...]],
-    ) -> Mapping[tuple[str, str], tuple[float, ...]]:
-        if len(misses) <= MAX_TRACKED_LOGIN_KEYS:
-            return MappingProxyType(dict(misses))
-        oldest: Final = min(misses, key=lambda tracked_key: misses[tracked_key][-1])
-        return MappingProxyType(
-            {tracked_key: values for tracked_key, values in misses.items() if tracked_key != oldest}
-        )
+        recent: Final = tuple(at for at in self._misses.pop(key, ()) if at > cutoff)
+        self._misses[key] = (*recent, now)
+        while (oldest := next(iter(self._misses))) != key and (
+            self._misses[oldest][-1] <= cutoff or len(self._misses) > MAX_TRACKED_LOGIN_KEYS
+        ):
+            del self._misses[oldest]
 
     def tracked(self) -> int:
         return len(self._misses)
 
     def reset(self, key: tuple[str, str]) -> None:
-        self._misses = MappingProxyType(
-            {tracked_key: misses for tracked_key, misses in self._misses.items() if tracked_key != key}
-        )
+        _ = self._misses.pop(key, None)
 
 
 class LoginService:
