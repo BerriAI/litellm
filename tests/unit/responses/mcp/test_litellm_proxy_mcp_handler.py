@@ -1124,11 +1124,26 @@ _ON_THE_REQUEST: Final = MappingProxyType(
 )
 
 
+_OPTED_OUT_KEY: Final = MappingProxyType(
+    {
+        "metadata": {
+            "logging": [
+                {
+                    "callback_name": "langfuse",
+                    "callback_type": "success",
+                    "callback_vars": {"turn_off_message_logging": False},
+                }
+            ]
+        }
+    }
+)
+
+
 async def _model_request_log(redacted_by: str) -> Logging:
     """The model request's own log, set up as the proxy sets it up for a body, key or team that turns logging off."""
     from litellm.proxy.proxy_server import ProxyConfig
 
-    settings: Final = dict(_ON_THE_REQUEST.get(redacted_by, {}))
+    settings: Final = dict({**_ON_THE_REQUEST, "nothing, its key opts out": _OPTED_OUT_KEY}.get(redacted_by, {}))
     body: Final = settings.pop("body", {})
     data: Final = await add_litellm_data_to_request(
         data={"model": "gpt-4o-mini", "input": "hi", "litellm_call_id": "model-request", **body},
@@ -1287,7 +1302,7 @@ async def test_redaction_keeps_a_failed_tools_text_from_every_failure_logger(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("redacted_by", ["nothing", "the proxy", *_ON_THE_REQUEST])
+@pytest.mark.parametrize("redacted_by", ["nothing", "nothing, its key opts out", "the proxy", *_ON_THE_REQUEST])
 async def test_a_successful_tools_arguments_and_result_are_logged_only_while_the_request_logs_messages(
     monkeypatch: pytest.MonkeyPatch, redacted_by: str
 ) -> None:
@@ -1296,7 +1311,7 @@ async def test_a_successful_tools_arguments_and_result_are_logged_only_while_the
 
     logged: Final = _LoggedOutcomes()
     monkeypatch.setattr(litellm, "callbacks", [logged])
-    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted_by == "the proxy")
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted_by in ("the proxy", "nothing, its key opts out"))
 
     result: Final = await _call_the_tool(
         _serve_an_in_process_tool(monkeypatch, tool),
@@ -1307,8 +1322,8 @@ async def test_a_successful_tools_arguments_and_result_are_logged_only_while_the
     assert result == "found private-note"
     (payload,) = logged.success_payloads
     assert payload["metadata"]["mcp_tool_call_metadata"]["mcp_server_name"] == "report_api"
-    assert ("private-note" in str(payload)) is (redacted_by == "nothing")
-    assert ("private-note" in str(logged.logged_requests)) is (redacted_by == "nothing")
+    assert ("private-note" in str(payload)) is redacted_by.startswith("nothing")
+    assert ("private-note" in str(logged.logged_requests)) is redacted_by.startswith("nothing")
 
 
 @pytest.mark.asyncio

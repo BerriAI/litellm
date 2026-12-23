@@ -1126,10 +1126,10 @@ class LiteLLM_Proxy_MCP_Handler:
                         },
                     },
                 }
-                if isinstance(request_logging_obj, LiteLLMLoggingObj) and should_redact_message_logging(
-                    request_logging_obj.model_call_details
-                ):
-                    logging_request_data["turn_off_message_logging"] = True
+                if isinstance(request_logging_obj, LiteLLMLoggingObj):
+                    logging_request_data["turn_off_message_logging"] = should_redact_message_logging(
+                        request_logging_obj.model_call_details
+                    )
                 if litellm_trace_id:
                     logging_request_data["litellm_trace_id"] = litellm_trace_id
                 if request_trace_id:

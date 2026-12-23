@@ -6,7 +6,7 @@ The scripted MCP server, the Akto `/api/http-proxy` service and the callback sin
 
 import json
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -26,7 +26,7 @@ from integration._support.mcp import (
     tool_calls,
 )
 from integration._support.process import owned_proxy_process
-from integration._support.wire import Reply, Wire, wire_server
+from integration._support.wire import Reply, Request, Wire, wire_server
 from pydantic import JsonValue
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -44,6 +44,47 @@ def _answer(params: Mapping[str, object]) -> Mapping[str, object]:
     arguments: Final = params["arguments"]
     assert isinstance(arguments, dict), params
     return {"content": [{"type": "text", "text": f"reply to {arguments['note']}"}], "isError": arguments["fail"]}
+
+
+def _model_that_calls(tool: str, arguments: Mapping[str, object]) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        if request.method == "GET":
+            return Reply(body=b'{"object": "list", "data": []}')
+        turns: Final = json.loads(request.body)["input"]
+        answered: Final = any(isinstance(turn, dict) and turn.get("type") == "function_call_output" for turn in turns)
+        output: Final = (
+            {
+                "type": "message",
+                "id": "msg_done",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "done", "annotations": []}],
+            }
+            if answered
+            else {
+                "type": "function_call",
+                "id": "fc_lookup",
+                "call_id": "call_lookup",
+                "name": tool,
+                "arguments": json.dumps(arguments),
+                "status": "completed",
+            }
+        )
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": f"resp_{uuid.uuid4().hex}",
+                    "object": "response",
+                    "created_at": 1,
+                    "status": "completed",
+                    "model": "gpt-4o-mini",
+                    "output": [output],
+                    "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                }
+            ).encode()
+        )
+
+    return respond
 
 
 def _config(root: Path, akto_url: str, *, redact: bool, ledger: bool) -> Path:
@@ -118,6 +159,49 @@ class Rig:
         assert [call["body"]["params"]["arguments"] for call in tool_calls(self.peer.drain())] == [arguments]
         scans: Final = tuple(json.loads(request.body) for request in self.akto.drain())
         assert any(marker in str(scan["requestPayload"]) and reply in str(scan["responsePayload"]) for scan in scans)
+        return self._logs(key)
+
+    def call_from_a_model(self, marker: str, *, key_redacts: bool) -> Logged:
+        """Has a model call the tool through /v1/responses with a key that sets message logging itself."""
+        key: Final = self.scenario.key(
+            object_permission={"mcp_servers": [self.server_id]},
+            metadata={
+                "logging": [
+                    {
+                        "callback_name": "langfuse",
+                        "callback_type": "failure",
+                        "callback_vars": {"turn_off_message_logging": str(key_redacts).lower()},
+                    }
+                ]
+            },
+        )
+        arguments: Final = {"note": marker, "fail": False}
+        with wire_server(_model_that_calls(f"{self.alias}-lookup", arguments)) as provider:
+            model: Final = self.scenario.model(model="openai/responses/gpt-4o-mini", api_base=f"{provider.url}/v1")
+            self.peer.drain()
+            self.sink.drain()
+            response: Final = self.proxy.client.post(
+                "/v1/responses",
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "model": model,
+                    "input": "look it up",
+                    "tools": [
+                        {
+                            "type": "mcp",
+                            "server_url": f"litellm_proxy/mcp/{self.alias}",
+                            "server_label": "litellm",
+                            "require_approval": "never",
+                        }
+                    ],
+                },
+                timeout=90,
+            )
+        assert response.status_code == 200, response.text
+        assert [call["body"]["params"]["arguments"] for call in tool_calls(self.peer.drain())] == [arguments]
+        return self._logs(key)
+
+    def _logs(self, key: str) -> Logged:
         (stored,) = eventually(
             lambda: read_rows(SPEND_ROWS, (sha256(key.encode()).hexdigest(), "call_mcp_tool")),
             lambda rows: len(rows) == 1,
@@ -213,3 +297,23 @@ def test_a_redacting_callback_loses_the_arguments_and_the_callbacks_around_it_ke
         ] * 3, (name, event)
     assert _tool_call(logged.row["metadata"])["arguments"] == {"note": marker, "fail": False}
     assert _object(logged.row["proxy_server_request"])["arguments"] == {"note": marker, "fail": False}
+
+
+@pytest.mark.parametrize(
+    ("rig", "key_redacts"),
+    [((False, True), True), ((True, True), False)],
+    ids=["per_callback-ledger_rows-key_redacts", "global-ledger_rows-key_opts_out"],
+    indirect=["rig"],
+)
+def test_a_tool_run_for_a_model_is_logged_the_way_the_key_sets_message_logging(rig: Rig, key_redacts: bool) -> None:
+    marker: Final = "content-" + uuid.uuid4().hex
+
+    logged: Final = rig.call_from_a_model(marker, key_redacts=key_redacts)
+
+    assert (marker in json.dumps(logged.row)) is not key_redacts, logged.row
+    for name, event in logged.events.items():
+        shown = not key_redacts and name not in REDACTED_PROBES
+        assert (marker in json.dumps(event["tool_call"])) is shown, (name, event)
+        assert (f"reply to {marker}" in json.dumps(event["payload"])) is shown, (name, event)
+        assert shown or marker not in json.dumps(event), (name, event)
+    assert float(str(logged.row["spend"])) == COST, logged.row
