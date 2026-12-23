@@ -207,5 +207,7 @@ def test_a_route_limited_key_does_not_get_what_would_add_to_a_route_it_can_reach
         Permission.MCP_SERVER_HEALTH_RUN,
         Permission.MCP_SUBMISSION_READ,
         Permission.MCP_TOOLSET_READ,
+        Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
+        Permission.GUARDRAIL_APPROVE,
     }

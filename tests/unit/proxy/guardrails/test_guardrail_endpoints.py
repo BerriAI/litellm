@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, create_autospec
 import httpx
 import pytest
 import yaml
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import JsonValue, ValidationError
 from pytest_mock import MockerFixture
 
@@ -60,6 +60,7 @@ from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 
 MOCK_ADMIN_USER = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+_REQUEST: Final = Request(scope={"type": "http"})
 from litellm.proxy.guardrails.guardrail_registry import (
     InMemoryGuardrailHandler,
     encrypt_guardrail_litellm_params,
@@ -456,7 +457,7 @@ async def test_get_guardrail_info_404s_stale_db_backed_entry(mocker, mock_prisma
     mock_in_memory_handler.get_source.return_value = "db"
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_guardrail_info("stale-db-id")
+        await get_guardrail_info("stale-db-id", request=_REQUEST)
 
     assert exc_info.value.status_code == 404
     assert "not found" in str(exc_info.value.detail)
@@ -661,7 +662,7 @@ async def test_get_guardrail_info_from_db(mocker, mock_prisma_client):
     """Test getting guardrail info from DB"""
     mocker.patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
 
-    response: Final = await get_guardrail_info("test-db-guardrail")
+    response: Final = await get_guardrail_info("test-db-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "test-db-guardrail"
     assert response.guardrail_name == "Test DB Guardrail"
@@ -682,7 +683,7 @@ async def test_get_guardrail_info_tolerates_invalid_stored_stream_scope(mocker, 
         }
     )
 
-    response = await get_guardrail_info("test-db-guardrail")
+    response = await get_guardrail_info("test-db-guardrail", request=_REQUEST)
 
     assert response.litellm_params.stream_scope is None
 
@@ -724,7 +725,7 @@ async def test_get_guardrail_info_normalizes_invalid_scope_from_db(
         mock_in_memory_handler,
     )
 
-    response: Final = await get_guardrail_info("invalid-scope-db-guardrail")
+    response: Final = await get_guardrail_info("invalid-scope-db-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "invalid-scope-db-guardrail"
     assert response.litellm_params is not None
@@ -745,7 +746,7 @@ async def test_get_guardrail_info_from_config(mocker, mock_prisma_client, mock_i
     # Mock DB to return None
     mock_prisma_client.db.litellm_guardrailstable.find_unique = AsyncMock(return_value=None)
 
-    response = await get_guardrail_info("test-config-guardrail")
+    response = await get_guardrail_info("test-config-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "test-config-guardrail"
     assert response.guardrail_name == "Test Config Guardrail"
@@ -767,7 +768,7 @@ async def test_get_guardrail_info_not_found(mocker, mock_prisma_client, mock_in_
     mock_in_memory_handler.get_guardrail_by_id.return_value = None
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_guardrail_info("non-existent-guardrail")
+        await get_guardrail_info("non-existent-guardrail", request=_REQUEST)
 
     assert exc_info.value.status_code == 404
     assert "not found" in str(exc_info.value.detail)
@@ -826,7 +827,7 @@ async def test_get_guardrail_info_without_prisma_returns_config_guardrail(mocker
         mock_in_memory_handler,
     )
 
-    response = await get_guardrail_info("test-config-guardrail")
+    response = await get_guardrail_info("test-config-guardrail", request=_REQUEST)
 
     assert response.guardrail_id == "test-config-guardrail"
     assert response.guardrail_name == "Test Config Guardrail"
@@ -843,7 +844,7 @@ async def test_get_guardrail_info_without_prisma_404s_unknown_id(mocker, mock_in
     mock_in_memory_handler.get_guardrail_by_id.return_value = None
 
     with pytest.raises(HTTPException) as exc_info:
-        await get_guardrail_info("non-existent-guardrail")
+        await get_guardrail_info("non-existent-guardrail", request=_REQUEST)
 
     assert exc_info.value.status_code == 404
 
@@ -3097,7 +3098,7 @@ async def test_get_guardrail_info_endpoint_config_guardrail(mocker):
     )
 
     # Call endpoint and expect GuardrailInfoResponse
-    result = await get_guardrail_info(guardrail_id="test-config-guardrail")
+    result = await get_guardrail_info(guardrail_id="test-config-guardrail", request=_REQUEST)
 
     # Verify the response is of the correct type
     assert isinstance(result, GuardrailInfoResponse)
@@ -3131,7 +3132,7 @@ async def test_get_guardrail_info_endpoint_db_guardrail(mocker):
     )
 
     # Call endpoint and expect GuardrailInfoResponse
-    result = await get_guardrail_info(guardrail_id="test-db-guardrail")
+    result = await get_guardrail_info(guardrail_id="test-db-guardrail", request=_REQUEST)
 
     # Verify the response is of the correct type
     assert isinstance(result, GuardrailInfoResponse)

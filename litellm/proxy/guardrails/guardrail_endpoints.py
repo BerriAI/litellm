@@ -11,7 +11,20 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType, UnionType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, Union, cast, get_args, get_origin
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+)
 from urllib.parse import ParseResult, ParseResultBytes, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -63,9 +76,11 @@ from litellm.proxy.guardrails.response_handlers import (
     GuardrailEndpointResponse,
     StandardGuardrailResponseHandler,
 )
+from litellm.proxy.guardrails.role_rules import guardrail_for_role
 from litellm.proxy.guardrails.usage_endpoints import router as guardrails_usage_router
-from litellm.proxy.management.roles.authorize import may, role_route
+from litellm.proxy.management.roles.authorize import may, opened_by_role, role_route
 from litellm.proxy.management.roles.permissions import Permission
+from litellm.proxy.management.roles.untyped import as_fields
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_api_key_has_admin_view,
@@ -349,13 +364,28 @@ async def list_guardrails():
     return _get_guardrails_list_response(_guardrails_config)
 
 
+async def _let_in_by_role(request: Request) -> bool:
+    return opened_by_role(request)
+
+
+# A role alone shows no guardrail's settings, not even of the caller's own teams. Resolved after the caller.
+_LetInByRole: TypeAlias = Annotated[bool, Depends(_let_in_by_role)]
+
+
+def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) -> GuardrailInfoResponse:
+    seen: Final = guardrail_for_role(_as_str_object_mapping(guardrail), omit_hidden=True)
+    return GuardrailInfoResponse(**seen, guardrail_definition_location=location)
+
+
 @router.get(
     "/v2/guardrails/list",
     tags=["Guardrails"],
     response_model=ListGuardrailsResponse,
 )
+@role_route(Permission.GUARDRAIL_READ)
 async def list_guardrails_v2(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    let_in_by_role: _LetInByRole = False,
 ):
     """
     List the guardrails that are available in the database using GuardrailRegistry
@@ -393,8 +423,10 @@ async def list_guardrails_v2(
     from litellm.proxy.proxy_server import prisma_client
 
     is_admin: Final = user_api_key_has_admin_view(user_api_key_dict)
+    reads_all: Final = not is_admin and may(user_api_key_dict, Permission.GUARDRAIL_READ)
 
     try:
+        other_teams: Final[list[GuardrailInfoResponse]] = []  # mutable-ok: filled beside main's two lists
         guardrails = (
             await GUARDRAIL_REGISTRY.get_all_guardrails_from_db(prisma_client=prisma_client)
             if prisma_client is not None
@@ -407,12 +439,14 @@ async def list_guardrails_v2(
             allowed: Final[list[Guardrail]] = []
             for g in guardrails:
                 g_team_id = g.get("team_id")
-                if g_team_id is None or g_team_id in caller_team_ids:
+                if not let_in_by_role and (g_team_id is None or g_team_id in caller_team_ids):
                     allowed.append(g)
                 else:
                     gid = g.get("guardrail_id")
                     if gid:
                         excluded_guardrail_ids.add(gid)
+                    if reads_all:
+                        other_teams.append(_listed_for_role(g, "db"))
             guardrails = allowed
 
         guardrail_configs: Final[list[GuardrailInfoResponse]] = []
@@ -459,7 +493,9 @@ async def list_guardrails_v2(
                 continue
             if not is_admin:
                 g_team_id = guardrail.get("team_id")
-                if g_team_id is not None and g_team_id not in caller_team_ids:
+                if let_in_by_role or (g_team_id is not None and g_team_id not in caller_team_ids):
+                    if reads_all:
+                        other_teams.append(_listed_for_role(guardrail, "config"))
                     continue
             in_memory_litellm_params_raw = guardrail.get("litellm_params")
             in_memory_litellm_params_dict = (
@@ -488,7 +524,7 @@ async def list_guardrails_v2(
             )
             seen_guardrail_ids.add(gid)
 
-        return ListGuardrailsResponse(guardrails=guardrail_configs)
+        return ListGuardrailsResponse(guardrails=[*guardrail_configs, *other_teams])
     except Exception as e:
         verbose_proxy_logger.exception("Error getting guardrails from db: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -1132,11 +1168,27 @@ def _row_to_submission_item(row: "LiteLLM_GuardrailsTable") -> GuardrailSubmissi
     )
 
 
+def _submission_for_role(row: "LiteLLM_GuardrailsTable", caller: UserAPIKeyAuth) -> GuardrailSubmissionItem:
+    """Another team's submission. Until it is decided, whoever may approve it sees who sent it and its address."""
+    item: Final = _row_to_submission_item(row)
+    reviewing: Final = row.status == "pending_review" and may(caller, Permission.GUARDRAIL_APPROVE)
+    seen: Final = guardrail_for_role(item.model_dump(), reviewing=reviewing)
+    return item.model_copy(
+        update={
+            "litellm_params": seen["litellm_params"],
+            "guardrail_info": seen["guardrail_info"],
+            "submitted_by_user_id": item.submitted_by_user_id if reviewing else None,
+            "submitted_by_email": None,
+        }
+    )
+
+
 @router.get(
     "/guardrails/submissions",
     tags=["Guardrails"],
     response_model=ListGuardrailSubmissionsResponse,
 )
+@role_route(Permission.GUARDRAIL_READ)
 async def list_guardrail_submissions(
     status: str | None = None,
     team_id: str | None = None,
@@ -1165,14 +1217,14 @@ async def list_guardrail_submissions(
     # Proxy Admin would (no writes — registration / approval still gated
     # elsewhere by their own per-action checks).
     is_admin: Final = user_api_key_has_admin_view(user_api_key_dict)
-    visible_team_ids: list[str] | None = None
-    if not is_admin:
-        visible_team_ids = await _get_user_team_ids(user_api_key_dict)
-        if team_id is not None and team_id not in visible_team_ids:
-            raise HTTPException(
-                status_code=403,
-                detail=f"You are not a member of team {team_id!r}",
-            )
+    reads_all: Final = not is_admin and may(user_api_key_dict, Permission.GUARDRAIL_READ)
+    own_team_ids: Final = None if is_admin else await _get_user_team_ids(user_api_key_dict)
+    visible_team_ids: Final = None if reads_all else own_team_ids
+    if visible_team_ids is not None and team_id is not None and team_id not in visible_team_ids:
+        raise HTTPException(
+            status_code=403,
+            detail=f"You are not a member of team {team_id!r}",
+        )
 
     try:
         where_clause: Final[dict[str, object]] = {"team_id": {"not": None}}
@@ -1195,6 +1247,13 @@ async def list_guardrail_submissions(
         rejected: Final = sum(1 for r in all_team_rows if (r.status or "active") == "rejected")
 
         # Apply filters to get the submissions list
+        def is_own(row: "LiteLLM_GuardrailsTable") -> bool:
+            return own_team_ids is None or row.team_id in own_team_ids
+
+        def searchable_text(row: "LiteLLM_GuardrailsTable", stored: str) -> str:
+            """All of an unparsed ``guardrail_info`` for a row the caller sees whole, else only its description."""
+            return stored if is_own(row) else str(as_fields(_parse_json_field(stored)).get("description", ""))
+
         rows = all_team_rows
         if status:
             rows = [r for r in rows if r.status == status]
@@ -1210,10 +1269,12 @@ async def list_guardrail_submissions(
                     isinstance(r.guardrail_info, dict)
                     and search_lower in str((r.guardrail_info or {}).get("description", "")).lower()
                 )
-                or (isinstance(r.guardrail_info, str) and search_lower in r.guardrail_info.lower())
+                or (isinstance(r.guardrail_info, str) and search_lower in searchable_text(r, r.guardrail_info).lower())
             ]
 
-        items: Final = [_row_to_submission_item(r) for r in rows]
+        items: Final = [
+            _row_to_submission_item(r) if is_own(r) else _submission_for_role(r, user_api_key_dict) for r in rows
+        ]
         return ListGuardrailSubmissionsResponse(
             submissions=items,
             summary=GuardrailSubmissionSummary(
@@ -1233,6 +1294,7 @@ async def list_guardrail_submissions(
     tags=["Guardrails"],
     response_model=GuardrailSubmissionItem,
 )
+@role_route(Permission.GUARDRAIL_READ)
 async def get_guardrail_submission(
     guardrail_id: str,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -1252,6 +1314,8 @@ async def get_guardrail_submission(
         if not is_admin:
             visible_team_ids: Final = await _get_user_team_ids(user_api_key_dict)
             if row.team_id is None or row.team_id not in visible_team_ids:
+                if row.team_id is not None and may(user_api_key_dict, Permission.GUARDRAIL_READ):
+                    return _submission_for_role(row, user_api_key_dict)
                 raise HTTPException(
                     status_code=403,
                     detail="You are not a member of the team that owns this submission",
@@ -1641,7 +1705,8 @@ async def patch_guardrail(
     tags=["Guardrails"],
     dependencies=[Depends(user_api_key_auth)],
 )
-async def get_guardrail_info(guardrail_id: str):
+@role_route(Permission.GUARDRAIL_READ)
+async def get_guardrail_info(guardrail_id: str, request: Request):
     """
     Get detailed information about a specific guardrail by ID
 
@@ -1696,6 +1761,12 @@ async def get_guardrail_info(guardrail_id: str):
 
         if result is None:
             raise HTTPException(status_code=404, detail=f"Guardrail with ID {guardrail_id} not found")
+
+        if opened_by_role(request):
+            return {
+                **guardrail_for_role(_as_str_object_mapping(result)),
+                "guardrail_definition_location": guardrail_definition_location,
+            }
 
         litellm_params: Final[LitellmParams | dict | None] = result.get("litellm_params")
         result_litellm_params_dict: Final = (
