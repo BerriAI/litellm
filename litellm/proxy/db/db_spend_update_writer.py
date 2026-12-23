@@ -1721,6 +1721,7 @@ class DBSpendUpdateWriter:
             payload=payload_copy,
         )
         self._record_request_error_safely(payload=payload_copy, prisma_client=prisma_client)
+        self._record_lens_session_turn_safely(payload=payload_copy, prisma_client=prisma_client)
         await self._run_spend_update_step(
             "add_spend_log_transaction_to_daily_org_transaction",
             self.add_spend_log_transaction_to_daily_org_transaction(
@@ -3567,6 +3568,17 @@ class DBSpendUpdateWriter:
             entity_type="tag",
             entity_id_field="tag",
         )
+
+    @staticmethod
+    def _record_lens_session_turn_safely(*, payload: SpendLogsPayload, prisma_client: PrismaClient | None) -> None:
+        if prisma_client is None:
+            return
+        try:
+            from litellm.proxy.db.lens_session_rollup import record_lens_session_turn
+
+            record_lens_session_turn(payload)
+        except Exception as error:  # noqa: BLE001  # Lens rollup failure must not skip sibling writes
+            _report_spend_update_step_failure("record_lens_session_turn", payload=payload, exc=error)
 
     def _record_request_error_safely(self, *, payload: SpendLogsPayload, prisma_client: PrismaClient | None) -> None:
         try:

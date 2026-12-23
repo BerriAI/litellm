@@ -2739,3 +2739,34 @@ model LiteLLM_ChatUIMessage {
 
   @@id([conversation_id, seq])
 }
+
+/// One row per agent session per UTC day, filled from each spend log as it is written.
+/// `prs` is the only column rewritten later, by the Lens PR link sync.
+model LiteLLM_DailyLensSession {
+  date            String
+  session_id      String
+  root_session_id String
+  user_id         String    @default("")
+  team_id         String    @default("")
+  harness         String    @default("")
+  spend           Float     @default(0.0)
+  requests        BigInt    @default(0)
+  tokens          BigInt    @default(0)
+  edits           BigInt    @default(0)
+  lines_added     BigInt    @default(0)
+  lines_removed   BigInt    @default(0)
+  commits         BigInt    @default(0)
+  pushes          BigInt    @default(0)
+  test_runs       BigInt    @default(0)
+  test_failures   BigInt    @default(0)
+  prs_created     BigInt    @default(0)
+  pushed          Json      @default("[]")
+  prs             Json      @default("[]")
+  first_seen      DateTime?
+  last_seen       DateTime?
+  updated_at      DateTime  @default(now())
+
+  @@id([date, session_id])
+  @@index([root_session_id])
+  @@index([team_id, date])
+}

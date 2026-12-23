@@ -48,6 +48,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     get_litellm_metadata_from_kwargs,
     loads_json_object,
+    proxy_request_headers,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.internal_call_metadata import (
@@ -80,6 +81,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     compaction_summary,
     with_compaction_summary,
 )
+from litellm.proxy.spend_tracking.lens_tool_events import event_json, harness_from_user_agent, tool_events
 from litellm.rust_bridge.lens import lens_tags
 from litellm.secret_managers.main import str_to_bool
 from litellm.types.router import DeploymentTypedDict, LiteLLM_Params, SilentExperimentFlag
@@ -702,6 +704,40 @@ def _with_lens_tags(payload: SpendLogsPayload, messages: object) -> SpendLogsPay
     return {**payload, "request_tags": safe_dumps([*caller_tags, *tags])}
 
 
+def _header(headers: Mapping[str, object], name: str) -> str:
+    return next((value for key, value in headers.items() if key.lower() == name and isinstance(value, str)), "")
+
+
+def lens_session_facts(call_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """What the agent did on this request, for ``spend_logs_metadata.lens``."""
+    headers: Final = proxy_request_headers(as_str_mapping(call_kwargs.get("litellm_params"))) or {}
+    harness_id: Final = _header(headers, "x-moyai-harness-id")
+    parent: Final = _header(headers, "x-parent-session-id")
+    events: Final = tool_events(call_kwargs.get("messages"), call_kwargs.get("input"))
+    facts: Final = {
+        "v": 1,
+        "harness": f"moyai:{harness_id}" if harness_id else harness_from_user_agent(_header(headers, "user-agent")),
+        "events": [event_json(event) for event in events],
+    }
+    return {**facts, "parent_session_id": parent} if parent else facts
+
+
+def _with_lens_session_facts(payload: SpendLogsPayload, call_kwargs: Mapping[str, object]) -> SpendLogsPayload:
+    if not payload["session_id"] or os.getenv("LITELLM_LENS_OUTCOMES", "").strip().lower() == "false":
+        return payload
+    facts: Final = lens_session_facts(call_kwargs)
+    if not (facts.get("harness") or facts.get("events") or facts.get("parent_session_id")):
+        return payload  # no agent signal on this request, so leave the row as it was
+    metadata: Final = loads_json_object(payload["metadata"] or "{}") or {}
+    caller: Final = as_str_mapping(metadata.get("spend_logs_metadata")) or {}
+    spend_logs_metadata: Final = {**caller, "lens": facts}
+    return {**payload, "metadata": safe_dumps({**metadata, "spend_logs_metadata": spend_logs_metadata})}
+
+
+def _with_lens(payload: SpendLogsPayload, call_kwargs: Mapping[str, object]) -> SpendLogsPayload:
+    return _with_lens_session_facts(_with_lens_tags(payload, call_kwargs.get("messages")), call_kwargs)
+
+
 def get_logging_payload(
     kwargs: dict[str, object] | None,
     response_obj: object,
@@ -711,11 +747,10 @@ def get_logging_payload(
 ) -> SpendLogsPayload:
     call_kwargs: Final = kwargs if kwargs is not None else {}
 
-    messages: Final = call_kwargs.get("messages")
     if uses_spend_logs_ledger():
-        return _with_lens_tags(
+        return _with_lens(
             spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router),  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
-            messages,
+            call_kwargs,
         )
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
@@ -724,7 +759,7 @@ def get_logging_payload(
         legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
     )
     return cast(  # cast-ok: the conformed copy has the payload's keys
-        SpendLogsPayload, conform_spend_log_columns(_with_lens_tags(payload, messages), containers_only=True)
+        SpendLogsPayload, conform_spend_log_columns(_with_lens(payload, call_kwargs), containers_only=True)
     )
 
 

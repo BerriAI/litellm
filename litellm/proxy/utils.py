@@ -10715,6 +10715,7 @@ async def _total_queued_spend_transactions(prisma_client: PrismaClient) -> int:
         model_usage_queue_size: Final = len(prisma_client.model_usage_transactions)
     async with prisma_client._autorouter_turn_transactions_lock:
         autorouter_queue_size: Final = len(prisma_client.autorouter_turn_transactions)
+    from litellm.proxy.db.lens_session_rollup import pending_lens_session_rows
     from litellm.proxy.db.shadow_eval_funnel import pending_shadow_eval_funnel_events
 
     async with prisma_client.baseline_accounting_lock:
@@ -10727,6 +10728,7 @@ async def _total_queued_spend_transactions(prisma_client: PrismaClient) -> int:
         + autorouter_queue_size
         + baseline_queue_size
         + pending_shadow_eval_funnel_events()
+        + pending_lens_session_rows()
     )
 
 
@@ -10971,6 +10973,13 @@ async def _run_spend_logs_job(
         await flush_shadow_eval_funnel(prisma_client)
     except Exception as funnel_err:  # noqa: BLE001  # a drain bug must not abort the spend job
         verbose_proxy_logger.error("Spend tracking - shadow eval funnel drain failed: %s", funnel_err)
+
+    try:
+        from litellm.proxy.db.lens_session_rollup import flush_lens_session_rollup
+
+        await flush_lens_session_rollup(prisma_client)
+    except Exception as lens_err:  # noqa: BLE001  # a drain bug must not abort the spend job
+        verbose_proxy_logger.error("Spend tracking - Lens session rollup drain failed: %s", lens_err)
 
 
 async def _flush_autorouter_turns(

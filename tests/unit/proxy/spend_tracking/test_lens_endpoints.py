@@ -91,3 +91,37 @@ def test_only_teams_well_below_the_org_cache_share_are_flagged():
         ("low_cache_hit_rate", "Raise prompt cache hits for cold-alias")
     ]
     assert found[0].monthly_savings == pytest.approx(round(org_share * 1_000 * (0.8 - 0.08), 2))
+
+
+def test_with_merged_prs_fills_teams_and_months_from_links():
+    from litellm.proxy.spend_tracking.lens_endpoints import with_merged_prs
+    from litellm.proxy.spend_tracking.lens_pr_links import LensSessionRow
+
+    insights = build_insights(
+        (_row("lens:task:feature", 2.0, team="t1"),), (_TotalsRow(month="2026-12", spend=2.0, tokens=10),), 1, 30
+    )
+    merged = [{"repo": "acme/app", "number": 1, "state": "merged", "merged_at": "2026-11-30T00:00:00Z"}]
+    sessions = (
+        LensSessionRow(
+            date="2026-12-01", session_id="a", root_session_id="a", team_id="t1", user_id="u", spend=1.0, prs=merged
+        ),
+        LensSessionRow(
+            date="2026-12-01",
+            session_id="b",
+            root_session_id="b",
+            team_id=None,
+            user_id="v",
+            spend=4.0,
+            prs=[{"repo": "acme/app", "number": 2, "state": "merged"}],
+        ),
+    )
+    filled = with_merged_prs(insights, sessions, {}, "2026-12")
+    assert {team.team_id: team.merged_prs for team in filled.by_team} == {"t1": 1, None: 1}
+    assert {month.month: month.merged_prs for month in filled.by_month} == {"2026-11": 1, "2026-12": 1}
+
+
+def test_with_merged_prs_leaves_none_when_nothing_tracked():
+    from litellm.proxy.spend_tracking.lens_endpoints import with_merged_prs
+
+    insights = build_insights((_row("lens:task:feature", 2.0),), (), 0, 30)
+    assert with_merged_prs(insights, (), {}, "2026-12").by_team[0].merged_prs is None
