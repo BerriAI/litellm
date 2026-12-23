@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import litellm
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames
 from litellm.proxy.management_helpers import audit_logs as audit_logs_module
@@ -702,6 +703,22 @@ async def test_stdout_audit_callback_redacts_passwords_inside_json_encoded_field
     printed = json.loads(json.loads(stdout.flushed)["updated_values"])
     assert printed["team_id"] == "team-1"
     assert json.loads(printed["metadata"]) == {"password": "REDACTED", "region": "eu"}
+
+
+@pytest.mark.asyncio
+async def test_stdout_audit_callback_redacts_values_nested_past_the_depth_limit(monkeypatch: pytest.MonkeyPatch):
+    stdout = _FlushedStdout()
+    metadata = json.dumps({"password": "p-deep"})
+    for _ in range(DEFAULT_MAX_RECURSE_DEPTH // 11 + 2):
+        nested: object = metadata
+        for _ in range(10):
+            nested = [nested]
+        metadata = json.dumps(nested)
+    updated_values = json.dumps({"team_id": "team-1", "metadata": metadata})
+    await _send_audit_logs(monkeypatch, stdout, ["stdout"], [_stdout_audit_log("audit-1", updated_values)])
+
+    assert "p-deep" not in stdout.flushed, stdout.flushed[-300:]
+    assert json.loads(json.loads(stdout.flushed)["updated_values"])["team_id"] == "team-1"
 
 
 @pytest.mark.asyncio

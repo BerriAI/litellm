@@ -24,6 +24,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.secret_redaction import REDACTED
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.proxy._types import (
     AUDIT_ACTIONS,
@@ -119,9 +120,9 @@ def _redact_json_string(value: str, depth: int) -> str:
 
 
 def _redact_json_values(value: JsonValue, depth: int = 0) -> object:
-    """Redacts sensitive keys, including inside strings that hold a JSON object or array, such as team metadata."""
+    """Redacts sensitive keys, including inside strings that hold a JSON object or array, such as team metadata. Anything past the depth limit is redacted whole, since it went unchecked."""
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
-        return value
+        return REDACTED
     match value:
         case dict():
             return redact_credentials_in_payload(
