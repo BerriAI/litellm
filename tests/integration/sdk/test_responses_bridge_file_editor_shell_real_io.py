@@ -64,13 +64,25 @@ def _claude_edit_turn(editor_input: dict[str, JsonValue], editor_result: dict[st
             "print(56)\nEOF\n",
         ),
         (
+            {"command": "create", "file_text": "it's\nprint(56)"},
+            {"type": "text_editor_code_execution_create_result", "is_file_update": True},
+            "",
+            "it's\nprint(56)",
+        ),
+        (
+            {"command": "create", "file_text": ""},
+            {"type": "text_editor_code_execution_create_result", "is_file_update": True},
+            "",
+            "",
+        ),
+        (
             {"command": "str_replace", "old_str": "55", "new_str": "56"},
             {"type": "text_editor_code_execution_str_replace_result", "lines": ["-total = 55", "+total = 56"]},
             "",
             "total = 56\nprint(total)\n",
         ),
     ],
-    ids=["view_range", "create", "str_replace"],
+    ids=["view_range", "create", "create_without_trailing_newline", "create_empty", "str_replace"],
 )
 def test_bash_running_the_code_interpreter_call_code_makes_claudes_file_edit(
     tmp_path: Path,

@@ -313,10 +313,11 @@ def claude_code_execution_code(tool_input: object) -> str:
     match file_edit:
         case _ClaudeFileView(view_range=view_range):
             return _file_view_command(path, view_range)
+        case _ClaudeFileCreate(file_text=file_text) if not file_text.endswith("\n"):
+            return f"printf %s {shlex.quote(file_text)} > {path}"
         case _ClaudeFileCreate(file_text=file_text):
             delimiter: Final = _heredoc_delimiter(file_text)
-            body: Final = file_text if file_text.endswith("\n") else f"{file_text}\n"
-            return f"cat > {path} <<'{delimiter}'\n{body}{delimiter}"
+            return f"cat > {path} <<'{delimiter}'\n{file_text}{delimiter}"
         case _ClaudeFileStrReplace(old_str=old_str, new_str=new_str):
             return (
                 "python3 - <<'EOF'\n"

@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
@@ -469,12 +469,80 @@ def claude_computer_member_call_message(computer_call: Mapping[str, object]) -> 
     )
 
 
-def with_native_computer_calls(completion_request: Mapping[str, object]) -> Mapping[str, object]:
-    if not any(_is_native_computer_tool(tool) for tool in parts_of(completion_request.get("tools"))):
-        return completion_request
+def with_computer_calls_as_declared(completion_request: Mapping[str, object]) -> Mapping[str, object]:
+    tools: Final = parts_of(completion_request.get("tools"))
+    if any(map(_is_native_computer_tool, tools)):
+        return _with_computer_calls_rewritten(completion_request, _is_toolset_computer_call, _native_computer_call)
+    if any(map(_is_computer_toolset, tools)) and not any(map(_is_function_named_computer, tools)):
+        return _with_computer_calls_rewritten(completion_request, _is_native_computer_call, _toolset_computer_call)
+    return completion_request
+
+
+def _with_computer_calls_rewritten(
+    completion_request: Mapping[str, object],
+    needs_rewrite: Callable[[object], bool],
+    rewritten: Callable[[object], object],
+) -> Mapping[str, object]:
     return {
         **completion_request,
-        "messages": [_with_native_computer_call(message) for message in parts_of(completion_request.get("messages"))],
+        "messages": [
+            _with_rewritten_calls(message, needs_rewrite, rewritten)
+            for message in parts_of(completion_request.get("messages"))
+        ],
+    }
+
+
+def _with_rewritten_calls(
+    message: object, needs_rewrite: Callable[[object], bool], rewritten: Callable[[object], object]
+) -> object:
+    tool_calls: Final = parts_of(message_field(message, "tool_calls"))
+    fields: Final = _fields(message) if any(map(needs_rewrite, tool_calls)) else None
+    if fields is None:
+        return message
+    return {**fields, "tool_calls": [rewritten(tool_call) for tool_call in tool_calls]}
+
+
+def _is_computer_toolset(tool: object) -> bool:
+    return message_field(tool, "type") == CLAUDE_COMPUTER_TOOLSET_TYPE
+
+
+def _is_function_named_computer(tool: object) -> bool:
+    return message_field(message_field(tool, "function"), "name") == COMPUTER_TOOLSET_NAME
+
+
+def _is_native_computer_call(tool_call: object) -> bool:
+    return _native_computer_action(tool_call) is not None
+
+
+def _native_computer_action(tool_call: object) -> tuple[str, Mapping[str, object]] | None:
+    function: Final = message_field(tool_call, "function")
+    arguments: Final = message_field(function, "arguments")
+    if (
+        _is_toolset_computer_call(tool_call)
+        or message_field(function, "name") != COMPUTER_TOOLSET_NAME
+        or not isinstance(arguments, str)
+    ):
+        return None
+    match loads_json_object(arguments):
+        case {"action": str() as action, **member_input}:
+            return action, member_input
+        case _:
+            return None
+
+
+def _toolset_computer_call(tool_call: object) -> object:
+    fields: Final = _fields(tool_call)
+    native_action: Final = _native_computer_action(tool_call)
+    if fields is None or native_action is None:
+        return tool_call
+    member, member_input = native_action
+    return {
+        **fields,
+        "function": {"name": member, "arguments": json.dumps(member_input)},
+        "provider_specific_fields": {
+            **(as_str_mapping(fields.get("provider_specific_fields")) or {}),
+            "toolset_name": COMPUTER_TOOLSET_NAME,
+        },
     }
 
 
@@ -486,14 +554,6 @@ def _is_native_computer_tool(tool: object) -> bool:
         and tool_type.startswith("computer_")
         and message_field(tool, "name") == COMPUTER_TOOLSET_NAME
     )
-
-
-def _with_native_computer_call(message: object) -> object:
-    tool_calls: Final = parts_of(message_field(message, "tool_calls"))
-    fields: Final = _fields(message) if any(map(_is_toolset_computer_call, tool_calls)) else None
-    if fields is None:
-        return message
-    return {**fields, "tool_calls": [_native_computer_call(tool_call) for tool_call in tool_calls]}
 
 
 def _fields(value: object) -> Mapping[str, object] | None:

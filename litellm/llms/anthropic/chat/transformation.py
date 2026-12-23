@@ -2015,7 +2015,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 # Namespace is a grouping container (e.g. codex's multi_agent_v1).
                 # Extract its nested tools and map them individually.
                 for nested in tool.get("tools") or []:
-                    if "input_schema" in nested:
+                    if "input_schema" in nested or _reaches_anthropic_as_sent(nested):
                         # Already in Anthropic format.
                         anthropic_tools.append(nested)
                     elif "function" not in nested and "name" in nested:

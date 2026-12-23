@@ -2457,6 +2457,39 @@ async def test_previous_response_id_after_a_toolset_turn_sends_its_click_as_a_na
 
 
 @pytest.mark.asyncio
+async def test_previous_response_id_after_a_native_computer_turn_sends_its_click_as_a_toolset_member_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    native_turn: Final = _stored_claude_turn(respx_mock, [_COMPUTER_USE_PREVIEW], (_NATIVE_CTRL_CLICK_CALL,))
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=_anthropic_message({"type": "text", "text": "Done."})
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([native_turn])):
+        await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input=[
+                {
+                    "type": "computer_call_output",
+                    "call_id": "toolu_click",
+                    "output": {"type": "computer_screenshot", "image_url": _WHITE_PIXEL_DATA_URL},
+                }
+            ],
+            tools=[_COMPUTER_USE_PREVIEW],
+            api_key="mock_api_key",
+        )
+
+    sent: Final = json.loads(route.calls.last.request.content)["messages"]
+    assert sent[1]["content"] == [_CTRL_CLICK_MEMBER_CALL]
+    assert (sent[2]["content"][0]["tool_use_id"], sent[2]["content"][0].get("toolset_name")) == (
+        "toolu_click",
+        "computer",
+    )
+
+
+@pytest.mark.asyncio
 async def test_previous_response_id_after_a_reply_that_got_a_late_code_result_sends_that_result_back_to_claude(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -11863,6 +11863,24 @@ def test_namespace_member_claude_cannot_express_answers_400_naming_it_or_drops_u
     assert [sent_tool["name"] for sent_tool in json.loads(route.calls.last.request.content)["tools"]] == ["lookup"]
 
 
+@pytest.mark.parametrize("toolset_type", ["computer_toolset_20260801", "browser_toolset_20260801"])
+def test_toolset_inside_a_namespace_reaches_anthropic_as_sent(respx_mock: respx.MockRouter, toolset_type: str):
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_anthropic_message_body([{"type": "text", "text": "ok"}], "end_turn"))
+    )
+    lookup_member: Final = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+
+    litellm.completion(
+        model="anthropic/claude-sonnet-5-5",
+        api_key="mock_api_key",
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "namespace", "name": "ns", "tools": [{"type": toolset_type}, lookup_member]}],
+    )
+
+    sent_tools: Final = json.loads(route.calls.last.request.content)["tools"]
+    assert [sent_tool.get("name", sent_tool["type"]) for sent_tool in sent_tools] == [toolset_type, "lookup"]
+
+
 @pytest.mark.parametrize(
     "tool, message",
     [
