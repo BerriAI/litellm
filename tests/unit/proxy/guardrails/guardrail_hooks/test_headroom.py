@@ -4451,14 +4451,19 @@ async def test_gateway_turn_offers_no_redrive_while_its_policy_pipeline_runs_ano
     [
         ([{"name": HEADROOM_RETRIEVE_TOOL_NAME, "input_schema": {"type": "object"}}], True),
         (
+            [{"type": "function", "function": {"name": HEADROOM_RETRIEVE_TOOL_NAME, "parameters": {"type": "object"}}}],
+            True,
+        ),
+        (
             [
                 {"name": HEADROOM_RETRIEVE_TOOL_NAME, "input_schema": {"type": "object"}},
                 {"name": "fetch_url", "input_schema": {"type": "object"}},
             ],
             False,
         ),
+        ([{"type": "url", "name": HEADROOM_RETRIEVE_TOOL_NAME, "url": "https://example.invalid/mcp"}], False),
     ],
-    ids=["retrieve_tool", "another_tool"],
+    ids=["retrieve_tool", "retrieve_function", "another_tool", "retrieve_name_on_a_server_tool"],
 )
 async def test_a_turn_sent_without_tools_takes_only_the_retrieve_tool_headroom_adds(
     headroom_tools: list[dict[str, object]], forwarded: bool

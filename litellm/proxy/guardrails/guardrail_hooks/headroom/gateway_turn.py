@@ -10,7 +10,6 @@ from typing import Final, TypeAlias
 from pydantic import TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.litellm_core_utils.prompt_templates.factory import has_tool_with_name
 from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
 from litellm.proxy.guardrails.guardrail_hooks.content_text import (
@@ -247,9 +246,20 @@ def redrive_request(answer: object, allowed_tools: Sequence[Mapping[str, object]
     return RedriveRequest(messages, checked_tools, round_no)
 
 
-def _only_tool_named(tools: object, name: str) -> bool:
+def _is_client_function_named(tool: object, name: str) -> bool:
+    fields: Final = as_str_mapping(tool) or {}
+    match fields.get("type"):
+        case "function":
+            return (as_str_mapping(fields.get("function")) or {}).get("name") == name
+        case None | "custom":
+            return fields.get("name") == name and as_str_mapping(fields.get("input_schema")) is not None
+        case _:
+            return False
+
+
+def _only_client_functions_named(tools: object, name: str) -> bool:
     listed: Final = as_object_list(tools)
-    return bool(listed) and all(has_tool_with_name([tool], name) for tool in listed or ())
+    return bool(listed) and all(_is_client_function_named(tool, name) for tool in listed or ())
 
 
 def request_rewrites(
@@ -258,13 +268,13 @@ def request_rewrites(
     """Headroom leaves out a tool_choice naming a tool it deferred. Any other key it leaves out stays as sent.
 
     A request sent without tools takes Headroom's tools only when they are just ``added_tool``, the tool Headroom
-    offers the model to fetch content it cut.
+    offers the model to fetch content it cut, defined as a function the client runs.
     """
     sent: Final = tuple(key for key in _REWRITABLE_KEYS if key in payload)
     tools: Final = body.get("tools")
     added: Final = (
         {"tools": tools}
-        if added_tool is not None and "tools" not in payload and _only_tool_named(tools, added_tool)
+        if added_tool is not None and "tools" not in payload and _only_client_functions_named(tools, added_tool)
         else {}
     )
     return {**{key: body[key] for key in sent if key in body}, **added}, tuple(
