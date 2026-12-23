@@ -29,6 +29,8 @@ _PROMPT_KEY: Final = re.compile(
     r"(\\(?<!\\\\)\\*)[\"'](?i:" + _PROMPT_KEYS + r")(\\+)[\"']\s*:\s*"
     r"|\"(?i:" + _PROMPT_KEYS + r")[\"']\s*:\s*"
     r"|'(?i:" + _PROMPT_KEYS + r")[\"']\s*:\s*"
+    r"|c(?<!\wc)(?i:ontents?)\s*=\s*"
+    r"|C(?<!\wC)(?i:ontents?)\s*=\s*"
     r"|i(?<!\wi)(?i:nput_value)\s*=\s*"
     r"|I(?<!\wI)(?i:nput_value)\s*=\s*"
 )
@@ -36,20 +38,22 @@ _QUOTES: Final = ('"', "'")
 _CLOSING_BRACKETS: Final = MappingProxyType({"[": "]", "{": "}"})
 _BACKSLASH_RUN: Final = re.compile(r"\\*")
 _LINE_BREAK: Final = re.compile(r"[\n\r]")
+_LINE_BREAKS: Final = r"\n\r"
+_CLOSES: Final = "(?![A-Za-z0-9_])"
 
 
 def _backslashes(count: int) -> str:
     return r"\\{" + str(count) + "}"
 
 
-def _string_body(quote: str, run: int) -> str:
-    other: Final = "[^" + quote + r"\\\n\r]"
-    return other + "*(?:" + _escape(other, quote, run) + other + "*)*"
+def _string_body(quote: str, run: int, excluded: str) -> str:
+    other: Final = "[^" + quote + r"\\" + excluded + "]"
+    return other + "*(?:" + _escape(other, quote, run, excluded) + other + "*)*"
 
 
-def _escape(other: str, quote: str, run: int) -> str:
+def _escape(other: str, quote: str, run: int, excluded: str) -> str:
     if not run:
-        return r"\\[^\n\r]"
+        return r"\\[^" + excluded + "]" if excluded else r"\\[\s\S]"
     period: Final = 2 << run.bit_length()
     escaped_quote: Final = _backslashes(run + period // 2) + quote
     partial_period: Final = r"\\{1," + str(period - 1) + "}" + other
@@ -57,12 +61,18 @@ def _escape(other: str, quote: str, run: int) -> str:
 
 
 def _quoted_string(quote: str, run: int) -> str:
-    return _backslashes(run) + quote + _string_body(quote, run) + _backslashes(run) + quote
+    return _backslashes(run) + quote + _string_rest(quote, run)
+
+
+def _string_rest(quote: str, run: int) -> str:
+    closing: Final = _backslashes(run) + quote
+    same_line: Final = _string_body(quote, run, _LINE_BREAKS) + closing
+    return "(?:" + same_line + "|" + _string_body(quote, run, "") + closing + _CLOSES + ")"
 
 
 @lru_cache(maxsize=64)
 def _string_end(quote: str, run: int) -> re.Pattern[str]:
-    return re.compile(_string_body(quote, run) + _backslashes(run) + quote)
+    return re.compile(_string_rest(quote, run))
 
 
 @lru_cache(maxsize=64)
@@ -89,9 +99,10 @@ def redact_prompt_leaks_in_error_string(text: str, marker: str = REDACTED_BY_LIT
     Strip echoed request input from provider error strings and from the strings inside a provider error's fields.
 
     The value after every quoted prompt-bearing key (``"input": ...``, ``'Messages': [...]``, any case) and after
-    Pydantic's ``input_value=`` is replaced in place. A key written with backslash-escaped quotes (a JSON body
-    embedded in a JSON string, at any depth) gets a replacement escaped the same way, so the surrounding text stays
-    valid. A value cut off before its closing quote ends at the next line break, since a quoted string never holds one.
+    Pydantic's ``input_value=`` or a repr's ``content=`` is replaced in place. A key written with backslash-escaped
+    quotes (a JSON body embedded in a JSON string, at any depth) gets a replacement escaped the same way, so the
+    surrounding text stays valid. A quoted value runs to its closing quote, across line breaks when that quote is not followed by a letter,
+    digit or underscore. Otherwise the value was cut off and ends at its first line break.
     """
     if not text:
         return text

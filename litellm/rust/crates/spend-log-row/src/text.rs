@@ -21,7 +21,7 @@ static PROMPT_KEY: LazyLock<Regex> = LazyLock::new(|| {
     keys.sort_unstable();
     let keys = keys.join("|");
     Regex::new(&format!(
-        r#"\\+["'](?i:{keys})\\+["']\s*:\s*|["'](?i:{keys})["']\s*:\s*|\b(?i:input_value)\s*=\s*"#
+        r#"\\+["'](?i:{keys})\\+["']\s*:\s*|["'](?i:{keys})["']\s*:\s*|\b(?i:contents?|input_value)\s*=\s*"#
     ))
     .expect("prompt key pattern compiles")
 });
@@ -74,17 +74,27 @@ fn line_end(text: &[u8], from: usize) -> usize {
 fn string_end(text: &[u8], from: usize, quoting: Quoting) -> Option<usize> {
     let period = 2 * (quoting.run + 1).next_power_of_two();
     let mut index = from;
+    let mut crossed_line = false;
     loop {
         let after = index + backslash_run(text, index);
         let run = (after - index) % period;
         index = match *text.get(after)? {
-            b'\n' | b'\r' => return None,
-            byte if byte != quoting.quote => after + 1,
-            _ if run == quoting.run => return Some(after + 1),
+            byte if byte != quoting.quote => {
+                crossed_line |= matches!(byte, b'\n' | b'\r');
+                after + 1
+            }
+            _ if run == quoting.run => return closed_string_end(text, after + 1, crossed_line),
             _ if run == quoting.run + period / 2 => after + 1,
             _ => return None,
         };
     }
+}
+
+fn closed_string_end(text: &[u8], end: usize, crossed_line: bool) -> Option<usize> {
+    let followed_by_word = text
+        .get(end)
+        .is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'_');
+    (!crossed_line || !followed_by_word).then_some(end)
 }
 
 fn token_end(text: &[u8], index: usize, quoting: Quoting) -> Option<usize> {
@@ -171,8 +181,9 @@ fn redaction(quoting: Quoting) -> String {
 
 /// `redact_prompt_leaks_in_error_string(text)`: error text, or a string inside a provider error's
 /// fields such as a raw upstream body, with the value after every prompt-bearing key (any case,
-/// quoted or backslash-escaped at any depth) and after `input_value=` redacted in place. A value cut
-/// off before its closing quote ends at the next line break.
+/// quoted or backslash-escaped at any depth) and after `input_value=` or `content=` redacted in place.
+/// A quoted value runs to its closing quote, across line breaks when no letter, digit or underscore
+/// follows that quote. Otherwise it was cut off and ends at its first line break.
 pub(crate) fn redact_prompt_leaks_in_error_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut position = 0;

@@ -5108,6 +5108,10 @@ def test_redact_prompt_leaks_keeps_an_escaped_json_body_valid_at_every_depth(
             '{"messages": [\n  {"content": "secret prompt"},\n  {"content": "secret prompt"',
             '{"messages": "REDACTED_BY_LITELM"',
         ),
+        (
+            '{"input": "secret prompt cut\nLiteLLM: fallback also failed: {"input": "secret prompt"}',
+            '{"input": "REDACTED_BY_LITELM"\nLiteLLM: fallback also failed: {"input": "REDACTED_BY_LITELM"}',
+        ),
     ],
     ids=[
         "string_before_litellm_lines",
@@ -5116,10 +5120,45 @@ def test_redact_prompt_leaks_keeps_an_escaped_json_body_valid_at_every_depth(
         "array_cut_inside_a_string",
         "escaped_array_cut_between_items",
         "pretty_printed_array_cut_between_items_runs_to_the_end",
+        "string_before_a_later_echoed_key",
     ],
 )
 def test_redact_prompt_leaks_ends_a_cut_off_value_at_its_line_break(error_text: str, redacted: str) -> None:
     assert _redact_prompt_leaks_in_error_string(error_text) == redacted
+
+
+@pytest.mark.parametrize(
+    ("error_text", "redacted"),
+    [
+        ('{"input": "line one secret\nline two secret"}', '{"input": "REDACTED_BY_LITELM"}'),
+        (
+            "{'messages': [{'content': 'line one secret\r\nline two secret'}]}",
+            "{'messages': \"REDACTED_BY_LITELM\"}",
+        ),
+        (
+            '{"error": "{\\"input\\": \\"line one secret\nline two secret\\"}"}',
+            '{"error": "{\\"input\\": \\"REDACTED_BY_LITELM\\"}"}',
+        ),
+        (
+            'Error: "input": "line one secret\nline two secret" was rejected',
+            'Error: "input": "REDACTED_BY_LITELM" was rejected',
+        ),
+    ],
+    ids=["json_string", "repr_string_in_a_list", "escaped_string", "plain_text"],
+)
+def test_redact_prompt_leaks_redacts_a_quoted_value_across_line_breaks_to_its_closing_quote(
+    error_text: str, redacted: str
+) -> None:
+    assert _redact_prompt_leaks_in_error_string(error_text) == redacted
+
+
+def test_redact_prompt_leaks_redacts_the_content_of_an_object_repr() -> None:
+    error_text: Final = "1 validation error\n  input_value=Message(role='user', content='secret prompt', Contents = 'x')"
+
+    assert _redact_prompt_leaks_in_error_string(error_text) == (
+        "1 validation error\n  input_value=Message(role='user', content=\"REDACTED_BY_LITELM\", "
+        'Contents = "REDACTED_BY_LITELM")'
+    )
 
 
 def test_sanitize_error_information_redacts_every_prompt_key_in_error_text() -> None:

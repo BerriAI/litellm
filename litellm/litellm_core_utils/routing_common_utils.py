@@ -229,7 +229,7 @@ def truncate_fallback_error_detail(detail: str) -> str:
     if len(detail) <= ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS:
         return detail
     dropped: Final = len(detail) - ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS
-    return f"{detail[:ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS]}\n... [truncated {dropped} characters]"
+    return f"{detail[:ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS]}... [truncated {dropped} characters]"
 
 
 ROUTER_OUTCOME_LEAD: Final = "\n\nLiteLLM: model group '"

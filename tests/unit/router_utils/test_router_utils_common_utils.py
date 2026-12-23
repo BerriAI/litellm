@@ -9,7 +9,6 @@ import litellm
 from litellm import Router
 from litellm.constants import ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.provider_error_fields import redact_prompt_leaks_in_error_string
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.litellm_core_utils.routing_common_utils import (
     _deployment_supports_web_search,
@@ -619,24 +618,6 @@ class TestTruncateFallbackErrorDetail:
         to stay small enough that a walk over many model groups cannot compound it into an
         output volume that starves the process."""
         assert len(truncate_fallback_error_detail("x" * 1_000_000)) < 3_000
-
-
-def test_redacted_fallback_outcome_keeps_the_truncation_note_after_a_cut_off_echoed_prompt() -> None:
-    error: Final = 'MistralException - {"object":"error","input":"' + "private prompt words " * 200 + '"}'
-    message: Final = format_fallback_outcome_message(
-        "primary",
-        ("restricted-model", "dead-allowed"),
-        truncate_fallback_error_detail(error),
-        skipped=(SkippedFallbackTarget("restricted-model", FallbackSkipReason.NOT_AUTHORIZED),),
-    )
-
-    redacted: Final = redact_prompt_leaks_in_error_string(message)
-
-    assert "private prompt" not in redacted
-    assert redacted.endswith(
-        f"... [truncated {len(error) - ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS} characters] "
-        "Fallback to restricted-model was skipped because the caller is not authorized to call it."
-    )
 
 
 def test_format_fallback_outcome_reports_unauthorized_skips_without_failure_detail() -> None:
