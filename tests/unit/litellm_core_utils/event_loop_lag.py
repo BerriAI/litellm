@@ -42,10 +42,7 @@ async def timed_with_loop_lags(run: Callable[[], Awaitable[T]]) -> tuple[T, floa
             finished.set()
 
     gc.freeze()
-    try:
-        (result, took), lags = await asyncio.gather(timed(), loop_wake_lags(finished))
-    finally:
-        gc.unfreeze()
+    (result, took), lags = await asyncio.gather(timed(), loop_wake_lags(finished))
     return result, took, lags
 
 

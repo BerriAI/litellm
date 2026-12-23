@@ -289,6 +289,10 @@ def pytest_collectstart() -> None:
     _allow_loopback_only()
 
 
+def pytest_collection_finish() -> None:
+    gc.freeze()
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_setup() -> None:
     _allow_loopback_only()

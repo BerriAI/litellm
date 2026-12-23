@@ -1,4 +1,3 @@
-import gc
 import importlib
 import os
 import shlex
@@ -264,10 +263,7 @@ class TestUvicornArgv:
 
         params: Final = _uvicorn_params(uvicorn_argv((), {}))
         assert params["factory"] is True
-        try:
-            served: Final = import_from_string(cast(str, params["app"]))()
-        finally:
-            gc.unfreeze()
+        served: Final = import_from_string(cast(str, params["app"]))()
         assert served is importlib.import_module("gateway.main").app
 
 
