@@ -262,7 +262,7 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
         call_type=CallTypes.completion,
         compression_trigger=1000,
         embedding_model="text-embedding-3-small",
-        embedding_model_params={"api_key": "sk-test"},
+        embedding_model_params={"api_key": "<API_KEY>"},
     )
 
     assert json.loads(route.calls.last.request.content) == {
@@ -675,7 +675,7 @@ def test_a_bound_follow_up_makes_one_embedding_call_whether_it_keeps_or_drops_it
         compression_trigger=2000,
         compression_target=1000,
         embedding_model="text-embedding-3-small",
-        embedding_model_params={"api_key": "sk-test"},
+        embedding_model_params={"api_key": "<API_KEY>"},
     )
 
     assert route.call_count == 1
@@ -716,7 +716,7 @@ def test_a_bound_follow_up_with_nothing_left_to_cut_drops_its_thinking_without_a
         compression_trigger=2000,
         compression_target=1000,
         embedding_model="text-embedding-3-small",
-        embedding_model_params={"api_key": "sk-test"},
+        embedding_model_params={"api_key": "<API_KEY>"},
     )
 
     assert not _replays_any_thinking(result["messages"])
