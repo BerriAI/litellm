@@ -15,10 +15,11 @@ concurrency:
 jobs:
   publish:
     name: Publish to the Marketplace
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/vscode-extension-v')
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # Marketplace Trusted Publishing exchanges the GitHub OIDC token for a publish credential
+      id-token: write
     timeout-minutes: 15
     defaults:
       run:
