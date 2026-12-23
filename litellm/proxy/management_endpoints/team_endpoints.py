@@ -7016,6 +7016,10 @@ async def list_team_v2(
     )
 
 
+_TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
+ WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))"""
+
+
 async def _authorize_and_filter_teams(
     user_api_key_dict: UserAPIKeyAuth,
     user_id: str | None,
@@ -7077,12 +7081,16 @@ async def _authorize_and_filter_teams(
             if team.members_with_roles and any(m.get("user_id") == user_id for m in team.members_with_roles)
         ]
 
-    response: Final = await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True})
     if not user_id:
         # Proxy admin: all teams
-        return list(response)
+        return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
 
-    # Prisma can't filter JSON arrays, so membership is filtered in Python
+    member_team_ids: Final = [
+        row["team_id"] for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
+    ]
+    response: Final = await _raw_team_db(TeamRepository(prisma_client)).find_many(
+        where={"team_id": {"in": member_team_ids}}, include={"litellm_model_table": True}
+    )
     return [
         team
         for team in response
