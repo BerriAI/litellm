@@ -117,7 +117,7 @@ def reloading_router(monkeypatch: pytest.MonkeyPatch) -> litellm.Router:
 
     router: Final = litellm.Router(model_list=[])
     monkeypatch.setattr(proxy_server, "llm_router", router)
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-reload-test-salt")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "reload-test-salt")
     return router
 
 
@@ -133,9 +133,9 @@ def test_reload_only_decrypts_the_rows_that_changed(
     decrypted: Final[list[str]] = []
     real_decrypt: Final = proxy_server.decrypt_value_helper
 
-    def counting_decrypt(value: str, key: str, **kwargs: Any) -> str | None:
+    def counting_decrypt(value: str, key: str, return_original_value: bool = False) -> str | None:
         decrypted.append(value)
-        return real_decrypt(value=value, key=key, **kwargs)
+        return real_decrypt(value=value, key=key, return_original_value=return_original_value)
 
     monkeypatch.setattr(proxy_server, "decrypt_value_helper", counting_decrypt)
     changed: Final = _db_row("m7", api_key="rotated")
@@ -197,13 +197,13 @@ def test_reload_decrypts_every_row_again_after_the_salt_key_changes(
     reloading_router: litellm.Router, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config: Final = ProxyConfig()
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-the-right-salt")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-right-salt")
     row: Final = _db_row("m", api_key="stored")
     row.litellm_params["model"] = "openai/gpt-3.5-turbo"
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-a-wrong-salt")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "a-wrong-salt")
     config._add_deployment(db_models=[_reread(row)])
 
-    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-the-right-salt")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-right-salt")
 
     assert config._add_deployment(db_models=[_reread(row)]) == 1
     assert reloading_router.registry().deployment("m").litellm_params.api_key == "stored"
@@ -219,7 +219,7 @@ async def test_adding_a_model_only_asks_its_own_endpoint_for_model_info(
     config._add_deployment(db_models=[_reread(old)])
     asked: Final[list[str]] = []
 
-    async def record(*args: Any, **kwargs: Any) -> None:
+    async def record(*_args: object, **kwargs: object) -> None:
         asked.append(str(kwargs.get("api_base")))
 
     monkeypatch.setattr("litellm.llms.openai_like.model_info.get_openai_compatible_model_info", record)
