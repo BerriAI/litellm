@@ -2,6 +2,7 @@
 Unit tests for Compression Interception Handler.
 """
 
+from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
@@ -654,13 +655,25 @@ def _notes(topic: str, sentence: str) -> dict[str, object]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("binding_row", "deployment_params"),
+    [
+        ("gpt-4o", {"model": "gpt-4o"}),
+        ("azure/gpt-4o", {"model": "gpt-4o", "custom_llm_provider": "azure"}),
+        ("azure/gpt-4o", {"model": "azure/my-deployment", "base_model": "azure/gpt-4o"}),
+        ("azure/gpt-4o", {"model": "azure/my-deployment", "model_info": {"base_model": "azure/gpt-4o"}}),
+    ],
+)
 async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_was_generated_after(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, binding_row: str, deployment_params: dict[str, object]
 ) -> None:
-    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
-    logger = CompressionInterceptionLogger(compression_trigger=2000, compression_target=1000)
-    client_tools = [{"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
-    turn_one = [
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
+    write_cost_map_field(monkeypatch, binding_row, "supports_thinking_block_binding", True)
+    logger: Final = CompressionInterceptionLogger(compression_trigger=2000, compression_target=1000)
+    client_tools: Final = [
+        {"name": "get_weather", "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}
+    ]
+    turn_one: Final = [
         _notes("gardening", "Tomatoes need six hours of sun and deep watering twice a week. "),
         {"role": "assistant", "content": "Noted the gardening notes."},
         _notes("medieval history", "The Hanseatic League tied Baltic trading towns together. "),
@@ -669,34 +682,37 @@ async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_wa
         {"role": "assistant", "content": "Noted the astronomy notes."},
         {"role": "user", "content": "Think about which city I mean, the capital of France, then call get_weather."},
     ]
-    model_turn = {
+    model_turn: Final = {
         "role": "assistant",
         "content": [
             {"type": "thinking", "thinking": "The capital of France is Paris.", "signature": "sig-bound-to-turn-one"},
             {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
         ],
     }
-    tool_result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny"}]}
-
-    sent_turn_one = await logger.async_pre_call_deployment_hook(
-        kwargs={"model": "gpt-4o", "messages": list(turn_one), "tools": list(client_tools)},
-        call_type=CallTypes.anthropic_messages,
-    )
-    sent_turn_two = await logger.async_pre_call_deployment_hook(
-        kwargs={"model": "gpt-4o", "messages": [*turn_one, model_turn, tool_result], "tools": list(client_tools)},
-        call_type=CallTypes.anthropic_messages,
-    )
-    answer = {
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny"}],
+    }
+    answer: Final = {
         "role": "assistant",
         "content": [
             {"type": "thinking", "thinking": "It is sunny in Paris.", "signature": "sig-bound-to-turn-two"},
             {"type": "text", "text": "Paris is sunny."},
         ],
     }
-    question = {"role": "user", "content": "And what did my astronomy notes say?"}
-    sent_turn_three = await logger.async_pre_call_deployment_hook(
+    question: Final = {"role": "user", "content": "And what did my astronomy notes say?"}
+
+    sent_turn_one: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**deployment_params, "messages": list(turn_one), "tools": list(client_tools)},
+        call_type=CallTypes.anthropic_messages,
+    )
+    sent_turn_two: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**deployment_params, "messages": [*turn_one, model_turn, tool_result], "tools": list(client_tools)},
+        call_type=CallTypes.anthropic_messages,
+    )
+    sent_turn_three: Final = await logger.async_pre_call_deployment_hook(
         kwargs={
-            "model": "gpt-4o",
+            **deployment_params,
             "messages": [*turn_one, model_turn, tool_result, answer, question],
             "tools": list(client_tools),
         },

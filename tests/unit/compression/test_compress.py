@@ -298,25 +298,36 @@ _MODEL_TURN: Final = {
     "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
 }
 _TOOL_RESULT: Final = {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris. " * 300}
+_SHORT_TOOL_RESULT: Final = {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris."}
 
 
 @pytest.mark.parametrize(
-    ("binding_row", "model"),
-    [("gpt-4o", "openai/gpt-4o"), ("azure/gpt-4o", "azure/gpt-4o")],
+    ("binding_row", "model", "custom_llm_provider"),
+    [("gpt-4o", "openai/gpt-4o", None), ("azure/gpt-4o", "azure/gpt-4o", None), ("azure/gpt-4o", "gpt-4o", "azure")],
 )
 def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_blocks(
-    monkeypatch: pytest.MonkeyPatch, binding_row: str, model: str
+    monkeypatch: pytest.MonkeyPatch, binding_row: str, model: str, custom_llm_provider: str | None
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
     write_cost_map_field(monkeypatch, binding_row, "supports_thinking_block_binding", True)
 
-    first = compress(list(_TURN_ONE), model=model, compression_trigger=2000, compression_target=1000)
-    second = compress(
-        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model=model, compression_trigger=2000, compression_target=1000
+    first: Final = compress(
+        list(_TURN_ONE),
+        model=model,
+        compression_trigger=2000,
+        compression_target=1000,
+        custom_llm_provider=custom_llm_provider,
+    )
+    second: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _SHORT_TOOL_RESULT],
+        model=model,
+        compression_trigger=2000,
+        compression_target=1000,
+        custom_llm_provider=custom_llm_provider,
     )
 
     assert first["cache"]
-    assert second["messages"] == [*first["messages"], _MODEL_TURN, _TOOL_RESULT]
+    assert second["messages"] == [*first["messages"], _MODEL_TURN, _SHORT_TOOL_RESULT]
     assert second["compressed_tokens"] == token_counter(model=model, messages=second["messages"])
     assert second["compressed_tokens"] < second["original_tokens"]
     assert second["cache"] == first["cache"]
@@ -347,11 +358,11 @@ def test_follow_up_on_a_model_that_does_not_bind_thinking_still_compresses_its_l
         {"type": "redacted_thinking", "data": "opaque"},
     ],
 )
-def test_history_left_uncompressed_before_replayed_thinking_stays_uncompressed(
+def test_bound_thinking_stays_when_only_its_own_tool_result_is_over_the_trigger(
     monkeypatch: pytest.MonkeyPatch, thinking_block: dict[str, str]
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
-    messages = [
+    messages: Final = [
         {"role": "user", "content": "Short question about the weather."},
         {"role": "assistant", "content": "Sure."},
         {"role": "user", "content": "Call get_weather for Paris."},
@@ -365,7 +376,7 @@ def test_history_left_uncompressed_before_replayed_thinking_stays_uncompressed(
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}]},
     ]
 
-    result = compress(
+    result: Final = compress(
         messages,
         model="gpt-4o",
         call_type=CallTypes.anthropic_messages,
@@ -377,3 +388,89 @@ def test_history_left_uncompressed_before_replayed_thinking_stays_uncompressed(
     assert result["cache"] == {}
     assert result["compressed_tokens"] == result["original_tokens"] == token_counter(model="gpt-4o", messages=messages)
     assert result["compression_skipped_reason"] == "replayed_thinking"
+
+
+def _tool_round(call_id: str, output: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": f"Reading {call_id}.", "signature": f"sig-{call_id}"},
+                {"type": "tool_use", "id": call_id, "name": "read_file", "input": {"path": call_id}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": output}]},
+    )
+
+
+def test_bound_thinking_is_dropped_when_that_lets_a_long_session_compress_under_the_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    messages: Final = [
+        {"role": "user", "content": "Project notes: the lexer splits text and the reporter emails a summary. " * 120},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Read the three files and tell me which one defines the parser."},
+        *_tool_round("toolu_1", "def tokenize(text): return text.split() # lexer module. " * 150),
+        *_tool_round("toolu_2", "SELECT name FROM users WHERE active = 1; -- reporting job. " * 150),
+        *_tool_round("toolu_3", "def parse(tokens): return Tree(tokens)"),
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=700,
+    )
+
+    assert result["cache"]
+    assert result["compressed_tokens"] <= 2000 < token_counter(model="gpt-4o", messages=messages)
+    assert not any(
+        isinstance(message["content"], list)
+        and any(block.get("type") in ("thinking", "redacted_thinking") for block in message["content"])
+        for message in result["messages"]
+    )
+
+
+def test_history_a_moved_cache_marker_still_covers_is_sent_as_the_marked_turn_sent_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    history: Final = list(_TURN_ONE[:-1])
+    marked_question: Final = {
+        "role": "user",
+        "content": [{"type": "text", "text": "Call get_weather for Paris.", "cache_control": {"type": "ephemeral"}}],
+    }
+    model_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    marked_tool_result: Final = {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny", "cache_control": {"type": "ephemeral"}}
+        ],
+    }
+    unmarked_question: Final = {"role": "user", "content": [{"type": "text", "text": "Call get_weather for Paris."}]}
+
+    first: Final = compress(
+        [*history, marked_question],
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+    second: Final = compress(
+        [*history, unmarked_question, model_turn, marked_tool_result],
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+
+    assert first["messages"] == [*history, marked_question]
+    assert second["messages"] == [*history, unmarked_question, model_turn, marked_tool_result]

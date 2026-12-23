@@ -165,6 +165,10 @@ class CompressionInterceptionLogger(CustomLogger):
 
         messages: Final = kwargs.get("messages")
         model: Final = kwargs.get("model")
+        custom_llm_provider: Final = kwargs.get("custom_llm_provider")
+        base_model: Final = kwargs.get("base_model") or (object_mapping(kwargs.get("model_info")) or {}).get(
+            "base_model"
+        )
         if not isinstance(messages, list) or not isinstance(model, str):
             return None
 
@@ -181,6 +185,8 @@ class CompressionInterceptionLogger(CustomLogger):
             compression_target=self.compression_target,
             embedding_model=self.embedding_model,
             embedding_model_params=self.embedding_model_params,
+            custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+            base_model=base_model if isinstance(base_model, str) else None,
         )
 
         cache: Final = compressed.get("cache", {})

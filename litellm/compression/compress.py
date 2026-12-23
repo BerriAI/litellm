@@ -34,7 +34,7 @@ _SUPPORTED_CALL_TYPES: Final = frozenset(
     }
 )
 _THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
-_CONTENT_BLOCKS: Final = TypeAdapter(list[Mapping[str, object]])
+_MAPPING_LIST: Final = TypeAdapter(list[Mapping[str, object]])
 
 
 def _normalize_call_type(call_type: CallTypes | str) -> str:
@@ -256,7 +256,7 @@ def _replays_thinking(message: Mapping[str, object]) -> bool:
     if not isinstance(content, list):
         return False
     try:
-        blocks: Final = _CONTENT_BLOCKS.validate_python(content)
+        blocks: Final = _MAPPING_LIST.validate_python(content)
     except ValidationError:
         return False
     return any(block.get("type") in _THINKING_BLOCK_TYPES for block in blocks)
@@ -266,41 +266,50 @@ def _first_replayed_thinking_index(messages: Sequence[Mapping[str, object]]) -> 
     return next((index for index, msg in enumerate(messages) if _replays_thinking(msg)), None)
 
 
-def _binds_thinking_to_history(model: str) -> bool:
+def _binds_thinking_to_history(model: str, custom_llm_provider: str | None) -> bool:
     from litellm.exceptions import BadRequestError
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
     try:
-        _, custom_llm_provider, _, _ = get_llm_provider(model=model)
+        _, resolved_provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
     except BadRequestError:
         return False
-    return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", custom_llm_provider)
+    return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
 
 
-def _append_replayed_thinking_turns(
-    prefix: CompressedResult,
-    replayed_turns: Sequence[Mapping[str, object]],
+def _cache_marker_after(messages: Sequence[Mapping[str, object]], index: int) -> bool:
+    return any(_message_has_cache_control(message) for message in messages[index:])
+
+
+def _without_replayed_thinking(
+    messages: Sequence[Mapping[str, object]], call_type: str
+) -> Sequence[Mapping[str, object]]:
+    if not _is_anthropic_call_type(call_type):
+        return [{key: value for key, value in message.items() if key != "thinking_blocks"} for message in messages]
+    from litellm.llms.anthropic.common_utils import strip_thinking_blocks_from_anthropic_messages
+
+    return _MAPPING_LIST.validate_python(strip_thinking_blocks_from_anthropic_messages(messages))
+
+
+def _keep_replayed_thinking_turns(
+    prefix: CompressedResult | None,
+    original_messages: Sequence[Mapping[str, object]],
+    replayed_thinking_index: int,
     original_tokens: int,
     model: str,
 ) -> CompressedResult:
-    """
-    A model that binds each thinking signature to the exact tools and earlier messages it was generated after
-    rejects any rewrite of them, so the turns from the first replayed thinking block on stay verbatim and the
-    history before it is compressed exactly as it was on the request that produced that block.
-    """
-    messages: Final = [*prefix["messages"], *(dict(turn) for turn in replayed_turns)]
-    if "compression_skipped_reason" in prefix:
-        skipped_reason: Final = prefix["compression_skipped_reason"]
+    if prefix is None or "compression_skipped_reason" in prefix:
         return CompressedResult(
-            messages=messages,
+            messages=[dict(message) for message in original_messages],
             original_tokens=original_tokens,
             compressed_tokens=original_tokens,
             compression_ratio=0.0,
-            cache=prefix["cache"],
-            tools=prefix["tools"],
-            compression_skipped_reason="replayed_thinking" if skipped_reason == "below_trigger" else skipped_reason,
+            cache={},
+            tools=[],
+            compression_skipped_reason="replayed_thinking",
         )
+    messages: Final = [*prefix["messages"], *(dict(turn) for turn in original_messages[replayed_thinking_index:])]
     compressed_tokens: Final = token_counter(model=model, messages=messages)
     return CompressedResult(
         messages=messages,
@@ -429,6 +438,8 @@ def compress(
     embedding_model: str | None = None,
     embedding_model_params: Mapping[str, object] | None = None,
     compression_cache: DualCache | None = None,
+    custom_llm_provider: str | None = None,
+    base_model: str | None = None,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -457,6 +468,11 @@ def compress(
             ``litellm.embedding()`` when ``embedding_model`` is set.
         compression_cache: Passed through to ``litellm.embedding()`` for
             cross-turn caching of embedding vectors.
+        custom_llm_provider: The provider serving ``model`` when its name
+            carries no provider prefix, used to tell whether the model binds
+            replayed thinking to the history before it.
+        base_model: The cost map name of a deployment served under its own
+            name, read for the same check.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -489,10 +505,14 @@ def compress(
         )
 
     replayed_thinking_index: Final = _first_replayed_thinking_index(original_messages)
-    if replayed_thinking_index is not None and _binds_thinking_to_history(model):
-        return _append_replayed_thinking_turns(
-            prefix=compress(
-                original_messages[:replayed_thinking_index],
+    binds_thinking: Final = replayed_thinking_index is not None and any(
+        _binds_thinking_to_history(name, custom_llm_provider) for name in (model, base_model) if name
+    )
+    if replayed_thinking_index is not None and binds_thinking:
+
+        def compress_history(history: Sequence[Mapping[str, object]]) -> CompressedResult:
+            return compress(
+                history,
                 model=model,
                 call_type=call_type_str,
                 compression_trigger=compression_trigger,
@@ -500,11 +520,32 @@ def compress(
                 embedding_model=embedding_model,
                 embedding_model_params=embedding_model_params,
                 compression_cache=compression_cache,
+                custom_llm_provider=custom_llm_provider,
+                base_model=base_model,
+            )
+
+        # A model that binds each thinking signature to the tools and messages it was generated after rejects any
+        # rewrite of them, so the history before the first replayed thinking block is compressed exactly as on the
+        # request that produced it, and the turns from it on stay verbatim. When that still exceeds the trigger and
+        # dropping the replayed thinking lets the whole history compress under it, the thinking is dropped instead.
+        kept: Final = _keep_replayed_thinking_turns(
+            prefix=(
+                None
+                if _cache_marker_after(original_messages, replayed_thinking_index)
+                else compress_history(original_messages[:replayed_thinking_index])
             ),
-            replayed_turns=original_messages[replayed_thinking_index:],
+            original_messages=original_messages,
+            replayed_thinking_index=replayed_thinking_index,
             original_tokens=original_tokens,
             model=model,
         )
+        if kept["compressed_tokens"] <= compression_trigger:
+            return kept
+        without_thinking: Final = compress_history(_without_replayed_thinking(original_messages, call_type_str))
+        fits_without_thinking: Final = (
+            bool(without_thinking["cache"]) and without_thinking["compressed_tokens"] <= compression_trigger
+        )
+        return without_thinking if fits_without_thinking else kept
 
     # Extract query for relevance scoring
     query: Final = _extract_last_user_message(normalized_messages)
