@@ -2594,7 +2594,7 @@ async def get_user_key_counts(
     user_ids: list[str] | None = None,
 ) -> Mapping[str, int]:
     """
-    Helper function to get the count of keys for each user using Prisma's count method.
+    Helper function to get the count of keys for each user in one grouped query.
 
     Args:
         prisma_client: The Prisma client instance
@@ -2608,22 +2608,22 @@ async def get_user_key_counts(
     if not user_ids or len(user_ids) == 0:
         return {}
 
-    result: Final[dict[str, int]] = {}
-
-    # Get count for each user_id individually
-    for user_id in user_ids:
-        count = await _verification_token_table(prisma_client).count(
+    grouped: Final = cast(  # cast-ok: prisma group_by returns one row per `by` key with `count=` nested under "_count"
+        "Sequence[Mapping[str, Mapping[str, int]]]",
+        await _verification_token_table(prisma_client).group_by(
+            by=["user_id"],
             where={
-                "user_id": user_id,
+                "user_id": {"in": user_ids},
                 "OR": [
                     {"team_id": None},
                     {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
                 ],
-            }
-        )
-        result[user_id] = count
-
-    return result
+            },
+            count={"user_id": True},
+        ),
+    )
+    counted: Final = {str(row["user_id"]): row.get("_count", {}).get("user_id", 0) for row in grouped}
+    return {user_id: counted.get(user_id, 0) for user_id in user_ids}
 
 
 def _validate_sort_params(
