@@ -51,7 +51,7 @@ CONTRACT_PATH: Final = Path(__file__).parents[4] / "litellm/rust/crates/python-b
 _SHIMS: Final[MappingProxyType[str, Callable[..., object]]] = MappingProxyType(
     {
         "credential_list": preflight.credential_list,
-        "warn_unknown_credential": preflight.warn_unknown_credential,
+        "refuse_unknown_credential": preflight.refuse_unknown_credential,
         "check_limits": preflight.check_limits,
     }
 )
@@ -61,3 +61,10 @@ def test_the_rust_contract_matches_the_shim_signatures() -> None:
     contract: Final = TypeAdapter(dict[str, list[str]]).validate_json(CONTRACT_PATH.read_text())
 
     assert contract == {name: list(inspect.signature(_SHIMS[name]).parameters) for name in contract}
+
+
+def test_an_unknown_credential_name_is_refused_with_the_name_and_its_provider() -> None:
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'gs-nocred' is loaded") as refused:
+        preflight.refuse_unknown_credential({"model": "openai/gpt-5.4-nano", "litellm_credential_name": "gs-nocred"})
+
+    assert refused.value.llm_provider == "openai"

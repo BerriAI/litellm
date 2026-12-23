@@ -3305,6 +3305,97 @@ class TestAddAndDeleteModelLifecycle:
             assert str(exc_info.value.code) == "400"
 
 
+class TestAddNewModelNamingACredential:
+    @staticmethod
+    async def _add_model_naming(credential_name: str, stored_credential: Mapping[str, object] | None) -> MagicMock:
+        from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
+
+        model_id: Final = f"model-naming-{credential_name}"
+        db_row: Final = LiteLLM_ProxyModelTable(
+            model_id=model_id,
+            model_name="credential-model",
+            litellm_params={"model": "openai/gpt-5.4-nano", "litellm_credential_name": credential_name},
+            model_info={"id": model_id},
+            created_by="test-admin",
+            updated_by="test-admin",
+        )
+        mock_prisma: Final = MagicMock()
+        mock_prisma.db.query_raw = AsyncMock(return_value=[])
+        mock_prisma.db.litellm_proxymodeltable.create = AsyncMock(return_value=db_row)
+        mock_prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=stored_credential)
+        mock_proxy_config: Final = MagicMock()
+        mock_proxy_config.add_deployment_locked = AsyncMock(
+            return_value=ReconcileOutcome(still_desired=frozenset(), live_after=frozenset())
+        )
+        mock_router: Final = MagicMock()
+        mock_router.registry.return_value.names.return_value = [model_id]
+        proxy_server: Final = "litellm.proxy.proxy_server"
+        with (
+            patch(f"{proxy_server}.prisma_client", mock_prisma),
+            patch(f"{proxy_server}.store_model_in_db", True),
+            patch(f"{proxy_server}.proxy_config", mock_proxy_config),
+            patch(f"{proxy_server}.proxy_logging_obj", MagicMock()),
+            patch(f"{proxy_server}.general_settings", {}),
+            patch(f"{proxy_server}.premium_user", True),
+            patch(f"{proxy_server}.llm_router", mock_router),
+            patch(
+                "litellm.proxy.management_endpoints.model_management_endpoints.encrypt_value_helper",
+                side_effect=lambda value, **kwargs: value,
+            ),
+        ):
+            await add_new_model(
+                model_params=Deployment(
+                    model_name="credential-model",
+                    litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano", litellm_credential_name=credential_name),
+                    model_info={"id": model_id},
+                ),
+                user_api_key_dict=UserAPIKeyAuth(user_id="test-admin", user_role=LitellmUserRoles.PROXY_ADMIN),
+            )
+        return mock_prisma
+
+    @pytest.mark.asyncio
+    async def test_an_admin_cannot_add_a_model_naming_a_credential_that_does_not_exist(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.proxy.proxy_server import ProxyException
+
+        monkeypatch.setattr(litellm, "credential_list", [])
+        with pytest.raises(ProxyException) as refused:
+            await self._add_model_naming("gs-nocred", stored_credential=None)
+
+        assert (refused.value.message, refused.value.type, refused.value.param, str(refused.value.code)) == (
+            "Credential 'gs-nocred' not found. Create it via /credentials before attaching it to a model.",
+            "validation_error",
+            "litellm_credential_name",
+            "400",
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_admin_adds_a_model_naming_a_loaded_credential(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [CredentialItem(credential_name="gs-realcred", credential_values={"api_key": "k"}, credential_info={})],
+        )
+
+        stored: Final = await self._add_model_naming("gs-realcred", stored_credential=None)
+
+        stored.db.litellm_proxymodeltable.create.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_an_admin_adds_a_model_naming_a_credential_only_the_database_holds_so_far(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "credential_list", [])
+
+        stored: Final = await self._add_model_naming(
+            "gs-dbcred",
+            stored_credential={"credential_name": "gs-dbcred", "credential_values": {}, "credential_info": {}},
+        )
+
+        stored.db.litellm_proxymodeltable.create.assert_awaited_once()
+
+
 class TestDeleteTeamBYOKModelGhost:
     """Regression for issue #22594.
 
@@ -13234,10 +13325,12 @@ class TestNonAdminCannotSetPerUserOauthOnModel:
         created_row.model_id = "wif-gate-copilot-4"
         created_row.model_dump_json.return_value = "{}"
         mock_prisma.db.litellm_proxymodeltable.create = AsyncMock(return_value=created_row)
-        per_user_credential_row = MagicMock()
-        per_user_credential_row.credential_values = {"github_copilot_auth_type": "per_user_oauth"}
         mock_prisma.db.litellm_credentialstable.find_unique = AsyncMock(
-            return_value=per_user_credential_row
+            return_value={
+                "credential_name": "admin-copilot-cred",
+                "credential_values": {"github_copilot_auth_type": "per_user_oauth"},
+                "credential_info": {},
+            }
         )
 
         with (

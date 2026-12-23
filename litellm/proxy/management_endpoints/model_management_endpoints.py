@@ -679,6 +679,10 @@ async def _raise_on_invalid_credential_name(
         )
     if credential_name == _stored_credential_name(existing_litellm_params):
         return
+    await _raise_if_credential_not_found(credential_name, prisma_client)
+
+
+async def _raise_if_credential_not_found(credential_name: str, prisma_client: PrismaClient) -> None:
     if CredentialAccessor.find_credential(credential_name) is not None:
         return
     stored_credential: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_by_name(
@@ -3588,6 +3592,8 @@ async def add_new_model(
             litellm_params=model_params.litellm_params,
             user_api_key_dict=user_api_key_dict,
         )
+        if model_params.litellm_params.litellm_credential_name:
+            await _raise_if_credential_not_found(model_params.litellm_params.litellm_credential_name, prisma_client)
 
         ModelManagementAuthChecks.can_user_set_aws_session_tags(
             litellm_params=model_params.litellm_params,

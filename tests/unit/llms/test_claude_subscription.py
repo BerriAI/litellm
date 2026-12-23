@@ -668,6 +668,9 @@ async def test_invalid_subscription_config_never_uses_metered_environment(native
     assert not transport.calls
 
 
+UNLOADED_CREDENTIAL: Final = "No credential named 'unavailable' is loaded"
+
+
 class _FailureRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -689,7 +692,7 @@ async def test_native_messages_reports_an_unavailable_saved_credential_to_failur
 ) -> None:
     recorder: Final = _FailureRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
-    with respx.mock as transport, pytest.raises(litellm.BadRequestError, match="credential is unavailable"):
+    with respx.mock as transport, pytest.raises(litellm.BadRequestError, match=UNLOADED_CREDENTIAL):
         await litellm.anthropic.messages.acreate(
             model=f"anthropic/{MODEL}",
             litellm_credential_name="unavailable",
@@ -708,8 +711,8 @@ async def test_native_messages_reports_an_unavailable_saved_credential_to_failur
 @pytest.mark.parametrize(
     ("credential", "auth_type", "error"),
     [
-        ("unavailable", {}, "credential is unavailable"),
-        ("unavailable", {"anthropic_auth_type": "claude_subscription"}, "credential is unavailable"),
+        ("unavailable", {}, UNLOADED_CREDENTIAL),
+        ("unavailable", {"anthropic_auth_type": "claude_subscription"}, UNLOADED_CREDENTIAL),
         ("primary", {"anthropic_auth_type": "api_key"}, "must match the named credential"),
     ],
 )

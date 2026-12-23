@@ -865,18 +865,35 @@ def get_applied_guardrails(kwargs: dict[str, object]) -> list[str]:
 
 
 def _named_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    stored: Final = _stored_credential_values(kwargs)
-    if stored is None:
-        verbose_logger.warning(
-            "litellm_credential_name=%s matched none of the %d loaded credentials; the request runs without it",
-            kwargs.get("litellm_credential_name"),
-            len(litellm.credential_list),
-        )
-        return MappingProxyType({})
-    return MappingProxyType({key: copy.deepcopy(value) for key, value in stored.items()})
+    return MappingProxyType({key: copy.deepcopy(value) for key, value in _stored_credential_values(kwargs).items()})
 
 
-def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+def names_unloaded_credential(kwargs: Mapping[str, object]) -> bool:
+    credential_name: Final = kwargs.get("litellm_credential_name")
+    return (
+        isinstance(credential_name, str)
+        and credential_name != ""
+        and litellm_utils.CredentialAccessor.find_credential(credential_name) is None
+    )
+
+
+def unloaded_credential_error(kwargs: Mapping[str, object]) -> BadRequestError:
+    from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+
+    model: Final = kwargs.get("model")
+    model_name: Final = model if isinstance(model, str) else None
+    provider: Final = kwargs.get("custom_llm_provider") or inferred_provider(model_name)
+    return BadRequestError(
+        message=(
+            f"No credential named {kwargs.get('litellm_credential_name')!r} is loaded, so the request was not sent. "
+            "Create that credential or fix this deployment's litellm_credential_name."
+        ),
+        model=model_name,
+        llm_provider=provider if isinstance(provider, str) else None,
+    )
+
+
+def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     # Access CredentialAccessor via module to trigger lazy loading if needed
     credential_accessor: Final[type[CredentialAccessor]] = litellm_utils.CredentialAccessor
 
@@ -885,19 +902,7 @@ def _stored_credential_values(kwargs: Mapping[str, object]) -> Mapping[str, obje
         return MappingProxyType({})
     credential: Final = credential_accessor.find_credential(credential_name)
     if credential is None:
-        from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
-
-        model: Final = kwargs.get("model")
-        provider: Final = kwargs.get("custom_llm_provider") or inferred_provider(
-            model if isinstance(model, str) else None
-        )
-        if provider == "anthropic":
-            raise BadRequestError(
-                message="The named Anthropic credential is unavailable.",
-                model=model if isinstance(model, str) else None,
-                llm_provider="anthropic",
-            )
-        return None
+        raise unloaded_credential_error(kwargs)
     mode: Final = credential.credential_values.get("anthropic_auth_type")
     if (
         "claude_subscription" in (mode, kwargs.get("anthropic_auth_type"))
@@ -1073,11 +1078,11 @@ def load_credentials_from_list(kwargs: dict[str, object], call_type: str | None 
 
 
 def resolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
-    return _api_key_update(_secret_for_api_key(kwargs, _stored_credential_values(kwargs) or {}, call_type=call_type))
+    return _api_key_update(_secret_for_api_key(kwargs, _stored_credential_values(kwargs), call_type=call_type))
 
 
 async def aresolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
-    credential_values: Final = _stored_credential_values(kwargs) or {}
+    credential_values: Final = _stored_credential_values(kwargs)
     secret: Final = await _resolved_off_the_event_loop(
         partial(_secret_for_api_key, kwargs, credential_values, call_type=call_type),
         _api_key_after_credentials(kwargs, credential_values),

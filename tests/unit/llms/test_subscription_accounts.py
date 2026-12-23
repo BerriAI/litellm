@@ -54,6 +54,20 @@ def test_a_configured_access_token_resolves_to_its_own_account(signed_in_chatgpt
     assert resolve_subscription_account_id("chatgpt", litellm_params) == "acct-from-api-key"
 
 
+def test_a_deployment_naming_an_unloaded_credential_reports_no_account(
+    signed_in_chatgpt_token_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "credential_list", [])
+
+    assert (
+        resolve_subscription_account_id(
+            "chatgpt", {"model": "chatgpt/gpt-5.6-terra", "litellm_credential_name": "gs-nocred"}
+        )
+        is None
+    )
+    assert resolve_subscription_account_id("chatgpt", {"model": "chatgpt/gpt-5.6-terra"}) == "acct-from-token-file"
+
+
 def test_a_metered_provider_resolves_to_no_account_even_with_a_chatgpt_login(
     signed_in_chatgpt_token_dir: Path,
 ) -> None:

@@ -15090,10 +15090,23 @@ def _provider_count_outcome(
     return result
 
 
+def _named_credential_rejection(error: litellm.BadRequestError) -> ProxyException:
+    return ProxyException(message=error.message, type="bad_request_error", param="model", code=400)
+
+
+def _with_named_credential_or_rejection(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    try:
+        return with_named_credential(litellm_params)
+    except litellm.BadRequestError as e:
+        raise _named_credential_rejection(e) from e
+
+
 async def _with_resolved_api_key(litellm_params: object) -> Mapping[str, object]:
     call_params: Final = _LITELLM_PARAMS_COPY.validate_python(litellm_params)
     try:
         return {**call_params, **(await acredential_updates(call_params))}
+    except litellm.BadRequestError as e:
+        raise _named_credential_rejection(e) from e
     except litellm.AuthenticationError as e:
         raise ProxyException(
             message=e.message,
@@ -16435,7 +16448,9 @@ async def _count_request_tokens(
         deployment = {  # rebind-ok: merge the named credential into a copy
             **deployment,
             "litellm_params": _with_chat_timeout(
-                with_named_credential(_LITELLM_PARAMS_COPY.validate_python(deployment.get("litellm_params", {})))
+                _with_named_credential_or_rejection(
+                    _LITELLM_PARAMS_COPY.validate_python(deployment.get("litellm_params", {}))
+                )
             ),
         }
         # remove the custom_llm_provider_prefix in the litellm_model_name

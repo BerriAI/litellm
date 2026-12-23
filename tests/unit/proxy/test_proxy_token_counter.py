@@ -10949,3 +10949,36 @@ async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_se
 
     assert counted.get("reasoning") == (sent_reasoning if requests_persistent_reasoning(sent_reasoning) else None)
     assert _sends_clock(counted) is _sends_clock(inference_sent)
+
+
+@pytest.mark.parametrize("call_endpoint", [False, True])
+@pytest.mark.asyncio
+async def test_token_counter_answers_400_for_a_deployment_naming_an_unloaded_credential(
+    monkeypatch: pytest.MonkeyPatch, call_endpoint: bool
+):
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-the-proxy-own-key")
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "claude",
+                    "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "litellm_credential_name": "gs-nocred"},
+                }
+            ]
+        ),
+    )
+
+    with respx.mock(assert_all_mocked=False, assert_all_called=False) as upstream:
+        upstream.route().respond(500)
+        with pytest.raises(ProxyException) as excinfo:
+            await count_request_tokens(
+                request=TokenCountRequest(model="claude", messages=[{"role": "user", "content": "hello"}]),
+                call_endpoint=call_endpoint,
+            )
+
+    assert excinfo.value.code == "400"
+    assert "No credential named 'gs-nocred' is loaded" in excinfo.value.message
+    assert upstream.calls.call_count == 0

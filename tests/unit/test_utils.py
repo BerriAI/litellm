@@ -8354,29 +8354,105 @@ class TestDropParamsStringCoercion:
             )
 
 
-def _credential_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [record.getMessage() for record in caplog.records if "litellm_credential_name=" in record.getMessage()]
-
-
-def test_load_credentials_from_list_warns_when_the_named_credential_is_not_loaded(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    "model", ["openai/gpt-5.4-mini", "anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-flash"]
+)
+def test_load_credentials_from_list_refuses_a_named_credential_that_is_not_loaded(
+    monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
     from litellm.utils import load_credentials_from_list
 
     monkeypatch.setattr(litellm, "credential_list", [])
-    request_kwargs = {"litellm_credential_name": "openai-cred", "model": "openai/gpt-5.4-mini"}
-    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+    request_kwargs: Final = {"litellm_credential_name": "openai-cred", "model": model}
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'openai-cred' is loaded") as refused:
         load_credentials_from_list(request_kwargs)
 
-    assert request_kwargs == {"litellm_credential_name": "openai-cred", "model": "openai/gpt-5.4-mini"}
-    assert _credential_warnings(caplog) == [
-        "litellm_credential_name=openai-cred matched none of the 0 loaded credentials; the request runs without it"
-    ]
+    assert refused.value.llm_provider == model.split("/", 1)[0]
+    assert request_kwargs == {"litellm_credential_name": "openai-cred", "model": model}
 
 
-def test_load_credentials_from_list_fills_kwargs_from_the_loaded_credential_without_warning(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+_PUBLIC_CALLS_FOR_AN_UNLOADED_CREDENTIAL: Final = (
+    pytest.param(
+        lambda **kwargs: litellm.completion(messages=[{"role": "user", "content": "ping"}], **kwargs), id="completion"
+    ),
+    pytest.param(
+        lambda **kwargs: litellm.acompletion(messages=[{"role": "user", "content": "ping"}], **kwargs),
+        id="acompletion",
+    ),
+    pytest.param(lambda **kwargs: litellm.responses(input="ping", **kwargs), id="responses"),
+    pytest.param(lambda **kwargs: litellm.aresponses(input="ping", **kwargs), id="aresponses"),
+    pytest.param(lambda **kwargs: litellm.aembedding(input=["ping"], **kwargs), id="aembedding"),
+    pytest.param(
+        lambda **kwargs: litellm.anthropic.messages.acreate(
+            messages=[{"role": "user", "content": "ping"}], max_tokens=16, **kwargs
+        ),
+        id="anthropic-messages",
+    ),
+)
+
+
+async def _answered(answer: object) -> object:
+    return await answer if asyncio.iscoroutine(answer) else answer
+
+
+@pytest.mark.parametrize("call", _PUBLIC_CALLS_FOR_AN_UNLOADED_CREDENTIAL)
+@pytest.mark.asyncio
+async def test_a_call_naming_an_unloaded_credential_never_reaches_the_provider_on_the_environment_key(
+    monkeypatch: pytest.MonkeyPatch, call: Callable[..., object]
 ) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-the-proxy-own-key")
+
+    with respx.mock(assert_all_mocked=False, assert_all_called=False) as transport:
+        transport.route().respond(500, json={"error": {"message": "no provider call is expected"}})
+        with pytest.raises(litellm.BadRequestError, match="No credential named 'gs-nocred' is loaded"):
+            await _answered(call(model="openai/gpt-5.4-nano", litellm_credential_name="gs-nocred"))
+
+    assert transport.calls.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_call_naming_a_loaded_credential_sends_that_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-the-proxy-own-key")
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="gs-realcred",
+                credential_values={"api_key": "sk-from-the-credential", "api_base": "https://credential.example/v1"},
+                credential_info={},
+            )
+        ],
+    )
+
+    with respx.mock(assert_all_called=True) as transport:
+        route: Final = transport.post("https://credential.example/v1/chat/completions").respond(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5.4-nano",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+        response: Final = await litellm.acompletion(
+            model="openai/gpt-5.4-nano",
+            messages=[{"role": "user", "content": "ping"}],
+            litellm_credential_name="gs-realcred",
+        )
+
+    assert response.choices[0].message.content == "ok"
+    assert route.calls.last.request.headers["authorization"] == "Bearer sk-from-the-credential"
+
+
+def test_load_credentials_from_list_fills_kwargs_from_the_loaded_credential(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.types.utils import CredentialItem
     from litellm.utils import load_credentials_from_list
 
@@ -8387,15 +8463,13 @@ def test_load_credentials_from_list_fills_kwargs_from_the_loaded_credential_with
     )
     monkeypatch.setattr(litellm, "credential_list", [loaded])
     request_kwargs = {"litellm_credential_name": "openai-cred", "api_base": "https://request.example"}
-    with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
-        load_credentials_from_list(request_kwargs)
+    load_credentials_from_list(request_kwargs)
 
     assert request_kwargs == {
         "litellm_credential_name": "openai-cred",
         "api_base": "https://request.example",
         "api_key": "sk-from-db",
     }
-    assert _credential_warnings(caplog) == []
 
 
 @pytest.mark.asyncio
