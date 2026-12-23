@@ -6,6 +6,7 @@ Helpers for the Prometheus integration (extracted to keep ``prometheus.py`` smal
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping
 from typing import Final, Literal, Protocol, cast
 
@@ -79,6 +80,14 @@ class PrometheusLabelFactoryContext:
                 self.tag_labels[k] = sanitize_prometheus_label_value(v)
         # Use a dedicated sentinel so `None` can be cached as a computed result.
         self._resolved_end_user: object = self._END_USER_NOT_COMPUTED
+
+    def with_rate_limit_type(self, rate_limit_type: str) -> PrometheusLabelFactoryContext:
+        labelled: Final = copy.copy(self)
+        labelled.sanitized_enum = {
+            **self.sanitized_enum,
+            "rate_limit_type": sanitize_prometheus_label_value(rate_limit_type),
+        }
+        return labelled
 
     @property
     def _custom_by_sanitized_key(self) -> dict[str, str | None]:

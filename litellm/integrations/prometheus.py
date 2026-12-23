@@ -3008,6 +3008,7 @@ class PrometheusLogger(CustomLogger):
                 self.litellm_project_model_rate_limit_used_metric,
             ),
         )
+        label_context: Final = PrometheusLabelFactoryContext(enum_values)
         for (
             descriptor_key,
             header_rate_limit_type,
@@ -3018,19 +3019,18 @@ class PrometheusLogger(CustomLogger):
         ) in descriptor_gauges:
             self._set_rate_limit_allowed_and_used_gauges(
                 standard_logging_payload=standard_logging_payload,
-                enum_values=enum_values,
                 descriptor_key=descriptor_key,
                 header_rate_limit_type=header_rate_limit_type,
                 metric_name=metric_name,
                 allowed_gauge=allowed_gauge,
                 used_gauge=used_gauge,
                 rate_limit_type=rate_limit_type,
+                label_context=label_context,
             )
 
     def _set_rate_limit_allowed_and_used_gauges(
         self,
         standard_logging_payload: StandardLoggingPayload,
-        enum_values: UserAPIKeyLabelValues,
         descriptor_key: Literal[
             "api_key",
             "team",
@@ -3043,6 +3043,7 @@ class PrometheusLogger(CustomLogger):
         allowed_gauge: Gauge,
         used_gauge: Gauge,
         rate_limit_type: Literal["requests", "tokens", "input_tokens", "output_tokens"],
+        label_context: PrometheusLabelFactoryContext,
     ) -> None:
         limit: Final = self._get_int_from_v3_rate_limit_headers(
             standard_logging_payload=standard_logging_payload,
@@ -3052,13 +3053,8 @@ class PrometheusLogger(CustomLogger):
             standard_logging_payload=standard_logging_payload,
             header_name=f"x-ratelimit-{descriptor_key}-remaining-{header_rate_limit_type}",
         )
-        labelled_values: Final = replace(enum_values, rate_limit_type=rate_limit_type)
         labelnames: Final = self.get_labels_for_metric(metric_name)
-        labels: Final = prometheus_label_factory(
-            supported_enum_labels=labelnames,
-            enum_values=labelled_values,
-            label_context=PrometheusLabelFactoryContext(labelled_values),
-        )
+        labels: Final = _prometheus_labels_from_context(labelnames, label_context.with_rate_limit_type(rate_limit_type))
         if limit is None or remaining is None:
             label_values: Final = tuple(labels.get(label) for label in labelnames)
             self._bounded_prometheus_series_tracker.remove_series(allowed_gauge, label_values)

@@ -1,6 +1,8 @@
+import functools
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import Field as _DataclassField
 from enum import Enum
 from types import MappingProxyType
 from typing import ClassVar, Final, Literal, cast
@@ -1184,24 +1186,22 @@ class UserAPIKeyLabelValues:
         Match former Pydantic behavior: unknown keys are ignored; ``api_key_hash`` maps to
         ``hashed_api_key``. This supports ``**standard_logging_payload`` in tests.
         """
-        field_names: Final = {f.name for f in fields(self)}
-        merged: Final[dict[str, object]] = {}
-        for f in fields(self):
-            if f.default_factory is not MISSING:
-                merged[f.name] = f.default_factory()
-            else:
-                merged[f.name] = f.default
+        names: Final = _label_value_field_names()
+        merged: Final[dict[str, object]] = {
+            f.name: f.default_factory() if f.default_factory is not MISSING else f.default
+            for f in _label_value_fields()
+        }
 
         for k, v in dict[str, object](kwargs).items():
-            if k in field_names:
+            if k in names:
                 merged[k] = v
                 continue
             canon = _USER_API_KEY_LABEL_VALUE_INIT_ALIASES.get(k)
-            if canon is not None and canon in field_names:
+            if canon is not None and canon in names:
                 merged[canon] = v
 
-        for f in fields(self):
-            object.__setattr__(self, f.name, merged[f.name])
+        for name, value in merged.items():
+            object.__setattr__(self, name, value)
         self.__post_init__()
 
     def __post_init__(self) -> None:
@@ -1224,10 +1224,20 @@ class UserAPIKeyLabelValues:
 
     def model_dump(self) -> dict[str, object]:
         """Same shape as the former Pydantic ``model_dump()`` (plain dict, list tags)."""
-        d: Final[dict[str, object]] = {f.name: getattr(self, f.name) for f in fields(self)}
+        d: Final[dict[str, object]] = {f.name: getattr(self, f.name) for f in _label_value_fields()}
         d["tags"] = list(self.tags)
         d["custom_metadata_labels"] = dict(self.custom_metadata_labels)
         return d
+
+
+@functools.cache
+def _label_value_fields() -> tuple[_DataclassField[object], ...]:
+    return fields(UserAPIKeyLabelValues)
+
+
+@functools.cache
+def _label_value_field_names() -> frozenset[str]:
+    return frozenset(f.name for f in _label_value_fields())
 
 
 @dataclass
