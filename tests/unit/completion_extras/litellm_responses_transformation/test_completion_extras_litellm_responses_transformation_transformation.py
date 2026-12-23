@@ -440,6 +440,13 @@ def test_bridged_chat_rejects_background_before_any_upstream_call(
         (False, {"background": True, "additional_drop_params": ["background"]}),
         (False, {"extra_body": {"background": True}, "additional_drop_params": ["background"]}),
         (True, {"background": True}),
+        (
+            False,
+            {
+                "extra_body": {"background": True, "background_options": {"completion_window": "8h"}},
+                "drop_params": True,
+            },
+        ),
     ],
     ids=[
         "drop-params",
@@ -447,6 +454,7 @@ def test_bridged_chat_rejects_background_before_any_upstream_call(
         "additional-drop-params",
         "additional-drop-params-extra-body",
         "global-drop-params",
+        "drop-params-extra-body-background-options",
     ],
 )
 @_BRIDGED_PROVIDERS
@@ -470,7 +478,7 @@ def test_bridged_chat_serves_a_foreground_run_when_background_is_dropped_or_off(
 
     assert isinstance(response, ModelResponse)
     assert response.choices[0].message.content == "pong"
-    assert "background" not in json.loads(upstream.calls.last.request.content)
+    assert {"background", "background_options"}.isdisjoint(json.loads(upstream.calls.last.request.content))
 
 
 @pytest.mark.parametrize(
@@ -8317,6 +8325,29 @@ def test_system_input_is_limited_to_openai_family_bridges(provider: str | None, 
         *([_system_input_item("Be brief.")] if system_in_input else []),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
+
+
+@pytest.mark.parametrize(
+    ("model", "base_model", "native"),
+    [
+        ("qa-native", None, True),
+        ("chat_completions/qa-native", None, True),
+        ("qa-chat-only", "qa-native", False),
+        ("qa-chat-only", None, False),
+    ],
+)
+def test_bedrock_system_prompt_follows_native_responses_capability(
+    model: str, base_model: str | None, native: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-chat-only", {"supported_endpoints": ["/v1/chat/completions"]})
+    request: Final = _bridged_transform_request(
+        model,
+        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
+        {"custom_llm_provider": "bedrock", "base_model": base_model},
+    )
+    assert request.get("instructions") == (None if native else "Be brief.")
+    assert request["input"] == [*([_system_input_item("Be brief.")] if native else []), _USER_HI]
 
 
 def test_mid_conversation_system_reminder_as_string_and_as_text_block_produce_identical_input_items():

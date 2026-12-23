@@ -696,6 +696,50 @@ async fn a_tool_litellm_runs_lets_the_provider_drop_thinking_bound_to_another_pr
 }
 
 #[rstest]
+#[case::thinking(
+    adaptive_model_thinking_by_default(),
+    Value::Null,
+    "thinking",
+    Value::Null
+)]
+#[case::block_binding(
+    adaptive_model(),
+    json!({"type": "adaptive"}),
+    "thinking.block_binding",
+    json!({"type": "adaptive"})
+)]
+#[tokio::test]
+async fn a_deployment_dropping_thinking_keeps_it_out_of_a_request_carrying_a_tool_litellm_runs(
+    call: MessagesCall,
+    #[case] capabilities: MessagesModelCapabilities,
+    #[case] thinking: Value,
+    #[case] drop_path: &str,
+    #[case] sent_thinking: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                litellm_runs_a_tool: true,
+                additional_drop_params: vec![drop_path.into()],
+                ..MessagesSettings::default()
+            },
+            capabilities,
+            ..MessagesShaping::default()
+        },
+        ..with_fields(call, json!({"max_tokens": 4096, "thinking": thinking}))
+    })
+    .await;
+
+    let sent = only_request(&upstream).await;
+    assert_eq!(sent.json()["thinking"], sent_thinking);
+    assert_eq!(sent.header("anthropic-beta"), None);
+}
+
+#[rstest]
 #[case::thinking_dropped(
     MessagesModelCapabilities::default(),
     json!({"type": "enabled", "budget_tokens": 1024}),

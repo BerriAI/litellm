@@ -1410,7 +1410,9 @@ class BaseLLMHTTPHandler:
         shared_session: Optional["ClientSession"] = None,
     ):
         json_mode: Final[bool] = optional_params.pop("json_mode", False)
-        extra_body: Final[Mapping[str, object] | None] = optional_params.pop("extra_body", None)
+        extra_body: Final = cast(  # cast-ok: optional_params is declared as a bare dict
+            "Mapping[str, object] | None", optional_params.pop("extra_body", None)
+        )
 
         provider_config = provider_config or ProviderConfigManager.get_provider_chat_config(
             model=model, provider=litellm.LlmProviders(custom_llm_provider)
@@ -1446,6 +1448,14 @@ class BaseLLMHTTPHandler:
             stream=False if fake_stream else stream,
             litellm_params=litellm_params,
         )
+
+        if extra_body is not None:
+            provider_config.validate_extra_body(
+                extra_body=extra_body,
+                headers=request_headers,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+            )
 
         def sign_and_log(
             transformed: dict[str, object],  # mutable-ok: async_completion takes dict
@@ -2988,14 +2998,17 @@ class BaseLLMHTTPHandler:
             return "native_output_rebuild"
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_missing_leading_thinking_error,
+            is_anthropic_thinking_binding_mismatch_error,
             is_anthropic_thinking_strip_error,
             is_anthropic_tool_use_id_pattern_error,
             is_claude_strict_tools_rejection,
         )
 
-        strips_thinking: Final = is_anthropic_thinking_strip_error(
-            error_text
-        ) or is_anthropic_missing_leading_thinking_error(error_text)
+        strips_thinking: Final = (
+            is_anthropic_thinking_strip_error(error_text)
+            or is_anthropic_missing_leading_thinking_error(error_text)
+            or is_anthropic_thinking_binding_mismatch_error(error_text)
+        )
         triggers: Final = tuple(
             name
             for name, matched in (
@@ -3127,9 +3140,14 @@ class BaseLLMHTTPHandler:
                     )
                     else None
                 )
-                hit_max_attempt = len(recovered_errors) + 1 == max_attempts
+                counted_retries = provider_config.counted_anthropic_messages_http_error_retries(recovered_errors)
+                hit_max_attempt = counted_retries + 1 == max_attempts
                 should_retry = provider_config.should_retry_anthropic_messages_on_http_error(
-                    e=e, litellm_params=litellm_params_dict, request_body=request_body, caller_messages=caller_messages
+                    e=e,
+                    litellm_params=litellm_params_dict,
+                    request_body=request_body,
+                    caller_messages=caller_messages,
+                    earlier_errors=recovered_errors,
                 )
                 if rebuild_body is None and (hit_max_attempt or not should_retry):
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -3150,12 +3168,26 @@ class BaseLLMHTTPHandler:
                 if rebuild_body is not None:
                     request_body.clear()
                     request_body.update(rebuild_body())
-                    for recovered_error in recovered_errors:
+                    for recovered_index, recovered_error in enumerate(recovered_errors):
                         provider_config.transform_anthropic_messages_request_on_http_error(
-                            e=recovered_error, request_data=request_body
+                            e=recovered_error,
+                            request_data=request_body,
+                            final_retry=provider_config.counted_anthropic_messages_http_error_retries(
+                                recovered_errors[:recovered_index]
+                            )
+                            + 2
+                            == max_attempts,
+                            earlier_errors=recovered_errors[:recovered_index],
+                            caller_messages=caller_messages,
                         )
                 else:
-                    provider_config.transform_anthropic_messages_request_on_http_error(e=e, request_data=request_body)
+                    provider_config.transform_anthropic_messages_request_on_http_error(
+                        e=e,
+                        request_data=request_body,
+                        final_retry=counted_retries + 2 == max_attempts,
+                        earlier_errors=recovered_errors,
+                        caller_messages=caller_messages,
+                    )
                     recovered_errors = (*recovered_errors, e)
                 headers, signed_json_body = await run_off_loop_if_aws(
                     provider_config,
@@ -3247,24 +3279,31 @@ class BaseLLMHTTPHandler:
         merged_headers: Final = _merge_messages_header_sources(
             _header_items(forwarded_headers), _header_items(extra_headers_from_kwargs), provider_specific_headers
         )
-        filtered_params: Final = reduce(
-            delete_nested_value,
-            (path for path in iter_items(litellm_params.get("additional_drop_params") or ()) if isinstance(path, str)),
-            anthropic_messages_optional_request_params,
+        drop_paths: Final = tuple(
+            path for path in iter_items(litellm_params.get("additional_drop_params") or ()) if isinstance(path, str)
         )
-        stamp: Final = current_messages_key_hash_stamp()
-        stamped_params: Final = (
-            {
-                **filtered_params,
-                "metadata": {**(as_str_mapping(filtered_params.get("metadata")) or {}), "user_id": stamp.key_hash},
-            }
-            if stamp is not None and anthropic_messages_provider_config.is_native_messages_route()
+        filtered_params: Final = reduce(delete_nested_value, drop_paths, anthropic_messages_optional_request_params)
+        bound_params: Final = (
+            reduce(
+                delete_nested_value,
+                drop_paths,
+                dict(
+                    anthropic_request_dropping_mismatched_thinking(
+                        anthropic_messages_optional_request_params, model, custom_llm_provider
+                    )
+                ),
+            )
+            if self.sends_a_tool_litellm_runs(logging_obj, filtered_params.get("tools"))
             else filtered_params
         )
+        stamp: Final = current_messages_key_hash_stamp()
         request_params: Final = (
-            dict(anthropic_request_dropping_mismatched_thinking(stamped_params, model, custom_llm_provider))
-            if self.sends_a_tool_litellm_runs(logging_obj, stamped_params.get("tools"))
-            else stamped_params
+            {
+                **bound_params,
+                "metadata": {**(as_str_mapping(bound_params.get("metadata")) or {}), "user_id": stamp.key_hash},
+            }
+            if stamp is not None and anthropic_messages_provider_config.is_native_messages_route()
+            else bound_params
         )
         filters_beta_headers: Final = anthropic_messages_provider_config.should_filter_anthropic_beta_headers()
         if request_params.get("safeguards") is not None and filters_beta_headers:

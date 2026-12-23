@@ -23,7 +23,12 @@ from litellm.llms.vertex_ai.audio_transcription.transformation import (
     validate_vertex_transcription_location,
     validate_vertex_transcription_project_id,
 )
-from litellm.llms.vertex_ai.common_utils import VertexAIError, get_vertex_base_url, pop_vertex_request_labels
+from litellm.llms.vertex_ai.common_utils import (
+    VertexAIError,
+    get_vertex_base_url,
+    pop_vertex_request_labels,
+    vertex_ai_keeps_speaker_labels_with_custom_vocabulary,
+)
 from litellm.llms.vertex_ai.request_labels import vertex_request_label_fields, without_caller_labels_header
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.openai import (
@@ -52,6 +57,11 @@ AUDIO_MODALITY: Final = "AUDIO"
 VIDEO_MIME_PREFIX: Final = "video/"
 SUPPORTED_RESPONSE_FORMATS: Final = ("json", "text", "verbose_json")
 _DECODED_JSON: Final = TypeAdapter(object)
+_KEYWORD_ENTRIES: Final = TypeAdapter(tuple[object, ...])
+# Vertex answers 400 to a customVocabulary of more than this many entries.
+_VERTEX_MAX_CUSTOM_VOCABULARY_TERMS: Final = 1000
+# The vocabulary counts toward the model's input token limit, which the audio shares.
+_MAX_CUSTOM_VOCABULARY_CHARACTERS: Final = 10_000
 
 
 class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexBase):
@@ -62,7 +72,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
     def get_supported_openai_params(
         self, model: str
     ) -> list[OpenAIAudioTranscriptionOptionalParams]:  # mutable-ok: BaseAudioTranscriptionConfig signature
-        return ["language", "response_format", "timestamp_granularities"]
+        return ["language", "keywords", "response_format", "timestamp_granularities"]
 
     def map_openai_params(
         self,
@@ -175,7 +185,10 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
             ),
             generationConfig=VertexGeminiTranscriptionGenerationConfig(
                 audioTranscriptionConfig=_audio_transcription_config(
-                    optional_params.get("language"), optional_params.get("timestamp_granularities")
+                    model,
+                    optional_params.get("language"),
+                    optional_params.get("timestamp_granularities"),
+                    optional_params.get("keywords"),
                 )
             ),
         )
@@ -234,18 +247,48 @@ def _audio_mime_type(content_type: str) -> str:
     )
 
 
+def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
+    """The caller's keywords as Vertex takes them.
+
+    Before keywords were sent, any value here returned a transcript, so nothing in it fails the
+    call now: entries that are not text are left out, and so is every term past Vertex's limit
+    or past the size the vocabulary is held to.
+    """
+    entries: Final = (
+        (keywords,)
+        if isinstance(keywords, str)
+        else _KEYWORD_ENTRIES.validate_python(keywords)
+        if isinstance(keywords, (list, tuple))
+        else ()
+    )
+    terms: Final = tuple(
+        itertools.islice(
+            (entry for entry in entries if isinstance(entry, str) and entry.strip()),
+            _VERTEX_MAX_CUSTOM_VOCABULARY_TERMS,
+        )
+    )
+    sizes: Final = itertools.accumulate(len(term) for term in terms)
+    return tuple(term for term, size in zip(terms, sizes) if size <= _MAX_CUSTOM_VOCABULARY_CHARACTERS)
+
+
 def _audio_transcription_config(
-    language: object, timestamp_granularities: object
+    model: str, language: object, timestamp_granularities: object, keywords: object
 ) -> VertexGeminiTranscriptionAudioConfig:
+    custom_vocabulary: Final = _custom_vocabulary(keywords)
     language_config: Final = (
         VertexGeminiTranscriptionAudioConfig(languageCodes=(normalize_transcription_language_to_bcp47(language),))
         if isinstance(language, str) and language
         else VertexGeminiTranscriptionAudioConfig()
     )
+    vocabulary_config: Final[VertexGeminiTranscriptionAudioConfig] = (
+        {**language_config, "customVocabulary": custom_vocabulary} if custom_vocabulary else language_config
+    )
     if not isinstance(timestamp_granularities, list) or "word" not in timestamp_granularities:
-        return language_config
+        return vocabulary_config
     word_timestamp_config: Final[VertexGeminiTranscriptionAudioConfig] = {
-        **language_config,
+        # Word timestamps have always carried speaker labels, and Vertex returns none from some
+        # models once customVocabulary is set, so the vocabulary goes out only where both come back.
+        **(vocabulary_config if vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model) else language_config),
         "wordTimestamp": True,
         "diarization": True,
     }

@@ -4,9 +4,10 @@ import json
 import logging
 import sys
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
+from types import MappingProxyType
 from typing import Final, cast
 from unittest.mock import MagicMock, patch
 
@@ -1824,6 +1825,96 @@ def test_tool_search_complete_response_parsing():
     assert usage.server_tool_use is not None
     assert usage.server_tool_use.web_search_requests == 0
     assert usage.server_tool_use.tool_search_requests == 1  # Counted from server_tool_use blocks
+
+
+_CODE_RUN_CONTAINER: Final = {"id": "container_01", "expires_at": "2026-12-16T06:00:00Z"}
+_PARIS_CODE_CALL: Final = {
+    "id": "srvtoolu_01Code",
+    "type": "function",
+    "function": {"name": "code_execution", "arguments": json.dumps({"code": "print(get_weather('Paris'))"})},
+}
+_PARIS_TOOL_CALL: Final = {
+    "id": "toolu_01Paris",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris"})},
+    "caller": {"type": "code_execution_20260120", "tool_id": "srvtoolu_01Code"},
+}
+_PARIS_CODE_RESULT: Final = {
+    "type": "code_execution_tool_result",
+    "tool_use_id": "srvtoolu_01Code",
+    "content": {"type": "code_execution_result", "stdout": "sunny\n", "stderr": "", "return_code": 0, "content": []},
+}
+
+
+def _paris_code_run_turn(server_tool_calls: list[dict]) -> dict:
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [_PARIS_TOOL_CALL],
+        "provider_specific_fields": {"server_tool_calls": server_tool_calls, "container": _CODE_RUN_CONTAINER},
+    }
+
+
+_PARIS_TOOL_ANSWER: Final = {"role": "tool", "tool_call_id": "toolu_01Paris", "content": "sunny"}
+_WAITING_CODE_RUN: Final = (
+    {"role": "user", "content": "What is the weather in Paris?"},
+    _paris_code_run_turn([_PARIS_CODE_CALL]),
+    _PARIS_TOOL_ANSWER,
+)
+
+
+@pytest.mark.parametrize(
+    ("messages", "optional_params", "expected_container"),
+    [
+        pytest.param(_WAITING_CODE_RUN, {}, "container_01", id="code_run_waiting_on_the_tool"),
+        pytest.param(_WAITING_CODE_RUN, {"container": "container_02"}, "container_02", id="container_passed"),
+        pytest.param(
+            _WAITING_CODE_RUN,
+            {"extra_body": {"container": "container_02"}},
+            "container_02",
+            id="container_in_extra_body",
+        ),
+        pytest.param(
+            (
+                *_WAITING_CODE_RUN,
+                {
+                    "role": "assistant",
+                    "content": "Paris is sunny.",
+                    "provider_specific_fields": {
+                        "tool_results": [_PARIS_CODE_RESULT],
+                        "container": _CODE_RUN_CONTAINER,
+                    },
+                },
+                {"role": "user", "content": "Thanks. And tomorrow?"},
+            ),
+            {},
+            None,
+            id="code_run_finished",
+        ),
+        pytest.param(
+            (
+                {"role": "user", "content": "What is the weather in Paris?"},
+                _paris_code_run_turn([]),
+                _PARIS_TOOL_ANSWER,
+            ),
+            {},
+            None,
+            id="code_run_not_in_request",
+        ),
+    ],
+)
+def test_transform_request_sends_the_replayed_container_only_while_a_code_run_waits_on_a_tool(
+    messages: tuple[dict, ...], optional_params: dict, expected_container: str | None
+) -> None:
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-sonnet-5-5",
+        messages=list(messages),
+        optional_params={"tools": [{"type": "code_execution_20260120", "name": "code_execution"}], **optional_params},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result.get("container") == expected_container
 
 
 def test_allowed_callers_field_preservation():
@@ -5786,7 +5877,20 @@ def test_advisor_tool_map_tool_helper():
     assert mcp_server is None
 
 
-def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_proxy_model_group_serves(monkeypatch):
+@pytest.mark.parametrize(
+    ("team_id", "advisor_model", "sent_model"),
+    [
+        (None, "code/claude-opus-4-8", "claude-opus-4-8"),
+        ("team-a", "code/claude-opus-4-8", "claude-opus-4-8"),
+        ("team-a", "team-advisor", "claude-opus-4-7"),
+        ("team-b", "team-advisor", "claude-opus-4-6"),
+        ("team-c", "team-advisor", "team-advisor"),
+        (None, "team-advisor", "team-advisor"),
+    ],
+)
+def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_proxy_model_group_serves(
+    monkeypatch: pytest.MonkeyPatch, team_id: str | None, advisor_model: str, sent_model: str
+) -> None:
     import litellm.proxy.proxy_server as proxy_server
     from litellm import Router
 
@@ -5795,17 +5899,37 @@ def test_advisor_tool_on_chat_completions_reaches_anthropic_with_the_model_its_p
         "llm_router",
         Router(
             model_list=[
-                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}}
+                {"model_name": "code/claude-opus-4-8", "litellm_params": {"model": "anthropic/claude-opus-4-8"}},
+                {
+                    "model_name": "model_name_team-a_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-7"},
+                    "model_info": {"team_id": "team-a", "team_public_model_name": "team-advisor"},
+                },
+                {
+                    "model_name": "model_name_team-b_1",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-6"},
+                    "model_info": {"team_id": "team-b", "team_public_model_name": "team-advisor"},
+                },
             ]
         ),
     )
+    config: Final = AnthropicConfig()
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model, "max_uses": 2}
 
-    returned_tool, mcp_server = AnthropicConfig().map_tool_helper(
-        {"type": "advisor_20260301", "name": "advisor", "model": "code/claude-opus-4-8", "max_uses": 2}
+    request: Final = config.transform_request(
+        model="claude-sonnet-5",
+        messages=[{"role": "user", "content": "is 91 prime"}],
+        optional_params=config.map_openai_params(
+            non_default_params={"tools": [advisor_tool]},
+            optional_params={},
+            model="claude-sonnet-5",
+            drop_params=False,
+        ),
+        litellm_params={"metadata": {"user_api_key_team_id": team_id}},
+        headers={},
     )
 
-    assert returned_tool == {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-4-8", "max_uses": 2}
-    assert mcp_server is None
+    assert request["tools"] == [{**advisor_tool, "model": sent_model}]
 
 
 def test_advisor_tool_map_tool_helper_with_optional_fields():
@@ -7171,7 +7295,9 @@ _BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS: Final = (
 )
 
 
-def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) -> list[str]:
+def _system_sent_upstream(
+    module_path: str, class_name: str, billing_text: str, texts_ahead: Sequence[str] = ()
+) -> list[str]:
     """The system texts a host config sends for a billing-prefixed block followed by a real prompt."""
     import importlib
 
@@ -7179,21 +7305,22 @@ def _system_sent_upstream(module_path: str, class_name: str, billing_text: str) 
 
     config: Final = getattr(importlib.import_module(module_path), class_name)()
     billing_block: Final = {"type": "text", "text": billing_text}
+    system_blocks: Final = [
+        *({"type": "text", "text": text} for text in texts_ahead),
+        billing_block,
+        {"type": "text", "text": "real system prompt"},
+    ]
     if hasattr(config, "translate_system_message"):
         return [
             block["text"]
-            for block in config.translate_system_message(
-                messages=[
-                    {"role": "system", "content": [billing_block, {"type": "text", "text": "real system prompt"}]}
-                ]
-            )
+            for block in config.translate_system_message(messages=[{"role": "system", "content": system_blocks}])
         ]
     request: Final = config.transform_anthropic_messages_request(
         model="claude-sonnet-4-5",
         messages=[{"role": "user", "content": "hi"}],
         anthropic_messages_optional_request_params={
             "max_tokens": 16,
-            "system": [billing_block, {"type": "text", "text": "real system prompt"}],
+            "system": system_blocks,
         },
         litellm_params=GenericLiteLLMParams(),
         headers={},
@@ -7221,6 +7348,24 @@ def test_bedrock_invoke_keeps_claude_codes_billing_block(module_path, class_name
 def test_vertex_ai_keeps_billing_blocks_out_of_the_cached_system_prefix(module_path, class_name, billing_text):
     """Vertex AI hashes the block into the prompt cache prefix, so each conversation would rewrite the cache."""
     assert _system_sent_upstream(module_path, class_name, billing_text) == ["real system prompt"]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), (*_BILLING_KEEPING_HOSTS, *_VERTEX_HOSTS))
+@pytest.mark.parametrize("billing_text", (BILLING_HEADER_BLOCK["text"], *_BILLING_PREFIXED_WITHOUT_CLAUDE_CODE_FIELDS))
+def test_a_billing_prefixed_block_after_the_first_system_block_reaches_the_model(module_path, class_name, billing_text):
+    """Only a block that leads the system prompt is billing metadata. Later text is the caller's instruction."""
+    assert _system_sent_upstream(module_path, class_name, billing_text, texts_ahead=("be terse",)) == [
+        "be terse",
+        billing_text,
+        "real system prompt",
+    ]
+
+
+@pytest.mark.parametrize(("module_path", "class_name"), _VERTEX_HOSTS)
+def test_vertex_ai_drops_every_billing_block_ahead_of_the_real_system_prompt(module_path, class_name):
+    assert _system_sent_upstream(
+        module_path, class_name, "x-anthropic-billing-header: private", texts_ahead=(BILLING_HEADER_BLOCK["text"],)
+    ) == ["real system prompt"]
 
 
 def test_namespace_tool_flat_nested_tools_are_extracted():
@@ -11260,6 +11405,13 @@ def test_refusal_without_an_explanation_sets_no_message_refusal(stop_details: di
     assert result.choices[0].message.get("refusal") is None
 
 
+def test_schema_enforcement_failure_is_not_reported_as_a_clean_stop():
+    result: Final = _transform_message_body(_refusal_message_body("schema_enforcement_failed", None))
+
+    assert result.choices[0].finish_reason == "length"
+    assert result.choices[0].message.provider_specific_fields["stop_reason"] == "schema_enforcement_failed"
+
+
 _RAN_SEARCH: Final = {
     "type": "server_tool_use",
     "id": "srvtoolu_ran",
@@ -13600,6 +13752,259 @@ def test_transform_request_leaves_the_callers_extra_body_for_a_repeat_call() -> 
     assert all("extra_body" not in request for request in requests)
 
 
+_EARLIER_REASONING: Final = "The user wants Paris weather, so I call get_weather first."
+_MOONSHOT_ANTHROPIC_PARAMS: Final = MappingProxyType({"api_base": "https://api.moonshot.ai/anthropic"})
+
+
+def _tool_loop_replaying(reasoning: Mapping[str, object]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+            **reasoning,
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "sunny, 21C"},
+    ]
+
+
+_REASONING_CONTENT_ONLY: Final = MappingProxyType({"reasoning_content": _EARLIER_REASONING})
+_UNSIGNED_THINKING_BLOCKS: Final = MappingProxyType(
+    {"thinking_blocks": [{"type": "thinking", "thinking": _EARLIER_REASONING, "signature": None}]}
+)
+
+
+_DEEPSEEK_ANTHROPIC_API_BASE: Final = "https://api.deepseek.com/anthropic"
+
+
+def _replayed_assistant_content(
+    config: AnthropicConfig, model: str, reasoning: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> list[object]:
+    request: Final = config.transform_request(
+        model=model,
+        messages=_tool_loop_replaying(reasoning),
+        optional_params={"max_tokens": 1024},
+        litellm_params=dict(litellm_params),
+        headers={},
+    )
+    return request["messages"][1]["content"]
+
+
+def _thinking_blocks_signed_with(signature: object) -> Mapping[str, object]:
+    return MappingProxyType(
+        {"thinking_blocks": [{"type": "thinking", "thinking": _EARLIER_REASONING, "signature": signature}]}
+    )
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        pytest.param(_REASONING_CONTENT_ONLY, id="reasoning_content"),
+        pytest.param(_UNSIGNED_THINKING_BLOCKS, id="unsigned_thinking_blocks"),
+        pytest.param(_thinking_blocks_signed_with(""), id="empty_signature"),
+        pytest.param(_thinking_blocks_signed_with(123), id="int_signature"),
+        pytest.param(_thinking_blocks_signed_with(["sig"]), id="list_signature"),
+    ],
+)
+def test_non_claude_anthropic_protocol_host_gets_the_earlier_turns_reasoning_without_an_unusable_signature(
+    reasoning: Mapping[str, object],
+) -> None:
+    content: Final = _replayed_assistant_content(AnthropicConfig(), "kimi-k3", reasoning, _MOONSHOT_ANTHROPIC_PARAMS)
+
+    assert content == [
+        {"type": "thinking", "thinking": _EARLIER_REASONING},
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("config", "model", "litellm_params"),
+    [
+        pytest.param(AnthropicConfig(), "claude-sonnet-5-5", {}, id="anthropic_api"),
+        pytest.param(
+            AnthropicConfig(), "claude-sonnet-5-5", {"api_base": "https://llm-gateway.example.com"}, id="claude_gateway"
+        ),
+        pytest.param(
+            AnthropicConfig(),
+            "sonnet-alias",
+            {"api_base": "https://llm-gateway.example.com", "base_model": "claude-sonnet-5-5"},
+            id="claude_base_model_behind_an_alias",
+        ),
+        pytest.param(
+            AmazonAnthropicClaudeConfig(),
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            {},
+            id="bedrock_inference_profile_arn",
+        ),
+        pytest.param(
+            AzureAnthropicConfig(),
+            "prod-sonnet",
+            {"api_base": "https://example.services.ai.azure.com/anthropic"},
+            id="azure_deployment_name",
+        ),
+        pytest.param(VertexAIAnthropicConfig(), "claude-sonnet-5-5", {}, id="vertex_ai"),
+    ],
+)
+@pytest.mark.parametrize(
+    "reasoning",
+    [_REASONING_CONTENT_ONLY, _UNSIGNED_THINKING_BLOCKS],
+    ids=["reasoning_content", "unsigned_thinking_blocks"],
+)
+def test_claude_signature_checking_target_never_gets_unsigned_reasoning(
+    config: AnthropicConfig, model: str, litellm_params: Mapping[str, object], reasoning: Mapping[str, object]
+) -> None:
+    content: Final = _replayed_assistant_content(config, model, reasoning, litellm_params)
+
+    assert [block["type"] for block in content] == ["tool_use"]
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [_REASONING_CONTENT_ONLY, _UNSIGNED_THINKING_BLOCKS],
+    ids=["reasoning_content", "unsigned_thinking_blocks"],
+)
+@pytest.mark.parametrize(
+    ("global_api_base", "litellm_params"),
+    [
+        pytest.param(None, {"api_base": _DEEPSEEK_ANTHROPIC_API_BASE}, id="deployment_api_base"),
+        pytest.param(_DEEPSEEK_ANTHROPIC_API_BASE, {}, id="global_litellm_api_base"),
+    ],
+)
+def test_claude_name_on_a_host_that_replays_unsigned_thinking_gets_the_reasoning(
+    reasoning: Mapping[str, object],
+    global_api_base: str | None,
+    litellm_params: Mapping[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "api_base", global_api_base)
+
+    content: Final = _replayed_assistant_content(AnthropicConfig(), "claude-sonnet-5-5", reasoning, litellm_params)
+
+    assert [block["type"] for block in content] == ["thinking", "tool_use"]
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        pytest.param({"reasoning_content": "  "}, id="blank_reasoning_content"),
+        pytest.param({"thinking_blocks": [{"type": "thinking", "thinking": "", "signature": None}]}, id="blank_block"),
+        pytest.param({"thinking_blocks": [{"type": "thinking", "signature": None}]}, id="block_without_text"),
+        pytest.param(
+            {
+                "thinking_blocks": [
+                    {
+                        "type": "thinking",
+                        "thinking": _EARLIER_REASONING,
+                        "signature": encrypted_reasoning_signature("gAAAAB-openai-encrypted"),
+                    }
+                ]
+            },
+            id="another_providers_encrypted_reasoning",
+        ),
+    ],
+)
+def test_non_claude_host_never_gets_blank_or_encrypted_reasoning(reasoning: Mapping[str, object]) -> None:
+    content: Final = _replayed_assistant_content(AnthropicConfig(), "kimi-k3", reasoning, _MOONSHOT_ANTHROPIC_PARAMS)
+
+    assert [block["type"] for block in content] == ["tool_use"]
+
+
+_SIGNED_KIMI_THINKING: Final = MappingProxyType(
+    {"type": "thinking", "thinking": "Kimi's own signed reasoning.", "signature": "kimi-signature"}
+)
+
+
+@pytest.mark.parametrize(
+    ("thinking_blocks", "replayed_thinking"),
+    [
+        pytest.param([dict(_SIGNED_KIMI_THINKING)], dict(_SIGNED_KIMI_THINKING), id="signed_block_is_kept_alone"),
+        pytest.param(
+            [{"type": "thinking", "thinking": "", "signature": None}],
+            {"type": "thinking", "thinking": _EARLIER_REASONING},
+            id="blank_block_falls_back_to_reasoning_content",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "thinking",
+                    "thinking": "summary",
+                    "signature": encrypted_reasoning_signature("gAAAAB-openai-encrypted"),
+                }
+            ],
+            {"type": "thinking", "thinking": _EARLIER_REASONING},
+            id="encrypted_block_falls_back_to_reasoning_content",
+        ),
+    ],
+)
+def test_non_claude_host_gets_reasoning_content_only_when_no_thinking_block_replays(
+    thinking_blocks: list[dict[str, object]], replayed_thinking: dict[str, object]
+) -> None:
+    reasoning: Final = {"reasoning_content": _EARLIER_REASONING, "thinking_blocks": thinking_blocks}
+
+    content: Final = _replayed_assistant_content(AnthropicConfig(), "kimi-k3", reasoning, _MOONSHOT_ANTHROPIC_PARAMS)
+
+    assert content == [
+        replayed_thinking,
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]
+
+
+def test_non_claude_host_keeps_tuple_thinking_blocks_and_content_thinking_blocks_without_duplicating_reasoning() -> (
+    None
+):
+    tuple_reasoning: Final = {
+        "reasoning_content": _EARLIER_REASONING,
+        "thinking_blocks": (dict(_SIGNED_KIMI_THINKING),),
+    }
+    tuple_content: Final = _replayed_assistant_content(
+        AnthropicConfig(), "kimi-k3", tuple_reasoning, _MOONSHOT_ANTHROPIC_PARAMS
+    )
+    assert tuple_content == [
+        dict(_SIGNED_KIMI_THINKING),
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]
+
+    inline_content: Final = _replayed_assistant_content(
+        AnthropicConfig(),
+        "kimi-k3",
+        {
+            "reasoning_content": _EARLIER_REASONING,
+            "content": [dict(_SIGNED_KIMI_THINKING), {"type": "text", "text": "Checking weather."}],
+        },
+        _MOONSHOT_ANTHROPIC_PARAMS,
+    )
+    assert inline_content == [
+        dict(_SIGNED_KIMI_THINKING),
+        {"type": "text", "text": "Checking weather."},
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]
+
+
+def test_replayed_reasoning_content_keeps_thinking_enabled_under_modify_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    thinking: Final = {"type": "enabled", "budget_tokens": 2000}
+
+    request: Final = AnthropicConfig().transform_request(
+        model="kimi-k3",
+        messages=_tool_loop_replaying(_REASONING_CONTENT_ONLY),
+        optional_params={"thinking": dict(thinking), "max_tokens": 4096},
+        litellm_params=dict(_MOONSHOT_ANTHROPIC_PARAMS),
+        headers={},
+    )
+
+    assert request.get("thinking") == thinking
+    assert request["messages"][1]["content"][0] == {"type": "thinking", "thinking": _EARLIER_REASONING}
+
+
 def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_carries():
     executor: Final = "claude-sonnet-5-5"
     advisor: Final = {"type": "advisor_message", "model": "claude-opus-5-5", "input_tokens": 1000, "output_tokens": 500}
@@ -13898,3 +14303,85 @@ def test_strict_is_not_forwarded_when_the_caller_forbids_tool_calls(caplog: pyte
 
     assert "strict" not in tool
     assert _strict_drop_warnings(caplog) == ()
+
+
+def test_blank_redacted_thinking_falls_back_to_reasoning_content_when_drop_params_is_true() -> None:
+    config: Final = AnthropicConfig()
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Check the weather"},
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "Need to call weather tool first",
+            "thinking_blocks": [{"type": "redacted_thinking", "data": ""}],
+        },
+        {"role": "user", "content": "Thanks"},
+    ]
+
+    result: Final = config.transform_request(
+        model="kimi-k3",
+        messages=messages,
+        optional_params={},
+        litellm_params={"drop_params": True},
+        headers={},
+    )
+
+    assistant_blocks: Final = result["messages"][1]["content"]
+    assert {"type": "thinking", "thinking": "Need to call weather tool first"} in assistant_blocks
+
+
+def test_content_thinking_blocks_keep_thinking_enabled_under_modify_params(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "modify_params", True)
+    config: Final = AnthropicConfig()
+    messages: Final[list[AllMessageValues]] = [
+        {"role": "user", "content": "Check the weather"},
+        {
+            "role": "assistant",
+            "reasoning_content": "Need weather tool",
+            "content": [{"type": "thinking", "thinking": "Need weather tool"}],
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "SF"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "72F"},
+    ]
+
+    result: Final = config.transform_request(
+        model="kimi-k3",
+        messages=messages,
+        optional_params={"thinking": {"type": "enabled", "budget_tokens": 1024}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+
+
+def test_unusable_signature_thinking_block_not_duplicated_across_content_and_thinking_blocks() -> None:
+    config: Final = AnthropicConfig()
+    block: Final = {"type": "thinking", "thinking": "Step one", "signature": 123}
+    messages: Final = [
+        {"role": "user", "content": "Hi"},
+        {
+            "role": "assistant",
+            "content": [block, {"type": "text", "text": "Done."}],
+            "thinking_blocks": [block],
+        },
+        {"role": "user", "content": "Next"},
+    ]
+
+    result: Final = config.transform_request(
+        model="kimi-k3",
+        messages=messages,  # pyright: ignore[reportArgumentType] -- intentionally testing non-string signature input
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assistant_blocks: Final = result["messages"][1]["content"]
+    thinking_blocks: Final = [b for b in assistant_blocks if isinstance(b, dict) and b.get("type") == "thinking"]
+    assert thinking_blocks == [{"type": "thinking", "thinking": "Step one"}]

@@ -39,7 +39,7 @@ use litellm_llms::base_llm::{
     },
     messages::{
         context::{MessagesModelCapabilities, MessagesTransformContext},
-        final_turn::final_turn_opens_with_unsigned_thinking,
+        final_turn::{final_turn_opens_with_thinking, final_turn_opens_with_unsigned_thinking},
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
     },
@@ -211,12 +211,12 @@ pub(super) async fn provider_call(
         fast: effective.params.speed == Some(Recognized::Known(Speed::Fast)),
         inject_stream_cost: false,
     };
-    let trimmed = without_additional_drop_params(effective, &remaining_paths)?;
-    let trimmed = if shaping.settings.litellm_runs_a_tool {
-        dropping_mismatched_thinking(trimmed, &shaping.capabilities)
+    let bound = if shaping.settings.litellm_runs_a_tool {
+        dropping_mismatched_thinking(effective, &shaping.capabilities)
     } else {
-        trimmed
+        effective
     };
+    let trimmed = without_additional_drop_params(bound, &remaining_paths)?;
 
     let auth_services = credentials.auth;
     let AuthenticatedCall {
@@ -272,6 +272,7 @@ pub(super) async fn provider_call(
         .native_output_fallback(&trimmed, &transform_context)
         .map(|fallback_context| (trimmed.clone(), fallback_context));
     let transform_context = MessagesTransformContext {
+        caller_final_turn_opens_with_thinking: final_turn_opens_with_thinking(&trimmed.messages),
         caller_final_turn_opens_with_unsigned_thinking: final_turn_opens_with_unsigned_thinking(
             &trimmed.messages,
         ),

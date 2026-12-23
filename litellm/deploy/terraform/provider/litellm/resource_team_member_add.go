@@ -1,9 +1,11 @@
 package litellm
 
 import (
+	"context"
 	"fmt"
 	"log"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
@@ -14,6 +16,8 @@ func resourceLiteLLMTeamMemberAdd() *schema.Resource {
 		Read:   resourceLiteLLMTeamMemberAddRead,
 		Update: resourceLiteLLMTeamMemberAddUpdate,
 		Delete: resourceLiteLLMTeamMemberAddDelete,
+
+		CustomizeDiff: trackMemberBudgetConfigured,
 
 		Schema: map[string]*schema.Schema{
 			"team_id": {
@@ -49,6 +53,11 @@ func resourceLiteLLMTeamMemberAdd() *schema.Resource {
 				Type:     schema.TypeFloat,
 				Optional: true,
 			},
+			memberBudgetConfiguredAttr: {
+				Type:        schema.TypeBool,
+				Computed:    true,
+				Description: "Whether max_budget_in_team is set in the configuration. Terraform stores an unset budget and an explicit 0 as the same value, so this is what lets the provider tell them apart.",
+			},
 			"tpm_limit": {
 				Type:     schema.TypeInt,
 				Optional: true,
@@ -78,7 +87,35 @@ func expandAllowedModels(raw []interface{}) []string {
 	return models
 }
 
+const memberBudgetConfiguredAttr = "max_budget_in_team_configured"
+
+func trackMemberBudgetConfigured(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
+	raw := d.GetRawConfig()
+	if raw == cty.NilVal || raw.IsNull() || !raw.IsKnown() {
+		return nil
+	}
+	budget := raw.GetAttr("max_budget_in_team")
+	if !budget.IsKnown() {
+		return d.SetNewComputed(memberBudgetConfiguredAttr)
+	}
+	return d.SetNew(memberBudgetConfiguredAttr, !budget.IsNull())
+}
+
+func applyMemberBudget(d *schema.ResourceData, payload map[string]interface{}) {
+	if budget := configuredKeyFloat(d, "max_budget_in_team"); budget != nil {
+		payload["max_budget_in_team"] = *budget
+	}
+}
+
+func applyMemberBudgetUpdate(d *schema.ResourceData, payload map[string]interface{}) {
+	applyMemberBudget(d, payload)
+	if _, set := payload["max_budget_in_team"]; !set && (d.HasChange("max_budget_in_team") || d.HasChange(memberBudgetConfiguredAttr)) {
+		payload["max_budget_in_team"] = nil
+	}
+}
+
 func applyAddOnlySettings(d *schema.ResourceData, payload map[string]interface{}) {
+	applyMemberBudget(d, payload)
 	if v, ok := d.GetOk("budget_duration"); ok {
 		payload["budget_duration"] = v.(string)
 	}
@@ -97,6 +134,7 @@ func applyLimits(d *schema.ResourceData, payload map[string]interface{}) {
 
 func applyUpdateSettings(d *schema.ResourceData, payload map[string]interface{}) {
 	applyAddOnlySettings(d, payload)
+	applyMemberBudgetUpdate(d, payload)
 	applyLimits(d, payload)
 	for _, key := range []string{"tpm_limit", "rpm_limit", "budget_duration"} {
 		if _, ok := d.GetOk(key); !ok && d.HasChange(key) {
@@ -153,7 +191,6 @@ func resourceLiteLLMTeamMemberAddCreate(d *schema.ResourceData, m interface{}) e
 
 	teamID := d.Get("team_id").(string)
 	members := d.Get("member").(*schema.Set)
-	maxBudget := d.Get("max_budget_in_team").(float64)
 
 	// Convert members to the expected format
 	membersList := make([]map[string]interface{}, 0, members.Len())
@@ -172,9 +209,8 @@ func resourceLiteLLMTeamMemberAddCreate(d *schema.ResourceData, m interface{}) e
 	}
 
 	memberData := map[string]interface{}{
-		"member":             membersList,
-		"team_id":            teamID,
-		"max_budget_in_team": maxBudget,
+		"member":  membersList,
+		"team_id": teamID,
 	}
 	applyAddOnlySettings(d, memberData)
 
@@ -208,7 +244,6 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 func resourceLiteLLMTeamMemberAddUpdate(d *schema.ResourceData, m interface{}) error {
 	client := m.(*Client)
 	teamID := d.Get("team_id").(string)
-	maxBudget := d.Get("max_budget_in_team").(float64)
 
 	o, n := d.GetChange("member")
 	oldMembers := o.(*schema.Set)
@@ -240,7 +275,7 @@ func resourceLiteLLMTeamMemberAddUpdate(d *schema.ResourceData, m interface{}) e
 	updatedMembers := make(map[string]bool)
 
 	// Check if any team-wide member setting has changed
-	settingsChanged := d.HasChange("max_budget_in_team") || d.HasChange("tpm_limit") || d.HasChange("rpm_limit") ||
+	settingsChanged := d.HasChange("max_budget_in_team") || d.HasChange(memberBudgetConfiguredAttr) || d.HasChange("tpm_limit") || d.HasChange("rpm_limit") ||
 		d.HasChange("budget_duration") || d.HasChange("allowed_models")
 	if settingsChanged {
 		log.Printf("[DEBUG] Member settings changed, updating all existing members")
@@ -249,9 +284,8 @@ func resourceLiteLLMTeamMemberAddUpdate(d *schema.ResourceData, m interface{}) e
 		for key, newMember := range newMemberMap {
 			if _, exists := oldMemberMap[key]; exists {
 				updateData := map[string]interface{}{
-					"team_id":            teamID,
-					"role":               newMember["role"].(string),
-					"max_budget_in_team": maxBudget,
+					"team_id": teamID,
+					"role":    newMember["role"].(string),
 				}
 				applyUpdateSettings(d, updateData)
 				memberIdentity(newMember, updateData)
@@ -313,9 +347,8 @@ func resourceLiteLLMTeamMemberAddUpdate(d *schema.ResourceData, m interface{}) e
 			// Check if member attributes have changed
 			if memberAttributesChanged(oldMember, newMember) {
 				updateData := map[string]interface{}{
-					"team_id":            teamID,
-					"role":               newMember["role"].(string),
-					"max_budget_in_team": maxBudget,
+					"team_id": teamID,
+					"role":    newMember["role"].(string),
 				}
 				applyUpdateSettings(d, updateData)
 				memberIdentity(newMember, updateData)
@@ -354,9 +387,8 @@ func resourceLiteLLMTeamMemberAddUpdate(d *schema.ResourceData, m interface{}) e
 
 	if len(membersToAdd) > 0 {
 		memberData := map[string]interface{}{
-			"member":             membersToAdd,
-			"team_id":            teamID,
-			"max_budget_in_team": maxBudget,
+			"member":  membersToAdd,
+			"team_id": teamID,
 		}
 		applyAddOnlySettings(d, memberData)
 
