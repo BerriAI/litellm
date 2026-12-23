@@ -1,7 +1,19 @@
 from collections.abc import Mapping, Sequence
-from typing import Any  # noqa: TID251  # metadata and models stay Any so existing callers keep type-checking
+from typing import (
+    Annotated,
+    Any,  # noqa: TID251  # metadata and models stay Any so existing callers keep type-checking
+    Final,
+)
 
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    StringConstraints,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.budget import BudgetLimitList
@@ -30,7 +42,7 @@ class LiteLLM_ObjectPermissionBase(LiteLLMPydanticObjectBase):
     @classmethod
     def reject_unsupported_profile_grants(cls, value: object) -> object:
         if cls is LiteLLM_ObjectPermissionBase and (as_str_mapping(value) or {}).get("mcp_auth_profiles") is not None:
-            raise ValueError("mcp_auth_profiles can only be set when creating a key")
+            raise ValueError("mcp_auth_profiles can only be set on keys")
         return value
 
 
@@ -46,6 +58,34 @@ class PermissionWithAccounts(LiteLLM_ObjectPermissionBase):
         repr=False,  # management alerts print the request
         description="Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.",
     )
+
+
+_SHORT_MAP: Final[TypeAdapter[Mapping[str, str] | None]] = TypeAdapter(
+    Mapping[
+        Annotated[str, StringConstraints(strict=True, max_length=256)],
+        Annotated[str, StringConstraints(strict=True, max_length=64)],
+    ]
+    | None
+)
+
+
+def parse_account_permission(value: object) -> object:
+    """Keep a sent account map on the request. The refusal never repeats the value."""
+    sent: Final = as_str_mapping(value)
+    if sent is None or "mcp_auth_profiles" not in sent:
+        return value
+    try:
+        _SHORT_MAP.validate_python(sent["mcp_auth_profiles"])
+    except ValidationError:
+        raise ValueError("mcp_auth_profiles must map MCP server ids to account ids, both short strings") from None
+    return PermissionWithAccounts.model_validate(value)
+
+
+def with_sent_permission(
+    dumped: Mapping[str, object], sent: LiteLLM_ObjectPermissionBase | None
+) -> Mapping[str, object]:
+    """A dumped request with the sent permission itself put back: the dump drops its account map."""
+    return {**dumped, "object_permission": sent} if "object_permission" in dumped else dumped
 
 
 class GenerateRequestBase(LiteLLMPydanticObjectBase):

@@ -1,8 +1,10 @@
 """Profile rows and an in-process worker for the MCP server account contracts."""
 
+import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Mapping, Sequence
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Final, LiteralString
@@ -24,6 +26,20 @@ SIGNING_VALUE: Final = "stub-signing-value"
 def bearer_profile(identity: str, token: str | None = "stub-token") -> dict[str, JsonValue]:
     secret: Final[dict[str, JsonValue]] = {} if token is None else {"authentication_token": token}
     return {"id": identity, "auth_type": "bearer_token", **secret}
+
+
+def machine_profile(
+    identity: str, token_url: str = "https://issuer.invalid/token", client_secret: str | None = "stub-secret"
+) -> dict[str, JsonValue]:
+    secret: Final[dict[str, JsonValue]] = {} if client_secret is None else {"client_secret": client_secret}
+    return {
+        "id": identity,
+        "auth_type": "oauth2",
+        "oauth2_flow": "client_credentials",
+        "client_id": "stub-client",
+        "token_url": token_url,
+        **secret,
+    }
 
 
 def store_profiles(
@@ -63,3 +79,28 @@ async def local_pod(monkeypatch: pytest.MonkeyPatch, cache: UserApiKeyCache | No
             yield Pod(client, held)
         finally:
             await database.aclose()
+
+
+@asynccontextmanager
+async def stored_server(pod: Pod, **fields: object) -> AsyncIterator[str]:
+    identity: Final = str(fields.get("server_id", f"profiles-{uuid.uuid4().hex}"))
+    await pod.client.db.litellm_mcpservertable.create(
+        data={
+            "server_id": identity,
+            "server_name": identity,
+            "transport": "http",
+            "url": "https://upstream.invalid/mcp",
+            **fields,
+        }
+    )
+    try:
+        yield identity
+    finally:
+        await pod.client.db.litellm_mcpservertable.delete_many(where={"server_id": identity})
+
+
+async def until(read: Callable[[], Awaitable[object]], expected: object, *, seconds: float = 10) -> None:
+    deadline: Final = asyncio.get_running_loop().time() + seconds
+    while (found := await read()) != expected:
+        assert asyncio.get_running_loop().time() < deadline, f"still {found!r}, expected {expected!r}"
+        await asyncio.sleep(0.05)
