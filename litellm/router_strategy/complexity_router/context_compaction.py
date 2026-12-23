@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeAlias
 
 from pydantic import TypeAdapter
 
-from litellm.constants import CALLER_SESSION_ID_METADATA_KEY
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     inherit_message_logging_privacy,
     initialize_standard_callback_dynamic_params,
@@ -23,7 +22,6 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     minted_session_marker,
     sanitized_forwardable_call_metadata,
 )
-from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # legacy privacy owner accepts validated call details
 )
@@ -469,15 +467,9 @@ async def _compact_to_fit(
     parent_metadata: Final = _MAPPING.validate_python(
         payload.get("litellm_metadata") or payload.get("metadata") or _EMPTY
     )
-    caller_session: Final = get_caller_session_id(payload)
     metadata: Final = {
         **sanitized_forwardable_call_metadata(parent_metadata, "autorouter_compaction"),
         **minted_session_marker(parent_metadata),
-        **(
-            {CALLER_SESSION_ID_METADATA_KEY: caller_session}
-            if caller_session and caller_session != payload.get("litellm_session_id")
-            else {}
-        ),
     }
     protocol: Final[CompactionProtocol] = "messages" if surface == "messages" else "chat"
     request: Final = MappingProxyType(

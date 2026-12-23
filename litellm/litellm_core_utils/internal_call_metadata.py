@@ -239,10 +239,9 @@ def parent_session_kwargs(request_kwargs: Mapping[str, object] | None) -> Mappin
 
 
 def caller_session_kwargs(request_kwargs: Mapping[str, object]) -> Mapping[str, str]:
-    """The parent's ids for a sub-call, without a session id the caller did not send, such as a promoted trace id."""
-    parent: Final = parent_session_kwargs(request_kwargs)
-    caller_session: Final = get_caller_session_id(request_kwargs)
-    return MappingProxyType({k: v for k, v in parent.items() if k != "litellm_session_id" or v == caller_session})
+    """The parent's trace id for a sub-call, and its session id only when the caller sent one."""
+    ids: Final = {**request_kwargs, "litellm_session_id": get_caller_session_id(request_kwargs)}
+    return parent_session_kwargs(ids)
 
 
 def minted_session_metadata(parent_metadata: Mapping[str, object]) -> Mapping[str, object]:
