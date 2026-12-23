@@ -14,7 +14,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
 from litellm.types.mcp_server.auth_profile import RESERVED_PROFILE_ID, ClientCredentialsAuthProfile
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
-from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, NewKeyPermission
+from litellm.types.proxy.management_endpoints.key_requests import GenerateKeyRequest, PermissionWithAccounts
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
 def requested_grants(data: GenerateKeyRequest, caller: UserAPIKeyAuth) -> Mapping[str, str] | None:
     permission: Final = data.object_permission
-    grants: Final = permission.mcp_auth_profiles if isinstance(permission, NewKeyPermission) else None
+    grants: Final = permission.mcp_auth_profiles if isinstance(permission, PermissionWithAccounts) else None
     if grants and caller.user_role != LitellmUserRoles.PROXY_ADMIN.value:
         raise HTTPException(status_code=403, detail="Only a proxy admin can set mcp_auth_profiles.")
     return grants
