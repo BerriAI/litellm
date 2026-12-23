@@ -7016,6 +7016,14 @@ async def list_team_v2(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _TeamsWithModelTable:
+    table: "TableActions[_RawTeamRow]"
+
+    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_RawTeamRow]:
+        return await self.table.find_many(where=where, include={"litellm_model_table": True})
+
+
 _TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
  WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))"""
 
@@ -7088,8 +7096,8 @@ async def _authorize_and_filter_teams(
     member_team_ids: Final = [
         row["team_id"] for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
     ]
-    response: Final = await _raw_team_db(TeamRepository(prisma_client)).find_many(
-        where={"team_id": {"in": member_team_ids}}, include={"litellm_model_table": True}
+    response: Final = await find_many_in(
+        _TeamsWithModelTable(_raw_team_db(TeamRepository(prisma_client))), "team_id", member_team_ids
     )
     return [
         team
