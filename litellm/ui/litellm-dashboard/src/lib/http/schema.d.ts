@@ -35023,7 +35023,7 @@ export interface components {
             use_spend_logs_partitioning?: boolean | null;
             /**
              * User Api Key Cache Max Size
-             * @description max number of entries (virtual keys, teams, users, end users, memberships, ...) each worker keeps in its in-memory auth cache. Defaults to 10000. An active key takes several entries. Raise this if auth lookups keep hitting the DB
+             * @description max number of entries (virtual keys, teams, users, end users, memberships, ...) each worker keeps in its in-memory auth cache. Defaults to 2000. An active key takes several entries. Raise this if auth lookups keep hitting the DB
              */
             user_api_key_cache_max_size?: number | null;
             /** User Header Mappings */

@@ -13,7 +13,7 @@ impl Default for Settings {
     /// The Python proxy's `DEFAULT_AUTH_CACHE_MAX_SIZE` entries.
     fn default() -> Self {
         Self {
-            memory_entries: 10_000,
+            memory_entries: 2_000,
             memory_ttl: None,
         }
     }

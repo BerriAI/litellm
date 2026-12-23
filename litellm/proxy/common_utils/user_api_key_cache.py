@@ -56,7 +56,7 @@ class _DecodedModel:
     model: BaseModel
 
 
-DEFAULT_AUTH_CACHE_MAX_SIZE: Final = 10_000
+DEFAULT_AUTH_CACHE_MAX_SIZE: Final = 2_000
 
 
 class CacheLease:
