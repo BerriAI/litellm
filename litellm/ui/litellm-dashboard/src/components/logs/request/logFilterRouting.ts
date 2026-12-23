@@ -90,10 +90,13 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
   const filterUrlKey = `${urlUserId ?? ""}|${urlStatus ?? ""}`;
   const windowUrlKey = hasValidWindow ? `${params.start_time}|${params.end_time}` : "|";
 
-  const hasUrlWindowParams = params.start_time !== null || params.end_time !== null;
+  const hasAnyUrlParam = [params.user_id, params.status, params.start_time, params.end_time].some(
+    (value) => value !== null,
+  );
 
   const syncUrlFilters = useCallback(
     (filters: ColumnFiltersState): string => {
+      if (!hasAnyUrlParam) return filterUrlKey;
       const userEntry = filters.find((filter) => filter.id === LOG_FILTER_IDS.USER_ID);
       const statusEntry = filters.find((filter) => filter.id === LOG_FILTER_IDS.STATUS);
       const nextUserId =
@@ -109,12 +112,12 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
       void setParams(nextParams);
       return nextKey;
     },
-    [filterUrlKey, setParams],
+    [filterUrlKey, hasAnyUrlParam, setParams],
   );
 
   const syncUrlTimeRange = useCallback(
     (range: LogsTimeRange): string => {
-      if (!hasUrlWindowParams) return windowUrlKey;
+      if (!hasAnyUrlParam) return windowUrlKey;
       if (!range.isCustomDate) {
         const clearedRange = { start_time: null, end_time: null };
         void setParams(clearedRange);
@@ -129,7 +132,7 @@ export function useLogFilterUrlState(): ParsedLogFilterUrlState {
       void setParams(nextParams);
       return `${startIso}|${endIso}`;
     },
-    [hasUrlWindowParams, setParams, windowUrlKey],
+    [hasAnyUrlParam, setParams, windowUrlKey],
   );
 
   const clearUrlFilters = useCallback(() => {

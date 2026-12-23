@@ -56,9 +56,26 @@ describe("logFilterRouting", () => {
   });
 
   describe("useLogFilterUrlState", () => {
-    it("syncs adding, clearing, and re-adding user_id and status filters from a clean URL", async () => {
+    it("keeps a clean logs URL untouched for local filter edits", () => {
       const onUrlUpdate = vi.fn<(event: UrlUpdateEvent) => void>();
       const wrapper = withNuqsTestingAdapter({ searchParams: "", onUrlUpdate });
+      const { result } = renderHook(() => useLogFilterUrlState(), { wrapper });
+
+      act(() => {
+        result.current.syncUrlFilters([
+          { id: LOG_FILTER_IDS.USER_ID, value: "user-alice" },
+          { id: LOG_FILTER_IDS.STATUS, value: "failure" },
+        ]);
+      });
+      expect(onUrlUpdate).not.toHaveBeenCalled();
+    });
+
+    it("syncs adding, clearing, and re-adding user_id and status filters within a linked URL window", async () => {
+      const onUrlUpdate = vi.fn<(event: UrlUpdateEvent) => void>();
+      const wrapper = withNuqsTestingAdapter({
+        searchParams: "?start_time=2026-12-20T00%3A00%3A00Z&end_time=2026-12-20T23%3A59%3A59.999Z",
+        onUrlUpdate,
+      });
       const { result } = renderHook(() => useLogFilterUrlState(), { wrapper });
 
       act(() => {
