@@ -66,7 +66,7 @@ longer signal it.
 
 ### Fixed
 
-- `litellm_team_member` and `litellm_team_member_add` now read the team from `/team/info` on refresh. A member removed outside Terraform, or a deleted team, drops out of state so the next plan adds it back and destroy no longer fails. Role, email, and per-member budget settings changed on the proxy now show up as drift.
+- `litellm_team_member` and `litellm_team_member_add` now read the team from `/team/info` on refresh. A member removed outside Terraform, or a deleted team, drops out of state so the next plan adds it back and destroy no longer fails. Role, email, and the per-member budget settings the configuration sets now show up as drift when they change on the proxy. A setting the configuration leaves out is not refreshed.
 - **unified_access_group**: Removing `description` from a `litellm_unified_access_group`, or setting it to `""`, now clears it on the proxy. Before, the update left the field out, the proxy kept the old text, and every plan showed the same change again. A description cleared outside Terraform now shows up as drift. Destroying a group that is already gone on the proxy (a 404) now succeeds, for example with `terraform destroy -refresh=false`. A description typed in the Admin UI on a group whose config has no `description` is cleared by the next apply, where it used to survive. To keep it, copy it into the config or add `lifecycle { ignore_changes = [description] }`
 
 - Destroying `litellm_team_member` or `litellm_team_member_add` now succeeds when the proxy returns 400 with `User not found in team`. This lets Terraform finish destroy after organization cleanup removes the membership. Other errors still fail destroy and keep the resource in state.
