@@ -73,7 +73,7 @@ class ProfileUpstream:
             raise httpx2.ReadTimeout("the upstream did not answer", request=request)
         if self._fails_with is not None:
             self.requests.append((payload["method"], authorization))
-            return httpx2.Response(self._fails_with)
+            return httpx2.Response(self._fails_with, headers={"retry-after": "0"})
         if self._only_accepts is not None and authorization != self._only_accepts:
             return httpx2.Response(401)
         self.requests.append((payload["method"], authorization))

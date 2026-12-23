@@ -3046,7 +3046,9 @@ class MCPServerManager:
         try:
             listing.result()
         except Exception as e:
-            if classify_list_exception(e).tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM:
+            fault: Final = classify_list_exception(e)
+            # A 429 can be one caller's own rate limit, so it never quiets the server for everyone.
+            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and fault.status_code != 429:
                 self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
             raise
         if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):

@@ -3430,6 +3430,20 @@ async def test_gateway_initialize_leaves_an_upstream_that_answered_500_alone_for
     assert (to_the_next_caller, len(upstream.requests)) == (None, sent_for_the_first_caller)
 
 
+@pytest.mark.asyncio
+async def test_gateway_initialize_asks_again_after_an_upstream_rate_limited_one_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream: Final = ProfileUpstream(fails_with=429)
+    _install_a_server_forwarding_the_callers_authorization(monkeypatch, upstream)
+
+    await _gateway_initialize_instructions_forwarding(_bearer("rate-limited-caller"))
+    sent_for_the_first_caller: Final = len(upstream.requests)
+    await _gateway_initialize_instructions_forwarding(_bearer("another-caller"))
+
+    assert len(upstream.requests) > sent_for_the_first_caller
+
+
 class _UpstreamSlowToLetGo:
     """Opens a session, never lists its tools, and holds the request closing the session until released."""
 
