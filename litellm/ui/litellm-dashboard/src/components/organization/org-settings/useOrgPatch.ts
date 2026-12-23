@@ -35,13 +35,18 @@ export const useOrgPatch = ({
   const queryClient = useQueryClient();
   return useMutation({
     scope: { id: `organization-patch-${org.organization_id}` },
-    mutationFn: (buildPatch: BuildOrgPatch) => {
-      const latest = queryClient.getQueryData<Organization>(organizationKeys.detail(org.organization_id)) ?? org;
-      return patchOrganization(org.organization_id, buildPatch(latest.metadata));
+    mutationFn: async (buildPatch: BuildOrgPatch) => {
+      const orgKey = organizationKeys.detail(org.organization_id);
+      const latest = queryClient.getQueryData<Organization>(orgKey) ?? org;
+      const body = buildPatch(latest.metadata);
+      await patchOrganization(org.organization_id, body);
+      if (body.metadata !== undefined) {
+        queryClient.setQueryData<Organization>(orgKey, { ...latest, metadata: body.metadata ?? {} });
+      }
     },
-    onSuccess: async () => {
+    onSuccess: () => {
       toast.success(t("organizations.settingsForm.toasts.updated"));
-      await queryClient.invalidateQueries({ queryKey: organizationKeys.all });
+      queryClient.invalidateQueries({ queryKey: organizationKeys.all });
       onSaved();
     },
     onError: (error: unknown) =>

@@ -299,19 +299,12 @@ describe("OrgSettingsForm", () => {
       ) : null;
     };
 
-    it.each([
-      ["settings first", [0, 1]],
-      ["S3 first", [1, 0]],
-    ])("keeps both changes when the second save starts before the first one is done: %s", async (_name, order) => {
+    const renderBoth = async () => {
       const saved: Organization[] = [{ ...org, metadata: { cost_center: "eng" } }];
       const latest = () => saved[saved.length - 1];
+      const loadOrg = vi.fn().mockRejectedValue(new Error("refresh failed")).mockResolvedValueOnce(latest());
       const patchOrganization: PatchOrganization = async (_id, body) => {
-        saved.push({ ...latest(), metadata: body.metadata ?? {} });
-      };
-      const loadOrg = async () => {
-        const current = latest();
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        return current;
+        saved.push({ ...latest(), ...(body.metadata !== undefined && { metadata: body.metadata ?? {} }) });
       };
       const user = userEvent.setup();
       render(
@@ -319,25 +312,42 @@ describe("OrgSettingsForm", () => {
           <BothEditors loadOrg={loadOrg} patchOrganization={patchOrganization} />
         </QueryClientProvider>,
       );
-
-      fireEvent.change(await screen.findByLabelText("Metadata"), { target: { value: '{"cost_center": "ops"}' } });
-      await user.click(screen.getByRole("button", { name: "Edit S3 Logging" }));
+      await user.click(await screen.findByRole("button", { name: "Edit S3 Logging" }));
       await user.click(screen.getByRole("button", { name: "Add S3 Bucket" }));
       fireEvent.change(screen.getByLabelText("Bucket"), { target: { value: "org-logs" } });
-      const saveButtons = screen.getAllByRole("button", { name: "Save Changes" });
-      order.forEach((index) => fireEvent.click(saveButtons[index]));
+      return { saved, latest, saveButtons: () => screen.getAllByRole("button", { name: "Save Changes" }) };
+    };
+    const savedS3 = {
+      callback_name: "s3_v2",
+      callback_type: "success_and_failure",
+      callback_vars: { s3_bucket_name: "org-logs" },
+    };
+
+    it.each([
+      ["settings first", [0, 1]],
+      ["S3 first", [1, 0]],
+    ])(
+      "keeps both changes when they are saved back to back and the page fails to refresh: %s",
+      async (_name, order) => {
+        const { saved, latest, saveButtons } = await renderBoth();
+        fireEvent.change(screen.getByLabelText("Metadata"), { target: { value: '{"cost_center": "ops"}' } });
+
+        const buttons = saveButtons();
+        order.forEach((index) => fireEvent.click(buttons[index]));
+
+        await waitFor(() => expect(saved).toHaveLength(3));
+        expect(latest().metadata).toEqual({ cost_center: "ops", logging: [savedS3] });
+      },
+    );
+
+    it("keeps the other metadata when the bucket is saved right after a rename", async () => {
+      const { saved, latest, saveButtons } = await renderBoth();
+      fireEvent.change(screen.getByLabelText("Organization Name"), { target: { value: "acme-2" } });
+
+      saveButtons().forEach((button) => fireEvent.click(button));
 
       await waitFor(() => expect(saved).toHaveLength(3));
-      expect(latest().metadata).toEqual({
-        cost_center: "ops",
-        logging: [
-          {
-            callback_name: "s3_v2",
-            callback_type: "success_and_failure",
-            callback_vars: { s3_bucket_name: "org-logs" },
-          },
-        ],
-      });
+      expect(latest().metadata).toEqual({ cost_center: "eng", logging: [savedS3] });
     });
   });
 });
