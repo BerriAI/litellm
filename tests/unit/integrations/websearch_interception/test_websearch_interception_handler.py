@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import httpx
 import pytest
 import respx
+from pydantic import TypeAdapter
 
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.custom_logger import CustomLogger
@@ -418,6 +419,7 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
         ("session-abc", {}, None),
         ("another-trace", {}, "session-abc"),
         ("session-abc", {"litellm_caller_session_id": "conversation"}, "conversation"),
+        ("session-abc", {"litellm_caller_session_id": "session-abc"}, "session-abc"),
     ],
 )
 async def test_execute_search_does_not_take_the_parents_trace_header_for_a_session(
@@ -428,16 +430,18 @@ async def test_execute_search_does_not_take_the_parents_trace_header_for_a_sessi
     expected: str | None,
 ) -> None:
     import litellm
-    from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
+    from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
+    from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
     from litellm.proxy import proxy_server
 
-    sessions: Final = asyncio.Queue[str | None]()
+    sessions: Final = asyncio.Queue[tuple[str | None, str | None]]()
 
     class SessionLogger(CustomLogger):
         async def async_log_success_event(
             self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
         ) -> None:
-            sessions.put_nowait(get_caller_session_id(kwargs["litellm_params"]))
+            litellm_params: Final = TypeAdapter(Mapping[str, object]).validate_python(kwargs["litellm_params"])
+            sessions.put_nowait((get_sent_session_id(litellm_params), caller_session_for_accounting(kwargs)))
 
     respx_mock.post("https://api.perplexity.ai/search").respond(json={"results": []})
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -457,7 +461,7 @@ async def test_execute_search_does_not_take_the_parents_trace_header_for_a_sessi
         },
     )
 
-    assert await asyncio.wait_for(sessions.get(), timeout=10) == expected
+    assert await asyncio.wait_for(sessions.get(), timeout=10) == (expected, "session-abc")
 
 
 @pytest.mark.asyncio

@@ -287,7 +287,8 @@ async def test_compaction_counts_the_parents_session_as_the_callers_only_when_th
     ("trace_header", "beside_it", "expected"),
     [
         ("parent-session", {}, None),
-        ("parent-session", {"litellm_caller_session_id": "conversation"}, "conversation"),
+        ("parent-session", {"litellm_caller_session_id": "conversation"}, None),
+        ("parent-session", {"litellm_caller_session_id": "parent-session"}, "parent-session"),
         ("another-trace", {}, "parent-session"),
     ],
 )

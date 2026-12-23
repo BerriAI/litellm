@@ -4,6 +4,7 @@ from typing import Final
 
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
+    PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     SESSION_ID_FROM_TRACE_ID_PARAM_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
@@ -103,12 +104,16 @@ def get_stable_session_id(litellm_params: object | None) -> str | None:
     return _non_generated_litellm_session_id(litellm_params) or _metadata_session_id(litellm_params)
 
 
+def _header(source: object, name: str) -> str | None:
+    headers: Final = as_str_mapping(_get_value(source, "headers")) or {}
+    value: Final = next((value for key, value in headers.items() if key.lower() == name), None)
+    return value if isinstance(value, str) and value else None
+
+
 def get_trace_header(source: object) -> str | None:
     """The ``x-litellm-trace-id`` in a request's or metadata's headers. A sub-call that copies its parent's session id
     has to carry it, since that session id may be this trace id."""
-    headers: Final = as_str_mapping(_get_value(source, "headers")) or {}
-    trace_id: Final = next((value for key, value in headers.items() if key.lower() == "x-litellm-trace-id"), None)
-    return trace_id if isinstance(trace_id, str) and trace_id else None
+    return _header(source, "x-litellm-trace-id")
 
 
 def get_caller_session_id(litellm_params: object | None) -> str | None:
@@ -142,6 +147,23 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
     )
     return next(
         (value for value in candidates if isinstance(value, str) and value and value not in trace_headers), None
+    )
+
+
+def get_sent_session_id(litellm_params: Mapping[str, object]) -> str | None:
+    """The session id the caller sent with this request, never the one a continued response takes from its first turn."""
+    continues_response: Final = any(
+        _get_value(metadata, PREVIOUS_RESPONSE_IDS_METADATA_KEY) is not None
+        for metadata in _metadata_values(litellm_params)
+    )
+    own_metadata: Final = {
+        key: {name: value for name, value in metadata.items() if name != CALLER_SESSION_ID_METADATA_KEY}
+        for key in ("metadata", "litellm_metadata")
+        if continues_response and (metadata := as_str_mapping(litellm_params.get(key))) is not None
+    }
+    own_params: Final = {**litellm_params, **own_metadata}
+    return get_caller_session_id(own_params) or next(
+        filter(None, (_header(metadata, "x-litellm-session-id") for metadata in _metadata_values(own_params))), None
     )
 
 

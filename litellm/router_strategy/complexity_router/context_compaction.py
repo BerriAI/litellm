@@ -352,15 +352,12 @@ async def _generate_summary(
 
 def _child_session_kwargs(payload: Mapping[str, object], parent_metadata: Mapping[str, object]) -> Mapping[str, str]:
     session: Final = parent_session_kwargs(payload)
-    if session.get("litellm_session_id") != get_trace_header(parent_metadata):
+    session_id: Final = session.get("litellm_session_id")
+    if session_id != get_trace_header(parent_metadata) or session_id == parent_metadata.get(
+        CALLER_SESSION_ID_METADATA_KEY
+    ):
         return session
-    caller_session: Final = parent_metadata.get(CALLER_SESSION_ID_METADATA_KEY)
-    return MappingProxyType(
-        {
-            **{key: value for key, value in session.items() if key != "litellm_session_id"},
-            **({"litellm_session_id": caller_session} if isinstance(caller_session, str) and caller_session else {}),
-        }
-    )
+    return MappingProxyType({key: value for key, value in session.items() if key != "litellm_session_id"})
 
 
 def _compactor_input(
