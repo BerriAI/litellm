@@ -148908,6 +148908,602 @@
         "supports_reasoning": true,
         "supports_vision": true
     },
+    "tensorgrid/deepseek-v4-pro": {
+        "cache_read_input_token_cost": 4.4e-08,
+        "input_cost_per_token": 1.32e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 3.96e-06,
+        "source": "https://tensorgrid.space/model-api"
+    },
+    "tensorgrid/deepseek-flash": {
+        "cache_read_input_token_cost": 6e-09,
+        "input_cost_per_token": 3e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-06,
+        "source": "https://tensorgrid.space/model-api"
+    },
+    "tensorgrid/claude-fable-5": {
+        "cache_read_input_token_cost": 1.3334e-07,
+        "input_cost_per_token": 1.3334e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 6.667e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-fable-5"
+    },
+    "tensorgrid/claude-haiku-4-5-20251001": {
+        "cache_read_input_token_cost": 1.334e-08,
+        "input_cost_per_token": 1.334e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 6.67e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-haiku-4-5-20251001"
+    },
+    "tensorgrid/claude-haiku-5-5": {
+        "cache_read_input_token_cost": 1.334e-08,
+        "input_cost_per_token": 1.334e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 6.67e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-haiku-5-5"
+    },
+    "tensorgrid/claude-opus-4-5-20251101": {
+        "input_cost_per_token": 5e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.5e-05,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-opus-4-5-20251101"
+    },
+    "tensorgrid/claude-opus-4-6": {
+        "cache_read_input_token_cost": 6.666e-08,
+        "input_cost_per_token": 6.666e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 3.333e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-opus-4-6"
+    },
+    "tensorgrid/claude-opus-4-7": {
+        "cache_read_input_token_cost": 6.666e-08,
+        "input_cost_per_token": 6.666e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 3.333e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-opus-4-7"
+    },
+    "tensorgrid/claude-opus-4-8": {
+        "cache_read_input_token_cost": 6.666e-08,
+        "input_cost_per_token": 6.666e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 3.333e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-opus-4-8"
+    },
+    "tensorgrid/claude-opus-5": {
+        "cache_read_input_token_cost": 5.556e-08,
+        "input_cost_per_token": 5.556e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.778e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-opus-5"
+    },
+    "tensorgrid/claude-opus-5-5": {
+        "cache_read_input_token_cost": 5.556e-08,
+        "input_cost_per_token": 5.556e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.778e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-opus-5-5"
+    },
+    "tensorgrid/claude-sonnet-4-6": {
+        "cache_read_input_token_cost": 4e-08,
+        "input_cost_per_token": 4e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-sonnet-4-6"
+    },
+    "tensorgrid/claude-sonnet-5": {
+        "cache_read_input_token_cost": 2.666e-08,
+        "input_cost_per_token": 2.666e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 1.333e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-sonnet-5"
+    },
+    "tensorgrid/claude-sonnet-5-5": {
+        "cache_read_input_token_cost": 2.666e-08,
+        "input_cost_per_token": 2.666e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 1.333e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/claude-sonnet-5-5"
+    },
+    "tensorgrid/codex-auto-review": {
+        "cache_creation_input_token_cost": 9.3653e-08,
+        "cache_read_input_token_cost": 7.5e-09,
+        "input_cost_per_token": 7.5e-08,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 4.5e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/codex-auto-review"
+    },
+    "tensorgrid/gemini-2.5-flash": {
+        "cache_read_input_token_cost": 2.1e-08,
+        "input_cost_per_token": 2.1e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 1.749993e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-2.5-flash"
+    },
+    "tensorgrid/gemini-2.5-flash-lite": {
+        "cache_read_input_token_cost": 7e-09,
+        "input_cost_per_token": 7e-08,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.8e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-2.5-flash-lite"
+    },
+    "tensorgrid/gemini-2.5-flash-thinking": {
+        "cache_read_input_token_cost": 2.1e-08,
+        "input_cost_per_token": 2.1e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 1.749993e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-2.5-flash-thinking"
+    },
+    "tensorgrid/gemini-3-flash": {
+        "input_cost_per_token": 6.75e-08,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.7e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3-flash"
+    },
+    "tensorgrid/gemini-3.1-flash-lite": {
+        "input_cost_per_token": 6.75e-08,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.7e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3.1-flash-lite"
+    },
+    "tensorgrid/gemini-3.5-flash-lite": {
+        "input_cost_per_token": 6.75e-08,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.7e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3.5-flash-lite"
+    },
+    "tensorgrid/gemini-3.8-flash-tiered": {
+        "cache_read_input_token_cost": 5.25e-08,
+        "input_cost_per_token": 5.25e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.625e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3.8-flash-tiered"
+    },
+    "tensorgrid/gemini-4-hydrogen-high": {
+        "cache_read_input_token_cost": 5.25e-08,
+        "input_cost_per_token": 1.05e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 5.25e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-4-hydrogen-high"
+    },
+    "tensorgrid/gemini-4-hydrogen-low": {
+        "cache_read_input_token_cost": 5.25e-08,
+        "input_cost_per_token": 1.05e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 5.25e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-4-hydrogen-low"
+    },
+    "tensorgrid/gemini-4-hydrogen-medium": {
+        "cache_read_input_token_cost": 5.25e-08,
+        "input_cost_per_token": 1.05e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 5.25e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-4-hydrogen-medium"
+    },
+    "tensorgrid/gemini-4-hydrogen-sonar": {
+        "cache_read_input_token_cost": 5.25e-08,
+        "input_cost_per_token": 1.05e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 5.25e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-4-hydrogen-sonar"
+    },
+    "tensorgrid/gemini-4-hydrogen-tiered-high": {
+        "cache_read_input_token_cost": 5.25e-08,
+        "input_cost_per_token": 1.05e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 5.25e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-4-hydrogen-tiered-high"
+    },
+    "tensorgrid/gemini-4-hydrogen-tiered-xhigh": {
+        "cache_read_input_token_cost": 5.25e-08,
+        "input_cost_per_token": 1.05e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 5.25e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-4-hydrogen-tiered-xhigh"
+    },
+    "tensorgrid/gemini-4-hydrogen-xhigh": {
+        "cache_read_input_token_cost": 5.25e-08,
+        "input_cost_per_token": 1.05e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 5.25e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-4-hydrogen-xhigh"
+    },
+    "tensorgrid/gemini-nano-banana-2.1": {
+        "cache_creation_input_token_cost": 5.4e-07,
+        "cache_read_input_token_cost": 5.4e-07,
+        "input_cost_per_token": 5.4e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 1.08e-05,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-nano-banana-2.1"
+    },
+    "tensorgrid/gpt-5.6-luna": {
+        "cache_creation_input_token_cost": 1.7e-07,
+        "cache_read_input_token_cost": 1.3e-08,
+        "input_cost_per_token": 1.6e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-5.6-luna"
+    },
+    "tensorgrid/gpt-5.6-sol": {
+        "cache_creation_input_token_cost": 1.5e-06,
+        "cache_read_input_token_cost": 5e-08,
+        "input_cost_per_token": 5e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.5e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-5.6-sol"
+    },
+    "tensorgrid/gpt-5.6-terra": {
+        "cache_creation_input_token_cost": 2.5e-07,
+        "cache_read_input_token_cost": 2.5e-08,
+        "input_cost_per_token": 2.5e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 1.5e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-5.6-terra"
+    },
+    "tensorgrid/gpt-6-astra": {
+        "cache_creation_input_token_cost": 8.75e-06,
+        "cache_read_input_token_cost": 7e-07,
+        "input_cost_per_token": 7e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 3.5e-05,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-6-astra"
+    },
+    "tensorgrid/gpt-6-luna": {
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_read_input_token_cost": 1e-08,
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 5e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-6-luna"
+    },
+    "tensorgrid/gpt-6-sol": {
+        "cache_creation_input_token_cost": 1.75e-06,
+        "cache_read_input_token_cost": 1.4e-07,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 7e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-6-sol"
+    },
+    "tensorgrid/gpt-6.1-sol": {
+        "cache_creation_input_token_cost": 1.75e-06,
+        "cache_read_input_token_cost": 7e-08,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 7e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-6.1-sol"
+    },
+    "tensorgrid/gpt-6.1-terra": {
+        "cache_creation_input_token_cost": 8.75e-07,
+        "cache_read_input_token_cost": 3.5e-08,
+        "input_cost_per_token": 7e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 3.5e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-6.1-terra"
+    },
+    "tensorgrid/gpt-6.2-astra": {
+        "cache_creation_input_token_cost": 7e-06,
+        "cache_read_input_token_cost": 2.8e-07,
+        "input_cost_per_token": 5.6e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2.8e-05,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-6.2-astra"
+    },
+    "tensorgrid/gpt-6.2-sol": {
+        "cache_creation_input_token_cost": 1.75e-06,
+        "cache_read_input_token_cost": 7e-08,
+        "input_cost_per_token": 1.4e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 7e-06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-6.2-sol"
+    },
+    "tensorgrid/grok-4.5": {
+        "cache_creation_input_token_cost": 1e-07,
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/grok-4.5"
+    },
+    "tensorgrid/grok-4.6": {
+        "cache_creation_input_token_cost": 1e-07,
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/grok-4.6"
+    },
+    "tensorgrid/grok-4.7": {
+        "cache_creation_input_token_cost": 1e-07,
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/grok-4.7"
+    },
+    "tensorgrid/grok-4.7-build-fast": {
+        "cache_creation_input_token_cost": 1e-07,
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/grok-4.7-build-fast"
+    },
+    "tensorgrid/RedHatAI/Qwen3.8-27B-INT4": {
+        "cache_creation_input_token_cost": 0.0,
+        "cache_read_input_token_cost": 0.0,
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "source": "https://tensorgrid.space/docs/model-hub/models/RedHatAI%2FQwen3.8-27B-INT4"
+    },
+    "tensorgrid/TensorGrid-Hello": {
+        "cache_read_input_token_cost": 0.0,
+        "input_cost_per_token": 0.0,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 0.0,
+        "source": "https://tensorgrid.space/docs/model-hub/models/TensorGrid-Hello"
+    },
+    "tensorgrid/x-ai/grok-4.6": {
+        "cache_creation_input_token_cost": 1e-07,
+        "cache_read_input_token_cost": 1e-07,
+        "input_cost_per_token": 1e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "chat",
+        "output_cost_per_token": 2e-07,
+        "source": "https://tensorgrid.space/docs/model-hub/models/x-ai%2Fgrok-4.6"
+    },
+    "tensorgrid/gemini-2.5-flash-image": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.018,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-2.5-flash-image",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gemini-3-pro-image": {
+        "cache_creation_input_token_cost": 7.2e-07,
+        "cache_read_input_token_cost": 7.2e-07,
+        "input_cost_per_token": 7.2e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image_token": 4.32e-05,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3-pro-image",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gemini-3-pro-image-c": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0405,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3-pro-image-c",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gemini-3-pro-image-preview": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.07875,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3-pro-image-preview",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gemini-3.1-flash-image": {
+        "cache_creation_input_token_cost": 1.8e-07,
+        "cache_read_input_token_cost": 1.8e-07,
+        "input_cost_per_token": 1.8e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image_token": 2.16e-05,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3.1-flash-image",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gemini-3.1-flash-image-preview": {
+        "cache_creation_input_token_cost": 1.8e-07,
+        "cache_read_input_token_cost": 1.8e-07,
+        "input_cost_per_token": 1.8e-07,
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image_token": 2.16e-05,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3.1-flash-image-preview",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gemini-3.1-flash-lite-image": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0135,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gemini-3.1-flash-lite-image",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gpt-image-2": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.06,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-image-2",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gpt-image-2-4k": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.1,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-image-2-4k",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gpt-image-2-c": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0225,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-image-2-c",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gpt-image-2-tiered": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0102,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-image-2-tiered",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gpt-image-2.5-c": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.045,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-image-2.5-c",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gpt-image-2.5-flare": {
+        "cache_creation_input_token_cost": 3.9375e-06,
+        "cache_read_input_token_cost": 9.84375e-07,
+        "input_cost_per_image_token": 6.3e-06,
+        "input_cost_per_token": 3.9375e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image_token": 2.3625e-05,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-image-2.5-flare",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gpt-image-2.5-flare-h": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.045,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-image-2.5-flare-h",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gpt-image-2.5-sunburst": {
+        "cache_creation_input_token_cost": 3.9375e-06,
+        "cache_read_input_token_cost": 9.84375e-07,
+        "input_cost_per_image_token": 6.3e-06,
+        "input_cost_per_token": 3.9375e-06,
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image_token": 2.3625e-05,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-image-2.5-sunburst",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/gpt-image-2.5-sunburst-h": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.045,
+        "source": "https://tensorgrid.space/docs/model-hub/models/gpt-image-2.5-sunburst-h",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/imagen-4": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.015,
+        "source": "https://tensorgrid.space/docs/model-hub/models/imagen-4",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/nano-banana-2": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.012,
+        "source": "https://tensorgrid.space/docs/model-hub/models/nano-banana-2",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/nano-banana-pro": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.02,
+        "source": "https://tensorgrid.space/docs/model-hub/models/nano-banana-pro",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/qwen-image-3": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.024685,
+        "source": "https://tensorgrid.space/docs/model-hub/models/qwen-image-3",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
+    "tensorgrid/qwen-image-3-pro": {
+        "litellm_provider": "tensorgrid",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.034285,
+        "source": "https://tensorgrid.space/docs/model-hub/models/qwen-image-3-pro",
+        "supported_endpoints": [
+            "/v1/images/generations"
+        ]
+    },
     "lyceum/z-ai/glm-5.3": {
         "cache_read_input_token_cost": 2.6e-07,
         "input_cost_per_token": 1.4e-06,
