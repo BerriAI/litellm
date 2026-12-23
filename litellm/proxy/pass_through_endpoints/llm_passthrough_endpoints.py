@@ -2852,11 +2852,10 @@ async def assemblyai_proxy_route(
     [Docs](https://api.assemblyai.com)
     """
     # Set base URL based on the route
-    assembly_region: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_region_from_request(
-        route=get_request_route(request), host=request.url.hostname
-    )
+    route_region: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_region_from_route(get_request_route(request))
+    host_region: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_region_from_host(request.url.hostname)
     base_target_url: Final = AssemblyAIPassthroughLoggingHandler.get_assembly_base_url_from_region(
-        region=assembly_region
+        region=host_region or route_region
     )
     encoded_endpoint = httpx.URL(endpoint).path
     # Ensure endpoint starts with '/' for proper URL construction
@@ -2871,9 +2870,12 @@ async def assemblyai_proxy_route(
     )
 
     # Add or update query parameters
-    assemblyai_api_key: Final = passthrough_endpoint_router.get_credentials(
-        custom_llm_provider="assemblyai",
-        region_name=assembly_region,
+    assemblyai_api_key: Final = (
+        passthrough_endpoint_router.get_region_route_credentials(
+            custom_llm_provider="assemblyai", region_name=route_region
+        )
+        if route_region is not None and host_region is None
+        else passthrough_endpoint_router.get_credentials(custom_llm_provider="assemblyai", region_name=host_region)
     )
 
     is_upload: Final = is_assemblyai_upload(get_request_route(request), request.headers.get("content-type", ""))

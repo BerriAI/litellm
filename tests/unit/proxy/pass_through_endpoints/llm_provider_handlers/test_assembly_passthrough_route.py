@@ -399,3 +399,94 @@ async def test_assemblyai_route_sends_each_region_its_own_credentials(
     assert response.status_code == 200, response.body
     assert upstream_route.call_count == 1
     assert upstream_route.calls[0].request.headers["authorization"] == expected_key
+
+
+@pytest.mark.parametrize(
+    ("host", "prefix", "expected_key"),
+    [
+        ("eu.assemblyai.com", "/assemblyai/", "team-eu-key"),
+        ("eu.assemblyai.com", "/eu.assemblyai/", "team-eu-key"),
+        ("testserver", "/eu.assemblyai/", "us-key"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_assemblyai_team_eu_key_only_serves_clients_that_use_the_eu_host(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    prefix: str,
+    expected_key: str,
+) -> None:
+    team_deployment: Final = {
+        **_regional_deployment("team-eu", "https://api.eu.assemblyai.com"),
+        "model_info": {"team_id": "team-a"},
+    }
+    router: Final = litellm.Router(
+        model_list=[_regional_deployment("us", "https://api.assemblyai.com"), team_deployment]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    upstream_route: Final = respx_mock.get("https://api.eu.assemblyai.com/v2/transcript/tr_1").mock(
+        return_value=httpx.Response(200, json={"id": "tr_1"})
+    )
+
+    response: Final = await assemblyai_proxy_route(
+        endpoint="v2/transcript/tr_1",
+        request=_request("GET", f"{prefix}v2/transcript/tr_1", host=host),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert isinstance(response, Response)
+    assert response.status_code == 200, response.body
+    assert upstream_route.calls[0].request.headers["authorization"] == expected_key
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_eu_host_client_keeps_the_env_key_when_only_a_us_deployment_exists(
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "env-key")
+    router: Final = litellm.Router(model_list=[_regional_deployment("us", "https://api.assemblyai.com")])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    upstream_route: Final = respx_mock.get("https://api.eu.assemblyai.com/v2/transcript/tr_1").mock(
+        return_value=httpx.Response(200, json={"id": "tr_1"})
+    )
+
+    await assemblyai_proxy_route(
+        endpoint="v2/transcript/tr_1",
+        request=_request("GET", "/assemblyai/v2/transcript/tr_1", host="eu.assemblyai.com"),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert upstream_route.calls[0].request.headers["authorization"] == "env-key"
+
+
+@pytest.mark.asyncio
+async def test_assemblyai_eu_route_logs_with_the_default_deployment_key_when_it_has_no_eu_one(
+    respx_mock: respx.MockRouter, httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _install_recorder(monkeypatch, "tr_eu")
+    monkeypatch.delenv("ASSEMBLYAI_API_KEY", raising=False)
+    router: Final = litellm.Router(model_list=[_regional_deployment("us", "https://api.assemblyai.com")])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    create_route: Final = respx_mock.post(_EU_UPSTREAM).mock(
+        return_value=httpx.Response(200, json={"id": "tr_eu", "status": "queued", "audio_url": _AUDIO_URL})
+    )
+    poll_route: Final = respx_mock.get(f"{_EU_UPSTREAM}/tr_eu").mock(
+        return_value=httpx.Response(200, json={"id": "tr_eu", "status": "completed", "text": "fires near town"})
+    )
+
+    await assemblyai_proxy_route(
+        endpoint="v2/transcript",
+        request=_request("POST", "/eu.assemblyai/v2/transcript", json.dumps({"audio_url": _AUDIO_URL}).encode()),
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-master", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    await _wait_for_success_log(recorder)
+
+    assert create_route.calls[0].request.headers["authorization"] == "us-key"
+    assert poll_route.calls[0].request.headers["authorization"] == "Bearer us-key"

@@ -186,9 +186,12 @@ class AssemblyAIPassthroughLoggingHandler:
         )
 
         _base_url: Final = self.assembly_ai_eu_base_url if request_region == "eu" else self.assembly_ai_base_url
-        _api_key: Final = passthrough_endpoint_router.get_credentials(
-            custom_llm_provider="assemblyai",
-            region_name=request_region,
+        _api_key: Final = (
+            passthrough_endpoint_router.get_credentials(custom_llm_provider="assemblyai", region_name=None)
+            if request_region is None
+            else passthrough_endpoint_router.get_region_route_credentials(
+                custom_llm_provider="assemblyai", region_name=request_region
+            )
         )
         if _api_key is None:
             raise ValueError("AssemblyAI API key not found")
@@ -308,11 +311,18 @@ class AssemblyAIPassthroughLoggingHandler:
     _get_assembly_region_from_url = get_assembly_region_from_url
 
     @staticmethod
-    def get_assembly_region_from_request(route: str, host: str | None) -> Literal["eu"] | None:
+    def get_assembly_region_from_route(route: str) -> Literal["eu"] | None:
         """
-        Get the region from the proxy route, or from a client that addresses the proxy as eu.assemblyai.com
+        Get the region from the proxy route
         """
-        return "eu" if route.startswith("/eu.assemblyai/") or host == "eu.assemblyai.com" else None
+        return "eu" if route.startswith("/eu.assemblyai/") else None
+
+    @staticmethod
+    def get_assembly_region_from_host(host: str | None) -> Literal["eu"] | None:
+        """
+        Get the region from the host a client addresses the proxy as
+        """
+        return "eu" if host == "eu.assemblyai.com" else None
 
     @staticmethod
     def get_assembly_base_url_from_region(region: Literal["eu"] | None) -> str:
