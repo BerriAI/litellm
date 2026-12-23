@@ -4136,11 +4136,12 @@ class TestTokenMapReplies:
         )
         filtered: Final = {"hate": {"filtered": False, "severity": "safe"}}
         usage: Final = Usage(prompt_tokens=5, completion_tokens=3, total_tokens=8)
+        details: Final = {"system_fingerprint": "fp_1", "service_tier": "default"}
 
         out: Final = await _served_stream(
             request,
             [
-                _delta_chunk(role="assistant", content="").model_copy(update={"prompt_token_ids": [1, 2]}),
+                _delta_chunk(role="assistant", content="").model_copy(update={"prompt_token_ids": [1, 2], **details}),
                 _delta_chunk(reasoning_content=f"They are {PLACEHOLDER}"),
                 _delta_chunk(thinking_blocks=[thinking]),
                 _delta_chunk(**first, reasoning_content=", so write"),
@@ -4179,6 +4180,7 @@ class TestTokenMapReplies:
         assert [item for item in out if item.get("usage")] == [out[-1]]
         assert [item.get("prompt_token_ids") for item in out].count([1, 2]) == 1
         assert not any(choice.logprobs for choice in choices)
+        assert [{name: item.get(name) for name in details} for item in out] == [details] * len(out)
 
     @pytest.mark.asyncio
     async def test_a_streamed_search_claude_runs_itself_reaches_the_client_once_with_the_real_value(self) -> None:

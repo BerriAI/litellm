@@ -12,7 +12,9 @@ from litellm.litellm_core_utils.guardrail_token_map import (
     MAX_TOKEN_MAP_ENTRIES,
     UNRESTORABLE_TOKEN_MAP,
     GuardrailTokenMaps,
+    RefusedTokenMap,
     TokenMap,
+    refuse_hidden_tool_calls,
     restored_json,
     restored_text,
     token_map_of,
@@ -340,3 +342,28 @@ def test_a_copy_of_the_request_shares_its_token_maps_until_they_are_dropped() ->
 def test_a_request_without_a_logging_object_has_no_slot(carrier: object) -> None:
     token_maps_of(carrier).open_slot("pii")
     assert _park(token_maps_of(carrier), "pii", {"<EMAIL_1>": EMAIL}) == UNRESTORABLE_TOKEN_MAP
+
+
+FUNCTION_TOOL: Final = MappingProxyType({"type": "function", "function": {"name": "lookup_profile"}})
+CUSTOM_TOOL: Final = MappingProxyType({"type": "custom", "custom": {"name": "shell"}})
+
+
+@pytest.mark.parametrize(
+    "offered",
+    [
+        {"tools": [FUNCTION_TOOL, CUSTOM_TOOL], "functions": None, "function_call": None},
+        {"tools": None, "functions": [{"name": "lookup_profile"}], "function_call": None},
+        {"tools": None, "functions": None, "function_call": "auto"},
+    ],
+    ids=["custom_tool", "legacy_functions", "legacy_function_call"],
+)
+def test_tool_calls_that_keep_their_placeholders_are_refused_only_while_there_is_a_value_to_restore(
+    offered: dict[str, object],
+) -> None:
+    request: Final = _Request(_open_for("pii"))
+    refuse_hidden_tool_calls(request, **offered)
+    assert _park(request.guardrail_token_maps, "pii", {"<EMAIL_1>": EMAIL}) is None
+
+    with pytest.raises(RefusedTokenMap, match="custom tools"):
+        refuse_hidden_tool_calls(request, **offered)
+    refuse_hidden_tool_calls(request, tools=[FUNCTION_TOOL], functions=None, function_call=None)

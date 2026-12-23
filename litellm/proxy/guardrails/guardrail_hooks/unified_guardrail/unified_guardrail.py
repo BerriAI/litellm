@@ -37,7 +37,7 @@ from litellm.litellm_core_utils.core_helpers import (
     get_or_create_metadata_bucket,
     loads_json_object,
 )
-from litellm.litellm_core_utils.guardrail_token_map import token_maps_of
+from litellm.litellm_core_utils.guardrail_token_map import hides_tool_calls, token_maps_of
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
@@ -240,7 +240,13 @@ def _choice_indexes(item: object) -> frozenset[int]:
     return frozenset(choice.index for choice in _chunk_choices(item) if isinstance(choice, StreamingChoices))
 
 
-def _naming_the_role_once(item: object, started: frozenset[int]) -> object:
+def _reply_details(item: object) -> Mapping[str, object]:
+    details: Final = ((name, getattr(item, name, None)) for name in ("system_fingerprint", "service_tier"))
+    return {name: value for name, value in details if value is not None}
+
+
+def _as_served(item: object, started: frozenset[int], details: Mapping[str, object]) -> object:
+    """A client joins the deltas, so a choice names its role once, and a rebuilt chunk says who answered it."""
     if not isinstance(item, ModelResponseStream):
         return item
     choices: Final = [
@@ -249,7 +255,7 @@ def _naming_the_role_once(item: object, started: frozenset[int]) -> object:
         )
         for choice in item.choices
     ]
-    return item.model_copy(update={"choices": choices})
+    return item.model_copy(update={**details, **_reply_details(item), "choices": choices})
 
 
 def _function_tool_call_fragments(
@@ -281,13 +287,13 @@ def _copied_with_separate_tool_calls(chunks: Sequence[object]) -> Sequence[objec
 
 
 def _runs_or_hides_tool_calls(data: Mapping[str, object]) -> bool:
-    """Custom and legacy calls are never rewritten, and an MCP tool that needs no approval runs before the reply is."""
-    tools: Final = tuple(as_str_mapping(tool) or {} for tool in as_object_list(data.get("tools")) or ())
-    unrestorable: Final = any(
-        tool.get("type") == "custom" or (tool.get("type") == "mcp" and tool.get("require_approval") == "never")
-        for tool in tools
+    """An MCP tool that needs no approval runs before the reply is restored."""
+    offered: Final = data.get("tools")
+    tools: Final = (as_str_mapping(tool) or {} for tool in as_object_list(offered) or ())
+    runs: Final = any(tool.get("type") == "mcp" and tool.get("require_approval") == "never" for tool in tools)
+    return runs or hides_tool_calls(
+        tools=offered, functions=data.get("functions"), function_call=data.get("function_call")
     )
-    return unrestorable or bool(data.get("functions") or data.get("function_call"))
 
 
 def _asks_every_listed_model(data: Mapping[str, object]) -> bool:
@@ -581,6 +587,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         token_maps: Final = token_maps_of(request_data.get("litellm_logging_obj"))
         token_maps.serves_a_stream = True
         cut_short_by: Final[list[str | bytes | Exception]] = []  # mutable-ok: another guardrail's block or a failure
+        details: Final[dict[str, object]] = {}  # mutable-ok: what the provider last said about the whole reply
 
         async def chunks() -> AsyncGenerator[object, None]:
             try:
@@ -588,6 +595,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                     if isinstance(item, (str, bytes)):
                         cut_short_by.append(item)
                     elif not cut_short_by:
+                        details.update(_reply_details(item))
                         # A block_only guardrail writes its text into chunks it already passed on
                         yield copy.deepcopy(item)
             except Exception as error:  # noqa: BLE001  # raised again once the text before it is served
@@ -604,12 +612,12 @@ class UnifiedLLMGuardrails(CustomLogger):
             mappings=load_guardrail_translation_mappings(),
             rewrites_tool_calls=True,
         )
-        started: frozenset[int] = frozenset()  # rebind-ok: a client joins the deltas, so a choice names its role once
+        started: frozenset[int] = frozenset()  # rebind-ok: the choices that named their role
         try:
             async with contextlib.aclosing(restored_items):
                 async for item in restored_items:
                     if not cut_short_by or self._chunk_carries_text(item) or self._chunk_has_refusal(item):
-                        yield _naming_the_role_once(item, started)
+                        yield _as_served(item, started, details)
                         started |= _choice_indexes(item)
             for ending in cut_short_by:
                 if isinstance(ending, Exception):

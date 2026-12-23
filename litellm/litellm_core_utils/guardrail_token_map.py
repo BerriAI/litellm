@@ -13,7 +13,7 @@ from typing import Annotated, Final, NamedTuple
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm.exceptions import GuardrailRaisedException
-from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
 
 MAX_TOKEN_MAP_ENTRIES: Final = 1000
 INVALID_TOKEN_MAP: Final = (
@@ -224,6 +224,20 @@ class GuardrailTokenMaps:
 def token_maps_of(carrier: object) -> GuardrailTokenMaps:
     held: Final = attribute_or_none(carrier, "guardrail_token_maps")
     return held if isinstance(held, GuardrailTokenMaps) else GuardrailTokenMaps()
+
+
+def hides_tool_calls(*, tools: object, functions: object, function_call: object) -> bool:
+    """Custom and legacy tool calls are never rewritten, so their placeholders would reach the client."""
+    offered: Final = (as_str_mapping(tool) or {} for tool in as_object_list(tools) or ())
+    return bool(functions or function_call) or any(tool.get("type") == "custom" for tool in offered)
+
+
+def refuse_hidden_tool_calls(carrier: object, *, tools: object, functions: object, function_call: object) -> None:
+    """The router adds a model's own tools after the guardrail answered, so the final ones are checked again."""
+    if not token_maps_of(carrier).restores_reply():
+        return
+    if hides_tool_calls(tools=tools, functions=functions, function_call=function_call):
+        raise RefusedTokenMap(message=UNRESTORABLE_TOKEN_MAP, should_wrap_with_default_message=False)
 
 
 def loggable_reply(carrier: object, reply: object) -> object:

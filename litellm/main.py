@@ -130,6 +130,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 from litellm.litellm_core_utils.get_provider_specific_headers import (
     ProviderSpecificHeaderUtils,
 )
+from litellm.litellm_core_utils.guardrail_token_map import refuse_hidden_tool_calls
 from litellm.litellm_core_utils.health_check_utils import (
     OPTIONAL_STR,
     _filter_model_params,
@@ -4964,6 +4965,9 @@ def completion(
     control_options: Final = _resolve_control_options(kwargs, model)
     replays_stream: Final = stream is True and control_options.fake_stream is True
     dispatch_stream: Final = False if replays_stream else stream
+    refuse_hidden_tool_calls(
+        kwargs.get("litellm_logging_obj"), tools=tools, functions=functions, function_call=function_call
+    )
     skip_mcp_handler: Final = kwargs.pop("_skip_mcp_handler", False)
     if not skip_mcp_handler and tools and may_name_litellm_mcp_gateway(tools):  # pyright: ignore[reportUnknownArgumentType]  # untyped tools list
         from litellm.responses.mcp.chat_completions_handler import (

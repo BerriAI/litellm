@@ -47,11 +47,21 @@ DOWN_MODEL: Final = "token-map-down"
 GUARDED_MODEL: Final = "token-map-guarded"
 CHECKED_MODEL: Final = "token-map-checked"
 MCP_MODEL: Final = "token-map-mcp"
+CUSTOM_TOOL_MODEL: Final = "token-map-custom-tool"
+LEGACY_FUNCTIONS_MODEL: Final = "token-map-legacy-functions"
 JSON_MODEL: Final = "token-map-json"
 PERMISSIVE_POLICY_MODEL: Final = "token-map-permissive-policy"
 SLOW_READER: Final = "reads-a-slow-stream"
 THINK_FIRST: Final = "Think first."
 CITATIONS: Final[list[JsonValue]] = ["https://crm.example"]
+REPLY_DETAILS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {"system_fingerprint": "fp_1", "service_tier": "default"}
+)
+CUSTOM_TOOL: Final[dict[str, JsonValue]] = {"type": "custom", "custom": {"name": "shell"}}
+LEGACY_FUNCTION: Final[dict[str, JsonValue]] = {
+    "name": "lookup_profile",
+    "parameters": {"type": "object", "properties": {}},
+}
 BEFORE_AND_AFTER: Final = ("pre_call", "post_call")
 REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType({"streaming_transform_mode": "incremental_diff"})
 RESTORES_AND_REWRITES_STREAMS: Final[Mapping[str, JsonValue]] = MappingProxyType(
@@ -151,7 +161,8 @@ def _pii_service(request: Request) -> Reply:
 
 def _chat_frame(identity: str, choice: Mapping[str, JsonValue], **besides: JsonValue) -> bytes:
     kind: Final = "chat.completion.chunk"
-    frame: Final = {"id": identity, "object": kind, "created": 1, "model": "m", "choices": [choice], **besides}
+    whole: Final = {"id": identity, "object": kind, "created": 1, "model": "m", **REPLY_DETAILS}
+    frame: Final = {**whole, "choices": [choice], **besides}
     return b"data: " + json.dumps(frame).encode() + b"\n\n"
 
 
@@ -374,6 +385,8 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
                         _model(GUARDED_MODEL, provider.url, guardrails=[TOKEN_MAP]),
                         _model(CHECKED_MODEL, provider.url, guardrails=[TOKEN_MAP_CHECKS_REPLY]),
                         _model(MCP_MODEL, provider.url, tools=[MCP_TOOL_THE_PROXY_RUNS]),
+                        _model(CUSTOM_TOOL_MODEL, provider.url, tools=[CUSTOM_TOOL]),
+                        _model(LEGACY_FUNCTIONS_MODEL, provider.url, functions=[LEGACY_FUNCTION]),
                         _model(JSON_MODEL, provider.url, response_format={"type": "json_object"}),
                         _model(PERMISSIVE_POLICY_MODEL, provider.url),
                     ],
@@ -670,9 +683,7 @@ def test_a_guardrail_attached_to_the_model_restores_the_reply_and_keeps_the_logs
 
 def test_a_reply_that_streams_although_only_a_fallback_asks_for_it_is_restored(rig: Rig) -> None:
     fallback: Final[JsonValue] = {"model": MODEL, "stream": True}
-    served: Final = _chat(
-        rig, _marker(), f"Email {EMAIL}", [TOKEN_MAP], model=DOWN_MODEL, fallbacks=[fallback]
-    )
+    served: Final = _chat(rig, _marker(), f"Email {EMAIL}", [TOKEN_MAP], model=DOWN_MODEL, fallbacks=[fallback])
 
     assert served.status == 200 and served.raw.startswith("data: "), served.raw
     assert served.text == f"Writing to {EMAIL}."
@@ -741,7 +752,7 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             "/v1/chat/completions",
             {
                 "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
-                "functions": [{"name": "lookup_profile", "parameters": {"type": "object", "properties": {}}}],
+                "functions": [LEGACY_FUNCTION],
             },
             TOKEN_MAP,
         ),
@@ -749,7 +760,7 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
             "/v1/chat/completions",
             {
                 "messages": [{"role": "user", "content": f"Email {EMAIL}"}],
-                "tools": [{"type": "custom", "custom": {"name": "shell"}}],
+                "tools": [CUSTOM_TOOL],
             },
             TOKEN_MAP,
         ),
@@ -764,6 +775,16 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         (
             "/v1/chat/completions",
             {"model": MCP_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
+            TOKEN_MAP,
+        ),
+        (
+            "/v1/chat/completions",
+            {"model": CUSTOM_TOOL_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
+            TOKEN_MAP,
+        ),
+        (
+            "/v1/chat/completions",
+            {"model": LEGACY_FUNCTIONS_MODEL, "messages": [{"role": "user", "content": f"Email {EMAIL}"}]},
             TOKEN_MAP,
         ),
         (
@@ -784,6 +805,8 @@ def test_a_cached_reply_is_restored_with_the_values_of_the_request_that_reads_it
         "custom_tool",
         "mcp_tool_the_proxy_runs_itself",
         "mcp_tool_set_on_the_model",
+        "custom_tool_set_on_the_model",
+        "legacy_functions_set_on_the_model",
         "one_reply_from_each_of_two_models",
         "policy_that_lets_a_failed_guardrail_through",
         "responses_api",
@@ -853,6 +876,7 @@ def test_turning_the_token_map_on_keeps_the_rest_of_a_stream(rig: Rig, tools: li
     deltas: Final = tuple(part for _, part in _choices(payloads, "delta"))
     assert served.text == f"Writing to {EMAIL}." and "<EMAIL" not in served.arguments, served.raw
     assert CITATIONS in [payload.get("citations") for payload in payloads], served.raw
+    assert all(REPLY_DETAILS.items() <= payload.items() for payload in payloads if payload.get("choices")), served.raw
     reasoning: Final = "".join(str(delta.get("reasoning_content") or "") for delta in deltas)
     assert reasoning == f"They are {[EMAIL_PLACEHOLDER]}", served.raw
     assert [delta["role"] for delta in deltas if delta.get("role")] == ["assistant"], served.raw
