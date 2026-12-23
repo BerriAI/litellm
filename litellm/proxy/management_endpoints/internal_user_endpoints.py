@@ -2196,6 +2196,8 @@ async def bulk_update_processed_users(
                         and (password_error := password_verdicts.get(user_request.password)) is not None
                     ):
                         raise password_error
+                    if user_request.user_id is None:
+                        prefetched_user_rows.clear()
                     response = await _update_single_user_helper(
                         user_request=user_request,
                         user_api_key_dict=user_api_key_dict,
@@ -2203,8 +2205,6 @@ async def bulk_update_processed_users(
                         password_prevalidated=True,
                         prefetched_user_row=prefetched_user_rows.pop(user_request.user_id or "", None),
                     )
-                    if user_request.user_id is None:
-                        _ = prefetched_user_rows.pop(str(response.get("user_id")), None)
                     # Record success
                     results.append(
                         UserUpdateResult.model_validate(
