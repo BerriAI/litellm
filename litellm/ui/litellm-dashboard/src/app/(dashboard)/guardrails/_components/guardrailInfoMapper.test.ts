@@ -26,7 +26,7 @@ const saveForm = (
     tier === "provider" ? { [setting]: field } : { optional_params: { type: "nested", fields: { [setting]: field } } };
   const providerParams = { [guardrail]: { ui_friendly_name: guardrail, ...fields } };
   populateGuardrailProviderMap(providerParams);
-  const payload = buildGuardrailUpdatePayload({
+  const updateParams = {
     values: { ...guardrailInfoToFormValues(stored), ...edits },
     guardrailData: stored,
     selectedPiiEntities: [],
@@ -36,7 +36,8 @@ const saveForm = (
     toolPermissionConfig: { rules: [], default_action: "deny", on_disallowed_action: "block" },
     toolPermissionDirty: false,
     guardrailProviderSpecificParams: providerParams,
-  });
+  };
+  const payload = buildGuardrailUpdatePayload(updateParams);
   return { ...stored.litellm_params, ...payload?.litellm_params };
 };
 
