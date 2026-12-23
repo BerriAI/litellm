@@ -186,11 +186,11 @@ def test_response_cache_counts_every_model_in_a_list(monkeypatch: pytest.MonkeyP
 def test_response_cache_measures_a_deeply_nested_reply(monkeypatch: pytest.MonkeyPatch) -> None:
     response_cache: Final = _response_cache(monkeypatch, max_size_per_item=1024)
     reply: Final[dict[str, object]] = {"content": "ok"}
-    innermost = reply
+    innermost = reply  # rebind-ok: advances through the nested reply while building the test input
     for _ in range(5000):
         nested: dict[str, object] = {"content": "ok"}
         innermost["next"] = nested
-        innermost = nested
+        innermost = nested  # rebind-ok: advances through the nested reply while building the test input
 
     response_cache.set_cache(key="reply", value=reply)
 
