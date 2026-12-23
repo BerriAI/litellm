@@ -24,7 +24,10 @@ SUPERSEDED_CHECKSUMS: Final = MappingProxyType(
     {
         "20260226120000_add_spend_log_tool_index": frozenset(
             {"019ae3e4e71f35763d6d515e1d463d97e75b8c50e7637c842e4e16ce59009a4b"}
-        )
+        ),
+        "20261219000000_agent_revisions": frozenset(
+            {"9a095378bc358eab0e1bf2fb432e13d77cbcab2db6951390f473470d8be6841b"}
+        ),
     }
 )
 
