@@ -3441,7 +3441,7 @@ def _pair_tool_calls_with_results(messages: Sequence[AllMessageValues]) -> tuple
 
 
 def _replayable_thinking_blocks(
-    thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     *,
     drop_params: bool = False,
     keeps_unsigned_thinking: bool = False,
@@ -3485,14 +3485,21 @@ def _is_unsigned_thinking_with_text(block: ChatCompletionThinkingBlock | ChatCom
             return False
 
 
+def _sequence_items(value: object) -> tuple[object, ...]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return tuple(_OBJECT_LIST.validate_python(value))
+    return ()
+
+
 def _has_replayable_thinking_block(message: AllMessageValues) -> bool:
-    blocks: Final = (
-        _as_thinking_block(item) for item in as_object_list(message_field(message, "thinking_blocks")) or ()
+    candidates: Final = (
+        *_sequence_items(message_field(message, "thinking_blocks")),
+        *_sequence_items(message_field(message, "content")),
     )
     return any(
         _is_replayable_thinking_block(block, drop_params=False, keeps_unsigned_thinking=True)
-        for block in blocks
-        if block is not None
+        for item in candidates
+        if (block := _as_thinking_block(item)) is not None
     )
 
 

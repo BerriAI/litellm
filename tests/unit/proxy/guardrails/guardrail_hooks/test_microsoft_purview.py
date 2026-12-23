@@ -2945,3 +2945,27 @@ def test_should_block_rejects_a_policy_action_whose_odata_type_is_not_text(odata
 
     with pytest.raises(TypeError, match=f"argument of type '{type(odata_type).__name__}'"):
         PurviewGuardrailBase._should_block(response)
+
+
+def test_get_prompt_text_for_dlp_includes_reasoning_content_and_thinking_blocks() -> None:
+    guardrail: Final = _make_guardrail()
+    messages: Final = [
+        {"role": "user", "content": "Hello"},
+        {
+            "role": "assistant",
+            "content": "Checking.",
+            "reasoning_content": "secret-reasoning-111",
+            "thinking_blocks": ({"type": "thinking", "thinking": "secret-thinking-222"},),
+        },
+        {
+            "role": "assistant",
+            "content": [{"type": "thinking", "thinking": "secret-inline-333"}, {"type": "text", "text": "Done."}],
+        },
+    ]
+
+    scanned: Final = guardrail.get_prompt_text_for_dlp(messages)  # type: ignore[arg-type]
+
+    assert scanned is not None
+    assert "secret-reasoning-111" in scanned
+    assert "secret-thinking-222" in scanned
+    assert "secret-inline-333" in scanned

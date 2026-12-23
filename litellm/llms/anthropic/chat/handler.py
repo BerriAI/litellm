@@ -3,6 +3,7 @@ Calling + translation logic for anthropic's `/v1/messages` endpoint
 """
 
 import copy
+import hashlib
 import io
 import json
 import re
@@ -85,6 +86,7 @@ from ..common_utils import (
     AnthropicError,
     drop_clear_thinking_edits_for_model,
     is_anthropic_invalid_thinking_block_error,
+    is_anthropic_invalid_thinking_signature_error,
     is_anthropic_tool_use_id_pattern_error,
     is_claude_strict_tools_rejection,
     messages_with_renamed_tool_use_ids,
@@ -388,14 +390,50 @@ def make_sync_call(
     return completion_stream, response.headers
 
 
+_CREDENTIAL_SCOPE_HEADERS: Final = frozenset({"x-api-key", "authorization", "api-key"})
+
+
+def _target_scope_fingerprint(
+    custom_llm_provider: str,
+    api_key: str | None,
+    headers: Mapping[str, object],
+    litellm_params: Mapping[str, object],
+) -> str:
+    auth_headers: Final = tuple(
+        sorted(
+            (key.lower(), str(value))
+            for key, value in headers.items()
+            if key.lower() in _CREDENTIAL_SCOPE_HEADERS and value is not None
+        )
+    )
+    metadata: Final = object_mapping(litellm_params.get("metadata")) or {}
+    model_info: Final = (
+        object_mapping(metadata.get("model_info")) or object_mapping(litellm_params.get("model_info")) or {}
+    )
+    deployment_id: Final = str(litellm_params.get("model_id") or model_info.get("id") or "")
+    payload: Final = json.dumps(
+        {
+            "provider": custom_llm_provider,
+            "deployment_id": deployment_id,
+            "api_key": api_key or "",
+            "auth_headers": auth_headers,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 @dataclass(frozen=True, slots=True)
 class _RequestTarget:
     api_base: str
     model: str
     custom_llm_provider: str
+    scope_fingerprint: str = ""
 
     @property
     def key(self) -> str:
+        if self.scope_fingerprint:
+            return f"{self.model} {self.api_base} {self.scope_fingerprint}"
         return f"{self.model} {self.api_base}"
 
 
@@ -512,27 +550,36 @@ def _request_without_rejected_strict_tools(
 _REQUEST_REJECTION_STATUSES: Final = frozenset({400, 422})
 
 
+@dataclass(frozen=True, slots=True)
+class _RequestRepair:
+    request: Mapping[str, object]
+    remember_unsigned_thinking_rejection: bool = False
+
+
 def _repaired_request(
     request: Mapping[str, object],
     error: AnthropicError,
     target: _RequestTarget,
     strict_forwarded_tool_names: frozenset[str],
     memory: _UnsignedThinkingMemory = _TARGETS_UNSIGNED_THINKING_SUPPORT,
-) -> Mapping[str, object] | None:
+) -> _RequestRepair | None:
     if error.status_code not in _REQUEST_REJECTION_STATUSES:
         return None
     error_text: Final = str(error)
     if is_anthropic_tool_use_id_pattern_error(error_text):
-        return _with_messages(request, messages_with_renamed_tool_use_ids(request.get("messages")))
+        renamed: Final = _with_messages(request, messages_with_renamed_tool_use_ids(request.get("messages")))
+        return None if renamed is None else _RequestRepair(request=renamed)
     without_strict: Final = _request_without_rejected_strict_tools(request, error, strict_forwarded_tool_names)
     if without_strict is not None:
-        return without_strict
+        return _RequestRepair(request=without_strict)
     without_unsigned_thinking: Final = _without_unsigned_thinking(request, target)
     if without_unsigned_thinking is None:
         return None
     if is_anthropic_invalid_thinking_block_error(error_text):
-        _remember_unsigned_thinking_rejection(target, memory)
-        return without_unsigned_thinking
+        return _RequestRepair(
+            request=without_unsigned_thinking,
+            remember_unsigned_thinking_rejection=is_anthropic_invalid_thinking_signature_error(error_text),
+        )
     if memory.get_cache(target.key) == _ACCEPTS_UNSIGNED_THINKING:
         return None
     verbose_logger.warning(
@@ -542,7 +589,7 @@ def _repaired_request(
         urlparse(target.api_base).hostname,
         error.status_code,
     )
-    return without_unsigned_thinking
+    return _RequestRepair(request=without_unsigned_thinking)
 
 
 _MAX_REQUEST_REPAIRS: Final = 3
@@ -558,14 +605,17 @@ def _send_repairing_rejected_requests(
     try:
         response: Final = send(request)
     except AnthropicError as error:
-        repaired_request: Final = (
+        repair: Final = (
             _repaired_request(request, error, target, strict_forwarded_tool_names) if repairs_left > 0 else None
         )
-        if repaired_request is None:
+        if repair is None:
             raise
-        return _send_repairing_rejected_requests(
-            send, repaired_request, target, strict_forwarded_tool_names, repairs_left - 1
+        repaired_response: Final = _send_repairing_rejected_requests(
+            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
         )
+        if repair.remember_unsigned_thinking_rejection:
+            _remember_unsigned_thinking_rejection(target)
+        return repaired_response
     _remember_unsigned_thinking_acceptance(request, target)
     return response
 
@@ -580,14 +630,17 @@ async def _asend_repairing_rejected_requests(
     try:
         response: Final = await send(request)
     except AnthropicError as error:
-        repaired_request: Final = (
+        repair: Final = (
             _repaired_request(request, error, target, strict_forwarded_tool_names) if repairs_left > 0 else None
         )
-        if repaired_request is None:
+        if repair is None:
             raise
-        return await _asend_repairing_rejected_requests(
-            send, repaired_request, target, strict_forwarded_tool_names, repairs_left - 1
+        repaired_response: Final = await _asend_repairing_rejected_requests(
+            send, repair.request, target, strict_forwarded_tool_names, repairs_left - 1
         )
+        if repair.remember_unsigned_thinking_rejection:
+            _remember_unsigned_thinking_rejection(target)
+        return repaired_response
     _remember_unsigned_thinking_acceptance(request, target)
     return response
 
@@ -784,7 +837,17 @@ class AnthropicChatCompletion(BaseLLM):
             raise ValueError(f"Provider config not found for model: {model} and provider: {custom_llm_provider}")
 
         transform_params: Final = {**optional_params, "is_vertex_request": is_vertex_request}
-        target: Final = _RequestTarget(api_base=api_base, model=model, custom_llm_provider=custom_llm_provider)
+        target: Final = _RequestTarget(
+            api_base=api_base,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            scope_fingerprint=_target_scope_fingerprint(
+                custom_llm_provider=custom_llm_provider,
+                api_key=api_key,
+                headers=_STR_KEYED_MAPPING.validate_python(headers),
+                litellm_params=_STR_KEYED_MAPPING.validate_python(litellm_params),
+            ),
+        )
 
         def strict_tool_names_drop_params_may_drop() -> frozenset[str]:
             """``transform_request`` rewrites tool names Anthropic does not accept, after strict was forwarded."""

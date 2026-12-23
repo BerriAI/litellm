@@ -13797,6 +13797,35 @@ def test_non_claude_host_gets_reasoning_content_only_when_no_thinking_block_repl
     ]
 
 
+def test_non_claude_host_keeps_tuple_thinking_blocks_and_content_thinking_blocks_without_duplicating_reasoning() -> None:
+    tuple_reasoning: Final = {
+        "reasoning_content": _EARLIER_REASONING,
+        "thinking_blocks": (dict(_SIGNED_KIMI_THINKING),),
+    }
+    tuple_content: Final = _replayed_assistant_content(
+        AnthropicConfig(), "kimi-k3", tuple_reasoning, _MOONSHOT_ANTHROPIC_PARAMS
+    )
+    assert tuple_content == [
+        dict(_SIGNED_KIMI_THINKING),
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]
+
+    inline_content: Final = _replayed_assistant_content(
+        AnthropicConfig(),
+        "kimi-k3",
+        {
+            "reasoning_content": _EARLIER_REASONING,
+            "content": [dict(_SIGNED_KIMI_THINKING), {"type": "text", "text": "Checking weather."}],
+        },
+        _MOONSHOT_ANTHROPIC_PARAMS,
+    )
+    assert inline_content == [
+        dict(_SIGNED_KIMI_THINKING),
+        {"type": "text", "text": "Checking weather."},
+        {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+    ]
+
+
 def test_replayed_reasoning_content_keeps_thinking_enabled_under_modify_params(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

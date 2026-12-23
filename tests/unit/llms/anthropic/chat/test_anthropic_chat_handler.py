@@ -5460,6 +5460,111 @@ def test_anthropic_chat_keeps_sending_unsigned_thinking_after_a_rejection_that_d
     ]
 
 
+def test_anthropic_chat_does_not_cache_rejection_for_must_contain_thinking_or_failed_retry(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    must_contain_route: Final = respx_mock.post(f"{gateway_base}/must-contain/v1/messages").mock(
+        side_effect=[
+            _rejection("messages.1.content.0.thinking: each thinking block must contain thinking"),
+            httpx.Response(200, json=_DONE_MESSAGE),
+            httpx.Response(200, json=_DONE_MESSAGE),
+        ]
+    )
+    for _ in range(2):
+        litellm.completion(
+            model="anthropic/kimi-prod",
+            messages=tool_round,
+            tools=[_BASH_TOOL],
+            api_base=f"{gateway_base}/must-contain",
+            api_key="route-must-contain",
+        )
+    assert [_sent_assistant_block_types(call.request) for call in must_contain_route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+    ]
+
+    failed_retry_route: Final = respx_mock.post(f"{gateway_base}/failed-retry/v1/messages").mock(
+        side_effect=[
+            _rejection(_MISSING_SIGNATURE_REJECTION),
+            _rejection("messages.1.content.0: Invalid `signature` in `thinking` block"),
+            httpx.Response(200, json=_DONE_MESSAGE),
+        ]
+    )
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="anthropic/kimi-prod",
+            messages=tool_round,
+            tools=[_BASH_TOOL],
+            api_base=f"{gateway_base}/failed-retry",
+            api_key="route-failed-retry",
+        )
+    litellm.completion(
+        model="anthropic/kimi-prod",
+        messages=tool_round,
+        tools=[_BASH_TOOL],
+        api_base=f"{gateway_base}/failed-retry",
+        api_key="route-failed-retry",
+    )
+    assert [_sent_assistant_block_types(call.request) for call in failed_retry_route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+    ]
+
+
+def test_anthropic_chat_scopes_unsigned_thinking_rejection_cache_by_credentials(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    route: Final = respx_mock.post(f"{gateway_base}/v1/messages").mock(
+        side_effect=[
+            _rejection(_MISSING_SIGNATURE_REJECTION),
+            httpx.Response(200, json=_DONE_MESSAGE),
+            httpx.Response(200, json=_DONE_MESSAGE),
+            httpx.Response(200, json=_DONE_MESSAGE),
+        ]
+    )
+    litellm.completion(
+        model="anthropic/shared-alias",
+        messages=tool_round,
+        tools=[_BASH_TOOL],
+        api_base=gateway_base,
+        api_key="route-a-cred",
+    )
+    litellm.completion(
+        model="anthropic/shared-alias",
+        messages=tool_round,
+        tools=[_BASH_TOOL],
+        api_base=gateway_base,
+        api_key="route-a-cred",
+    )
+    litellm.completion(
+        model="anthropic/shared-alias",
+        messages=tool_round,
+        tools=[_BASH_TOOL],
+        api_base=gateway_base,
+        api_key="route-b-cred",
+    )
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])

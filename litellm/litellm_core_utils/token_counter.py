@@ -1436,6 +1436,8 @@ def _count_messages(
                     media_models=params.media_models,
                     text_field_by_block_type=params.text_field_by_block_type,
                 )
+            elif key == "thinking_blocks":
+                num_tokens += sum(map(params.count_function, _thinking_block_texts(value)))
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
             elif key == "search_results" and isinstance(value, list):
@@ -1454,6 +1456,19 @@ def _count_messages(
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
 REPLY_PRIMER_TOKENS: Final = 3
+
+
+def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
+    if not isinstance(thinking_blocks, Sequence) or isinstance(thinking_blocks, (str, bytes, bytearray)):
+        return ()
+    return tuple(
+        thinking
+        for item in _OBJECT_LIST.validate_python(thinking_blocks)
+        if (block := as_str_mapping(item)) is not None
+        and block.get("type") == "thinking"
+        and isinstance(thinking := block.get("thinking"), str)
+        and thinking
+    )
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:

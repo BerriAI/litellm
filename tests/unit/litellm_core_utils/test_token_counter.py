@@ -5174,3 +5174,20 @@ def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
     trimmed: Final = litellm.utils.trim_messages(history, model="gpt-audio-1.5", max_tokens=500)
 
     assert trimmed == history[1:]
+
+
+@pytest.mark.parametrize("as_tuple", [False, True], ids=["list", "tuple"])
+def test_token_counter_counts_top_level_thinking_blocks(as_tuple: bool) -> None:
+    thinking_text: Final = "Let me check every single detail carefully before answering the question."
+    blocks: Final = (
+        ({"type": "thinking", "thinking": thinking_text},)
+        if as_tuple
+        else [{"type": "thinking", "thinking": thinking_text}]
+    )
+    base_message: Final = {"role": "assistant", "content": "Done."}
+    with_thinking: Final = {**base_message, "thinking_blocks": blocks}
+
+    base_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[base_message])
+    thinking_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_thinking])
+
+    assert thinking_count > base_count
