@@ -82,8 +82,7 @@ impl MessagesEndpoint for AnthropicMessagesConfig {
         api_base: Option<&str>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> bool {
-        !url_host(&complete_anthropic_url(api_base, env_lookup))
-            .is_some_and(|host| replays_unsigned_thinking(&host))
+        !replays_unsigned_thinking_at(&complete_anthropic_url(api_base, env_lookup))
     }
 
     fn headers_for_url(&self, headers: Headers, url: &str) -> Headers {
@@ -271,6 +270,10 @@ fn replays_unsigned_thinking(host: &str) -> bool {
     UNSIGNED_THINKING_HOST_SUFFIXES
         .iter()
         .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+pub(crate) fn replays_unsigned_thinking_at(url: &str) -> bool {
+    url_host(url).is_some_and(|host| replays_unsigned_thinking(&host))
 }
 
 fn is_foundry_url(url: &str) -> bool {
@@ -566,14 +569,25 @@ fn feature_betas(request: &MessagesRequest) -> BetaSet {
         messages_carry_output_config(scanned_messages)
             .then_some(AnthropicBeta::PerTurnControl20260701),
         is_threaded(params).then_some(AnthropicBeta::MessageThreads20260812),
-        uses_thinking_display_updates(params)
-            .then_some(AnthropicBeta::ThinkingDisplayUpdates20260818),
-        uses_thinking_block_binding(params)
-            .then_some(AnthropicBeta::ThinkingBindingControls20260801),
         messages_carry_tool_changes(scanned_messages)
             .then_some(AnthropicBeta::MidConversationToolChanges20260701),
         has_advisor_tool(tools).then_some(AnthropicBeta::AdvisorTool20260301),
         is_tool_search_used(tools).then_some(AnthropicBeta::AdvancedToolUse20251120),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<BetaSet>()
+    .union(reshaped_param_betas(params))
+}
+
+/// The betas of the params a request transform may reshape or drop. Python reads them from what
+/// the caller sent, so a config that keeps them reads them before its transform.
+pub(crate) fn reshaped_param_betas(params: &MessagesOptionalParams) -> BetaSet {
+    [
+        uses_thinking_display_updates(params)
+            .then_some(AnthropicBeta::ThinkingDisplayUpdates20260818),
+        uses_thinking_block_binding(params)
+            .then_some(AnthropicBeta::ThinkingBindingControls20260801),
     ]
     .into_iter()
     .flatten()
@@ -1884,6 +1898,7 @@ mod tests {
                 MessagesTransformContext {
                     thinking: ThinkingContext {
                         capabilities: sampling_removed(),
+                        deployment: Default::default(),
                         budgets: ThinkingBudgets {
                             low: 2000,
                             ..ThinkingBudgets::default()
@@ -1899,6 +1914,7 @@ mod tests {
                     claude_base_model: false,
                     keeps_unsigned_thinking: false,
                     caller_final_turn_opens_with_unsigned_thinking: false,
+                    proxy_serves_safeguards: false,
                 }
             );
             return;

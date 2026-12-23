@@ -5,7 +5,9 @@ use litellm_host::call::CallOutput;
 use litellm_llms::prompt_cache::{CacheLimits, Policy};
 use litellm_llms::{
     ErrorDetail,
-    base_llm::messages::context::{MessagesModelCapabilities, MessagesShapeOptions},
+    base_llm::messages::context::{
+        DeploymentThinking, MessagesModelCapabilities, MessagesShapeOptions,
+    },
 };
 use litellm_llms_types::{
     formats::messages::{MessagesRequest, MessagesResponse},
@@ -84,8 +86,20 @@ pub struct VertexShaping {
     pub supported_regions: Vec<String>,
 }
 
+/// A deployment that serves `/v1/messages` itself, as its `model_info` declares it. The call goes
+/// there untranslated instead of to its provider's own Messages config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentPassthrough {
+    #[serde(default)]
+    pub cache_control_ttl: bool,
+    #[serde(default)]
+    pub thinking: DeploymentThinking,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MessagesSettings {
+    #[serde(default)]
+    pub deployment_passthrough: Option<DeploymentPassthrough>,
     #[serde(default)]
     pub drop_params: bool,
     #[serde(default)]
@@ -106,6 +120,8 @@ pub struct MessagesSettings {
     pub drops_unsupported_params: bool,
     #[serde(default)]
     pub global_drop_params: bool,
+    #[serde(default)]
+    pub proxy_serves_safeguards: bool,
     #[serde(default)]
     pub intercepted: bool,
     #[serde(default)]

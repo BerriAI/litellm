@@ -129,6 +129,8 @@ def test_settings_project_caller_configuration_without_resolving_a_model(monkeyp
         "detached_drain_timeout": None,
         "detached_drain_limit": None,
         "connect_retry": False,
+        "proxy_serves_safeguards": False,
+        "deployment_passthrough": None,
         "pricing": None,
     }
 
@@ -226,6 +228,18 @@ def test_rust_messages_keep_authenticated_metadata_when_filtering_optional_field
 
     assert body["metadata"] == {"user_id": "authenticated-id"}
     assert settings["additional_drop_params"] == ()
+
+
+def test_the_key_hash_never_reaches_a_registry_host() -> None:
+    from litellm.llms.anthropic.messages.utils import MessagesKeyHashStamp, messages_key_hash_stamp
+
+    with messages_key_hash_stamp(MessagesKeyHashStamp("authenticated-id", None)):
+        body: Final = messages_host.body_params(
+            {"model": "aiand/m", "messages": [], "max_tokens": 8, "metadata": {"user_id": "caller-id"}},
+            asynchronous=True,
+        )
+
+    assert body["metadata"] == {"user_id": "caller-id"}
 
 
 def test_native_request_rejections_map_to_the_public_400() -> None:
@@ -535,6 +549,23 @@ def test_body_params_drop_the_clear_thinking_edit_with_a_deployment_dropped_thin
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
+def test_body_params_read_whether_a_registry_hosts_model_still_thinks_without_the_host_prefix() -> None:
+    body: Final = messages_host.body_params(
+        {
+            "model": "hostinger_router/claude-sonnet-5",
+            "messages": [],
+            "max_tokens": 4096,
+            "thinking": {"type": "enabled", "budget_tokens": 2000},
+            "context_management": {"edits": [_CLEAR_THINKING_EDIT]},
+            "additional_drop_params": ["thinking"],
+        },
+        asynchronous=True,
+    )
+
+    assert body["context_management"] == {"edits": [_CLEAR_THINKING_EDIT]}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 def test_body_params_keep_the_clear_thinking_edit_when_the_effort_turns_thinking_back_on() -> None:
     edits: Final = [_CLEAR_THINKING_EDIT, _CLEAR_TOOL_USES_EDIT]
     request: Final[dict[str, object]] = {
@@ -698,6 +729,93 @@ def test_an_anthropic_failure_before_the_send_stays_unraised_as_on_main(marker: 
 
     assert mapped.__traceback__ is None
     assert not StandardLoggingPayloadSetup.get_error_information(mapped).get("traceback")
+
+
+@pytest.mark.parametrize(
+    ("provider", "env_name"),
+    (("dashscope", "DASHSCOPE_API_KEY"), ("opencode_go", "OPENCODE_API_KEY"), ("anthropic", "ANTHROPIC_API_KEY")),
+)
+def test_a_missing_key_names_the_env_var_of_the_provider_called(provider: str, env_name: str) -> None:
+    mapped: Final = messages_host.map_failure(
+        _flagged("messages_missing_credential"), {"model": f"{provider}/some-model"}, provider
+    )
+
+    assert isinstance(mapped, litellm.AuthenticationError)
+    assert env_name in str(mapped)
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info", "expected"),
+    (
+        ("hosted_vllm/m", {"supported_endpoints": ["/v1/messages"]}, {"cache_control_ttl": False, "thinking": {}}),
+        (
+            "azure_ai/Phi-4",
+            {
+                "supported_endpoints": ["/v1/messages"],
+                "cache_control_ttl": True,
+                "thinking_always_on": True,
+                "supports_between_tools_thinking": True,
+            },
+            {
+                "cache_control_ttl": True,
+                "thinking": {"thinking_always_on": True, "supports_between_tools_thinking": True},
+            },
+        ),
+        ("azure_ai/claude-sonnet-4-5", {"supported_endpoints": ["/v1/messages"]}, None),
+        ("hosted_vllm/m", {"supported_endpoints": ["/v1/chat/completions"]}, None),
+        ("hosted_vllm/m", None, None),
+    ),
+)
+@pytest.mark.parametrize("mock_response", (None, "hello"))
+def test_a_deployment_serving_messages_itself_hands_its_declared_flags_to_rust(
+    model: str,
+    model_info: Mapping[str, object] | None,
+    expected: Mapping[str, object] | None,
+    mock_response: str | None,
+) -> None:
+    request: Final = {
+        "model": model,
+        "messages": [],
+        "max_tokens": 1,
+        "api_base": "https://host.test",
+        "model_info": model_info,
+        "mock_response": mock_response,
+    }
+
+    assert messages_host.settings(request, request)["deployment_passthrough"] == expected
+
+
+def test_a_deployment_serving_messages_itself_without_a_base_is_refused_as_python_refuses_it() -> None:
+    request: Final = {
+        "model": "hosted_vllm/m",
+        "messages": [],
+        "max_tokens": 1,
+        "model_info": {"supported_endpoints": ["/v1/messages"]},
+    }
+
+    with pytest.raises(ValueError, match="api_base is required to forward"):
+        messages_host.settings(request, request)
+
+
+@pytest.mark.parametrize(
+    ("extra", "answered_by"),
+    (
+        ({"mock_response": "hello"}, "mock_response"),
+        ({"tools": [{"type": "mcp", "server_url": "litellm_proxy"}]}, "mcp_gateway"),
+    ),
+)
+def test_a_deployment_serving_messages_itself_needs_no_base_when_the_provider_is_not_called(
+    extra: Mapping[str, object], answered_by: str
+) -> None:
+    request: Final = {
+        "model": "hosted_vllm/m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "model_info": {"supported_endpoints": ["/v1/messages"]},
+        **extra,
+    }
+
+    assert messages_host.settings(request, request)[answered_by]
 
 
 def test_a_native_read_timeout_maps_to_the_public_timeout_with_python_text() -> None:
@@ -1177,6 +1295,19 @@ def test_settings_resolve_a_latest_alias_keeping_the_provider_prefix(
         ),
         ({"api_base": _OPENCODE, "session_id": "s-1", "extra_headers": {"x-opencode-session": "mine"}}, None),
         ({"api_base": "https://other.example/v1", "session_id": "s-1"}, None),
+        (
+            {"model": "opencode_go/minimax-m3", "api_base": "https://other.example/v1", "session_id": "s-1"},
+            {"x-opencode-session": "s-1"},
+        ),
+        (
+            {
+                "model": "opencode_go/minimax-m3",
+                "custom_llm_provider": "anthropic",
+                "api_base": "https://other.example/v1",
+                "session_id": "s-1",
+            },
+            None,
+        ),
         ({"api_base": _OPENCODE, "session_id": "s-1", "mock_response": "hi"}, None),
         ({"provider_affinity_header": "x-session-affinity", "session_id": "s-1"}, {"x-session-affinity": "s-1"}),
         (
@@ -2150,6 +2281,18 @@ _AVAILABLE: Final = ({"type": "dangerous_tool_use", "status": {"type": "availabl
             _CLASSIFIER_SETTINGS,
             False,
             id="claude",
+        ),
+        pytest.param(
+            {"model": "aiand/claude-sonnet-4-5", "safeguards": _DANGEROUS_TOOL_USE},
+            _CLASSIFIER_SETTINGS,
+            True,
+            id="claude-on-a-host-without-safeguards",
+        ),
+        pytest.param(
+            {"model": "aiand/claude-sonnet-4-5", "safeguards": _DANGEROUS_TOOL_USE},
+            {},
+            False,
+            id="unconfigured-host-without-safeguards",
         ),
         pytest.param(
             {"model": "anthropic/parity-tool-model", "safeguards": _DANGEROUS_TOOL_USE}, {}, False, id="unconfigured"

@@ -16,7 +16,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
 )
 from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-from litellm.llms.opencode.common_utils import is_opencode_api_base
+from litellm.llms.opencode.common_utils import OPENCODE_SESSION_HEADER, is_opencode_api_base
 from litellm.secret_managers.main import get_secret, get_secret_str
 
 from ..types.router import GenericLiteLLMParams, LiteLLM_Params
@@ -1064,4 +1064,4 @@ def _get_openai_compatible_provider_info(
 
 
 def get_provider_affinity_header(api_base: str | None) -> str | None:
-    return "x-opencode-session" if is_opencode_api_base(api_base) else None
+    return OPENCODE_SESSION_HEADER if is_opencode_api_base(api_base) else None

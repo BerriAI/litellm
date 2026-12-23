@@ -93,6 +93,15 @@ from litellm.llms.anthropic.messages.native.handler import (
     _BridgeTarget,  # pyright: ignore[reportPrivateUsage]  # the handler's own bridge target
 )
 from litellm.llms.anthropic.messages.native.handler import (
+    _deployment_passes_through_anthropic_messages as passes_through_anthropic_messages,  # pyright: ignore[reportPrivateUsage]  # the handler's own passthrough opt-in
+)
+from litellm.llms.anthropic.messages.native.handler import (
+    _deployment_supports_cache_control_ttl as deployment_supports_cache_control_ttl,  # pyright: ignore[reportPrivateUsage]  # the handler's own opt-in
+)
+from litellm.llms.anthropic.messages.native.handler import (
+    _deployment_thinking_capabilities as deployment_thinking_capabilities,  # pyright: ignore[reportPrivateUsage]  # the handler's own flags
+)
+from litellm.llms.anthropic.messages.native.handler import (
     _native_messages_config as native_messages_config,  # pyright: ignore[reportPrivateUsage]  # the handler's own config lookup
 )
 from litellm.llms.anthropic.messages.native.handler import (
@@ -118,6 +127,7 @@ from litellm.llms.anthropic.messages.safeguards import (
     SafeguardsEvaluator,
     StreamedSafeguardResults,
     native_route_classifies,
+    proxy_serves_safeguards,
     with_safeguard_results,
 )
 from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
@@ -141,6 +151,10 @@ from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import (
     _merge_messages_header_sources as _merged_headers,  # pyright: ignore[reportPrivateUsage]  # the handler's own header merge
 )
+from litellm.llms.dashscope.messages.transformation import MISSING_API_KEY_MESSAGE as MISSING_DASHSCOPE_API_KEY_MESSAGE
+from litellm.llms.openai_like.json_loader import JSONProviderRegistry
+from litellm.llms.openai_like.messages.transformation import MISSING_DEPLOYMENT_API_BASE_MESSAGE
+from litellm.llms.opencode.common_utils import MISSING_GO_API_KEY_MESSAGE, OPENCODE_SESSION_HEADER
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.rust_bridge import _rust, detectors, execution, failures
 from litellm.rust_bridge.execution import AsyncStream
@@ -168,6 +182,14 @@ ANTHROPIC_AUTH_FIELDS: Final = (*WORKLOAD_IDENTITY_FIELDS, *provider_oauth_litel
 
 
 @dataclass(frozen=True, slots=True)
+class DeploymentPassthrough:
+    """What a deployment that serves /v1/messages itself declares in its ``model_info``."""
+
+    cache_control_ttl: bool
+    thinking: Mapping[str, bool]
+
+
+@dataclass(frozen=True, slots=True)
 class MessagesSettings:
     drop_params: bool
     reasoning_auto_summary: bool
@@ -185,7 +207,9 @@ class MessagesSettings:
     detached_drain_timeout: float | None = None
     detached_drain_limit: int | None = None
     connect_retry: bool = False
+    proxy_serves_safeguards: bool = False
     pricing: PricingIdentity | None = None
+    deployment_passthrough: DeploymentPassthrough | None = None
 
 
 class PricingIdentity(TypedDict):
@@ -239,9 +263,10 @@ def _without_unthought_edits(
     if "thinking" not in dropped or request.get("thinking") is None:
         return params
     kept: Final = {**params}
-    drop_clear_thinking_edits_for_dropped_thinking(
-        kept, str(request["model"]), optional_str(request.get("custom_llm_provider")) or "anthropic"
+    model, provider, _, _ = _requested_provider(
+        str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
     )
+    drop_clear_thinking_edits_for_dropped_thinking(kept, model, provider)
     return kept
 
 
@@ -261,7 +286,7 @@ def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
             dropped,
         )
     )
-    stamp: Final = current_messages_key_hash_stamp()
+    stamp: Final = current_messages_key_hash_stamp() if _takes_key_hash_stamp(request) else None
     stamped_params: Final = (
         {
             **params,
@@ -283,6 +308,31 @@ def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicM
     return str(provider), native_messages_config(
         model, provider, request.get("model_info"), optional_str(request.get("api_base"))
     )
+
+
+def _deployment_passthrough(request: Mapping[str, object]) -> DeploymentPassthrough | None:
+    """The deployment's own endpoint when Python forwards the call there, or None when the provider's
+    config serves it."""
+    model_info: Final = request.get("model_info")
+    if not passes_through_anthropic_messages(model_info):
+        return None
+    model, provider, _, _ = _requested_provider(
+        str(request["model"]), optional_str(request.get("custom_llm_provider")), _handler_params(request)
+    )
+    if native_utils.provider_messages_config(model, provider, optional_str(request.get("api_base"))) is not None:
+        return None
+    return DeploymentPassthrough(
+        cache_control_ttl=deployment_supports_cache_control_ttl(model_info),
+        thinking={flag: True for flag in deployment_thinking_capabilities(model_info)},
+    )
+
+
+def _takes_key_hash_stamp(request: Mapping[str, object]) -> bool:
+    """Whether the call's config is Anthropic's own route, the only one Python hands the key hash to."""
+    if current_messages_key_hash_stamp() is None:
+        return False
+    _, config = _messages_config(request)
+    return config is None or config.is_native_messages_route()
 
 
 def _thread_provider(request: Mapping[str, object]) -> str | None:
@@ -829,6 +879,11 @@ _MISSING_KEY: Final = (
     "either in the environment variables or via params. Please set `ANTHROPIC_API_KEY` "
     "or `ANTHROPIC_AUTH_TOKEN` in your environment vars"
 )
+_OPENCODE_GO: Final = "opencode_go"
+_PROVIDER_MISSING_KEYS: Final[Mapping[str, str]] = {
+    "dashscope": MISSING_DASHSCOPE_API_KEY_MESSAGE,
+    _OPENCODE_GO: MISSING_GO_API_KEY_MESSAGE,
+}
 
 
 def _rejection(error: Exception, request: Mapping[str, object], request_provider: str, asynchronous: bool) -> Exception:
@@ -1440,7 +1495,8 @@ def map_failure(
     if getattr(error, "messages_missing_credential", False):
         return _raised_like_python(
             litellm.AuthenticationError(
-                message=optional_str(getattr(error, "messages_missing_param", None)) or _MISSING_KEY,
+                message=optional_str(getattr(error, "messages_missing_param", None))
+                or _PROVIDER_MISSING_KEYS.get(request_provider, _MISSING_KEY),
                 llm_provider=request_provider,
                 model=str(
                     getattr(error, "messages_raised_model", str(request["model"]).removeprefix(f"{request_provider}/"))
@@ -1490,6 +1546,12 @@ def _resolved_provider(request: Mapping[str, object]) -> str | None:
     )
 
 
+def _is_native_messages_route(request: Mapping[str, object]) -> bool:
+    return _deployment_passthrough(request) is None and not JSONProviderRegistry.exists(
+        _resolved_provider(request) or ""
+    )
+
+
 def failure_provider(request: Mapping[str, object]) -> str:
     return _resolved_provider(request) or "anthropic"
 
@@ -1525,7 +1587,7 @@ def _scope_provider_specific_header(request: Mapping[str, object]) -> None:
             ProviderSpecificHeader | None, scoped
         ),
         custom_llm_provider=_resolved_provider(request),
-        native_anthropic_messages=True,
+        native_anthropic_messages=_is_native_messages_route(request),
     )
 
 
@@ -1533,6 +1595,11 @@ def _python_messages_url(api_base: str | None) -> str:
     """`AnthropicMessagesConfig.get_complete_url`, untrimmed, whose `urlsplit` raises a bare
     ValueError for a base it cannot split (``Invalid IPv6 URL``)."""
     return ensure_api_route(AnthropicModelInfo.get_api_base(api_base) or "https://api.anthropic.com", "v1/messages")
+
+
+def _reaches_the_provider(request: Mapping[str, object]) -> bool:
+    mock: Final = request.get("mock_response")
+    return not (isinstance(mock, str) and mock) and not _takes_mcp_gateway(request)
 
 
 def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> None:
@@ -1551,6 +1618,11 @@ def _raise_as_python_does(request: Mapping[str, object], asynchronous: bool) -> 
         _flag_messages_call(logger, asynchronous)
         raise
     api_base: Final = request.get("api_base")
+    if not api_base and _deployment_passthrough(request) is not None and _reaches_the_provider(request):
+        provider: Final = _resolved_provider(request) or ""
+        log_resolved_call(request, provider)
+        _flag_messages_call(logger, asynchronous)
+        raise ValueError(MISSING_DEPLOYMENT_API_BASE_MESSAGE)
     if not isinstance(api_base, str) or _resolved_provider(request) != "anthropic":
         return
     try:
@@ -1578,6 +1650,7 @@ def settings(
         detached_drain_timeout=ANTHROPIC_MESSAGES_DETACHED_STREAM_DRAIN_TIMEOUT_SECONDS if asynchronous else None,
         detached_drain_limit=ANTHROPIC_MESSAGES_MAX_DETACHED_STREAM_DRAINS if asynchronous else None,
         connect_retry=asynchronous,
+        proxy_serves_safeguards=proxy_serves_safeguards(kwargs.get("safeguards")),
     )
     if request is None:
         return asdict(configured)
@@ -1690,10 +1763,13 @@ def _affinity_extra_headers(
     anthropic_header: Final = get_provider_affinity_header(AnthropicModelInfo.get_api_base(api_base))
     other_header: Final = get_provider_affinity_header(api_base)
     configured: Final = request.get("provider_affinity_header") is not None
-    if not configured and anthropic_header is None and other_header is None:
+    opencode: Final = (explicit_provider or model.partition("/")[0]) == _OPENCODE_GO
+    if not any((configured, opencode, anthropic_header, other_header)):
         return None
     provider: Final = explicit_provider or inferred_provider(model, api_base)
-    default_header: Final = anthropic_header if provider == "anthropic" else other_header
+    default_header: Final = (
+        OPENCODE_SESSION_HEADER if opencode else anthropic_header if provider == "anthropic" else other_header
+    )
     if not configured and default_header is None:
         return None
     headers: Final = as_str_mapping(request.get("headers"))
@@ -1706,7 +1782,7 @@ def _affinity_extra_headers(
                 ProviderSpecificHeader | None, request.get("provider_specific_header")
             ),
             custom_llm_provider=provider,
-            native_anthropic_messages=True,
+            native_anthropic_messages=_is_native_messages_route(request),
         ),
     )
     try:
@@ -1728,9 +1804,10 @@ def _with_call_settings(
 ) -> MessagesSettings:
     explicit_provider: Final = optional_str(request.get("custom_llm_provider"))
     model: Final = _model_without_latest_alias(request, str(request["model"]), explicit_provider)
+    passthrough: Final = _deployment_passthrough(request)
     mock: Final = _mock(request, logger, asynchronous=True)
     if mock is not None:
-        return replace(configured, model=model, mock_response=mock)
+        return replace(configured, model=model, mock_response=mock, deployment_passthrough=passthrough)
     if isinstance(logger, LiteLLMLoggingObj):
         logger.set_price_region(_bedrock_price_region(request))
     return replace(
@@ -1740,6 +1817,7 @@ def _with_call_settings(
         extra_headers=_affinity_extra_headers(request, model, explicit_provider),
         mcp_gateway=_takes_mcp_gateway(request),
         pricing=_pricing_identity(request, logger),
+        deployment_passthrough=passthrough,
     )
 
 
@@ -2521,7 +2599,19 @@ def _handler_model(request: Mapping[str, object]) -> tuple[str, str | None]:
     return model, provider
 
 
+def _host_leaves_safeguards_to_the_proxy(request: Mapping[str, object]) -> bool:
+    """Whether the call's config forwards every beta yet says its host answers no safeguards."""
+    if not proxy_serves_safeguards(request["safeguards"]):
+        return False
+    _, config = _messages_config(request)
+    return config is not None and not config.should_filter_anthropic_beta_headers() and not config.supports_safeguards()
+
+
 def safeguards(request: Mapping[str, object]) -> MessagesSafeguards | None:
-    if "safeguards" not in request or not native_route_classifies(str(request["model"]), request["safeguards"]):
+    if "safeguards" not in request:
+        return None
+    if not native_route_classifies(
+        str(request["model"]), request["safeguards"]
+    ) and not _host_leaves_safeguards_to_the_proxy(request):
         return None
     return MessagesSafeguards(request)

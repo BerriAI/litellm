@@ -183,9 +183,22 @@ impl ThinkingBudgets {
     }
 }
 
+/// What a deployment's `model_info` says of thinking behind its own `/v1/messages`. These relax
+/// how thinking and temperature are rewritten without claiming the model map's capabilities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentThinking {
+    #[serde(default)]
+    pub thinking_always_on: bool,
+    #[serde(default)]
+    pub supports_between_tools_thinking: bool,
+    #[serde(default)]
+    pub supports_adaptive_thinking: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ThinkingContext {
     pub capabilities: MessagesModelCapabilities,
+    pub deployment: DeploymentThinking,
     pub budgets: ThinkingBudgets,
     /// `drop_params` as Python's thinking translation reads it.
     pub drop_params: bool,
@@ -203,6 +216,8 @@ pub struct MessagesTransformContext {
     pub drop_params: bool,
     pub drops_unsupported_params: bool,
     pub global_drop_params: bool,
+    /// The proxy answers `safeguards` with its own classifier.
+    pub proxy_serves_safeguards: bool,
     pub claude_base_model: bool,
     pub keeps_unsigned_thinking: bool,
     pub caller_final_turn_opens_with_unsigned_thinking: bool,
@@ -220,6 +235,7 @@ impl MessagesTransformContext {
         Self {
             thinking: ThinkingContext {
                 capabilities,
+                deployment: DeploymentThinking::default(),
                 budgets: ThinkingBudgets::from_lookup(env),
                 drop_params,
                 keeps_display_updates: false,
@@ -229,6 +245,7 @@ impl MessagesTransformContext {
             drop_params,
             drops_unsupported_params: false,
             global_drop_params: false,
+            proxy_serves_safeguards: false,
             claude_base_model: false,
             keeps_unsigned_thinking: false,
             caller_final_turn_opens_with_unsigned_thinking: false,

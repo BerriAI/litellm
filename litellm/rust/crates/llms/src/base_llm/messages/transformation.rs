@@ -109,6 +109,17 @@ pub trait MessagesAuth {
         .map(FederatedEnvironment::Validated)
     }
 
+    /// The provider's own key secrets when Python reads `litellm.api_key` only once they are all
+    /// unset. Empty for a provider whose module key outranks its secrets.
+    fn api_key_names(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Whether Python's config passes over a key of this value for the next one it reads.
+    fn is_unset_key(&self, key: &str) -> bool {
+        key.is_empty()
+    }
+
     fn skips_module_api_key(&self, _litellm_params: &LitellmParams) -> bool {
         false
     }

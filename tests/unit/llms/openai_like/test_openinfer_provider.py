@@ -8,6 +8,7 @@ import respx
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.proxy.auth.model_checks import get_provider_models
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 _REPO_ROOT: Final = Path(__file__).resolve().parents[4]
 _PRIMARY_PRICES: Final = json.loads((_REPO_ROOT / "model_prices_and_context_window.json").read_text())
@@ -204,6 +205,7 @@ async def test_anthropic_messages_request_goes_to_openinfer_natively(monkeypatch
             },
         )
         response: Final = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model="openinfer/@oi/Qwen3.5-27B",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=32,

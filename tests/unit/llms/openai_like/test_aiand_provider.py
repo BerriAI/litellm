@@ -15,6 +15,7 @@ from litellm.litellm_core_utils.model_retirement import is_past_deprecation_date
 from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 from litellm.utils import ProviderConfigManager
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 AIAND_API_BASE = "https://api.aiand.com/v1"
 
@@ -221,6 +222,7 @@ async def test_aiand_anthropic_messages_reach_ai_and_with_the_thinking_budget(mo
             },
         )
         response: Final = await litellm.anthropic.messages.acreate(
+            client=AsyncHTTPHandler(),
             model="aiand/zai-org/glm-5.3",
             messages=[{"role": "user", "content": "Say hello"}],
             max_tokens=2048,

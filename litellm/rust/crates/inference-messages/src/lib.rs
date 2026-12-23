@@ -19,6 +19,7 @@ mod workload_identity;
 
 use futures_util::FutureExt;
 use litellm_auth::AuthServices;
+use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_host::interceptors::Interceptors;
 use litellm_inference::context::CallContext;
 use litellm_inference::outbound::ExchangeObserver;
@@ -27,7 +28,7 @@ use litellm_llms_types::recognized::Recognized;
 use litellm_secrets::source::SecretSource;
 use std::sync::Arc;
 
-use crate::common_utils::messages_provider;
+use crate::common_utils::{deployment_provider, messages_provider};
 
 pub use common_utils::merge_messages_header_sources;
 pub use encoding::DecodingError;
@@ -45,8 +46,8 @@ pub use transport::{
     Delivered, Transport, TransportRequest, TransportResponse, UnencodableHeader, UnsendableUrl,
 };
 pub use types::{
-    MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings, MessagesShaping,
-    VertexShaping, litellm_params, messages_body,
+    DeploymentPassthrough, MessagesBody, MessagesCall, MessagesCallResponse, MessagesSettings,
+    MessagesShaping, VertexShaping, litellm_params, messages_body,
 };
 pub use usage::{Unpriced, detect_unpriced, searches};
 pub use workload_identity::WorkloadIdentity;
@@ -278,8 +279,12 @@ impl MessagesRoute {
             call.custom_llm_provider.as_deref(),
             "messages",
         )?;
-        let config = messages_provider(provider.provider, provider.model)
-            .ok_or_else(|| Error::InvalidProvider(<&str>::from(provider.provider).to_string()))?;
+        let config = match call.shaping.settings.deployment_passthrough {
+            Some(passthrough) => deployment_provider(provider.provider, passthrough),
+            None => messages_provider(provider.provider, provider.model).ok_or_else(|| {
+                Error::InvalidProvider(<&str>::from(provider.provider).to_string())
+            })?,
+        };
         Ok(ResolvedProvider {
             config,
             model: provider.model.to_owned(),
@@ -302,6 +307,15 @@ pub fn serves(model: &str, custom_llm_provider: Option<&str>) -> bool {
         .ok()
         .and_then(|provider| messages_provider(provider.provider, provider.model))
         .is_some()
+}
+
+/// Whether Python's config for the call reads `litellm.api_key` once its provider's own secrets are
+/// unset, so a host that holds that key hands it over.
+pub fn reads_module_api_key(custom_llm_provider: &str, model: &str) -> bool {
+    LlmProviders::try_from(custom_llm_provider)
+        .ok()
+        .and_then(|provider| messages_provider(provider, model))
+        .is_some_and(|provider| !provider.config().api_key_names().is_empty())
 }
 
 /// Whether `pricing` holds a price for `request` sent to `model` named and identified as the route names and
@@ -367,6 +381,9 @@ mod tests {
     #[case::azure_ai_claude("azure_ai/claude-haiku-5-5", None, true)]
     #[case::azure_ai_gpt("azure_ai/gpt-5.5", None, false)]
     #[case::provider_named_beside_a_bare_model("claude-opus-5-5", Some("vertex_ai"), true)]
+    #[case::registry_host("aiand/any-model", None, true)]
+    #[case::registry_host_listing_the_model("hostinger_router/claude-sonnet-5", None, true)]
+    #[case::registry_host_not_listing_the_model("hostinger_router/gpt-5.2", None, false)]
     #[case::unknown_provider("nowhere/claude-opus-5-5", None, false)]
     fn serves_only_what_python_sends_to_the_native_route(
         #[case] model: &str,
@@ -374,6 +391,19 @@ mod tests {
         #[case] served: bool,
     ) {
         assert_eq!(super::serves(model, custom_llm_provider), served);
+    }
+
+    #[rstest]
+    #[case::registry_host("aiand", "any-model", true)]
+    #[case::registry_host_not_listing_the_model("hostinger_router", "gpt-5.2", false)]
+    #[case::anthropic("anthropic", "claude-opus-5-5", false)]
+    #[case::unknown_provider("nowhere", "claude-opus-5-5", false)]
+    fn only_configs_with_their_own_key_secrets_read_the_module_key(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] reads: bool,
+    ) {
+        assert_eq!(super::reads_module_api_key(provider, model), reads);
     }
 
     struct PricesOnly(&'static str, &'static str);

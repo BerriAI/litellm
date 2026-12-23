@@ -9,6 +9,8 @@ pub struct CustomLlmProvider<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, IntoStaticStr)]
 pub enum LlmProviders {
+    #[strum(serialize = "aiand")]
+    Aiand,
     #[strum(serialize = "anthropic")]
     Anthropic,
     #[strum(serialize = "aws_textract")]
@@ -21,10 +23,28 @@ pub enum LlmProviders {
     BedrockMantle,
     #[strum(serialize = "cohere")]
     Cohere,
+    #[strum(serialize = "coralbricks")]
+    Coralbricks,
+    #[strum(serialize = "cortecs")]
+    Cortecs,
+    #[strum(serialize = "custom_openai")]
+    CustomOpenai,
+    #[strum(serialize = "dashscope")]
+    Dashscope,
     #[strum(serialize = "deepseek")]
     Deepseek,
     #[strum(serialize = "edenai")]
     Edenai,
+    #[strum(serialize = "hosted_vllm")]
+    HostedVllm,
+    #[strum(serialize = "hostinger_router")]
+    HostingerRouter,
+    #[strum(serialize = "inferenceapis")]
+    Inferenceapis,
+    #[strum(serialize = "litellm_proxy")]
+    LitellmProxy,
+    #[strum(serialize = "meta")]
+    Meta,
     #[strum(serialize = "minimax")]
     Minimax,
     #[strum(serialize = "mistral")]
@@ -35,10 +55,20 @@ pub enum LlmProviders {
     Openai,
     #[strum(serialize = "openai_like")]
     OpenaiLike,
+    #[strum(serialize = "opencode_go")]
+    OpencodeGo,
+    #[strum(serialize = "openinfer")]
+    Openinfer,
     #[strum(serialize = "openrouter")]
     Openrouter,
+    #[strum(serialize = "perplexity_orchestrator")]
+    PerplexityOrchestrator,
+    #[strum(serialize = "prism")]
+    Prism,
     #[strum(serialize = "reducto")]
     Reducto,
+    #[strum(serialize = "sail")]
+    Sail,
     #[strum(serialize = "tencent")]
     Tencent,
     #[strum(serialize = "vertex_ai")]

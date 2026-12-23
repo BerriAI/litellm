@@ -10,6 +10,9 @@ from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import ModelResponse
 
+OPENCODE_SESSION_HEADER: Final = "x-opencode-session"
+MISSING_GO_API_KEY_MESSAGE: Final = "Set OPENCODE_API_KEY or pass api_key for OpenCode Go."
+
 
 def is_opencode_api_base(api_base: str | None) -> bool:
     return bool(
@@ -61,14 +64,14 @@ def go_headers(
     resolved_key: Final = go_api_key(api_key)
     if not resolved_key:
         raise litellm.AuthenticationError(
-            message="Set OPENCODE_API_KEY or pass api_key for OpenCode Go.",
+            message=MISSING_GO_API_KEY_MESSAGE,
             llm_provider="opencode_go",
             model=model,
         )
     return add_provider_affinity_header(
         {"Content-Type": "application/json", **headers, "Authorization": f"Bearer {resolved_key}"},
         params,
-        "x-opencode-session",
+        OPENCODE_SESSION_HEADER,
     )
 
 

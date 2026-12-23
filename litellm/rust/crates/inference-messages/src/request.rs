@@ -38,7 +38,7 @@ use litellm_llms::base_llm::{
         resolve_auth,
     },
     messages::{
-        context::MessagesTransformContext,
+        context::{MessagesTransformContext, ThinkingContext},
         final_turn::final_turn_opens_with_unsigned_thinking,
         tools::ToolCustomField,
         transformation::{BaseMessagesConfig, FederatedEnvironment},
@@ -228,8 +228,15 @@ pub(super) async fn provider_call(
                 provider_specific_header.as_ref(),
             )?,
             configured_key: configured_key(
+                config,
                 api_key.as_deref(),
-                if config.skips_module_api_key(&connection_params) {
+                if config.skips_module_api_key(&connection_params)
+                    || config.api_key_names().iter().any(|name| {
+                        secrets
+                            .get(name)
+                            .is_some_and(|key| !config.is_unset_key(&key))
+                    })
+                {
                     None
                 } else {
                     shaping.settings.module_api_key.as_ref()
@@ -527,15 +534,25 @@ fn secret_lookup<'a>(
 }
 
 fn transform_context(shaping: &MessagesShaping) -> MessagesTransformContext {
+    let context = MessagesTransformContext::new(shaping.capabilities, shaping.settings.drop_params);
     MessagesTransformContext {
+        thinking: ThinkingContext {
+            deployment: shaping
+                .settings
+                .deployment_passthrough
+                .map(|passthrough| passthrough.thinking)
+                .unwrap_or_default(),
+            ..context.thinking
+        },
         drops_unsupported_params: shaping.settings.drops_unsupported_params,
         global_drop_params: shaping.settings.global_drop_params,
+        proxy_serves_safeguards: shaping.settings.proxy_serves_safeguards,
         claude_base_model: shaping
             .settings
             .base_model
             .as_deref()
             .is_some_and(is_claude_model),
-        ..MessagesTransformContext::new(shaping.capabilities, shaping.settings.drop_params)
+        ..context
     }
 }
 
@@ -741,12 +758,13 @@ fn forwarded_headers(
 }
 
 fn configured_key<'a>(
+    config: &dyn BaseMessagesConfig,
     api_key: Option<&'a str>,
     module_api_key: Option<&'a SecretValue>,
 ) -> Option<&'a str> {
     match module_api_key {
         Some(module_key) => api_key
-            .filter(|key| !key.is_empty())
+            .filter(|key| !config.is_unset_key(key))
             .or(Some(module_key.expose())),
         None => api_key,
     }

@@ -193,6 +193,25 @@ RESPONSES_PYTHON_FEATURES: Final = COMMON_PYTHON_FEATURES | {
     Feature.DEPLOYMENT_HOOK,
 }
 
+REGISTRY_MESSAGES_PROVIDERS: Final = frozenset(
+    {
+        "aiand",
+        "coralbricks",
+        "cortecs",
+        "hostinger_router",
+        "inferenceapis",
+        "meta",
+        "openinfer",
+        "perplexity_orchestrator",
+        "prism",
+        "sail",
+    }
+)
+
+DEPLOYMENT_PASSTHROUGH_PROVIDERS: Final = frozenset(
+    {"azure_ai", "custom_openai", "hosted_vllm", "litellm_proxy", "openai", "openai_like"}
+)
+
 RULES: Final[Rules] = (
     RouteRule(Route.CHAT_COMPLETIONS, Rollout.PYTHON_ONLY, features=CHAT_PYTHON_FEATURES),
     RouteRule(Route.CHAT_COMPLETIONS, Rollout.PYTHON_ONLY),
@@ -201,15 +220,37 @@ RULES: Final[Rules] = (
     RouteRule(
         Route.MESSAGES,
         Rollout.PYTHON_ONLY,
-        targets=frozenset({Target.CHAT_COMPLETIONS, Target.RESPONSES, Target.MESSAGES_PASSTHROUGH}),
+        targets=frozenset({Target.CHAT_COMPLETIONS, Target.RESPONSES}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY, features=MESSAGES_PYTHON_FEATURES),
+    # Every other provider's deployment that lists /v1/messages in its model_info stays on Python.
+    RouteRule(
+        Route.MESSAGES,
+        Rollout.RUST_REQUIRED,
+        providers=DEPLOYMENT_PASSTHROUGH_PROVIDERS,
+        targets=frozenset({Target.MESSAGES_PASSTHROUGH}),
+    ),
     # Outside anthropic, these providers serve native Messages only for Claude, so the target, not the provider,
     # decides: their other models translate on Python, also when `_rust_only_refusal` has no target.
     RouteRule(
         Route.MESSAGES,
         Rollout.RUST_REQUIRED,
         providers=frozenset({"anthropic", "azure_ai", "bedrock", "bedrock_mantle", "vertex_ai"}),
+        targets=frozenset({Target.MESSAGES}),
+    ),
+    # The providers.json hosts Rust has a config for. One that starts listing /v1/messages stays on Python until
+    # it is added here and to `LlmProviders` in Rust.
+    RouteRule(
+        Route.MESSAGES,
+        Rollout.RUST_REQUIRED,
+        providers=REGISTRY_MESSAGES_PROVIDERS,
+        targets=frozenset({Target.MESSAGES}),
+    ),
+    # DashScope's base and OpenCode Go's cost map row decide whether the call targets their Messages API.
+    RouteRule(
+        Route.MESSAGES,
+        Rollout.RUST_REQUIRED,
+        providers=frozenset({"dashscope", "opencode_go"}),
         targets=frozenset({Target.MESSAGES}),
     ),
     RouteRule(Route.MESSAGES, Rollout.PYTHON_ONLY),

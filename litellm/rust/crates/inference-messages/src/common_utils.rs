@@ -1,5 +1,10 @@
 use litellm_core_utils::get_llm_provider_logic::LlmProviders;
 use litellm_llms::ErrorDetail;
+use litellm_llms::dashscope::messages::transformation::DASHSCOPE_MESSAGES_CONFIG;
+use litellm_llms::openai_like::messages::{
+    deployment::deployment_messages_config, transformation::json_provider_messages_config,
+};
+use litellm_llms::opencode::messages::transformation::OPENCODE_GO_MESSAGES_CONFIG;
 use litellm_llms::tencent::messages::transformation::TENCENT_MESSAGES_CONFIG;
 use litellm_llms::{
     anthropic::messages::transformation::ANTHROPIC_MESSAGES_CONFIG,
@@ -19,7 +24,7 @@ use litellm_llms::{
 };
 use serde_json::{Map, Value};
 
-use super::Error;
+use super::{DeploymentPassthrough, Error};
 
 #[derive(Clone, Copy)]
 pub(crate) struct MessagesProvider {
@@ -82,9 +87,26 @@ pub(crate) fn messages_provider(provider: LlmProviders, model: &str) -> Option<M
             &VERTEX_AI_MESSAGES_CONFIG
         }
         LlmProviders::Openrouter => &OPENROUTER_MESSAGES_CONFIG,
-        _ => return None,
+        LlmProviders::Dashscope => &DASHSCOPE_MESSAGES_CONFIG,
+        LlmProviders::OpencodeGo => &OPENCODE_GO_MESSAGES_CONFIG,
+        _ => json_provider_messages_config(provider.into(), model)?,
     };
     Some(MessagesProvider { provider, config })
+}
+
+/// The provider of a deployment that serves `/v1/messages` itself. Azure AI serves Claude under any
+/// deployment name, so its tool use ids are renamed before the first send, as Python does.
+pub(crate) fn deployment_provider(
+    provider: LlmProviders,
+    passthrough: DeploymentPassthrough,
+) -> MessagesProvider {
+    MessagesProvider {
+        provider,
+        config: deployment_messages_config(
+            passthrough.cache_control_ttl,
+            provider == LlmProviders::AzureAi,
+        ),
+    }
 }
 
 fn has_route_prefix(model: &str, prefix: &str) -> bool {
@@ -145,7 +167,9 @@ mod tests {
     #[case::azure_ai(LlmProviders::AzureAi, "azure_ai")]
     #[case::bedrock(LlmProviders::Bedrock, "bedrock")]
     #[case::bedrock_mantle(LlmProviders::BedrockMantle, "bedrock_mantle")]
+    #[case::dashscope(LlmProviders::Dashscope, "dashscope")]
     #[case::deepseek(LlmProviders::Deepseek, "deepseek")]
+    #[case::opencode_go(LlmProviders::OpencodeGo, "opencode_go")]
     #[case::edenai(LlmProviders::Edenai, "edenai")]
     #[case::minimax(LlmProviders::Minimax, "minimax")]
     #[case::vertex_ai(LlmProviders::VertexAi, "vertex_ai")]
@@ -155,8 +179,27 @@ mod tests {
         assert_eq!(provider.as_str(), name);
     }
 
+    /// Every `providers.json` host listing `/v1/messages` that Rust names a provider for is served
+    /// under its own slug. A host the enum lacks stays on Python.
+    #[rstest]
+    #[case::aiand("aiand", "any-model")]
+    #[case::coralbricks("coralbricks", "any-model")]
+    #[case::cortecs("cortecs", "any-model")]
+    #[case::hostinger_router("hostinger_router", "claude-sonnet-5")]
+    #[case::inferenceapis("inferenceapis", "any-model")]
+    #[case::meta("meta", "any-model")]
+    #[case::openinfer("openinfer", "any-model")]
+    #[case::perplexity_orchestrator("perplexity_orchestrator", "any-model")]
+    #[case::prism("prism", "any-model")]
+    #[case::sail("sail", "any-model")]
+    fn registry_hosts_are_served_under_their_slug(#[case] slug: &str, #[case] model: &str) {
+        let provider = LlmProviders::try_from(slug).unwrap();
+        assert_eq!(messages_provider(provider, model).unwrap().as_str(), slug);
+    }
+
     #[rstest]
     #[case::openai(LlmProviders::Openai, "gpt-5")]
+    #[case::registry_host_not_listing_the_model(LlmProviders::HostingerRouter, "gpt-5.2")]
     #[case::vertex_gemini(LlmProviders::VertexAi, "gemini-2.5-pro")]
     #[case::bedrock_mantle_non_claude(LlmProviders::BedrockMantle, "openai.gpt-oss-120b")]
     #[case::azure_ai_non_claude(LlmProviders::AzureAi, "gpt-5.5")]

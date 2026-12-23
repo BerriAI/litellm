@@ -13,6 +13,9 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
 DEFAULT_ANTHROPIC_API_VERSION: Final = "2023-06-01"
+MISSING_DEPLOYMENT_API_BASE_MESSAGE: Final = (
+    "api_base is required to forward Anthropic /v1/messages to a native endpoint"
+)
 
 
 class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
@@ -121,7 +124,7 @@ class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
         stream: bool | None = None,
     ) -> str:
         if not api_base:
-            raise ValueError("api_base is required to forward Anthropic /v1/messages to a native endpoint")
+            raise ValueError(MISSING_DEPLOYMENT_API_BASE_MESSAGE)
         base = api_base.rstrip("/")
         if base.endswith("/v1/messages"):
             return base
