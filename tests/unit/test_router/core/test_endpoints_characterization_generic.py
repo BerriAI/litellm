@@ -1072,6 +1072,18 @@ async def test_asearch_calls_the_named_search_tool_with_its_litellm_params(make_
     assert response._hidden_params["additional_headers"]["x-litellm-model-group"] == "s"  # pyright: ignore[reportAttributeAccessIssue]  # the scripted response
 
 
+@pytest.mark.parametrize("sent", [None, "", "another-cred"])
+async def test_asearch_keeps_the_tools_own_credential_name_over_the_requests(
+    make_core: MakeCore, host: EndpointHost, sent: str | None
+):
+    tools: Final = [
+        {"search_tool_name": "s", "litellm_params": {"search_provider": "tavily", "litellm_credential_name": "tool-cred"}}
+    ]
+    core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=tools)
+    await core.asearch(model="s", query="q", litellm_credential_name=sent)
+    assert host.calls[0].kwargs["litellm_credential_name"] == "tool-cred"
+
+
 async def test_asearch_with_an_unknown_tool_raises_value_error(make_core: MakeCore, host: EndpointHost):
     core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=SEARCH_TOOLS, num_retries=0)
     with pytest.raises(ValueError, match=re.escape("Search tool 'g' not found in router.search_tools")):

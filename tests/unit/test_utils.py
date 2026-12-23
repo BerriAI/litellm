@@ -8451,6 +8451,37 @@ def test_named_credential_oidc_file_api_key_sends_the_token_read_on_each_call(
     assert litellm.credential_list[0].credential_values["api_key"] == reference
 
 
+def test_named_credential_oidc_api_key_reaches_its_own_api_base_when_the_call_sends_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token: Final = _allowed_token_file(tmp_path, monkeypatch, "file-token")
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="mistral-sa",
+                credential_values={"api_key": f"oidc/file/{token}", "api_base": "https://mistral-gateway.example/v1"},
+                credential_info={},
+            )
+        ],
+    )
+
+    with respx.mock(assert_all_called=True) as upstream:
+        route: Final = upstream.post("https://mistral-gateway.example/v1/chat/completions").respond(
+            200, json=_MISTRAL_REPLY
+        )
+        litellm.completion(
+            model="mistral/devstral-latest",
+            messages=_PING,
+            litellm_credential_name="mistral-sa",
+            api_key=None,
+            api_base=None,
+        )
+
+    assert route.calls.last.request.headers["Authorization"] == "Bearer file-token"
+
+
 @pytest.mark.asyncio
 async def test_deployment_oidc_env_api_key_resolves_per_call_and_the_router_keeps_the_reference(
     monkeypatch: pytest.MonkeyPatch,
@@ -9159,7 +9190,6 @@ _CALLER_HOST_REFERENCE_REFUSAL: Final = "sends it only to that credential's own 
         ("https://api.mistral.ai/v1", "https://api.mistral.ai@caller.example/v1"),
         ("https://api.mistral.ai/v1", "https://api.mistral.ai:8443/v1"),
         ("https://api.mistral.ai/v1", "http://[api.mistral.ai/v1"),
-        ("https://mistral-gateway.example/v1", None),
     ],
     ids=[
         "another host",
@@ -9168,7 +9198,6 @@ _CALLER_HOST_REFERENCE_REFUSAL: Final = "sends it only to that credential's own 
         "userinfo trick",
         "another port",
         "unparseable",
-        "call clears the api_base",
     ],
 )
 def test_a_named_credentials_oidc_api_key_never_goes_to_an_api_base_the_credential_does_not_set(

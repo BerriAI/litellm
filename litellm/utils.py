@@ -1130,7 +1130,10 @@ def _secret_for_api_key(
         upstream=MappingProxyType(
             {
                 "model": kwargs.get("model"),
-                **{key: kwargs.get(key, credential_values.get(key)) for key in API_KEY_UPSTREAM_PARAMS},
+                **{
+                    key: credential_values[key] if key in credential_values else kwargs.get(key)
+                    for key in API_KEY_UPSTREAM_PARAMS
+                },
             }
         ),
     )
