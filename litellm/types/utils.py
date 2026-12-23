@@ -4436,6 +4436,8 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     regional_processing_uplift_multiplier_eu: float | None = None
     regional_processing_uplift_multiplier_us: float | None = None
     fedramp_uplift_multiplier: float | None = None
+    background_completion_window_discount_multiplier_2h: float | None = None
+    background_completion_window_discount_multiplier_8h: float | None = None
     regional_endpoint_uplift_multiplier: float | None = None
 
     @classmethod
