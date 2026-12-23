@@ -15006,7 +15006,8 @@
       },
       "oauthClient": {
         "missing": "需要客户端 ID",
-        "configHint": "请在 config.yaml 中为此服务器设置 client_id"
+        "configHint": "请在 config.yaml 中为此服务器设置 client_id",
+        "add": "添加客户端 ID"
       }
     },
     "userEnvVarsModal": {
@@ -15333,16 +15334,58 @@
       "changed": "已更改 {{server}} 的使用权限",
       "changeUnconfirmed": "无法确认对 {{server}} 的更改。此列表显示当前的使用权限。"
     },
+    "vendorClient": {
+      "title": "添加 {{vendor}} 客户端 ID",
+      "appliesTo": "用于：{{servers}}",
+      "nothingMissing": "已没有缺少客户端 ID 的 {{vendor}} 服务器。",
+      "useNewApp": "如需改用此客户端，请将其复制到服务器的设置中。",
+      "callbackUrl": "回调 URL",
+      "copyCallback": "复制回调 URL",
+      "setupGuide": "打开设置指南",
+      "setupGuideFor": "打开 {{servers}} 的设置指南",
+      "scopes": "需要允许的权限范围：{{scopes}}",
+      "httpsNeeded": "{{vendor}} 只接受 HTTPS 回调 URL。请先将 PROXY_BASE_URL 设置为用户访问的 HTTPS URL。",
+      "clientId": "客户端 ID",
+      "clientSecret": "客户端密钥",
+      "cancel": "取消",
+      "save": "保存",
+      "saving": "正在保存...",
+      "saved": "{{vendor}} 服务器现已有客户端 ID",
+      "saveFailed": "以下服务器未保存：{{servers}}。再次保存即可重试。",
+      "onlyCopy": "GitHub 只提供一次此客户端密钥，而它尚未保存。",
+      "discard": "不保存直接关闭",
+      "keptExisting": "其他人已经为 {{servers}} 添加了客户端，已保留该客户端。",
+      "github": {
+        "description": "从这里创建 GitHub App。请输入拥有仓库的组织。只有该组织的成员可以登录，未填写组织时只有您自己可以登录。该应用可以读写代码、议题和拉取请求，其他权限请在 GitHub 上该应用的设置中添加。GitHub 会请您确认，然后带着填好的客户端 ID 返回。",
+        "organization": "组织（可选）",
+        "create": "创建 GitHub App",
+        "nameOnly": "请只填写组织名称，不要填写网址。",
+        "stateMismatch": "此 GitHub App 不是从当前标签页发起的。请从“添加客户端 ID”重新创建。",
+        "exchangeFailed": "GitHub 未返回客户端 ID。请重新创建应用，或粘贴其客户端 ID 和密钥。",
+        "installDescription": "最后一步：将应用安装到拥有它的账户，使其可以访问该账户的仓库。您也可以稍后在 GitHub 上该应用设置的 Install App 中安装。如果其他管理员先添加了 GitHub 客户端 ID，请改为安装他们的应用。",
+        "install": "在 GitHub 上安装"
+      },
+      "slack": {
+        "description": "打开已填好应用信息的 Slack 页面。创建应用后，将客户端 ID 和密钥粘贴到这里。",
+        "create": "创建 Slack 应用"
+      },
+      "microsoft": {
+        "description": "以租户管理员身份在 Azure Cloud Shell（Bash）中运行。脚本会创建一个应用，并输出租户 ID、客户端 ID 和密钥供您粘贴到这里。然后打开脚本输出的链接以批准权限。批准后打开的页面可能提示缺少 code，可以忽略。",
+        "tenantId": "租户 ID",
+        "tenantFormat": "仅填写 ID 或域名，例如 contoso.onmicrosoft.com",
+        "copy": "复制脚本"
+      }
+    },
     "catalog": {
       "ready": "一键安装",
       "readyDescription": "无需设置。大多数服务器会在用户首次使用时要求其使用自己的账户登录。",
       "needsSetup": "需要先设置",
-      "needsSetupDescription": "以下服务器需要您先提供一些信息，其他人才能使用。",
+      "needsSetupDescription": "以下服务器需要您先提供一些信息。它们最初仅限管理员使用，您可以在服务器设置中开放给更多人。",
       "add": "安装",
       "setUp": "设置",
       "added": "已安装",
       "needs": {
-        "client": "需要客户端 ID",
+        "client": "需要 {{vendor}} 客户端 ID",
         "url": "需要您的服务器 URL",
         "keys": "需要密钥或连接信息",
         "command": "在您的网关上运行命令",

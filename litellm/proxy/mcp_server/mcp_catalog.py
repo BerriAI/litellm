@@ -21,6 +21,8 @@ _CATALOG_PATH: Final = Path(__file__).resolve().parents[1] / "mcp_registry.json"
 
 class CatalogOAuthClient(TypedDict):
     vendor: ReadOnly[str]
+    vendor_name: ReadOnly[str]
+    callback_pattern: ReadOnly[NotRequired[str]]
     setup_url: ReadOnly[str]
     scopes: ReadOnly[Sequence[str]]
     token_endpoint_auth_method: ReadOnly[NotRequired[MCPTokenEndpointAuthMethod]]
@@ -143,4 +145,25 @@ def missing_client_detail(server: MCPServer | None) -> Mapping[str, str] | None:
             ),
             "catalog_name": entry,
         }
+    )
+
+
+def auth_method_for_new_client(
+    server: MCPServer | None, submitted: Mapping[str, object]
+) -> MCPTokenEndpointAuthMethod | None:
+    """The catalog entry's way of sending a client that is being saved on a server with none, when neither names one.
+
+    A server added by hand has nothing stored, and Zoom's and Docusign's entries ask for client_secret_basic."""
+    missing: Final = missing_client_detail(server)
+    if server is None or missing is None or server.token_endpoint_auth_method:
+        return None
+    if not submitted.get("client_id") or submitted.get("token_endpoint_auth_method"):
+        return None
+    return next(
+        (
+            preset["oauth_client"].get("token_endpoint_auth_method")
+            for preset in _read_catalog(mcp_catalog_enabled())["servers"]
+            if preset["name"] == missing["catalog_name"] and "oauth_client" in preset
+        ),
+        None,
     )
