@@ -302,10 +302,11 @@ def _whole_float_as_int(value: object) -> object:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
-_WHOLE_NUMBER: Final = re.compile(r"[+-]?\d+")
+_WHOLE_NUMBER: Final = re.compile(r"[+-]?\d{1,19}")
+_ROUTER_INT_RANGE: Final = range(-(2**63), 2**63)
 
 
-def codex_priority_value(value: object) -> int | None:
+def _whole_number(value: object) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -317,10 +318,22 @@ def codex_priority_value(value: object) -> int | None:
     return None
 
 
+def codex_priority_value(value: object) -> int | None:
+    number: Final = _whole_number(value)
+    return number if number is not None and number in _ROUTER_INT_RANGE else None
+
+
+@functools.lru_cache(maxsize=256)
+def _warn_ignored_codex_priority(shown: str) -> None:
+    verbose_router_logger.warning(
+        "model_info.codex_priority %s is not a whole number the router can hold, so it is ignored", shown
+    )
+
+
 def _codex_priority_or_none(value: object) -> int | None:
     priority: Final = codex_priority_value(value)
     if priority is None and value is not None:
-        verbose_router_logger.warning("model_info.codex_priority %r is not a whole number, so it is ignored", value)
+        _warn_ignored_codex_priority(repr(value)[:80])
     return priority
 
 

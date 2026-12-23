@@ -647,13 +647,14 @@ def test_a_paused_wildcard_deployment_does_not_choose_the_order_of_the_models_it
     ]
 
 
-def test_a_model_whose_codex_priority_is_not_a_number_stays_listed_in_listing_order() -> None:
+@pytest.mark.parametrize("unusable", ["high", "18446744073709551616", 1e20], ids=["word", "past_64_bits", "huge_float"])
+def test_a_model_whose_codex_priority_is_not_a_usable_number_stays_listed_in_listing_order(unusable: object) -> None:
     router: Final = litellm.Router(
         model_list=[
             {
                 "model_name": "typo-model",
                 "litellm_params": {"model": "openai/gpt-5.4-mini"},
-                "model_info": {"codex_priority": "high"},
+                "model_info": {"codex_priority": unusable},
             },
             {
                 "model_name": "in-house-coder",
