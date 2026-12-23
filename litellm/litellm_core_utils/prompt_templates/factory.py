@@ -2423,6 +2423,19 @@ def _block_id(block: Mapping[str, object]) -> object:
     return block.get("id")
 
 
+def _unrun_server_tool_uses_around_tool_uses(
+    unrun_server_tool_uses: Sequence[_AnthropicToolInvokeItem], tool_uses: Sequence[_AnthropicToolInvokeItem]
+) -> tuple[_AnthropicToolInvokeItem, ...]:
+    """Claude writes an unrun server call after the tool calls of its reply, except a code run
+    that made one of them. Signed thinking in later turns is bound to that order."""
+    calling_ids: Final = frozenset(
+        message_field(message_field(tool_use, "caller"), "tool_id") for tool_use in tool_uses
+    )
+    callers: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") in calling_ids)
+    others: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") not in calling_ids)
+    return (*callers, *tool_uses, *others)
+
+
 def _unrun_server_tool_use_ids(blocks: Sequence[Mapping[str, object]]) -> frozenset[object]:
     result_ids: Final = frozenset(block.get("tool_use_id") for block in blocks if _is_server_tool_result(block))
     return frozenset(
@@ -2674,15 +2687,6 @@ def _as_assistant_block(block: _AnthropicToolInvokeItem) -> AnthropicMessagesAss
     return cast(AnthropicMessagesAssistantMessageValues, block)
 
 
-def _newest_first_assistant_blocks(
-    messages: Sequence[AllAnthropicPassThroughMessageValues], pending_blocks: Sequence[object]
-) -> Iterator[object]:
-    yield from reversed(pending_blocks)
-    for message in reversed(messages):
-        if message["role"] == "assistant":
-            yield from reversed(parts_of(message["content"]))
-
-
 def _server_tool_mention(block: object) -> tuple[str, bool] | None:
     block_type: Final = message_field(block, "type")
     if block_type == "server_tool_use":
@@ -2694,15 +2698,20 @@ def _server_tool_mention(block: object) -> tuple[str, bool] | None:
     return (tool_use_id, True) if isinstance(tool_use_id, str) else None
 
 
-def _awaits_server_tool_result(tool_use_id: object, newest_first_blocks: Iterable[object]) -> bool:
-    mentions: Final = filter(None, map(_server_tool_mention, newest_first_blocks))
-    return next((not is_result for mentioned_id, is_result in mentions if mentioned_id == tool_use_id), False)
+def _awaits_server_tool_result(
+    tool_use_id: object, unanswered_in_earlier_messages: Container[object], pending_blocks: Sequence[object]
+) -> bool:
+    mentions: Final = filter(None, map(_server_tool_mention, reversed(pending_blocks)))
+    return next(
+        (not is_result for mentioned_id, is_result in mentions if mentioned_id == tool_use_id),
+        tool_use_id in unanswered_in_earlier_messages,
+    )
 
 
 def _carried_server_tool_results(
     tool_results: object,
     tool_calls: Sequence[ChatCompletionAssistantToolCall] | None,
-    earlier_messages: Sequence[AllAnthropicPassThroughMessageValues],
+    unanswered_in_earlier_messages: Container[object],
     pending_blocks: Sequence[object],
     own_blocks: Iterable[object],
 ) -> tuple[AnthropicMessagesAssistantMessageValues, ...]:
@@ -2719,7 +2728,7 @@ def _carried_server_tool_results(
         _as_assistant_block(result)
         for result in results
         if (tool_use_id := result.get("tool_use_id")) not in answered_in_own_blocks
-        and _awaits_server_tool_result(tool_use_id, _newest_first_assistant_blocks(earlier_messages, pending_blocks))
+        and _awaits_server_tool_result(tool_use_id, unanswered_in_earlier_messages, pending_blocks)
     )
 
 
@@ -4168,7 +4177,7 @@ def anthropic_messages_pt(
                 _carried_server_tool_results(
                     _provider_specific_fields.get("tool_results"),
                     assistant_tool_calls,
-                    new_messages,
+                    unanswered_server_tool_use_ids,
                     assistant_content,
                     parts_of(assistant_content_block.get("content")),
                 )
@@ -4266,7 +4275,7 @@ def anthropic_messages_pt(
                 if text_element is not None:
                     assistant_content.append(text_element)
 
-                for item in (*pending_server_tool_uses, *regular_tool_uses):
+                for item in _unrun_server_tool_uses_around_tool_uses(pending_server_tool_uses, regular_tool_uses):
                     item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
                     if item_id and item_id in unique_tool_ids:
                         continue
