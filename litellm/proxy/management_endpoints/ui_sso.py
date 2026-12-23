@@ -1257,7 +1257,7 @@ async def _iap_dashboard_login(request: Request, return_to: str | None) -> Redir
         login_method="iap",
         premium_user=premium_user,
         auth_header_name=auth_header,
-        disabled_non_admin_personal_key_creation=get_disabled_non_admin_personal_key_creation(),
+        disabled_non_admin_personal_key_creation=get_disabled_non_admin_personal_key_creation(user_role=role),
         server_root_path=get_server_root_path(),
         password_reset_required=False,
     )
@@ -2175,13 +2175,20 @@ async def add_missing_team_member(
         await add_team_member(team_id, user_info)
 
 
-def get_disabled_non_admin_personal_key_creation():
+def get_disabled_non_admin_personal_key_creation(
+    user_role: str | None = None,
+) -> bool:
     key_generation_settings: Final = litellm.key_generation_settings
     if key_generation_settings is None:
         return False
-    personal_key_generation: Final = key_generation_settings.get("personal_key_generation") or {}
-    allowed_user_roles: Final = personal_key_generation.get("allowed_user_roles") or []
-    return bool("proxy_admin" in allowed_user_roles)
+    personal_key_generation: Final = key_generation_settings.get("personal_key_generation")
+    if personal_key_generation is None or "allowed_user_roles" not in personal_key_generation:
+        return False
+    allowed_user_roles: Final = personal_key_generation["allowed_user_roles"]
+    if not allowed_user_roles and allowed_user_roles != []:
+        return False
+    role_value: Final = user_role.value if isinstance(user_role, LitellmUserRoles) else user_role
+    return role_value not in allowed_user_roles
 
 
 async def get_existing_user_info_from_db(
@@ -4611,7 +4618,10 @@ class SSOAuthenticationHandler:
             await retain_sso_identity_assertion_for_ema(user_id=user_id, assertion=retained_assertion)
             await warn_if_id_jag_assertion_uncaptured(sso_assertion)
 
-        disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+        effective_user_role: Final = user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value
+        disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(
+            user_role=effective_user_role
+        )
         litellm_dashboard_ui = get_custom_url(request_base_url=str(request.base_url), route="ui/")
 
         if get_secret_bool("EXPERIMENTAL_UI_LOGIN"):
@@ -4635,7 +4645,7 @@ class SSOAuthenticationHandler:
             user_id=cast(str, user_id),
             key=key,
             user_email=user_email,
-            user_role=user_role or LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+            user_role=effective_user_role,
             login_method="sso",
             premium_user=premium_user,
             auth_header_name=general_settings.get("litellm_key_header_name", "Authorization"),

@@ -12182,3 +12182,150 @@ async def test_microsoft_sso_readiness_login_and_callback_read_secret_from_secre
             assert fallback_readiness.status_code == 200, fallback_readiness.text
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    ("key_generation_settings", "user_role", "expected"),
+    [
+        pytest.param(None, LitellmUserRoles.PROXY_ADMIN.value, False, id="settings_none"),
+        pytest.param({}, LitellmUserRoles.INTERNAL_USER.value, False, id="settings_empty"),
+        pytest.param(
+            {"personal_key_generation": {}},
+            LitellmUserRoles.INTERNAL_USER.value,
+            False,
+            id="allowed_user_roles_omitted",
+        ),
+        pytest.param(
+            {"personal_key_generation": {"allowed_user_roles": None}},
+            LitellmUserRoles.INTERNAL_USER.value,
+            False,
+            id="allowed_user_roles_none",
+        ),
+        pytest.param(
+            {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
+            LitellmUserRoles.PROXY_ADMIN.value,
+            False,
+            id="proxy_admin_str_allowed",
+        ),
+        pytest.param(
+            {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
+            LitellmUserRoles.PROXY_ADMIN,
+            False,
+            id="proxy_admin_enum_allowed",
+        ),
+        pytest.param(
+            {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
+            LitellmUserRoles.INTERNAL_USER.value,
+            True,
+            id="internal_user_disallowed",
+        ),
+        pytest.param(
+            {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
+            LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+            True,
+            id="viewer_disallowed",
+        ),
+        pytest.param(
+            {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
+            None,
+            True,
+            id="missing_role_disallowed",
+        ),
+        pytest.param(
+            {"personal_key_generation": {"allowed_user_roles": ["proxy_admin", "internal_user"]}},
+            LitellmUserRoles.INTERNAL_USER.value,
+            False,
+            id="multi_role_internal_user_allowed",
+        ),
+        pytest.param(
+            {"personal_key_generation": {"allowed_user_roles": ["proxy_admin", "internal_user"]}},
+            LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
+            True,
+            id="multi_role_viewer_disallowed",
+        ),
+        pytest.param(
+            {"personal_key_generation": {"allowed_user_roles": []}},
+            LitellmUserRoles.PROXY_ADMIN.value,
+            True,
+            id="explicit_empty_roles_disallows_all",
+        ),
+    ],
+)
+def test_get_disabled_non_admin_personal_key_creation_respects_user_role(
+    monkeypatch: pytest.MonkeyPatch,
+    key_generation_settings: dict[str, object] | None,
+    user_role: str | None,
+    expected: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import (
+        get_disabled_non_admin_personal_key_creation,
+    )
+
+    monkeypatch.setattr(litellm, "key_generation_settings", key_generation_settings, raising=False)
+    assert get_disabled_non_admin_personal_key_creation(user_role=user_role) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_role", "expected_disabled"),
+    [
+        pytest.param(LitellmUserRoles.PROXY_ADMIN, False, id="proxy_admin"),
+        pytest.param(LitellmUserRoles.INTERNAL_USER, True, id="internal_user"),
+    ],
+)
+async def test_iap_dashboard_login_sets_personal_key_flag_by_user_role(
+    monkeypatch: pytest.MonkeyPatch,
+    user_role: LitellmUserRoles,
+    expected_disabled: bool,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.management_endpoints import ui_sso
+
+    signing_secret: Final = "test-iap-master-key-0123456789ab"
+    identity: Final = UserAPIKeyAuth(
+        user_id="iap-user-1",
+        user_email="user@example.com",
+        user_role=user_role,
+        jwt_claims={"sub": "iap-user-1"},
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/sso/key/generate",
+            "headers": [(b"host", b"localhost:4000")],
+            "server": ("localhost", 4000),
+            "client": ("127.0.0.1", 4000),
+        }
+    )
+
+    monkeypatch.setattr(
+        litellm,
+        "key_generation_settings",
+        {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
+        raising=False,
+    )
+    monkeypatch.setattr(proxy_server, "master_key", signing_secret)
+    monkeypatch.setattr(proxy_server, "premium_user", False)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    monkeypatch.setattr(proxy_server, "sso_flow_cache", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {"litellm_key_header_name": "x-iap-assertion"},
+    )
+    monkeypatch.setattr(ui_sso, "user_api_key_auth_builder", AsyncMock(return_value=identity))
+    monkeypatch.setattr(ui_sso, "_check_dashboard_email_domain", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ui_sso.RouteChecks, "should_call_route", lambda *_args, **_kwargs: None)
+
+    response: Final = await ui_sso._iap_dashboard_login(request=request, return_to=None)
+
+    token_cookie: Final = next(
+        header_val.split("token=", 1)[1].split(";", 1)[0]
+        for header_name, header_val in response.headers.items()
+        if header_name.lower() == "set-cookie" and "token=" in header_val
+    )
+    claims: Final = jwt.decode(token_cookie, signing_secret, algorithms=["HS256"])
+    assert claims["user_role"] == user_role.value
+    assert claims["disabled_non_admin_personal_key_creation"] is expected_disabled

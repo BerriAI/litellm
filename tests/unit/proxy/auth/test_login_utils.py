@@ -19,6 +19,8 @@ import httpx
 import pytest
 import respx
 
+import litellm
+
 if TYPE_CHECKING:
     from litellm.proxy.auth.login_throttle import LoginThrottle
 
@@ -2567,3 +2569,47 @@ async def test_standard_login_past_the_throttle_keeps_its_answer_when_its_user_g
     result: Final = await _login_whose_user_gets_blocked_during_the_row_lookup(monkeypatch, _SCRYPT_ROW)
 
     assert result.key == "sk-ui"
+
+
+@pytest.mark.parametrize(
+    ("user_role", "expected_disabled"),
+    [
+        pytest.param(LitellmUserRoles.PROXY_ADMIN, False, id="proxy_admin_enum"),
+        pytest.param(LitellmUserRoles.PROXY_ADMIN.value, False, id="proxy_admin_str"),
+        pytest.param(LitellmUserRoles.INTERNAL_USER.value, True, id="internal_user"),
+        pytest.param(LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value, True, id="internal_user_viewer"),
+    ],
+)
+def test_create_ui_token_object_sets_personal_key_flag_by_user_role(
+    monkeypatch: pytest.MonkeyPatch,
+    user_role: str,
+    expected_disabled: bool,
+) -> None:
+    import jwt
+
+    from litellm.proxy.auth.login_utils import LoginResult, create_ui_token_object, encode_ui_session_jwt
+
+    signing_secret: Final = "test-login-master-key-0123456789"
+    monkeypatch.setattr(
+        litellm,
+        "key_generation_settings",
+        {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
+        raising=False,
+    )
+
+    login_result: Final = LoginResult(
+        user_id="user-1",
+        key="test-ui-session-key",
+        user_email="user@example.com",
+        user_role=user_role,
+        login_method="username_password",
+    )
+    token_obj: Final = create_ui_token_object(
+        login_result=login_result,
+        general_settings={},
+        premium_user=False,
+    )
+    encoded_jwt: Final = encode_ui_session_jwt(token_obj, signing_secret)
+    decoded_claims: Final = jwt.decode(encoded_jwt, signing_secret, algorithms=["HS256"])
+
+    assert decoded_claims["disabled_non_admin_personal_key_creation"] is expected_disabled

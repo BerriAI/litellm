@@ -548,7 +548,9 @@ def create_ui_token_object(
     Returns:
         ReturnedUITokenObject: Token object ready for JWT encoding
     """
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(
+        user_role=login_result.user_role
+    )
 
     return ReturnedUITokenObject(
         user_id=login_result.user_id,

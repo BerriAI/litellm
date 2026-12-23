@@ -785,3 +785,68 @@ async def test_invitation_up_to_its_expiry_time_is_not_reported_expired(
     error: Final = await _invitation_error(monkeypatch, endpoint, _as_stored(_CLOCK_NOW + expires_in, stored))
 
     assert error == "Invitation link has already been used."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["onboarding", "claim_token"])
+@pytest.mark.parametrize(
+    ("user_role", "expected_disabled"),
+    [
+        pytest.param("proxy_admin", False, id="proxy_admin"),
+        pytest.param("internal_user", True, id="internal_user"),
+        pytest.param(None, True, id="role_none"),
+    ],
+)
+async def test_onboarding_and_claim_token_set_personal_key_flag_by_user_role(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    user_role: str | None,
+    expected_disabled: bool,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    signing_secret: Final = "test-onboarding-master-key-01234"
+    invite: Final = _make_invite(is_accepted=False)
+    user: Final = _make_user()
+    user.user_role = user_role
+    user.password_reset_required = False
+    prisma: Final = _make_prisma(invite, user)
+
+    monkeypatch.setattr(
+        litellm,
+        "key_generation_settings",
+        {"personal_key_generation": {"allowed_user_roles": ["proxy_admin"]}},
+        raising=False,
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+    monkeypatch.setattr(proxy_server, "master_key", signing_secret)
+    monkeypatch.setattr(proxy_server, "general_settings", _POLICY_NO_BREACH_CHECK)
+    monkeypatch.setattr(proxy_server, "premium_user", False)
+    monkeypatch.setattr(proxy_server, "get_custom_url", lambda *_args, **_kwargs: "http://localhost:4000/")
+    monkeypatch.setattr(proxy_server, "get_server_root_path", lambda: "")
+    monkeypatch.setattr(
+        proxy_server,
+        "generate_key_helper_fn",
+        AsyncMock(return_value={"token": "test-session-token", "user_id": "user-123"}),
+    )
+
+    onboarding_request: Final = MagicMock()
+    onboarding_request.base_url = "http://localhost:4000/"
+    claim_request: Final = _make_claim_request(
+        _make_onboarding_token(master_key=signing_secret),
+    )
+    result: Final = (
+        await proxy_server.onboarding(invite_link="invite-abc", request=onboarding_request)
+        if endpoint == "onboarding"
+        else await proxy_server.claim_onboarding_link(
+            data=InvitationClaim(
+                invitation_link="invite-abc",
+                user_id="user-123",
+                password="NewP@ssw0rd123",
+            ),
+            request=claim_request,
+        )
+    )
+
+    claims: Final = jwt.decode(result["token"], signing_secret, algorithms=["HS256"])
+    assert claims["disabled_non_admin_personal_key_creation"] is expected_disabled
