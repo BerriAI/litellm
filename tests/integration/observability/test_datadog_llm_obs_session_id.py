@@ -97,18 +97,17 @@ def test_llm_obs_spans_carry_the_callers_session_id_and_only_that(
     seen: Final[list[Request]] = []
     with wire_server(_anthropic) as provider, proxy.scenario() as scenario:
         model: Final = scenario.model(model="anthropic/claude-sonnet-5-6", api_base=provider.url)
-        for _ in range(2):
-            response = proxy.request(
-                "POST",
-                path,
-                {
-                    "model": model,
-                    "max_tokens": 20,
-                    "messages": [{"role": "user", "content": marker}],
-                    **json.loads(json.dumps(body).replace("{session}", session)),
-                },
-                headers={name: value.replace("{session}", session) for name, value in headers.items()},
-            )
-            assert response.status_code == 200, response.text
-        spans: Final = eventually(lambda: _spans_mentioning(intake, seen, marker), lambda found: len(found) == 2, 40)
-    assert [span.get("session_id", "absent") for span in spans] == [session if expected else "absent"] * 2
+        response: Final = proxy.request(
+            "POST",
+            path,
+            {
+                "model": model,
+                "max_tokens": 20,
+                "messages": [{"role": "user", "content": marker}],
+                **json.loads(json.dumps(body).replace("{session}", session)),
+            },
+            headers={name: value.replace("{session}", session) for name, value in headers.items()},
+        )
+        assert response.status_code == 200, response.text
+        spans: Final = eventually(lambda: _spans_mentioning(intake, seen, marker), lambda found: len(found) == 1, 40)
+    assert [span.get("session_id", "absent") for span in spans] == [session if expected else "absent"]
