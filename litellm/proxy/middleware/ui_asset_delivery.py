@@ -70,7 +70,8 @@ class _GzipAssetResponder:
         self.start = message
 
     async def _finish(self) -> None:
-        assert self.start is not None
+        if self.start is None:
+            return
         headers: Final = MutableHeaders(scope=self.start)
         etag: Final = headers.get("etag")
         cached: Final = self.cache.get(etag) if etag else None
