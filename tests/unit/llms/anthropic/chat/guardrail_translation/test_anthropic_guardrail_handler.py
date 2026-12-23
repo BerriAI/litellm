@@ -4727,13 +4727,33 @@ def _mcp_connector_response(mcp_result_content: object) -> dict[str, object]:
     }
 
 
+def _redacting_ticket_lookup(tool_call: object) -> object:
+    fields: Final = (
+        tool_call.model_dump()
+        if isinstance(tool_call, ChatCompletionMessageToolCall)
+        else cast(dict[str, Any], tool_call)
+    )
+    return _with_arguments(fields, '{"id": "[REDACTED]"}') if fields["function"]["name"] == "get_ticket" else tool_call
+
+
 def _redacting_ticket_lookups(tool_calls: Sequence[object]) -> list[object]:
-    return [
-        _with_arguments(tool_call, '{"id": "[REDACTED]"}')
-        if isinstance(tool_call, dict) and tool_call["function"]["name"] == "get_ticket"
-        else tool_call
-        for tool_call in tool_calls
-    ]
+    return list(map(_redacting_ticket_lookup, tool_calls))
+
+
+class _CallRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="call-recorder")
+        self.calls: Final[list[GenericGuardrailAPIInputs]] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.calls.append(deepcopy(inputs))
+        return inputs
 
 
 def _mcp_connector_stream(mcp_result_content: object) -> list[bytes]:
@@ -4849,6 +4869,24 @@ class TestOutputMcpConnectorBlocks:
         )
 
         assert _streamed_content_block(chunks, "mcp_tool_use")["input"] == {"id": "[REDACTED]"}
+
+    @pytest.mark.asyncio
+    async def test_ended_mcp_stream_reaches_the_guardrail_in_one_call(self) -> None:
+        guardrail: Final = _CallRecordingGuardrail()
+
+        await AnthropicMessagesHandler().process_output_streaming_response(
+            responses_so_far=_mcp_connector_stream("owner is POISON"),
+            guardrail_to_apply=guardrail,
+            litellm_logging_obj=MagicMock(),
+        )
+
+        (call,) = guardrail.calls
+        assert "owner is POISON" in call.get("texts", [])
+        assert any("Done with POISON" in text for text in call.get("texts", []))
+        assert sorted(tool_call["function"]["name"] for tool_call in call.get("tool_calls", [])) == [
+            "get_ticket",
+            "run_shell",
+        ]
 
     def test_ended_stream_scan_key_changes_with_the_mcp_tool_result(self) -> None:
         handler: Final = AnthropicMessagesHandler()
