@@ -182,13 +182,28 @@ describe("switching between Spend Insights and old mode", () => {
     expect(insightsHeading()).not.toBeInTheDocument();
   });
 
-  it("gives the sidebar the saved mode again after leaving a trace link and coming back", async () => {
-    const sidebar = renderWithProviders(<SidebarMode />);
-    const linked = renderLens("?trace=trace-1");
-    expect(await oldLens()).toBeVisible();
-    linked.unmount();
-    window.history.replaceState(null, "", "/ui/lens/");
-    sidebar.rerender(<SidebarMode />);
+  it("gives the sidebar the saved mode again after a trace link is closed and Lens is left", async () => {
+    window.history.replaceState(null, "", "/ui/lens/?trace=trace-1");
+    const visit = (inLens: boolean) => (
+      <AuthProvider>
+        {inLens && <LensPage />}
+        <SidebarMode />
+      </AuthProvider>
+    );
+    const view = renderWithProviders(visit(true), { searchParams: "?trace=trace-1" });
+    const frame = await oldLens();
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: (frame as HTMLIFrameElement).contentWindow,
+          origin: window.location.origin,
+          data: { channel: "litellm-lens:v1", type: "location", search: "" },
+        }),
+      );
+    });
+    await waitFor(() => expect(screen.getByLabelText("Sidebar mode")).toHaveTextContent("traces"));
+    expect(screen.getByTitle("Lens")).toBeVisible();
+    view.rerender(visit(false));
     await waitFor(() => expect(screen.getByLabelText("Sidebar mode")).toHaveTextContent("insights"));
   });
 
