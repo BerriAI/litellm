@@ -1368,9 +1368,18 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         thinking_blocks: Final = (ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ()) if chunks else ()
         return encode_thinking_blocks(
-            [{key: value for key, value in block.items() if key != "text_offset"} for block in thinking_blocks],
+            [
+                {
+                    **{key: value for key, value in block.items() if key != "text_offset"},
+                    **({"text_offset": 0} if self._follows_a_closed_message(block) else {}),
+                }
+                for block in thinking_blocks
+            ],
             self._late_hosted_tool_results(),
         )
+
+    def _follows_a_closed_message(self, block: Mapping[str, object]) -> bool:
+        return any(0 < cut <= _int_or_zero(block.get("text_offset")) for cut in self._closed_message_text_lengths)
 
     def _late_hosted_tool_results(self) -> tuple[Mapping[str, object], ...]:
         return hosted_tool_results_of(self._accumulated_provider_specific_fields, self._late_web_search_call_ids)
