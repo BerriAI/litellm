@@ -23,6 +23,7 @@ sys.modules["newrelic.agent"] = _mock_newrelic_agent
 import litellm
 import litellm.integrations.newrelic.newrelic as nr_module
 from litellm.integrations.newrelic.newrelic import NewRelicLogger
+from litellm.types.utils import ModelResponse
 
 
 def _rendered_log_message(call):
@@ -735,6 +736,20 @@ class TestExplicitNoneValues:
         # No request messages, but response message should still be extracted
         assert any(m.get("is_response") for m in messages)
 
+    def test_a_logged_message_that_is_not_a_mapping_is_skipped_and_the_rest_keep_their_order(self):
+        logged: Final = make_slo(
+            messages=["redacted", {"role": "system", "content": "be brief"}, None, {"role": "user", "content": "Hi"}]
+        )
+
+        messages: Final = self.logger._extract_all_messages(
+            make_kwargs(), make_response(), response_model="gpt-4", vendor="openai", standard_logging_object=logged
+        )
+
+        assert [(m["role"], m["sequence"], m.get("content")) for m in messages if not m.get("is_response")] == [
+            ("system", 0, "be brief"),
+            ("user", 1, "Hi"),
+        ]
+
     def test_extract_messages_choices_none(self):
         kwargs = make_kwargs(messages=[{"role": "user", "content": "Hi"}])
         response = make_response()
@@ -1392,3 +1407,44 @@ class TestStandardLoggingPayloadPreference:
 
         response = next(m for m in messages if m.get("is_response"))
         assert response["timestamp"] == int(2_000_001.5 * 1000.0)  # SLO endTime
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    (
+        (ModelResponse(id="chatcmpl-1", choices=[{"finish_reason": "length", "message": {"content": "hi"}}]), "length"),
+        ({"choices": [{"finish_reason": "stop"}]}, "stop"),
+        ({"choices": [{"finish_reason": None}]}, "unknown"),
+        ({}, "unknown"),
+    ),
+)
+def test_newrelic_finish_reason_reads_models_and_dicts_alike(response: object, expected: str) -> None:
+    assert NewRelicLogger.__new__(NewRelicLogger)._get_finish_reason(response) == expected
+
+
+def test_newrelic_completion_id_prefers_the_response_id() -> None:
+    logger: Final = NewRelicLogger.__new__(NewRelicLogger)
+    assert logger._extract_completion_id({"litellm_call_id": "call"}, ModelResponse(id="chatcmpl-1")) == "chatcmpl-1"
+    assert logger._extract_completion_id({"litellm_call_id": "call"}, {"id": None}) == "call"
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+
+
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+def test_request_messages_read_from_kwargs_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip_files: bool, logged_content: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    kwargs: Final = make_kwargs(messages=[{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}])
+
+    messages: Final = make_logger()._extract_all_messages(
+        kwargs, make_response(), response_model="gpt-4", vendor="openai"
+    )
+
+    request_contents: Final = [message["content"] for message in messages if not message.get("is_response")]
+    assert request_contents == [json.dumps(logged_content)]

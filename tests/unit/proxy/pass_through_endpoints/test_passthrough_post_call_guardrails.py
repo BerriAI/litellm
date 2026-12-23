@@ -17,7 +17,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     ModifyResponseException,
 )
-from litellm.proxy._types import ProxyException
+from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 
 _PT_MOD = "litellm.proxy.pass_through_endpoints.pass_through_endpoints"
 _COLLECT = "litellm.proxy.pass_through_endpoints.passthrough_guardrails.PassthroughGuardrailHandler.collect_guardrails"
@@ -35,7 +35,7 @@ _GEMINI_RESPONSE = {
 
 
 def _make_user_api_key_dict(**overrides):
-    d = MagicMock()
+    d = UserAPIKeyAuth()
     d.api_key = "sk-test"
     d.user_id = "user-1"
     d.team_id = "team-1"
@@ -78,6 +78,7 @@ def _common_patches(mock_proxy_logging, mock_response):
 
     mock_pt_logging = MagicMock()
     mock_pt_logging.pass_through_async_success_handler = AsyncMock()
+    mock_pt_logging.settle_background_response_before_delete = AsyncMock()
 
     patches = [
         patch(
@@ -97,6 +98,87 @@ def _common_patches(mock_proxy_logging, mock_response):
     for p in patches:
         stack.enter_context(p)
     return stack
+
+
+_TEAM_FIELDS = {
+    "metadata": lambda team: {"metadata": {"user_api_key_team_id": team}},
+    "litellm_metadata": lambda team: {"litellm_metadata": {"user_api_key_team_id": team}},
+    "litellm_params": lambda team: {"litellm_params": {"metadata": {"user_api_key_team_id": team}}},
+}
+
+
+@pytest.mark.asyncio
+class TestPassthroughPreCallTeamGuardrail:
+    @pytest.mark.parametrize(
+        ("key_team", "body_team", "body_field", "runs"),
+        [
+            ("team-a", None, None, True),
+            ("team-b", None, None, False),
+            (None, None, None, False),
+            ("team-b", "team-a", "metadata", False),
+            ("team-b", "team-a", "litellm_metadata", False),
+            ("team-b", "team-a", "litellm_params", False),
+            (None, "team-a", "metadata", False),
+            ("team-a", "team-b", "metadata", True),
+            ("team-a", "team-b", "litellm_metadata", True),
+            ("team-a", "team-b", "litellm_params", True),
+        ],
+        ids=[
+            "own-team",
+            "other-team",
+            "key-without-team",
+            "other-team-body-names-own",
+            "other-team-body-names-own-litellm-metadata",
+            "other-team-body-names-own-litellm-params",
+            "key-without-team-body-names-own",
+            "own-team-body-names-other",
+            "own-team-body-names-other-litellm-metadata",
+            "own-team-body-names-other-litellm-params",
+        ],
+    )
+    @patch(_COLLECT, return_value=[])
+    async def test_pre_call_team_guardrail_follows_the_key_team(
+        self, mock_collect, key_team, body_team, body_field, runs
+    ):
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        guardrail = CustomGuardrail(
+            guardrail_name="team-guard", event_hook=GuardrailEventHooks.pre_call, default_on=True
+        )
+        guardrail.team_id = "team-a"
+        decisions = []
+
+        def _pre_call(*, user_api_key_dict, data, call_type, endpoint_type=None):
+            decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.pre_call))
+            return data
+
+        mock_proxy_logging = MagicMock()
+        mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=_pre_call)
+        mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+        client_body = {"contents": "CHECKED_BODY"}
+        if body_field is not None:
+            client_body |= _TEAM_FIELDS[body_field](body_team)
+
+        with _common_patches(mock_proxy_logging, _make_httpx_response(_GEMINI_RESPONSE)):
+            with patch(f"{_PT_MOD}.read_request_body", new_callable=AsyncMock, return_value=client_body):
+                with patch(
+                    f"{_PT_MOD}.HttpPassThroughEndpointHelpers.non_streaming_http_request_handler",
+                    new_callable=AsyncMock,
+                    return_value=_make_httpx_response(_GEMINI_RESPONSE),
+                ) as upstream:
+                    await pass_through_request(
+                        request=_make_mock_request(),
+                        target="https://example.com/v1/generateContent",
+                        custom_headers={"Content-Type": "application/json"},
+                        user_api_key_dict=_make_user_api_key_dict(team_id=key_team),
+                        stream=False,
+                    )
+
+        assert decisions == [runs]
+        forwarded_before_this_change = {
+            k: v for k, v in client_body.items() if k not in ("metadata", "litellm_metadata")
+        }
+        assert upstream.await_args.kwargs["_parsed_body"] == forwarded_before_this_change
 
 
 @pytest.mark.asyncio
@@ -129,6 +211,43 @@ class TestPassthroughPostCallGuardrails:
         mock_proxy_logging.post_call_success_hook.assert_awaited_once()
         call_kwargs = mock_proxy_logging.post_call_success_hook.call_args
         assert call_kwargs.kwargs["response"] == _GEMINI_RESPONSE
+
+    @pytest.mark.parametrize(
+        ("key_team", "body_team", "runs"),
+        [("team-a", None, True), ("team-b", None, False), (None, "team-a", False), ("team-b", "team-a", False)],
+        ids=["own-team", "other-team", "key-without-team-body-names-it", "other-team-body-names-it"],
+    )
+    @patch(_COLLECT, return_value=["team-guard"])
+    async def test_post_call_team_guardrail_sees_the_key_team(self, mock_collect, key_team, body_team, runs):
+        from litellm.types.guardrails import GuardrailEventHooks
+
+        guardrail = CustomGuardrail(
+            guardrail_name="team-guard", event_hook=GuardrailEventHooks.post_call, default_on=False
+        )
+        guardrail.team_id = "team-a"
+        decisions = []
+
+        def _post_call(*, data, user_api_key_dict, response):
+            decisions.append(guardrail.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call))
+            return response
+
+        mock_proxy_logging = MagicMock()
+        mock_proxy_logging.pre_call_hook = AsyncMock(
+            return_value=_TEAM_FIELDS["litellm_params"](body_team) if body_team is not None else {}
+        )
+        mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=_post_call)
+        mock_proxy_logging.post_call_response_headers_hook = AsyncMock(return_value={})
+
+        with _common_patches(mock_proxy_logging, _make_httpx_response(_GEMINI_RESPONSE)):
+            await pass_through_request(
+                request=_make_mock_request(),
+                target="https://example.com/v1/generateContent",
+                custom_headers={"Content-Type": "application/json"},
+                user_api_key_dict=_make_user_api_key_dict(team_id=key_team),
+                stream=False,
+            )
+
+        assert decisions == [runs]
 
     @patch(_COLLECT, return_value=[])
     async def test_post_call_success_hook_skipped_when_no_guardrails(

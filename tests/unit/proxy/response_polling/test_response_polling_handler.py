@@ -16,18 +16,109 @@ following the OpenAI Response API format.
 
 import asyncio
 import json
-from collections.abc import Mapping
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Any, Dict, Final, Optional
+from typing import Dict, Final, NoReturn, Optional
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
+from redis.exceptions import NoPermissionError, ResponseError
 
+from litellm._logging import verbose_proxy_logger
+from litellm.caching.base_cache import BaseCache
+from litellm.exceptions import MalformedRequestFieldError, RateLimitError
 from litellm.proxy.response_polling.polling_handler import ResponsePollingHandler
+from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
+from litellm.responses.litellm_completion_transformation.transformation import (
+    _redacted_history_error,
+    previous_response_not_found,
+)
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+
+
+class _RedisStandIn(BaseCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stored: Dict[str, str] = {}
+        self.ttls: Dict[str, Optional[int]] = {}
+
+    @classmethod
+    def holding(cls, state: Mapping[str, object], polling_id: str = "litellm_poll_test") -> "_RedisStandIn":
+        cache: Final = cls()
+        cache.stored[ResponsePollingHandler.get_cache_key(polling_id)] = json.dumps(json.dumps(state))
+        return cache
+
+    async def async_get_cache(self, key: str) -> object:
+        raw: Final = self.stored.get(key)
+        return None if raw is None else json.loads(raw)
+
+    async def async_set_cache(self, key: str, value: object, ttl: Optional[int] = None) -> None:
+        self.stored[key] = json.dumps(value)
+        self.ttls[key] = ttl
+
+    async def async_delete_cache(self, key: str) -> None:
+        self.stored.pop(key, None)
+
+    async def async_set_cache_pipeline(self, cache_list: Sequence[tuple[str, object]], **kwargs: object) -> NoReturn:
+        raise NotImplementedError
+
+    async def async_getrange(self, key: str, start: int, end: int) -> str:
+        return self.stored.get(key, "")[start : end + 1]
+
+    async def async_set_existing_returning_previous(self, key: str, value: str, ttl: Optional[int]) -> Optional[str]:
+        previous: Final = self.stored.get(key)
+        if previous is not None:
+            self.stored[key] = value
+            self.ttls[key] = ttl
+        return previous
+
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[int]]:
+        async def write_unless_cancelled(keys: Sequence[str], args: Sequence[object]) -> int:
+            if keys[0] not in self.stored or self.stored[keys[0]].startswith(args[2]):
+                return 0
+            self.stored[keys[0]] = args[0]
+            self.ttls[keys[0]] = int(args[1])
+            return 1
+
+        return write_unless_cancelled
+
+
+class _ScriptRefusingRedisStandIn(_RedisStandIn):
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[int]]:
+        async def refused(keys: Sequence[str], args: Sequence[object]) -> NoReturn:
+            raise NoPermissionError("this user has no permissions to run the 'evalsha' command")
+
+        return refused
+
+
+class _CancelledRightAfterTheStatusCheckRedisStandIn(_ScriptRefusingRedisStandIn):
+    async def async_getrange(self, key: str, start: int, end: int) -> str:
+        prefix: Final = await super().async_getrange(key, start, end)
+        self.stored[key] = json.dumps(json.dumps(_CANCELLED_ELSEWHERE))
+        return prefix
+
+
+_CANCELLED_ELSEWHERE: Final = {"status": "cancelled", "id": "litellm_poll_test", "object": "response", "output": []}
+
+
+class _PipelineRefusingRedisStandIn(_ScriptRefusingRedisStandIn):
+    async def async_set_existing_returning_previous(self, key: str, value: str, ttl: Optional[int]) -> NoReturn:
+        raise NoPermissionError(f"Command # 1 (GETSET {key} {value}) of pipeline caused error: NOPERM")
+
+
+class _UnreachableRedisStandIn(_RedisStandIn):
+    async def async_getrange(self, key: str, start: int, end: int) -> NoReturn:
+        raise ConnectionError("redis is unreachable")
+
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[int]]:
+        async def write_fails(keys: Sequence[str], args: Sequence[object]) -> NoReturn:
+            raise ConnectionError("redis is unreachable")
+
+        return write_fails
 
 
 class TestResponsePollingHandler:
@@ -154,8 +245,7 @@ class TestResponsePollingHandler:
     @pytest.mark.asyncio
     async def test_update_state_changes_status_to_in_progress(self):
         """Test that update_state can change status to in_progress"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -172,18 +262,14 @@ class TestResponsePollingHandler:
             status="in_progress",
         )
 
-        # Verify the update was saved
-        mock_redis.async_set_cache.assert_called_once()
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
 
         assert stored["status"] == "in_progress"
 
     @pytest.mark.asyncio
     async def test_update_state_replaces_full_output_list(self):
         """Test that update_state replaces the full output list"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -213,8 +299,7 @@ class TestResponsePollingHandler:
             output=new_output,
         )
 
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
 
         assert len(stored["output"]) == 2
         assert stored["output"][0]["id"] == "item_1"
@@ -223,8 +308,7 @@ class TestResponsePollingHandler:
     @pytest.mark.asyncio
     async def test_update_state_with_usage(self):
         """Test that update_state correctly stores usage data"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -244,8 +328,7 @@ class TestResponsePollingHandler:
             usage=usage_data,
         )
 
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
 
         assert stored["status"] == "completed"
         assert stored["usage"] == usage_data
@@ -253,8 +336,7 @@ class TestResponsePollingHandler:
     @pytest.mark.asyncio
     async def test_update_state_with_reasoning_tools_tool_choice(self):
         """Test that update_state stores reasoning, tools, and tool_choice from response.completed"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -280,8 +362,7 @@ class TestResponsePollingHandler:
             tools=tools_data,
         )
 
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
 
         assert stored["reasoning"] == reasoning_data
         assert stored["tool_choice"] == tool_choice_data
@@ -290,8 +371,7 @@ class TestResponsePollingHandler:
     @pytest.mark.asyncio
     async def test_update_state_with_all_responses_api_fields(self):
         """Test that update_state stores all ResponsesAPIResponse fields from response.completed"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -325,8 +405,7 @@ class TestResponsePollingHandler:
             incomplete_details={"reason": "max_output_tokens"},
         )
 
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
 
         # Verify all fields are stored correctly
         assert stored["status"] == "completed"
@@ -354,8 +433,7 @@ class TestResponsePollingHandler:
     @pytest.mark.asyncio
     async def test_update_state_preserves_existing_fields(self):
         """Test that update_state preserves fields not being updated"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -375,8 +453,7 @@ class TestResponsePollingHandler:
             status="completed",
         )
 
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
 
         # Verify existing fields are preserved
         assert stored["status"] == "completed"
@@ -387,8 +464,7 @@ class TestResponsePollingHandler:
     @pytest.mark.asyncio
     async def test_update_state_with_error_sets_failed_status(self):
         """Test that providing an error automatically sets status to failed"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -411,8 +487,7 @@ class TestResponsePollingHandler:
             error=error_data,
         )
 
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
 
         assert stored["status"] == "failed"
         assert stored["error"] == error_data
@@ -420,8 +495,7 @@ class TestResponsePollingHandler:
     @pytest.mark.asyncio
     async def test_update_state_with_incomplete_details(self):
         """Test that update_state stores incomplete_details"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -441,8 +515,7 @@ class TestResponsePollingHandler:
             incomplete_details=incomplete_details,
         )
 
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
 
         assert stored["status"] == "incomplete"
         assert stored["incomplete_details"] == incomplete_details
@@ -461,8 +534,7 @@ class TestResponsePollingHandler:
     @pytest.mark.asyncio
     async def test_update_state_handles_missing_cached_state(self):
         """Test that update_state handles case when cached state doesn't exist"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = None  # Cache miss
+        mock_redis = _RedisStandIn()
 
         handler = ResponsePollingHandler(redis_cache=mock_redis)
 
@@ -472,8 +544,7 @@ class TestResponsePollingHandler:
             status="in_progress",
         )
 
-        # Should not try to set cache if nothing was found
-        mock_redis.async_set_cache.assert_not_called()
+        assert mock_redis.stored == {}
 
     # ==================== Get State Tests ====================
 
@@ -518,13 +589,18 @@ class TestResponsePollingHandler:
 
         assert result is None
 
+    @pytest.mark.asyncio
+    async def test_a_response_never_reads_as_stopped_without_redis(self) -> None:
+        handler: Final = ResponsePollingHandler(redis_cache=None)
+
+        assert await handler.is_cancelled_or_gone("litellm_poll_test") is False
+
     # ==================== Cancel Polling Tests ====================
 
     @pytest.mark.asyncio
     async def test_cancel_polling_updates_status_to_cancelled(self):
         """Test that cancel_polling sets status to cancelled"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -540,9 +616,173 @@ class TestResponsePollingHandler:
 
         assert result is True
 
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
         assert stored["status"] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_an_update_after_a_cancel_leaves_the_response_cancelled(self) -> None:
+        mock_redis: Final = _RedisStandIn.holding(
+            {
+                "id": "litellm_poll_test",
+                "object": "response",
+                "status": "in_progress",
+                "output": [],
+                "created_at": 1234567890,
+            }
+        )
+        handler: Final = ResponsePollingHandler(redis_cache=mock_redis)
+
+        await handler.cancel_polling("litellm_poll_test")
+        await handler.update_state(
+            polling_id="litellm_poll_test",
+            status="completed",
+            output=[{"id": "item_1", "type": "message"}],
+        )
+
+        assert await handler.get_state("litellm_poll_test") == {
+            "id": "litellm_poll_test",
+            "object": "response",
+            "status": "cancelled",
+            "output": [],
+            "created_at": 1234567890,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stop", "expected"),
+        [
+            (None, False),
+            ("cancel", True),
+            ("delete", True),
+        ],
+    )
+    async def test_a_cancelled_or_deleted_response_reads_as_stopped(self, stop: str | None, expected: bool) -> None:
+        handler: Final = ResponsePollingHandler(
+            redis_cache=_RedisStandIn.holding(
+                {"id": "litellm_poll_test", "object": "response", "output": [], "status": "in_progress"}
+            )
+        )
+        await handler.update_state(polling_id="litellm_poll_test", output=[{"id": "item_1"}])
+
+        if stop == "cancel":
+            await handler.cancel_polling("litellm_poll_test")
+        if stop == "delete":
+            await handler.delete_polling("litellm_poll_test")
+
+        assert await handler.is_cancelled_or_gone("litellm_poll_test") is expected
+        assert await handler.is_cancelled_or_gone("litellm_poll_never_created") is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("redis_type", (_RedisStandIn, _ScriptRefusingRedisStandIn))
+    async def test_a_cancel_sticks_whether_or_not_redis_runs_scripts(self, redis_type: type[_RedisStandIn]) -> None:
+        redis_cache: Final = redis_type.holding(
+            {"id": "litellm_poll_test", "object": "response", "status": "in_progress", "output": []}
+        )
+        handler: Final = ResponsePollingHandler(redis_cache=redis_cache, ttl=120)
+
+        await handler.update_state(polling_id="litellm_poll_test", output=[{"id": "item_1"}])
+        await handler.cancel_polling("litellm_poll_test")
+        await handler.update_state(polling_id="litellm_poll_test", status="completed", output=[{"id": "item_2"}])
+
+        assert await handler.get_state("litellm_poll_test") == {
+            "id": "litellm_poll_test",
+            "object": "response",
+            "status": "cancelled",
+            "output": [{"id": "item_1"}],
+        }
+        assert await handler.is_cancelled_or_gone("litellm_poll_test") is True
+        assert redis_cache.ttls == {ResponsePollingHandler.get_cache_key("litellm_poll_test"): 120}
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_landing_between_the_status_check_and_the_write_stays_cancelled_without_scripts(
+        self,
+    ) -> None:
+        handler: Final = ResponsePollingHandler(
+            redis_cache=_CancelledRightAfterTheStatusCheckRedisStandIn.holding(
+                {"status": "in_progress", "id": "litellm_poll_test", "object": "response", "output": []}
+            )
+        )
+
+        await handler.update_state(polling_id="litellm_poll_test", status="completed", output=[{"id": "item_1"}])
+
+        assert await handler.get_state("litellm_poll_test") == _CANCELLED_ELSEWHERE
+        assert await handler.is_cancelled_or_gone("litellm_poll_test") is True
+
+    @pytest.mark.asyncio
+    async def test_a_failed_state_write_keeps_the_stored_state_and_does_not_raise(self) -> None:
+        state: Final = {
+            "id": "litellm_poll_test",
+            "object": "response",
+            "status": "in_progress",
+            "output": [],
+            "created_at": 1234567890,
+        }
+        handler: Final = ResponsePollingHandler(redis_cache=_UnreachableRedisStandIn.holding(state))
+
+        await handler.update_state(polling_id="litellm_poll_test", status="completed")
+
+        assert await handler.get_state("litellm_poll_test") == state
+
+    @pytest.mark.asyncio
+    async def test_a_refused_state_write_logs_no_response_content(self, caplog: pytest.LogCaptureFixture) -> None:
+        handler: Final = ResponsePollingHandler(
+            redis_cache=_PipelineRefusingRedisStandIn.holding({"status": "in_progress"})
+        )
+
+        with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
+            await handler.update_state(
+                polling_id="litellm_poll_test", instructions="private system prompt", status="in_progress"
+            )
+
+        messages: Final = [record.getMessage() for record in caplog.records]
+        assert "Failed to write the polling state for litellm_poll_test: NoPermissionError" in messages
+        assert not [message for message in messages if "private system prompt" in message]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("redis_cache", "logged"),
+        (
+            (
+                _UnreachableRedisStandIn.holding({"status": "in_progress"}, polling_id="litellm_poll_a\nforged"),
+                "Failed to write the polling state for litellm_poll_aforged: ConnectionError",
+            ),
+            (
+                _RedisStandIn(),
+                "No cached state found for polling_id: litellm_poll_aforged",
+            ),
+            (
+                _RedisStandIn.holding({"status": "cancelled"}, polling_id="litellm_poll_a\nforged"),
+                "Skipped the polling state write for litellm_poll_aforged: "
+                "the response was cancelled or has expired",
+            ),
+        ),
+    )
+    async def test_a_polling_id_with_a_line_break_cannot_forge_a_state_write_log_line(
+        self, redis_cache: _RedisStandIn, logged: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        handler: Final = ResponsePollingHandler(redis_cache=redis_cache)
+
+        with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
+            await handler.update_state(polling_id="litellm_poll_a\nforged", status="cancelled")
+
+        messages: Final = [record.getMessage() for record in caplog.records]
+        assert logged in messages
+        assert not [message for message in messages if "\n" in message]
+
+    @pytest.mark.asyncio
+    async def test_a_queued_response_reads_back_after_an_update(self) -> None:
+        handler: Final = ResponsePollingHandler(redis_cache=_RedisStandIn())
+
+        queued: Final = await handler.create_initial_state(
+            polling_id="litellm_poll_test", request_data={"model": "gpt-4o", "metadata": {"trace": "t-1"}}
+        )
+        await handler.update_state(polling_id="litellm_poll_test", status="in_progress", model="gpt-4o")
+
+        assert await handler.get_state("litellm_poll_test") == {
+            **queued.model_dump(),
+            "status": "in_progress",
+            "model": "gpt-4o",
+        }
 
     # ==================== Delete Polling Tests ====================
 
@@ -597,8 +837,7 @@ class TestResponsePollingHandler:
     @pytest.mark.asyncio
     async def test_update_state_uses_configured_ttl(self):
         """Test that update_state uses the configured TTL"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -615,53 +854,21 @@ class TestResponsePollingHandler:
             status="in_progress",
         )
 
-        call_args = mock_redis.async_set_cache.call_args
-        assert call_args.kwargs["ttl"] == 1800
+        assert mock_redis.ttls == {ResponsePollingHandler.get_cache_key("litellm_poll_test"): 1800}
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("configured_ttl", [None, "1h"])
+    async def test_an_unusable_configured_ttl_still_writes_the_state_with_the_cache_default(
+        self, configured_ttl: object
+    ) -> None:
+        cache: Final = _RedisStandIn.holding({"id": "litellm_poll_test", "status": "queued", "output": []})
+        handler: Final = ResponsePollingHandler(redis_cache=cache, ttl=configured_ttl)
 
-class TestStreamingEventProcessing:
-    """
-    Test cases for streaming event processing logic.
+        await handler.update_state(polling_id="litellm_poll_test", status="in_progress")
 
-    These tests verify the expected behavior when processing different
-    OpenAI streaming event types.
-    """
-
-    def test_accumulated_text_structure(self):
-        """Test the structure used for accumulating text deltas"""
-        accumulated_text = {}
-
-        # Simulate accumulating deltas for (item_id, content_index)
-        key = ("item_123", 0)
-        accumulated_text[key] = ""
-        accumulated_text[key] += "Hello "
-        accumulated_text[key] += "World"
-
-        assert accumulated_text[key] == "Hello World"
-        assert ("item_123", 0) in accumulated_text
-        assert ("item_123", 1) not in accumulated_text
-
-    def test_output_items_tracking_structure(self):
-        """Test the structure used for tracking output items by ID"""
-        output_items = {}
-
-        # Simulate adding output items
-        item1 = {"id": "item_1", "type": "message", "content": []}
-        item2 = {"id": "item_2", "type": "function_call", "name": "get_weather"}
-
-        output_items[item1["id"]] = item1
-        output_items[item2["id"]] = item2
-
-        assert len(output_items) == 2
-        assert output_items["item_1"]["type"] == "message"
-        assert output_items["item_2"]["type"] == "function_call"
-
-    def test_150ms_batch_interval_constant(self):
-        """Test that the batch interval is 150ms"""
-        UPDATE_INTERVAL = 0.150  # 150ms
-
-        assert UPDATE_INTERVAL == 0.150
-        assert UPDATE_INTERVAL * 1000 == 150  # 150 milliseconds
+        key: Final = ResponsePollingHandler.get_cache_key("litellm_poll_test")
+        assert json.loads(json.loads(cache.stored[key]))["status"] == "in_progress"
+        assert cache.ttls == {key: cache.default_ttl}
 
 
 @pytest.mark.xdist_group("heavy_imports")
@@ -695,213 +902,6 @@ class TestBackgroundStreamingModule:
         )
 
         assert inspect.iscoroutinefunction(background_streaming_task)
-
-
-class TestProviderResolutionForPolling:
-    """
-    Test cases for provider resolution logic used to determine
-    if polling_via_cache should be enabled for a given model.
-
-    This tests the logic in endpoints.py that resolves model names
-    to their providers using the router's deployment configuration.
-    """
-
-    def test_provider_from_model_string_with_slash(self):
-        """Test extracting provider from 'provider/model' format"""
-        model = "openai/gpt-4o"
-
-        # Direct extraction when model has slash
-        if "/" in model:
-            provider = model.split("/")[0]
-        else:
-            provider = None
-
-        assert provider == "openai"
-
-    def test_provider_from_model_string_without_slash(self):
-        """Test that model without slash doesn't extract provider directly"""
-        model = "gpt-5"
-
-        # No slash means we can't extract provider directly
-        if "/" in model:
-            provider = model.split("/")[0]
-        else:
-            provider = None
-
-        assert provider is None
-
-    def test_provider_resolution_from_router_single_deployment(self):
-        """Test resolving provider from router with single deployment"""
-        # Simulate router's model_name_to_deployment_indices
-        model_name_to_deployment_indices = {
-            "gpt-5": [0],  # Single deployment at index 0
-        }
-        model_list = [
-            {
-                "model_name": "gpt-5",
-                "litellm_params": {
-                    "model": "openai/gpt-5",
-                    "api_key": "sk-test",
-                },
-            }
-        ]
-
-        model = "gpt-5"
-        polling_via_cache_enabled = ["openai"]
-        should_use_polling = False
-
-        # Simulate the resolution logic
-        indices = model_name_to_deployment_indices.get(model, [])
-        for idx in indices:
-            deployment_dict = model_list[idx]
-            litellm_params = deployment_dict.get("litellm_params", {})
-
-            dep_provider = litellm_params.get("custom_llm_provider")
-            if not dep_provider:
-                dep_model = litellm_params.get("model", "")
-                if "/" in dep_model:
-                    dep_provider = dep_model.split("/")[0]
-
-            if dep_provider and dep_provider in polling_via_cache_enabled:
-                should_use_polling = True
-                break
-
-        assert should_use_polling is True
-
-    def test_provider_resolution_from_router_multiple_deployments_match(self):
-        """Test resolving provider when multiple deployments exist and one matches"""
-        model_name_to_deployment_indices = {
-            "gpt-4o": [0, 1],  # Two deployments
-        }
-        model_list = [
-            {
-                "model_name": "gpt-4o",
-                "litellm_params": {
-                    "model": "openai/gpt-4o",
-                },
-            },
-            {
-                "model_name": "gpt-4o",
-                "litellm_params": {
-                    "model": "azure/gpt-4o-deployment",
-                },
-            },
-        ]
-
-        model = "gpt-4o"
-        polling_via_cache_enabled = ["openai"]  # Only openai in list
-        should_use_polling = False
-
-        indices = model_name_to_deployment_indices.get(model, [])
-        for idx in indices:
-            deployment_dict = model_list[idx]
-            litellm_params = deployment_dict.get("litellm_params", {})
-
-            dep_provider = litellm_params.get("custom_llm_provider")
-            if not dep_provider:
-                dep_model = litellm_params.get("model", "")
-                if "/" in dep_model:
-                    dep_provider = dep_model.split("/")[0]
-
-            if dep_provider and dep_provider in polling_via_cache_enabled:
-                should_use_polling = True
-                break
-
-        # Should be True because first deployment is openai
-        assert should_use_polling is True
-
-    def test_provider_resolution_from_router_no_match(self):
-        """Test that polling is disabled when no deployment provider matches"""
-        model_name_to_deployment_indices = {
-            "claude-3": [0],
-        }
-        model_list = [
-            {
-                "model_name": "claude-3",
-                "litellm_params": {
-                    "model": "anthropic/claude-3-sonnet",
-                },
-            }
-        ]
-
-        model = "claude-3"
-        polling_via_cache_enabled = ["openai", "bedrock"]  # anthropic not in list
-        should_use_polling = False
-
-        indices = model_name_to_deployment_indices.get(model, [])
-        for idx in indices:
-            deployment_dict = model_list[idx]
-            litellm_params = deployment_dict.get("litellm_params", {})
-
-            dep_provider = litellm_params.get("custom_llm_provider")
-            if not dep_provider:
-                dep_model = litellm_params.get("model", "")
-                if "/" in dep_model:
-                    dep_provider = dep_model.split("/")[0]
-
-            if dep_provider and dep_provider in polling_via_cache_enabled:
-                should_use_polling = True
-                break
-
-        assert should_use_polling is False
-
-    def test_provider_resolution_with_custom_llm_provider(self):
-        """Test that custom_llm_provider takes precedence over model string"""
-        model_name_to_deployment_indices = {
-            "my-model": [0],
-        }
-        model_list = [
-            {
-                "model_name": "my-model",
-                "litellm_params": {
-                    "model": "some-custom-model",
-                    "custom_llm_provider": "openai",  # Explicit provider
-                },
-            }
-        ]
-
-        model = "my-model"
-        polling_via_cache_enabled = ["openai"]
-        should_use_polling = False
-
-        indices = model_name_to_deployment_indices.get(model, [])
-        for idx in indices:
-            deployment_dict = model_list[idx]
-            litellm_params = deployment_dict.get("litellm_params", {})
-
-            # custom_llm_provider should be checked first
-            dep_provider = litellm_params.get("custom_llm_provider")
-            if not dep_provider:
-                dep_model = litellm_params.get("model", "")
-                if "/" in dep_model:
-                    dep_provider = dep_model.split("/")[0]
-
-            if dep_provider and dep_provider in polling_via_cache_enabled:
-                should_use_polling = True
-                break
-
-        assert should_use_polling is True
-
-    def test_provider_resolution_model_not_in_router(self):
-        """Test that unknown model doesn't enable polling"""
-        model_name_to_deployment_indices = {
-            "gpt-5": [0],
-        }
-        model_list = [
-            {"model_name": "gpt-5", "litellm_params": {"model": "openai/gpt-5"}}
-        ]
-
-        model = "unknown-model"  # Not in router
-        polling_via_cache_enabled = ["openai"]
-        should_use_polling = False
-
-        indices = model_name_to_deployment_indices.get(model, [])  # Empty list
-        for idx in indices:
-            # This loop won't execute
-            pass
-
-        assert should_use_polling is False
-        assert len(indices) == 0
 
 
 class TestPollingConditionChecks:
@@ -1208,196 +1208,6 @@ class TestPollingConditionChecks:
         assert result is False
 
 
-class TestStreamingEventParsing:
-    """
-    Test cases for parsing OpenAI streaming events in the background task.
-    Tests the event handling logic in background_streaming.py.
-    """
-
-    def test_parse_response_output_item_added_event(self):
-        """Test parsing response.output_item.added event"""
-        event = {
-            "type": "response.output_item.added",
-            "item": {
-                "id": "item_123",
-                "type": "message",
-                "role": "assistant",
-                "content": [],
-            },
-        }
-
-        output_items = {}
-        event_type = event.get("type", "")
-
-        if event_type == "response.output_item.added":
-            item = event.get("item", {})
-            item_id = item.get("id")
-            if item_id:
-                output_items[item_id] = item
-
-        assert "item_123" in output_items
-        assert output_items["item_123"]["type"] == "message"
-
-    def test_parse_response_output_text_delta_event(self):
-        """Test parsing response.output_text.delta event and accumulating text"""
-        output_items = {
-            "item_123": {
-                "id": "item_123",
-                "type": "message",
-                "content": [{"type": "text", "text": ""}],
-            }
-        }
-        accumulated_text = {}
-
-        # Simulate receiving multiple delta events
-        delta_events = [
-            {
-                "type": "response.output_text.delta",
-                "item_id": "item_123",
-                "content_index": 0,
-                "delta": "Hello ",
-            },
-            {
-                "type": "response.output_text.delta",
-                "item_id": "item_123",
-                "content_index": 0,
-                "delta": "World!",
-            },
-        ]
-
-        for event in delta_events:
-            event_type = event.get("type", "")
-            if event_type == "response.output_text.delta":
-                item_id = event.get("item_id")
-                content_index = event.get("content_index", 0)
-                delta = event.get("delta", "")
-
-                if item_id and item_id in output_items:
-                    key = (item_id, content_index)
-                    if key not in accumulated_text:
-                        accumulated_text[key] = ""
-                    accumulated_text[key] += delta
-
-                    # Update content
-                    if "content" in output_items[item_id]:
-                        content_list = output_items[item_id]["content"]
-                        if content_index < len(content_list):
-                            if isinstance(content_list[content_index], dict):
-                                content_list[content_index]["text"] = accumulated_text[
-                                    key
-                                ]
-
-        assert accumulated_text[("item_123", 0)] == "Hello World!"
-        assert output_items["item_123"]["content"][0]["text"] == "Hello World!"
-
-    def test_parse_response_completed_event(self):
-        """Test parsing response.completed event extracts all fields"""
-        event = {
-            "type": "response.completed",
-            "response": {
-                "id": "resp_123",
-                "status": "completed",
-                "usage": {"input_tokens": 10, "output_tokens": 50},
-                "reasoning": {"effort": "medium"},
-                "tool_choice": {"type": "auto"},
-                "tools": [{"type": "function", "function": {"name": "test"}}],
-                "model": "gpt-4o",
-                "output": [{"id": "item_1", "type": "message"}],
-            },
-        }
-
-        event_type = event.get("type", "")
-        usage_data = None
-        reasoning_data = None
-        tool_choice_data = None
-        tools_data = None
-        model_data = None
-
-        if event_type == "response.completed":
-            response_data = event.get("response", {})
-            usage_data = response_data.get("usage")
-            reasoning_data = response_data.get("reasoning")
-            tool_choice_data = response_data.get("tool_choice")
-            tools_data = response_data.get("tools")
-            model_data = response_data.get("model")
-
-        assert usage_data == {"input_tokens": 10, "output_tokens": 50}
-        assert reasoning_data == {"effort": "medium"}
-        assert tool_choice_data == {"type": "auto"}
-        assert tools_data == [{"type": "function", "function": {"name": "test"}}]
-        assert model_data == "gpt-4o"
-
-    def test_parse_done_marker(self):
-        """Test that [DONE] marker is detected correctly"""
-        chunks = [
-            'data: {"type": "response.in_progress"}',
-            'data: {"type": "response.completed"}',
-            "data: [DONE]",
-        ]
-
-        done_received = False
-        for chunk in chunks:
-            if chunk.startswith("data: "):
-                chunk_data = chunk[6:].strip()
-                if chunk_data == "[DONE]":
-                    done_received = True
-                    break
-
-        assert done_received is True
-
-    def test_parse_sse_format(self):
-        """Test parsing Server-Sent Events format"""
-        raw_chunk = (
-            b'data: {"type": "response.output_item.added", "item": {"id": "123"}}'
-        )
-
-        # Decode bytes to string
-        if isinstance(raw_chunk, bytes):
-            chunk = raw_chunk.decode("utf-8")
-        else:
-            chunk = raw_chunk
-
-        # Extract JSON from SSE format
-        if isinstance(chunk, str) and chunk.startswith("data: "):
-            chunk_data = chunk[6:].strip()
-
-            import json
-
-            event = json.loads(chunk_data)
-
-            assert event["type"] == "response.output_item.added"
-            assert event["item"]["id"] == "123"
-
-    def test_content_part_added_event(self):
-        """Test parsing response.content_part.added event"""
-        output_items = {
-            "item_123": {
-                "id": "item_123",
-                "type": "message",
-            }
-        }
-
-        event = {
-            "type": "response.content_part.added",
-            "item_id": "item_123",
-            "part": {"type": "text", "text": ""},
-        }
-
-        event_type = event.get("type", "")
-        if event_type == "response.content_part.added":
-            item_id = event.get("item_id")
-            content_part = event.get("part", {})
-
-            if item_id and item_id in output_items:
-                if "content" not in output_items[item_id]:
-                    output_items[item_id]["content"] = []
-                output_items[item_id]["content"].append(content_part)
-
-        assert "content" in output_items["item_123"]
-        assert len(output_items["item_123"]["content"]) == 1
-        assert output_items["item_123"]["content"][0]["type"] == "text"
-
-
 def _make_sse_stream(events: list) -> Mock:
     """Create a mock StreamingResponse with body_iterator from a list of event dicts."""
 
@@ -1426,7 +1236,7 @@ def _make_background_streaming_kwargs(
         general_settings={},
         llm_router=None,
         proxy_config=Mock(),
-        proxy_logging_obj=Mock(),
+        proxy_logging_obj=AsyncMock(),
         select_data_generator=Mock(),
         user_model=None,
         user_temperature=None,
@@ -1435,6 +1245,13 @@ def _make_background_streaming_kwargs(
         user_api_base=None,
         version=None,
     )
+
+
+def _streaming_polling_handler(status: str = "in_progress") -> AsyncMock:
+    handler: Final = AsyncMock(spec=ResponsePollingHandler)
+    handler.get_state.return_value = {"status": status}
+    handler.is_cancelled_or_gone.return_value = status == "cancelled"
+    return handler
 
 
 @pytest.mark.xdist_group("heavy_imports")
@@ -1471,7 +1288,7 @@ class TestBackgroundStreamingTerminalEvents:
             },
         ]
         mock_response = _make_sse_stream(events)
-        handler = AsyncMock(spec=ResponsePollingHandler)
+        handler = _streaming_polling_handler()
         kwargs = _make_background_streaming_kwargs("poll_1", handler)
 
         with patch(
@@ -1510,7 +1327,7 @@ class TestBackgroundStreamingTerminalEvents:
 
         mock_response = Mock()
         mock_response.body_iterator = _body_iterator()
-        handler = AsyncMock(spec=ResponsePollingHandler)
+        handler = _streaming_polling_handler()
         kwargs = _make_background_streaming_kwargs("poll_named_event", handler)
 
         with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
@@ -1892,6 +1709,91 @@ class TestBackgroundStreamingTerminalEvents:
         assert final_call.kwargs["error"] == expected_error
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "refusal, code, reason",
+        [
+            pytest.param(
+                previous_response_not_found(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
+                "previous_response_not_found",
+                "Previous response with id 'resp_unknown' not found.",
+                id="unknown_id",
+            ),
+            pytest.param(
+                _redacted_history_error(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
+                "previous_response_not_found",
+                "Previous response with id 'resp_unknown' cannot be replayed.",
+                id="turns_stored_redacted",
+            ),
+            pytest.param(
+                missing_message_role([{"content": "hello"}], "claude-sonnet-4-6", "anthropic"),
+                "invalid_value",
+                "Missing required parameter: 'input[0].role'.",
+                id="message_without_role",
+            ),
+        ],
+    )
+    async def test_a_request_refused_before_streaming_polls_failed_with_its_reason(
+        self, refusal: Exception, code: str, reason: str
+    ):
+        from litellm.proxy.response_polling.background_streaming import (
+            background_streaming_task,
+        )
+
+        handler: Final = AsyncMock(spec=ResponsePollingHandler)
+        kwargs: Final = _make_background_streaming_kwargs("poll_refused", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(side_effect=refusal)
+            await background_streaming_task(**kwargs)
+
+        final_call: Final = handler.update_state.call_args_list[-1]
+        assert final_call.kwargs["status"] == "failed"
+        assert final_call.kwargs["error"]["code"] == code
+        assert final_call.kwargs["error"]["message"].startswith(reason)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(
+                RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-mini"),
+                id="rate_limited",
+            ),
+            pytest.param(
+                MalformedRequestFieldError(
+                    message="tools.0.parameters: Input should be a valid dictionary",
+                    llm_provider="anthropic",
+                    model="claude-sonnet-4-6",
+                ),
+                id="malformed_tool",
+            ),
+        ],
+    )
+    async def test_any_other_failure_before_streaming_keeps_its_background_error_shape(self, failure: Exception):
+        from litellm.proxy.response_polling.background_streaming import (
+            background_streaming_task,
+        )
+
+        handler: Final = AsyncMock(spec=ResponsePollingHandler)
+        kwargs: Final = _make_background_streaming_kwargs("poll_rate_limited", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(side_effect=failure)
+            await background_streaming_task(**kwargs)
+
+        final_call: Final = handler.update_state.call_args_list[-1]
+        assert final_call.kwargs["status"] == "failed"
+        assert final_call.kwargs["error"] == {
+            "type": "internal_error",
+            "message": str(failure),
+            "code": "background_streaming_error",
+        }
+
+    @pytest.mark.asyncio
     async def test_a_non_streamed_success_response_still_polls_completed(self):
         from fastapi.responses import JSONResponse
 
@@ -1942,7 +1844,7 @@ class TestBackgroundStreamingTerminalEvents:
             },
         ]
         mock_response = _make_sse_stream(events)
-        handler = AsyncMock(spec=ResponsePollingHandler)
+        handler = _streaming_polling_handler()
         kwargs = _make_background_streaming_kwargs("poll_2", handler)
 
         with patch(
@@ -1981,7 +1883,7 @@ class TestBackgroundStreamingTerminalEvents:
             },
         ]
         mock_response = _make_sse_stream(events)
-        handler = AsyncMock(spec=ResponsePollingHandler)
+        handler = _streaming_polling_handler()
         kwargs = _make_background_streaming_kwargs("poll_3", handler)
 
         with patch(
@@ -2016,7 +1918,7 @@ class TestBackgroundStreamingTerminalEvents:
             },
         ]
         mock_response = _make_sse_stream(events)
-        handler = AsyncMock(spec=ResponsePollingHandler)
+        handler = _streaming_polling_handler()
         kwargs = _make_background_streaming_kwargs("poll_4", handler)
 
         with patch(
@@ -2045,7 +1947,7 @@ class TestBackgroundStreamingTerminalEvents:
         events: Final = [
             {"type": "response.completed", "response": {"id": "resp_123", "status": "completed", "output": [item]}}
         ]
-        handler: Final = AsyncMock(spec=ResponsePollingHandler)
+        handler: Final = _streaming_polling_handler()
 
         with patch(
             "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
@@ -2083,7 +1985,7 @@ class TestBackgroundStreamingTerminalEvents:
             },
         ]
         mock_response = _make_sse_stream(events)
-        handler = AsyncMock(spec=ResponsePollingHandler)
+        handler = _streaming_polling_handler()
         kwargs = _make_background_streaming_kwargs("poll_5", handler)
 
         with patch(
@@ -2109,7 +2011,7 @@ class TestBackgroundStreamingTerminalEvents:
             {"type": "response.in_progress"},
         ]
         mock_response = _make_sse_stream(events)
-        handler = AsyncMock(spec=ResponsePollingHandler)
+        handler = _streaming_polling_handler()
         kwargs = _make_background_streaming_kwargs("poll_6", handler)
 
         with patch(
@@ -2157,7 +2059,7 @@ class TestBackgroundStreamingTerminalEvents:
                 slow_upstream_stream(), "text/event-stream", {}, request=kwargs["request"]
             )
 
-        handler = AsyncMock(spec=ResponsePollingHandler)
+        handler = _streaming_polling_handler()
         kwargs = _make_background_streaming_kwargs("poll_7", handler)
         kwargs["request"] = Request(
             {
@@ -2181,35 +2083,371 @@ class TestBackgroundStreamingTerminalEvents:
         assert final_call.kwargs["usage"] == {"input_tokens": 13, "output_tokens": 10}
 
 
+class _CancelledAfterReads:
+    def __init__(self, reads_before_cancel: int) -> None:
+        self.reads = 0
+        self.reads_before_cancel = reads_before_cancel
+
+    async def is_cancelled_or_gone(self, polling_id: str) -> bool:
+        self.reads += 1
+        return self.reads > self.reads_before_cancel
+
+
+class _UnreadableState:
+    def __init__(self) -> None:
+        self.reads = 0
+
+    async def is_cancelled_or_gone(self, polling_id: str) -> bool:
+        self.reads += 1
+        raise ConnectionError("redis is unreachable")
+
+
+async def _let_the_loop_run() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.xdist_group("heavy_imports")
+class TestStreamUntilCancelled:
+    @pytest.mark.asyncio
+    async def test_a_cancelled_state_stops_the_stream(self) -> None:
+        from litellm.proxy.response_polling.background_streaming import stream_until_cancelled
+
+        state: Final = _CancelledAfterReads(reads_before_cancel=2)
+        stopped: Final = asyncio.Event()
+
+        async def endless_stream() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                stopped.set()
+                raise
+
+        await asyncio.wait_for(
+            stream_until_cancelled("litellm_poll_test", endless_stream(), state, poll_seconds=0), timeout=5
+        )
+
+        assert stopped.is_set()
+        assert state.reads == 3
+
+    @pytest.mark.asyncio
+    async def test_failing_state_reads_leave_the_stream_running_to_its_end(self) -> None:
+        from litellm.proxy.response_polling.background_streaming import stream_until_cancelled
+
+        state: Final = _UnreadableState()
+        finished: Final = asyncio.Event()
+
+        async def stream_outliving_three_reads() -> None:
+            while state.reads < 3:
+                await asyncio.sleep(0)
+            finished.set()
+
+        await asyncio.wait_for(
+            stream_until_cancelled("litellm_poll_test", stream_outliving_three_reads(), state, poll_seconds=0),
+            timeout=5,
+        )
+
+        assert finished.is_set()
+
+    @pytest.mark.asyncio
+    async def test_a_stream_that_finishes_first_leaves_no_watcher_reading(self) -> None:
+        from litellm.proxy.response_polling.background_streaming import stream_until_cancelled
+
+        state: Final = _CancelledAfterReads(reads_before_cancel=1_000_000)
+
+        async def short_stream() -> None:
+            await _let_the_loop_run()
+
+        await asyncio.wait_for(
+            stream_until_cancelled("litellm_poll_test", short_stream(), state, poll_seconds=0), timeout=5
+        )
+        reads_when_done: Final = state.reads
+        await _let_the_loop_run()
+
+        assert reads_when_done > 0
+        assert state.reads == reads_when_done
+
+    @pytest.mark.asyncio
+    async def test_a_stream_error_reaches_the_caller(self) -> None:
+        from litellm.proxy.response_polling.background_streaming import stream_until_cancelled
+
+        async def broken_stream() -> None:
+            raise ValueError("upstream broke")
+
+        with pytest.raises(ValueError, match="upstream broke"):
+            await stream_until_cancelled(
+                "litellm_poll_test", broken_stream(), _CancelledAfterReads(1_000_000), poll_seconds=0
+            )
+
+    @pytest.mark.asyncio
+    async def test_cancelling_the_caller_stops_both_the_stream_and_the_watcher(self) -> None:
+        from litellm.proxy.response_polling.background_streaming import stream_until_cancelled
+
+        state: Final = _CancelledAfterReads(reads_before_cancel=1_000_000)
+        started: Final = asyncio.Event()
+        stopped: Final = asyncio.Event()
+
+        async def endless_stream() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                stopped.set()
+                raise
+
+        caller: Final = asyncio.create_task(
+            stream_until_cancelled("litellm_poll_test", endless_stream(), state, poll_seconds=0)
+        )
+        await started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        reads_when_cancelled: Final = state.reads
+        await _let_the_loop_run()
+
+        assert stopped.is_set()
+        assert state.reads == reads_when_cancelled
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_background_stream_writes_no_state_after_it_stops(self) -> None:
+        from litellm.proxy.response_polling.background_streaming import background_streaming_task
+
+        stopped: Final = asyncio.Event()
+
+        async def endless_body() -> AsyncIterator[str]:
+            yield f"data: {json.dumps({'type': 'response.in_progress'})}"
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                stopped.set()
+                raise
+
+        endless_response: Final = Mock()
+        endless_response.body_iterator = endless_body()
+        handler: Final = _streaming_polling_handler(status="cancelled")
+        kwargs: Final = _make_background_streaming_kwargs("poll_cancelled", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(return_value=endless_response)
+            await asyncio.wait_for(background_streaming_task(**kwargs), timeout=5)
+
+        assert stopped.is_set()
+        assert {call.kwargs.get("status") for call in handler.update_state.await_args_list} <= {None, "in_progress"}
+        kwargs["proxy_logging_obj"].post_call_failure_hook.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_while_the_stream_waits_for_its_first_event_leaves_the_failure_report_to_the_stream(
+        self,
+    ) -> None:
+        from litellm.proxy.response_polling.background_streaming import background_streaming_task
+
+        stopped: Final = asyncio.Event()
+
+        async def body_before_its_first_event() -> AsyncIterator[str]:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                stopped.set()
+                raise
+            yield "data: [DONE]"
+
+        silent_response: Final = Mock()
+        silent_response.body_iterator = body_before_its_first_event()
+        handler: Final = _streaming_polling_handler(status="cancelled")
+        kwargs: Final = _make_background_streaming_kwargs("poll_cancelled_before_first_event", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(return_value=silent_response)
+            await asyncio.wait_for(background_streaming_task(**kwargs), timeout=5)
+
+        assert stopped.is_set()
+        kwargs["proxy_logging_obj"].post_call_failure_hook.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_before_the_upstream_answers_reports_one_client_disconnect(self) -> None:
+        from fastapi import HTTPException
+
+        from litellm.proxy.response_polling.background_streaming import background_streaming_task
+
+        upstream_cancelled: Final = asyncio.Event()
+
+        async def upstream_that_never_answers(**_: object) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                upstream_cancelled.set()
+                raise
+
+        handler: Final = _streaming_polling_handler(status="cancelled")
+        kwargs: Final = _make_background_streaming_kwargs("poll_cancelled_before_upstream", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = upstream_that_never_answers
+            await asyncio.wait_for(background_streaming_task(**kwargs), timeout=5)
+
+        report: Final = kwargs["proxy_logging_obj"].post_call_failure_hook
+        assert isinstance(report, AsyncMock)
+        report.assert_awaited_once()
+        assert report.await_args is not None
+        reported: Final = report.await_args.kwargs
+        assert upstream_cancelled.is_set()
+        assert isinstance(reported["original_exception"], HTTPException)
+        assert reported["original_exception"].status_code == 499
+        assert reported["request_data"] is kwargs["data"]
+        assert reported["user_api_key_dict"] is kwargs["user_api_key_dict"]
+        assert reported["dispatched_call_type"] == "aresponses"
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_whose_stream_teardown_already_billed_the_call_reports_no_second_disconnect(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy.response_polling.background_streaming import background_streaming_task
+
+        logging_obj: Final = Logging(
+            model="claude-haiku-5-5",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.now(timezone.utc),
+            litellm_call_id="bg-cancel-billed",
+            function_id="bg-cancel-billed",
+        )
+
+        upstream_cancelled: Final = asyncio.Event()
+
+        async def upstream_whose_teardown_bills_the_partial(**_: object) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                logging_obj.model_call_details["has_dispatched_final_stream_success"] = True
+                upstream_cancelled.set()
+                raise
+
+        handler: Final = _streaming_polling_handler(status="cancelled")
+        kwargs: Final = _make_background_streaming_kwargs("poll_cancelled_after_teardown_billed", handler)
+        kwargs["data"]["litellm_logging_obj"] = logging_obj
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = upstream_whose_teardown_bills_the_partial
+            await asyncio.wait_for(background_streaming_task(**kwargs), timeout=5)
+
+        assert upstream_cancelled.is_set()
+        kwargs["proxy_logging_obj"].post_call_failure_hook.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_cancel_during_a_blocked_state_write_closes_the_upstream_stream(self) -> None:
+        from starlette.responses import StreamingResponse
+
+        from litellm.proxy.response_polling.background_streaming import background_streaming_task
+
+        closed: Final = asyncio.Event()
+
+        async def body() -> AsyncIterator[str]:
+            try:
+                yield f"data: {json.dumps({'type': 'response.output_item.added', 'item': {'id': 'item_1'}})}"
+                yield "data: [DONE]"
+                yield f"data: {json.dumps({'type': 'response.in_progress'})}"
+            finally:
+                closed.set()
+
+        async def output_writes_block(**fields: object) -> None:
+            if "output" in fields:
+                await asyncio.Event().wait()
+
+        handler: Final = _streaming_polling_handler(status="cancelled")
+        handler.update_state.side_effect = output_writes_block
+        kwargs: Final = _make_background_streaming_kwargs("poll_cancelled_mid_write", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(return_value=StreamingResponse(body()))
+            await asyncio.wait_for(background_streaming_task(**kwargs), timeout=5)
+
+        assert closed.is_set()
+        assert {call.kwargs.get("status") for call in handler.update_state.await_args_list} <= {None, "in_progress"}
+
+
+_MESSAGE_ADDED: Final = {
+    "type": "response.output_item.added",
+    "item": {"id": "msg_1", "type": "message", "role": "assistant", "content": []},
+}
+_PART_ADDED: Final = {
+    "type": "response.content_part.added",
+    "item_id": "msg_1",
+    "content_index": 0,
+    "part": {"type": "output_text", "text": ""},
+}
+_DELTAS: Final = tuple(
+    {"type": "response.output_text.delta", "item_id": "msg_1", "content_index": 0, "delta": delta}
+    for delta in ("Hel", "lo")
+)
+_PART_DONE: Final = {
+    "type": "response.content_part.done",
+    "item_id": "msg_1",
+    "content_index": 0,
+    "part": {"type": "output_text", "text": "Hello!"},
+}
+_MESSAGE_DONE: Final = {
+    "type": "response.output_item.done",
+    "item": {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Hello, world"}],
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("events", "expected_content"),
+    [
+        ((_MESSAGE_ADDED, _PART_ADDED, *_DELTAS), [{"type": "output_text", "text": "Hello"}]),
+        ((_MESSAGE_ADDED, _PART_ADDED, *_DELTAS, _PART_DONE), [{"type": "output_text", "text": "Hello!"}]),
+        (
+            (_MESSAGE_ADDED, _PART_ADDED, *_DELTAS, _PART_DONE, _MESSAGE_DONE),
+            [{"type": "output_text", "text": "Hello, world"}],
+        ),
+    ],
+)
+async def test_a_background_stream_writes_the_message_its_events_build(
+    events: tuple[Mapping[str, object], ...], expected_content: list[dict[str, str]]
+) -> None:
+    from litellm.proxy.response_polling.background_streaming import background_streaming_task
+
+    async def body() -> AsyncIterator[str]:
+        yield "data: {not json"
+        for event in events:
+            yield f"data: {json.dumps(event)}"
+        yield "data: [DONE]"
+
+    streamed: Final = Mock()
+    streamed.body_iterator = body()
+    handler: Final = _streaming_polling_handler()
+    kwargs: Final = _make_background_streaming_kwargs("poll_message", handler)
+
+    with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+        "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+    ) as MockProcessor:
+        MockProcessor.return_value.base_process_llm_request = AsyncMock(return_value=streamed)
+        await background_streaming_task(**kwargs)
+
+    writes: Final = handler.update_state.await_args_list
+    written_outputs: Final = [call.kwargs["output"] for call in writes if "output" in call.kwargs]
+    assert [list(item["content"]) for item in written_outputs[-1]] == [expected_content]
+    assert handler.update_state.await_args_list[-1].kwargs["status"] == "completed"
+
+
 class TestEdgeCases:
     """Test edge cases and error scenarios"""
-
-    def test_empty_model_string(self):
-        """Test handling of empty model string"""
-        model = ""
-        polling_via_cache_enabled = ["openai"]
-
-        should_use_polling = False
-        if "/" in model:
-            provider = model.split("/")[0]
-            if provider in polling_via_cache_enabled:
-                should_use_polling = True
-
-        assert should_use_polling is False
-
-    def test_model_with_multiple_slashes(self):
-        """Test handling model with multiple slashes (e.g., bedrock ARN)"""
-        model = "bedrock/arn:aws:bedrock:us-east-1:123456:model/my-model"
-        polling_via_cache_enabled = ["bedrock"]
-
-        # Only split on first slash
-        if "/" in model:
-            provider = model.split("/")[0]
-        else:
-            provider = None
-
-        assert provider == "bedrock"
-        assert provider in polling_via_cache_enabled
 
     def test_polling_id_detection_edge_cases(self):
         """Test polling ID detection with edge cases"""
@@ -2241,8 +2479,7 @@ class TestEdgeCases:
     @pytest.mark.asyncio
     async def test_update_state_with_none_output_clears_output(self):
         """Test that output=[] explicitly sets empty output"""
-        mock_redis = AsyncMock()
-        mock_redis.async_get_cache.return_value = json.dumps(
+        mock_redis = _RedisStandIn.holding(
             {
                 "id": "litellm_poll_test",
                 "object": "response",
@@ -2259,8 +2496,7 @@ class TestEdgeCases:
             output=[],  # Explicitly set empty
         )
 
-        call_args = mock_redis.async_set_cache.call_args
-        stored = json.loads(call_args.kwargs["value"])
+        stored = await handler.get_state("litellm_poll_test")
 
         assert stored["output"] == []
 
@@ -2321,18 +2557,9 @@ async def test_create_initial_state_rejects_request_metadata_that_is_not_an_obje
     ],
 )
 async def test_background_timings_survive_retrieval_after_completion(delta_type):
-    from litellm.caching.redis_cache import RedisCache
     from litellm.proxy.response_polling.background_streaming import background_streaming_task
 
-    cache = {}
-    redis = AsyncMock(spec=RedisCache)
-    redis.async_get_cache.side_effect = lambda key: cache.get(key)
-
-    async def save_cache(key, value, **kwargs):
-        cache[key] = value
-
-    redis.async_set_cache.side_effect = save_cache
-    handler = ResponsePollingHandler(redis_cache=redis)
+    handler = ResponsePollingHandler(redis_cache=_RedisStandIn())
     await handler.create_initial_state("litellm_poll_timing", {"model": "gpt-4o"})
     clock = [100.0]
 

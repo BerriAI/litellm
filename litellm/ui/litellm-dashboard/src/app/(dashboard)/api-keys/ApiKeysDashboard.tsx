@@ -1,6 +1,5 @@
 "use client";
 
-import { Page } from "@/components/shared/Page";
 import { teamListCall as v2TeamListCall } from "@/app/(dashboard)/hooks/teams/useTeams";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { KeyResponse, Team } from "@/components/key_team_helpers/key_list";
@@ -8,6 +7,9 @@ import CreateKey, { type CreateKeyPrefillData } from "@/components/organisms/cre
 import { VirtualKeysTable } from "@/components/VirtualKeysPage/VirtualKeysTable";
 import { parseAsArrayOf, parseAsBoolean, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ScopedButton } from "@/components/ControlPlaneShared";
 
 const CREATE_KEY_URL_PARAMS = {
   create: parseAsBoolean.withDefault(false),
@@ -19,6 +21,8 @@ const CREATE_KEY_URL_PARAMS = {
 };
 
 export default function ApiKeysDashboard() {
+  const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const { userId: userID, userRole, accessToken, isViewOnly } = useAuthorized();
   const [{ create, owned_by, team_id, key_alias, models, key_type }] = useQueryStates(CREATE_KEY_URL_PARAMS);
 
@@ -64,21 +68,25 @@ export default function ApiKeysDashboard() {
   }, [accessToken, userID, userRole]);
 
   return (
-    <Page className="h-full">
-      <VirtualKeysTable
-        headerActions={
-          isViewOnly ? undefined : (
-            <CreateKey
-              team={null}
-              teams={teams}
-              data={keys}
-              addKey={addKey}
-              autoOpenCreate={autoOpenCreate}
-              prefillData={prefillData}
-            />
+    <VirtualKeysTable
+      headerActions={
+        isViewOnly ? (
+          controlPlane && (
+            <ScopedButton reason={t("controlPlane.requiresScope", { scope: "proxy:write" })}>
+              {t("controlPlane.createKey")}
+            </ScopedButton>
           )
-        }
-      />
-    </Page>
+        ) : (
+          <CreateKey
+            team={null}
+            teams={teams}
+            data={keys}
+            addKey={addKey}
+            autoOpenCreate={autoOpenCreate}
+            prefillData={prefillData}
+          />
+        )
+      }
+    />
   );
 }

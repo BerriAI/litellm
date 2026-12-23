@@ -33,6 +33,10 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    REASONING_EFFORT_ADVERTISEMENT_ORDER,
+    declared_reasoning_efforts_for_map_key,
+)
 from litellm.integrations.dotprompt import prompt_initializer as dotprompt_initializer
 from litellm.integrations.langfuse.langfuse_prompt_management import langfuse_client_init
 from litellm.litellm_core_utils import litellm_logging
@@ -1607,9 +1611,7 @@ class TestKeywordFalsePositives:
         """'try' should not match in 'entry'."""
         prompt = "What is the entry point for this application?"
         tier, score, signals = complexity_router.classify(prompt)
-        # 'entry' contains 'try' but should not trigger code detection
-        # Note: 'application' might trigger something, but 'try' should not
-        pass  # Just ensure no crash; false positive check is the main goal
+        assert not any("code" in s.lower() for s in signals), "False positive: got code signal from 'entry'"
 
     def test_error_not_in_terrorism(self, complexity_router):
         """'error' should not match in 'terrorism'."""
@@ -4977,6 +4979,77 @@ class TestRouterPreRoutingAliasOverrides:
         assert request_kwargs["temperature"] == 0.2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("level", REASONING_EFFORT_ADVERTISEMENT_ORDER)
+    async def test_tier_pins_only_the_efforts_the_chat_latest_row_lists(self, level):
+        declared = declared_reasoning_efforts_for_map_key("chat-latest")
+        assert declared
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router",
+                        "complexity_router_config": {
+                            "tiers": {
+                                "SIMPLE": {"model_name": "chat-latest", "litellm_params": {"reasoning_effort": level}}
+                            }
+                        },
+                    },
+                },
+                {"model_name": "chat-latest", "litellm_params": {"model": "openai/chat-latest"}},
+            ]
+        )
+        request_kwargs: Dict = {}
+
+        await router.async_get_available_deployment(
+            model="smart-router",
+            request_kwargs=request_kwargs,
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+        assert request_kwargs.get("reasoning_effort") == (level if level in declared else None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("level", REASONING_EFFORT_ADVERTISEMENT_ORDER)
+    async def test_tier_effort_follows_the_base_model_the_request_path_reads(self, level):
+        declared = declared_reasoning_efforts_for_map_key("azure_ai/gpt-chat-latest")
+        assert declared
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "smart-router",
+                    "litellm_params": {
+                        "model": "auto_router/complexity_router",
+                        "complexity_router_config": {
+                            "tiers": {
+                                "SIMPLE": {"model_name": "foundry-custom", "litellm_params": {"reasoning_effort": level}}
+                            }
+                        },
+                    },
+                },
+                {
+                    "model_name": "foundry-custom",
+                    "litellm_params": {
+                        "model": "azure_ai/my-reasoner",
+                        "api_base": "https://example.services.ai.azure.com",
+                        "api_key": "test-key",
+                        "base_model": "azure_ai/gpt-chat-latest",
+                    },
+                    "model_info": {"base_model": "azure_ai/gpt-5.6-terra"},
+                },
+            ]
+        )
+        request_kwargs: Dict = {}
+
+        await router.async_get_available_deployment(
+            model="smart-router",
+            request_kwargs=request_kwargs,
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+        assert request_kwargs.get("reasoning_effort") == (level if level in declared else None)
+
+    @pytest.mark.asyncio
     async def test_routing_never_resolves_an_authenticating_provider(self, monkeypatch, tmp_path):
         """Resolving github_copilot runs its OAuth device flow, so the whole routing path must
         answer without it: the tier-param filter fails open, the savings baseline qualifies by
@@ -6500,6 +6573,290 @@ class TestSemanticKeywordTierRules:
             messages=[{"role": "user", "content": "scale my container cluster"}],
         )
         assert router._semantic_routelayer is first_layer
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_cancelled_cold_start_caller_does_not_trigger_a_second_route_index_build(self, basic_config):
+        import threading
+
+        class BlockingEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_build_started = threading.Event()
+                self.second_build_started = threading.Event()
+                self.release = threading.Event()
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                (self.second_build_started if self.first_build_started.is_set() else self.first_build_started).set()
+                self.release.wait(timeout=30)
+                return super().embedding(input, model, **kwargs)
+
+        fake_router: Final = BlockingEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        def route() -> "asyncio.Task":
+            return asyncio.ensure_future(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+
+        disconnected_call: Final = route()
+        assert await asyncio.to_thread(fake_router.first_build_started.wait, 30), "cold-start build never started"
+        disconnected_call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await disconnected_call
+
+        next_call: Final = route()
+        duplicate_build_started: Final = await asyncio.to_thread(fake_router.second_build_started.wait, 0.5)
+        fake_router.release.set()
+        result: Final = await next_call
+
+        assert not duplicate_build_started, "a second route-index build started while the first was still running"
+        assert result is not None
+        assert result.model == "o1-preview"
+        assert fake_router.utterance_embedding_count("kubernetes deployment") == 1
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_cancelled_cold_start_callers_do_not_retry_a_failed_route_index_build(self, basic_config):
+        import threading
+
+        class FailingEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.build_started = threading.Event()
+                self.release = threading.Event()
+                self.build_attempts = 0
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                self.build_attempts += 1
+                self.build_started.set()
+                self.release.wait(timeout=30)
+                raise RuntimeError("embedding provider is down")
+
+        fake_router: Final = FailingEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        def route() -> "asyncio.Task":
+            return asyncio.ensure_future(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+
+        disconnected_calls: Final = [route() for _ in range(3)]
+        assert await asyncio.to_thread(fake_router.build_started.wait, 30), "cold-start build never started"
+        for call in disconnected_calls:
+            call.cancel()
+        outcomes: Final = await asyncio.gather(*disconnected_calls, return_exceptions=True)
+        assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
+
+        fake_router.release.set()
+        for _ in range(100):
+            await asyncio.sleep(0.01)
+        assert fake_router.build_attempts == 1, "disconnected callers retried the failed build"
+
+        result: Final = await route()
+        assert result is not None, "a failed route-index build must fall back to rule-based scoring"
+        assert fake_router.build_attempts == 2, "the next request must retry the failed build once"
+
+    @requires_semantic_router
+    @pytest.mark.asyncio
+    async def test_callers_waiting_on_a_failed_cold_start_build_still_get_the_semantic_route(self, basic_config):
+        import threading
+
+        class FailsFirstBuildEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_build_started = threading.Event()
+                self.release = threading.Event()
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                if self.first_build_started.is_set():
+                    return super().embedding(input, model, **kwargs)
+                self.first_build_started.set()
+                self.release.wait(timeout=30)
+                raise RuntimeError("embedding provider blipped")
+
+        fake_router: Final = FailsFirstBuildEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        def route() -> "asyncio.Task":
+            return asyncio.ensure_future(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+
+        first_call: Final = route()
+        assert await asyncio.to_thread(fake_router.first_build_started.wait, 30), "cold-start build never started"
+        waiting_calls: Final = [route() for _ in range(3)]
+        await asyncio.sleep(0)
+        fake_router.release.set()
+
+        assert await first_call is not None, "a failed route-index build must fall back to rule-based scoring"
+        waiting_results: Final = await asyncio.gather(*waiting_calls)
+        assert [result.model for result in waiting_results] == ["o1-preview"] * 3
+        assert fake_router.utterance_embedding_count("kubernetes deployment") == 1
+
+    @requires_semantic_router
+    def test_cold_start_callers_on_separate_event_loops_each_get_the_semantic_route(self, basic_config):
+        import threading
+
+        class OverlappingEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.first_build_started = threading.Event()
+                self.second_caller_done = threading.Event()
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                if not self.first_build_started.is_set():
+                    self.first_build_started.set()
+                    self.second_caller_done.wait(timeout=30)
+                return super().embedding(input, model, **kwargs)
+
+        fake_router: Final = OverlappingEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+        routed_models: Final[Dict[str, str]] = {}
+
+        def route_on_own_loop(name: str) -> None:
+            result: Final = asyncio.run(
+                router.async_pre_routing_hook(
+                    model="test-model",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+                )
+            )
+            assert result is not None
+            routed_models[name] = result.model
+
+        def route_second() -> None:
+            try:
+                route_on_own_loop("second")
+            finally:
+                fake_router.second_caller_done.set()
+
+        first: Final = threading.Thread(target=route_on_own_loop, args=("first",))
+        second: Final = threading.Thread(target=route_second)
+        first.start()
+        assert fake_router.first_build_started.wait(30), "cold-start build never started"
+        second.start()
+        first.join(60)
+        second.join(60)
+
+        assert routed_models == {"first": "o1-preview", "second": "o1-preview"}
+
+    @requires_semantic_router
+    def test_cold_start_build_on_another_event_loop_does_not_make_a_loop_build_twice(self, basic_config):
+        import threading
+
+        class BlockedEmbeddingRouter(FakeEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.build_attempts = 0
+                self.two_builds_started = threading.Event()
+                self.release = threading.Event()
+                self._count_lock = threading.Lock()
+
+            def embedding(self, input: List[str], model: str, **kwargs: object) -> object:
+                if not self.release.is_set():
+                    with self._count_lock:
+                        self.build_attempts += 1
+                        if self.build_attempts == 2:
+                            self.two_builds_started.set()
+                    self.release.wait(timeout=30)
+                return super().embedding(input, model, **kwargs)
+
+        fake_router: Final = BlockedEmbeddingRouter()
+        router: Final = ComplexityRouter(
+            model_name="test-router",
+            ctx=RoutingContext(fake_router),
+            complexity_router_config={
+                **basic_config,
+                "keyword_tier_rules": [{"keywords": ["kubernetes deployment"], "tier": "REASONING"}],
+                "semantic_keyword_matching": True,
+                "embedding_model": "fake-embed",
+                "match_threshold": 0.5,
+            },
+        )
+
+        async def route() -> str:
+            result: Final = await router.async_pre_routing_hook(
+                model="test-model",
+                request_kwargs={},
+                messages=[{"role": "user", "content": "roll out my k8s cluster"}],
+            )
+            assert result is not None
+            return result.model
+
+        other_loop_models: Final[List[str]] = []
+        other_loop: Final = threading.Thread(target=lambda: other_loop_models.append(asyncio.run(route())))
+        attempts_while_blocked: Final[List[int]] = []
+
+        async def two_callers_around_the_other_loop() -> List[str]:
+            first_call: Final = asyncio.ensure_future(route())
+            await asyncio.sleep(0)
+            other_loop.start()
+            assert await asyncio.to_thread(fake_router.two_builds_started.wait, 30), "the other loop never built"
+            second_call: Final = asyncio.ensure_future(route())
+            await asyncio.sleep(0.5)
+            attempts_while_blocked.append(fake_router.build_attempts)
+            fake_router.release.set()
+            return list(await asyncio.gather(first_call, second_call))
+
+        models: Final = asyncio.run(two_callers_around_the_other_loop())
+        other_loop.join(60)
+
+        assert attempts_while_blocked == [2], "a loop started a second build while its first was still running"
+        assert models == ["o1-preview", "o1-preview"]
+        assert other_loop_models == ["o1-preview"]
 
 
 class TestSemanticConfigValidation:
@@ -10601,8 +10958,8 @@ class TestContextAwareClassifier:
     def test_only_text_reminder_tails_are_ignored_for_new_asks(
         self, tail: list[dict[str, object]], expected: bool
     ) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _newest_turn_is_human_ask,
         )
 
@@ -10824,8 +11181,8 @@ class TestContextAwareClassifier:
 
     @pytest.mark.parametrize("envelope", _CODEX_ENVELOPES)
     def test_codex_envelopes_preserve_delegated_task_and_prior_context(self, envelope: str) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _extract_current_ask_and_system_prompt,
             _extract_prior_turns,
             _newest_turn_ask,
@@ -10852,8 +11209,8 @@ class TestContextAwareClassifier:
 
     @pytest.mark.parametrize("envelope", _CODEX_ENVELOPES)
     def test_codex_marker_override_and_incomplete_blocks_preserve_text(self, envelope: str) -> None:
+        from litellm.litellm_core_utils.harness_context import CODEX_MARKERS as _CODEX_REMINDER_MARKERS
         from litellm.router_strategy.complexity_router.complexity_router import (
-            _CODEX_REMINDER_MARKERS,
             _strip_reminder_blocks,
         )
 
@@ -13528,7 +13885,7 @@ class TestTierDefinitions:
                     "tiers": {"ONLY": "gpt-4o-mini"},
                     "fallback_tier": "ONLY",
                 },
-                "between 2 and 8",
+                "between 2 and 32",
             ),
             (
                 {
@@ -13554,6 +13911,20 @@ class TestTierDefinitions:
         tier set, must fail at config write rather than misroute silently at request time."""
         with pytest.raises(ValidationError, match=error_match):
             ComplexityRouterConfig(**{**_custom_tier_config(), **patch})
+
+    @pytest.mark.parametrize("count,accepted", [(19, True), (32, True), (33, False)])
+    def test_custom_tier_count_limit(self, count: int, accepted: bool) -> None:
+        names: Final = tuple(f"WORK_{index}" for index in range(count))
+        config: Final = _custom_tier_config(
+            tier_definitions=[{"name": name, "description": f"work type {name}"} for name in names],
+            tiers={name: "gpt-4o-mini" for name in names},
+            fallback_tier=names[0],
+        )
+        if not accepted:
+            with pytest.raises(ValidationError, match="between 2 and 32"):
+                ComplexityRouterConfig(**config)
+            return
+        assert ComplexityRouterConfig(**config).tier_names() == names
 
     def test_custom_tier_companion_fields_require_tier_definitions(self):
         with pytest.raises(ValidationError, match="fallback_tier requires tier_definitions"):
@@ -18527,4 +18898,265 @@ async def test_custom_classifier_failure_preserves_plan_floor_and_direct_default
     assert result.routing_decision is not None
     assert result.routing_decision.get("tier") == (
         ("premium" if planned_model == "premium-model" else "careful") if plan_mode else None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured_cap, db_loaded, reasoning_effort",
+    [
+        (1, False, None),
+        (64, False, None),
+        ("omitted", False, None),
+        (None, False, None),
+        (64, True, None),
+        ("omitted", False, "high"),
+        (8192, False, "high"),
+    ],
+)
+@pytest.mark.parametrize("deployment_cap", [None, 32])
+@pytest.mark.parametrize("truncated", [False, True])
+async def test_llm_classifier_call_caps_the_output_tokens_bedrock_reserves(
+    configured_cap: int | None | Literal["omitted"],
+    db_loaded: bool,
+    reasoning_effort: Literal["high"] | None,
+    deployment_cap: int | None,
+    truncated: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    classifier_llm_config: Final = {
+        "model": "classifier",
+        "timeout_ms": 2000,
+        **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
+        **({"max_output_tokens": configured_cap} if configured_cap != "omitted" else {}),
+    }
+    model_list: Final = [
+        {
+            "model_name": "auto",
+            "litellm_params": {
+                "model": "auto_router/complexity_router",
+                "complexity_router_config": {
+                    "tiers": {"SIMPLE": "cheap", "REASONING": "capable"},
+                    "default_model": "capable",
+                    "classifier_type": "llm",
+                    "classifier_fallback": "default_model",
+                    "classifier_llm_config": classifier_llm_config,
+                },
+            },
+        },
+        {
+            "model_name": "classifier",
+            "litellm_params": {
+                "model": (
+                    "bedrock/anthropic.claude-3-7-sonnet-20250219-v1:0"
+                    if reasoning_effort is not None
+                    else "bedrock/global.anthropic.claude-haiku-5-5"
+                ),
+                "aws_region_name": "us-east-1",
+                "aws_access_key_id": "test-key",
+                "aws_secret_access_key": "test-secret",
+                **({"max_tokens": deployment_cap} if deployment_cap is not None else {}),
+            },
+        },
+        {"model_name": "cheap", "litellm_params": {"model": "openai/test-cheap", "api_key": "test-key"}},
+        {"model_name": "capable", "litellm_params": {"model": "openai/test-capable", "api_key": "test-key"}},
+    ]
+    router: Final = Router(model_list=model_list[1:] if db_loaded else model_list)
+    if db_loaded:
+        assert (
+            router.upsert_deployment(
+                Deployment(**{**model_list[0], "model_info": {"id": "db-auto-cap", "db_model": True}})
+            )
+            is not None
+        )
+    with respx.mock(assert_all_mocked=True) as upstream:
+        converse: Final = upstream.post(host="bedrock-runtime.us-east-1.amazonaws.com").respond(
+            200,
+            json={
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"text": '{"tier":' if truncated else '{"tier": "SIMPLE"}'}],
+                    }
+                },
+                "stopReason": "max_tokens" if truncated else "end_turn",
+                "usage": {"inputTokens": 900, "outputTokens": 8, "totalTokens": 908},
+            },
+        )
+        response: Final = await router.async_pre_routing_hook(
+            model="auto",
+            request_kwargs={"max_tokens": 17},
+            messages=[{"role": "user", "content": "rename this variable"}],
+        )
+
+        sent: Final = json.loads(converse.calls.last.request.content)
+        if db_loaded:
+            assert (
+                router.upsert_deployment(
+                    Deployment(
+                        model_name="auto",
+                        model_info={"id": "db-auto-cap", "db_model": True},
+                        litellm_params={
+                            "model": "auto_router/complexity_router",
+                            "complexity_router_config": {
+                                "tiers": {"SIMPLE": "cheap", "REASONING": "capable"},
+                                "default_model": "capable",
+                                "classifier_type": "llm",
+                                "classifier_fallback": "default_model",
+                                "classifier_llm_config": {**classifier_llm_config, "max_output_tokens": 128},
+                            },
+                        },
+                    )
+                )
+                is not None
+            )
+            updated: Final = await router.async_pre_routing_hook(
+                model="auto", request_kwargs={}, messages=[{"role": "user", "content": "rename another variable"}]
+            )
+            assert updated is not None and updated.model == ("capable" if truncated else "cheap")
+            assert json.loads(converse.calls.last.request.content)["inferenceConfig"]["maxTokens"] == 128
+
+    assert response is not None and response.model == ("capable" if truncated else "cheap")
+    assert response.routing_decision["cause"] == ("default_model_fallback" if truncated else "llm_classifier")
+    expected_cap: Final = (
+        configured_cap
+        if isinstance(configured_cap, int)
+        else deployment_cap
+        if deployment_cap is not None
+        else 8192
+        if reasoning_effort == "high"
+        else None
+    )
+    assert sent["inferenceConfig"].get("maxTokens") == expected_cap
+    if expected_cap is None:
+        assert "maxTokens" not in sent["inferenceConfig"]
+    if reasoning_effort is not None:
+        assert sent["additionalModelRequestFields"]["thinking"]["budget_tokens"] == 4096
+
+
+@pytest.mark.parametrize("cap", [0, -1])
+def test_classifier_output_cap_rejects_nonpositive_values(cap: int) -> None:
+    with pytest.raises(ValidationError, match="max_output_tokens"):
+        ClassifierLLMConfig(model="classifier", max_output_tokens=cap)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_cap", [64, None, "omitted"])
+@pytest.mark.parametrize("deployment_cap", [None, 8192])
+async def test_encrypted_classifier_sends_its_own_output_cap(
+    configured_cap: int | None | Literal["omitted"], deployment_cap: int | None, native_classifier_http: MagicMock
+) -> None:
+    native: Final = Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {
+                    "model": "openai/gpt-6-astra",
+                    "api_key": "test-key",
+                    "api_base": "https://classifier.test/v1",
+                    **({"max_output_tokens": deployment_cap} if deployment_cap is not None else {}),
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    router: Final = ComplexityRouter(
+        model_name="encrypted-router",
+        ctx=RoutingContext(native),
+        complexity_router_config={
+            "tiers": {"SIMPLE": "cheap-model", "REASONING": "deep-model"},
+            "classifier_type": "llm",
+            "classifier_llm_config": {
+                "model": "classifier",
+                "timeout_ms": 5000,
+                **({"max_output_tokens": configured_cap} if configured_cap != "omitted" else {}),
+            },
+            "default_model": "cheap-model",
+            "session_affinity": False,
+            "deployment_affinity": False,
+        },
+    )
+    result: Final = await router.async_pre_routing_hook(
+        model="encrypted-router",
+        request_kwargs={"input": [_encrypted_agent_task()], "max_output_tokens": 17},
+    )
+    assert result.model == "deep-model"
+    assert result.routing_decision["cause"] == "llm_classifier"
+    native_classifier_http.assert_called_once()
+    request: Final = native_classifier_http.call_args.args[0]
+    assert request.url.path == "/v1/responses"
+    body: Final = json.loads(request.content)
+    if isinstance(configured_cap, int):
+        assert body["max_output_tokens"] == configured_cap
+    elif deployment_cap is not None:
+        assert body["max_output_tokens"] == deployment_cap
+    else:
+        assert "max_output_tokens" not in body
+    assert "max_tokens" not in body
+    assert "max_completion_tokens" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_cap", [None, 64])
+@pytest.mark.parametrize("deployment_key", [None, "max_tokens", "max_completion_tokens"])
+async def test_classifier_cap_overrides_openai_deployment_token_limits(
+    configured_cap: int | None, deployment_key: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {
+                    "model": "openai/gpt-6-astra",
+                    "api_key": "test-key",
+                    "api_base": "https://classifier.test/v1",
+                    **({deployment_key: 8192} if deployment_key is not None else {}),
+                },
+            },
+        ],
+        num_retries=0,
+    )
+    classifier: Final = ComplexityRouter(
+        model_name="auto",
+        ctx=RoutingContext(router),
+        complexity_router_config={
+            "tiers": {"SIMPLE": "cheap", "REASONING": "capable"},
+            "default_model": "capable",
+            "classifier_type": "llm",
+            "classifier_llm_config": {
+                "model": "classifier",
+                "timeout_ms": 5000,
+                "max_output_tokens": configured_cap,
+            },
+        },
+    )
+    with respx.mock(assert_all_mocked=True) as upstream:
+        endpoint: Final = upstream.post("https://classifier.test/v1/chat/completions").respond(
+            200,
+            json={
+                "id": "chatcmpl-classifier",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-6-astra",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": '{"tier":"SIMPLE"}'},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+        result: Final = await classifier.async_pre_routing_hook(
+            model="auto", request_kwargs={}, messages=[{"role": "user", "content": "rename this variable"}]
+        )
+
+    assert result.model == "cheap"
+    assert result.routing_decision["cause"] == "llm_classifier"
+    sent: Final = json.loads(endpoint.calls.last.request.content)
+    expected_cap: Final = configured_cap if configured_cap is not None else 8192 if deployment_key is not None else None
+    assert {key: sent[key] for key in OUTPUT_TOKEN_CEILING_PARAMS if key in sent} == (
+        {"max_completion_tokens": expected_cap} if expected_cap is not None else {}
     )

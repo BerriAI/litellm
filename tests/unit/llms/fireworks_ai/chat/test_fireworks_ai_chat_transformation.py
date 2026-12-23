@@ -13,6 +13,7 @@ from pydantic import ValidationError
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
+from litellm.cost_calculator import response_cost_calculator
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.fireworks_ai.chat.transformation import FireworksAIConfig
@@ -1906,6 +1907,19 @@ def test_custom_firerouter_id_accepts_the_same_tool_choice_and_reasoning_params_
     assert {"tools", "tool_choice", "reasoning_effort"} <= set(params), params
 
 
+@pytest.mark.parametrize("model", ["ultramarine-1-flash", "ultramarine-1-flash-us"])
+def test_ultramarine_1_flash_accepts_tools_and_tool_choice(model: str) -> None:
+    params: Final = litellm.get_optional_params(
+        model=f"accounts/fireworks/models/{model}",
+        custom_llm_provider="fireworks_ai",
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        tool_choice="auto",
+    )
+
+    assert [tool["function"]["name"] for tool in params["tools"]] == ["get_weather"]
+    assert params["tool_choice"] == "auto"
+
+
 @pytest.mark.parametrize("model", ["firerouter-v2", "models/firerouter-opus", "routers/firerouter-opus"])
 def test_names_that_only_start_with_firerouter_do_not_inherit_the_firerouter_row(model: str) -> None:
     params: Final = FireworksAIConfig().get_supported_openai_params(model)
@@ -2554,3 +2568,43 @@ def test_fireworks_request_rewrites_tools_without_touching_the_callers_tool() ->
         }
     ]
     assert tools == tools_before
+
+
+def test_firerouter_reported_cost_is_billed_as_is_and_served_model_header_is_kept(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "cost_discount_config", {"fireworks_ai": 0.5})
+    raw: Final = httpx.Response(
+        status_code=200,
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "glm-5p3-flash",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120, "cost": 0.004},
+        },
+        headers={"x-firerouter-served-model": "glm-5p3-flash"},
+        request=httpx.Request("POST", "https://api.fireworks.ai/inference/v1/chat/completions"),
+    )
+    response: Final = FireworksAIConfig().transform_response(
+        model="accounts/fireworks/routers/auto",
+        raw_response=raw,
+        model_response=ModelResponse(),
+        logging_obj=MagicMock(),
+        request_data={},
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={},
+        litellm_params={},
+        encoding=None,
+    )
+
+    assert response.hidden_params["additional_headers"]["llm_provider-x-firerouter-served-model"] == "glm-5p3-flash"
+    assert (
+        response_cost_calculator(
+            response_object=response,
+            model="accounts/fireworks/routers/auto",
+            custom_llm_provider="fireworks_ai",
+            call_type="completion",
+            optional_params={},
+        )
+        == 0.004
+    )

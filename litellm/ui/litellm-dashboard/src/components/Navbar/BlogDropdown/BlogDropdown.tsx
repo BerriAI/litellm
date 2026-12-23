@@ -1,4 +1,4 @@
-import { useDisableBlogPosts } from "@/app/(dashboard)/hooks/useDisableBlogPosts";
+import { useBlogPostsHidden } from "@/app/(dashboard)/hooks/blogPosts/useBlogPostsHidden";
 import { useBlogPosts, type BlogPost } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
 import { NAV_PRODUCT_LINK_CLASS } from "@/components/Navbar/navProductLinkClass";
 import { Button } from "@/components/ui/button";
@@ -13,9 +13,9 @@ import { ChevronDown, LoaderCircle } from "lucide-react";
 import React from "react";
 import { useTranslation } from "react-i18next";
 
-function formatDate(dateStr: string): string {
+function formatDate(dateStr: string, language: string): string {
   const date = new Date(dateStr + "T00:00:00");
-  return date.toLocaleDateString("en-US", {
+  return date.toLocaleDateString(language, {
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -23,12 +23,12 @@ function formatDate(dateStr: string): string {
 }
 
 export const BlogDropdown: React.FC = () => {
-  const { t } = useTranslation();
-  const disableBlogPosts = useDisableBlogPosts();
+  const { t, i18n } = useTranslation();
+  const hidden = useBlogPostsHidden();
 
   const { data, isLoading, isError, refetch } = useBlogPosts();
 
-  if (disableBlogPosts) {
+  if (hidden) {
     return null;
   }
 
@@ -65,7 +65,7 @@ export const BlogDropdown: React.FC = () => {
                 {post.title}
               </h5>
               <span className="text-muted-foreground" style={{ fontSize: 11 }}>
-                {formatDate(post.date)}
+                {formatDate(post.date, i18n.language)}
               </span>
               <p className="line-clamp-2">{post.description}</p>
             </a>

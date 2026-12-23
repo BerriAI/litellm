@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import userEvent from "@testing-library/user-event";
 import { FormProvider, useForm } from "react-hook-form";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "@/lib/toast";
 import { renderWithProviders } from "../../tests/test-utils";
 import { alertingSettingsCall, getCallbackConfigsCall, getCallbacksCall, setCallbacksCall } from "./networking";
 import Settings, { backendCallbackLogoSrc, CallbackSelector } from "./settings";
@@ -81,7 +82,7 @@ describe("Settings", () => {
     renderWithProviders(<Settings {...defaultProps} />);
 
     await waitFor(() => {
-      expect(screen.getByText("Active Logging Callbacks")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Logging & Alerts", level: 1 })).toBeInTheDocument();
     });
   });
 
@@ -89,6 +90,238 @@ describe("Settings", () => {
     renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
 
     expect(await screen.findByRole("tab", { name: "Alerting Types" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("saves a cleared Slack webhook alongside the inherited default without resending unchanged alerts", async () => {
+    const fallback = "https://example.invalid/default";
+    const custom = "https://example.invalid/exceptions";
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [
+        {
+          name: "slack",
+          variables: { SLACK_WEBHOOK_URL: fallback },
+          alerts_to_webhook: { llm_exceptions: custom },
+          active_alerts: ["llm_exceptions"],
+        },
+      ],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    const exceptions = await screen.findByDisplayValue(custom);
+    fireEvent.input(exceptions, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes", exact: true }));
+
+    await waitFor(() =>
+      expect(setCallbacksCall).toHaveBeenCalledWith(defaultProps.accessToken, {
+        general_settings: {
+          alert_to_webhook_url: expect.objectContaining({
+            llm_exceptions: "",
+            llm_too_slow: fallback,
+          }),
+        },
+      }),
+    );
+  });
+
+  const openAlertingTypes = async (activeAlerts: string[]) => {
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "slack", variables: {}, active_alerts: activeAlerts }],
+    });
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+    const save = screen.getByRole("button", { name: "Save Changes", exact: true });
+    await waitFor(() => expect(save).toBeEnabled());
+    const row = await screen.findByRole("row", { name: /LLM Exceptions/i });
+    return { save, toggle: within(row).getByRole("switch") };
+  };
+  const sentSettings = () => vi.mocked(setCallbacksCall).mock.calls.map(([, payload]) => payload.general_settings);
+
+  it("shows the success message after a save succeeds", async () => {
+    const success = vi.spyOn(toast, "success");
+    const { save } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(save);
+
+    await waitFor(() => expect(success).toHaveBeenCalledWith("Alerts updated successfully"));
+  });
+
+  it("shows only the error when a save fails, and sends the change again on retry", async () => {
+    const success = vi.spyOn(toast, "success");
+    const failed = vi.spyOn(toast, "fromError");
+    const failure = new Error("database unavailable");
+    vi.mocked(setCallbacksCall).mockRejectedValueOnce(failure);
+    const { save, toggle } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(toggle);
+    fireEvent.click(save);
+    await waitFor(() => expect(failed).toHaveBeenCalledWith(failure));
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(success).not.toHaveBeenCalled();
+
+    fireEvent.click(save);
+    await waitFor(() => expect(success).toHaveBeenCalledTimes(1));
+    expect(sentSettings().map((settings) => settings.alert_types)).toEqual([[], []]);
+  });
+
+  it("keeps Save disabled while the settings are loading", async () => {
+    mockGetCallbacksCall.mockReturnValue(new Promise(() => {}));
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    expect(screen.getByRole("button", { name: "Save Changes", exact: true })).toBeDisabled();
+  });
+
+  it("says why Save is off when the settings fail to load, and loads them on retry", async () => {
+    mockGetCallbacksCall.mockRejectedValueOnce(new Error("database unavailable"));
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+    const save = screen.getByRole("button", { name: "Save Changes", exact: true });
+
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent(
+      "Could not load the saved alert settings, so saving is turned off until they load",
+    );
+    expect(save).toBeDisabled();
+
+    mockGetCallbacksCall.mockResolvedValue({
+      callbacks: [],
+      available_callbacks: {},
+      alerts: [{ name: "slack", variables: {}, active_alerts: ["llm_exceptions"] }],
+    });
+    fireEvent.click(within(notice).getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const row = await screen.findByRole("row", { name: /LLM Exceptions/i });
+    expect(within(row).getByRole("switch")).toBeChecked();
+  });
+
+  it("keeps the notice and Save off when the retry fails too", async () => {
+    mockGetCallbacksCall.mockRejectedValue(new Error("database unavailable"));
+    renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+
+    fireEvent.click(within(await screen.findByRole("alert")).getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => expect(mockGetCallbacksCall).toHaveBeenCalledTimes(2));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save Changes", exact: true })).toBeDisabled();
+    expect(setCallbacksCall).not.toHaveBeenCalled();
+  });
+
+  it("keeps Save disabled while a save is running", async () => {
+    const pending = Promise.withResolvers<void>();
+    vi.mocked(setCallbacksCall).mockReturnValueOnce(pending.promise);
+    const { save } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(save);
+    await waitFor(() => expect(save).toBeDisabled());
+    fireEvent.click(save);
+    await act(async () => pending.resolve());
+
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(setCallbacksCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves alert_types out when the selection ends where it started", async () => {
+    const { save, toggle } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    fireEvent.click(save);
+
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+    expect(sentSettings()[0]).not.toHaveProperty("alert_types");
+  });
+
+  it("sends a changed selection once, then leaves it out of the next save", async () => {
+    const { save, toggle } = await openAlertingTypes(["llm_exceptions"]);
+
+    fireEvent.click(toggle);
+    fireEvent.click(save);
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(2));
+
+    expect(sentSettings()[0]).toHaveProperty("alert_types", []);
+    expect(sentSettings()[1]).not.toHaveProperty("alert_types");
+  });
+
+  describe("agent change alerts", () => {
+    const changeAlerts = ["agent_change_proposed", "agent_change_decided"];
+    const openWith = async (slack: Record<string, unknown>, response: Record<string, unknown> = {}) => {
+      const alert = { name: "slack", variables: { SLACK_WEBHOOK_URL: null }, alerts_to_webhook: null, ...slack };
+      const callbacks = { callbacks: [], available_callbacks: [], alerts: [alert], ...response };
+      mockGetCallbacksCall.mockResolvedValue(callbacks);
+      renderWithProviders(<Settings {...defaultProps} />, { searchParams: { tab: "alerting-types" } });
+      const save = screen.getByRole("button", { name: "Save Changes" });
+      await waitFor(() => expect(save).toBeEnabled());
+      return save;
+    };
+    const savedOnce = async (save: HTMLElement) => {
+      fireEvent.click(save);
+      await waitFor(() => expect(setCallbacksCall).toHaveBeenCalledTimes(1));
+      return sentSettings()[0];
+    };
+    const sentWebhooks = (settings: ReturnType<typeof sentSettings>[number]) =>
+      Object.keys(settings?.alert_to_webhook_url ?? {}).filter((key) => changeAlerts.includes(key));
+
+    it("are not offered or saved while change requests are off", async () => {
+      const save = await openWith({ active_alerts: ["llm_exceptions"] });
+
+      expect(screen.queryByText("Agent change proposed")).not.toBeInTheDocument();
+      expect(screen.queryByText("Agent change decided")).not.toBeInTheDocument();
+      expect(sentWebhooks(await savedOnce(save))).toEqual([]);
+    });
+
+    it("are offered while on, without joining a stored list or gaining a webhook", async () => {
+      const save = await openWith({ active_alerts: ["llm_exceptions"] }, { agent_change_alerts: true });
+
+      const row = screen.getByRole("row", { name: /Agent change proposed/i });
+      expect(within(row).getByRole("switch")).not.toBeChecked();
+      expect(screen.getByText("Agent change decided")).toBeInTheDocument();
+      const unchanged = await savedOnce(save);
+      expect(unchanged).not.toHaveProperty("alert_types");
+      expect(sentWebhooks(unchanged)).toEqual([]);
+    });
+
+    it("are saved like the others when switched on", async () => {
+      const save = await openWith({ active_alerts: ["llm_exceptions"] }, { agent_change_alerts: true });
+
+      fireEvent.click(within(screen.getByRole("row", { name: /Agent change decided/i })).getByRole("switch"));
+
+      expect(await savedOnce(save)).toHaveProperty("alert_types", ["llm_exceptions", "agent_change_decided"]);
+    });
+
+    it("keep what was stored for them while their rows are hidden", async () => {
+      const urls = ["https://example.invalid/one", "https://example.invalid/two"];
+      const save = await openWith({
+        active_alerts: ["llm_exceptions", "agent_change_proposed"],
+        alerts_to_webhook: { agent_change_proposed: urls },
+      });
+
+      fireEvent.click(within(screen.getByRole("row", { name: /LLM Exceptions/i })).getByRole("switch"));
+      const settings = await savedOnce(save);
+
+      expect(screen.queryByText("Agent change proposed")).not.toBeInTheDocument();
+      expect(settings).toHaveProperty("alert_types", ["agent_change_proposed"]);
+      expect(settings?.alert_to_webhook_url).toHaveProperty("agent_change_proposed", urls);
+      expect(sentWebhooks(settings)).toEqual(["agent_change_proposed"]);
+    });
+  });
+
+  it("opens callback creation from inside the Logging Callbacks tab only", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<Settings {...defaultProps} />);
+
+    const panel = screen.getByRole("tabpanel", { name: "Logging Callbacks" });
+    expect(within(panel).getByRole("heading", { name: "Active Logging Callbacks" })).toBeInTheDocument();
+    await user.click(within(panel).getByRole("button", { name: "Add Callback" }));
+    expect(screen.getByRole("dialog", { name: "Add Logging Callback" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("tab", { name: "Alerting Types" }));
+    expect(screen.queryByRole("button", { name: "Add Callback" })).not.toBeInTheDocument();
   });
 
   it("should display additional settings tabs", async () => {
@@ -150,7 +383,7 @@ describe("Settings", () => {
     renderWithProviders(<Settings {...defaultProps} />);
 
     await waitFor(() => {
-      expect(screen.getByText("Active Logging Callbacks")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Logging & Alerts", level: 1 })).toBeInTheDocument();
     });
 
     await waitFor(() => {
@@ -250,6 +483,12 @@ describe("Settings", () => {
             options: ["http/protobuf", "http/json"],
             required: false,
           },
+          LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS: {
+            type: "boolean",
+            ui_name: "Emit Background Service Spans",
+            default: "true",
+            required: false,
+          },
         },
       },
     ]);
@@ -262,6 +501,24 @@ describe("Settings", () => {
     await user.click(await screen.findByTestId("callback-action-edit"));
     return user;
   };
+
+  it("shows the background service span toggle on by default and saves it off", async () => {
+    const envVar = "LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS";
+    mockOtelCallback({ OTEL_ENDPOINT: "http://collector:4318", [envVar]: null });
+    const user = await openOtelEditModal();
+
+    const toggle = await screen.findByRole("switch", { name: "Emit Background Service Spans" });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => {
+      expect(vi.mocked(setCallbacksCall)).toHaveBeenCalledWith(
+        "token",
+        expect.objectContaining({ environment_variables: expect.objectContaining({ [envVar]: "false" }) }),
+      );
+    });
+  });
 
   it("should post the chosen export protocol when a select dynamic param is saved", async () => {
     mockOtelCallback({ OTEL_ENDPOINT: "http://collector:4318" });
@@ -560,7 +817,7 @@ describe("Settings", () => {
     renderWithProviders(<Settings {...defaultProps} />);
 
     await waitFor(() => {
-      expect(screen.getByText("Active Logging Callbacks")).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Logging & Alerts", level: 1 })).toBeInTheDocument();
     });
 
     expect(screen.getByText("CloudZero Cost Tracking")).toBeInTheDocument();

@@ -12,17 +12,19 @@ pub(super) struct NameIndex {
 impl NameIndex {
     pub(super) fn scan<R: Rows>(rows: &R) -> Self {
         let mut index = Self::default();
-        rows.scan(&mut |key, group| {
-            index.by_folded.insert(R::fold(key), key.to_owned());
-            if let Some(group) = group {
-                index
-                    .by_group
-                    .entry(group.to_owned())
-                    .or_default()
-                    .push(key.to_owned());
-            }
-        });
+        rows.scan(&mut |key, group| index.append::<R>(key, group));
         index
+    }
+
+    /// Adds a key that comes after every key already held
+    pub(super) fn append<R: Rows>(&mut self, key: &str, group: Option<&str>) {
+        self.by_folded.insert(R::fold(key), key.to_owned());
+        if let Some(group) = group {
+            self.by_group
+                .entry(group.to_owned())
+                .or_default()
+                .push(key.to_owned());
+        }
     }
 
     pub(super) fn key_for(&self, folded: &str) -> Option<&str> {

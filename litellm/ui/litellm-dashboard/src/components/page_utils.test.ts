@@ -5,7 +5,7 @@
 
 import { describe, it, expect } from "vitest";
 import { getAvailablePages } from "./page_utils";
-import { menuGroups } from "./LeftNav";
+import { menuGroups, visibleMenuGroups, type MenuGroup, type MenuVisibilityContext } from "./LeftNav";
 import { pageDescriptions } from "./page_metadata";
 import { internalUserRoles } from "@/utils/roles";
 
@@ -23,6 +23,9 @@ const isPageAccessibleToInternalUsers = (pageRoles?: string[]): boolean => {
   // Check if any of the page's roles match internal user roles
   return pageRoles.some((role) => internalUserRoles.includes(role));
 };
+
+const visiblePageKeys = (groups: MenuGroup[]): string[] =>
+  groups.flatMap((group) => group.items).flatMap((item) => [item, ...(item.children ?? [])].map(({ page }) => page));
 
 describe("Page Utils - LeftNav Sync", () => {
   it("should return all pages from leftnav configuration", () => {
@@ -200,6 +203,31 @@ describe("Page Utils - LeftNav Sync", () => {
       label: "Projects",
       group: "ACCESS CONTROL",
     });
+  });
+
+  it.each([
+    { name: "an org admin", isOrgAdmin: true, isTeamAdmin: false },
+    { name: "a team admin", isOrgAdmin: false, isTeamAdmin: true },
+    { name: "a plain internal user", isOrgAdmin: false, isTeamAdmin: false },
+  ])("hides no sidebar page from $name when every page in the picker is enabled", ({ isOrgAdmin, isTeamAdmin }) => {
+    const context: MenuVisibilityContext = {
+      userRole: "Internal User",
+      isOrgAdmin,
+      isTeamAdmin,
+      isViewOnly: false,
+      hasAppGrant: false,
+      lensConnected: false,
+      enabledPagesInternalUsers: null,
+    };
+    const withDefaultVisibility = visiblePageKeys(visibleMenuGroups(menuGroups, context));
+    const withEveryPickerPageEnabled = visiblePageKeys(
+      visibleMenuGroups(menuGroups, {
+        ...context,
+        enabledPagesInternalUsers: getAvailablePages().map((page) => page.page),
+      }),
+    );
+
+    expect(withEveryPickerPageEnabled).toEqual(withDefaultVisibility);
   });
 
   it("should match the structure expected by PageVisibilitySettings component", () => {

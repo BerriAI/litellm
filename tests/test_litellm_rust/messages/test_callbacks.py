@@ -35,6 +35,8 @@ pytestmark = pytest.mark.requires_rust_extension
 
 _OBJECT: Final = TypeAdapter(dict[str, object])
 _HEADERS: Final = TypeAdapter(dict[str, str])
+_MESSAGE_LIST: Final = TypeAdapter(list[dict[str, object]])
+_CARD_PROMPT: Final = ({"role": "user", "content": "my card is 4111 1111 1111 1111"},)
 
 
 @pytest.fixture
@@ -123,7 +125,7 @@ async def test_pre_api_call_sees_the_wire_body(server: RecordingServer) -> None:
 
 
 @pytest.mark.asyncio
-async def test_pre_api_call_of_a_retried_call_keeps_the_provider_out_of_the_litellm_params(
+async def test_pre_api_call_of_a_retried_call_logs_the_provider_in_the_litellm_params(
     server: RecordingServer,
 ) -> None:
     recorder: Final = RecordingLogger()
@@ -146,7 +148,7 @@ async def test_pre_api_call_of_a_retried_call_keeps_the_provider_out_of_the_lite
     assert_served_natively(server, count=2)
     for pre_call in pre_calls:
         assert isinstance(pre_call.kwargs, dict)
-        assert "custom_llm_provider" not in _OBJECT.validate_python(pre_call.kwargs["litellm_params"])
+        assert _OBJECT.validate_python(pre_call.kwargs["litellm_params"])["custom_llm_provider"] == "anthropic"
 
 
 @pytest.mark.asyncio
@@ -213,7 +215,7 @@ async def test_success_event_logs_the_sent_messages_and_the_callers_params(serve
     assert_served_natively(server, response)
     sent: Final = server.requests[0].body
     assert isinstance(sent, dict)
-    assert sent["messages"][1]["content"] == [{**tool_use, "id": "functions_Bash_0"}]
+    assert sent["messages"][1]["content"] == [tool_use]
     assert isinstance(success[0].kwargs, dict)
     logged: Final = _OBJECT.validate_python(success[0].kwargs["standard_logging_object"])
     assert logged["messages"] == sent["messages"]
@@ -334,6 +336,35 @@ async def test_pre_call_deployment_hook_can_delete_keywords(server: RecordingSer
     assert "system" not in sent.body
     assert "x-deleted" not in sent.headers
     assert sent.headers["x-kept"] == "keep this header"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args,kwargs",
+    (
+        pytest.param((), {"max_tokens": 64, "messages": list(_CARD_PROMPT), "model": MESSAGES_MODEL}, id="keywords"),
+        pytest.param((64, list(_CARD_PROMPT), MESSAGES_MODEL), {}, id="positional"),
+    ),
+)
+async def test_pre_call_deployment_hook_masks_a_positional_prompt_like_its_keyword_twin(
+    server: RecordingServer, args: tuple[object, ...], kwargs: dict[str, object]
+) -> None:
+    class MaskPrompt(CustomLogger):
+        async def async_pre_call_deployment_hook(
+            self, kwargs: dict[str, object], call_type: object
+        ) -> dict[str, object]:
+            messages: Final = _MESSAGE_LIST.validate_python(kwargs["messages"])
+            return {**kwargs, "messages": [{**message, "content": "[masked]"} for message in messages]}
+
+    with rebound(litellm, "callbacks", [MaskPrompt()]):
+        response: Final = await litellm.anthropic_messages(
+            *args, **kwargs, api_key="test-key", api_base=server.base_url
+        )
+
+    assert_served_natively(server, response)
+    sent: Final = server.requests[0].body
+    assert isinstance(sent, dict)
+    assert sent["messages"] == [{"role": "user", "content": "[masked]"}]
 
 
 @pytest.mark.asyncio

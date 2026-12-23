@@ -11,7 +11,7 @@ use litellm_inference_ocr::provider_config;
 use litellm_llms::base_llm::ocr::settings::OcrSettings;
 use pyo3::prelude::*;
 
-use super::NativeCall;
+use super::RustCall;
 
 use crate::{
     coercion::FieldSpec,
@@ -24,7 +24,7 @@ const ENABLE_AZURE_AD_TOKEN_REFRESH: FieldSpec<bool> =
         Ok(field.exact_true())
     });
 
-fn run_ocr(py: Python<'_>, call: NativeCall<'_>, asynchronous: bool) -> PyResult<Py<PyAny>> {
+fn run_ocr(py: Python<'_>, call: RustCall<'_>, asynchronous: bool) -> PyResult<Py<PyAny>> {
     let (arguments, hooks) =
         crate::routes::call_hooks(py, LoggingOperation::Ocr, &call, asynchronous)?;
     crate::routes::run_public_call(
@@ -62,12 +62,12 @@ fn project_provider_defaults(snapshot: &Snapshot<'_>) -> PyResult<OcrSettings> {
 }
 
 #[pyfunction]
-pub(crate) fn ocr(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn ocr(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>> {
     run_ocr(py, call, false)
 }
 
 #[pyfunction]
-pub(crate) fn aocr(py: Python<'_>, call: NativeCall<'_>) -> PyResult<Py<PyAny>> {
+pub(crate) fn aocr(py: Python<'_>, call: RustCall<'_>) -> PyResult<Py<PyAny>> {
     run_ocr(py, call, true)
 }
 

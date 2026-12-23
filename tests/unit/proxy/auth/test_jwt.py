@@ -25,6 +25,7 @@ from litellm.caching.caching import DualCache
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.team_membership import LiteLLM_TeamMembership
 from litellm.proxy._types import (
+    JWTIssuerConfig,
     JWTLiteLLMRoleMap,
     LiteLLM_JWTAuth,
     LiteLLM_OrganizationTable,
@@ -35,7 +36,7 @@ from litellm.proxy.auth import core
 from litellm.proxy.auth import jwt as proxy_jwt
 from litellm.proxy.auth.host.facts import EndUserRow
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.rust_bridge._native import RustAuthSettings, RustIdentity
+from litellm.rust_bridge._rust import RustAuthSettings, RustIdentity
 from litellm.types.proxy.agent_identity import ManagedAgentContext
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 
@@ -64,7 +65,7 @@ def prisma_client():
     from litellm.proxy.proxy_cli import append_query_params
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
-    proxy_logging_obj = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging_obj = ProxyLogging(user_api_key_cache=UserApiKeyCache())
 
     ### add connection pool + pool timeout args
     params = {"connection_limit": 100, "pool_timeout": 60}
@@ -266,6 +267,19 @@ def test_jwt_user_takes_its_role_and_limits_from_its_user_row(
     )
 
 
+@pytest.mark.parametrize(("is_proxy_admin", "expected"), [(False, 2), (True, None)])
+def test_jwt_user_carries_its_parallel_request_cap_unless_it_is_a_proxy_admin(
+    jwt_identity: Callable[..., RustIdentity.Jwt], is_proxy_admin: bool, expected: int | None
+) -> None:
+    user: Final = LiteLLM_UserTable(user_id="u", user_role="internal_user", max_parallel_requests=2)
+
+    token: Final = proxy_jwt.auth_from_result(
+        proxy_jwt.jwt_result(jwt_identity(user=user, is_proxy_admin=is_proxy_admin), "jwt")
+    )
+
+    assert token.user_max_parallel_requests == expected
+
+
 def test_jwt_result_carries_every_row_the_identity_names(
     jwt_identity: Callable[..., RustIdentity.Jwt],
 ) -> None:
@@ -297,6 +311,15 @@ def test_jwt_result_carries_every_row_the_identity_names(
         result["end_user_object"],
     ) == ("jwt", team, membership, org, end_user)
     assert proxy_jwt.auth_from_result(result).team_tpm_limit == 9
+
+
+def test_only_direct_jwt_admission_proves_the_calling_agent(jwt_identity: Callable[..., RustIdentity.Jwt]) -> None:
+    from litellm.proxy.memory.scoped import has_identity
+
+    token: Final = proxy_jwt.auth_from_result(proxy_jwt.jwt_result(jwt_identity(agent_id="a"), "jwt"))
+    assert has_identity(token)
+    assert not has_identity(type(token).model_validate({**token.model_dump(), "jwt_agent_id": "a"}))
+    assert not has_identity(token.model_copy(update={"agent_id": "b"}))
 
 
 def test_delegated_managed_agent_carries_its_one_shot_proof(
@@ -411,3 +434,91 @@ async def test_an_assertion_for_another_audience_is_rejected_not_raised(jwt_sett
     assert isinstance(rejected, proxy_jwt.AssertionRejection)
     assert not isinstance(accepted, proxy_jwt.AssertionRejection)
     assert accepted["sub"] == "user-1"
+
+
+def _spiffe_settings(spiffe_trust_domain: str | None) -> RustAuthSettings:
+    trust_domain: Final = {} if spiffe_trust_domain is None else {"spiffe_trust_domain": spiffe_trust_domain}
+    issuer: Final = JWTIssuerConfig(issuer=_ISSUER, jwks_url=_JWKS_URL, audience="litellm", **trust_domain)
+    return RustAuthSettings(
+        {"enable_jwt_auth": True},
+        LiteLLM_JWTAuth(issuers=[issuer]),
+        core.HostFacts(master_key=None, premium=True, has_db=False),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_spiffe_issuer_verifies_a_jwt_svid_for_a_workload_in_its_trust_domain(
+    jwt_settings: RustAuthSettings,
+) -> None:
+    svid: Final = _signed({"sub": "spiffe://poc.example/agents/research-bot", "aud": "litellm"})
+
+    verified: Final = await proxy_jwt.verify(_spiffe_settings("poc.example"), svid)
+
+    assert verified["sub"] == "spiffe://poc.example/agents/research-bot"
+
+
+@pytest.mark.asyncio
+async def test_a_spiffe_issuer_refuses_a_workload_from_another_trust_domain(jwt_settings: RustAuthSettings) -> None:
+    svid: Final = _signed({"sub": "spiffe://partner.example/agents/research-bot", "aud": "litellm"})
+
+    accepted_without_trust_domain: Final = await proxy_jwt.verify(_spiffe_settings(None), svid)
+    with pytest.raises(Exception, match="not in the issuer's SPIFFE trust domain"):
+        _ = await proxy_jwt.verify(_spiffe_settings("poc.example"), svid)
+
+    assert accepted_without_trust_domain["sub"] == "spiffe://partner.example/agents/research-bot"
+
+
+_ENV_JWKS_URL: Final = "https://env.example/jwks"
+_ENV_SIGNING_KEY: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_ENVIRONMENT_JWT_SETTINGS: Final = {"JWT_PUBLIC_KEY_URL": _ENV_JWKS_URL, "JWT_AUDIENCE": "env-app"}
+
+
+class _JwksByUrl:
+    async def get(self, url: str, params: object = None, headers: object = None) -> httpx.Response:
+        signer: Final = {_JWKS_URL: _SIGNING_KEY, _ENV_JWKS_URL: _ENV_SIGNING_KEY}[url]
+        key: Final = jwt.algorithms.RSAAlgorithm.to_jwk(signer.public_key(), as_dict=True)
+        return httpx.Response(200, json={"keys": [{**key, "kid": "k1"}]}, request=httpx.Request("GET", url))
+
+
+@pytest.fixture(params=[{}, _ENVIRONMENT_JWT_SETTINGS], ids=["without_environment", "with_environment"])
+def config_jwt_settings(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> RustAuthSettings:
+    import litellm.proxy.proxy_server as proxy_server
+
+    for name in ("JWT_PUBLIC_KEY_URL", "JWT_AUDIENCE", "JWT_ISSUER"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in request.param.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(proxy_server, "jwt_http_handler", _JwksByUrl())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    return RustAuthSettings(
+        {"enable_jwt_auth": True},
+        LiteLLM_JWTAuth(public_key_url=_JWKS_URL, audience="litellm-app"),
+        core.HostFacts(master_key=None, premium=True, has_db=False),
+    )
+
+
+@pytest.mark.asyncio
+async def test_litellm_jwtauth_public_key_url_and_audience_verify_a_matching_token(
+    config_jwt_settings: RustAuthSettings,
+) -> None:
+    verified: Final = await proxy_jwt.verify(config_jwt_settings, _signed({"sub": "user-1", "aud": "litellm-app"}))
+
+    assert verified["sub"] == "user-1"
+
+
+@pytest.mark.parametrize(
+    ("audience", "signing_key"),
+    [
+        pytest.param("other-app", _SIGNING_KEY, id="another_audience"),
+        pytest.param("env-app", _SIGNING_KEY, id="environment_audience"),
+        pytest.param("litellm-app", _ENV_SIGNING_KEY, id="environment_key"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_litellm_jwtauth_public_key_url_and_audience_refuse_any_other_token(
+    config_jwt_settings: RustAuthSettings, audience: str, signing_key: rsa.RSAPrivateKey
+) -> None:
+    token: Final = _signed({"sub": "user-1", "aud": audience}, signing_key)
+
+    with pytest.raises(Exception, match="Validation fails"):
+        _ = await proxy_jwt.verify(config_jwt_settings, token)

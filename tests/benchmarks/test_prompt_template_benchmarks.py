@@ -1,9 +1,11 @@
+import json
 from collections.abc import Mapping
+from itertools import chain
 from typing import Final
 
 import pytest
 
-from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
+from litellm.litellm_core_utils.prompt_templates.factory import _bedrock_tools_pt, anthropic_messages_pt
 
 LONG_RUN_OF_EMPTY_CACHED_USER_MESSAGES: Final[tuple[Mapping[str, object], ...]] = (
     {"role": "user", "content": "hi"},
@@ -19,3 +21,83 @@ def test_anthropic_messages_pt_long_run_of_empty_cached_user_messages() -> None:
     )
 
     assert len(result[-1]["content"]) == 1_000
+
+
+CHAINED_DEFS_LENGTH: Final = 2_000
+
+
+@pytest.mark.benchmark
+def test_bedrock_tools_pt_claude_tool_with_a_long_chain_of_defs() -> None:
+    chained_defs: Final = {
+        f"Step{i}": {"type": "object", "properties": {"next": {"$ref": f"#/$defs/Step{i + 1}"}}}
+        for i in range(CHAINED_DEFS_LENGTH)
+    }
+    defs: Final = {**chained_defs, f"Step{CHAINED_DEFS_LENGTH}": {"type": "string"}}
+    parameters: Final = {"type": "object", "properties": {"start": {"$ref": "#/$defs/Step0"}}, "$defs": defs}
+
+    sent: Final = _bedrock_tools_pt(
+        [{"type": "function", "function": {"name": "walk", "parameters": parameters}}],
+        model="us.anthropic.claude-sonnet-5-5",
+    )[0]["toolSpec"]["inputSchema"]["json"]
+
+    assert sent["$defs"] == defs
+
+
+CHAINED_CODE_RUNS: Final = 2_000
+
+
+def _code_result(code_run: int) -> dict[str, object]:
+    return {
+        "type": "code_execution_tool_result",
+        "tool_use_id": f"srvtoolu_{code_run:05d}",
+        "content": {
+            "type": "code_execution_result",
+            "stdout": "sunny\n",
+            "stderr": "",
+            "return_code": 0,
+            "content": [],
+        },
+    }
+
+
+def _chained_code_run(code_run: int) -> tuple[dict[str, object], dict[str, object]]:
+    code_run_id: Final = f"srvtoolu_{code_run:05d}"
+    tool_call_id: Final = f"toolu_{code_run:05d}"
+    code_call: Final = {
+        "id": code_run_id,
+        "type": "function",
+        "function": {"name": "code_execution", "arguments": json.dumps({"code": "print(get_weather('Paris'))"})},
+    }
+    weather_call: Final = {
+        "id": tool_call_id,
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris"})},
+        "caller": {"type": "code_execution_20260120", "tool_id": code_run_id},
+    }
+    previous_result: Final = {"tool_results": [_code_result(code_run - 1)]} if code_run else {}
+    assistant: Final = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [weather_call],
+        "provider_specific_fields": {
+            "server_tool_calls": [code_call],
+            "container": {"id": "container_01"},
+            **previous_result,
+        },
+    }
+    return assistant, {"role": "tool", "tool_call_id": tool_call_id, "content": "sunny"}
+
+
+@pytest.mark.benchmark
+def test_anthropic_messages_pt_long_chain_of_programmatic_code_runs() -> None:
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris every hour."},
+        *chain.from_iterable(map(_chained_code_run, range(CHAINED_CODE_RUNS))),
+    ]
+
+    result: Final = anthropic_messages_pt(messages=messages, model="claude-sonnet-5-5", llm_provider="anthropic")
+
+    blocks: Final = chain.from_iterable(message["content"] for message in result)
+    assert [block["tool_use_id"] for block in blocks if block["type"] == "code_execution_tool_result"] == [
+        f"srvtoolu_{code_run:05d}" for code_run in range(CHAINED_CODE_RUNS - 1)
+    ]

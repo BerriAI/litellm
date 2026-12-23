@@ -4,7 +4,7 @@ use crate::{KeyDenial, token::Shown};
 
 use super::{KeyRecord, KeySettings};
 
-pub(super) fn expired(
+pub(super) fn expiry_denial(
     key: &KeyRecord,
     now: Timestamp,
     shown: Shown<'_>,
@@ -15,7 +15,7 @@ pub(super) fn expired(
         .map(|expires| KeyDenial::Expired {
             expires,
             now,
-            key: shown.abbreviated(settings.min_custom_key_length),
+            key: shown.abbreviate_api_key(settings.min_custom_key_length),
         })
 }
 
@@ -29,7 +29,7 @@ pub(super) fn usable(
     if key.blocked {
         return Err(KeyDenial::Blocked);
     }
-    if let Some(denial) = expired(key, now, shown, settings) {
+    if let Some(denial) = expiry_denial(key, now, shown, settings) {
         return Err(denial);
     }
     if key.token.is_none() {
