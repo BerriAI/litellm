@@ -7,6 +7,7 @@ import pytest
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+import litellm
 from litellm.proxy.agent_discovery.contracts import DiscoverySource
 from litellm.proxy.agent_discovery.database import Store
 from litellm.proxy.agent_discovery.registration import (
@@ -15,6 +16,7 @@ from litellm.proxy.agent_discovery.registration import (
     registration,
     registrations,
 )
+from litellm.types.utils import CredentialItem
 from tests.integration.management._discovery import AWS, isolated_store
 
 
@@ -148,3 +150,71 @@ async def test_an_agent_with_a_bound_identity_still_matches(store: Store) -> Non
         assert unreadable.reason == "unresolved_registration"
         assert RegisteredAgent(name=name, version=None) in unreadable.agents
         await db.rollback()
+
+
+PROJECT: Final = "https://acct1.services.ai.azure.com/api/projects/Proj1"
+AGENT_B: Final = "azure_ai/agents/agentB"
+AGENT_A_URL: Final = PROJECT + "/agents/agentA/endpoint/protocols/a2a"
+FOUNDRY: Final = DiscoverySource(
+    provider="azure_foundry", account="acct1", project="Proj1", credential_name="qa", name="qa"
+)
+NAMES_B: Final = {"type": "agent_reference", "name": "agentB"}
+OPENAI: Final = {"custom_llm_provider": "openai", "model": "gpt-4o"}
+ON_RESOURCE: Final = {"custom_llm_provider": "azure", "model": "gpt-4o", "api_base": "https://acct1.openai.azure.com"}
+REACHES_AGENT_B: Final = {
+    "body names it": {**OPENAI, "api_base": AGENT_A_URL, "extra_body": {"agent_reference": NAMES_B}},
+    "card path": {"agent_card_path": "../../../../agentB/endpoint/protocols/a2a/agentCard/v1.0"},
+    "fallback": {**ON_RESOURCE, "fallbacks": [{"model": AGENT_B, "api_base": PROJECT}]},
+    "credential address": {**OPENAI, "litellm_credential_name": "to-agent-b"},
+    "credential in a fallback": {**OPENAI, "fallbacks": [{**OPENAI, "litellm_credential_name": "to-agent-b"}]},
+    "missing credential": {"custom_llm_provider": "azure_ai", "model": "gpt-4o", "litellm_credential_name": "gone"},
+}
+ELSEWHERE: Final = {
+    "ordinary": {**OPENAI, "temperature": 0.2, "fallbacks": ["gpt-4o-mini"]},
+    "other cloud": {"custom_llm_provider": "bedrock", "model": "claude", "litellm_credential_name": "gone"},
+    "unrelated credential": {**OPENAI, "litellm_credential_name": "plain"},
+}
+
+
+@pytest.mark.parametrize("params", [*REACHES_AGENT_B.values(), *ELSEWHERE.values()])
+async def test_params_and_credentials_that_can_reach_a_foundry_agent(
+    store: Store, monkeypatch: pytest.MonkeyPatch, params: dict[str, object]
+) -> None:
+    credentials: Final = [
+        CredentialItem(credential_name=name, credential_values=values, credential_info={})
+        for name, values in (
+            ("to-agent-b", {"base_url": PROJECT + "/agents/agentB/endpoint/protocols/openai"}),
+            ("plain", {"api_base": "https://api.openai.com/v1"}),
+            ("foundry", {"api_base": PROJECT}),
+        )
+    ]
+    monkeypatch.setattr(litellm, "credential_list", credentials)
+    async with store.transaction(setup=True) as tx:
+        await tx.db.execute(
+            """CREATE TEMP TABLE "LiteLLM_AgentsTable" (
+            agent_id text, agent_name text, litellm_params jsonb, agent_card_params jsonb)"""
+        )
+        await tx.db.execute(
+            """INSERT INTO "LiteLLM_AgentsTable" VALUES ('one','a',%s,%s)""",
+            (Jsonb(params), Jsonb({"url": AGENT_A_URL})),
+        )
+        answer: Final = registration(FOUNDRY, FOUNDRY.scope + "/agentB", await registrations(tx.db), True)
+    assert answer.status == ("unknown" if params in REACHES_AGENT_B.values() else "not_registered")
+
+
+async def test_a_credential_holding_the_project_address_registers_its_agent(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved: Final = CredentialItem(
+        credential_name="foundry", credential_values={"api_base": PROJECT}, credential_info={}
+    )
+    monkeypatch.setattr(litellm, "credential_list", [saved])
+    params: Final = {"custom_llm_provider": "azure_ai", "model": AGENT_B, "litellm_credential_name": "foundry"}
+    async with store.transaction(setup=True) as tx:
+        await tx.db.execute(
+            """CREATE TEMP TABLE "LiteLLM_AgentsTable" (
+            agent_id text, agent_name text, litellm_params jsonb, agent_card_params jsonb)"""
+        )
+        await tx.db.execute("""INSERT INTO "LiteLLM_AgentsTable" VALUES ('one','a',%s,'{}')""", (Jsonb(params),))
+        targets: Final = await registrations(tx.db)
+    assert registration(FOUNDRY, FOUNDRY.scope + "/agentB", targets, True) == registered("a")
