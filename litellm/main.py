@@ -7667,33 +7667,28 @@ def adapter_completion(*, adapter_id: str, **kwargs: object) -> BaseModel | Adap
 ##### Moderation #######################
 
 
-_MODERATION_ROUTE_PARAMS: Final = frozenset({"api_base", "custom_llm_provider"})
-
-
 def moderation(input: str, model: str | None = None, api_key: str | None = None, **kwargs) -> OpenAIModerationResponse:
-    optional_params: Final = GenericLiteLLMParams.model_validate(
-        {name: value for name, value in kwargs.items() if name in _MODERATION_ROUTE_PARAMS} | {"api_key": api_key}
+    api_base: Final = _text_or_none(kwargs.get("api_base", None))
+    caller_client: Final = kwargs.get("client", None)
+    key_provider, dynamic_api_key = (
+        _sync_moderation_key_provider(model, api_key, api_base) if api_base and caller_client is None else (None, None)
     )
-    provider_model, custom_llm_provider, dynamic_api_key, dynamic_api_base = _moderation_provider_route(
-        model, optional_params.custom_llm_provider, optional_params
-    )
-    api_base: Final = optional_params.api_base or dynamic_api_base
-    static_api_key: Final = _moderation_api_key(custom_llm_provider, api_key, dynamic_api_key, api_base)
+    static_api_key: Final = _moderation_api_key(key_provider, api_key, dynamic_api_key)
     if (
         no_moderation_key_error := missing_openai_compatible_provider_key_error(
-            custom_llm_provider, provider_model or "", static_api_key, kwargs.get("client", None) is not None
+            key_provider, model or "", static_api_key, False
         )
     ) is not None:
         raise no_moderation_key_error
 
-    openai_client: Final = kwargs.get("client", None) or build_openai_client(
+    openai_client: Final = caller_client or build_openai_client(
         api_key=static_api_key,
         api_base=api_base,
         litellm_params=kwargs,
     )
 
-    if provider_model is not None:
-        response = openai_client.moderations.create(input=input, model=provider_model)
+    if model is not None:
+        response = openai_client.moderations.create(input=input, model=model)
     else:
         response = openai_client.moderations.create(input=input)
 
@@ -7717,14 +7712,25 @@ def _moderation_provider_route(
         return model, custom_llm_provider, None, None
 
 
-def _moderation_api_key(
-    custom_llm_provider: str | None, api_key: str | None, dynamic_api_key: str | None, api_base: str | None
-) -> str | None:
-    if accepts_openai_key(custom_llm_provider):
-        return api_key or litellm.api_key or _openai_key_fallback(custom_llm_provider)
-    if custom_llm_provider == "hosted_vllm":
-        return api_key or litellm.api_key or (dynamic_api_key if api_base else None)
-    return api_key or dynamic_api_key or litellm.api_key
+def _text_or_none(value: object) -> str | None:
+    return str(value) if value else None
+
+
+def _sync_moderation_key_provider(
+    model: str | None, api_key: str | None, api_base: str
+) -> tuple[str | None, str | None]:
+    _, custom_llm_provider, dynamic_api_key, _ = _moderation_provider_route(
+        model, None, GenericLiteLLMParams(api_base=api_base, api_key=api_key)
+    )
+    return custom_llm_provider, dynamic_api_key
+
+
+def _moderation_api_key(key_provider: str | None, api_key: str | None, dynamic_api_key: str | None) -> str | None:
+    if accepts_openai_key(key_provider):
+        return api_key or litellm.api_key or _openai_key_fallback(key_provider)
+    if key_provider == "hosted_vllm":
+        return api_key or litellm.api_key or dynamic_api_key
+    return api_key or dynamic_api_key or litellm.api_key or _openai_key_fallback(key_provider)
 
 
 @client
@@ -7750,12 +7756,11 @@ async def amoderation(
         custom_llm_provider, model or "", provider_api_key, isinstance(openai_client, AsyncOpenAI)
     ):
         raise missing_key_error
-    static_api_key: Final = _moderation_api_key(
-        custom_llm_provider, provider_api_key, _dynamic_api_key, optional_params.api_base or _dynamic_api_base
-    )
+    key_provider: Final = custom_llm_provider if optional_params.api_base or _dynamic_api_base else None
+    static_api_key: Final = _moderation_api_key(key_provider, provider_api_key, _dynamic_api_key)
     if (
         no_moderation_key_error := missing_openai_compatible_provider_key_error(
-            custom_llm_provider, model or "", static_api_key, isinstance(openai_client, AsyncOpenAI)
+            key_provider, model or "", static_api_key, isinstance(openai_client, AsyncOpenAI)
         )
     ) is not None:
         raise no_moderation_key_error
