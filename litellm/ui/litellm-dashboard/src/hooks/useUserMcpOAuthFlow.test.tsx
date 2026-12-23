@@ -69,6 +69,21 @@ describe("user OAuth granted scopes", () => {
     expect(onSuccess).toHaveBeenCalledOnce();
   });
 
+  it("finishes without a second save when the token relay already stored the credential", async () => {
+    vi.mocked(networking.exchangeMcpOAuthToken).mockResolvedValue({
+      access_token: "vendor-token",
+      litellm_credential_stored: true,
+    });
+    const onSuccess = vi.fn();
+    const { result } = renderHook(() =>
+      useUserMcpOAuthFlow({ accessToken: "caller", serverId: "server-1", onSuccess }),
+    );
+
+    await waitFor(() => expect(result.current.status).toBe("success"));
+    expect(networking.storeMCPOAuthUserCredential).not.toHaveBeenCalled();
+    expect(onSuccess).toHaveBeenCalledOnce();
+  });
+
   it("keeps the returned login until there is a token to save it with", async () => {
     vi.mocked(networking.exchangeMcpOAuthToken).mockResolvedValue({
       access_token: "vendor-token",

@@ -87,6 +87,7 @@ from __future__ import annotations
 import importlib
 import os
 from collections.abc import Callable, Mapping, Sequence
+from functools import cache
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from itertools import chain
 from typing import Final, TypeAlias
@@ -209,13 +210,10 @@ _UVICORN_DEFAULT_TRUSTED: Final = "127.0.0.1"
 _EVERY_ADDRESS: Final = ("0.0.0.0/0", "::/0")
 
 
-_WARNED_DROPPED_LITERALS: Final[set[tuple[str, ...]]] = set()
-
-
+@cache
 def _warn_once_about_dropped_literals(dropped: tuple[str, ...]) -> None:
-    if not dropped or dropped in _WARNED_DROPPED_LITERALS:
+    if not dropped:
         return
-    _WARNED_DROPPED_LITERALS.add(dropped)
     verbose_proxy_logger.warning(
         "guard: ignoring FORWARDED_ALLOW_IPS entries %s: they are not IPs or CIDRs, "
         "so they never match a TCP peer address, which is what uvicorn compared them with",
@@ -331,7 +329,7 @@ _FORWARDED_SCHEMES: Final = frozenset({"http", "https", "ws", "wss"})
 
 
 def _forwarded_scheme(scope: Scope) -> str | None:
-    """uvicorn's ``ProxyHeadersMiddleware`` rule: the last ``X-Forwarded-Proto``
+    """Apply uvicorn's ``ProxyHeadersMiddleware`` rule: the last ``X-Forwarded-Proto``
     line when it is one of http, https, ws or wss (http and https read as ws and
     wss on a WebSocket scope)."""
     view: Final = _CLIENT_SCOPE_VIEW.validate_python(scope)

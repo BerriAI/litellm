@@ -5,13 +5,12 @@ either a ``dict`` or a ``ServerToolUse`` pydantic instance.
 See https://github.com/BerriAI/litellm/issues/26153.
 """
 
-
 import pytest
 
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
-from litellm.cost.shared.utils import get_web_search_requests
+from litellm.cost.shared.web_search_requests import get_web_search_requests
 from litellm.types.utils import ModelResponse, ServerToolUse, Usage
 
 
@@ -59,7 +58,8 @@ def test_response_object_includes_web_search_call_with_dict_server_tool_use():
 
     # Must not raise — and must correctly detect the web search call.
     result = StandardBuiltInToolCostTracking.response_object_includes_web_search_call(
-        response_object=response, usage=usage  # type: ignore[arg-type]
+        response_object=response,
+        usage=usage,  # type: ignore[arg-type]
     )
     assert result is True
 
@@ -69,7 +69,8 @@ def test_response_object_includes_web_search_call_with_pydantic_server_tool_use(
     usage = _UsageWithDictServerToolUse(ServerToolUse(web_search_requests=2))
 
     result = StandardBuiltInToolCostTracking.response_object_includes_web_search_call(
-        response_object=response, usage=usage  # type: ignore[arg-type]
+        response_object=response,
+        usage=usage,  # type: ignore[arg-type]
     )
     assert result is True
 
@@ -79,6 +80,7 @@ def test_response_object_includes_web_search_call_with_none_server_tool_use():
     usage = _UsageWithDictServerToolUse(None)
 
     result = StandardBuiltInToolCostTracking.response_object_includes_web_search_call(
-        response_object=response, usage=usage  # type: ignore[arg-type]
+        response_object=response,
+        usage=usage,  # type: ignore[arg-type]
     )
     assert result is False

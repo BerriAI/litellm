@@ -330,8 +330,6 @@ def _aligned_schema_lists(
 
 def _aligned_schema_json(schema_json: str) -> str | UnloadableJsonSchema:
     json_schema: Final = _JSON_OBJECT.validate_json(schema_json)
-    if _nests_deeper_than(json_schema, DEFAULT_MAX_RECURSE_DEPTH):
-        return _NESTS_TOO_DEEP
     aligned: Final = _aligned_schemas((json_schema,), (), _GrowthBudget(DEFS_MAX_INLINED_BYTES))
     if isinstance(aligned, UnloadableJsonSchema):
         return aligned
@@ -354,6 +352,8 @@ def json_schema_with_branch_keys_aligned(
 ) -> Mapping[str, object] | UnloadableJsonSchema:
     if not _holds_schema_lists(json_schema, DEFAULT_MAX_RECURSE_DEPTH):
         return json_schema
+    if _nests_deeper_than(json_schema, DEFAULT_MAX_RECURSE_DEPTH):
+        return _NESTS_TOO_DEEP
     aligned: Final = _reused_aligned_schema_json(json.dumps(json_schema))
     if isinstance(aligned, UnloadableJsonSchema):
         return aligned

@@ -69,11 +69,14 @@ your own RSA keypair. If unset, an RSA-2048 keypair is auto-generated at startup
 """
 
 import base64
+import contextlib
+import functools
 import hashlib
+import itertools
 import os
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Optional
 
 import httpx
@@ -81,17 +84,22 @@ import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey, RSAPublicKey
+from fastapi import HTTPException
 from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict, Unpack
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
+from litellm.constants import MCP_SPEND_LOG_MODEL_PREFIX
 from litellm.integrations.custom_guardrail import (
+    MCP_SERVER_GUARDRAILS_KEY,
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import decoded_json_object
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral
 
@@ -99,6 +107,7 @@ if TYPE_CHECKING:
     from jwt.types import Options
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 
 
 class _CustomGuardrailOptions(TypedDict, total=False, extra_items=object):
@@ -923,6 +932,104 @@ class MCPJWTSigner(CustomGuardrail):
         return hook_data
 
 
+_TAG_SOURCES: Final = ("metadata", "team_metadata", "project_metadata")
+
+
+def _string_tags(metadata: object) -> tuple[str, ...]:
+    tags: Final = (as_str_mapping(metadata) or {}).get("tags")
+    if not isinstance(tags, list):
+        return ()
+    return tuple(tag for tag in _OBJECT_LIST_ADAPTER.validate_python(tags) if isinstance(tag, str))
+
+
+def _inherited_tags(user_api_key_dict: UserAPIKeyAuth) -> tuple[str, ...]:
+    """The caller's key, team, and project tags, reading only the string entries of each stored ``tags`` list."""
+    stored: Final = user_api_key_dict.model_dump(include=set(_TAG_SOURCES))
+    tags: Final = itertools.chain.from_iterable(_string_tags(stored.get(source)) for source in _TAG_SOURCES)
+    return tuple(tag for tag in dict.fromkeys(tags) if not is_system_tag(tag))
+
+
+@functools.lru_cache(maxsize=8)
+def _owning_server_prefixes(literal_heads: tuple[str, ...], known_prefixes: frozenset[str]) -> Mapping[str, str | None]:
+    """The longest of ``known_prefixes`` each of ``literal_heads`` carries, or None when it carries none.
+    Resolved once for a whole registry, so listing many servers does not rescan every prefix per server."""
+    from litellm.proxy.mcp_server.utils import MCP_TOOL_PREFIX_SEPARATOR
+
+    longest_first: Final = sorted(known_prefixes, key=len, reverse=True)
+    return {
+        head: next(
+            (prefix for prefix in longest_first if head.startswith(f"{prefix}{MCP_TOOL_PREFIX_SEPARATOR}")), None
+        )
+        for head in literal_heads
+    }
+
+
+def _policy_tool_models_for_server(
+    server_tool_prefixes: Sequence[str], known_server_tool_prefixes: frozenset[str]
+) -> tuple[str, ...]:
+    """The MCP tool models policy attachments are scoped to that can name a tool of the server answering
+    to ``server_tool_prefixes``, given the normalized prefixes of every registered server. A model is
+    judged by its text up to the first ``*``: it is kept when the longest known prefix of that text is
+    this server's, so a server aliased ``docs`` never signs for a tool of one aliased ``docs-prod``, or
+    when a wildcard follows and this server's own prefix extends that text, as ``docs-*`` also covers
+    the tools of ``docs-prod``. A model whose text carries no registered prefix names no server's tool
+    and is dropped. A listing names no tool, so it is matched as each of these to keep a policy scoped
+    to one tool signing the listing that makes the tool callable."""
+    from litellm.proxy.mcp_server.utils import MCP_TOOL_PREFIX_SEPARATOR, normalize_server_name
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+
+    own_prefixes: Final = frozenset(normalize_server_name(prefix) for prefix in server_tool_prefixes if prefix)
+    models: Final = itertools.chain.from_iterable(
+        attachment.models or () for attachment in get_attachment_registry().get_all_attachments()
+    )
+    patterns: Final = {
+        model: model.removeprefix(MCP_SPEND_LOG_MODEL_PREFIX).partition("*")
+        for model in models
+        if model.startswith(MCP_SPEND_LOG_MODEL_PREFIX)
+    }
+    owners: Final = _owning_server_prefixes(
+        tuple(dict.fromkeys(literal_head for literal_head, _, _ in patterns.values())),
+        known_server_tool_prefixes | own_prefixes,
+    )
+    return tuple(
+        model
+        for model, (literal_head, wildcard, _) in patterns.items()
+        if owners[literal_head] in own_prefixes
+        or (
+            bool(wildcard)
+            and any(f"{prefix}{MCP_TOOL_PREFIX_SEPARATOR}".startswith(literal_head) for prefix in own_prefixes)
+        )
+    )
+
+
+def _models_attached_to_caller(
+    models: Sequence[str], user_api_key_dict: UserAPIKeyAuth, selection_data: Mapping[str, object]
+) -> tuple[str, ...]:
+    """Those of ``models`` an attachment whose team, key and tag scope admits the caller is scoped to. One
+    pass over the attachments, so the policy resolver only runs for models that can enable the signer
+    for this caller instead of once per tool-scoped attachment of every other team."""
+    from litellm.proxy.litellm_pre_call_utils import policy_match_context
+    from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+    from litellm.proxy.policy_engine.policy_matcher import PolicyMatcher
+
+    wanted: Final = frozenset(models)
+    if not wanted:
+        return ()
+    scoped: Final = itertools.chain.from_iterable(
+        ((attachment.to_policy_scope(), model) for model in wanted.intersection(attachment.models or ()))
+        for attachment in get_attachment_registry().get_all_attachments()
+    )
+    admitted: Final = frozenset(
+        model
+        for scope, model in scoped
+        if PolicyMatcher.scope_matches(
+            scope=scope,
+            context=policy_match_context({**selection_data, "model": model}, "metadata", user_api_key_dict),
+        )
+    )
+    return tuple(model for model in models if model in admitted)
+
+
 async def inject_mcp_jwt_headers_for_upstream(
     user_api_key_dict: UserAPIKeyAuth | None,
     extra_headers: dict[str, str] | None = None,
@@ -930,18 +1037,83 @@ async def inject_mcp_jwt_headers_for_upstream(
     *,
     for_list_tools: bool = False,
     mcp_tool_name: str = "",
+    server_guardrails: Sequence[str] = (),
+    listed_tool_models: Sequence[str] = (),
 ) -> dict[str, str]:
     """
-    Sign outbound MCP headers when MCPJWTSigner is configured.
+    Sign outbound MCP headers when MCPJWTSigner is enabled for the caller or the MCP server.
 
-    Used by tools/list paths that do not go through proxy pre_call_hook.
+    Used by tools/list paths that do not go through proxy pre_call_hook. ``listed_tool_models`` are the
+    tool models a listing is also matched as, so a policy scoped to one of the server's tools signs it.
     """
     merged: Final = dict(extra_headers or {})
-    signer: Final = get_mcp_jwt_signer()
-    if signer is None or user_api_key_dict is None:
+    latest_signer: Final = get_mcp_jwt_signer()
+    if latest_signer is None or user_api_key_dict is None:
         return merged
 
+    from litellm.proxy.litellm_pre_call_utils import (
+        LiteLLMProxyRequestSetup,
+        add_guardrails_from_auth_metadata,
+        add_guardrails_from_policy_engine,
+    )
     from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    tags: Final = (
+        *_inherited_tags(user_api_key_dict),
+        *(
+            LiteLLMProxyRequestSetup.add_request_tag_to_metadata(
+                None, {name.lower(): value for name, value in (raw_headers or {}).items()}, {}
+            )
+            or ()
+        ),
+    )
+    signers: Final = (
+        latest_signer,
+        *(
+            registered
+            for registered in reversed(litellm.logging_callback_manager.get_custom_loggers_for_type(MCPJWTSigner))
+            if isinstance(registered, MCPJWTSigner)
+        ),
+    )
+
+    def selection_data_for(model: str) -> dict[str, object]:  # mutable-ok: the resolver writes guardrails into it
+        return {
+            MCP_SERVER_GUARDRAILS_KEY: list(server_guardrails),
+            "model": model,
+            "metadata": {
+                "user_api_key_metadata": (
+                    user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType]  # untyped key metadata
+                ),
+                "user_api_key_team_metadata": user_api_key_dict.team_metadata,
+                "user_api_key_team_id": user_api_key_dict.team_id,
+                "tags": list(tags),
+            },
+        }
+
+    async def enabled_signer(model: str) -> MCPJWTSigner | None:
+        selection_data: Final = selection_data_for(model)
+        with contextlib.suppress(HTTPException):
+            add_guardrails_from_auth_metadata(user_api_key_dict, selection_data, "metadata")
+        await add_guardrails_from_policy_engine(selection_data, "metadata", user_api_key_dict)
+        return next(
+            (
+                candidate
+                for candidate in signers
+                if candidate.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # base hook leaves data untyped
+                    data=selection_data, event_type=GuardrailEventHooks.pre_mcp_call
+                )
+            ),
+            None,
+        )
+
+    async def signers_by_model() -> AsyncIterator[MCPJWTSigner | None]:
+        yield await enabled_signer(f"{MCP_SPEND_LOG_MODEL_PREFIX}{mcp_tool_name or 'list_tools'}")
+        for model in _models_attached_to_caller(listed_tool_models, user_api_key_dict, selection_data_for("")):
+            yield await enabled_signer(model)
+
+    signer: Final = await anext((enabled async for enabled in signers_by_model() if enabled is not None), None)
+    if signer is None:
+        return merged
 
     incoming_bearer_token: Final = MCPRequestHandler.guardrail_bearer_from_raw_headers(raw_headers, user_api_key_dict)
 
@@ -969,3 +1141,29 @@ async def inject_mcp_jwt_headers_for_upstream(
     if isinstance(result, dict) and result.get("extra_headers"):
         merged.update(result["extra_headers"])
     return merged
+
+
+async def inject_mcp_jwt_headers_for_listing(
+    listing_auths: Sequence[UserAPIKeyAuth],
+    extra_headers: Mapping[str, str] | None = None,
+    raw_headers: Mapping[str, str] | None = None,
+    *,
+    server_guardrails: Sequence[str] = (),
+    server_tool_prefixes: Sequence[str] = (),
+    known_server_tool_prefixes: frozenset[str] = frozenset(),
+) -> dict[str, str]:  # mutable-ok: the manager keeps adding upstream headers to the result
+    """``extra_headers`` signed for the first of ``listing_auths`` the signer is enabled for, else unchanged."""
+    listed_tool_models: Final = _policy_tool_models_for_server(server_tool_prefixes, known_server_tool_prefixes)
+    unsigned: Final = dict(extra_headers or {})
+    for listing_auth in listing_auths:
+        signed = await inject_mcp_jwt_headers_for_upstream(
+            user_api_key_dict=listing_auth,
+            extra_headers=unsigned,
+            raw_headers=dict(raw_headers) if raw_headers is not None else None,
+            for_list_tools=True,
+            server_guardrails=server_guardrails,
+            listed_tool_models=listed_tool_models,
+        )
+        if signed != unsigned:
+            return signed
+    return unsigned

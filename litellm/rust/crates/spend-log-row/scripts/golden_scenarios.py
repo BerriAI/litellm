@@ -344,6 +344,14 @@ _EXTRA_SCENARIOS: Final[dict[str, tuple[dict[str, object], dict[str, object], di
             },
         },
     ),
+    "caller_session_marked_without_its_id": (
+        {},
+        {"request_correlation_in_logs": True},
+        {
+            **_scenario_kwargs(payload={"trace_id": "trace-of-the-call"}),
+            "litellm_params": {"metadata": {"litellm_session_id_generated": True}, "litellm_session_id": "minted"},
+        },
+    ),
     "caller_session_under_omit": (
         {"missing_session_id": "omit"},
         {},

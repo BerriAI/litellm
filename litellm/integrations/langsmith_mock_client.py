@@ -28,7 +28,7 @@ _config: Final = MockClientConfig(
         "smith.langchain.com",
     ],
     patch_async_handler=True,
-    patch_sync_client=False,
+    patch_http_handler=True,
 )
 
 create_mock_langsmith_client, should_use_langsmith_mock = create_mock_client_factory(_config)

@@ -39,6 +39,7 @@ def responses_batch_body_to_chat_body(
     record's fields are forwarded as sent instead of validated against the SDK TypedDicts,
     whose required keys (a function tool's `strict`, an image part's `detail`) clients omit.
     """
+    from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
     from litellm.responses.litellm_completion_transformation.transformation import (
         LiteLLMCompletionResponsesConfig,
     )
@@ -50,7 +51,11 @@ def responses_batch_body_to_chat_body(
             f"model={openai_request_body.get('model', '')}"
         )
     model: Final = openai_request_body.get("model")
+    model_name: Final = model if isinstance(model, str) else ""
     chat_input: Final = cast(str | ResponseInputParam, responses_input)  # cast-ok: forwarded as sent
+    missing_role: Final = missing_message_role(chat_input, model_name, custom_llm_provider)
+    if missing_role is not None:
+        raise missing_role
     row_drop_params: Final = openai_request_body.get("drop_params")
     effective_drop_params: Final = row_drop_params if drop_params is None else drop_params
     responses_request: Final = cast(  # cast-ok: client-supplied fields forwarded verbatim, as real time does
@@ -60,7 +65,7 @@ def responses_batch_body_to_chat_body(
     chat_body: Final = cast(  # cast-ok: the transformer declares a bare dict return
         dict[str, object],
         LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(  # pyright: ignore[reportUnknownMemberType]  # transformer declares a bare dict return
-            model=model if isinstance(model, str) else "",
+            model=model_name,
             input=chat_input,
             responses_api_request=responses_request,
             custom_llm_provider=custom_llm_provider,

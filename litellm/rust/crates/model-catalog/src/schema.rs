@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use litellm_cost::money::{Multiplier, UnitPrice};
+use litellm_cost::money::{DiscountMultiplier, Multiplier, UnitPrice};
 use schemars::{JsonSchema, Schema};
 use serde_json::{Map, Value, json};
 
@@ -32,6 +32,10 @@ struct PriceBlocks {
     regional_processing_uplift_multiplier_us: Option<Multiplier>,
     /// Multiplier applied to all token costs when served from the OpenAI FedRAMP endpoint (e.g. 1.10 = +10%).
     fedramp_uplift_multiplier: Option<Multiplier>,
+    /// Multiplier applied to all token costs of an OpenAI background request with a 2-hour completion window on Standard processing (e.g. 0.70 = -30%).
+    background_completion_window_discount_multiplier_2h: Option<DiscountMultiplier>,
+    /// Multiplier applied to all token costs of an OpenAI background request with an 8-hour completion window on Standard processing (e.g. 0.60 = -40%).
+    background_completion_window_discount_multiplier_8h: Option<DiscountMultiplier>,
     /// USD cost per web search query, keyed by search context size.
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
     /// Context-length or result-count tiered rates; each tier's costs apply within its range.
@@ -49,6 +53,7 @@ struct ScheduledPriceChange {
     /// Where the provider announced the change.
     source: Option<String>,
     search_context_cost_per_query: Option<SearchContextCostPerQuery>,
+    web_search_tool_cost_per_query: Option<SearchContextCostPerQuery>,
     tiered_pricing: Option<Vec<TieredRate>>,
 }
 
@@ -199,7 +204,11 @@ fn decorate_model_entry(schema: &mut Value) {
     }
     definitions["ScheduledPriceChange"]["patternProperties"] =
         json!({FLAT_KEY_PATTERN: {"type": ["number", "null"], "minimum": 0}});
-    for block in ["tiered_pricing", "search_context_cost_per_query"] {
+    for block in [
+        "tiered_pricing",
+        "search_context_cost_per_query",
+        "web_search_tool_cost_per_query",
+    ] {
         let written = definitions["ScheduledPriceChange"]["properties"][block].take();
         definitions["ScheduledPriceChange"]["properties"][block] =
             json!({"anyOf": [written, {"type": "null"}]});
@@ -257,6 +266,24 @@ mod tests {
     #[case::a_removed_search_block(
         serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "search_context_cost_per_query": null}),
         true
+    )]
+    #[case::a_web_search_tool_price(
+        serde_json::json!({
+            "effective_at": "2026-12-01T00:00:00Z",
+            "web_search_tool_cost_per_query": {"search_context_size_medium": 0.01}
+        }),
+        true
+    )]
+    #[case::a_removed_web_search_tool_block(
+        serde_json::json!({"effective_at": "2026-12-01T00:00:00Z", "web_search_tool_cost_per_query": null}),
+        true
+    )]
+    #[case::a_web_search_tool_price_for_an_unknown_size(
+        serde_json::json!({
+            "effective_at": "2026-12-01T00:00:00Z",
+            "web_search_tool_cost_per_query": {"search_context_size_huge": 0.01}
+        }),
+        false
     )]
     #[case::no_price(serde_json::json!({"effective_at": "2026-12-01T00:00:00Z"}), false)]
     #[case::a_source_and_no_price(

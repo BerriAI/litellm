@@ -18,6 +18,7 @@ class PreparedCost:
     payload: StandardLoggingPayload
     usage: Usage
     price_known: bool = True
+    served_service_tier: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

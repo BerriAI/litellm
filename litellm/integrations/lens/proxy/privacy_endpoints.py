@@ -128,13 +128,13 @@ async def _set_exclusion(user_id: str, excluded: bool) -> LensExclusion:
     return LensExclusion(user_id=user_id, excluded=excluded)
 
 
-@router.put("/lens/admin/privacy/exclusions/{user_id}", dependencies=[Depends(_proxy_admin)])
+@router.put("/lens/admin/privacy/exclusions/{user_id:path}", dependencies=[Depends(_proxy_admin)])
 async def add_lens_exclusion(user_id: str) -> LensExclusion:
     """Exclude a user from future gateway Lens collection regardless of their key settings."""
     return await _set_exclusion(user_id, True)
 
 
-@router.delete("/lens/admin/privacy/exclusions/{user_id}", dependencies=[Depends(_proxy_admin)])
+@router.delete("/lens/admin/privacy/exclusions/{user_id:path}", dependencies=[Depends(_proxy_admin)])
 async def remove_lens_exclusion(user_id: str) -> LensExclusion:
     """Remove an admin exclusion without changing the user's own Lens preference."""
     return await _set_exclusion(user_id, False)

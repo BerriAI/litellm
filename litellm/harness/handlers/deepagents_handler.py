@@ -62,6 +62,10 @@ class _SandboxBackendModule(Protocol):
     ToolFilterMiddleware: type[ToolFilterMiddleware]
 
 
+class _DeepAgentsModule(Protocol):
+    create_deep_agent: Callable[..., object]
+
+
 class _SubagentsModule(Protocol):
     GENERAL_PURPOSE_SUBAGENT: object
 
@@ -111,7 +115,7 @@ def load_deps() -> DeepAgentsDeps:
     except ImportError as e:
         raise HarnessInstallFailed(f"{INSTALL_HINT} ({e})") from e
     return DeepAgentsDeps(
-        create_deep_agent=deepagents.create_deep_agent,
+        create_deep_agent=_create_deep_agent(deepagents),
         chat_litellm=_chat_litellm(chat),
         checkpointer_cls=_in_memory_saver(memory),
         command_cls=_command_cls(lg_types),
@@ -119,6 +123,10 @@ def load_deps() -> DeepAgentsDeps:
         convert_to_openai_messages=_convert_to_openai_messages(messages),
         backend=backend,
     )
+
+
+def _create_deep_agent(deepagents: ModuleType) -> Callable[..., object]:
+    return require_attributes(deepagents, _DeepAgentsModule, "create_deep_agent").create_deep_agent
 
 
 def _in_memory_saver(memory: ModuleType) -> object:

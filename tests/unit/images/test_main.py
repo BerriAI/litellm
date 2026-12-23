@@ -293,7 +293,7 @@ def test_image_generation_keeps_an_internal_prefixed_kwarg_out_of_the_provider_r
     ("model", "answer"),
     [
         ("bedrock/stability.sd3-5-large-v1:0", {"images": ["aW1n"], "seeds": [1], "finish_reasons": [None]}),
-        ("bedrock/amazon.nova-canvas-v1:0", {"images": ["aW1n"]}),
+        ("bedrock/amazon.titan-image-generator-v1", {"images": ["aW1n"]}),
     ],
 )
 def test_image_generation_keeps_deployment_prompt_management_params_out_of_the_bedrock_body(
@@ -878,6 +878,50 @@ async def test_custom_handler_receives_the_callers_openai_image_edit_params(
     }
 
 
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_handler_image_edit_is_logged_with_its_routed_deployment(
+    custom_image_params: SimpleQueue[dict[str, object]], is_async: bool
+) -> None:
+    logging_obj: Final = Logging(
+        model="client-alias",
+        messages=[],
+        stream=False,
+        call_type=CallTypes.aimage_edit.value if is_async else CallTypes.image_edit.value,
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="created-before-routing",
+        function_id="custom-image-edit",
+    )
+    request: Final = {
+        "model": "studio/flare-1",
+        "prompt": "draw",
+        "image": b"input-image",
+        "size": "1024x1536",
+        "quality": "high",
+        "additional_drop_params": ["quality"],
+        "model_info": {"id": "flare-1@studio"},
+        "metadata": {"model_group": "client-alias"},
+        "litellm_logging_obj": logging_obj,
+    }
+
+    _ = await litellm.aimage_edit(**request) if is_async else litellm.image_edit(**request)
+
+    logged: Final = logging_obj.model_call_details
+    assert {
+        "model": logged["model"],
+        "custom_llm_provider": logged["custom_llm_provider"],
+        "model_id": logged["litellm_params"]["model_info"]["id"],
+        "model_group": logged["litellm_params"]["metadata"]["model_group"],
+        "optional_params": logged["optional_params"],
+    } == {
+        "model": "flare-1",
+        "custom_llm_provider": "studio",
+        "model_id": "flare-1@studio",
+        "model_group": "client-alias",
+        "optional_params": {"size": "1024x1536"},
+    }
+
+
 @pytest.mark.parametrize("operation", ["generation", "edit"])
 @pytest.mark.parametrize(
     "additional_drop_params",
@@ -980,3 +1024,51 @@ async def test_azure_image_generation_sends_the_request_when_the_token_provider_
             )
 
     assert provider_post.call_args.kwargs["json"] == expected_body
+
+
+_PNG_B64: Final = base64.b64encode(b"\x89PNG\r\n\x1a\nfakepng").decode()
+_GEMINI_IMAGE_ANSWER: Final[dict[str, JsonValue]] = {
+    "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": _PNG_B64}}]}}]
+}
+_OPENAI_IMAGE_ANSWER: Final[dict[str, JsonValue]] = {"created": 1700000000, "data": [{"b64_json": _PNG_B64}]}
+
+
+def _image_request_timeout(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str, **timeout: str
+) -> dict[str, float | None]:
+    answer: Final = _GEMINI_IMAGE_ANSWER if model.startswith("gemini/") else _OPENAI_IMAGE_ANSWER
+    route: Final = respx_mock.post(url__regex=r"https://.*").mock(return_value=httpx.Response(200, json=answer))
+    response: Final = (
+        litellm.image_generation(model=model, prompt="a red dot", api_key="synthetic-image-key", **timeout)
+        if operation == "generation"
+        else litellm.image_edit(
+            model=model,
+            image=b"\x89PNG\r\n\x1a\nfakepng",
+            prompt="make the dot blue",
+            api_key="synthetic-image-key",
+            **timeout,
+        )
+    )
+    assert response.data[0].b64_json == _PNG_B64
+    return route.calls.last.request.extensions["timeout"]
+
+
+@pytest.mark.parametrize("operation", ("generation", "edit"))
+@pytest.mark.parametrize("model", ("gemini/gemini-3.1-flash-image", "openai/gpt-image-2"))
+def test_image_request_with_a_numeric_string_timeout_is_sent_with_that_many_seconds(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str
+) -> None:
+    sent: Final = _image_request_timeout(respx_mock, operation, model, timeout="300")
+
+    assert sent == {"connect": 300.0, "read": 300.0, "write": 300.0, "pool": 300.0}
+
+
+@pytest.mark.parametrize("operation", ("generation", "edit"))
+@pytest.mark.parametrize("model", ("gemini/gemini-3.1-flash-image", "openai/gpt-image-2"))
+@pytest.mark.parametrize("not_a_duration", ("", "   ", "abc", "-5", "nan", "inf"))
+def test_image_request_with_a_text_timeout_that_is_no_duration_is_sent_like_one_with_no_timeout(
+    respx_mock: respx.MockRouter, operation: Literal["generation", "edit"], model: str, not_a_duration: str
+) -> None:
+    unset: Final = _image_request_timeout(respx_mock, operation, model)
+
+    assert _image_request_timeout(respx_mock, operation, model, timeout=not_a_duration) == unset

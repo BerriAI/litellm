@@ -23,6 +23,7 @@ from litellm.exceptions import BadRequestError
 from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.duration_parser import (
     duration_in_seconds,
     is_annual_budget_duration,
@@ -91,6 +92,9 @@ from litellm.redis.stores.spend_counters import (
     user_window_counter,
 )
 from litellm.redis.stores.spend_counters.types import customer_window_counter
+from litellm.responses.litellm_completion_transformation.compaction_items import (
+    without_gemini_web_search_calls_since_newest_compaction,
+)
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
 from litellm.router_api import RoutingContext
@@ -314,7 +318,9 @@ async def reserve_budget_for_request(
     if not counters:
         return None
 
-    sent_bodies: Final = _sent_generate_content_bodies(_WINDOW_OBJECT.validate_python(request_body), route)
+    sent_bodies: Final = _sent_generate_content_bodies(
+        _sent_responses_body(_WINDOW_OBJECT.validate_python(request_body), route), route
+    )
     estimates: Final = await asyncio.gather(
         *(
             _estimate_hold(
@@ -348,6 +354,12 @@ async def reserve_budget_for_request(
         fail_closed_budget_enforcement=fail_closed_budget_enforcement,
         proxy_logging_obj=proxy_logging_obj,
     )
+
+
+def _sent_responses_body(request_body: Mapping[str, object], route: str) -> Mapping[str, object]:
+    if "input" not in request_body or route not in _RESPONSES_CREATE_ROUTES:
+        return request_body
+    return {**request_body, "input": without_gemini_web_search_calls_since_newest_compaction(request_body["input"])}
 
 
 def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str) -> tuple[Mapping[str, object], ...]:
@@ -430,10 +442,12 @@ async def _forwards_subscription_oauth(
 ) -> bool:
     if request is None or not request.scope.get("headers"):
         return False
+    if route.startswith("/antigravity/code-assist/v1internal:"):
+        return True
     from litellm.llms.anthropic.common_utils import is_anthropic_oauth_key
     from litellm.proxy.litellm_pre_call_utils import (
         caller_alias_target,
-        forwarded_anthropic_oauth_token,
+        forwarded_request_anthropic_oauth_token,
         pre_call_served_model,
     )
 
@@ -481,10 +495,11 @@ async def _forwards_subscription_oauth(
             for field in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
         ):
             return False
-    if forwarded_anthropic_oauth_token(request.headers) is None:
+    general_settings: Final = general_settings_view()
+    if await forwarded_request_anthropic_oauth_token(request, general_settings) is None:
         return False
     prepared_model: Final = resolve_inference_model(
-        caller_alias_target(model, valid_token, llm_router), general_settings_view(), user_model_view()
+        caller_alias_target(model, valid_token, llm_router), general_settings, user_model_view()
     )
     if not isinstance(prepared_model, str):
         return False
@@ -494,12 +509,29 @@ async def _forwards_subscription_oauth(
         hierarchical_settings.get("model_group_alias") if hierarchical_settings is not None else None,
     )
     if llm_router is not None:
+        deployments: Final = llm_router.registry().deployments(
+            served_model, source="routable", request={"metadata": {"user_api_key_team_id": valid_token.team_id}}
+        )
+        if not deployments or any(_uses_operator_oauth(deployment["litellm_params"]) for deployment in deployments):
+            return False
         upstreams: Final = llm_router.registry().resolve(served_model, kind="upstreams", team_id=valid_token.team_id)
         return bool(upstreams) and all(provider == "anthropic" for _, provider in upstreams)
     try:
         return litellm.get_llm_provider(model=served_model)[1] == "anthropic"
     except litellm.BadRequestError:
         return False
+
+
+def _uses_operator_oauth(params: Mapping[str, object]) -> bool:
+    if "oauth_client_credentials" in params:
+        return params["oauth_client_credentials"] is True
+    credential_name: Final = params.get("litellm_credential_name")
+    credential: Final = (
+        CredentialAccessor.find_credential(credential_name)
+        if isinstance(credential_name, str) and credential_name
+        else None
+    )
+    return credential is not None and credential.credential_values.get("oauth_client_credentials") is True
 
 
 async def _native_budget_plan(
@@ -1744,6 +1776,7 @@ def _largest_int(values: Iterable[object]) -> int | None:
 
 
 _RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.aresponses, CallTypes.responses})
+_RESPONSES_CREATE_ROUTES: Final = frozenset({"/responses", "/v1/responses", "/openai/v1/responses"})
 _ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset({CallTypes.anthropic_messages, CallTypes.aanthropic_messages})
 _COMPLETION_CALL_TYPES: Final = frozenset(
     {CallTypes.acompletion, CallTypes.completion, CallTypes.atext_completion, CallTypes.text_completion}
@@ -1763,7 +1796,7 @@ _PASS_THROUGH_OUTPUT_TOKEN_FIELDS: Final = (
 _OutputCapSurface: TypeAlias = Literal[
     "completion", "responses", "messages", "generate_content", "pass_through", "uncapped"
 ]
-_INTERACTIONS_ROUTES: Final = frozenset({"/interactions", "/v1beta/interactions"})
+_INTERACTIONS_ROUTES: Final = frozenset({"/interactions", "/v1/interactions", "/v1beta/interactions"})
 _GENERATE_CONTENT_ROUTE_SUFFIXES: Final = (":generateContent", ":streamGenerateContent")
 
 

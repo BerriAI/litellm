@@ -114,6 +114,7 @@ class OpenAIImageEditConfig(BaseImageEditConfig):
             "mask",
             "model",
             "n",
+            "partial_images",
             "quality",
             "response_format",
             "size",

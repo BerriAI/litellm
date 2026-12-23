@@ -11,6 +11,7 @@ from litellm.llms.bedrock.common_utils import (
     BedrockModelInfo,
     NativeOutputFallback,
     bedrock_native_output_is_opt_in,
+    bedrock_refuses_logit_bias,
     bedrock_strict_tools_fallback,
     bedrock_model_name_without_provider,
     deployment_model_info,
@@ -18,6 +19,7 @@ from litellm.llms.bedrock.common_utils import (
     for_bedrock_json_tool_retry,
     get_bedrock_base_model,
     get_bedrock_cross_region_inference_regions,
+    invoke_takes_openai_chat_body,
     is_bedrock_native_output_rejection,
     normalize_json_schema_custom_types_to_object,
     strip_bedrock_routing_prefix,
@@ -28,7 +30,7 @@ from collections.abc import Iterator
 from litellm import completion
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 # --------------------------------------------------------------------------- #
 # get_bedrock_response_stream_shape lazy-load tests                           #
@@ -1551,7 +1553,14 @@ def test_unmapped_model_of_family_with_invoke_handler_still_routes_to_invoke():
         (
             "bedrock/mistral.mistral-99-unmapped-v1:0",
             b"/model/mistral.mistral-99-unmapped-v1:0/invoke",
-            {"outputs": [{"text": "ok", "stop_reason": "stop"}]},
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "mistral.mistral-99-unmapped-v1:0",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
         ),
     ],
 )
@@ -2060,32 +2069,6 @@ class TestBedrockGovCloudSupport:
 
         base_model = BedrockModelInfo.get_base_model("bedrock/us-gov-west-1/meta.llama3-8b-instruct-v1:0")
         assert base_model == "meta.llama3-8b-instruct-v1:0"
-
-    @patch("litellm.llms.bedrock.common_utils.init_bedrock_client")
-    def test_govcloud_client_initialization(self, mock_init_client):
-        """Test that Bedrock client can be initialized with GovCloud regions"""
-        mock_client = Mock()
-        mock_init_client.return_value = mock_client
-
-        # Test that init_bedrock_client accepts GovCloud regions
-        from litellm.llms.bedrock.common_utils import init_bedrock_client
-
-        # This should not raise an error
-        client = init_bedrock_client(
-            region_name="us-gov-east-1",
-            aws_access_key_id=None,
-            aws_secret_access_key=None,
-            aws_region_name="us-gov-east-1",
-            aws_bedrock_runtime_endpoint=None,
-            aws_session_name=None,
-            aws_profile_name=None,
-            aws_role_name=None,
-            aws_web_identity_token=None,
-            extra_headers=None,
-            timeout=None,
-        )
-
-        assert mock_init_client.called
 
     def test_govcloud_model_in_bedrock_models_list(self):
         """Test that GovCloud models are NOT included in bedrock_models list (they are pricing-only)"""
@@ -2825,3 +2808,51 @@ def test_normalize_json_schema_custom_types_to_object_reaches_subschemas_under_d
         "properties": {"tool": {"$ref": "#/$defs/Tool"}},
         "$defs": {"Tool": tool_schema("object")},
     }
+
+
+@pytest.mark.parametrize(
+    ("model", "model_cost", "expected"),
+    [
+        ("invoke/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"bedrock_invoke_takes_openai_chat_body": False}}, False),
+        (
+            "invoke/mistral.mistral-7b-instruct-v9:0",
+            {"mistral.mistral-7b-instruct-v9:0": {"bedrock_invoke_takes_openai_chat_body": True}},
+            True,
+        ),
+        ("invoke/meta.llama9", {"bedrock/invoke/meta.llama9": {"bedrock_invoke_takes_openai_chat_body": True}}, True),
+        (
+            "invoke/us.anthropic.claude-sonnet-9",
+            {"anthropic.claude-sonnet-9": {"bedrock_invoke_takes_openai_chat_body": True}},
+            False,
+        ),
+        ("invoke/us.qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, True),
+        ("invoke/qwen.qwen9-unlisted", {}, True),
+        ("invoke/mistral.mistral-7b-instruct-v9:0", {}, False),
+        ("invoke/meta.llama9", {}, False),
+    ],
+)
+def test_invoke_chat_body_reads_the_cost_map_flag_before_the_model_name(
+    model: str, model_cost: dict[str, dict[str, object]], expected: bool
+) -> None:
+    assert invoke_takes_openai_chat_body(model, model_cost.get) is expected
+
+
+@pytest.mark.parametrize(
+    ("model", "model_cost", "expected"),
+    [
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        (
+            "chat_completions/us.mistral.mistral-large-9",
+            {"mistral.mistral-large-9": {"supports_logit_bias": False}},
+            True,
+        ),
+        ("eu-west-2/qwen.qwen9-unlisted", {"bedrock/eu-west-2/qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": True}}, False),
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, False),
+        ("chat_completions/qwen.qwen3-32b-v1:0", {}, False),
+    ],
+)
+def test_logit_bias_refusal_follows_the_cost_map_flag_not_the_model_name(
+    model: str, model_cost: dict[str, dict[str, object]], expected: bool
+) -> None:
+    assert bedrock_refuses_logit_bias(model, model_cost.get) is expected

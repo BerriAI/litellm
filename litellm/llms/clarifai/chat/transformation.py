@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.secret_managers.main import get_secret_str
@@ -127,6 +129,7 @@ class ClarifaiConfig(OpenAIGPTConfig):
 
         if response.model is not None:
             response.model = "clarifai/" + model
+            set_hidden_param(response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "clarifai/")
 
         return response
 

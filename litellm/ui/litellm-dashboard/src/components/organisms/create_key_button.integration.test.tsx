@@ -121,7 +121,15 @@ const OPENAPI_SCHEMA = {
           key: { type: "string", title: "Key" },
           soft_budget: { type: "number", title: "Soft Budget" },
           blocked: { type: "boolean", title: "Blocked" },
+          model_max_budget: {
+            anyOf: [
+              { type: "object", additionalProperties: { $ref: "#/components/schemas/BudgetConfig" } },
+              { type: "null" },
+            ],
+            title: "Model Max Budget",
+          },
           max_budget: { type: "number", title: "Max Budget" },
+          send_invite_email: { anyOf: [{ type: "boolean" }, { type: "null" }], title: "Send Invite Email" },
         },
       },
     },
@@ -152,6 +160,7 @@ const ALL_CLOSED_PAYLOAD = {
   models: [],
   key_type: "llm_api",
   user_id: "test-user-id",
+  send_invite_email: undefined,
   duration: null,
   metadata: "{}",
 };
@@ -200,7 +209,7 @@ const SECTION_PAYLOAD_ADDITIONS: Record<keyof typeof SECTIONS, Record<string, un
   router: { router_settings: ROUTER_SETTINGS_DEFAULT },
   aliases: {},
   lifecycle: {},
-  advanced: { key: undefined, soft_budget: undefined, blocked: undefined },
+  advanced: { allowed_ips: undefined, key: undefined, soft_budget: undefined, blocked: undefined },
 };
 
 const ALL_OPEN_PAYLOAD = {
@@ -223,6 +232,12 @@ const openModal = async (props: Partial<React.ComponentProps<typeof CreateKey>> 
 
 const userSearchInput = (): Promise<HTMLElement> =>
   screen.findByPlaceholderText("Type email or user ID to search for users");
+
+const pickAlice = async () => {
+  vi.mocked(userFilterUICall).mockResolvedValue([{ user_id: "alice", user_email: "alice@example.com" }] as never);
+  await userEvent.type(await userSearchInput(), "alice");
+  await userEvent.click(await screen.findByRole("option", { name: "alice@example.com (alice)" }));
+};
 
 const BUDGET_AND_RATE_LIMIT_SECTIONS = ["Budget Settings", "Advanced Budget Settings", "Rate Limit Settings"];
 
@@ -488,6 +503,19 @@ describe("CreateKey", () => {
       expect(Object.keys(serialised).sort()).toStrictEqual([...wireKeys].sort());
     });
 
+    it("sends the IP addresses and networks entered in Advanced Settings", async () => {
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      fireEvent.change(await screen.findByLabelText("Allowed IPs"), {
+        target: { value: "192.0.2.0/24, 2001:db8::7" },
+      });
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ allowed_ips: ["192.0.2.0/24", "2001:db8::7"] });
+    });
+
     it("moves a picked private skill under object_permission.skills and off the top level", async () => {
       await openModal();
       await nameTheKey();
@@ -639,6 +667,34 @@ describe("CreateKey", () => {
       await submit();
 
       expect((await createdPayload()).access_group_ids).toStrictEqual(["ag-1"]);
+    });
+
+    it("uses the per-model editor as the only budget input and submits both rows", async () => {
+      state.authorized.premiumUser = true;
+      vi.mocked(modelAvailableCall).mockResolvedValue({ data: [{ id: "model-a" }, { id: "model-b" }] });
+      await openModal();
+      await nameTheKey();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+      expect(await screen.findByLabelText("Soft Budget")).toBeInTheDocument();
+      expect(screen.queryByRole("textbox", { name: /^Model Max Budget/i })).not.toBeInTheDocument();
+
+      for (const [index, [model, limit]] of [
+        ["model-a", "0.2"],
+        ["model-b", "0.8"],
+      ].entries()) {
+        await userEvent.click(screen.getByRole("button", { name: /Add Model Budget/i }));
+        await userEvent.click(screen.getAllByPlaceholderText("Select model")[index]);
+        await userEvent.click(await screen.findByRole("option", { name: model }));
+        fireEvent.change(screen.getAllByPlaceholderText("Max Budget")[index], { target: { value: limit } });
+        await userEvent.click(screen.getByText("Monthly", { selector: "[data-slot=select-value]" }));
+        await userEvent.click(await screen.findByRole("option", { name: /Calendar month/i }));
+      }
+      await submit();
+      expect((await createdPayload()).model_max_budget).toStrictEqual({
+        "model-a": { budget_limit: 0.2, time_period: "1mo" },
+        "model-b": { budget_limit: 0.8, time_period: "1mo" },
+      });
     });
 
     it("moves the schema-driven Advanced Settings fields onto the payload under their own keys", async () => {
@@ -1023,6 +1079,54 @@ describe("CreateKey", () => {
       expect(await userSearchInput()).toBeInTheDocument();
     });
 
+    it("keeps send_invite_email out of the payload for another user while the switch is off", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
+      await pickAlice();
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.user_id).toBe("alice");
+      expect(payload.send_invite_email).toBeUndefined();
+    });
+
+    it("sends send_invite_email for another user once the email switch is on", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
+      await pickAlice();
+      await userEvent.click(await screen.findByRole("switch", { name: /Email the key to its owner/ }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ user_id: "alice", send_invite_email: true });
+    });
+
+    it("sends send_invite_email for a key owned by you once the email switch is on", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(await screen.findByRole("switch", { name: /Email the key to its owner/ }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ user_id: "test-user-id", send_invite_email: true });
+    });
+
+    it("does not offer the email switch for a service account key", async () => {
+      await openModal();
+      await userEvent.click(screen.getByRole("radio", { name: "Service Account" }));
+
+      expect(screen.queryByRole("switch", { name: /Email the key to its owner/ })).not.toBeInTheDocument();
+    });
+
+    it("offers send_invite_email only as the owner switch, never as a free-text advanced field", async () => {
+      await openModal();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+
+      expect(await screen.findByRole("spinbutton", { name: "Soft Budget" })).toBeInTheDocument();
+      expect(screen.queryByRole("textbox", { name: "Send Invite Email" })).not.toBeInTheDocument();
+    });
+
     it("hides the Another User option from a non-admin", async () => {
       state.authorized = { ...state.authorized, userRole: "Internal User" };
       await openModal();
@@ -1300,6 +1404,15 @@ describe("CreateKey", () => {
       await submit();
 
       expect((await createdPayload()).key_type).toBe("management");
+    });
+
+    it("ignores a management key type prefill for a non proxy admin", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      renderCreateKey({ autoOpenCreate: true, prefillData: { key_type: "management" } });
+
+      const keyType = await screen.findByLabelText("Key Type");
+      expect(keyType).toHaveTextContent("AI APIs");
+      expect(keyType).not.toHaveTextContent("Management");
     });
   });
 
@@ -1713,6 +1826,15 @@ describe("CreateKey", () => {
       const payload = await createdPayload();
       expect(payload.key_type).toBe("management");
       expect(payload.models).toStrictEqual([]);
+    });
+
+    it("disables the Management key type for a non proxy admin", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      await openModal();
+      await userEvent.click(await screen.findByLabelText("Key Type"));
+
+      expect(await screen.findByRole("option", { name: /^Management/ })).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByRole("option", { name: /^AI APIs/ })).not.toHaveAttribute("aria-disabled", "true");
     });
   });
 

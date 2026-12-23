@@ -71,6 +71,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
     SpendLogsRouterMetadata,
 )
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.route_llm_request import GENERATE_CONTENT_SPEND_ENDPOINTS, ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust, uses_spend_logs_ledger
 from litellm.proxy.utils import PrismaClient, hash_token, query_raw_within_statement_timeout
@@ -680,7 +681,10 @@ def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendL
     if metadata is None or spend_logs_metadata is None or "prefix_block_hashes" not in spend_logs_metadata:
         return payload
     hashes: Final = as_str_mapping(spend_logs_metadata.get("prefix_block_hashes"))
-    if hashes is not None and _prefix_hashes_match_stored_prompt(hashes, payload["prompt_tokens"]):
+    if hashes is not None and (
+        hashes.get("tokenizer_source") != "model"
+        or _prefix_hashes_match_stored_prompt(hashes, payload["prompt_tokens"])
+    ):
         return payload
     retained_spend: Final = {key: value for key, value in spend_logs_metadata.items() if key != "prefix_block_hashes"}
     status: Final = {"prefix_block_hashes_status": "token_count_mismatch"} if hashes is not None else {}
@@ -695,16 +699,18 @@ def get_logging_payload(
     end_time: datetime,
     llm_router: "Router | None" = None,
 ) -> SpendLogsPayload:
-    if kwargs is None:
-        kwargs = {}
+    call_kwargs: Final = kwargs if kwargs is not None else {}
 
     if uses_spend_logs_ledger():
-        return spendlogs_payload_rust(kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
-    return _without_incoherent_prefix_block_hashes(
-        legacy_spend_log_rows.logging_payload(kwargs, response_obj, start_time, end_time, llm_router)
+    payload: Final = _without_incoherent_prefix_block_hashes(
+        legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
+    )
+    return cast(  # cast-ok: the conformed copy has the payload's keys
+        SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
     )
 
 
@@ -786,6 +792,7 @@ async def get_spend_by_team(
     end_date: dt,
     team_id: str | None,
     prisma_client: PrismaClient,
+    customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
     sql_query: Final = """
     WITH SpendByModelApiKey AS (
@@ -806,6 +813,7 @@ async def get_spend_by_team(
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
             AND ($3::text IS NULL OR sl.team_id = $3)
+            AND ($4::text IS NULL OR sl.end_user = $4)
         GROUP BY
             date_trunc('day', sl."startTime"),
             tt.team_alias,
@@ -842,7 +850,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id, customer_id)
     if db_response is None:
         return []
 
@@ -1343,6 +1351,15 @@ def sanitize_error_information_for_spend_logs(
             value = sanitized.get(field)
             if isinstance(value, str):
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
+        provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
+        if isinstance(provider_fields, Mapping):
+            from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
+
+            sanitized["provider_specific_fields"] = _map_nested_error_strings(
+                _OBJECT_MAPPING.validate_python(provider_fields),
+                _redact_prompt_leaks_in_error_string,
+                redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+            )
 
     sanitized = _sanitize_request_body_for_spend_logs_payload(sanitized)
     return cast(
@@ -1420,10 +1437,67 @@ def _masked_ip_text(text: str) -> str:
     )
 
 
+def _map_nested_error_strings(
+    value: object,
+    transform: Callable[[str], str],
+    *,
+    redacted_keys: frozenset[str] = frozenset(),
+) -> object:
+    if isinstance(value, str):
+        return transform(value)
+    if not isinstance(value, (Mapping, list)):
+        return value
+    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: iterative tree copy avoids recursion limit
+        {} if isinstance(value, Mapping) else []
+    )
+    stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
+        (value, root)
+    ]
+    while stack:
+        current, target = stack.pop()
+        if isinstance(current, Mapping) and isinstance(target, dict):
+            for key, item in _OBJECT_MAPPING.validate_python(current).items():
+                if isinstance(key, str) and key.lower() in redacted_keys:
+                    target[key] = REDACTED_BY_LITELM_STRING
+                elif isinstance(item, str):
+                    target[key] = transform(item)
+                elif isinstance(item, Mapping):
+                    child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_dict
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict))
+                elif isinstance(item, list):
+                    child_list: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_list
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list))
+                else:
+                    target[key] = item
+        elif isinstance(current, list) and isinstance(target, list):
+            for item in _OBJECT_LIST.validate_python(current):
+                if isinstance(item, str):
+                    target.append(transform(item))
+                elif isinstance(item, Mapping):
+                    child_dict_item: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target.append(child_dict_item)
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict_item))
+                elif isinstance(item, list):
+                    child_list_item: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target.append(child_list_item)
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
+                else:
+                    target.append(item)
+    return root
+
+
 def _error_information_without_ip_addresses(error_information: Mapping[object, object]) -> Mapping[object, object]:
-    """The error information with every IP address in its error message and traceback masked."""
+    """The error information with every IP address in its error message, traceback, and provider fields masked."""
     return {
-        key: _masked_ip_text(value) if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str) else value
+        key: (
+            _masked_ip_text(value)
+            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+            else _map_nested_error_strings(_OBJECT_MAPPING.validate_python(value), _masked_ip_text)
+            if key == "provider_specific_fields" and isinstance(value, Mapping)
+            else value
+        )
         for key, value in error_information.items()
     }
 
