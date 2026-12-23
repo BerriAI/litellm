@@ -455,7 +455,6 @@ pub enum FreeRequestPeriod {
 #[derive(Copy, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenCountTokenizer {
-    Deepseek,
     KimiK3,
 }
 
@@ -788,8 +787,6 @@ mod tests {
     #[case::reasoning_modes("reasoning_modes", json!(["none", "adaptive"]), true)]
     #[case::reasoning_context_not_a_list("reasoning_contexts", json!("reasoning"), false)]
     #[case::reasoning_mode_not_a_string("reasoning_modes", json!([1]), false)]
-    #[case::deepseek_tokenizer("token_count_tokenizer", json!("deepseek"), true)]
-    #[case::unknown_tokenizer("token_count_tokenizer", json!("cl100k_base"), false)]
     #[case::framing("token_count_framing", json!(12), true)]
     #[case::framing_written_as_text("token_count_framing", json!("12"), false)]
     #[case::framing_written_as_whole_float("token_count_framing", json!(12.0), true)]

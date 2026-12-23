@@ -15559,7 +15559,6 @@
         "source": "https://azure.microsoft.com/en-us/pricing/details/ai-document-intelligence/"
     },
     "azure_ai/MAI-DS-R1": {
-        "token_count_tokenizer": "deepseek",
         "successor_model": "azure_ai/deepseek-v4.1-flash-1017",
         "deprecation_date": "2026-02-27",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/openai/concepts/retired-models",
@@ -29769,7 +29768,6 @@
         "supports_function_calling": true
     },
     "deepinfra/deepseek-ai/DeepSeek-R1": {
-        "token_count_tokenizer": "deepseek",
         "max_input_tokens": 163840,
         "max_output_tokens": 163840,
         "input_cost_per_token": 7e-07,
@@ -29780,7 +29778,6 @@
         "supports_function_calling": true
     },
     "deepinfra/deepseek-ai/DeepSeek-R1-0528": {
-        "token_count_tokenizer": "deepseek",
         "max_input_tokens": 163840,
         "max_output_tokens": 163840,
         "input_cost_per_token": 5e-07,
@@ -29792,7 +29789,6 @@
         "supports_function_calling": true
     },
     "deepinfra/deepseek-ai/DeepSeek-R1-0528-Turbo": {
-        "token_count_tokenizer": "deepseek",
         "max_input_tokens": 32768,
         "max_output_tokens": 32768,
         "input_cost_per_token": 1e-06,
@@ -29822,7 +29818,6 @@
         "supports_function_calling": true
     },
     "deepinfra/deepseek-ai/DeepSeek-R1-Turbo": {
-        "token_count_tokenizer": "deepseek",
         "max_input_tokens": 40960,
         "max_output_tokens": 40960,
         "input_cost_per_token": 1e-06,
@@ -30271,7 +30266,6 @@
         "supports_tool_choice": true
     },
     "deepseek/deepseek-r1": {
-        "token_count_tokenizer": "deepseek",
         "cache_read_input_token_cost": 1.4e-07,
         "input_cost_per_token": 5.5e-07,
         "input_cost_per_token_cache_hit": 1.4e-07,
@@ -34587,7 +34581,6 @@
         "supports_tool_choice": false
     },
     "fireworks_ai/accounts/fireworks/models/deepseek-r1": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 163840,
@@ -34599,7 +34592,6 @@
         "supports_tool_choice": false
     },
     "fireworks_ai/accounts/fireworks/models/deepseek-r1-0528": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 163840,
@@ -34611,7 +34603,6 @@
         "supports_tool_choice": false
     },
     "fireworks_ai/accounts/fireworks/models/deepseek-r1-basic": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 5.5e-07,
         "litellm_provider": "fireworks_ai",
         "max_input_tokens": 163840,
@@ -49691,7 +49682,6 @@
         "supports_tool_choice": true
     },
     "hyperbolic/deepseek-ai/DeepSeek-R1": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 4e-07,
         "litellm_provider": "hyperbolic",
         "max_input_tokens": 32768,
@@ -49704,7 +49694,6 @@
         "supports_tool_choice": true
     },
     "hyperbolic/deepseek-ai/DeepSeek-R1-0528": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 2.5e-07,
         "litellm_provider": "hyperbolic",
         "max_input_tokens": 131072,
@@ -50070,7 +50059,6 @@
         }
     },
     "crusoe/deepseek-ai/DeepSeek-R1-0528": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 3e-06,
         "litellm_provider": "crusoe",
         "max_input_tokens": 163840,
@@ -51177,7 +51165,6 @@
         "supports_tool_choice": true
     },
     "lambda_ai/deepseek-r1-0528": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 2e-07,
         "litellm_provider": "lambda_ai",
         "max_input_tokens": 131072,
@@ -51191,7 +51178,6 @@
         "supports_tool_choice": true
     },
     "lambda_ai/deepseek-r1-671b": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 8e-07,
         "litellm_provider": "lambda_ai",
         "max_input_tokens": 131072,
@@ -54721,7 +54707,6 @@
         ]
     },
     "nebius/deepseek-ai/DeepSeek-R1": {
-        "token_count_tokenizer": "deepseek",
         "max_input_tokens": 128000,
         "max_output_tokens": 128000,
         "input_cost_per_token": 8e-07,
@@ -54733,7 +54718,6 @@
         "source": "https://nebius.com/prices"
     },
     "nebius/deepseek-ai/DeepSeek-R1-0528": {
-        "token_count_tokenizer": "deepseek",
         "max_input_tokens": 164000,
         "max_output_tokens": 164000,
         "input_cost_per_token": 8e-07,
@@ -58752,7 +58736,6 @@
         "supports_system_messages": true
     },
     "replicate/deepseek-ai/deepseek-r1": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 3.75e-06,
         "output_cost_per_token": 1e-05,
         "output_cost_per_reasoning_token": 1e-05,
@@ -59624,7 +59607,6 @@
         "supports_tool_choice": true
     },
     "sambanova/DeepSeek-R1": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 5e-06,
         "litellm_provider": "sambanova",
         "max_input_tokens": 32768,
@@ -59919,7 +59901,6 @@
         "supports_response_schema": true
     },
     "snowflake/deepseek-r1": {
-        "token_count_tokenizer": "deepseek",
         "litellm_provider": "snowflake",
         "max_input_tokens": 128000,
         "max_output_tokens": 16384,
@@ -62729,7 +62710,6 @@
         }
     },
     "us.deepseek.r1-v1:0": {
-        "token_count_tokenizer": "deepseek",
         "successor_model": "us.deepseek.v3.2",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-deepseek-deepseek-r1.html",
@@ -63514,7 +63494,6 @@
         "output_cost_per_token": 0.0
     },
     "vercel_ai_gateway/deepseek/deepseek-r1": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 5.5e-07,
         "litellm_provider": "vercel_ai_gateway",
         "max_input_tokens": 128000,
@@ -65929,7 +65908,6 @@
         "supports_tool_choice": true
     },
     "vertex_ai/deepseek-ai/deepseek-r1-0528-maas": {
-        "token_count_tokenizer": "deepseek",
         "deprecation_source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/deprecations/open-models",
         "successor_model": "vertex_ai/deepseek-ai/deepseek-v4.1-flash-maas",
         "deprecation_date": "2026-10-21",
@@ -71706,7 +71684,6 @@
         "supports_response_schema": true
     },
     "novita/deepseek/deepseek-r1-0528": {
-        "token_count_tokenizer": "deepseek",
         "litellm_provider": "novita",
         "mode": "chat",
         "input_cost_per_token": 7e-07,
@@ -71958,7 +71935,6 @@
         "supports_system_messages": true
     },
     "novita/deepseek/deepseek-r1-turbo": {
-        "token_count_tokenizer": "deepseek",
         "litellm_provider": "novita",
         "mode": "chat",
         "input_cost_per_token": 7e-07,
@@ -77735,7 +77711,6 @@
         "source": "https://www.streamlake.ai/document/DOC/mgrnm4xm362hvp5wyce"
     },
     "streamlake/deepseek-r1": {
-        "token_count_tokenizer": "deepseek",
         "cache_read_input_token_cost": 2.29e-07,
         "input_cost_per_token": 5.71e-07,
         "litellm_provider": "streamlake",
@@ -81806,7 +81781,6 @@
         "supports_vision": false
     },
     "novita/deepseek/deepseek-r1": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 4e-06,
         "litellm_provider": "novita",
         "max_input_tokens": 64000,
@@ -81832,7 +81806,6 @@
         "supports_vision": false
     },
     "novita/deepseek/deepseek-r1/community": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 4e-06,
         "litellm_provider": "novita",
         "max_input_tokens": 64000,
@@ -84632,7 +84605,6 @@
         "source": "https://api.together.ai/v1/models"
     },
     "together_ai/deepseek-ai/DeepSeek-R1-0528": {
-        "token_count_tokenizer": "deepseek",
         "successor_model": "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017",
         "deprecation_date": "2026-07-29",
         "deprecation_source": "https://docs.together.ai/docs/deprecations",
@@ -85008,7 +84980,6 @@
         "supports_vision": true
     },
     "azure_ai/deepseek-r1": {
-        "token_count_tokenizer": "deepseek",
         "deprecation_date": "2026-08-13",
         "deprecation_source": "https://learn.microsoft.com/en-us/azure/foundry/concepts/model-lifecycle-retirement",
         "successor_model": "azure_ai/deepseek-v4-pro",
@@ -93729,7 +93700,6 @@
         }
     },
     "deepseek.r1-v1:0": {
-        "token_count_tokenizer": "deepseek",
         "successor_model": "deepseek.v3.2",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-deepseek-deepseek-r1.html",
@@ -101723,7 +101693,6 @@
         "prompt_cache_min_tokens": 512
     },
     "kyma/deepseek-r1": {
-        "token_count_tokenizer": "deepseek",
         "token_count_framing": 23,
         "max_input_tokens": 64000,
         "max_output_tokens": 32768,
@@ -106834,7 +106803,6 @@
         "source": "https://ie-api.gmicloud.ai/v1/artifact/get_public_artifacts"
     },
     "gmi/deepseek-ai/DeepSeek-R1": {
-        "token_count_tokenizer": "deepseek",
         "input_cost_per_token": 5e-07,
         "litellm_provider": "gmi",
         "max_input_tokens": 131072,
@@ -106843,7 +106811,6 @@
         "source": "https://ie-api.gmicloud.ai/v1/artifact/get_public_artifacts"
     },
     "gmi/deepseek-ai/DeepSeek-R1-0528": {
-        "token_count_tokenizer": "deepseek",
         "cache_read_input_token_cost": 2.3e-07,
         "input_cost_per_token": 5.7e-07,
         "litellm_provider": "gmi",
