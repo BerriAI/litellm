@@ -1104,3 +1104,84 @@ async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_ag
         Some("100".to_owned())
     );
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_lowered_parallel_limit_admits_once_the_other_workers_slots_are_free() {
+    let server = RedisServer::start().await.unwrap();
+    let worker = || {
+        let remote = Remote {
+            client: client_of(&server),
+            default_ttl: Duration::from_secs(60),
+        };
+        limiter_over(true, |_| RateLimits::new(Some(remote), None)).0
+    };
+    let (first, second) = (worker(), worker());
+    let parallel = |limit: i64| {
+        facts(
+            descriptors(
+                json!([{"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": limit}}]),
+            ),
+            None,
+        )
+    };
+    let own = LimiterState::default();
+    assert_eq!(first.pre_call(&own, parallel(6), None).await, None);
+    let others: [LimiterState; 3] = Default::default();
+    for state in &others {
+        assert_eq!(second.pre_call(state, parallel(6), None).await, None);
+    }
+    first.release_on_disconnect(&own).await;
+
+    let over = first
+        .pre_call(&LimiterState::default(), parallel(2), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+
+    for state in &others {
+        second.release_on_disconnect(state).await;
+    }
+    assert_eq!(
+        first
+            .pre_call(&LimiterState::default(), parallel(2), None)
+            .await,
+        None
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_worker_admits_at_the_limit_once_another_workers_call_ends() {
+    let server = RedisServer::start().await.unwrap();
+    let worker = || {
+        let remote = Remote {
+            client: client_of(&server),
+            default_ttl: Duration::from_secs(60),
+        };
+        limiter_over(true, |_| RateLimits::new(Some(remote), None)).0
+    };
+    let (first, second) = (worker(), worker());
+    let call = || {
+        facts(
+            descriptors(
+                json!([{"key": "api_key", "value": "k", "rate_limit": {"max_parallel_requests": 2}}]),
+            ),
+            None,
+        )
+    };
+    let (theirs, own) = (LimiterState::default(), LimiterState::default());
+    assert_eq!(second.pre_call(&theirs, call(), None).await, None);
+    assert_eq!(first.pre_call(&own, call(), None).await, None);
+
+    let over = first.pre_call(&LimiterState::default(), call(), None).await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+
+    second.release_on_disconnect(&theirs).await;
+    let next = LimiterState::default();
+    assert_eq!(first.pre_call(&next, call(), None).await, None);
+
+    let over = second
+        .pre_call(&LimiterState::default(), call(), None)
+        .await;
+    assert_eq!(over.map(|abort| abort.status), Some(429));
+}
