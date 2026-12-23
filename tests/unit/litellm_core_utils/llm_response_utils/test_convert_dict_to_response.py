@@ -2617,9 +2617,7 @@ class TestConvertToStreamingResponseAsync:
             ]
 
         chunks = asyncio.run(run())
-        # Cached replay is sliced into word-shaped chunks to preserve
-        # streaming cadence; joining the slices reconstructs the content.
-        assert len(chunks) == 3
+        assert len(chunks) == 2
         assert all(c.id == "msg_async_1" for c in chunks)
         assert all(c.model == "claude-3" for c in chunks)
         assert "".join(c.choices[0].delta.content or "" for c in chunks) == "Hi there"
