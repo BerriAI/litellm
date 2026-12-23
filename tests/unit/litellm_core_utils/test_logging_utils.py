@@ -129,6 +129,32 @@ class TestTruncateBase64InString:
         text = "hello world, no base64 here"
         assert _truncate_base64_in_string(text) == text
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            (
+                "see data:image/png;base64," + "A" * 200,
+                "see data:image/png;base64,[base64_data truncated: 150B]",
+            ),
+            (
+                "data:image/png;base64," + "A" * 200 + " tail",
+                "data:image/png;base64,[base64_data truncated: 150B] tail",
+            ),
+            (
+                "data:image/png;base64," + "A" * 200 + "\u00e9",
+                "data:image/png;base64,[base64_data truncated: 150B]\u00e9",
+            ),
+            (
+                "data:a;base64," + "A" * 200 + " data:b;base64," + "B" * 200,
+                "data:a;base64,[base64_data truncated: 150B] data:b;base64,[base64_data truncated: 150B]",
+            ),
+            ("data:a;base64,-" + "A" * 200, "data:a;base64,-" + "A" * 200),
+        ],
+        ids=["text_before", "text_after", "non_ascii_after", "second_uri_after", "payload_starts_outside_alphabet"],
+    )
+    def test_a_long_payload_is_replaced_whatever_surrounds_it(self, text: str, expected: str):
+        assert _truncate_base64_in_string(text) == expected
+
 
 # ---------------------------------------------------------------------------
 # truncate_base64_in_messages
