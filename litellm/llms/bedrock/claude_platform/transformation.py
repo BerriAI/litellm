@@ -17,14 +17,38 @@ from litellm.types.utils import ModelResponse
 from .common_utils import (
     CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY,
     BedrockClaudePlatformMixin,
-    conflicting_extra_body_settings,
     filter_claude_platform_request_body,
+    ignored_extra_body_settings,
     resolve_unsupported_override,
 )
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+
+def _nested_override_would_change_body(
+    extra_body: Mapping[str, object], optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
+) -> bool:
+    if extra_body.get(CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY) is None:
+        return False
+    applied: Final = resolve_unsupported_override(litellm_params, optional_params=optional_params, log_invalid=False)
+    nested: Final = resolve_unsupported_override(extra_body)
+    if nested == applied:
+        return False
+    nested_fields: Final = filter_claude_platform_request_body(extra_body, unsupported_override=frozenset())
+
+    def body(override: frozenset[str] | None) -> Mapping[str, object] | AnthropicError:
+        request: Final = filter_claude_platform_request_body(
+            optional_params, unsupported_override=override, log_dropped=False
+        )
+        admitted: Final = admitted_extra_body(
+            nested_fields, request, drops_unsupported_params(litellm_params.get("drop_params"))
+        )
+        return admitted if isinstance(admitted, AnthropicError) else {**request, **admitted}
+
+    applied_body: Final = body(applied)
+    return not isinstance(applied_body, AnthropicError) and body(nested) != applied_body
 
 
 class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
@@ -115,24 +139,20 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
         fields: Final = request_extra_body(extra_body)
         if isinstance(fields, AnthropicError):
             raise fields
-        sent: Final = (
-            admitted_extra_body(
-                filter_claude_platform_request_body(fields, unsupported_override=frozenset(), log_dropped=False),
-                optional_params,
-                drops_unsupported_params(litellm_params.get("drop_params")),
-            )
-            if CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY in fields
-            else fields
+        ignored_override: Final = (
+            (CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY,)
+            if _nested_override_would_change_body(fields, optional_params, litellm_params)
+            else ()
         )
-        if isinstance(sent, AnthropicError):
-            raise sent
-        conflicting: Final = conflicting_extra_body_settings(
-            fields,
-            sent_extra_body=sent,
-            workspace_id=headers.get("anthropic-workspace-id"),
-            aws_params=self.aws_authentication_params,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
+        conflicting: Final = (
+            *ignored_extra_body_settings(
+                fields,
+                workspace_id=headers.get("anthropic-workspace-id"),
+                aws_params=self.aws_authentication_params,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+            ),
+            *ignored_override,
         )
         if conflicting:
             raise AnthropicError(

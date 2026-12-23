@@ -693,7 +693,25 @@ WEATHER_TOOL: Final = {
 }
 
 
-def test_chat_completion_claude_platform_accepts_nested_override_for_a_param_extra_body_sends_itself() -> None:
+@pytest.mark.parametrize(
+    ("top_level", "nested", "sent"),
+    [
+        (
+            {"temperature": 0.5},
+            {"temperature": 0.5, "claude_platform_unsupported_params": ["temperature"]},
+            {"temperature": 0.5},
+        ),
+        (
+            {"claude_platform_unsupported_params": ["max_tokens"]},
+            {"max_tokens": 20, "claude_platform_unsupported_params": ["max_tokens"]},
+            {"max_tokens": 20},
+        ),
+    ],
+    ids=["extra_body_sends_the_param_itself", "same_override"],
+)
+def test_chat_completion_claude_platform_accepts_nested_override_that_changes_nothing(
+    top_level: Mapping[str, object], nested: Mapping[str, object], sent: Mapping[str, object]
+) -> None:
     import litellm
 
     requests: Final[list[dict[str, object]]] = []
@@ -702,14 +720,14 @@ def test_chat_completion_claude_platform_accepts_nested_override_for_a_param_ext
         model="bedrock/claude_platform/claude-sonnet-4-6",
         messages=[{"role": "user", "content": "hello"}],
         max_tokens=10,
-        temperature=0.5,
         workspace_id="wrkspc_test",
-        extra_body={"temperature": 0.5, "claude_platform_unsupported_params": ["temperature"]},
+        extra_body=nested,
         client=_sync_gateway_client(requests),
+        **top_level,
         **API_KEY_KWARGS,
     )
 
-    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, "temperature": 0.5}
+    assert requests[0]["body"] == {**EXPECTED_CHAT_BODY, **sent}
 
 
 @pytest.mark.parametrize(
@@ -737,6 +755,10 @@ def test_chat_completion_claude_platform_accepts_nested_override_for_a_param_ext
             {"drop_params": True},
             {"claude_platform_unsupported_params": ["max_tokens"], "max_tokens": 20},
         ),
+        (
+            {"claude_platform_unsupported_params": ["max_tokens"]},
+            {"claude_platform_unsupported_params": [], "max_tokens": 20},
+        ),
     ],
     ids=[
         *WORKSPACE_ALIASES,
@@ -746,6 +768,7 @@ def test_chat_completion_claude_platform_accepts_nested_override_for_a_param_ext
         "override_drops_param",
         "override_drops_guarded_param",
         "override_drops_capped_param",
+        "override_keeps_cap",
     ],
 )
 def test_chat_completion_claude_platform_rejects_extra_body_settings_it_would_ignore(

@@ -69,38 +69,20 @@ def resolve_unsupported_override(
     return None
 
 
-def conflicting_extra_body_settings(
+def ignored_extra_body_settings(
     extra_body: Mapping[str, object],
-    sent_extra_body: Mapping[str, object],
     workspace_id: object,
     aws_params: Collection[str],
     optional_params: Mapping[str, object],
     litellm_params: Mapping[str, object],
 ) -> tuple[str, ...]:
-    def applied(key: str) -> object:
-        value: Final = optional_params.get(key)
-        return value if value is not None else litellm_params.get(key)
-
-    overwritten: Final = frozenset(key for key, value in sent_extra_body.items() if value == extra_body.get(key))
-
-    def sent_top_level_params(override: frozenset[str] | None) -> frozenset[str]:
-        sent: Final = filter_claude_platform_request_body(
-            optional_params, unsupported_override=override, log_dropped=False
-        )
-        return frozenset(sent) - overwritten
-
-    def conflicts(key: str, value: object) -> bool:
+    def ignored(key: str, value: object) -> bool:
         if key in CLAUDE_PLATFORM_ON_AWS_WORKSPACE_PARAMS:
             return str(value) != workspace_id
-        if key in aws_params:
-            return value != applied(key)
-        if key == CLAUDE_PLATFORM_UNSUPPORTED_PARAMS_OVERRIDE_KEY:
-            return sent_top_level_params(resolve_unsupported_override(extra_body)) != sent_top_level_params(
-                resolve_unsupported_override(litellm_params, optional_params=optional_params, log_invalid=False)
-            )
-        return False
+        applied: Final = optional_params.get(key)
+        return key in aws_params and value != (applied if applied is not None else litellm_params.get(key))
 
-    return tuple(key for key, value in extra_body.items() if value is not None and conflicts(key, value))
+    return tuple(key for key, value in extra_body.items() if value is not None and ignored(key, value))
 
 
 class BedrockClaudePlatformMixin(BaseAWSLLM):
