@@ -8,7 +8,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal, TypeAlias
+from typing import Final, TypeAlias
 
 from typing_extensions import assert_never
 
@@ -18,6 +18,25 @@ from litellm.types.utils import CallTypes, CallTypesLiteral
 
 _ALLOWED_TEXT_BLOCK_KEYS: Final = frozenset({"type", "text", "cache_control", "cachePoint"})
 _BENIGN_METADATA_BLOCK_KEYS: Final = frozenset({"cachePoint", "cache_control"})
+_UNSCANNABLE_TOP_LEVEL_KEYS: Final = frozenset(
+    {
+        "tools",
+        "toolConfig",
+        "tool_choice",
+        "functions",
+        "function_call",
+        "inputImage",
+        "images",
+        "documents",
+    }
+)
+
+
+class _MetadataOnlyBlock:
+    """Sentinel for metadata-only blocks (e.g. cachePoint) that carry no user text."""
+
+
+_SKIP_BLOCK: Final = _MetadataOnlyBlock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,20 +174,20 @@ class NativeScanProjection:
         return rewritten
 
 
-def _extract_text_block(block: object) -> Literal["skip"] | str | None:
+def _extract_text_block(block: object) -> _MetadataOnlyBlock | str | None:
     """
     Extract text from a Bedrock content block (Anthropic Messages or Converse/Nova).
 
     Returns:
       - ``str`` for a readable text block
-      - ``"skip"`` for a benign metadata-only block (e.g. ``{"cachePoint": ...}``)
+      - ``_SKIP_BLOCK`` for a benign metadata-only block (e.g. ``{"cachePoint": ...}``)
       - ``None`` for any non-text or unknown block (fail closed)
     """
     fields: Final = as_str_mapping(block)
     if fields is None or not fields:
         return None
     if fields.keys() <= _BENIGN_METADATA_BLOCK_KEYS:
-        return "skip"
+        return _SKIP_BLOCK
     if fields.keys() - _ALLOWED_TEXT_BLOCK_KEYS:
         return None
     block_type: Final = fields.get("type", "text")
@@ -191,10 +210,8 @@ def _project_system_field(
     pairs: Final = tuple((idx, _extract_text_block(block)) for idx, block in enumerate(system_blocks))
     if any(text is None for _, text in pairs):
         return None
-    messages: Final = tuple(
-        {"role": "system", "content": text} for _, text in pairs if isinstance(text, str) and text != "skip"
-    )
-    slots: Final = tuple(_SystemBlockSlot(index=idx) for idx, text in pairs if isinstance(text, str) and text != "skip")
+    messages: Final = tuple({"role": "system", "content": text} for _, text in pairs if isinstance(text, str))
+    slots: Final = tuple(_SystemBlockSlot(index=idx) for idx, text in pairs if isinstance(text, str))
     return (messages, slots)
 
 
@@ -216,13 +233,11 @@ def _project_message_turn(
     pairs: Final = tuple((block_idx, _extract_text_block(block)) for block_idx, block in enumerate(blocks))
     if any(text is None for _, text in pairs):
         return None
-    messages: Final = tuple(
-        {"role": role, "content": text} for _, text in pairs if isinstance(text, str) and text != "skip"
-    )
+    messages: Final = tuple({"role": role, "content": text} for _, text in pairs if isinstance(text, str))
     slots: Final = tuple(
         _MessageBlockSlot(message_index=msg_idx, block_index=block_idx)
         for block_idx, text in pairs
-        if isinstance(text, str) and text != "skip"
+        if isinstance(text, str)
     )
     return (messages, slots)
 
@@ -293,9 +308,12 @@ def _project_cohere_texts(model_input: Mapping[str, object]) -> NativeScanProjec
 def project_bedrock_model_input(model_input: Mapping[str, object]) -> NativeScanProjection | None:
     """
     Map a native Bedrock ``modelInput`` object to standard chat ``messages`` for pre-call
-    guardrail scanning. Returns ``None`` (fail closed) on any schema or non-text block
-    that cannot be read and redacted safely.
+    guardrail scanning. Returns ``None`` (fail closed) on any schema, non-text block, or
+    unprojected content-bearing field (such as ``tools`` / ``toolConfig``) that cannot be
+    read and redacted safely.
     """
+    if model_input.keys() & _UNSCANNABLE_TOP_LEVEL_KEYS:
+        return None
     if "messages" in model_input:
         return _project_messages_family(model_input)
     if "prompt" in model_input:

@@ -1373,10 +1373,26 @@ async def test_native_bedrock_blocked_row_drops_and_reports_record_id():
         {"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "data": "AA=="}}]}]},
         {"messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}]},
         {"messages": [{"role": "assistant", "content": "hi", "tool_calls": [{"id": "1"}]}]},
+        {
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"name": "lookup", "description": "secret-tool-desc", "input_schema": {"type": "object"}}],
+        },
+        {
+            "messages": [{"role": "user", "content": [{"text": "hello"}]}],
+            "toolConfig": {"tools": [{"toolSpec": {"name": "lookup", "description": "secret-tool-desc"}}]},
+        },
         {"unknownField": "cannot-read"},
         {"texts": ["ok", 123]},
     ],
-    ids=["image-block", "tool-result-block", "extra-turn-key", "unknown-schema", "non-str-cohere-texts"],
+    ids=[
+        "image-block",
+        "tool-result-block",
+        "extra-turn-key",
+        "anthropic-tools",
+        "converse-tool-config",
+        "unknown-schema",
+        "non-str-cohere-texts",
+    ],
 )
 async def test_native_bedrock_unreadable_model_input_fails_closed(bad_model_input):
     source = _jsonl({"recordId": "rec-unsafe", "modelInput": bad_model_input})
@@ -1413,3 +1429,33 @@ async def test_native_bedrock_non_dict_model_input_fails_as_unparseable():
         raise_public(failure)
     assert exc_info.value.status_code == 400
     assert "'modelInput'" in exc_info.value.detail["error"]
+
+
+@pytest.mark.asyncio
+async def test_native_bedrock_literal_skip_text_is_scanned_and_redacted():
+    row = {
+        "recordId": "rec-skip",
+        "modelInput": {
+            "system": [{"type": "text", "text": "skip"}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "skip"}]}],
+        },
+    }
+    source = _jsonl(row)
+
+    def _redact_skip(data):
+        for msg in data["messages"]:
+            msg["content"] = msg["content"].replace("skip", "[REDACTED]")
+        return data
+
+    result = await scan_batch_input_file(
+        file_source=source,
+        request_metadata={},
+        user_api_key_dict=UserAPIKeyAuth(api_key="k"),
+        proxy_logging_obj=FakeProxyLogging(_redact_skip),
+        native_provider="bedrock",
+    )
+
+    assert isinstance(result, BatchScanResult)
+    rewritten = json.loads(rewrite_batch_input_file(source, result).read().decode("utf-8").strip())
+    assert rewritten["modelInput"]["system"][0]["text"] == "[REDACTED]"
+    assert rewritten["modelInput"]["messages"][0]["content"][0]["text"] == "[REDACTED]"
