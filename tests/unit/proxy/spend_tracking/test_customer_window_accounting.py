@@ -13,6 +13,7 @@ import litellm.proxy.proxy_server as ps
 from litellm.accounting.projection import project
 from litellm.models.budget import BudgetLimit
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
+from litellm.proxy.auth.customer_spend import customer_spend_counter
 from litellm.proxy.auth.customer_hierarchy_auth import (
     check_customer_hierarchy_windows,
     get_customer_scopes_for_accounting,
@@ -163,10 +164,14 @@ def test_shared_template_reset_is_not_advanced_by_a_member():
 @pytest.mark.parametrize("duration", ("daily", "weekly", "1w", "01h", "1mo", "12mo", "2d"))
 async def test_accounting_snapshot_keeps_the_admitted_window_key(duration: str) -> None:
     now: Final = datetime(2026, 11, 2, 1, 30, tzinfo=timezone.utc)
-    scope: Final = CustomerScopeAuth(key="app", entity_id="app", budget_limits=(
-        AppDurationLimit(budget_duration=duration, max_budget=10),
-        BudgetLimit(budget_duration="15m", max_budget=1, reset_at=now),
-    ))
+    scope: Final = CustomerScopeAuth(
+        key="app",
+        entity_id="app",
+        budget_limits=(
+            AppDurationLimit(budget_duration=duration, max_budget=10),
+            BudgetLimit(budget_duration="15m", max_budget=1, reset_at=now),
+        ),
+    )
     restored: Final = CustomerScopeAuth.model_validate_json(scope.model_dump_json())
     assert restored.model_dump() == scope.model_dump()
     assert customer_window_counters("app", "app", restored.budget_limits, now=now) == customer_window_counters(
@@ -496,6 +501,10 @@ async def test_admitted_windows_are_charged_during_policy_outage(
     for scope in scopes:
         for counter in customer_window_counters(scope.key, scope.entity_id, LIMITS):
             assert backend.redis[counter.counter_key] == 0.75
+    if not ledger:
+        assert {scope.key: backend.redis.get(customer_spend_counter(scope)) for scope in scopes} == {
+            scope.key: 0.75 for scope in scopes
+        }
     windows, customers = await _charged_windows_and_customers(writer, prisma, ledger=ledger)
     assert windows == sorted(
         (scope.key, scope.entity_id, duration, 0.75) for duration in ("1mo", "12mo") for scope in scopes
@@ -537,9 +546,7 @@ async def test_a_redis_outage_after_admission_still_queues_the_customer_and_wind
                 }
             },
         },
-        completion_response=ModelResponse(
-            model="gpt-4o-mini", usage=Usage(prompt_tokens=2, completion_tokens=3)
-        ),
+        completion_response=ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=2, completion_tokens=3)),
         start_time=now,
         end_time=now,
         response_cost=0.75,
@@ -554,6 +561,102 @@ async def test_a_redis_outage_after_admission_still_queues_the_customer_and_wind
     windows, customers = await _charged_windows_and_customers(writer, prisma, ledger=False)
     assert windows == [("customer_org", "org", "12mo", 0.75), ("customer_org", "org", "1mo", 0.75)]
     assert customers == [("customer_org", "org", 0.75)]
+
+
+_OUTAGE_NOW: Final = datetime(2026, 11, 13, 12, tzinfo=timezone.utc)
+_DAILY_WINDOW: Final = MappingProxyType(
+    {"budget_duration": "1d", "max_budget": 10, "reset_at": "2026-11-14T00:00:00+00:00"}
+)
+
+
+def _cached_limits() -> dict[str, object]:
+    return {"budget_limits": [dict(_DAILY_WINDOW)], "spend": 0.0}
+
+
+def _budgeted(entity: str) -> SimpleNamespace:
+    return SimpleNamespace(budget_limits=[dict(_DAILY_WINDOW)], spend=0.0, model_dump=lambda: {"id": entity})
+
+
+async def _queued_window_spend(writer: DBSpendUpdateWriter) -> list[tuple[str, str, str, float]]:
+    rows: Final = await writer.window_spend_update_queue.flush_and_get_aggregated_window_spend_transactions()
+    return sorted((row["entity_type"], row["entity_id"], row["window_duration"], row["spend"]) for row in rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limits_cached", (True, False), ids=["cached-limits", "limits-read-from-the-database"])
+@pytest.mark.parametrize("outage", ("every-call", "pipelines-only"))
+async def test_a_redis_outage_still_queues_every_scope_budget_window(
+    accounting_state: tuple[FakeSpendCounters, DBSpendUpdateWriter, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+    limits_cached: bool,
+    outage: str,
+) -> None:
+    backend, writer, prisma = accounting_state
+    suffix: Final = f"{limits_cached}-{outage}"
+    key, team, user = f"hashed-{suffix}", f"team-{suffix}", f"user-{suffix}"
+    cache: Final = UserApiKeyCache()
+    if limits_cached:
+        await cache.async_set_cache(key=AuthObject.virtual_key(key), value=_cached_limits())
+        await cache.async_set_cache(key=AuthObject.team(team), value=_cached_limits())
+        await cache.async_set_cache(key=AuthObject.user(user), value=_cached_limits())
+    prisma.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=_cached_limits())
+    prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=_cached_limits())
+    prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=_cached_limits())
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+    monkeypatch.setattr(ps, "general_settings", {})
+    backend.fail = outage == "every-call"
+    backend.fail_pipelines = True
+
+    with pytest.raises(Exception):  # noqa: B017, PT011  # each Redis client raises its own error type
+        await ps.increment_spend_counters(
+            token=key,
+            team_id=team,
+            user_id=user,
+            response_cost=0.75,
+            request_started_at=_OUTAGE_NOW,
+            customer_counters=(
+                *customer_window_counters("customer_org", "org", LIMITS[:1], now=_OUTAGE_NOW),
+                *customer_window_counters("app_customer_org", "app:org", LIMITS[:1], now=_OUTAGE_NOW),
+            ),
+        )
+
+    assert await _queued_window_spend(writer) == [
+        ("app_customer_org", "app:org", "1mo", 0.75),
+        ("customer_org", "org", "1mo", 0.75),
+        ("key", key, "1d", 0.75),
+        ("team", team, "1d", 0.75),
+        ("user", user, "1d", 0.75),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_flush_while_a_cold_window_counter_is_seeded_does_not_count_the_request_twice(
+    accounting_state: tuple[FakeSpendCounters, DBSpendUpdateWriter, MagicMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend, writer, prisma = accounting_state
+    key: Final = "hashed-cold-seed"
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(key=AuthObject.virtual_key(key), value=_cached_limits())
+    monkeypatch.setattr(ps, "user_api_key_cache", cache)
+    monkeypatch.setattr(ps, "general_settings", {})
+    flushed: Final[list[tuple[str, str, str, float]]] = []
+
+    async def saved_row_after_a_flush(**_: object) -> SimpleNamespace:
+        flushed.extend(await _queued_window_spend(writer))
+        return SimpleNamespace(
+            window_start=datetime(2026, 11, 13, tzinfo=timezone.utc), spend=4.0 + sum(row[3] for row in flushed)
+        )
+
+    prisma.db.litellm_budgetwindowspend.find_unique = AsyncMock(side_effect=saved_row_after_a_flush)
+    prisma.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=_budgeted(key))
+
+    await ps.increment_spend_counters(
+        token=key, team_id=None, user_id=None, response_cost=0.75, request_started_at=_OUTAGE_NOW
+    )
+
+    window_counters: Final = {name: value for name, value in backend.redis.items() if ":window:" in name}
+    assert list(window_counters.values()) == [4.75], window_counters
+    assert [*flushed, *await _queued_window_spend(writer)] == [("key", key, "1d", 0.75)]
 
 
 def test_saved_window_start_names_the_counter_until_its_reset_passes():

@@ -1210,6 +1210,15 @@ class _ProxyDBLogger(CustomLogger):
         served_model_id: Final = _str_keyed_fields(metadata.get("model_info")).get("id") or _str_keyed_fields(
             standard_logging_object
         ).get("model_id")
+        ledger_options: Final = _ledger_counter_options(row_kwargs.get(ACCOUNTING_LEDGER_KWARG))
+        if not ledger_options:
+            from litellm.proxy.proxy_server import spend_counter_store
+
+            await _settle_customer_counters(
+                _OBJECT_MAPPING.validate_python(get_litellm_metadata_from_kwargs(kwargs=dict(row_kwargs))),
+                row_cost,
+                spend_counter_store,
+            )
         try:
             await self._spend_counters()(
                 token=token,
@@ -1228,7 +1237,7 @@ class _ProxyDBLogger(CustomLogger):
                 project_id=user_api_key_dict.project_id,
                 committed_spend_scope=_committed_spend_scope(user_api_key_dict),
                 **_customer_counter_options(customer_counters),
-                **_ledger_counter_options(row_kwargs.get(ACCOUNTING_LEDGER_KWARG)),
+                **ledger_options,
             )
         except Exception:  # noqa: BLE001  # one row's counter failure must not keep the other rows' counters from landing
             verbose_proxy_logger.exception("Failed to raise spend counters for a failure spend row")

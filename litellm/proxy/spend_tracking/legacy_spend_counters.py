@@ -103,33 +103,36 @@ async def increment_spend_counters_batched(
         window_start: datetime | None,
         window_reset_at: datetime | str | None,
     ) -> PendingSpendIncrement | None:
-        pending_window: Final = (
-            await _prepare_window_spend_counter_increment(
-                counter_key=window_counter,
-                entity_type=(
-                    entity_type.value.capitalize()
-                    if entity_type in (Litellm_EntityType.KEY, Litellm_EntityType.TEAM, Litellm_EntityType.USER)
-                    else entity_type.value
-                ),
-                entity_id=entity_id,
-                window_duration=duration,
-                window_start=window_start,
-                increment=cost,
+        try:
+            return (
+                await _prepare_window_spend_counter_increment(
+                    counter_key=window_counter,
+                    entity_type=(
+                        entity_type.value.capitalize()
+                        if entity_type in (Litellm_EntityType.KEY, Litellm_EntityType.TEAM, Litellm_EntityType.USER)
+                        else entity_type.value
+                    ),
+                    entity_id=entity_id,
+                    window_duration=duration,
+                    window_start=window_start,
+                    increment=cost,
+                )
+                if window_counter not in reserved_counter_keys
+                else None
             )
-            if window_counter not in reserved_counter_keys
-            else None
-        )
-        if not windows_from_ledger:
-            await _enqueue_window_spend_row_update(
-                entity_type=entity_type,
-                entity_id=entity_id,
-                reset_at=window_reset_at,
-                window_duration=duration,
-                window_start=window_start,
-                increment=cost,
-                request_started_at=request_started_at,
-            )
-        return pending_window
+        finally:
+            # Queued only once the counter was seeded or could not be: a row queued before the seed could be flushed
+            # and read back by it, and the increment would then count the request twice.
+            if not windows_from_ledger:
+                await _enqueue_window_spend_row_update(
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    reset_at=window_reset_at,
+                    window_duration=duration,
+                    window_start=window_start,
+                    increment=cost,
+                    request_started_at=request_started_at,
+                )
 
     async def _window_increment(
         entity_type: Litellm_EntityType, entity_id: str, window: object
@@ -199,6 +202,20 @@ async def increment_spend_counters_batched(
             await proxy_server._stored_budget_limits(uncached.entity_type, uncached.entity_id),  # pyright: ignore[reportPrivateUsage]  # the frozen ledger-off step reads proxy_server state
         )
 
+    async def _total_increment(
+        counter_key: str, source_cache_key: AuthObject
+    ) -> tuple[PendingSpendIncrement | BaseException, ...]:
+        if counter_key in reserved_counter_keys:
+            return ()
+        try:
+            return (
+                await _prepare_spend_counter_increment(
+                    counter_key=counter_key, source_cache_key=source_cache_key, increment=cost
+                ),
+            )
+        except Exception as error:  # noqa: BLE001  # Redis clients raise their own hierarchies, and the scope's budget windows must still be queued
+            return (error,)
+
     async def _key_scope(key_token: str) -> tuple[_SpendScopeItem, ...]:
         # key_token arrives pre-hashed from metadata["user_api_key"] (auth flow
         # hashes raw "sk-..." keys before they reach the callback). The
@@ -212,39 +229,15 @@ async def increment_spend_counters_batched(
             else key_token
         )
         key_counter_key: Final = key_counter(hashed_token)
-        key_pending: Final[tuple[PendingSpendIncrement, ...]] = (
-            ()
-            if key_counter_key in reserved_counter_keys
-            else (
-                await _prepare_spend_counter_increment(
-                    counter_key=key_counter_key,
-                    source_cache_key=AuthObject.virtual_key(hashed_token),
-                    increment=cost,
-                ),
-            )
-        )
-
-        return key_pending + await _cached_window_increments(
-            Litellm_EntityType.KEY, hashed_token, AuthObject.virtual_key(hashed_token)
-        )
+        return await _total_increment(
+            key_counter_key, AuthObject.virtual_key(hashed_token)
+        ) + await _cached_window_increments(Litellm_EntityType.KEY, hashed_token, AuthObject.virtual_key(hashed_token))
 
     async def _team_scope(scope_team_id: str) -> tuple[_SpendScopeItem, ...]:
         team_counter_key: Final = team_counter(scope_team_id)
-        team_pending: Final[tuple[PendingSpendIncrement, ...]] = (
-            ()
-            if team_counter_key in reserved_counter_keys
-            else (
-                await _prepare_spend_counter_increment(
-                    counter_key=team_counter_key,
-                    source_cache_key=AuthObject.team(scope_team_id),
-                    increment=cost,
-                ),
-            )
-        )
-
-        return team_pending + await _cached_window_increments(
-            Litellm_EntityType.TEAM, scope_team_id, AuthObject.team(scope_team_id)
-        )
+        return await _total_increment(
+            team_counter_key, AuthObject.team(scope_team_id)
+        ) + await _cached_window_increments(Litellm_EntityType.TEAM, scope_team_id, AuthObject.team(scope_team_id))
 
     async def _team_member_scope(
         scope_user_id: str, scope_team_id: str
@@ -262,20 +255,9 @@ async def increment_spend_counters_batched(
 
     async def _user_scope(scope_user_id: str) -> tuple[_SpendScopeItem, ...]:
         user_counter_key: Final = user_counter(scope_user_id)
-        pending: Final = (
-            ()
-            if user_counter_key in reserved_counter_keys
-            else (
-                await _prepare_spend_counter_increment(
-                    counter_key=user_counter_key,
-                    source_cache_key=AuthObject.user(scope_user_id),
-                    increment=cost,
-                ),
-            )
-        )
-        return pending + await _cached_window_increments(
-            Litellm_EntityType.USER, scope_user_id, AuthObject.user(scope_user_id)
-        )
+        return await _total_increment(
+            user_counter_key, AuthObject.user(scope_user_id)
+        ) + await _cached_window_increments(Litellm_EntityType.USER, scope_user_id, AuthObject.user(scope_user_id))
 
     scope_coros: Final = tuple(
         coro
@@ -326,9 +308,8 @@ async def increment_spend_counters_batched(
     # all scopes settle, then the first error propagates as before.
     scope_items: Final = tuple(_flatten_spend_scopes(await asyncio.gather(*scope_coros, return_exceptions=True)))
     uncached_windows: Final = tuple(item for item in scope_items if isinstance(item, _UncachedBudgetWindows))
-    await proxy_server._apply_spend_counter_increments(  # pyright: ignore[reportPrivateUsage]  # the frozen ledger-off step reads proxy_server state
-        pending=reservation_update.pending
-        + tuple(item for item in scope_items if isinstance(item, PendingSpendIncrement))
+    apply_errors: Final = await _apply_error(
+        reservation_update.pending + tuple(item for item in scope_items if isinstance(item, PendingSpendIncrement))
     )
     stored_window_items: Final = (
         tuple(
@@ -346,6 +327,8 @@ async def increment_spend_counters_batched(
     )
     if stored_window_pending:
         await proxy_server._apply_spend_counter_increments(pending=stored_window_pending)  # pyright: ignore[reportPrivateUsage]  # the frozen ledger-off step reads proxy_server state
+    if apply_errors:
+        raise apply_errors[0]
     stamp_budget_reservation_actual_cost(budget_reservation=budget_reservation, actual_cost=response_cost)
     scope_errors: Final = tuple(item for item in scope_items + stored_window_items if isinstance(item, BaseException))
     if scope_errors:
@@ -420,6 +403,17 @@ async def _reconcile_budget_reservation_for_counter_update(
             )
         return _ReservationCounterUpdate()
     return _ReservationCounterUpdate(reserved_counter_keys=frozenset(reserved_counter_keys), pending=pending)
+
+
+async def _apply_error(pending: tuple[PendingSpendIncrement, ...]) -> tuple[BaseException, ...]:
+    """The first pipeline's failure is held back so budget windows read from the database are still queued."""
+    from litellm.proxy import proxy_server
+
+    try:
+        await proxy_server._apply_spend_counter_increments(pending=pending)  # pyright: ignore[reportPrivateUsage]  # the frozen ledger-off step reads proxy_server state
+    except Exception as error:  # noqa: BLE001  # Redis clients raise their own hierarchies
+        return (error,)
+    return ()
 
 
 async def _committed_spend_seeded(counter_key: str) -> bool:
