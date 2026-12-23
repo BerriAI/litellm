@@ -85,11 +85,15 @@ def embedding_spend_metadata(user_api_key_dict: UserAPIKeyAuth) -> dict[str, obj
 
     tags: Final = LiteLLMProxyRequestSetup.get_inherited_tags(user_api_key_dict)
     return {
-        **({"tags": list(tags), ROUTING_REQUEST_TAGS_METADATA_KEY: ()} if tags else {}),
+        **({"tags": list(tags)} if tags else {}),
         **LiteLLMProxyRequestSetup.get_sanitized_user_information_from_key(user_api_key_dict),
         **LiteLLMProxyRequestSetup.get_tenant_logging_metadata(user_api_key_dict),
         "user_api_key": LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict),
     }
+
+
+def _without_tag_routing(metadata: dict[str, object]) -> dict[str, object]:  # mutable-ok: router mutates it
+    return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: ()} if "tags" in metadata else metadata
 
 
 def router_embedder(
@@ -108,7 +112,7 @@ def router_embedder(
         request: Final = {
             "model": embedding_model,
             "input": list(texts),
-            "metadata": embedding_spend_metadata(user_api_key_dict),
+            "metadata": _without_tag_routing(embedding_spend_metadata(user_api_key_dict)),
         }
         processed: Final = _EmbeddingRequest.model_validate(
             await proxy_logging_obj.pre_call_hook(
