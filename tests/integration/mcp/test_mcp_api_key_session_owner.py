@@ -2,11 +2,10 @@ import asyncio
 import json
 import queue
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from itertools import chain
 from pathlib import Path
-from types import MappingProxyType
 from typing import Final
 
 import httpx
@@ -137,37 +136,18 @@ def test_another_key_cannot_use_the_session(gateway: Gateway, alias: str) -> Non
         assert _is_live(gateway, alias, session)
 
 
-def test_one_key_does_not_use_up_anothers_limit(gateway: Gateway, alias: str) -> None:
+def test_keys_on_one_ip_and_a_caller_with_no_key_share_one_session_limit(gateway: Gateway, alias: str) -> None:
     quiet: Final = _caller()
     busy: Final = _caller()
 
     with _sessions(gateway, alias) as open_session:
-        older: Final = open_session(quiet)
-        opened: Final = tuple(open_session(busy) for _ in range(101))
+        oldest: Final = open_session(quiet)
+        keyless: Final = open_session({})
+        opened: Final = tuple(open_session(busy) for _ in range(99))
 
-        assert _is_live(gateway, alias, older)
-        assert _rpc(gateway, alias, quiet, "tools/list", older).status_code == 200
-        assert not _is_live(gateway, alias, opened[0])
-        assert _is_live(gateway, alias, opened[-1])
-
-
-def test_many_api_keys_behind_one_ip_share_a_session_ceiling(gateway: Gateway, alias: str) -> None:
-    admin: Final = {"x-litellm-api-key": "Bearer " + gateway.key}
-    bearer: Final = {"Authorization": "Bearer " + uuid.uuid4().hex}
-
-    with _sessions(gateway, alias) as open_session:
-        bystanders: Final = (open_session(admin), open_session(bearer))
-        first: Final = _caller()
-        busy: Final = open_session(first)
-        with gateway.client.stream("GET", f"/{alias}/mcp", headers=_headers(first, busy), timeout=300) as stream:
-            assert stream.status_code == 200, stream.read()
-            keys: Final = tuple(_caller() for _ in range(10))
-            filled: Final = tuple(open_session(keys[number // 100]) for number in range(999))
-
-            newest: Final = open_session(_caller())
-
-            assert not _is_live(gateway, alias, filled[0])
-            assert all(_is_live(gateway, alias, session) for session in (*bystanders, busy, filled[1], newest))
+        assert not _is_live(gateway, alias, oldest)
+        assert _is_live(gateway, alias, keyless)
+        assert _is_live(gateway, alias, opened[0])
 
 
 @pytest.mark.parametrize("keyed", (True, False), ids=("api_key", "no_api_key"))
@@ -270,13 +250,11 @@ def _own_gateway(
 
 
 @contextmanager
-def _subscribing_gateway(
-    gateway: Gateway, directory: Path, extra: Mapping[str, object] = MappingProxyType({})
-) -> Iterator[str]:
+def _subscribing_gateway(gateway: Gateway, directory: Path) -> Iterator[str]:
     """The shared proxy does not advertise the protocol that has subscriptions/listen."""
     with _subscribable_upstream() as upstream:
         server: Final = {"url": upstream, "transport": "http", "protocol_version": "2026-07-28"}
-        settings: Final = {"mcp_advertised_versions": ["2025-11-25", "2026-07-28"], **extra}
+        settings: Final = {"mcp_advertised_versions": ["2025-11-25", "2026-07-28"]}
         with _own_gateway(gateway, directory, server, settings) as owned:
             yield str(owned.client.base_url).rstrip("/") + "/keyed/mcp"
 
@@ -325,23 +303,16 @@ async def _subscribe(held: AsyncExitStack, url: str, caller: dict[str, str], cou
     return tuple(subscription.honored.tools_list_changed for subscription in subscriptions)
 
 
-async def _hold_subscriptions(url: str, holders: tuple[tuple[dict[str, str], int], ...]) -> tuple[bool | None, ...]:
-    """Opens every holder's subscriptions and keeps them all open until the last one is answered."""
-    async with AsyncExitStack() as held:
-        honored: Final = tuple([await _subscribe(held, url, caller, count) for caller, count in holders])
-    return tuple(chain.from_iterable(honored))
-
-
 def test_a_subscription_stays_open_for_its_api_key(gateway: Gateway, tmp_path: Path) -> None:
     with _subscribing_gateway(gateway, tmp_path) as url:
         asyncio.run(_change_under_subscription(url, _caller()))
 
 
-def test_many_api_keys_behind_one_ip_share_a_subscription_ceiling(gateway: Gateway, tmp_path: Path) -> None:
+def test_api_keys_on_one_ip_share_one_subscription_limit(gateway: Gateway, tmp_path: Path) -> None:
     async def run(url: str) -> tuple[bool | None, ...]:
         admin: Final = {"x-litellm-api-key": "Bearer " + gateway.key}
         async with AsyncExitStack() as held:
-            honored: Final = tuple([await _subscribe(held, url, _caller(), 8) for _ in range(4)])
+            honored: Final = tuple([await _subscribe(held, url, _caller(), 4) for _ in range(2)])
             async with AsyncExitStack() as extra:
                 with pytest.raises(MCPError, match="Caller subscription limit reached"):
                     await _subscribe(extra, url, _caller(), 1)
@@ -349,35 +320,5 @@ def test_many_api_keys_behind_one_ip_share_a_subscription_ceiling(gateway: Gatew
 
     with _subscribing_gateway(gateway, tmp_path) as url:
         honored: Final = asyncio.run(run(url))
-
-    assert honored == (True,) * 33
-
-
-def test_api_key_subscriptions_past_one_callers_limit_stop_at_half_the_worker(gateway: Gateway, tmp_path: Path) -> None:
-    async def run(url: str) -> tuple[bool | None, ...]:
-        admin: Final = {"x-litellm-api-key": "Bearer " + gateway.key}
-
-        def from_ip(last: int) -> dict[str, str]:
-            return {**_caller(), "X-Forwarded-For": f"203.0.113.{last}"}
-
-        async with AsyncExitStack() as held:
-            honored: Final = tuple(
-                [await _subscribe(held, url, from_ip(last), 8) for last in (1, 1, 1, 1, 2, 2, 2, 2, 3)]
-            )
-            async with AsyncExitStack() as extra:
-                with pytest.raises(MCPError, match="Caller subscription limit reached"):
-                    await _subscribe(extra, url, from_ip(3), 1)
-            return (*chain.from_iterable(honored), *await _subscribe(held, url, admin, 1))
-
-    proxied: Final = {"use_x_forwarded_for": True, "mcp_trusted_proxy_ranges": ["127.0.0.0/8"]}
-    with _subscribing_gateway(gateway, tmp_path, proxied) as url:
-        honored: Final = asyncio.run(run(url))
-
-    assert honored == (True,) * 73
-
-
-def test_each_api_key_has_its_own_subscription_limit(gateway: Gateway, tmp_path: Path) -> None:
-    with _subscribing_gateway(gateway, tmp_path) as url:
-        honored: Final = asyncio.run(_hold_subscriptions(url, ((_caller(), 8), (_caller(), 1))))
 
     assert honored == (True,) * 9

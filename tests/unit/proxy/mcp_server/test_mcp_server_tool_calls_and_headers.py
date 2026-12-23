@@ -3822,22 +3822,11 @@ def _owner_of(
     authorization: str | None = None,
     client_ip: str | None = "10.0.0.1",
 ) -> str:
-    """The owner the gateway binds a request with these headers to."""
-    from litellm.proxy.mcp_server.contracts import OperationContext
+    """Who may use a session opened by a request with these headers."""
     from litellm.proxy.mcp_server.server import _owner_fingerprint_for
-    from litellm.proxy.mcp_server.subscriptions import SubscriptionAuthorization
 
-    context: Final = OperationContext(
-        _caller=auth,
-        oauth2_headers={"Authorization": authorization} if authorization else None,
-        raw_headers=headers,
-        client_ip=client_ip,
-    )
-
-    async def refresh() -> OperationContext:
-        return context
-
-    return SubscriptionAuthorization(context, refresh, _owner_fingerprint_for).owner
+    oauth2_headers: Final = {"Authorization": authorization} if authorization else {}
+    return _owner_fingerprint_for(auth, oauth2_headers, client_ip, headers)
 
 
 @pytest.mark.parametrize(
@@ -3968,7 +3957,7 @@ def test_api_key_owners_only_split_the_owners_main_gives(
     first: tuple[UserAPIKeyAuth, dict[str, str], str | None, str | None],
     second: tuple[UserAPIKeyAuth, dict[str, str], str | None, str | None],
 ) -> None:
-    """Callers main tells apart stay apart, so no caller ever has less room than on main."""
+    """Callers main tells apart stay apart, so no key can use a session main kept from it."""
 
     def owners(caller: tuple[UserAPIKeyAuth, dict[str, str], str | None, str | None]) -> tuple[str, str]:
         auth, headers, authorization, client_ip = caller
@@ -3982,49 +3971,26 @@ def test_api_key_owners_only_split_the_owners_main_gives(
     assert main_first == main_second or ours_first != ours_second
 
 
-@pytest.mark.asyncio
-async def test_one_shared_key_from_two_ips_is_two_callers() -> None:
-    shared: Final = _api_key()
-
-    with _session_table(per_owner=2, per_pool=10) as transports:
-        here: Final = tuple([await _initialize(transports, UserAPIKeyAuth(), shared) for _ in range(2)])
-        there: Final = tuple(
-            [await _initialize(transports, UserAPIKeyAuth(), shared, client_ip="10.0.0.2") for _ in range(2)]
-        )
-
-        assert set(transports) == {*here, *there}
-
-        newest: Final = await _initialize(transports, UserAPIKeyAuth(), shared)
-
-        assert set(transports) == {here[1], newest, *there}
-
-
 @dataclasses.dataclass(frozen=True)
 class _SessionTransport:
-    """Stands in for one live SDK transport, remembering who opened it."""
-
-    opened_by: tuple[str, str] | None
+    """Stands in for one live SDK transport."""
 
     async def terminate(self) -> None:
         return None
 
 
 @contextlib.contextmanager
-def _session_table(
-    per_owner: int, per_pool: int, max_sessions: int | None = 10_000
-) -> Iterator[dict[str, _SessionTransport]]:
-    """The gateway's session tracking, empty and with small limits. Yields the live transports."""
+def _session_table(per_owner: int) -> Iterator[dict[str, _SessionTransport]]:
+    """The gateway's session tracking, empty and with a small limit. Yields the live transports."""
     from litellm.proxy.mcp_server import server as mcp_server
 
     transports: Final[dict[str, _SessionTransport]] = {}
     with (
         patch.object(mcp_server.session_manager_stateful, "_server_instances", transports),
-        patch.object(mcp_server.session_manager_stateful, "max_sessions", max_sessions),
         patch.object(mcp_server, "_SESSION_MANAGERS_INITIALIZED", True),
         patch.object(mcp_server, "_MAX_STATEFUL_SESSIONS_PER_OWNER", per_owner),
-        patch.object(mcp_server, "_MAX_STATEFUL_SESSIONS_PER_API_KEY_POOL", per_pool, create=True),
         patch.dict(mcp_server._stateful_session_owners, {}, clear=True),
-        patch.dict(getattr(mcp_server, "_stateful_session_pools", {}), {}, clear=True),
+        patch.dict(getattr(mcp_server, "_stateful_session_key_holders", {}), {}, clear=True),
         patch.dict(mcp_server._stateful_session_auth_contexts, {}, clear=True),
         patch.dict(mcp_server._stateful_session_auth_context_last_seen, {}, clear=True),
         patch.dict(mcp_server._stateful_session_active_request_counts, {}, clear=True),
@@ -4037,13 +4003,51 @@ def _no_server_instructions(*_: object, **__: object) -> contextlib.nullcontext[
     return contextlib.nullcontext()
 
 
+async def _send(
+    transports: dict[str, _SessionTransport],
+    session: str,
+    method: str,
+    auth: UserAPIKeyAuth,
+    headers: Mapping[str, str],
+    authorization: str | None,
+    client_ip: str,
+) -> int:
+    """A ``tools/list`` (POST) or a DELETE on an existing session. Returns the status."""
+    from litellm.proxy.mcp_server import server as mcp_server
+
+    async def serve(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["method"] == "DELETE":
+            del transports[session]
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    body: Final = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}' if method == "POST" else b""
+    scope: Final[Scope] = {
+        "type": "http",
+        "method": method,
+        "path": "/mcp",
+        "headers": [(b"mcp-session-id", session.encode())],
+        "client": (client_ip, 1),
+    }
+    send: Final = AsyncMock()
+    oauth2_headers: Final = {"Authorization": authorization} if authorization else None
+    extracted: Final = (auth, None, None, None, oauth2_headers, dict(headers))
+    with (
+        patch.object(mcp_server, "extract_mcp_auth_context", AsyncMock(return_value=extracted)),
+        patch.object(mcp_server.session_manager_stateful, "handle_request", serve),
+        patch.object(mcp_server, "_gateway_initialize_instructions_request_scope", _no_server_instructions),
+    ):
+        await mcp_server.handle_streamable_http_mcp(
+            scope, AsyncMock(return_value={"type": "http.request", "body": body, "more_body": False}), send
+        )
+    return send.call_args_list[0].args[0]["status"]
+
+
 async def _initialize(
     transports: dict[str, _SessionTransport],
     auth: UserAPIKeyAuth,
     headers: Mapping[str, str],
     authorization: str | None = None,
     client_ip: str = "10.0.0.1",
-    opened_by: tuple[str, str] | None = None,
     busy: bool = False,
 ) -> str | None:
     """Sends ``initialize`` through the gateway's handler. The new session id, or None on a 429."""
@@ -4051,7 +4055,7 @@ async def _initialize(
 
     async def open_transport(scope: Scope, receive: Receive, send: Send) -> None:
         session_id: Final = uuid.uuid4().hex
-        transports[session_id] = _SessionTransport(opened_by)
+        transports[session_id] = _SessionTransport()
         await send(
             {"type": "http.response.start", "status": 200, "headers": [(b"mcp-session-id", session_id.encode())]}
         )
@@ -4084,106 +4088,41 @@ def _api_key() -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_many_api_keys_behind_one_ip_share_a_session_ceiling() -> None:
+async def test_keys_on_one_ip_and_a_caller_with_no_key_share_one_session_limit() -> None:
     from litellm.proxy.mcp_server import server as mcp_server
 
-    with _session_table(per_owner=3, per_pool=4) as transports:
-        bystanders: Final = (
-            await _initialize(transports, UserAPIKeyAuth(api_key=uuid.uuid4().hex), _api_key()),
-            await _initialize(transports, UserAPIKeyAuth(), _api_key(), "Bearer " + uuid.uuid4().hex),
-            await _initialize(transports, UserAPIKeyAuth(), _api_key(), client_ip="10.0.0.2"),
-        )
+    with _session_table(per_owner=3) as transports:
+        oldest: Final = await _initialize(transports, UserAPIKeyAuth(), _api_key())
         busy: Final = await _initialize(transports, UserAPIKeyAuth(), _api_key(), busy=True)
-        idle: Final = tuple([await _initialize(transports, UserAPIKeyAuth(), _api_key()) for _ in range(3)])
+        keyless: Final = await _initialize(transports, UserAPIKeyAuth(), {})
 
         newest: Final = await _initialize(transports, UserAPIKeyAuth(), _api_key())
 
-        assert set(transports) == {*bystanders, busy, *idle[1:], newest}
+        assert set(transports) == {busy, keyless, newest}
+        assert oldest not in transports
 
-        mcp_server._stateful_session_active_request_counts.update({held: 1 for held in (*idle[1:], newest)})
+        mcp_server._stateful_session_active_request_counts.update({keyless: 1, newest: 1})
         assert await _initialize(transports, UserAPIKeyAuth(), _api_key()) is None
-        assert set(transports) == {*bystanders, busy, *idle[1:], newest}
+        assert await _initialize(transports, UserAPIKeyAuth(), {}) is None
+        assert set(transports) == {busy, keyless, newest}
 
 
 @pytest.mark.asyncio
-async def test_api_key_pools_grow_past_a_callers_limit_only_while_half_the_sessions_are_free() -> None:
-    with _session_table(per_owner=2, per_pool=8, max_sessions=20) as transports:
-        pools: Final = tuple(
-            [
-                [
-                    await _initialize(transports, UserAPIKeyAuth(), _api_key(), client_ip=f"10.0.1.{ip}")
-                    for _ in range(10)
-                ]
-                for ip in range(4)
-            ]
+async def test_one_shared_key_from_two_ips_has_two_session_limits() -> None:
+    shared: Final = _api_key()
+
+    with _session_table(per_owner=2) as transports:
+        here: Final = tuple([await _initialize(transports, UserAPIKeyAuth(), shared) for _ in range(2)])
+        there: Final = tuple(
+            [await _initialize(transports, UserAPIKeyAuth(), shared, client_ip="10.0.0.2") for _ in range(2)]
         )
-        held: Final = tuple(sum(session in transports for session in opened) for opened in pools)
-        assert held == (8, 2, 2, 2)
+        newest: Final = await _initialize(transports, UserAPIKeyAuth(), shared)
 
-        others: Final = frozenset(transports)
-        keyed: Final = UserAPIKeyAuth(api_key=uuid.uuid4().hex)
-        bearer: Final = "Bearer " + uuid.uuid4().hex
-        opened_after: Final = [
-            await _initialize(transports, keyed, {}),
-            await _initialize(transports, keyed, {}),
-            await _initialize(transports, UserAPIKeyAuth(), {}, bearer),
-            await _initialize(transports, UserAPIKeyAuth(), {}, bearer),
-            await _initialize(transports, UserAPIKeyAuth(), _api_key(), client_ip="10.0.2.1"),
-            await _initialize(transports, UserAPIKeyAuth(), _api_key(), client_ip="10.0.2.1"),
-        ]
-        assert set(transports) == {*others, *opened_after}
+        assert set(transports) == {here[1], newest, *there}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("same_key", [False, True], ids=["new-key", "key-at-its-own-limit"])
-async def test_a_fuller_worker_swaps_one_idle_session_of_a_large_pool(same_key: bool) -> None:
-    with _session_table(per_owner=2, per_pool=8, max_sessions=10) as transports:
-        repeated: Final = _api_key()
-        busy: Final = await _initialize(transports, UserAPIKeyAuth(), _api_key(), busy=True)
-        first: Final = await _initialize(transports, UserAPIKeyAuth(), repeated)
-        second: Final = await _initialize(transports, UserAPIKeyAuth(), repeated)
-        rest: Final = [await _initialize(transports, UserAPIKeyAuth(), _api_key()) for _ in range(2)]
-
-        newest: Final = await _initialize(transports, UserAPIKeyAuth(), repeated if same_key else _api_key())
-
-        assert set(transports) == {busy, second, *rest, newest}
-        assert first not in transports
-
-
-@pytest.mark.asyncio
-async def test_a_fuller_worker_refuses_a_large_pool_with_no_idle_session() -> None:
-    with _session_table(per_owner=2, per_pool=8, max_sessions=10) as transports:
-        held: Final = [await _initialize(transports, UserAPIKeyAuth(), _api_key(), busy=True) for _ in range(5)]
-
-        assert await _initialize(transports, UserAPIKeyAuth(), _api_key()) is None
-        assert set(transports) == set(held)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("max_sessions", [20, None], ids=["half-free", "no-worker-limit"])
-async def test_a_pool_reaches_its_ceiling_while_the_worker_has_room(max_sessions: int | None) -> None:
-    with _session_table(per_owner=2, per_pool=8, max_sessions=max_sessions) as transports:
-        opened: Final = [await _initialize(transports, UserAPIKeyAuth(), _api_key()) for _ in range(9)]
-
-        assert set(transports) == set(opened[1:])
-
-
-@pytest.mark.asyncio
-async def test_a_fuller_worker_still_gives_a_small_pool_one_callers_room() -> None:
-    with _session_table(per_owner=2, per_pool=8, max_sessions=6) as transports:
-        keyed: Final = UserAPIKeyAuth(api_key=uuid.uuid4().hex)
-        others: Final = [await _initialize(transports, keyed, {}) for _ in range(2)]
-        others += [await _initialize(transports, UserAPIKeyAuth(), {}, "Bearer " + uuid.uuid4().hex)]
-        pooled: Final = [await _initialize(transports, UserAPIKeyAuth(), _api_key()) for _ in range(2)]
-        assert set(transports) == {*others, *pooled}
-
-        replaced: Final = await _initialize(transports, keyed, {})
-
-        assert set(transports) == {others[1], others[2], *pooled, replaced}
-
-
-@pytest.mark.asyncio
-async def test_many_api_keys_behind_one_ip_share_a_subscription_ceiling() -> None:
+async def test_api_keys_on_one_ip_share_one_subscription_limit() -> None:
     from litellm.proxy.mcp_server import server as mcp_server
     from litellm.proxy.mcp_server.contracts import OperationContext
     from litellm.proxy.mcp_server.subscriptions import GatewaySubscriptions, SubscriptionAuthorization
@@ -4192,17 +4131,19 @@ async def test_many_api_keys_behind_one_ip_share_a_subscription_ceiling() -> Non
         await asyncio.Event().wait()
         return ()
 
-    def request(auth: UserAPIKeyAuth, headers: Mapping[str, str]) -> SimpleNamespace:
-        context: Final = OperationContext(_caller=auth, raw_headers=headers, client_ip="10.0.0.1")
+    async def subscribe(
+        auth: UserAPIKeyAuth, headers: Mapping[str, str], client_ip: str = "10.0.0.1"
+    ) -> asyncio.Task[object]:
+        context: Final = OperationContext(_caller=auth, raw_headers=headers, client_ip=client_ip)
 
         async def refresh() -> OperationContext:
             return context
 
-        authorization: Final = SubscriptionAuthorization(context, refresh, mcp_server._owner_fingerprint_for)
-        return SimpleNamespace(protocol_version="2026-07-28", authorization=authorization)
-
-    async def subscribe(auth: UserAPIKeyAuth, headers: Mapping[str, str]) -> asyncio.Task[object]:
-        task: Final = asyncio.create_task(mcp_server.listen_subscriptions(request(auth, headers), MagicMock()))
+        request: Final = SimpleNamespace(
+            protocol_version="2026-07-28",
+            authorization=SubscriptionAuthorization(context, refresh, mcp_server._owner_fingerprint_for),
+        )
+        task: Final = asyncio.create_task(mcp_server.listen_subscriptions(request, MagicMock()))
         await asyncio.sleep(0)
         return task
 
@@ -4211,59 +4152,88 @@ async def test_many_api_keys_behind_one_ip_share_a_subscription_ceiling() -> Non
         patch.object(mcp_server, "_subscription_authorization", lambda ctx: contextlib.nullcontext(ctx.authorization)),
     ):
         keys: Final = tuple(_api_key() for _ in range(4))
-        held: Final = tuple([await subscribe(UserAPIKeyAuth(), keys[number // 8]) for number in range(32)])
-        refused: Final = await subscribe(UserAPIKeyAuth(), _api_key())
-        keyed: Final = await subscribe(UserAPIKeyAuth(api_key=uuid.uuid4().hex), _api_key())
+        held: Final = tuple([await subscribe(UserAPIKeyAuth(), keys[number % 4]) for number in range(8)])
+        refused: Final = (await subscribe(UserAPIKeyAuth(), _api_key()), await subscribe(UserAPIKeyAuth(), {}))
+        admitted: Final = (
+            await subscribe(UserAPIKeyAuth(), keys[0], "10.0.0.2"),
+            await subscribe(UserAPIKeyAuth(api_key=uuid.uuid4().hex), keys[0]),
+        )
+        tasks: Final = (*held, *refused, *admitted)
         try:
-            assert refused.done()
-            assert "Caller subscription limit reached" in str(refused.exception())
-            assert not any(task.done() for task in (*held, keyed))
-
-            held[0].cancel()
-            await asyncio.gather(held[0], return_exceptions=True)
-            replacement: Final = await subscribe(UserAPIKeyAuth(), _api_key())
-            assert not replacement.done()
-            replacement.cancel()
+            assert all("Caller subscription limit reached" in str(task.exception()) for task in refused)
+            assert not any(task.done() for task in (*held, *admitted))
         finally:
-            tasks: Final = (*held, refused, keyed)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-_CALLERS: Final = st.tuples(
-    st.sampled_from(["api_key", "litellm_key", "authorization"]),
-    st.integers(0, 3),
-    st.sampled_from(["10.0.0.1", "10.0.0.2"]),
-    st.booleans(),
+# Each caller: (whose limit main counts them against, who may use their sessions, the request).
+_SessionCaller = tuple[str, str, UserAPIKeyAuth, dict[str, str], str | None, str]
+
+
+def _session_callers() -> tuple[_SessionCaller, ...]:
+    first, second = _api_key(), _api_key()
+    custom: Final = UserAPIKeyAuth().model_copy(update={"authenticated_by_custom_auth": True})
+    litellm_key: Final = UserAPIKeyAuth(api_key=uuid.uuid4().hex)
+    bearer: Final = "Bearer " + uuid.uuid4().hex
+    return (
+        ("ip1", "ip1 first", UserAPIKeyAuth(), first, None, "10.0.0.1"),
+        ("ip1", "ip1 second", UserAPIKeyAuth(), second, None, "10.0.0.1"),
+        ("ip1", "ip1", UserAPIKeyAuth(), {}, None, "10.0.0.1"),
+        ("ip2", "ip2 first", UserAPIKeyAuth(), first, None, "10.0.0.2"),
+        ("ip1", "ip1", custom, first, None, "10.0.0.1"),
+        ("ip1", "ip1", custom, second, None, "10.0.0.1"),
+        ("litellm", "litellm", litellm_key, first, None, "10.0.0.1"),
+        ("bearer", "bearer", UserAPIKeyAuth(), second, bearer, "10.0.0.1"),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _ModelSession:
+    session: str
+    counted_as: str
+    used_by: str
+    busy: bool
+
+
+_SESSION_STEPS: Final = st.lists(
+    st.tuples(st.sampled_from(["open", "open", "POST", "DELETE"]), st.integers(0, 7), st.integers(0, 7), st.booleans()),
+    max_size=24,
 )
 
 
-@given(opens=st.lists(_CALLERS, max_size=20))
-def test_session_limits_hold_for_any_mix_of_callers(opens: list[tuple[str, int, str, bool]]) -> None:
-    async def open_then_check(
-        transports: dict[str, _SessionTransport], kind: str, who: int, client_ip: str, busy: bool
-    ) -> None:
-        credential: Final = f"caller-{who}"
-        await _initialize(
-            transports,
-            UserAPIKeyAuth(api_key=credential) if kind == "litellm_key" else UserAPIKeyAuth(),
-            {"x-api-key": credential} if kind == "api_key" else {},
-            "Bearer " + credential if kind == "authorization" else None,
-            client_ip,
-            opened_by=(f"{kind} {who} {client_ip}", client_ip) if kind == "api_key" else (f"{kind} {who}", ""),
-            busy=busy,
-        )
-        live: Final = tuple(transport.opened_by for transport in transports.values())
-        owners: Final = tuple(owner for owner, _ in live)
-        pools: Final = tuple(pool for _, pool in live if pool)
-        assert all(owners.count(owner) <= 2 for owner in owners)
-        assert all(pools.count(pool) <= 3 for pool in pools)
+@given(steps=_SESSION_STEPS)
+def test_sessions_are_closed_and_refused_as_on_main_except_for_another_key(
+    steps: list[tuple[str, int, int, bool]],
+) -> None:
+    """A model of main's limit, oldest first, beside the gateway. Only who may use a session knows the key."""
+    limit: Final = 2
 
     async def run() -> None:
-        with _session_table(per_owner=2, per_pool=3) as transports:
-            for caller in opens:
-                await open_then_check(transports, *caller)
+        callers: Final = _session_callers()
+        with _session_table(per_owner=limit) as transports:
+            model: tuple[_ModelSession, ...] = ()  # least recently used first
+            for action, who, pick, busy in steps:
+                counted_as, used_by, auth, headers, authorization, client_ip = callers[who]
+                if action == "open":
+                    owned = [item for item in model if item.counted_as == counted_as]
+                    for item in tuple(owned):
+                        if len(owned) >= limit and not item.busy:
+                            owned.remove(item)
+                            model = tuple(kept for kept in model if kept is not item)
+                    opened = await _initialize(transports, auth, headers, authorization, client_ip, busy)
+                    assert (opened is None) == (len(owned) >= limit)
+                    if opened is not None:
+                        model = (*model, _ModelSession(opened, counted_as, used_by, busy))
+                elif model:
+                    target = model[pick % len(model)]
+                    status = await _send(transports, target.session, action, auth, headers, authorization, client_ip)
+                    assert status == (200 if used_by == target.used_by else 403)
+                    if status == 200:
+                        model = tuple(kept for kept in model if kept is not target)
+                        model = model if action == "DELETE" else (*model, target)
+                assert set(transports) == {item.session for item in model}
 
     asyncio.run(run())
 
