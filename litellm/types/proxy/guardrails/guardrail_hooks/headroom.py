@@ -85,8 +85,10 @@ class HeadroomGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
             "saving far more but able to change answers, with no way for the model to get the original back. With "
             "'lossy_inline' and several Headroom replicas, route each session to one replica by the "
             "`x-headroom-affinity` header LiteLLM sends. 'ccr' also summarizes tool output but leaves a marker the "
-            "model can resolve with Headroom's `headroom_retrieve` tool; it needs `gateway_turn_redrive`, and a "
-            "request that cannot be re-driven (the Responses API) is compressed 'lossless' instead."
+            "model can resolve with Headroom's `headroom_retrieve` tool; it needs `gateway_turn_redrive` and, with "
+            "several Headroom replicas, the same per-session routing. A request that cannot be re-driven is "
+            "compressed 'lossless' instead: a Responses API request, one with no session id, a pass-through request, "
+            "and one another input check reads after Headroom."
         ),
     )
     gateway_turn_redrive: bool = Field(

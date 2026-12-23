@@ -98,6 +98,7 @@ _STREAM_CONVERTIBLE_CALL_TYPES: Final = frozenset(
     (CallTypes.completion, CallTypes.acompletion, CallTypes.responses, CallTypes.aresponses)
 )
 _ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset((CallTypes.anthropic_messages, CallTypes.aanthropic_messages))
+_REDRIVE_CALL_TYPES: Final = frozenset((CallTypes.completion, CallTypes.acompletion)) | _ANTHROPIC_MESSAGES_CALL_TYPES
 # What translating an answer or a re-drive between request shapes raises for one it cannot express.
 _UNTRANSLATABLE: Final = (ValueError, TypeError, KeyError, AttributeError, litellm.BadRequestError)
 # The shared GuardrailCallback client carries no per-call bound, so without this a
@@ -417,12 +418,15 @@ class _Redrive:
 
 
 def _inspects_input_after(callback: object, headroom: CustomGuardrail, request_data: Mapping[str, object]) -> bool:
-    """Whether ``callback`` still inspects this request's input after Headroom. A re-drive round skips the input
+    """Whether ``callback`` may still inspect this request's input after Headroom. A re-drive round skips the input
     checks the request already ran, so what Headroom sends in it would go unchecked."""
     if callback is headroom:
         return False
     if not isinstance(callback, CustomGuardrail):
-        return isinstance(callback, CustomLogger) and subclass_overrides_hook(type(callback), "async_moderation_hook")
+        return isinstance(callback, CustomLogger) and (
+            subclass_overrides_hook(type(callback), "async_moderation_hook")
+            or (callback.enforces_request_content and subclass_overrides_hook(type(callback), "async_pre_call_hook"))
+        )
     return callback.should_run_guardrail(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
         request_data, GuardrailEventHooks.during_call
     ) or (
@@ -911,7 +915,7 @@ class HeadroomGuardrail(CustomGuardrail):
         self,
         inputs: GenericGuardrailAPIInputs,
         request_data: dict[str, object],  # mutable-ok: the rewritten request is written back into request_data
-        is_messages_request: bool,
+        call_type: str | None,
     ) -> GenericGuardrailAPIInputs | _GatewayTurnFailed | None:
         """Sends Headroom the provider request as the caller sent it and applies the request Headroom returns.
 
@@ -939,7 +943,7 @@ class HeadroomGuardrail(CustomGuardrail):
         configured_model: Final = self.headroom_model or request_data.get("model")
         model: Final = configured_model if isinstance(configured_model, str) else None
         affinity: Final = _session_affinity(request_data)
-        redrive_blocker: Final = self._redrive_blocker(request_data, row_key, affinity is not None)
+        redrive_blocker: Final = self._redrive_blocker(request_data, row_key, affinity is not None, call_type)
         can_redrive: Final = redrive_blocker is None
         if self.compression_mode == "ccr" and redrive_blocker is not None:
             verbose_proxy_logger.info(
@@ -1013,7 +1017,7 @@ class HeadroomGuardrail(CustomGuardrail):
                         turn_id,
                         tools=turn_tools(payload.get("tools"), rewrites.get("tools")),
                         sent_tools=turn_tools(rewrites.get("tools", payload.get("tools"))),
-                        is_messages_request=is_messages_request,
+                        is_messages_request=call_type in _ANTHROPIC_MESSAGES_CALL_TYPES,
                     )
                     _store_request_contexts(
                         request_data,
@@ -1029,7 +1033,9 @@ class HeadroomGuardrail(CustomGuardrail):
                 self._record_outcome(request_data, "success", stats, start_time, end_time)
                 return GenericGuardrailAPIInputs(structured_messages=inputs["structured_messages"])
 
-    def _redrive_blocker(self, request_data: Mapping[str, object], row_key: str, has_session: bool) -> str | None:
+    def _redrive_blocker(
+        self, request_data: Mapping[str, object], row_key: str, has_session: bool, call_type: str | None
+    ) -> str | None:
         """Why Headroom may not ask for another model call in this turn, or None when it may.
 
         The agentic loop re-drives chat and Anthropic Messages calls, and Headroom reaches a turn again only
@@ -1042,6 +1048,8 @@ class HeadroomGuardrail(CustomGuardrail):
             return "gateway_turn_redrive is off"
         if row_key != "messages":
             return "only chat and Messages requests can be re-driven"
+        if call_type is not None and call_type not in _REDRIVE_CALL_TYPES:
+            return f"a {call_type} call returns its answer without a re-drive"
         if not has_session:
             return "the request carries no caller session id"
         if request_data.get("stream") and self.compression_mode != "ccr":
@@ -1203,7 +1211,7 @@ class HeadroomGuardrail(CustomGuardrail):
             await self._apply_gateway_turn(
                 inputs,
                 request_data,
-                logging_obj is not None and logging_obj.call_type in _ANTHROPIC_MESSAGES_CALL_TYPES,
+                logging_obj.call_type if logging_obj is not None else None,
             )
             if self.gateway_turn
             and (compressible or request_data.get("tools"))

@@ -50,6 +50,23 @@ def _leading_system_rows(rows: Sequence[Mapping[str, object]]) -> tuple[Mapping[
     return tuple(takewhile(lambda row: row.get("role") in _SYSTEM_ROLES, rows))
 
 
+def _in_answer_shape(
+    redrive: AnthropicMessagesRequest, response: object, custom_llm_provider: str
+) -> tuple[Mapping[str, object], str] | None:
+    match response:
+        case ModelResponse():
+            chat: Final = as_str_mapping(
+                LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+                    redrive, custom_llm_provider=custom_llm_provider
+                )[0]
+            )
+            return chat or {}, "messages"
+        case ResponsesAPIResponse():
+            return LiteLLMAnthropicToResponsesAPIAdapter().translate_request(redrive), "input"
+        case _:
+            return None
+
+
 def redrive_in_answer_shape(
     request: RedriveRequest,
     sent_tools: Sequence[Mapping[str, object]],
@@ -70,18 +87,10 @@ def redrive_in_answer_shape(
         messages=[dict(row) for row in request.messages],
         tools=[dict(tool) for tool in request.tools or ()],
     )
-    match response:
-        case ModelResponse():
-            chat: Final = as_str_mapping(
-                LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
-                    redrive, custom_llm_provider=custom_llm_provider
-                )[0]
-            )
-            translated, row_key = chat or {}, "messages"
-        case ResponsesAPIResponse():
-            translated, row_key = LiteLLMAnthropicToResponsesAPIAdapter().translate_request(redrive), "input"
-        case _:
-            return request
+    shaped: Final = _in_answer_shape(redrive, response, custom_llm_provider)
+    if shaped is None:
+        return request
+    translated, row_key = shaped
     rows: Final = _rows(translated.get(row_key))
     own_system: Final = _leading_system_rows(rows)
     if len(own_system) == len(rows):
@@ -91,5 +100,5 @@ def redrive_in_answer_shape(
     return replace(
         request,
         messages=(*sent_system[: len(sent_system) - len(own_system)], *rows),
-        tools=(_rows(translated.get("tools")) or None) if tools_changed else None,
+        tools=_rows(translated.get("tools")) if tools_changed else None,
     )

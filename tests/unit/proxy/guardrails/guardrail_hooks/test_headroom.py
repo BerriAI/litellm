@@ -27,6 +27,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -40,6 +41,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 import litellm
+from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.chat_completion_agentic_loop import billed_responses_follow_up
@@ -4874,6 +4876,17 @@ class _ModerationCheck(CustomLogger):
         return None
 
 
+class _RequestCounter(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: CallTypesLiteral
+    ) -> None:
+        return None
+
+
+class _RequestContentCheck(_RequestCounter):
+    enforces_request_content: bool = True
+
+
 async def _offers_redrive(
     monkeypatch: pytest.MonkeyPatch, callbacks: list[object], metadata: dict[str, object]
 ) -> bool:
@@ -4896,12 +4909,49 @@ async def _offers_redrive(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("callback", "can_redrive"), [(_ModerationCheck(), False), (CustomLogger(), True)], ids=["moderation", "logger"]
+    ("callback", "can_redrive"),
+    [(_ModerationCheck(), False), (_RequestContentCheck(), False), (_RequestCounter(), True), (CustomLogger(), True)],
+    ids=["moderation", "content_pre_call_check", "pre_call_counter", "logger"],
 )
 async def test_gateway_turn_offers_no_redrive_while_a_moderation_callback_checks_the_input(
     monkeypatch: pytest.MonkeyPatch, callback: CustomLogger, can_redrive: bool
 ) -> None:
     assert await _offers_redrive(monkeypatch, [callback], {}) is can_redrive
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "can_redrive"),
+    [(CallTypes.acompletion, True), (CallTypes.aanthropic_messages, True), (CallTypes.pass_through, False)],
+    ids=["chat", "messages", "pass_through"],
+)
+async def test_gateway_turn_offers_a_redrive_only_on_calls_whose_answer_litellm_holds(
+    call_type: CallTypes, can_redrive: bool
+) -> None:
+    rows: Final = [{"role": "user", "content": "A" * 5000}, {"role": "user", "content": "B?"}]
+    answer: Final = httpx.Response(
+        200, json={"body": {"messages": rows}, "turn_id": "turn-1", "obligations": ["redrive"], "headers": {}}
+    )
+    guardrail, received = _headroom(answer, gateway_turn_redrive=True, compression_mode="ccr")
+    logging_obj: Final = Logging(
+        model="claude-haiku-5-5",
+        messages=[],
+        stream=False,
+        call_type=call_type.value,
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-1",
+        function_id="fn-headroom-redrive",
+    )
+
+    await guardrail.apply_guardrail(
+        GenericGuardrailAPIInputs(structured_messages=rows),
+        request_data={"messages": rows, **_caller()},
+        input_type="request",
+        logging_obj=logging_obj,
+    )
+
+    assert received[0]["gateway"]["can_redrive"] is can_redrive
+    assert received[0]["config"]["mode"] == ("ccr" if can_redrive else "lossless")
 
 
 @pytest.mark.asyncio
@@ -5128,7 +5178,8 @@ async def test_retrieve_call_headroom_leaves_unanswered_never_reaches_the_client
     )
 
     answers: Final = [chunk async for chunk in response] if stream else [response]
-    parts: Final = [choice.delta if stream else choice.message for answer in answers for choice in answer.choices]
+    choices: Final = list(chain.from_iterable(answer.choices for answer in answers))
+    parts: Final = [choice.delta if stream else choice.message for choice in choices]
     assert "".join(part.content or "" for part in parts) == "final answer"
     assert not any(part.tool_calls for part in parts)
     tool_result: Final = json.loads(openai_upstream.calls[1].request.content)["messages"][-1]
@@ -5184,7 +5235,8 @@ async def test_chat_turn_served_by_a_responses_model_is_redriven_in_the_shape_he
     )
 
     answers: Final = [chunk async for chunk in response] if stream else [response]
-    parts: Final = [choice.delta if stream else choice.message for answer in answers for choice in answer.choices]
+    choices: Final = list(chain.from_iterable(answer.choices for answer in answers))
+    parts: Final = [choice.delta if stream else choice.message for choice in choices]
     assert "".join(part.content or "" for part in parts) == "row 37: NEEDLE-4417"
     called: Final = received[0]["response"]["choices"][0]["message"]["tool_calls"][0]["function"]
     assert called["name"] == HEADROOM_RETRIEVE_TOOL_NAME
@@ -5344,12 +5396,17 @@ async def test_a_redrive_with_no_messages_once_translated_is_never_sent(
     assert [row["role"] for row in followed_up] == ["system", "user", "assistant", "tool"]
 
 
-@pytest.mark.parametrize("changed", [False, True], ids=["same_tools", "changed_tools"])
-def test_a_translated_redrive_replaces_the_calls_tools_only_when_they_changed(changed: bool) -> None:
+@pytest.mark.parametrize(
+    ("kept", "names"),
+    [(2, None), (1, [HEADROOM_RETRIEVE_TOOL_NAME]), (0, [])],
+    ids=["same_tools", "changed_tools", "no_tools_left"],
+)
+def test_a_translated_redrive_replaces_the_calls_tools_only_when_they_changed(
+    kept: int, names: list[str] | None
+) -> None:
     sent: Final = (_anthropic_retrieve_tool(), {"name": "get_weather", "input_schema": {"type": "object"}})
-    request: Final = RedriveRequest(tuple(_messages_redrive_rows()), sent[:1] if changed else sent, 1)
+    request: Final = RedriveRequest(tuple(_messages_redrive_rows()), sent[:kept], 1)
 
     translated: Final = redrive_in_answer_shape(request, sent, litellm.ModelResponse(), [], "gpt-4o", "openai")
 
-    names: Final = [tool["function"]["name"] for tool in translated.tools or ()]
-    assert names == ([HEADROOM_RETRIEVE_TOOL_NAME] if changed else [])
+    assert (None if translated.tools is None else [tool["function"]["name"] for tool in translated.tools]) == names
