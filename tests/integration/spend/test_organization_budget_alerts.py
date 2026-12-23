@@ -5,7 +5,7 @@ from typing import Final
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually
-from integration._support.database import write_rows
+from integration._support.database import period_spend, write_rows
 from integration._support.mail import smtp_sink
 from integration._support.process import owned_proxy
 
@@ -95,7 +95,7 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             )
             assert updated.status_code == 200, updated.text
             proxy.chat(model, key=first, text="Third Research charge")
-            org_spend_query: Final = 'SELECT spend FROM "LiteLLM_OrganizationTable" WHERE organization_id=%s'
+            org_spend_query: Final = period_spend("LiteLLM_OrganizationTable") + " WHERE organization_id=%s"
             eventually(
                 lambda: proxy.rows(org_spend_query, (org,)),
                 lambda rows: rows == [{"spend": pytest.approx(0.18)}],
@@ -113,7 +113,7 @@ def test_organization_threshold_emails_count_spend_across_teams(gateway: Gateway
             eventually(
                 lambda: proxy.rows(
                     'SELECT pending FROM "LiteLLM_OrganizationBudgetEmail" '
-                    'WHERE organization_id IN (%s, %s) AND next_attempt_at IS NULL',
+                    "WHERE organization_id IN (%s, %s) AND next_attempt_at IS NULL",
                     (org, other),
                 ),
                 lambda rows: rows == [{"pending": []}] * 4,

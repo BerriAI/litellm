@@ -8,7 +8,7 @@ from typing import Final
 import httpx
 import pytest
 from integration._support.client import Gateway, eventually, object_value
-from integration._support.database import read_rows
+from integration._support.database import period_spend, read_rows
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
 from openai.types.chat import ChatCompletionChunk
@@ -154,7 +154,7 @@ def _model_is_available(gateway: Gateway, model: str) -> bool:
 
 def _spend(gateway: Gateway, key_hash: str) -> float:
     rows: Final = TypeAdapter(tuple[_SpendRow, ...]).validate_python(
-        read_rows('SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s', (key_hash,))
+        read_rows(period_spend("LiteLLM_VerificationToken") + " WHERE token=%s", (key_hash,))
     )
     assert len(rows) == 1
     return rows[0].spend
@@ -178,7 +178,7 @@ def test_an_exhausted_key_is_refused_inference_but_can_still_read_its_own_info(g
         )
         digest: Final = sha256(key.encode()).hexdigest()
         eventually(
-            lambda: read_rows('SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s', (digest,)),
+            lambda: read_rows(period_spend("LiteLLM_VerificationToken") + " WHERE token=%s", (digest,)),
             lambda rows: len(rows) == 1 and float(str(rows[0]["spend"])) >= 0.06,
             seconds=70,
         )
@@ -252,7 +252,7 @@ def test_raising_a_spent_keys_budget_restores_serving(gateway: Gateway) -> None:
         assert first.status_code == 200, first.text
         eventually(
             lambda: read_rows(
-                'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s', (sha256(key.encode()).hexdigest(),)
+                period_spend("LiteLLM_VerificationToken") + " WHERE token=%s", (sha256(key.encode()).hexdigest(),)
             ),
             lambda rows: len(rows) == 1 and float(str(rows[0]["spend"])) >= 0.06,
             seconds=70,
@@ -422,7 +422,7 @@ def test_raising_a_spent_tier_budget_restores_serving(gateway: Gateway) -> None:
         _served_chat(gateway, upstream, model, key)
         eventually(
             lambda: read_rows(
-                'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s', (sha256(key.encode()).hexdigest(),)
+                period_spend("LiteLLM_VerificationToken") + " WHERE token=%s", (sha256(key.encode()).hexdigest(),)
             ),
             lambda rows: len(rows) == 1 and float(str(rows[0]["spend"])) >= 0.06,
             seconds=70,
@@ -459,7 +459,7 @@ def test_lowering_a_tier_budget_below_spend_blocks_the_key(gateway: Gateway) -> 
         _served_chat(gateway, upstream, model, key)
         eventually(
             lambda: read_rows(
-                'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s', (sha256(key.encode()).hexdigest(),)
+                period_spend("LiteLLM_VerificationToken") + " WHERE token=%s", (sha256(key.encode()).hexdigest(),)
             ),
             lambda rows: len(rows) == 1 and float(str(rows[0]["spend"])) >= 0.06,
             seconds=30,

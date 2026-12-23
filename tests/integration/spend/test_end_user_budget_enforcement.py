@@ -8,7 +8,7 @@ from typing import Final
 import httpx
 import pytest
 from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
-from integration._support.database import read_rows
+from integration._support.database import period_spend, read_rows
 from integration._support.upstream import delete_scenario, register_scenario
 from integration.cost_calculation.cost_tracking_case import JsonResponse
 from pydantic import BaseModel, JsonValue
@@ -246,7 +246,7 @@ def _delete_customer(gateway: Gateway, user_id: str) -> None:
 
 
 def _end_user_spend(user_id: str) -> list[dict[str, JsonValue]]:
-    return read_rows('SELECT spend FROM "LiteLLM_EndUserTable" WHERE user_id = %s', (user_id,))
+    return read_rows(period_spend("LiteLLM_EndUserTable") + " WHERE user_id = %s", (user_id,))
 
 
 def _observed(upstream: httpx.Client) -> list[JsonValue]:
@@ -510,7 +510,10 @@ def _sent_body(response: httpx.Response, end_user: str) -> dict[str, JsonValue]:
 
 
 def _end_user_row(user_id: str) -> list[dict[str, JsonValue]]:
-    return read_rows('SELECT spend, blocked FROM "LiteLLM_EndUserTable" WHERE user_id=%s', (user_id,))
+    return read_rows(
+        period_spend("LiteLLM_EndUserTable", also="e.blocked") + " WHERE user_id=%s",
+        (user_id,),
+    )
 
 
 def _daily_rows(user_id: str) -> list[dict[str, JsonValue]]:

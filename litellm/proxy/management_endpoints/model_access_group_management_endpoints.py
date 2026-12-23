@@ -18,6 +18,7 @@ import itertools
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Final, Protocol
@@ -29,6 +30,8 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import json_contains, require_attributes
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.applied_budgets.entities import MODEL_ACCESS_GROUP
+from litellm.proxy.applied_budgets.spend import entity_period_spend
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.config_sync_pubsub import publish_model_rows_written
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -276,12 +279,39 @@ async def _evict_model_access_group_cache_keys(access_group: str, auth_cache: Us
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _RowWithPeriodSpend:
+    access_group_name: str
+    spend: float
+    budget_id: str | None
+    litellm_budget_table: _BudgetRow | None
+
+
+async def _with_period_spend(
+    prisma_client: PrismaClient, rows: Sequence[_ModelAccessGroupBudgetRow]
+) -> Sequence[_ModelAccessGroupBudgetRow]:
+    """The same rows showing what each group spent this period on its row and its applied budgets together."""
+    spend: Final = await entity_period_spend(
+        prisma_client.db, MODEL_ACCESS_GROUP, [(row.access_group_name,) for row in rows]
+    )
+    return [
+        _RowWithPeriodSpend(
+            access_group_name=row.access_group_name,
+            spend=spend.get(row.access_group_name, row.spend),
+            budget_id=row.budget_id,
+            litellm_budget_table=row.litellm_budget_table,
+        )
+        for row in rows
+    ]
+
+
 async def _model_access_group_budget_row(
     access_group: str, prisma_client: PrismaClient
 ) -> _ModelAccessGroupBudgetRow | None:
     where: Final[_ModelAccessGroupWhere] = {"access_group_name": access_group}
     include: Final[_BudgetInclude] = {"litellm_budget_table": True}
-    return await _model_access_group_budget_table(prisma_client).find_unique(where=where, include=include)
+    row: Final = await _model_access_group_budget_table(prisma_client).find_unique(where=where, include=include)
+    return None if row is None else (await _with_period_spend(prisma_client, (row,)))[0]
 
 
 async def _model_access_group_budget_rows(
@@ -290,7 +320,9 @@ async def _model_access_group_budget_rows(
     """Every group's budget row in one read, so listing groups does not fan out into one query
     per group."""
     include: Final[_BudgetInclude] = {"litellm_budget_table": True}
-    rows: Final = await _model_access_group_budget_table(prisma_client).find_many(include=include)
+    rows: Final = await _with_period_spend(
+        prisma_client, await _model_access_group_budget_table(prisma_client).find_many(include=include)
+    )
     return MappingProxyType({row.access_group_name: row for row in rows})
 
 
@@ -1417,7 +1449,7 @@ async def set_access_group_budget(
     await _evict_model_access_group_cache_keys(access_group, auth_cache)
 
     verbose_proxy_logger.info("Set budget %s on access group '%s'", budget_id, access_group)
-    return _budget_response(access_group=access_group, row=row)
+    return _budget_response(access_group=access_group, row=(await _with_period_spend(prisma_client, (row,)))[0])
 
 
 @router.delete(

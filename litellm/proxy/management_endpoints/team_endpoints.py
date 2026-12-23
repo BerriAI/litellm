@@ -106,6 +106,8 @@ from litellm.proxy._types import (
     UpdateTeamRequest,
     UserAPIKeyAuth,
 )
+from litellm.proxy.applied_budgets.entities import TEAM
+from litellm.proxy.applied_budgets.spend import rows_with_period_spend
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     TEAM_MAX_BUDGET_ALERT_EMAILS_KEY,
     OrganizationNotFoundError,
@@ -5791,6 +5793,18 @@ async def _resolve_team_access_group_resources(
     )
 
 
+def _stored_team_info(team_info: object) -> TeamInfoResponseObjectTeamTable:
+    if isinstance(team_info, dict):
+        return TeamInfoResponseObjectTeamTable.model_validate(team_info)
+    if isinstance(team_info, BaseModel):
+        return TeamInfoResponseObjectTeamTable.model_validate(team_info.model_dump())
+    return TeamInfoResponseObjectTeamTable()
+
+
+def _team_id_of(team: TeamInfoResponseObjectTeamTable) -> str:
+    return team.team_id or ""
+
+
 @router.get("/team/info", tags=["team management"], dependencies=[Depends(user_api_key_auth)])
 @management_endpoint_wrapper
 async def team_info(
@@ -5815,7 +5829,6 @@ async def team_info(
     --header 'Authorization: Bearer your_api_key_here'
     ```
     """
-    from litellm.proxy._types import TeamInfoResponseObjectTeamTable
     from litellm.proxy.proxy_server import model_max_budget_limiter, prisma_client
 
     try:
@@ -5886,12 +5899,9 @@ async def team_info(
             await get_all_team_memberships(prisma_client, [team_id], user_id=None) if include_members else ()
         )
 
-        if isinstance(team_info, dict):
-            _team_info = TeamInfoResponseObjectTeamTable.model_validate(team_info)
-        elif isinstance(team_info, BaseModel):
-            _team_info = TeamInfoResponseObjectTeamTable.model_validate(team_info.model_dump())
-        else:
-            _team_info = TeamInfoResponseObjectTeamTable()
+        _team_info = (
+            await rows_with_period_spend(prisma_client.db, TEAM, (_stored_team_info(team_info),), _team_id_of)
+        )[0]
 
         ## GET TEAM BUDGET (if exists) ##
         team_member_budget_id: Final = _team_default_budget_id(_team_info)

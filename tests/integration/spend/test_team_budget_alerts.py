@@ -5,7 +5,7 @@ from typing import Final
 import pytest
 import yaml
 from integration._support.client import Gateway, Scenario, eventually
-from integration._support.database import read_rows
+from integration._support.database import period_spend, read_rows
 from integration._support.mail import smtp_sink
 from integration._support.process import OwnedProxy, owned_proxy
 
@@ -17,7 +17,7 @@ CALL_COST: Final = 20 * 0.001 + 20 * 0.002
 
 
 def _team_spend(team_id: str) -> float:
-    rows: Final = read_rows('SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team_id,))
+    rows: Final = read_rows(period_spend("LiteLLM_TeamTable") + " WHERE team_id = %s", (team_id,))
     return float(str(rows[0]["spend"])) if rows else 0.0
 
 

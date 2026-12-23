@@ -40,6 +40,7 @@ from litellm.litellm_core_utils.classifier_logging import classifier_audit_field
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, require_get, sum_of
 from litellm.proxy._types import *
 from litellm.proxy._types import ProviderBudgetResponse, ProviderBudgetResponseObject
+from litellm.proxy.applied_budgets.spend import ZERO_KEY_AND_TEAM_SPEND_SQL, flush_decides_destination
 from litellm.proxy.auth.auth_checks import get_key_object
 from litellm.proxy.auth.authorization import (
     AllRows,
@@ -3852,6 +3853,8 @@ async def global_spend_reset():
         )
 
     async with prisma_client.tx() as transaction:
+        if flush_decides_destination():
+            _ = await transaction.execute_raw(ZERO_KEY_AND_TEAM_SPEND_SQL)
         _ = await transaction.query_raw(_LOCK_ALL_TEAMS_SQL)
         _ = await transaction.execute_raw(_RESET_ALL_TEAM_SPEND_SQL)
         _ = await transaction.query_raw(_LOCK_ALL_KEYS_SQL)

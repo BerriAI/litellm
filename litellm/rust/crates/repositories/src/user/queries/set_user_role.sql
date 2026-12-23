@@ -58,6 +58,6 @@ LEFT JOIN "LiteLLM_AppliedBudget" AS a
    AND a.budget_id = 'applied-own:user:' || u.user_id
 LEFT JOIN "LiteLLM_BudgetTable" AS b ON b.budget_id = a.budget_id
 CROSS JOIN LATERAL (
-    SELECT state.at IN ('on:moving_spend', 'on:done')
+    SELECT (state.at IN ('on:moving_spend', 'on:done') AND a.id IS NOT NULL)
         OR COALESCE(a.is_out_of_sync_with_legacy, FALSE) AS applied
 ) AS limits

@@ -12,7 +12,7 @@ import pytest
 from pydantic import JsonValue
 
 from tests.integration._support.client import JSON_OBJECT, Gateway, Scenario, eventually, object_value, string_value
-from tests.integration._support.database import read_rows
+from tests.integration._support.database import period_spend, read_rows
 from tests.integration._support.provider import PROVIDER_URL, SharedProvider
 from tests.integration._support.wire import Reply
 
@@ -60,9 +60,9 @@ def _served(gateway: Gateway, provider: SharedProvider, model: str, key: str) ->
 
 def _spend_reaches(table: Literal["key", "team"], identity: str, amount: float) -> None:
     query: Final = (
-        'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = %s'
+        period_spend("LiteLLM_VerificationToken") + " WHERE token = %s"
         if table == "key"
-        else 'SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = %s'
+        else period_spend("LiteLLM_TeamTable") + " WHERE team_id = %s"
     )
     eventually(
         lambda: read_rows(query, (identity,)),

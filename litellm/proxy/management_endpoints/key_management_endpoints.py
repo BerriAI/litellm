@@ -80,7 +80,8 @@ from litellm.models.credentials import CredentialItem
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.proxy._types import *
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_VerificationToken, hash_token
-from litellm.proxy.applied_budgets.entities import MOVE_KEY_BUDGETS_SQL
+from litellm.proxy.applied_budgets.entities import KEY, MOVE_KEY_BUDGETS_SQL
+from litellm.proxy.applied_budgets.spend import rows_with_period_spend, set_period_spend
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _delete_cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     can_team_access_model,
@@ -6196,7 +6197,7 @@ async def info_key_fn(
             include={"litellm_budget_table": True},
         )
         key_info: Final = (
-            live_key_info
+            (await rows_with_period_spend(prisma_client.db, KEY, (live_key_info,), _token_of))[0]
             if live_key_info is not None
             else await _find_deleted_key_info(prisma_client=prisma_client, hashed_key=hashed_key)
         )
@@ -7942,6 +7943,15 @@ async def _check_proxy_or_team_admin_for_key(
     )
 
 
+class _HasToken(Protocol):
+    @property
+    def token(self) -> str | None: ...
+
+
+def _token_of(key: _HasToken) -> str:
+    return key.token or ""
+
+
 def _validate_reset_spend_value(reset_to: object, key_in_db: LiteLLM_VerificationToken) -> float:
     if not isinstance(reset_to, (int, float)):
         raise HTTPException(
@@ -8099,8 +8109,9 @@ async def reset_key_spend_fn(
                 detail={"error": f"Key {key} not found."},
             )
 
-        current_spend: Final = _key_in_db.spend or 0.0
-        reset_to: Final = _validate_reset_spend_value(data.reset_to, _key_in_db)
+        (_key_shown,) = await rows_with_period_spend(prisma_client.db, KEY, (_key_in_db,), _token_of)
+        current_spend: Final = _key_shown.spend or 0.0
+        reset_to: Final = _validate_reset_spend_value(data.reset_to, _key_shown)
 
         await _check_proxy_or_team_admin_for_key(
             key_in_db=_key_in_db,
@@ -8119,6 +8130,7 @@ async def reset_key_spend_fn(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={"error": "Failed to update key spend"},
             )
+        await set_period_spend(prisma_client.db, KEY, (hashed_api_key,), reset_to)
 
         # Reset the lifetime spend counter to the new value (not 0.0, so partial
         # resets are reflected correctly), and force-expire any of the key's own

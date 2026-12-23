@@ -6,7 +6,7 @@ from typing import Final
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually, object_value, string_value
-from integration._support.database import read_rows
+from integration._support.database import period_spend, read_rows
 from integration._support.process import owned_proxy
 from integration._support.upstream import delete_scenario, register_scenario
 from integration.cost_calculation.cost_tracking_case import JsonResponse
@@ -24,7 +24,7 @@ CALLS_WITHIN_BUDGET: Final = 4
 
 
 def _key_spend(digest: str) -> float:
-    rows: Final = read_rows('SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s', (digest,))
+    rows: Final = read_rows(period_spend("LiteLLM_VerificationToken") + " WHERE token=%s", (digest,))
     assert len(rows) == 1, rows
     return float(rows[0]["spend"])
 

@@ -6,7 +6,7 @@ from typing import Final
 import httpx
 import pytest
 from integration._support.client import Gateway, Scenario, eventually, object_value
-from integration._support.database import read_rows
+from integration._support.database import period_spend, read_rows
 
 TEAM_BUDGET: Final = 0.06
 
@@ -45,7 +45,7 @@ def exhausted(gateway: Gateway) -> Iterator[ExhaustedTeam]:
         first: Final = _chat(gateway, model, key)
         assert first.status_code == 200, first.text
         eventually(
-            lambda: read_rows('SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id=%s', (team_id,)),
+            lambda: read_rows(period_spend("LiteLLM_TeamTable") + " WHERE team_id=%s", (team_id,)),
             lambda rows: len(rows) == 1 and float(str(rows[0]["spend"])) >= TEAM_BUDGET,
             seconds=70,
         )

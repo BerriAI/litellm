@@ -402,6 +402,60 @@ LEFT JOIN "LiteLLM_AppliedBudget" AS a
 
 
 @cache
+def set_spend(spec: EntitySpec) -> LiteralString:
+    """Sets what each entity has spent this period. An entity with applied budgets carries the amount on each of
+    them and nothing on its own row. Rows lock in the order ``add_spend`` takes them. The amount follows the key
+    arrays."""
+    kind: Final = spec.entity_type
+    amount: Final = _PARAMETERS[len(spec.keys)]
+    return f"""
+WITH targets AS (
+    SELECT {_columns(spec.keys, "k.")}, {_entity_id(spec, "k")} AS entity_id
+    FROM {_keys(spec, "k")}
+), budgets AS (
+    SELECT a.id, a.entity_id
+    FROM "LiteLLM_AppliedBudget" AS a
+    JOIN targets ON targets.entity_id = a.entity_id
+    WHERE a.entity_type = '{kind}' AND NOT starts_with(a.budget_id, 'applied-window:')
+    ORDER BY a.entity_id, a.id
+    FOR UPDATE OF a
+), applied AS (
+    UPDATE "LiteLLM_AppliedBudget" AS a
+    SET spend = {amount}::float8
+    FROM budgets
+    WHERE a.id = budgets.id
+), entities AS (
+    SELECT {_columns(spec.keys, "e.")},
+        EXISTS (SELECT 1 FROM budgets WHERE budgets.entity_id = targets.entity_id) AS has_budget
+    FROM {spec.table} AS e
+    JOIN targets ON {_same(spec, "e", "targets")}
+    ORDER BY {_columns(spec.keys, "e.")}
+    FOR UPDATE OF e
+)
+UPDATE {spec.table} AS e
+SET spend = CASE WHEN entities.has_budget THEN 0 ELSE {amount}::float8 END
+FROM entities
+WHERE {_same(spec, "e", "entities")}
+"""
+
+
+def zero_applied_spend(kinds: tuple[LiteralString, ...]) -> LiteralString:
+    """Clears the period spend of every applied budget of the given entity types, leaving their windows alone."""
+    listed: Final = ", ".join(tuple(f"'{kind}'" for kind in kinds))
+    return f"""
+UPDATE "LiteLLM_AppliedBudget" AS a
+SET spend = 0
+FROM (
+    SELECT id FROM "LiteLLM_AppliedBudget"
+    WHERE entity_type IN ({listed}) AND NOT starts_with(budget_id, 'applied-window:')
+    ORDER BY id
+    FOR UPDATE
+) AS locked
+WHERE a.id = locked.id
+"""
+
+
+@cache
 def batch_after(spec: EntitySpec) -> LiteralString:
     """The next entities in primary key order. The cursor's key values follow the batch size."""
     after: Final = ", ".join(tuple(_PARAMETERS[at + 1] + "::text" for at in range(len(spec.keys))))

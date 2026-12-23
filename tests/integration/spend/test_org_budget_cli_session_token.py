@@ -5,7 +5,7 @@ from typing import Final
 import httpx
 import pytest
 from integration._support.client import Gateway, eventually, string_value
-from integration._support.database import read_rows
+from integration._support.database import period_spend, read_rows
 
 from litellm.proxy._types import LiteLLM_UserTable
 from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken
@@ -64,7 +64,7 @@ def test_cli_session_token_without_org_id_charges_and_caps_the_team_organization
             (org_id, team_id, pytest.approx(0.06))
         ]
         charged: Final = eventually(
-            lambda: read_rows('SELECT spend FROM "LiteLLM_OrganizationTable" WHERE organization_id=%s', (org_id,)),
+            lambda: read_rows(period_spend("LiteLLM_OrganizationTable") + " WHERE organization_id=%s", (org_id,)),
             lambda values: len(values) == 1 and float(values[0]["spend"]) >= 0.06,
             seconds=70,
         )

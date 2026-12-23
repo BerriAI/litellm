@@ -12,7 +12,7 @@ from typing import Final, Literal
 import psycopg
 import pytest
 from integration._support.client import Gateway, eventually
-from integration._support.database import read_rows
+from integration._support.database import period_spend, read_rows
 from integration._support.process import OwnedState, owned_proxy
 from prisma import Prisma
 from psycopg import sql
@@ -31,7 +31,7 @@ FAST_RESET_TICK: Final = MappingProxyType(
 
 @contextmanager
 def _peer_reset_lease() -> Generator["Redis[bytes]", None, None]:
-    cache: Final["Redis[bytes]"] = Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]))
+    cache: Final[Redis[bytes]] = Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]))
     with cache:
         eventually(
             lambda: cache.set(RESET_LEASE_KEY, PEER_POD_LEASE, ex=300, nx=True),
@@ -45,7 +45,7 @@ def _peer_reset_lease() -> Generator["Redis[bytes]", None, None]:
 
 
 def _team_spend(team: str) -> float:
-    rows: Final = read_rows('SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team,))
+    rows: Final = read_rows(period_spend("LiteLLM_TeamTable") + " WHERE team_id = %s", (team,))
     assert len(rows) == 1, rows
     spend: Final = rows[0]["spend"]
     assert isinstance(spend, (int, float)), rows

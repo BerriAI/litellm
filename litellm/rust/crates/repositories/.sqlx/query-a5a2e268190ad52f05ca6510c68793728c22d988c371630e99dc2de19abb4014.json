@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "WITH free AS (\n    SELECT $3::bool OR NOT EXISTS (\n        SELECT 1\n        FROM \"LiteLLM_UserTable\"\n        WHERE lower(user_email) = lower($2)\n          AND user_id <> $1\n    ) AS free\n), filled AS (\n    UPDATE \"LiteLLM_UserTable\"\n    SET user_email = $2,\n        updated_at = NOW() AT TIME ZONE 'UTC'\n    WHERE user_id = $1\n      AND user_email IS NULL\n      AND (SELECT free FROM free)\n    RETURNING *\n)\nSELECT u.user_id AS \"user_id!\",\n       u.user_alias,\n       u.team_id,\n       u.sso_user_id,\n       u.organization_id,\n       u.object_permission_id,\n       u.password_reset_required,\n       u.last_breach_check_at,\n       COALESCE(u.teams, '{}') AS \"teams!\",\n       u.user_role,\n       CASE WHEN limits.applied THEN b.max_budget ELSE u.max_budget END AS max_budget,\n       CASE WHEN limits.applied THEN b.rollover_max_budget ELSE u.rollover_max_budget END AS rollover_max_budget,\n       CASE WHEN limits.applied THEN a.rollover_credit ELSE u.rollover_credit END AS rollover_credit,\n       u.budget_limits AS \"budget_limits: RawJson\",\n       u.spend + COALESCE(a.spend, 0) AS \"spend!\",\n       u.user_email,\n       COALESCE(u.models, '{}') AS \"models!\",\n       u.metadata AS \"metadata!: RawJson\",\n       CASE WHEN limits.applied THEN b.max_parallel_requests ELSE u.max_parallel_requests END AS max_parallel_requests,\n       CASE WHEN limits.applied THEN b.tpm_limit ELSE u.tpm_limit END AS tpm_limit,\n       CASE WHEN limits.applied THEN b.rpm_limit ELSE u.rpm_limit END AS rpm_limit,\n       CASE WHEN limits.applied THEN b.budget_duration ELSE u.budget_duration END AS budget_duration,\n       CASE WHEN limits.applied THEN a.budget_reset_at ELSE u.budget_reset_at END AS budget_reset_at,\n       COALESCE(u.allowed_cache_controls, '{}') AS \"allowed_cache_controls!\",\n       COALESCE(u.policies, '{}') AS \"policies!\",\n       u.model_spend AS \"model_spend!: RawJson\",\n       CASE WHEN limits.applied THEN COALESCE(b.model_max_budget, '{}') ELSE u.model_max_budget END AS \"model_max_budget!: RawJson\",\n       u.created_at,\n       u.updated_at,\n       COALESCE(\n           (SELECT jsonb_agg(to_jsonb(m) || jsonb_build_object('spend', m.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:organization_member:' || length(m.user_id) || ':' || m.user_id || ':' || m.organization_id\n       ), 0))\n                             ORDER BY m.organization_id)\n            FROM \"LiteLLM_OrganizationMembership\" AS m\n            WHERE m.user_id = u.user_id),\n           '[]'\n       ) AS \"organization_memberships!: Json<Vec<OrganizationMembership>>\"\nFROM filled AS u\nCROSS JOIN LATERAL (\n    SELECT COALESCE(\n        (SELECT mode || ':' || phase FROM \"LiteLLM_AppliedBudgetMigration\" WHERE id = 'applied_budgets'),\n        'off:done'\n    ) AS at\n) AS state\nLEFT JOIN \"LiteLLM_AppliedBudget\" AS a\n    ON state.at IN ('on:moving_spend', 'on:done', 'rolled_back:copying_back')\n   AND a.entity_type = 'user'\n   AND a.entity_id = u.user_id\n   AND a.budget_id = 'applied-own:user:' || u.user_id\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = a.budget_id\nCROSS JOIN LATERAL (\n    SELECT state.at IN ('on:moving_spend', 'on:done')\n        OR COALESCE(a.is_out_of_sync_with_legacy, FALSE) AS applied\n) AS limits\n",
+  "query": "SELECT u.user_id,\n       u.user_alias,\n       u.team_id,\n       u.sso_user_id,\n       u.organization_id,\n       u.object_permission_id,\n       u.password_reset_required,\n       u.last_breach_check_at,\n       COALESCE(u.teams, '{}') AS \"teams!\",\n       u.user_role,\n       CASE WHEN limits.applied THEN b.max_budget ELSE u.max_budget END AS max_budget,\n       CASE WHEN limits.applied THEN b.rollover_max_budget ELSE u.rollover_max_budget END AS rollover_max_budget,\n       CASE WHEN limits.applied THEN a.rollover_credit ELSE u.rollover_credit END AS rollover_credit,\n       u.budget_limits AS \"budget_limits: RawJson\",\n       u.spend + COALESCE(a.spend, 0) AS \"spend!\",\n       u.user_email,\n       COALESCE(u.models, '{}') AS \"models!\",\n       u.metadata AS \"metadata: RawJson\",\n       CASE WHEN limits.applied THEN b.max_parallel_requests ELSE u.max_parallel_requests END AS max_parallel_requests,\n       CASE WHEN limits.applied THEN b.tpm_limit ELSE u.tpm_limit END AS tpm_limit,\n       CASE WHEN limits.applied THEN b.rpm_limit ELSE u.rpm_limit END AS rpm_limit,\n       CASE WHEN limits.applied THEN b.budget_duration ELSE u.budget_duration END AS budget_duration,\n       CASE WHEN limits.applied THEN a.budget_reset_at ELSE u.budget_reset_at END AS budget_reset_at,\n       COALESCE(u.allowed_cache_controls, '{}') AS \"allowed_cache_controls!\",\n       COALESCE(u.policies, '{}') AS \"policies!\",\n       u.model_spend AS \"model_spend: RawJson\",\n       CASE WHEN limits.applied THEN COALESCE(b.model_max_budget, '{}') ELSE u.model_max_budget END AS \"model_max_budget!: RawJson\",\n       u.created_at,\n       u.updated_at,\n       COALESCE(\n           (SELECT jsonb_agg(to_jsonb(m) || jsonb_build_object('spend', m.spend + COALESCE((\n           SELECT a.spend FROM \"LiteLLM_AppliedBudget\" AS a\n           WHERE a.id = 'legacy-link:organization_member:' || length(m.user_id) || ':' || m.user_id || ':' || m.organization_id\n       ), 0))\n                             ORDER BY m.organization_id)\n            FROM \"LiteLLM_OrganizationMembership\" AS m\n            WHERE m.user_id = u.user_id),\n           '[]'\n       ) AS \"organization_memberships!: Json<Vec<OrganizationMembership>>\"\nFROM \"LiteLLM_UserTable\" AS u\nCROSS JOIN LATERAL (\n    SELECT COALESCE(\n        (SELECT mode || ':' || phase FROM \"LiteLLM_AppliedBudgetMigration\" WHERE id = 'applied_budgets'),\n        'off:done'\n    ) AS at\n) AS state\nLEFT JOIN \"LiteLLM_AppliedBudget\" AS a\n    ON state.at IN ('on:moving_spend', 'on:done', 'rolled_back:copying_back')\n   AND a.entity_type = 'user'\n   AND a.entity_id = u.user_id\n   AND a.budget_id = 'applied-own:user:' || u.user_id\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b ON b.budget_id = a.budget_id\nCROSS JOIN LATERAL (\n    SELECT (state.at IN ('on:moving_spend', 'on:done') AND a.id IS NOT NULL)\n        OR COALESCE(a.is_out_of_sync_with_legacy, FALSE) AS applied\n) AS limits\nWHERE lower(u.user_email) = lower($1)\n  AND (NOT $2::bool OR u.sso_user_id IS NULL)\nORDER BY u.user_id\nLIMIT 1\n",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "user_id!",
+        "name": "user_id",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -162,7 +162,7 @@
       },
       {
         "ordinal": 17,
-        "name": "metadata!: RawJson",
+        "name": "metadata: RawJson",
         "type_info": "Jsonb",
         "origin": {
           "Table": {
@@ -215,7 +215,7 @@
       },
       {
         "ordinal": 25,
-        "name": "model_spend!: RawJson",
+        "name": "model_spend: RawJson",
         "type_info": "Jsonb",
         "origin": {
           "Table": {
@@ -262,7 +262,6 @@
     "parameters": {
       "Left": [
         "Text",
-        "Text",
         "Bool"
       ]
     },
@@ -299,5 +298,5 @@
       null
     ]
   },
-  "hash": "bb0dbcd6426acd7c47d597db3d0c0ffe7a8172c5768dfbecaf703e0d21f044dc"
+  "hash": "a5a2e268190ad52f05ca6510c68793728c22d988c371630e99dc2de19abb4014"
 }

@@ -5,7 +5,7 @@ from typing import Final
 import httpx
 
 from tests.integration._support.client import Gateway, eventually
-from tests.integration._support.database import read_rows
+from tests.integration._support.database import period_spend, read_rows
 from tests.integration._support.provider import PROVIDER_URL, SharedProvider
 from tests.integration._support.wire import Reply
 
@@ -21,9 +21,7 @@ def test_admin_can_reset_tag_spend_and_resume_budget_blocked_requests(
                 "object": "chat.completion",
                 "created": 1,
                 "model": "gpt-4o-mini",
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
-                ],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
             }
         ).encode()
@@ -55,7 +53,7 @@ def test_admin_can_reset_tag_spend_and_resume_budget_blocked_requests(
         assert first.status_code == 200, first.text
         assert len(provider.received()) == 1
         eventually(
-            lambda: read_rows('SELECT spend FROM "LiteLLM_TagTable" WHERE tag_name=%s', (tag,)),
+            lambda: read_rows(period_spend("LiteLLM_TagTable") + " WHERE tag_name=%s", (tag,)),
             lambda rows: len(rows) == 1 and float(str(rows[0]["spend"])) > 0.0001,
             seconds=70,
         )

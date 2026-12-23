@@ -5,7 +5,7 @@ from typing import Final
 import httpx
 import pytest
 from integration._support.client import Gateway, eventually, object_value
-from integration._support.database import read_rows
+from integration._support.database import period_spend, read_rows
 from pydantic import JsonValue
 
 
@@ -42,19 +42,18 @@ def _upstream_chat(content: str) -> dict[str, JsonValue]:
 
 def _token_spend(key: str) -> list[dict[str, object]]:
     return read_rows(
-        'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = %s', (sha256(key.encode()).hexdigest(),)
+        period_spend("LiteLLM_VerificationToken") + ' WHERE token = %s', (sha256(key.encode()).hexdigest(),)
     )  # fmt: skip
 
 
 def _team_spend(team_id: str) -> list[dict[str, object]]:
-    return read_rows('SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team_id,))
+    return read_rows(period_spend("LiteLLM_TeamTable") + " WHERE team_id = %s", (team_id,))
 
 
 def _spend_logs(keys: tuple[str, ...]) -> list[dict[str, object]]:
     digests: Final = tuple(sha256(key.encode()).hexdigest() for key in keys)
     return read_rows(
-        'SELECT request_id, status, spend FROM "LiteLLM_SpendLogs" '
-        "WHERE api_key = ANY(%s::text[]) ORDER BY request_id",
+        'SELECT request_id, status, spend FROM "LiteLLM_SpendLogs" WHERE api_key = ANY(%s::text[]) ORDER BY request_id',
         ("{" + ",".join(digests) + "}",),
     )
 

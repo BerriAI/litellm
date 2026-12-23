@@ -8,7 +8,7 @@ from typing import Final
 import psycopg
 import pytest
 from integration._support.client import Gateway, eventually, object_value, string_value
-from integration._support.database import write_rows
+from integration._support.database import period_spend, write_rows
 from integration._support.process import OwnedState, owned_proxy
 from pydantic import JsonValue, TypeAdapter
 
@@ -300,7 +300,7 @@ def test_members_get_a_full_midcycle_allowance_and_roll_over_their_own_spend(
             )
             assert admitted.status_code == 200, admitted.text
             await_spend: Final = eventually(
-                lambda: proxy.rows('SELECT spend FROM "LiteLLM_TeamTable" WHERE team_id = %s', (team,)),
+                lambda: proxy.rows(period_spend("LiteLLM_TeamTable") + " WHERE team_id = %s", (team,)),
                 lambda rows: bool(rows) and rows[0]["spend"] != 0.0,
                 seconds=60,
             )
@@ -513,7 +513,7 @@ def test_budget_info_preserves_the_utc_timestamp_format(rollover_proxy: Gateway)
 
 
 def _customer_spend(proxy: Gateway, end_user: str) -> list[dict[str, JsonValue]]:
-    return proxy.rows('SELECT spend FROM "LiteLLM_EndUserTable" WHERE user_id = %s', (end_user,))
+    return proxy.rows(period_spend("LiteLLM_EndUserTable") + " WHERE user_id = %s", (end_user,))
 
 
 def test_key_default_tier_close_resets_a_customer_that_spent_before_the_key_was_regenerated(

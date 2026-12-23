@@ -7,7 +7,7 @@ import httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually
-from integration._support.database import read_rows
+from integration._support.database import period_spend, read_rows
 from integration._support.process import owned_proxy
 
 pytestmark: Final = pytest.mark.shares_worker_state
@@ -37,7 +37,7 @@ def test_team_key_is_denied_before_provider_once_owner_personal_budget_is_exhaus
         first: Final = candidate.chat(model, key=key, text=f"owner budget {uuid.uuid4().hex}")
         assert first["usage"]["total_tokens"] == 40
         spent: Final = eventually(
-            lambda: read_rows('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=%s', (user,)),
+            lambda: read_rows(period_spend("LiteLLM_UserTable") + " WHERE user_id=%s", (user,)),
             lambda values: len(values) == 1 and float(values[0]["spend"]) >= 0.06,
             seconds=70,
         )

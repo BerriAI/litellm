@@ -1,6 +1,6 @@
 """Where a flushed cost lands, decided by the stored state inside the flush's own transaction."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Final, Protocol, TypeVar
 
@@ -15,6 +15,8 @@ from litellm.proxy.applied_budgets.statements import (
     period_spend,
     record_total_spend,
     return_due_spend,
+    set_spend,
+    zero_applied_spend,
 )
 from litellm.proxy.applied_budgets.store import followed_state
 
@@ -53,7 +55,7 @@ def flush_decides_destination() -> bool:
 
 def add_user_spend(batch: SpendBatch, costs: Mapping[str, float]) -> None:
     user_ids: Final = sorted(costs)
-    batch.execute_raw(USER_SPEND_SQL, user_ids, [costs[user_id] for user_id in user_ids])
+    batch.execute_raw(USER_SPEND_SQL, user_ids, [float(costs[user_id]) for user_id in user_ids])
 
 
 def add_linked_spend(batch: SpendBatch, spec: EntitySpec, costs: Sequence[tuple[tuple[str, ...], float]]) -> None:
@@ -63,7 +65,7 @@ def add_linked_spend(batch: SpendBatch, spec: EntitySpec, costs: Sequence[tuple[
     ordered: Final = sorted(costs)
     key_arrays: Final = [[keys[at] for keys, _cost in ordered] for at in range(len(spec.keys))]
     batch.execute_raw(apply_limits(spec), *key_arrays)
-    batch.execute_raw(add_spend(spec), *key_arrays, [cost for _keys, cost in ordered])
+    batch.execute_raw(add_spend(spec), *key_arrays, [float(cost) for _keys, cost in ordered])
 
 
 async def record_total_spends(database: SpendDatabase) -> int:
@@ -95,7 +97,7 @@ async def charge_linked(
     ordered: Final = sorted(costs)
     key_arrays: Final = [[keys[at] for keys, _cost in ordered] for at in range(len(spec.keys))]
     _ = await transaction.execute_raw(apply_limits(spec), *key_arrays)
-    _ = await transaction.execute_raw(add_spend(spec), *key_arrays, [cost for _keys, cost in ordered])
+    _ = await transaction.execute_raw(add_spend(spec), *key_arrays, [float(cost) for _keys, cost in ordered])
 
 
 async def entity_period_spend(
@@ -112,6 +114,31 @@ async def entity_period_spend(
 
 async def user_period_spend(database: SpendReader, user_ids: Sequence[str]) -> Mapping[str, float]:
     return await entity_period_spend(database, USER, [(user_id,) for user_id in user_ids])
+
+
+class _Copyable(Protocol):
+    def model_copy(self, *, update: Mapping[str, object]) -> Self: ...
+
+
+_Row = TypeVar("_Row", bound=_Copyable)
+
+
+async def rows_with_period_spend(
+    database: SpendReader, spec: EntitySpec, rows: Sequence[_Row], key_of: Callable[[_Row], str]
+) -> Sequence[_Row]:
+    """The same rows showing what each entity spent this period on both sides together. For entities with one key."""
+    spend: Final = await entity_period_spend(database, spec, [(key_of(row),) for row in rows])
+    return [row.model_copy(update={"spend": spend[key_of(row)]}) if key_of(row) in spend else row for row in rows]
+
+
+async def set_period_spend(database: SpendDatabase, spec: EntitySpec, keys: tuple[str, ...], amount: float) -> None:
+    """Sets what the entity has spent this period on whichever side holds it. Nothing while this worker follows
+    ``off``, where the caller's own write to the entity row is the whole change."""
+    if flush_decides_destination():
+        _ = await database.execute_raw(set_spend(spec), *([key] for key in keys), float(amount))
+
+
+ZERO_KEY_AND_TEAM_SPEND_SQL: Final = zero_applied_spend(("key", "team"))
 
 
 class _HasSpend(Protocol):

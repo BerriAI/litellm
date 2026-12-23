@@ -29,6 +29,8 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import *
+from litellm.proxy.applied_budgets.entities import END_USER
+from litellm.proxy.applied_budgets.spend import rows_with_period_spend
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
@@ -145,6 +147,14 @@ async def _evict_end_user_cache_keys(cache_keys: Sequence[str]) -> None:
 def _end_user_cache_keys(user_ids: Sequence[str]) -> tuple[str, ...]:
     """The per-id entries plus the registry, which any restriction change can move ids in or out of."""
     return (*(AuthObject.end_user(user_id).key for user_id in user_ids), AuthObject.end_user_restricted_registry().key)
+
+
+class _HasUserId(Protocol):
+    user_id: str
+
+
+def _end_user_id_of(end_user: _HasUserId) -> str:
+    return end_user.user_id
 
 
 def _to_customer_response(record: BaseModel) -> CustomerResponse:
@@ -611,7 +621,8 @@ async def end_user_info(
                 param="end_user_id",
             )
 
-        return _to_customer_response(user_info)
+        (shown,) = await rows_with_period_spend(prisma_client.db, END_USER, (user_info,), _end_user_id_of)
+        return _to_customer_response(shown)
 
     except Exception as e:
         verbose_proxy_logger.exception(
@@ -954,7 +965,8 @@ async def list_end_user(
             order={"user_id": "asc"},
         )
 
-        return [_to_customer_response(item) for item in response]
+        shown: Final = await rows_with_period_spend(prisma_client.db, END_USER, response, _end_user_id_of)
+        return [_to_customer_response(item) for item in shown]
 
     except Exception as e:
         verbose_proxy_logger.exception(

@@ -19,7 +19,13 @@ from execnet import XSpec
 from pydantic import TypeAdapter
 from redis import Redis
 
-from tests.integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
+from tests.integration._support.client import (
+    Gateway,
+    Scenario,
+    eventually,
+    gateway_from_environment,
+    object_value,
+)
 from tests.integration._support.generation import LIFECYCLE_SETTINGS
 from tests.integration._support.manifest import OWNED_DIRECTORIES
 from tests.integration._support.ordering import collected_case, fixture_groups, scheduling_groups
@@ -327,6 +333,29 @@ def _reset_upstream_observations() -> None:
     upstream: Final = os.environ.get("INTEGRATION_UPSTREAM_URL")
     if upstream is not None:
         httpx.delete(f"{upstream}/__observations", timeout=5, trust_env=False).raise_for_status()
+
+
+def _migration(gateway: Gateway) -> dict[str, object]:
+    response: Final = gateway.request("GET", "/budget/applied/migration")
+    assert response.status_code == 200, response.text
+    return object_value(response.json())
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _applied_budgets_mode() -> None:
+    """Runs the shared gateway's tests with applied budgets switched to INTEGRATION_APPLIED_BUDGETS first."""
+    target: Final = os.environ.get("INTEGRATION_APPLIED_BUDGETS", "off")
+    if target == "off" or "INTEGRATION_PROXY_URL" not in os.environ:
+        return
+    with gateway_from_environment() as gateway:
+        for mode in ("on", "rolled_back")[: 1 if target == "on" else 2]:
+            switched = gateway.request("POST", "/budget/applied/migration", {"use_applied_budgets": mode})
+            assert switched.status_code == 200, switched.text
+            eventually(
+                lambda: _migration(gateway),
+                lambda state, mode=mode: state["use_applied_budgets"] == mode and state["phase"] == "done",
+                seconds=180,
+            )
 
 
 @pytest.fixture
