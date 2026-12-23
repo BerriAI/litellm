@@ -1,0 +1,231 @@
+//! The Azure Assistants add-ons a call bills beside its tokens, a port of `_handle_azure_assistant_costs` in
+//! `litellm/cost/shared/tool_call_cost_tracking.py`: vector store storage, computer use tokens, and code interpreter
+//! sessions. Only Azure bills them, so the same usage on any other provider is free
+//!
+//! A price the first candidate's row lists wins. Without one, storage and computer use fall back to the defaults
+//! the host reads from `litellm.constants`, and a session falls back to the provider's container row
+
+use crate::metered;
+use crate::money::{UnitPrice, Usd};
+use crate::price::{Feature, Meter, Price, When};
+use crate::priced::Quantity;
+use crate::query::{Candidate, Header, Kind, PriceSource, Provider};
+use crate::receipt::{PriceOutcome, Unpriced};
+use crate::row::{LoweredRow, RowSource};
+
+const STORAGE: Meter = Meter::Feature(Feature::VectorStoreGbDay);
+const COMPUTER_USE_INPUT: Meter = Meter::Feature(Feature::ComputerUseInputKiloToken);
+const COMPUTER_USE_OUTPUT: Meter = Meter::Feature(Feature::ComputerUseOutputKiloToken);
+const SESSION: Meter = Meter::Feature(Feature::CodeInterpreterSession);
+const TOKENS_PER_PRICED_UNIT: f64 = 1000.0;
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct AssistantToolsQuery {
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub header: Header,
+    /// `standard_built_in_tools_params.vector_store_usage`
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub vector_store: Option<Storage>,
+    /// `standard_built_in_tools_params.computer_use_usage`
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub computer_use: ComputerUse,
+    /// `standard_built_in_tools_params.code_interpreter_sessions`
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub code_interpreter_sessions: u64,
+    /// The provider's container row, `<provider>/container`, which prices a session the call's own row does not
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub container: Option<Candidate>,
+    pub defaults: Defaults,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct Storage {
+    pub gigabytes: f64,
+    pub days: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct ComputerUse {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub input_tokens: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub output_tokens: u64,
+}
+
+/// The `AZURE_*` prices of `litellm.constants`, which an environment variable can change
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+pub struct Defaults {
+    pub vector_store_per_gb_per_day: UnitPrice,
+    pub computer_use_input_per_1k_tokens: UnitPrice,
+    pub computer_use_output_per_1k_tokens: UnitPrice,
+}
+
+pub(crate) fn price<S: RowSource>(source: &S, query: &AssistantToolsQuery) -> PriceOutcome {
+    let header = &query.header;
+    if header.reported.is_some() || header.source != PriceSource::Catalog {
+        return Unpriced::NotPorted(Kind::AssistantTools).into();
+    }
+    let Some(candidate) = header.candidates.first() else {
+        return metered::stated(source, header, Usd::ZERO);
+    };
+    if candidate.provider != Provider::Other("azure".into()) {
+        return metered::stated(source, header, Usd::ZERO);
+    }
+    let listed_on = |candidate: &Candidate, meter: &Meter| {
+        let row = source.row(&source.resolve(candidate)?)?;
+        row.prices()
+            .flat()
+            .get(&Price::online(meter.clone(), When::default()))
+    };
+    let listed = |meter: &Meter| listed_on(candidate, meter);
+
+    let storage = query.vector_store.map_or(Some(Usd::ZERO), |used| {
+        let rate = listed(&STORAGE).unwrap_or(query.defaults.vector_store_per_gb_per_day);
+        Usd::new(used.gigabytes * used.days * rate.get())
+    });
+    let computer_use = computer_use(
+        query.computer_use,
+        listed(&COMPUTER_USE_INPUT),
+        listed(&COMPUTER_USE_OUTPUT),
+        &query.defaults,
+    );
+    let sessions = listed(&SESSION)
+        .or_else(|| listed_on(query.container.as_ref()?, &SESSION))
+        .map_or(Usd::ZERO, |rate| {
+            rate * Quantity::Count(query.code_interpreter_sessions)
+        });
+    match (storage, computer_use) {
+        (Some(storage), Some(computer_use)) => {
+            metered::stated(source, header, storage + computer_use + sessions)
+        }
+        _ => Unpriced::NotPorted(Kind::AssistantTools).into(),
+    }
+}
+
+/// The row's two prices replace both defaults as soon as either is above zero, so a row listing one side bills the
+/// other side free
+fn computer_use(
+    used: ComputerUse,
+    listed_input: Option<UnitPrice>,
+    listed_output: Option<UnitPrice>,
+    defaults: &Defaults,
+) -> Option<Usd> {
+    let above_zero = |rate: Option<UnitPrice>| rate.is_some_and(|rate| rate.get() != 0.0);
+    let (input, output) = if above_zero(listed_input) || above_zero(listed_output) {
+        (
+            listed_input.unwrap_or(UnitPrice::FREE),
+            listed_output.unwrap_or(UnitPrice::FREE),
+        )
+    } else {
+        (
+            defaults.computer_use_input_per_1k_tokens,
+            defaults.computer_use_output_per_1k_tokens,
+        )
+    };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Python divides the token count as a float"
+    )]
+    let side = |tokens: u64, rate: UnitPrice| {
+        Usd::new((tokens as f64 / TOKENS_PER_PRICED_UNIT) * rate.get())
+    };
+    Some(side(used.input_tokens, input)? + side(used.output_tokens, output)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::testing::{TestSource, candidate, header, total_of, unit_row};
+
+    fn azure() -> Provider {
+        Provider::Other("azure".into())
+    }
+
+    fn tools(provider: Provider, model: &str) -> AssistantToolsQuery {
+        AssistantToolsQuery {
+            header: header(vec![candidate(provider, model)]),
+            vector_store: None,
+            computer_use: ComputerUse::default(),
+            code_interpreter_sessions: 0,
+            container: Some(candidate(azure(), "container")),
+            defaults: Defaults {
+                vector_store_per_gb_per_day: UnitPrice::new(0.25).expect("a finite price"),
+                computer_use_input_per_1k_tokens: UnitPrice::new(2.0).expect("a finite price"),
+                computer_use_output_per_1k_tokens: UnitPrice::new(8.0).expect("a finite price"),
+            },
+        }
+    }
+
+    fn source() -> TestSource {
+        TestSource::with_row("plain", unit_row(&[]))
+            .and_row("container", unit_row(&[(SESSION, 0.5)]))
+            .and_row(
+                "listed",
+                unit_row(&[(STORAGE, 1.0), (COMPUTER_USE_INPUT, 4.0), (SESSION, 3.0)]),
+            )
+    }
+
+    const STORED: Option<Storage> = Some(Storage {
+        gigabytes: 2.0,
+        days: 4.0,
+    });
+    const USED: ComputerUse = ComputerUse {
+        input_tokens: 500,
+        output_tokens: 250,
+    };
+
+    #[rstest]
+    #[case::storage_at_the_default(AssistantToolsQuery { vector_store: STORED, ..tools(azure(), "plain") }, 2.0)]
+    #[case::storage_at_the_listed_price(AssistantToolsQuery { vector_store: STORED, ..tools(azure(), "listed") }, 8.0)]
+    #[case::storage_without_a_row(AssistantToolsQuery { vector_store: STORED, ..tools(azure(), "missing") }, 2.0)]
+    #[case::computer_use_at_the_defaults(
+        AssistantToolsQuery { computer_use: USED, ..tools(azure(), "plain") },
+        3.0
+    )]
+    #[case::a_listed_input_price_bills_output_free(
+        AssistantToolsQuery { computer_use: USED, ..tools(azure(), "listed") },
+        2.0
+    )]
+    #[case::sessions_at_the_container_price(
+        AssistantToolsQuery { code_interpreter_sessions: 3, ..tools(azure(), "plain") },
+        1.5
+    )]
+    #[case::sessions_at_the_listed_price(
+        AssistantToolsQuery { code_interpreter_sessions: 3, ..tools(azure(), "listed") },
+        9.0
+    )]
+    #[case::sessions_without_a_container_row_are_free(
+        AssistantToolsQuery { code_interpreter_sessions: 3, container: None, ..tools(azure(), "plain") },
+        0.0
+    )]
+    #[case::every_add_on_sums(
+        AssistantToolsQuery {
+            vector_store: STORED,
+            computer_use: USED,
+            code_interpreter_sessions: 3,
+            ..tools(azure(), "plain")
+        },
+        6.5
+    )]
+    #[case::another_provider_is_free(
+        AssistantToolsQuery {
+            vector_store: STORED,
+            computer_use: USED,
+            code_interpreter_sessions: 3,
+            ..tools(Provider::Other("openai".into()), "listed")
+        },
+        0.0
+    )]
+    fn an_assistant_call_bills_its_add_ons(
+        #[case] query: AssistantToolsQuery,
+        #[case] expected: f64,
+    ) {
+        assert_eq!(total_of(price(&source(), &query)), expected);
+    }
+}

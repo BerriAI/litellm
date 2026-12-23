@@ -5,8 +5,8 @@ use crate::query::PriceQuery;
 use crate::receipt::PriceOutcome;
 use crate::row::RowSource;
 use crate::{
-    batch, decisions, guardrail, image, ocr, rerank, search, session, speech, tokens, tools,
-    transcription, vector_store, video,
+    assistant_tools, batch, decisions, guardrail, image, ocr, rerank, search, session, speech,
+    tokens, tools, transcription, vector_store, video,
 };
 
 pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
@@ -24,6 +24,7 @@ pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
         PriceQuery::A2a(a2a) => tools::price_a2a(source, a2a),
         PriceQuery::Mcp(mcp) => tools::price_mcp(source, mcp),
         PriceQuery::VectorStoreSearch(search) => vector_store::price(source, search),
+        PriceQuery::AssistantTools(tools) => assistant_tools::price(source, tools),
         PriceQuery::BatchLine(tokens) => batch::price(source, tokens),
         PriceQuery::Session(session) => session::price(source, session),
     }
@@ -64,6 +65,7 @@ mod parity {
     use serde_json::Value;
 
     use super::price;
+    use crate::assistant_tools::{AssistantToolsQuery, ComputerUse, Defaults, Storage};
     use crate::guardrail::{GuardrailQuery, UnitUsage};
     use crate::image::{ImageQuery, PixelSize};
     use crate::money::UnitPrice;
@@ -206,6 +208,51 @@ mod parity {
                     requested_model: None,
                 }))
             }
+            "assistant_tools" => {
+                let params = &case["params"];
+                let default = |key: &str| rate(&case["defaults"][key]).unwrap();
+                let listed = header.candidates.first().cloned();
+                let by_container = case["priced_by_container_row"] == true;
+                PriceQuery::AssistantTools(Box::new(AssistantToolsQuery {
+                    header: Header {
+                        candidates: listed
+                            .iter()
+                            .map(|listed| match by_container {
+                                true => candidate(listed.provider.clone(), "capture/unlisted"),
+                                false => listed.clone(),
+                            })
+                            .collect(),
+                        ..header
+                    },
+                    vector_store: params["vector_store_usage"]
+                        .as_object()
+                        .map(|used| Storage {
+                            gigabytes: used["storage_gb"].as_f64().unwrap(),
+                            days: used["days"].as_f64().unwrap(),
+                        }),
+                    computer_use: ComputerUse {
+                        input_tokens: params["computer_use_usage"]["input_tokens"]
+                            .as_u64()
+                            .unwrap_or(0),
+                        output_tokens: params["computer_use_usage"]["output_tokens"]
+                            .as_u64()
+                            .unwrap_or(0),
+                    },
+                    code_interpreter_sessions: params["code_interpreter_sessions"]
+                        .as_u64()
+                        .unwrap_or(0),
+                    container: listed.filter(|_| by_container),
+                    defaults: Defaults {
+                        vector_store_per_gb_per_day: default("vector_store_per_gb_per_day"),
+                        computer_use_input_per_1k_tokens: default(
+                            "computer_use_input_per_1k_tokens",
+                        ),
+                        computer_use_output_per_1k_tokens: default(
+                            "computer_use_output_per_1k_tokens",
+                        ),
+                    },
+                }))
+            }
             "session" => PriceQuery::Session(Box::new(crate::session::SessionQuery {
                 header,
                 voice: std::time::Duration::from_secs_f64(
@@ -322,6 +369,29 @@ mod parity {
     #[case::batch_set_batch_input_price("batch", "set_batch_input_price")]
     #[case::batch_no_cache_prices("batch", "no_cache_prices")]
     #[case::batch_own_batch_cache_prices("batch", "own_batch_cache_prices")]
+    #[case::assistant_tools_storage_at_the_default("assistant_tools", "storage_at_the_default")]
+    #[case::assistant_tools_storage_at_the_listed_price(
+        "assistant_tools",
+        "storage_at_the_listed_price"
+    )]
+    #[case::assistant_tools_computer_use_at_the_defaults(
+        "assistant_tools",
+        "computer_use_at_the_defaults"
+    )]
+    #[case::assistant_tools_computer_use_listed_input_only(
+        "assistant_tools",
+        "computer_use_listed_input_only"
+    )]
+    #[case::assistant_tools_sessions_at_the_listed_price(
+        "assistant_tools",
+        "sessions_at_the_listed_price"
+    )]
+    #[case::assistant_tools_sessions_at_the_container_price(
+        "assistant_tools",
+        "sessions_at_the_container_price"
+    )]
+    #[case::assistant_tools_every_add_on("assistant_tools", "every_add_on")]
+    #[case::assistant_tools_another_provider("assistant_tools", "another_provider")]
     #[case::session_closed_live_voice_session("session", "closed_live_voice_session")]
     #[case::session_reported_seconds_of_an_open_session(
         "session",

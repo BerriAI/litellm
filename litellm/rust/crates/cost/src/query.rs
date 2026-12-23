@@ -31,6 +31,7 @@ pub enum PriceQuery {
     Rerank(Box<crate::rerank::RerankQuery>),
     Search(Box<crate::search::SearchQuery>),
     VectorStoreSearch(Box<crate::vector_store::VectorStoreSearchQuery>),
+    AssistantTools(Box<crate::assistant_tools::AssistantToolsQuery>),
     Video(Box<crate::video::VideoQuery>),
     /// Realtime, Live and Responses websocket sessions
     Session(Box<crate::session::SessionQuery>),
@@ -61,6 +62,8 @@ pub enum Kind {
     Search,
     #[strum(serialize = "vector_store_search")]
     VectorStoreSearch,
+    #[strum(serialize = "assistant_tools")]
+    AssistantTools,
     #[strum(serialize = "video")]
     Video,
     #[strum(serialize = "session")]
@@ -290,6 +293,7 @@ impl PriceQuery {
             Self::Rerank(_) => Kind::Rerank,
             Self::Search(_) => Kind::Search,
             Self::VectorStoreSearch(_) => Kind::VectorStoreSearch,
+            Self::AssistantTools(_) => Kind::AssistantTools,
             Self::Video(_) => Kind::Video,
             Self::Session(_) => Kind::Session,
             Self::BatchLine(_) => Kind::BatchLine,

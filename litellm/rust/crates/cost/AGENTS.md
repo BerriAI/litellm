@@ -15,7 +15,7 @@ The price vocabulary (meter, band, channel, `When`, `Billing`) is explained in [
 
 `fixtures/*.json` were captured once from main's Python with `LITELLM_LOCAL_MODEL_COST_MAP=True`. Each case holds its inputs (the row fields it read, the billed usage, the config) and main's outputs, and the `parity` test module of each kind asserts Rust equals them to the last bit. Never replay Python from a test. When a fixture must change, recapture it from main and say why in the commit
 
-`fixtures/units_parity.json` holds the kinds billed by counted units (OCR, search, rerank, speech, transcription, video, image, guardrail, vector store search, A2A, MCP) and the decisions, batch line, and realtime session kinds, and the `parity` module in `engine.rs` prices every case through `price`. A total Python adds with `sum()`, as the guardrail total is, uses `Usd::python_sum`, since CPython compensates for rounding as it adds
+`fixtures/units_parity.json` holds the kinds billed by counted units (OCR, search, rerank, speech, transcription, video, image, guardrail, vector store search, A2A, MCP) and the decisions, batch line, realtime session, and Azure Assistants add-on kinds, and the `parity` module in `engine.rs` prices every case through `price`. A total Python adds with `sum()`, as the guardrail total is, uses `Usd::python_sum`, since CPython compensates for rounding as it adds
 
 ## Copied from main, fix later
 
@@ -29,6 +29,7 @@ The price vocabulary (meter, band, channel, `When`, `Billing`) is explained in [
 - The legacy budget hold reads base rates, the tier a prompt picks, and for a counted Gemini body the `_above_<n>_tokens` prices of the row and its group's `deployment_pricing`. Cache-write rates, uplifts, discount and margin never reach it, and a router group's reasoning and image rates are dropped before it. The adapter (`proxy/spend_tracking/budget_reservation.py` `_bound`) reads which output caps reach the provider and how many outputs it returns per model, so `bound` reads only counts and flags off the request
 - A streamed `/v1/messages` call never bills the service tier its usage reports, because the assembled stream response drops `usage.service_tier`, so only the requested tier prices it (`inference-messages/src/pricing.rs` copies this from `stream_chunk_builder`)
 - The per-event stream cost injection prices each `message_delta`'s own usage alone, without the `message_start` input and cache counts, the request's speed or the stream's thinking (`common_request_processing.py` `_inject_cost_into_usage_dict`, copied in `inference-messages/src/pricing.rs`)
+- A row that lists only one of the two Azure computer use prices bills the other direction free instead of at its default (`tool_call_cost_tracking.py` `get_cost_for_computer_use`)
 
 ## Not copied from main
 

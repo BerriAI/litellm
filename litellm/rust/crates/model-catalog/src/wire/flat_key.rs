@@ -128,6 +128,13 @@ fn meter(base: &str) -> Option<Meter> {
         "ocr_cost_per_page" => Some(Meter::Feature(Feature::OcrPage)),
         "browser_open_cost_per_request" => Some(Meter::Feature(Feature::BrowserOpen)),
         "cost_per_additional_result" => Some(Meter::Feature(Feature::AdditionalResult)),
+        "vector_store_cost_per_gb_per_day" => Some(Meter::Feature(Feature::VectorStoreGbDay)),
+        "computer_use_input_cost_per_1k_tokens" => {
+            Some(Meter::Feature(Feature::ComputerUseInputKiloToken))
+        }
+        "computer_use_output_cost_per_1k_tokens" => {
+            Some(Meter::Feature(Feature::ComputerUseOutputKiloToken))
+        }
         _ => None,
     };
     if fixed.is_some() {
@@ -323,6 +330,18 @@ mod tests {
     #[case::browser_open(
         "browser_open_cost_per_request",
         key(Meter::Feature(Feature::BrowserOpen), Band::Base, None)
+    )]
+    #[case::vector_store_storage(
+        "vector_store_cost_per_gb_per_day",
+        key(Meter::Feature(Feature::VectorStoreGbDay), Band::Base, None)
+    )]
+    #[case::computer_use_input(
+        "computer_use_input_cost_per_1k_tokens",
+        key(Meter::Feature(Feature::ComputerUseInputKiloToken), Band::Base, None)
+    )]
+    #[case::computer_use_output(
+        "computer_use_output_cost_per_1k_tokens",
+        key(Meter::Feature(Feature::ComputerUseOutputKiloToken), Band::Base, None)
     )]
     #[case::additional_result(
         "cost_per_additional_result",

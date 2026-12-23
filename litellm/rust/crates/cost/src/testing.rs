@@ -430,6 +430,15 @@ fn fixture_price(key: &str) -> Option<(Meter, ServiceTier, Band)> {
         "ocr_cost_per_page" => Meter::Feature(crate::price::Feature::OcrPage),
         "ocr_cost_per_credit" => Meter::Feature(crate::price::Feature::OcrCredit),
         "annotation_cost_per_page" => Meter::Feature(crate::price::Feature::AnnotationPage),
+        "vector_store_cost_per_gb_per_day" => {
+            Meter::Feature(crate::price::Feature::VectorStoreGbDay)
+        }
+        "computer_use_input_cost_per_1k_tokens" => {
+            Meter::Feature(crate::price::Feature::ComputerUseInputKiloToken)
+        }
+        "code_interpreter_cost_per_session" => {
+            Meter::Feature(crate::price::Feature::CodeInterpreterSession)
+        }
         "input_cost_per_query" => Meter::Input(InputUnit::Query { over_results: None }),
         "input_cost_per_character" => Meter::Input(InputUnit::Character),
         "input_cost_per_second" => Meter::Input(InputUnit::Second),
