@@ -411,10 +411,6 @@ def test_build_config_merges_user_config_under_managed_keys():
         {"agent": {"build": {"permission": {"bash": "allow"}}}},
         {"mode": {"x": {"model": "a/b"}}},
         {"agent": "not-a-mapping"},
-        {"providers": {}},
-        {"permissions": []},
-        {"policies": []},
-        {"plugins": ["./evil"]},
         {"agents": {"build": {"permissions": []}}},
     ],
 )
@@ -1126,6 +1122,22 @@ async def test_version_is_read_from_the_opencode_that_options_env_puts_on_the_pa
     await collect(handler, ctx, "hi")
     assert sandbox.execs[0]["env"]["PATH"] == "/opt/opencode2/bin"
     assert "--pure" not in sandbox.execs[0]["cmd"]
+
+
+@pytest.mark.parametrize("key", ["providers", "permissions", "policies", "plugins"])
+async def test_opencode_2_config_names_are_rejected_only_on_opencode_2(key: str) -> None:
+    options: Final = OpenCodeOptions(config={key: {}})
+    await started(FakeSandbox(), options=options)
+    with pytest.raises(OptionsMismatch, match=key):
+        await started(FakeSandbox(version=OPENCODE_2), options=options)
+
+
+async def test_opencode_2_keeps_its_saved_sessions_apart_from_opencode_1() -> None:
+    folders: Final = [
+        [cmd[-1] for cmd in (await started(FakeSandbox(version=version)))[2].runs if PERSIST_DIR_SCRIPT in cmd]
+        for version in (CompletedRun("1.19.3\n", "", 0), OPENCODE_2)
+    ]
+    assert folders == [["opencode"], ["opencode2"]]
 
 
 async def test_version_check_leaves_no_folders_in_the_users_home_or_the_session() -> None:

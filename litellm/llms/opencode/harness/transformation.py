@@ -36,7 +36,7 @@ import json
 import re
 import secrets
 import string
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final
@@ -131,13 +131,10 @@ MANAGED_CONFIG_KEYS: Final = frozenset(
         "disabled_providers",
         # plugins run arbitrary code as the host user; runs never load them
         "plugin",
-        # opencode 2 names for the keys above
-        "providers",
-        "permissions",
-        "policies",
-        "plugins",
     }
 )
+# opencode 2 names for the keys above. opencode 1 ignores or rejects them itself.
+OPENCODE_2_MANAGED_CONFIG_KEYS: Final = MANAGED_CONFIG_KEYS | {"providers", "permissions", "policies", "plugins"}
 AGENT_MANAGED_KEYS: Final = frozenset({"permission", "permissions", "tools", "model"})
 
 # Later keys win in opencode, so disable_tools denies go last. `opencode run` auto-rejects
@@ -389,10 +386,10 @@ def _error_message(error: object) -> str:
     return str(message or "opencode reported an error")
 
 
-def validate_user_config(config: Mapping[str, object]) -> None:
+def validate_user_config(config: Mapping[str, object], managed_keys: Set[str] = MANAGED_CONFIG_KEYS) -> None:
     """Reject OpenCodeOptions.config keys LiteLLM manages (or that bypass permissions)."""
     for key in config:
-        if key in MANAGED_CONFIG_KEYS:
+        if key in managed_keys:
             raise OptionsMismatch(
                 f"OpenCodeOptions.config[{key!r}] is managed by LiteLLM; use the matching "
                 "agent() argument (model=, permissions=, disable_tools=) instead"
@@ -512,6 +509,7 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
     # Never load plugins. A repo's .opencode/plugin/*.js would otherwise run as the host user at
     # startup, before any tool permission applies.
     run_isolation_args: ClassVar[Sequence[str]] = ("--pure",)
+    saved_sessions_dirname: ClassVar[str] = "opencode"
 
     def get_binary(self) -> str:
         return OPENCODE_BINARY
@@ -574,7 +572,7 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
         )
         return HarnessSessionSetup(
             files=files,
-            persisted_dirs=((XDG_DIRNAME, "opencode"),),
+            persisted_dirs=((XDG_DIRNAME, self.saved_sessions_dirname),),
             skills_dir="skills",
             env=MappingProxyType(
                 {
@@ -677,6 +675,8 @@ class OpenCodeHarnessConfig(BaseCLIHarnessConfig[OpenCodeOptions, OpenCodeStream
 class OpenCode2HarnessConfig(OpenCodeHarnessConfig):
     # Without --standalone opencode 2 can hand the turn to a background server started with another config.
     run_isolation_args = ("--standalone",)
+    # opencode 1 cannot open a database that opencode 2 created.
+    saved_sessions_dirname = "opencode2"
 
     def get_project_instructions_paths(self, workdir: str) -> Sequence[str]:
         return (f"{workdir.rstrip('/')}/{PROJECT_INSTRUCTIONS_FILENAME}",)
@@ -700,6 +700,7 @@ class OpenCode2HarnessConfig(OpenCodeHarnessConfig):
         return {**{action: rule for action, rule in rules.items() if action not in denied}, **denied}
 
     def transform_session_setup(self, ctx: SessionContext, private_dir: str) -> HarnessSessionSetup:
+        validate_user_config(self.get_options(ctx).config, OPENCODE_2_MANAGED_CONFIG_KEYS)
         setup: Final = super().transform_session_setup(ctx, private_dir)
         return replace(setup, env=MappingProxyType({**setup.env, **OPENCODE_2_NO_PROJECT_CONFIG_ENV}))
 
