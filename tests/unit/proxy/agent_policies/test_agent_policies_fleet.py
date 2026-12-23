@@ -159,7 +159,7 @@ async def test_get_fleet_status_classifies_on_latest_stale_and_never_fetched() -
     now = datetime.now(timezone.utc)
     fetch_states = [
         SimpleNamespace(
-            key_hash="hash-latest",
+            key_hash=fleet.fetch_state_key_hash("hash-latest"),
             harness="claude_code",
             key_alias="alice",
             user_id="u1",
@@ -171,7 +171,7 @@ async def test_get_fleet_status_classifies_on_latest_stale_and_never_fetched() -
             last_fetched_at=now,
         ),
         SimpleNamespace(
-            key_hash="hash-stale",
+            key_hash=fleet.fetch_state_key_hash("hash-stale"),
             harness="claude_code",
             key_alias="bob",
             user_id="u2",
@@ -199,9 +199,9 @@ async def test_get_fleet_status_classifies_on_latest_stale_and_never_fetched() -
     assert result.never_fetched == 1
     assert result.current_checksum == expected_checksum
     by_hash = {item.key_hash: item for item in result.items}
-    assert by_hash["hash-latest"].status == "on_latest"
-    assert by_hash["hash-stale"].status == "stale"
-    assert by_hash["hash-never"].status == "never_fetched"
+    assert by_hash[fleet.fetch_state_key_hash("hash-latest")].status == "on_latest"
+    assert by_hash[fleet.fetch_state_key_hash("hash-stale")].status == "stale"
+    assert by_hash[fleet.fetch_state_key_hash("hash-never")].status == "never_fetched"
 
 
 @pytest.mark.asyncio
@@ -271,7 +271,7 @@ async def test_get_fleet_status_excludes_deleted_blocked_and_expired_keys_and_jo
     ]
     fetch_states = [
         SimpleNamespace(
-            key_hash="hash-active",
+            key_hash=fleet.fetch_state_key_hash("hash-active"),
             harness="claude_code",
             key_alias="active",
             user_id="u1",
@@ -283,7 +283,7 @@ async def test_get_fleet_status_excludes_deleted_blocked_and_expired_keys_and_jo
             last_fetched_at=fixed_now,
         ),
         SimpleNamespace(
-            key_hash="hash-deleted",
+            key_hash=fleet.fetch_state_key_hash("hash-deleted"),
             harness="claude_code",
             key_alias="deleted",
             user_id="u4",
@@ -307,11 +307,12 @@ async def test_get_fleet_status_excludes_deleted_blocked_and_expired_keys_and_jo
         now_utc=fixed_now,
     )
 
+    expected_active_hash = fleet.fetch_state_key_hash("hash-active")
     assert result.targeted == 1
     assert result.on_latest == 1
-    assert [item.key_hash for item in result.items] == ["hash-active"]
+    assert [item.key_hash for item in result.items] == [expected_active_hash]
     fetch_call_kwargs = prisma.db.litellm_agentpolicyfetchstate.find_many.await_args.kwargs
-    assert fetch_call_kwargs == {"where": {"harness": "claude_code", "key_hash": {"in": ["hash-active"]}}}
+    assert fetch_call_kwargs == {"where": {"harness": "claude_code", "key_hash": {"in": [expected_active_hash]}}}
 
 
 @pytest.mark.asyncio
@@ -350,7 +351,7 @@ async def test_get_fleet_status_resolves_inherited_team_organization_policy() ->
     ]
     fetch_states = [
         SimpleNamespace(
-            key_hash="hash-team-key",
+            key_hash=fleet.fetch_state_key_hash("hash-team-key"),
             harness="claude_code",
             key_alias="eng-key",
             user_id="u1",
@@ -408,7 +409,7 @@ async def test_get_fleet_status_handles_null_blocked_org_scope_and_detached_team
     ]
     fetch_states = [
         SimpleNamespace(
-            key_hash="hash-detached",
+            key_hash=fleet.fetch_state_key_hash("hash-detached"),
             harness="claude_code",
             key_alias="detached-key",
             user_id="u1",

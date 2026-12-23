@@ -64,6 +64,11 @@ class FleetStatusResponse(BaseModel):
     items: tuple[FleetItemStatus, ...]
 
 
+def fetch_state_key_hash(token: str) -> str:
+    """Derive the canonical fetch-state key identifier matching `_safe_key_hash`."""
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def compute_harness_checksum(settings: Mapping[str, object]) -> str:
     canonical: Final = json.dumps(dict(settings), sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -436,7 +441,7 @@ async def get_fleet_status(
     )
 
     selected_hashes: Final[tuple[str, ...]] = tuple(
-        str(getattr(tok, "token", "") or "") for tok in token_rows if getattr(tok, "token", None)
+        fetch_state_key_hash(str(getattr(tok, "token", "") or "")) for tok in token_rows if getattr(tok, "token", None)
     )
 
     fetch_rows: Final[Sequence[object]] = (
@@ -452,7 +457,7 @@ async def get_fleet_status(
     fetch_by_hash: Final[Mapping[str, object]] = {str(getattr(row, "key_hash", "")): row for row in fetch_rows}
 
     async def _build_item(tok: object) -> FleetItemStatus:
-        key_hash: Final = str(getattr(tok, "token", "") or "")
+        key_hash: Final = fetch_state_key_hash(str(getattr(tok, "token", "") or ""))
         state: Final = fetch_by_hash.get(key_hash)
         tok_org: Final = getattr(tok, "organization_id", None)
         tok_team: Final = getattr(tok, "team_id", None)
