@@ -7025,7 +7025,8 @@ class _TeamsWithModelTable:
 
 
 _TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
- WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))"""
+ WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))
+ ORDER BY ctid"""
 
 
 async def _authorize_and_filter_teams(
