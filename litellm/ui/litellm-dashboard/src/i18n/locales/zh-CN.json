@@ -6678,6 +6678,8 @@
     "modelPicker": {
       "loading": "正在加载模型",
       "ariaLabel": "{{agent}} 模型",
+      "label": "模型",
+      "search": "搜索模型",
       "placeholder": "选择对话模型",
       "noMatch": "没有匹配的模型",
       "noModels": "没有可用模型"
