@@ -17,7 +17,7 @@ import { cn } from "@/lib/cva.config";
 import { hasProxyWideSpendView, isProxyAdminRole } from "@/utils/roles";
 import { AriaAvatar } from "./AriaAvatar";
 import { ARIA_AGENT_LABEL } from "./aria-brand";
-import { type LiteAdminSession } from "./useLiteAdmin";
+import type { LiteAdminSession } from "./useLiteAdmin";
 import { LiteAdminContext } from "./LiteAdminContext";
 
 const AriaSession = lazy(() => import("./AriaSession"));

@@ -18,10 +18,5 @@ export {
 } from "./colors";
 export { DonutChart, type DonutChartProps } from "./donut_chart";
 export { LineChart, type LineChartCurveType, type LineChartProps } from "./line_chart";
-export {
-  STACKED_USAGE_PALETTE,
-  StackedUsageChart,
-  stackedUsageColor,
-  type StackedUsageChartProps,
-  type StackedUsageScale,
-} from "./StackedUsageChart";
+export { StackedUsageChart, type StackedUsageChartProps, type StackedUsageScale } from "./StackedUsageChart";
+export { STACKED_USAGE_PALETTE, stackedUsageColor } from "./stackedUsagePalette";
