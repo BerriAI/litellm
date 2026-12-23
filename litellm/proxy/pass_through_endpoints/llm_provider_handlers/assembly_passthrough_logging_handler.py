@@ -198,9 +198,13 @@ class AssemblyAIPassthroughLoggingHandler:
         )
 
         _base_url: Final = self.assembly_ai_eu_base_url if request_region == "eu" else self.assembly_ai_base_url
-        _api_key: Final = passthrough_endpoint_router.get_credentials(
-            custom_llm_provider="assemblyai",
-            region_name=request_region,
+        _api_key: Final = (
+            None
+            if request_authorization
+            else passthrough_endpoint_router.get_credentials(
+                custom_llm_provider="assemblyai",
+                region_name=request_region,
+            )
         )
         if not request_authorization and _api_key is None:
             raise ValueError("AssemblyAI API key not found")

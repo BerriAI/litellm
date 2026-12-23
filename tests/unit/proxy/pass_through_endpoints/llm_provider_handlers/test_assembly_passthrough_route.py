@@ -510,10 +510,11 @@ async def test_assemblyai_cost_lookup_uses_the_key_that_created_the_transcript(
 
 
 @pytest.mark.parametrize(
-    ("target", "sent_authorization", "expected_poll_authorization"),
+    ("target", "default_key", "sent_authorization", "expected_poll_authorization"),
     [
-        (_UPSTREAM, "Bearer configured-key", "Bearer configured-key"),
-        ("https://transcripts.example.com/v2/transcript", "Bearer other-vendor-key", f"Bearer {_KEY}"),
+        (_UPSTREAM, _KEY, "Bearer configured-key", "Bearer configured-key"),
+        (_UPSTREAM, "oidc/file/missing-assemblyai-key", "Bearer configured-key", "Bearer configured-key"),
+        ("https://transcripts.example.com/v2/transcript", _KEY, "Bearer other-vendor-key", f"Bearer {_KEY}"),
     ],
 )
 @pytest.mark.asyncio
@@ -522,10 +523,12 @@ async def test_configured_transcript_pass_through_only_shares_assemblyai_authori
     httpx_transport: None,
     monkeypatch: pytest.MonkeyPatch,
     target: str,
+    default_key: str,
     sent_authorization: str,
     expected_poll_authorization: str,
 ) -> None:
     recorder: Final = _install_recorder(monkeypatch, "tr_configured")
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", default_key)
     create_route: Final = respx_mock.post(target).mock(
         return_value=httpx.Response(200, json={"id": "tr_configured", "status": "queued", "audio_url": _AUDIO_URL})
     )
