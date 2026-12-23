@@ -33,11 +33,13 @@ import copy
 import json
 import time
 import uuid
+from collections import Counter
 from collections.abc import (
     AsyncIterable,
     Awaitable,
     Callable,
     Collection,
+    Container,
     Iterable,
     Iterator,
     Mapping,
@@ -46,7 +48,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from functools import partial
-from itertools import accumulate, chain, groupby, repeat
+from itertools import accumulate, chain, count, groupby, repeat
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -75,7 +77,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     OpenAiResponsesToChatCompletionStreamIterator,
     tool_call_dict_from_output_item,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
 from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -96,6 +98,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     stream_item_field,
     stream_item_fingerprint,
     stream_item_items,
+    tool_calls_in_guardrail_scope,
     unappliable_request_rewrite,
     with_web_search_call_arguments,
 )
@@ -434,6 +437,9 @@ _TOOL_SEARCH_CALL_TYPE: Final = "tool_search_call"
 _WEB_SEARCH_CALL_TYPE: Final = "web_search_call"
 _ITEM_ID_KEYED_TOOL_CALL_TYPES: Final = frozenset({_TOOL_SEARCH_CALL_TYPE, _WEB_SEARCH_CALL_TYPE})
 _OUTPUT_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {_TOOL_SEARCH_CALL_TYPE}
+_MCP_CALL_TYPE: Final = "mcp_call"
+_MCP_CALL_ID_PREFIX: Final = "mcp_litellm_"
+_INPUT_TOOL_CALL_ITEM_TYPES: Final = _OUTPUT_TOOL_CALL_ITEM_TYPES | {_MCP_CALL_TYPE}
 _SCANNED_TOOL_SEARCH_NAME: Final = "tool_search"
 _TOOL_SEARCH_ARGUMENTS_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RAW_ITEMS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
@@ -577,7 +583,42 @@ def _scanned_tool_call_item(item: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _is_tool_call_input_item(item: object) -> bool:
-    return isinstance(item, Mapping) and item.get("type") in _TOOL_CALL_ITEM_TYPES
+    return isinstance(item, Mapping) and item.get("type") in _INPUT_TOOL_CALL_ITEM_TYPES
+
+
+def _unique_keys_object(pairs: Sequence[tuple[str, object]]) -> Mapping[str, object]:
+    """A decoded JSON object, refusing one that repeats a key."""
+    keys: Final = tuple(key for key, _ in pairs)
+    if len(set(keys)) != len(keys):
+        raise ValueError
+    return dict(pairs)
+
+
+def _sent_arguments_object(sent: object) -> Mapping[str, object] | None:
+    """Sent tool-call arguments as an object, or None when they are not one JSON object with unique keys."""
+    if not isinstance(sent, str):
+        return as_str_mapping(sent)
+    try:
+        return as_str_mapping(json.loads(sent, object_pairs_hook=_unique_keys_object))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _returned_arguments_text(returned: object, sent: object) -> object:
+    """A guardrail's tool-call arguments answer, with an object written as JSON text, or the sent value when equal to it."""
+    returned_object: Final = as_str_mapping(returned)
+    if returned_object is None:
+        return returned
+    sent_object: Final = _sent_arguments_object(sent)
+    try:
+        unchanged: Final = returned_object == sent_object
+        text: Final = "" if unchanged else json.dumps(returned_object, ensure_ascii=False)
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(returned_object)
+    except (TypeError, ValueError, RecursionError):
+        return returned
+    return sent if unchanged else text
 
 
 def _write_back_history_tool_calls(
@@ -585,15 +626,27 @@ def _write_back_history_tool_calls(
     sent_tool_calls: Sequence[ChatCompletionToolCallChunk],
     returned_tool_calls: Sequence[object] | None,
     guardrail_name: str | None,
+    *,
+    strict: bool,
 ) -> None:
+    """Write a guardrail's tool-call answer back to the input items.
+
+    An answer that cannot be applied fails the request when ``strict``; otherwise it is
+    ignored and the call is sent as it was, as the chat path does.
+    """
     if returned_tool_calls is None:
         return
     if len(returned_tool_calls) != len(sent_tool_calls):
-        raise unappliable_request_rewrite(guardrail_name)
+        if strict:
+            raise unappliable_request_rewrite(guardrail_name)
+        return
     rewrites: Final = (
         (
             item,
-            stream_item_field(stream_item_field(returned, "function"), "arguments"),
+            _returned_arguments_text(
+                stream_item_field(stream_item_field(returned, "function"), "arguments"),
+                sent["function"].get("arguments"),
+            ),
             sent["function"].get("arguments"),
         )
         for (_, item), sent, returned in zip(history_tool_call_items, sent_tool_calls, returned_tool_calls, strict=True)
@@ -602,8 +655,17 @@ def _write_back_history_tool_calls(
         if returned_arguments == sent_arguments:
             continue
         if not isinstance(item, dict) or not isinstance(returned_arguments, str):
-            raise unappliable_request_rewrite(guardrail_name)
-        item[_TOOL_CALL_PAYLOAD_FIELDS[str(item.get("type"))]] = returned_arguments
+            if strict:
+                raise unappliable_request_rewrite(guardrail_name)
+            continue
+        if item.get("type") != _TOOL_SEARCH_CALL_TYPE:
+            item[_TOOL_CALL_PAYLOAD_FIELDS.get(str(item.get("type")), "arguments")] = returned_arguments
+            continue
+        try:
+            item["arguments"] = json.loads(returned_arguments)
+        except json.JSONDecodeError:
+            if strict:
+                raise unappliable_request_rewrite(guardrail_name) from None
 
 
 def _scanned_tool_call(item: Mapping[str, object], index: int) -> ChatCompletionToolCallChunk:
@@ -1099,15 +1161,80 @@ def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = Fa
     return instructions if isinstance(instructions, str) and instructions and not skip_system else None
 
 
+def _is_mcp_exchange(item: object) -> bool:
+    return stream_item_field(item, "type") == _MCP_CALL_TYPE and stream_item_field(item, "content") is None
+
+
+def holds_tool_result(item: object) -> bool:
+    return stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES or _is_mcp_exchange(item)
+
+
+def _free_call_id(index: int, taken: frozenset[str]) -> str:
+    return next(
+        call_id
+        for call_id in (f"{_MCP_CALL_ID_PREFIX}{index}{'_' * extra}" for extra in count())
+        if call_id not in taken
+    )
+
+
+def _mcp_call_ids(items: Sequence[object]) -> tuple[str | None, ...]:
+    """The call id each ``mcp_call`` takes in the rows guardrails read, by position: its own id when no other
+    item uses it, a free one otherwise. ``None`` for every other item."""
+    own_ids: Final = tuple(
+        str(stream_item_field(item, "id") or "") if _is_mcp_exchange(item) else None for item in items
+    )
+    other_call_ids: Final = frozenset(
+        call_id
+        for call_id in chain.from_iterable(
+            (stream_item_field(item, "call_id"), stream_item_field(item, "id"))
+            for item in items
+            if not _is_mcp_exchange(item)
+        )
+        if isinstance(call_id, str)
+    )
+    uses: Final = Counter(own_id for own_id in own_ids if own_id)
+    taken: Final = other_call_ids | frozenset(uses)
+    return tuple(
+        None
+        if own_id is None
+        else own_id
+        if own_id and uses[own_id] == 1 and own_id not in other_call_ids
+        else _free_call_id(index, taken)
+        for index, own_id in enumerate(own_ids)
+    )
+
+
+def _mcp_exchange_as_function_call(
+    item: Mapping[str, object], call_id: str
+) -> tuple[Mapping[str, object], Mapping[str, object]]:
+    return (
+        {"type": "function_call", "call_id": call_id, "name": item.get("name"), "arguments": item.get("arguments")},
+        {"type": "function_call_output", "call_id": call_id, "output": item.get("output")},
+    )
+
+
+def _with_mcp_exchanges_as_function_calls(
+    items: Sequence[object], mcp_call_ids: Sequence[str | None]
+) -> "ResponseInputParam":
+    """The input with each earlier ``mcp_call`` as the call and output pair guardrails read for any other tool."""
+    expanded: Final = chain.from_iterable(
+        _mcp_exchange_as_function_call(cast("Mapping[str, object]", item), call_id)  # cast-ok: input items are JSON
+        if call_id is not None
+        else (item,)
+        for item, call_id in zip(items, mcp_call_ids, strict=True)
+    )
+    return cast("ResponseInputParam", list(expanded))  # cast-ok: the same items, or function call items
+
+
 def _input_item_role(item: object) -> str:
-    if stream_item_field(item, "type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
+    if holds_tool_result(item):
         return "tool"
     role: Final = item.get("role") if isinstance(item, Mapping) else None
     return role.lower() if isinstance(role, str) else ""
 
 
 def _scanned_text_field(item: Mapping[str, object]) -> str:
-    return "output" if item.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES else "content"
+    return "output" if holds_tool_result(item) else "content"
 
 
 def _content_part_text_field(part: object) -> str:
@@ -1277,6 +1404,175 @@ def _patched_request_fields(
     )
 
 
+def _mapping_rows(rows: Sequence[object]) -> tuple[Mapping[str, object], ...] | None:
+    if not all(isinstance(row, Mapping) for row in rows):
+        return None
+    return tuple(_item_fields_adapter.validate_python(row) for row in rows)
+
+
+def _row_tool_calls(row: Mapping[str, object]) -> Sequence[object]:
+    return as_object_list(row.get("tool_calls")) or ()
+
+
+def _tool_call_id(call: object) -> str | None:
+    call_id: Final = stream_item_field(call, "id")
+    return call_id if isinstance(call_id, str) else None
+
+
+def _without_mcp_calls(row: Mapping[str, object], mcp_ids: Container[object]) -> Mapping[str, object]:
+    calls: Final = _row_tool_calls(row)
+    kept: Final = tuple(call for call in calls if _tool_call_id(call) not in mcp_ids)
+    if len(kept) == len(calls):
+        return row
+    return {
+        key: list(kept) if key == "tool_calls" else value for key, value in row.items() if key != "tool_calls" or kept
+    }
+
+
+def _holds_only_mcp_calls(row: Mapping[str, object], mcp_ids: Container[object]) -> bool:
+    remaining: Final = _without_mcp_calls(row, mcp_ids)
+    return row.get("tool_call_id") in mcp_ids or (
+        remaining is not row and all(value is None for key, value in remaining.items() if key != "role")
+    )
+
+
+def _continues_assistant_row(previous: Mapping[str, object], row: Mapping[str, object]) -> bool:
+    return (
+        previous.get("role") == row.get("role") == "assistant"
+        and row.get("content") is None
+        and len(_row_tool_calls(row)) > 0
+    )
+
+
+def _joined_row(rows: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    if len(rows) == 1:
+        return rows[0]
+    return {**rows[0], "tool_calls": list(chain.from_iterable(map(_row_tool_calls, rows)))}
+
+
+def _rows_without_mcp_exchanges(
+    original: Sequence[Mapping[str, object]], rewritten: Sequence[Mapping[str, object]], mcp_ids: Container[object]
+) -> tuple[tuple[Mapping[str, object], ...], tuple[Mapping[str, object], ...]]:
+    """Both row lists as they read when the input holds no ``mcp_call``."""
+    kept: Final = tuple(
+        (_without_mcp_calls(before, mcp_ids), _without_mcp_calls(after, mcp_ids))
+        for before, after in zip(original, rewritten, strict=True)
+        if not _holds_only_mcp_calls(before, mcp_ids)
+    )
+    starts: Final = tuple(
+        index
+        for index, (before, _) in enumerate(kept)
+        if index == 0 or not _continues_assistant_row(kept[index - 1][0], before)
+    )
+    groups: Final = tuple(kept[start:end] for start, end in zip(starts, (*starts[1:], len(kept))))
+    return (
+        tuple(_joined_row(tuple(before for before, _ in group)) for group in groups),
+        tuple(_joined_row(tuple(after for _, after in group)) for group in groups),
+    )
+
+
+def _arguments_by_call_id(rows: Sequence[Mapping[str, object]]) -> Mapping[object, object]:
+    return MappingProxyType(
+        {
+            _tool_call_id(call): stream_item_field(stream_item_field(call, "function"), "arguments")
+            for call in chain.from_iterable(map(_row_tool_calls, rows))
+        }
+    )
+
+
+class _McpRewrites(NamedTuple):
+    sent_arguments: Mapping[object, object]
+    returned_arguments: Mapping[object, object]
+    returned_results: Mapping[object, Mapping[str, object]]
+
+
+def _mcp_result_text(row: Mapping[str, object]) -> str | None:
+    """A rewritten MCP result row as the text an ``mcp_call`` output holds, or ``None`` when it holds more than text."""
+    content: Final = row.get("content")
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    parts: Final = as_object_list(content)
+    if parts is None:
+        return None
+    texts: Final = tuple(text for part in parts if (text := _tool_output_part_text(part)) is not None)
+    return "".join(texts) if len(texts) == len(parts) else None
+
+
+def _with_mcp_rewrites(item: object, call_id: str | None, rewrites: _McpRewrites) -> object | None:
+    if call_id is None:
+        return item
+    fields: Final = _item_fields_adapter.validate_python(item)
+    sent_arguments: Final = rewrites.sent_arguments.get(call_id)
+    returned_arguments: Final = rewrites.returned_arguments.get(call_id)
+    arguments: Final = (
+        None if returned_arguments is None else _returned_arguments_text(returned_arguments, sent_arguments)
+    )
+    arguments_changed: Final = arguments is not None and arguments != sent_arguments
+    if arguments_changed and not isinstance(arguments, str):
+        return None
+    with_arguments: Final = {**fields, "arguments": arguments} if arguments_changed else fields
+    returned_result: Final = rewrites.returned_results.get(call_id)
+    if returned_result is None:
+        return item if with_arguments is fields else with_arguments
+    output: Final = _mcp_result_text(returned_result)
+    return None if output is None else {**with_arguments, "output": output}
+
+
+def _row_mcp_call_ids(rows: Sequence[Mapping[str, object]], mcp_ids: frozenset[str]) -> frozenset[str]:
+    return frozenset(
+        call_id
+        for call in chain.from_iterable(map(_row_tool_calls, rows))
+        if (call_id := _tool_call_id(call)) in mcp_ids
+    )
+
+
+def _patched_mcp_request_fields(
+    raw_input: object,
+    instructions: object,
+    original_messages: Sequence[object],
+    structured_messages: Sequence[object],
+    request_tools: object = None,
+) -> _RequestFields | None:
+    """Patch the input in place, writing a rewritten MCP call or result back to its own ``mcp_call``."""
+    raw_items: Final = as_object_list(raw_input) or ()
+    call_ids: Final = _mcp_call_ids(raw_items)
+    known_ids: Final = frozenset(call_id for call_id in call_ids if call_id is not None)
+    if not known_ids:
+        return _patched_request_fields(raw_input, instructions, original_messages, structured_messages, request_tools)
+    original: Final = _mapping_rows(original_messages)
+    rewritten: Final = _mapping_rows(structured_messages)
+    if original is None or rewritten is None or len(original) != len(rewritten):
+        return None
+    if _row_mcp_call_ids(rewritten, known_ids) != _row_mcp_call_ids(original, known_ids):
+        return None
+    other_original, other_rewritten = _rows_without_mcp_exchanges(original, rewritten, known_ids)
+    instructions_text: Final = instructions if isinstance(instructions, str) else None
+    patched: Final = (
+        _RequestFields(input=tuple(raw_items), instructions=instructions_text)
+        if other_original == other_rewritten and instructions_text == instructions
+        else _patched_request_fields(raw_input, instructions, other_original, other_rewritten, request_tools)
+    )
+    if patched is None:
+        return None
+    rewrites: Final = _McpRewrites(
+        sent_arguments=_arguments_by_call_id(original),
+        returned_arguments=_arguments_by_call_id(rewritten),
+        returned_results=MappingProxyType(
+            {
+                before.get("tool_call_id"): after
+                for before, after in zip(original, rewritten, strict=True)
+                if before.get("tool_call_id") in known_ids and before != after
+            }
+        ),
+    )
+    items: Final = tuple(
+        _with_mcp_rewrites(item, call_id, rewrites) for item, call_id in zip(patched.input, call_ids, strict=True)
+    )
+    return None if any(item is None for item in items) else patched._replace(input=items)
+
+
 def _patch_or_convert_request_fields(
     raw_input: object,
     instructions: object,
@@ -1286,7 +1582,7 @@ def _patch_or_convert_request_fields(
 ) -> _RequestFields | None:
     if not isinstance(structured_messages, list):
         return None
-    patched: Final = _patched_request_fields(
+    patched: Final = _patched_mcp_request_fields(
         raw_input, instructions, original_messages, structured_messages, request_tools
     )
     if patched is not None:
@@ -1420,9 +1716,15 @@ class OpenAIResponsesHandler(BaseTranslation):
         skip_system: Final = effective_skip_system_message_for_guardrail(guardrail_to_apply)
         skip_tool: Final = effective_skip_tool_message_for_guardrail(guardrail_to_apply)
         scan_only: Final = effective_scan_only_tool_results_for_guardrail(guardrail_to_apply)
-        structured_messages: Final = self.get_structured_messages(data)
+        mcp_call_ids: Final = () if isinstance(input_data, str) else _mcp_call_ids(input_data)
+        chat_input: Final = (
+            input_data
+            if isinstance(input_data, str)
+            else _with_mcp_exchanges_as_function_calls(input_data, mcp_call_ids)
+        )
+        structured_messages: Final = self.get_structured_messages({**data, "input": chat_input})
         all_messages: Final = structured_messages or []
-        texts_by_tool_row: Final = _texts_by_tool_row(all_messages, input_data)
+        texts_by_tool_row: Final = _texts_by_tool_row(all_messages, chat_input)
         scoped_indices: Final = tuple(
             index
             for index in scoped_structured_message_indices(
@@ -1458,12 +1760,17 @@ class OpenAIResponsesHandler(BaseTranslation):
         )
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
-            if effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply) and not isinstance(input_data, str)
+            if tool_calls_in_guardrail_scope(guardrail_to_apply) and not isinstance(input_data, str)
             else ()
         )
-        history_tool_calls: Final = [_scanned_tool_call(item, item_idx) for item_idx, item in history_tool_call_items]
+        history_tool_calls: Final = [
+            _scanned_tool_call(
+                item if mcp_call_ids[item_idx] is None else {**item, "id": mcp_call_ids[item_idx]}, item_idx
+            )
+            for item_idx, item in history_tool_call_items
+        ]
         if history_tool_calls:
-            extracted.inputs["tool_calls"] = history_tool_calls
+            extracted.inputs["tool_calls"] = copy.deepcopy(history_tool_calls)
         if not extracted.inputs.get("texts") and not extracted.inputs.get("tool_calls"):
             return data
         if scoped_structured_messages:
@@ -1504,6 +1811,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                 history_tool_calls,
                 guardrailed_inputs.get("tool_calls") if history_tool_calls else None,
                 guardrail_to_apply.guardrail_name,
+                strict=effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply),
             )
         verbose_proxy_logger.debug("OpenAI Responses API: Processed input messages: %s", data.get("input"))
         return data
@@ -1670,7 +1978,7 @@ class OpenAIResponsesHandler(BaseTranslation):
             texts_to_check.append(summary)
             task_mappings.append((msg_idx, None))
             return
-        if message.get("type") in TOOL_CALL_OUTPUT_ITEM_TYPES:
+        if holds_tool_result(message):
             for content_idx, text in tool_output_texts(message):
                 texts_to_check.append(text)
                 task_mappings.append((msg_idx, content_idx))
@@ -1948,6 +2256,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                 if response_model:
                     inputs["model"] = response_model
 
+                original_texts: Final = tuple(texts_to_check) if deliver_ended_stream_rewrites else ()
                 pre_guardrail_tool_calls: Final = _tool_call_shapes(tool_calls_to_check)
                 guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
                     inputs=inputs,
@@ -1976,7 +2285,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                         {
                             task_mappings[task_idx]: rewritten
                             for task_idx, rewritten in enumerate(guardrailed_texts)
-                            if task_idx < len(texts_to_check) and rewritten != texts_to_check[task_idx]
+                            if task_idx < len(original_texts) and rewritten != original_texts[task_idx]
                         }
                     )
                     self._sync_stream_events_with_output_rewrites(responses_so_far, response_obj, rewrites_by_position)

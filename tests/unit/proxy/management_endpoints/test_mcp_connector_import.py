@@ -1,12 +1,23 @@
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Final
+
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from pydantic import ValidationError
 
 from litellm.proxy.management_endpoints.mcp_connector_import import (
     ConnectorConversionError,
     ConvertedConnector,
+    MCPCatalogInstallRequest,
     MCPConnectorImportRequest,
+    MCPConnectorImportSkipped,
+    convert_catalog_entries,
     convert_connector_entries,
     sanitize_connector_name,
 )
+from litellm.proxy.mcp_server.mcp_catalog import _read_catalog
 from litellm.types.mcp import MCPAuth, MCPTransport
 
 
@@ -214,3 +225,110 @@ class TestConvertMcpServersList:
         assert len(results) == 2
         assert isinstance(results[0], ConvertedConnector)
         assert isinstance(results[1], ConnectorConversionError)
+
+
+class TestConvertCatalogEntries:
+    CATALOG: Final = _read_catalog(True)["servers"]
+
+    def _convert(
+        self,
+        *names: str,
+        server_by_url: Mapping[str | None, str] = MappingProxyType({}),
+        submitted_names: frozenset[str] = frozenset(),
+        **access: object,
+    ):
+        payload: Final = MCPCatalogInstallRequest.model_validate({"servers": names, **access})
+        return convert_catalog_entries(payload, self.CATALOG, server_by_url, submitted_names)
+
+    def test_a_preset_becomes_the_complete_server_request(self) -> None:
+        (result,) = self._convert("gmail", access_groups=["support"])
+        preset: Final = next(preset for preset in self.CATALOG if preset["name"] == "gmail")
+        assert isinstance(result, ConvertedConnector)
+        assert (result.request.server_name, result.request.alias) == ("gmail", "gmail")
+        assert (result.request.url, result.request.transport) == (preset["url"], MCPTransport.http)
+        assert (result.request.auth_type, result.request.oauth2_flow) == (MCPAuth.oauth2, "authorization_code")
+        assert result.request.credentials == {"scopes": preset["oauth_client"]["scopes"]}
+        assert result.request.mcp_info == {
+            "server_name": "gmail",
+            "display_name": "Gmail",
+            "description": preset["description"],
+            "logo_url": preset["icon_url"],
+        }
+        assert result.request.mcp_access_groups == ["support"]
+        assert result.request.allow_all_keys is False
+
+    def test_an_open_server_gets_no_credentials_and_no_oauth_flow(self) -> None:
+        (result,) = self._convert("deepwiki", allow_all_keys=True)
+        assert isinstance(result, ConvertedConnector)
+        assert (result.request.auth_type, result.request.oauth2_flow) == (MCPAuth.none, None)
+        assert result.request.credentials is None
+        assert result.request.allow_all_keys is True
+
+    @pytest.mark.parametrize("name", ["zoom", "docusign"])
+    def test_a_vendor_that_takes_the_client_only_in_the_header_is_set_up_that_way(self, name: str) -> None:
+        (result,) = self._convert(name)
+        assert isinstance(result, ConvertedConnector)
+        assert result.request.credentials == {"token_endpoint_auth_method": "client_secret_basic"}
+
+    def test_a_resource_indicator_is_stored_as_the_form_stores_it(self) -> None:
+        preset: Final = next(preset for preset in self.CATALOG if preset["name"] == "deepwiki")
+        payload: Final = MCPCatalogInstallRequest.model_validate({"servers": ("deepwiki",)})
+        (result,) = convert_catalog_entries(payload, ({**preset, "upstream_resource": "auto"},), {}, frozenset())
+        assert isinstance(result, ConvertedConnector)
+        assert result.request.credentials == {"upstream_resource": "auto"}
+
+    @pytest.mark.parametrize(
+        ("name", "reason"),
+        [("no_such_server", "Not in the MCP server catalog"), ("postgresql", "needs a URL"), ("aws", "on localhost")],
+    )
+    def test_names_that_cannot_be_added_without_the_form_are_errors(self, name: str, reason: str) -> None:
+        (result,) = self._convert(name)
+        assert isinstance(result, ConnectorConversionError)
+        assert result.name == name
+        assert reason in result.error
+
+    def test_a_name_held_by_a_submission_says_where_to_find_it(self) -> None:
+        result: Final = self._convert("sentry", "linear", submitted_names=frozenset({"sentry"}))
+        assert isinstance(result[0], ConnectorConversionError)
+        assert "Submitted MCPs" in result[0].error
+        assert "Approve or delete" in result[0].error
+        assert isinstance(result[1], ConvertedConnector)
+
+    def test_a_url_already_stored_under_another_name_is_skipped_and_names_that_server(self) -> None:
+        result: Final = self._convert("notion", "linear", server_by_url={"https://mcp.notion.com/mcp": "team_wiki"})
+        assert isinstance(result[0], MCPConnectorImportSkipped)
+        assert "'team_wiki' already uses https://mcp.notion.com/mcp" in result[0].reason
+        assert isinstance(result[1], ConvertedConnector)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"servers": []},
+            {"servers": ["notion"] * 201},
+            {"servers": ["notion"], "url": "https://elsewhere.example/mcp"},
+            {"servers": [{"name": "notion", "url": "https://elsewhere.example/mcp"}]},
+        ],
+    )
+    def test_a_request_can_only_name_servers(self, body: dict[str, object]) -> None:
+        with pytest.raises(ValidationError):
+            MCPCatalogInstallRequest.model_validate(body)
+
+    @settings(deadline=None, max_examples=100)
+    @given(
+        names=st.lists(
+            st.one_of(st.sampled_from(tuple(preset["name"] for preset in CATALOG)), st.text(max_size=20)),
+            min_size=1,
+            max_size=30,
+        )
+    )
+    def test_any_request_gives_one_outcome_per_name_and_only_catalog_urls(self, names: list[str]) -> None:
+        outcomes: Final = self._convert(*names)
+        assert [outcome.name for outcome in outcomes] == names
+        urls: Final = {preset.get("url") for preset in self.CATALOG}
+        assert {o.request.url for o in outcomes if isinstance(o, ConvertedConnector)} <= urls
+
+
+def test_install_request_keeps_each_named_access_group_once() -> None:
+    request = MCPCatalogInstallRequest(servers=("linear",), access_groups=(" eng", "eng ", "", "  ", "ops"))
+
+    assert request.access_groups == ("eng", "ops")

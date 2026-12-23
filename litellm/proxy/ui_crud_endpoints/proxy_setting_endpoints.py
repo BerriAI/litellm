@@ -512,6 +512,7 @@ class UISettingsResponse(SettingsResponse):
 
     source: dict[str, FieldSource]
     enable_change_requests: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
+    enable_roles: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
     supports_similarity_threshold: bool = Field(
         default=False, description="Whether the active response cache supports similarity thresholds"
     )
@@ -2231,6 +2232,7 @@ async def get_ui_settings(
     Without a configured database, answers from config.yaml and the defaults.
     """
     from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+    from litellm.proxy.management.roles.feature_flag import roles_enabled
     from litellm.proxy.proxy_server import database_url_configured, prisma_client, proxy_config
 
     if prisma_client is None and database_url_configured:
@@ -2287,6 +2289,7 @@ async def get_ui_settings(
         field_schema=resolved_settings.field_schema,
         source=source,
         enable_change_requests=change_requests_enabled(),
+        enable_roles=roles_enabled(),
         supports_similarity_threshold=response_cache is not None and response_cache.is_semantic_cache(),
         ui_theme_image_uploads_available=(
             values.get(UI_THEME_IMAGE_UPLOADS_SETTING) is True and theme_assets is not None

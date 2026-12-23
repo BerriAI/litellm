@@ -25,7 +25,7 @@
       "url": "https://api.githubcopilot.com/mcp/",
       "env_vars": [],
       "auth_type": "oauth2",
-      "oauth_client": {"vendor": "github", "setup_url": "https://github.com/settings/applications/new", "scopes": ["repo", "read:org", "read:user"]}
+      "oauth_client": {"vendor": "github", "vendor_name": "GitHub", "setup_url": "https://github.com/settings/applications/new", "scopes": ["repo", "read:org", "read:user"]}
     },
     {
       "name": "gitlab",
@@ -118,6 +118,18 @@
       ]
     },
     {
+      "name": "sentry",
+      "preview": true,
+      "title": "Sentry",
+      "description": "Error monitoring, issue tracking, and debugging for AI assistants",
+      "icon_url": "/ui/assets/logos/sentry.svg",
+      "category": "Developer Tools",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.getsentry%2Fsentry-mcp",
+      "transport": "http",
+      "url": "https://mcp.sentry.dev/mcp",
+      "auth_type": "oauth2"
+    },
+    {
       "name": "slack",
       "title": "Slack",
       "description": "Channel management, messaging, and Slack workspace integration",
@@ -131,6 +143,19 @@
         {"name": "SLACK_BOT_TOKEN", "description": "Slack Bot User OAuth Token", "secret": true},
         {"name": "SLACK_TEAM_ID", "description": "Slack Team/Workspace ID", "secret": false}
       ]
+    },
+    {
+      "name": "slack",
+      "preview": true,
+      "title": "Slack",
+      "description": "Connect an internal or Marketplace Slack app to your workspace",
+      "icon_url": "/ui/assets/logos/slack.svg",
+      "category": "Communication",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://mcp.slack.com/mcp",
+      "auth_type": "oauth2",
+      "oauth_client": {"vendor": "slack", "vendor_name": "Slack", "callback_pattern": "^https:", "setup_url": "https://docs.slack.dev/ai/slack-mcp-server/", "scopes": ["search:read.public", "search:read.private", "search:read.im", "search:read.mpim", "search:read.files", "search:read.users", "channels:history", "groups:history", "im:history", "mpim:history", "users:read", "users:read.email", "chat:write", "canvases:read", "canvases:write"]}
     },
     {
       "name": "discord",
@@ -352,7 +377,7 @@
       "url": "https://drivemcp.googleapis.com/mcp/v1",
       "env_vars": [],
       "auth_type": "oauth2",
-      "oauth_client": {"vendor": "google", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/drive.readonly", "https://www.googleapis.com/auth/drive.file"]}
+      "oauth_client": {"vendor": "google", "vendor_name": "Google", "callback_pattern": "^(https:|http://(localhost|127\\.0\\.0\\.1)[:/])", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/drive.readonly", "https://www.googleapis.com/auth/drive.file"]}
     },
     {
       "name": "google_calendar",
@@ -368,6 +393,20 @@
         {"name": "GOOGLE_CLIENT_ID", "description": "Google OAuth Client ID", "secret": false},
         {"name": "GOOGLE_CLIENT_SECRET", "description": "Google OAuth Client Secret", "secret": true}
       ]
+    },
+    {
+      "name": "google_calendar",
+      "preview": true,
+      "title": "Google Calendar",
+      "description": "Manage events and calendars in Google Calendar",
+      "icon_url": "/ui/assets/logos/mcp/google_calendar.svg",
+      "category": "Google Workspace",
+      "registry_url": null,
+      "transport": "http",
+      "env_vars": [],
+      "url": "https://calendarmcp.googleapis.com/mcp/v1",
+      "auth_type": "oauth2",
+      "oauth_client": {"vendor": "google", "vendor_name": "Google", "callback_pattern": "^(https:|http://(localhost|127\\.0\\.0\\.1)[:/])", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/calendar.calendarlist.readonly", "https://www.googleapis.com/auth/calendar.events", "https://www.googleapis.com/auth/calendar.events.freebusy"]}
     },
     {
       "name": "microsoft_365",
@@ -486,6 +525,19 @@
       ]
     },
     {
+      "name": "tavily",
+      "preview": true,
+      "title": "Tavily",
+      "description": "AI-optimized search engine for research and retrieval",
+      "icon_url": "/ui/assets/logos/tavily.png",
+      "category": "Search",
+      "registry_url": null,
+      "transport": "http",
+      "env_vars": [],
+      "url": "https://mcp.tavily.com/mcp",
+      "auth_type": "oauth2"
+    },
+    {
       "name": "puppeteer",
       "title": "Puppeteer",
       "description": "Browser automation, web scraping, and screenshot capture",
@@ -539,6 +591,20 @@
         {"name": "AWS_SECRET_ACCESS_KEY", "description": "AWS Secret Access Key", "secret": true},
         {"name": "AWS_REGION", "description": "AWS Region (e.g., us-east-1)", "secret": false}
       ]
+    },
+    {
+      "name": "aws",
+      "preview": true,
+      "title": "AWS",
+      "description": "Work with AWS resources. AWS allows sign-in only from a gateway on localhost, so use AWS SigV4 anywhere else.",
+      "icon_url": "/ui/assets/logos/aws.svg",
+      "category": "Cloud",
+      "registry_url": null,
+      "transport": "http",
+      "url": "https://aws-mcp.us-east-1.api.aws/mcp?oauth=initialize",
+      "upstream_resource": "auto",
+      "auth_type": "oauth2",
+      "localhost_only": true
     },
     {
       "name": "cloudflare",
@@ -659,6 +725,79 @@
       ]
     },
     {
+      "name": "supabase",
+      "preview": true,
+      "title": "Supabase",
+      "description": "Manage Supabase projects, databases, and storage",
+      "icon_url": "/ui/assets/logos/mcp/supabase.svg",
+      "category": "Databases",
+      "registry_url": null,
+      "transport": "http",
+      "env_vars": [],
+      "url": "https://mcp.supabase.com/mcp",
+      "auth_type": "oauth2"
+    },
+    {
+      "name": "microsoft_learn",
+      "preview": true,
+      "title": "Microsoft Learn",
+      "description": "Search Microsoft documentation and read code samples.",
+      "icon_url": "/ui/assets/logos/mcp/microsoft_learn.svg",
+      "category": "Developer Tools",
+      "transport": "http",
+      "url": "https://learn.microsoft.com/api/mcp",
+      "auth_type": "none",
+      "env_vars": []
+    },
+    {
+      "name": "aws_knowledge",
+      "preview": true,
+      "title": "AWS Knowledge",
+      "description": "Search AWS documentation and check regional availability.",
+      "icon_url": "/ui/assets/logos/aws.svg",
+      "category": "Developer Tools",
+      "transport": "http",
+      "url": "https://knowledge-mcp.global.api.aws",
+      "auth_type": "none",
+      "env_vars": []
+    },
+    {
+      "name": "hugging_face",
+      "preview": true,
+      "title": "Hugging Face Hub",
+      "description": "Inspect public model and dataset repositories.",
+      "icon_url": "/ui/assets/logos/huggingface.svg",
+      "category": "Developer Tools",
+      "transport": "http",
+      "url": "https://huggingface.co/mcp",
+      "auth_type": "none",
+      "env_vars": []
+    },
+    {
+      "name": "deepwiki",
+      "preview": true,
+      "title": "DeepWiki",
+      "description": "Read documentation for public GitHub repositories.",
+      "icon_url": "/ui/assets/logos/mcp/deepwiki.svg",
+      "category": "Developer Tools",
+      "transport": "http",
+      "url": "https://mcp.deepwiki.com/mcp",
+      "auth_type": "none",
+      "env_vars": []
+    },
+    {
+      "name": "context7",
+      "preview": true,
+      "title": "Context7",
+      "description": "Look up library documentation and examples.",
+      "icon_url": "/ui/assets/logos/mcp/context7.svg",
+      "category": "Developer Tools",
+      "transport": "http",
+      "url": "https://mcp.context7.com/mcp",
+      "auth_type": "none",
+      "env_vars": []
+    },
+    {
       "name": "gmail",
       "preview": true,
       "title": "Gmail",
@@ -669,7 +808,7 @@
       "url": "https://gmailmcp.googleapis.com/mcp/v1",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "google", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.compose", "https://www.googleapis.com/auth/gmail.modify"]}
+      "oauth_client": {"vendor": "google", "vendor_name": "Google", "callback_pattern": "^(https:|http://(localhost|127\\.0\\.0\\.1)[:/])", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.compose", "https://www.googleapis.com/auth/gmail.modify"]}
     },
     {
       "name": "google_docs",
@@ -682,7 +821,7 @@
       "url": "https://docsmcp.googleapis.com/mcp/v1",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "google", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/documents", "https://www.googleapis.com/auth/drive.file"]}
+      "oauth_client": {"vendor": "google", "vendor_name": "Google", "callback_pattern": "^(https:|http://(localhost|127\\.0\\.0\\.1)[:/])", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/documents", "https://www.googleapis.com/auth/drive.file"]}
     },
     {
       "name": "google_sheets",
@@ -695,7 +834,7 @@
       "url": "https://sheetsmcp.googleapis.com/mcp/v1",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "google", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive.file"]}
+      "oauth_client": {"vendor": "google", "vendor_name": "Google", "callback_pattern": "^(https:|http://(localhost|127\\.0\\.0\\.1)[:/])", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive.file"]}
     },
     {
       "name": "google_slides",
@@ -708,7 +847,7 @@
       "url": "https://slidesmcp.googleapis.com/mcp/v1",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "google", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/presentations", "https://www.googleapis.com/auth/drive.file"]}
+      "oauth_client": {"vendor": "google", "vendor_name": "Google", "callback_pattern": "^(https:|http://(localhost|127\\.0\\.0\\.1)[:/])", "setup_url": "https://developers.google.com/workspace/guides/configure-mcp-servers", "scopes": ["https://www.googleapis.com/auth/presentations", "https://www.googleapis.com/auth/drive.file"]}
     },
     {
       "name": "bigquery",
@@ -721,7 +860,7 @@
       "url": "https://bigquery.googleapis.com/mcp",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "google", "setup_url": "https://docs.cloud.google.com/bigquery/docs/use-bigquery-mcp", "scopes": ["https://www.googleapis.com/auth/bigquery"]}
+      "oauth_client": {"vendor": "google", "vendor_name": "Google", "callback_pattern": "^(https:|http://(localhost|127\\.0\\.0\\.1)[:/])", "setup_url": "https://docs.cloud.google.com/bigquery/docs/use-bigquery-mcp", "scopes": ["https://www.googleapis.com/auth/bigquery"]}
     },
     {
       "name": "azure_devops",
@@ -734,7 +873,7 @@
       "url": "https://mcp.dev.azure.com/",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "microsoft", "setup_url": "https://learn.microsoft.com/en-us/azure/devops/mcp-server/remote-mcp-server", "scopes": ["https://mcp.dev.azure.com/.default", "offline_access"]}
+      "oauth_client": {"vendor": "microsoft", "vendor_name": "Microsoft", "callback_pattern": "^(https:|http://localhost[:/])", "setup_url": "https://learn.microsoft.com/en-us/azure/devops/mcp-server/remote-mcp-server", "scopes": ["https://mcp.dev.azure.com/.default", "offline_access"]}
     },
     {
       "name": "hubspot",
@@ -747,7 +886,7 @@
       "url": "https://mcp.hubspot.com",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "hubspot", "setup_url": "https://developers.hubspot.com/docs/apps/developer-platform/build-apps/integrate-with-the-remote-hubspot-mcp-server", "scopes": []}
+      "oauth_client": {"vendor": "hubspot", "vendor_name": "HubSpot", "setup_url": "https://developers.hubspot.com/docs/apps/developer-platform/build-apps/integrate-with-the-remote-hubspot-mcp-server", "scopes": []}
     },
     {
       "name": "asana",
@@ -760,7 +899,7 @@
       "url": "https://mcp.asana.com/v2/mcp",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "asana", "setup_url": "https://developers.asana.com/docs/integrating-with-asanas-mcp-server", "scopes": []}
+      "oauth_client": {"vendor": "asana", "vendor_name": "Asana", "setup_url": "https://developers.asana.com/docs/integrating-with-asanas-mcp-server", "scopes": []}
     },
     {
       "name": "box",
@@ -773,7 +912,7 @@
       "url": "https://mcp.box.com",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "box", "setup_url": "https://developer.box.com/guides/box-mcp/remote/", "scopes": []}
+      "oauth_client": {"vendor": "box", "vendor_name": "Box", "setup_url": "https://developer.box.com/guides/box-mcp/remote/", "scopes": []}
     },
     {
       "name": "zoom",
@@ -786,7 +925,7 @@
       "url": "https://mcp.zoom.us/mcp/zoom/streamable",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "zoom", "setup_url": "https://developers.zoom.us/docs/mcp/", "scopes": [], "token_endpoint_auth_method": "client_secret_basic"}
+      "oauth_client": {"vendor": "zoom", "vendor_name": "Zoom", "setup_url": "https://developers.zoom.us/docs/mcp/", "scopes": [], "token_endpoint_auth_method": "client_secret_basic"}
     },
     {
       "name": "docusign",
@@ -799,7 +938,7 @@
       "url": "https://mcp.docusign.com/mcp",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "docusign", "setup_url": "https://developers.docusign.com/platform/mcp-server/", "scopes": [], "token_endpoint_auth_method": "client_secret_basic"}
+      "oauth_client": {"vendor": "docusign", "vendor_name": "Docusign", "setup_url": "https://developers.docusign.com/platform/mcp-server/", "scopes": [], "token_endpoint_auth_method": "client_secret_basic"}
     },
     {
       "name": "datadog",
@@ -896,7 +1035,7 @@
       "url": "https://api.salesforce.com/platform/mcp/v1/platform/sobject-all",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "salesforce", "setup_url": "https://github.com/forcedotcom/mcp-hosted/wiki/Configuring-an-External-Client-App", "scopes": ["mcp_api", "refresh_token"]}
+      "oauth_client": {"vendor": "salesforce", "vendor_name": "Salesforce", "setup_url": "https://github.com/forcedotcom/mcp-hosted/wiki/Configuring-an-External-Client-App", "scopes": ["mcp_api", "refresh_token"]}
     },
     {
       "name": "dropbox",
@@ -909,7 +1048,7 @@
       "url": "https://mcp.dropbox.com/mcp",
       "auth_type": "oauth2",
       "env_vars": [],
-      "oauth_client": {"vendor": "dropbox", "setup_url": "https://help.dropbox.com/integrations/connect-dropbox-mcp-server", "scopes": ["account_info.read", "files.metadata.read", "files.content.read", "files.content.write", "sharing.read", "sharing.write", "file_requests.read", "file_requests.write"]}
+      "oauth_client": {"vendor": "dropbox", "vendor_name": "Dropbox", "setup_url": "https://help.dropbox.com/integrations/connect-dropbox-mcp-server", "scopes": ["account_info.read", "files.metadata.read", "files.content.read", "files.content.write", "sharing.read", "sharing.write", "file_requests.read", "file_requests.write"]}
     },
     {
       "name": "postman",

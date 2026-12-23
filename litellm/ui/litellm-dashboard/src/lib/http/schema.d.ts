@@ -38026,7 +38026,7 @@ export interface components {
              * @default []
              */
             models: unknown[] | null;
-            object_permission?: components["schemas"]["LiteLLM_ObjectPermissionBase"] | null;
+            object_permission?: components["schemas"]["NewKeyPermission"] | null;
             /** Organization Id */
             organization_id?: string | null;
             /**
@@ -44602,7 +44602,7 @@ export interface components {
              * Mode
              * @default chat
              */
-            mode: string | ("chat" | "embedding" | "completion" | "image_generation" | "audio_transcription" | "rerank" | "moderations") | null;
+            mode: string | ("chat" | "embedding" | "completion" | "image_generation" | "audio_transcription" | "rerank" | "moderations" | "ocr") | null;
             /** Model Group */
             model_group: string;
             /** Otpm */
@@ -45032,6 +45032,48 @@ export interface components {
             tpm_limit?: number | null;
             /** User Id */
             user_id: string;
+        };
+        /** NewKeyPermission */
+        NewKeyPermission: {
+            /** Agent Access Groups */
+            agent_access_groups?: string[] | null;
+            /** Agents */
+            agents?: string[] | null;
+            /** Apps */
+            apps?: string[] | null;
+            /** Blocked Tools */
+            blocked_tools?: string[] | null;
+            /** Mcp Access Groups */
+            mcp_access_groups?: string[] | null;
+            /**
+             * Mcp Auth Profiles
+             * @description Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.
+             */
+            mcp_auth_profiles?: {
+                [key: string]: string;
+            } | null;
+            /** Mcp Servers */
+            mcp_servers?: string[] | null;
+            /** Mcp Tool Permissions */
+            mcp_tool_permissions?: {
+                [key: string]: string[];
+            } | null;
+            /** Mcp Tool Search Embedding Model */
+            mcp_tool_search_embedding_model?: string | null;
+            /** Mcp Tool Search Enabled */
+            mcp_tool_search_enabled?: boolean | null;
+            /** Mcp Tool Search Ranking */
+            mcp_tool_search_ranking?: ("keyword" | "embedding") | null;
+            /** Mcp Toolsets */
+            mcp_toolsets?: string[] | null;
+            /** Models */
+            models?: string[] | null;
+            /** Search Tools */
+            search_tools?: string[] | null;
+            /** Skills */
+            skills?: string[] | null;
+            /** Vector Stores */
+            vector_stores?: string[] | null;
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
@@ -86416,7 +86458,7 @@ export interface operations {
                 request_id?: string | null;
                 /** @description Time from which to start viewing key spend */
                 start_date?: string | null;
-                /** @description Time till which to view key spend */
+                /** @description Last UTC day, in YYYY-MM-DD, to view key spend for. The whole day is included */
                 end_date?: string | null;
                 /** @description When start_date and end_date are provided, summarize=true returns aggregated data by date (legacy behavior), summarize=false returns filtered individual logs */
                 summarize?: boolean;
@@ -86524,6 +86566,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */
@@ -86646,6 +86690,8 @@ export interface operations {
                 model_group?: string | null;
                 /** @description Filter logs by exact key alias match */
                 key_alias?: string | null;
+                /** @description Filter logs by the project the request's key belongs to now, or belonged to when it was deleted */
+                project_id?: string | null;
                 /** @description Filter logs by end user */
                 end_user?: string | null;
                 /** @description Filter logs by error code (e.g., '404', '500') */

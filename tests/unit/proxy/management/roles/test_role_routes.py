@@ -93,13 +93,20 @@ def _rule(answer: object = "main's answer", failure: Exception | None = None) ->
     return answer
 
 
-def test_the_two_guardrail_test_endpoints_are_the_marked_ones() -> None:
+def test_only_the_guardrail_test_and_read_endpoints_are_marked() -> None:
     marked: Final = {
         name: sorted(permission.value for permission in endpoint.litellm_opened_by.permissions)
         for name, endpoint in vars(guardrail_endpoints).items()
         if hasattr(endpoint, "litellm_opened_by")
     }
-    assert marked == {"apply_guardrail": ["guardrail.test"], "test_custom_code_guardrail": ["guardrail.test"]}
+    assert marked == {
+        "apply_guardrail": ["guardrail.test"],
+        "test_custom_code_guardrail": ["guardrail.test"],
+        "get_guardrail_info": ["guardrail.read"],
+        "get_guardrail_submission": ["guardrail.read"],
+        "list_guardrail_submissions": ["guardrail.read"],
+        "list_guardrails_v2": ["guardrail.read"],
+    }
 
 
 @pytest.mark.parametrize("wrapper", [management_endpoint_wrapper, catalog_operation(lambda: None)])
