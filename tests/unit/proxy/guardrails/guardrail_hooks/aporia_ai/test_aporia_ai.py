@@ -195,6 +195,29 @@ def test_guardrail_still_starts_on_blank_legacy_env_names_while_a_documented_one
 @pytest.mark.parametrize(
     ("env", "missing_name"),
     [
+        pytest.param({"APORIO_API_BASE": ""}, "APORIO_API_KEY", id="only-blank-legacy-base"),
+        pytest.param(
+            {"APORIO_API_KEY": "", "APORIA_API_BASE": _API_BASE},
+            "APORIO_API_BASE",
+            id="blank-legacy-key-documented-base",
+        ),
+    ],
+)
+def test_guardrail_reads_the_legacy_env_names_when_only_one_is_set_blank_and_a_documented_one_is_missing(
+    env: dict[str, str], missing_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in _ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(KeyError, match=missing_name):
+        AporiaGuardrail(guardrail_name="aporia-guard", event_hook="during_call", default_on=True)
+
+
+@pytest.mark.parametrize(
+    ("env", "missing_name"),
+    [
         pytest.param({"APORIA_API_KEY": "", "APORIA_API_BASE": ""}, "APORIA_API_KEY", id="both-empty"),
         pytest.param({"APORIA_API_KEY": "documented-key", "APORIA_API_BASE": ""}, "APORIA_API_BASE", id="base-empty"),
     ],
