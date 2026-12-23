@@ -514,8 +514,9 @@ impl<H: RouterHost> Call<'_, H> {
     /// fallback targets. A level that fails raises its own error, whatever its fallbacks raised,
     /// except an order chain's failure, which raises what the chain's last hop raised
     /// ([`RouterEvent::OrderChainFailed`]) unless the level's error is a context window or content
-    /// policy one, or a refusal with its own status that the host raised while picking, when no
-    /// tier reached a deployment and the last one had none to try.
+    /// policy one, or the last tier had none to try and the error is a deployment's own answer
+    /// while no deployment of that tier is cooling down, or a refusal with its own status that the
+    /// host raised while picking when no tier reached a deployment.
     /// A stream that fails before content re-enters here (`fallback_stream`), so the group's
     /// retry loop does not run again.
     async fn fall_back(
@@ -523,7 +524,8 @@ impl<H: RouterHost> Call<'_, H> {
         mut level: Level<'_>,
         failed: Failed,
     ) -> Result<RouterResponse<H::Response>, Error> {
-        level.chain.reached_a_deployment |= failed.reached_a_deployment();
+        let failed_on_a_deployment = failed.reached_a_deployment();
+        level.chain.reached_a_deployment |= failed_on_a_deployment;
         let Failed {
             error,
             deployment_id: failed_id,
@@ -619,6 +621,10 @@ impl<H: RouterHost> Call<'_, H> {
             });
             return Err(error);
         };
+        let last_tier = match targets.last() {
+            Some(Next::Order(group, order)) => Some((group.clone(), *order)),
+            _ => None,
+        };
         let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
             Ok(response) => return Ok(response),
             Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
@@ -647,13 +653,18 @@ impl<H: RouterHost> Call<'_, H> {
         // The order path's `raise`, outside the `try` that re-raises the original error: a context
         // window or content policy error stays the one the caller sees, and so does a refusal with
         // its own status that the host raised while picking (a routing filter's, with its headers)
-        // when no tier of the chain reached a deployment and the last one had none to try.
+        // when no tier of the chain reached a deployment and the last one had none to try. A
+        // deployment's own answer stays too when the last tier had none to try and none of its
+        // deployments is cooling down, since no wait makes that tier serve the request.
         let refused_before_any_attempt = raised_while_picking
             && !level.chain.reached_a_deployment
             && matches!(&error, Error::Attempt { failure, .. } if failure.status.is_some());
         let last_tier_was_empty =
             matches!(last_hop_error, Some(Error::NoHealthyDeployments { .. }));
-        let keeps_original = (refused_before_any_attempt && last_tier_was_empty)
+        let keeps_original = (last_tier_was_empty
+            && (refused_before_any_attempt
+                || (failed_on_a_deployment
+                    && !self.is_cooling_down(&level, last_tier.as_ref()).await)))
             || retried_failure(&error).is_some_and(|failure| {
                 failure.is_a("ContextWindowExceededError")
                     || failure.is_a("ContentPolicyViolationError")
@@ -664,6 +675,29 @@ impl<H: RouterHost> Call<'_, H> {
             last_hop: raised.is_some(),
         });
         Err(raised.unwrap_or(error))
+    }
+
+    /// Whether a deployment of the order tier is cooling down, so a later try of the same request
+    /// can find it.
+    async fn is_cooling_down(&self, level: &Level<'_>, tier: Option<&(String, i64)>) -> bool {
+        let Some((group, order)) = tier else {
+            return false;
+        };
+        let listing_team = level.request.listing_team_id.as_deref();
+        let members: Vec<_> = group_members(level.snapshot, group, listing_team)
+            .into_iter()
+            .filter(|d| d.listed_for_team(listing_team))
+            .collect();
+        let skip_batch_only = skips_batch_only(level.request, &members);
+        let ids: Vec<String> = members
+            .iter()
+            .filter(|d| d.order() == Some(*order))
+            .map(|d| d.id.clone())
+            .collect();
+        self.health()
+            .cooling(&ids, !skip_batch_only)
+            .await
+            .is_ok_and(|cooling| !cooling.is_empty())
     }
 
     /// `run_async_fallback` over one chain: the depth is checked once on entry, then every

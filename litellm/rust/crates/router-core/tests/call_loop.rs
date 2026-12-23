@@ -62,6 +62,8 @@ struct ScriptedHost {
     /// Every callback filter run raises this, as a filter refusing the group does.
     callback_filter_refusal: Option<AttemptError>,
     text_only_ids: &'static [&'static str],
+    /// The deployments the tag stage drops, as ones without the request's tags.
+    untagged_ids: &'static [&'static str],
 }
 
 impl ScriptedHost {
@@ -301,7 +303,10 @@ impl RouterHost for ScriptedHost {
         }
         match self.pick_failures.lock().pop_front() {
             Some(failure) => Err(failure.into()),
-            None => Ok(candidates),
+            None => Ok(candidates
+                .into_iter()
+                .filter(|deployment| !self.untagged_ids.contains(&deployment.id.as_str()))
+                .collect()),
         }
     }
 
@@ -2091,6 +2096,36 @@ async fn an_order_chain_ending_on_an_empty_tier_raises_by_whether_a_deployment_w
     assert!(host.events.lock().contains(&RouterEvent::OrderChainFailed {
         level: 0,
         last_hop: !keeps_original
+    }));
+}
+
+/// A routing filter leaves order 2 of `primary` nothing to try, and none of it is cooling down.
+#[tokio::test]
+async fn an_order_chain_ending_on_a_filtered_out_tier_raises_the_deployment_failure() {
+    let host = Arc::new(ScriptedHost {
+        untagged_ids: &["p2"],
+        ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
+    });
+    let router = router(tiers(true), json!({"num_retries": 0}), host.clone());
+
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                filter_tags: true,
+                ..request()
+            },
+        )
+        .await;
+
+    assert!(
+        matches!(&refused, Err(Error::Attempt { failure: failed, .. }) if failed.status == Some(401)),
+        "{refused:?}"
+    );
+    assert_eq!(host.selected(), ["p1"]);
+    assert!(host.events.lock().contains(&RouterEvent::OrderChainFailed {
+        level: 0,
+        last_hop: false
     }));
 }
 
@@ -5349,8 +5384,15 @@ async fn a_failed_level_lists_its_order_levels_for_the_metadata_team(
         ..request()
     };
     let raised = router.call(Op::from("acompletion"), request).await;
+    assert!(
+        matches!(&raised, Err(Error::Attempt { failure, .. }) if failure.status == Some(500)),
+        "{raised:?}"
+    );
     assert_eq!(
-        matches!(raised, Err(Error::NoHealthyDeployments { .. })),
+        host.events.lock().contains(&RouterEvent::OrderChainFailed {
+            level: 0,
+            last_hop: false
+        }),
         walks_the_order_chain
     );
     assert_eq!(host.selected(), ["p1"]);

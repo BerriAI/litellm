@@ -466,7 +466,7 @@ async def test_router_order_fallback_does_not_reselect_order_1_when_order_2_is_f
     )
     litellm.callbacks.append(drop_order_2)
     try:
-        with pytest.raises(RouterRateLimitError, match="No deployments available") as exc_info:
+        with pytest.raises(litellm.RateLimitError) as exc_info:
             await router.acompletion(
                 model="test-model",
                 messages=[{"role": "user", "content": "hi"}],
@@ -474,6 +474,49 @@ async def test_router_order_fallback_does_not_reselect_order_1_when_order_2_is_f
         assert "success from order 2" not in str(exc_info.value)
     finally:
         litellm.callbacks.remove(drop_order_2)
+
+
+@pytest.mark.asyncio
+async def test_router_order_fallback_keeps_the_provider_error_when_the_next_order_has_no_matching_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(401, json={"error": {"message": "bad credential", "type": "invalid_request_error"}})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "gpt-4o", "api_key": "key", "order": 1, "tags": ["provider:first"]},
+                "model_info": {"id": "first"},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "gpt-4o",
+                    "api_key": "key",
+                    "mock_response": "never reached",
+                    "order": 2,
+                    "tags": ["provider:second"],
+                },
+                "model_info": {"id": "second"},
+            },
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+
+    with pytest.raises(litellm.AuthenticationError) as exc_info:
+        await router.acompletion(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"tags": ["&provider:first"]},
+        )
+
+    assert exc_info.value.status_code == 401
+    assert provider_route.call_count == 1
 
 
 def _capacity_refusal() -> Exception:
@@ -510,8 +553,8 @@ def _capacity_refusal() -> Exception:
                 ("second", "provider:first", "litellm.InternalServerError"),
                 ("third", "provider:third", "never reached"),
             ],
-            (RouterRateLimitError, 429, None, None),
-            id="a refusal gives way once a later order called a deployment that failed",
+            (litellm.InternalServerError, 500, None, None),
+            id="a refusal gives way to the failure of a deployment a later order called",
         ),
         pytest.param(
             _capacity_refusal,
