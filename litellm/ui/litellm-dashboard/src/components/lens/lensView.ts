@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { parseAsStringLiteral, useQueryStates } from "nuqs";
 import { z } from "zod";
 import { storageKey, useStoredValue } from "@/lib/storage";
@@ -23,10 +24,14 @@ export const useLensView = (): readonly [LensView, (next: LensView) => void] => 
   const [workspace] = useQueryStates(workspaceParsers);
   const [insights] = useQueryStates(insightsParsers);
   const [remembered, remember] = useStoredValue(rememberedView);
-  const fromInsightsLink = isPresent(insights) ? "insights" : remembered;
-  const view = section ?? (isPresent(workspace) ? "traces" : fromInsightsLink);
+  const [opened, setOpened] = useState<LensView | null>(null);
+  const fromInsightsLink = isPresent(insights) ? "insights" : null;
+  const linked = section ?? (isPresent(workspace) ? "traces" : fromInsightsLink);
+  if (linked && linked !== opened) setOpened(linked);
+  const view = linked ?? opened ?? remembered;
   const select = (next: LensView) => {
     remember(next);
+    setOpened(next);
     void setParams(
       next === "traces"
         ? { ...cleared(insightsParsers), section: next }

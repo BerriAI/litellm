@@ -1,6 +1,8 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useQueryState } from "nuqs";
+import { NuqsTestingAdapter } from "nuqs/adapters/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 import { AuthProvider } from "@/contexts/AuthContext";
@@ -160,6 +162,23 @@ describe("switching between Spend Insights and old mode", () => {
     expect(insightsHeading()).toBeVisible();
   });
 
+  it("stays in old mode when a trace opened from a shared link is closed", async () => {
+    const { url } = renderLens("?trace=trace-1");
+    const frame = await oldLens();
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: (frame as HTMLIFrameElement).contentWindow,
+          origin: window.location.origin,
+          data: { channel: "litellm-lens:v1", type: "location", search: "" },
+        }),
+      );
+    });
+    await waitFor(() => expect(url()).toBe(""));
+    expect(screen.getByTitle("Lens")).toBeVisible();
+    expect(insightsHeading()).not.toBeInTheDocument();
+  });
+
   it("marks Spend Insights as beta even when new badges are turned off", async () => {
     window.localStorage.setItem("disableShowNewBadge", "true");
     await open();
@@ -273,6 +292,41 @@ describe("real spend", () => {
 describe("Spend Insights filters on demo data", () => {
   beforeEach(() => {
     insights.mockImplementation(NOT_FOUND);
+  });
+
+  it("opens in a browser that has no Map.groupBy", async () => {
+    vi.spyOn(Map, "groupBy").mockImplementation(() => {
+      throw new TypeError("Map.groupBy is not a function");
+    });
+    await open();
+    expect(insightsHeading()).toBeVisible();
+    expect(kpi("Merged PRs")).toHaveTextContent(/PRs\d+/);
+  });
+
+  it("keeps the demo page in place while the spend check runs again after a tab switch", async () => {
+    const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    window.history.replaceState(null, "", "/ui/lens/");
+    render(
+      <NuqsTestingAdapter>
+        <QueryClientProvider client={queries}>
+          <AuthProvider>
+            <LensPage />
+          </AuthProvider>
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+    await screen.findByRole("button", { name: "Share" });
+    const answers: ((reply: Response) => void)[] = [];
+    insights.mockImplementation(() => new Promise<Response>((resolve) => answers.push(resolve)) as never);
+    act(() => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    });
+    await waitFor(() => expect(answers).toHaveLength(1));
+    expect(insightsHeading()).toBeVisible();
+    await act(async () => answers[0](NOT_FOUND()));
+    expect(insightsHeading()).toBeVisible();
+    focusManager.setFocused(undefined);
   });
 
   it("restores a filtered view from its link and says which measures cannot be split", async () => {
