@@ -6177,6 +6177,44 @@ async def test_post_call_batch_create_sends_the_cancel_once_more_when_the_provid
     assert (cancel_route.call_count, len(pauses), client_error.message) == (2, 1, expected_message)
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_cancels_a_batch_on_the_creating_teams_own_deployment():
+    cancel_route: Final = _provider_batch_cancel_route(200, api_base=_OTHER_API_BASE)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _team_openai_router(),
+        RAW_PROVIDER_BATCH_ID,
+        {"unified_file_id": "managed-input-file", "model_id": "team-a-openai-deployment"},
+    )
+
+    assert (cancel_route.call_count, client_error.message) == (
+        1,
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_sends_a_failing_provider_cancel_exactly_twice(monkeypatch: pytest.MonkeyPatch):
+    async def _no_pause(_: float) -> None:
+        return None
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-key")
+    cancel_route: Final = _provider_batch_cancel_route(504)
+
+    await _client_error_of_unsaved_batch_create(
+        None,
+        RAW_PROVIDER_BATCH_ID,
+        {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai"},
+        managed_files=_managed_files_whose_batch_writes_fail(sleep=_no_pause),
+    )
+
+    assert cancel_route.call_count == 2
+
+
 class _RouterWhoseCancelAnswers:
     def __init__(self, *answers: Exception | None) -> None:
         self._answers: Final = iter(answers)

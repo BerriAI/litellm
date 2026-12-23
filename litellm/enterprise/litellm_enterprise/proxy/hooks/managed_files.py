@@ -569,6 +569,11 @@ def _request_settings(data: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in data.items() if key in _CANCEL_REQUEST_SETTINGS})
 
 
+def _creator_team_routing(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    team_id: Final = user_api_key_dict.team_id
+    return MappingProxyType({} if team_id is None else {"litellm_metadata": {"user_api_key_team_id": team_id}})
+
+
 async def _cancel_at_provider(provider_batch_id: str, custom_llm_provider: str, settings: Mapping[str, object]) -> None:
     await acancel_batch(
         batch_id=provider_batch_id,
@@ -577,6 +582,7 @@ async def _cancel_at_provider(provider_batch_id: str, custom_llm_provider: str, 
         metadata=None,
         extra_headers=_CANCEL_EXTRA_HEADERS.validate_python(settings.get("extra_headers")),
         extra_body=None,
+        max_retries=0,
         **{key: value for key, value in settings.items() if key in _CANCEL_SETTINGS},
     )
 
@@ -598,7 +604,10 @@ async def _send_cancel(
     match batch:
         case _DeploymentBatch():
             await batch.llm_router.acancel_batch(
-                model=batch.deployment_id, batch_id=batch.provider_batch_id, **_request_settings(data)
+                model=batch.deployment_id,
+                batch_id=batch.provider_batch_id,
+                **_request_settings(data),
+                **_creator_team_routing(user_api_key_dict),
             )
         case _ModelBatch():
             return await _cancel_model_batch(batch, data)
