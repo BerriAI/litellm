@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cache, reduce
 from itertools import chain, count, groupby, takewhile
+from math import isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypedDict, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -156,7 +157,6 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     is_opaque_pass_through_request,
     parses_request_body_like_route,
     read_request_body,
-    request_body_names_non_finite_number,
     request_sent_body,
     request_sent_json_object,
     safe_get_request_headers,
@@ -328,6 +328,30 @@ _STDLIB_JSON_TYPES_ONLY: Final = (
 )
 
 
+def _holds_non_finite_number(body: object) -> bool:
+    pending: Final[list[object]] = [body]  # mutable-ok: explicit stack of an iterative walk
+    while pending:
+        value = pending.pop()
+        if isinstance(value, float):
+            if not isfinite(value):
+                return True
+        elif isinstance(value, dict):
+            pending.extend(value.values())  # pyright: ignore[reportUnknownArgumentType,reportUnknownMemberType]  # untyped JSON body
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)  # pyright: ignore[reportUnknownArgumentType]  # untyped JSON body
+    return False
+
+
+def _json_stdlib_would_also_write(body: object) -> bytes | None:
+    try:
+        written: Final = meteorjson.dumps(body, option=_STDLIB_JSON_TYPES_ONLY)
+    except TypeError:
+        return None
+    if b"null" in written and _holds_non_finite_number(body):
+        return None
+    return written
+
+
 def _build_json_request(
     async_client: httpx.AsyncClient,
     method: str,
@@ -336,30 +360,19 @@ def _build_json_request(
     headers: Mapping[str, str] | None,
     params: Mapping[str, object] | None,
     body: object,
-    stdlib_encoded: bool = False,
 ) -> httpx.Request:
     if body is None:
         return async_client.build_request(method, url, headers=headers, params=params)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
-    if stdlib_encoded:
-        return async_client.build_request(method, url, headers=headers, params=params, json=body)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
-    try:
-        content: Final = meteorjson.dumps(body, option=_STDLIB_JSON_TYPES_ONLY)
-    except TypeError:
+    content: Final = _json_stdlib_would_also_write(body)
+    if content is None:
         return async_client.build_request(method, url, headers=headers, params=params, json=body)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
     built: Final = async_client.build_request(method, url, headers=headers, params=params, content=content)  # pyright: ignore[reportArgumentType]  # legacy untyped query parameters
     built.headers.setdefault("Content-Type", "application/json")
     return built
 
 
-def _json_fingerprint(body: object) -> bytes | None:
-    try:
-        return meteorjson.dumps(body)
-    except TypeError:
-        return None
-
-
 def _unchanged_logged_body(received_text: str, received_fingerprint: bytes | None, body: object) -> str | None:
-    if received_fingerprint is not None and received_fingerprint == _json_fingerprint(body):
+    if received_fingerprint is not None and received_fingerprint == _json_stdlib_would_also_write(body):
         return received_text
     return None
 
@@ -793,7 +806,6 @@ class HttpPassThroughEndpointHelpers(BasePassthroughUtils):
             headers=headers,
             params=requested_query_params,
             body=_parsed_body,
-            stdlib_encoded=request_body_names_non_finite_number(request),
         )
         return await _send_with_redirect_check(
             async_client, generic_request, stream=True, validate_redirects=validate_redirects
@@ -2093,7 +2105,7 @@ async def pass_through_request(
         )
         litellm_trace_id: Final[str | None] = get_chain_id_from_headers(dict(request.headers))
         received_body_for_logging: Final = safe_dumps(await truncate_base64_in_messages_async(_parsed_body))
-        received_body_fingerprint: Final = _json_fingerprint(_DECODED_JSON.validate_python(_parsed_body))
+        received_body_fingerprint: Final = _json_stdlib_would_also_write(_DECODED_JSON.validate_python(_parsed_body))
         logging_obj = Logging(
             model=passthrough_model,
             messages=[{"role": "user", "content": received_body_for_logging}],
@@ -2420,7 +2432,6 @@ async def pass_through_request(
                         params=requested_query_params,
                         headers=outbound_headers,
                         body=forwarded_json_body,
-                        stdlib_encoded=request_body_names_non_finite_number(request),
                     )
                 )
 

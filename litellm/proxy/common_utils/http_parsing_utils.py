@@ -590,11 +590,6 @@ def request_sent_json_object(request: Request) -> Mapping[str, object] | None:
         return None
 
 
-def request_body_names_non_finite_number(request: Request) -> bool:
-    raw: Final[object] = request.scope.get(_RAW_BODY_SCOPE_KEY) if hasattr(request, "scope") else None
-    return isinstance(raw, bytes) and (b"NaN" in raw or b"Infinity" in raw)
-
-
 def route_takes_form_json_part(route: str) -> bool:
     """True iff the route reads a multipart body's JSON from its ``FORM_JSON_PART`` part."""
     return route in _FORM_JSON_PART_ROUTES

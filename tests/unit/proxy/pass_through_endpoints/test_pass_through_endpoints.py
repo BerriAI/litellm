@@ -13176,7 +13176,9 @@ _BUSY_PROXY_REJECTION: Final = ProxyException(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"])
+@pytest.mark.parametrize(
+    "rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"]
+)
 async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
     rejection: Exception,
     monkeypatch: pytest.MonkeyPatch,
@@ -13353,6 +13355,8 @@ async def test_chat_completion_pass_through_endpoint_without_a_model_answers_mod
     logged_exception: Final = proxy_logging.post_call_failure_hook.call_args.kwargs["original_exception"]
     assert isinstance(logged_exception, ProxyModelNotFoundError)
     assert raised.value.code == "400"
+
+
 @pytest.mark.parametrize(
     "content_type, general_settings, expected_body_read, expected_seen",
     [
@@ -13374,7 +13378,9 @@ async def test_chat_completion_pass_through_endpoint_reads_the_body_sign_in_read
     expected_seen: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    add_litellm_data: Final = AsyncMock(side_effect=HTTPException(status_code=400, detail="stop after the body is read"))
+    add_litellm_data: Final = AsyncMock(
+        side_effect=HTTPException(status_code=400, detail="stop after the body is read")
+    )
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
     proxy_logging.post_call_failure_hook = AsyncMock()
@@ -15499,7 +15505,11 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_is_not_
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert (raised.value.code, raised.value.type, raised.value.param) == (
+        "400",
+        "invalid_request_error",
+        "request_body",
+    )
     assert raised.value.message == "Invalid JSON payload: expected an object"
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -15521,7 +15531,11 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_does_no
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert (raised.value.code, raised.value.type, raised.value.param) == (
+        "400",
+        "invalid_request_error",
+        "request_body",
+    )
     assert raised.value.message.startswith("Invalid JSON payload: ")
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -15894,7 +15908,6 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
 
 
-
 @pytest.mark.parametrize(
     "body",
     [
@@ -15935,24 +15948,38 @@ def test_upstream_json_request_rejects_a_value_stdlib_json_cannot_encode(value: 
         _build_json_request(client, "POST", url, headers=None, params=None, body={"added_by_hook": value})
 
 
-@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
-def test_upstream_json_request_still_refuses_a_non_finite_number_the_client_sent(token: str) -> None:
-    from litellm.proxy.common_utils.http_parsing_utils import request_body_names_non_finite_number
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"temperature": float("nan")},
+        {"messages": [{"content": [{"score": float("inf")}]}]},
+        {"stop": (1.0, float("-inf"))},
+    ],
+    ids=["nan", "nested-infinity", "tuple-negative-infinity"],
+)
+def test_upstream_json_request_still_refuses_a_non_finite_number(body: dict[str, object]) -> None:
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _build_json_request
 
-    raw: Final = f'{{"temperature": {token}}}'.encode()
-    request: Final = Request(scope={"type": "http", "litellm_request_raw_body": raw})
+    client: Final = httpx.AsyncClient()
+    url: Final = httpx.URL("https://upstream.test/v1/messages")
 
     with pytest.raises(ValueError, match="Out of range float values"):
-        _build_json_request(
-            httpx.AsyncClient(),
-            "POST",
-            httpx.URL("https://upstream.test/v1/messages"),
-            headers=None,
-            params=None,
-            body=json.loads(raw),
-            stdlib_encoded=request_body_names_non_finite_number(request),
-        )
+        _build_json_request(client, "POST", url, headers=None, params=None, body=body)
+
+
+def test_logged_body_is_rebuilt_when_a_hook_swaps_a_non_finite_number_for_null() -> None:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+        _json_stdlib_would_also_write,
+        _unchanged_logged_body,
+    )
+
+    received: Final = {"temperature": float("nan")}
+
+    reused: Final = _unchanged_logged_body(
+        '{"temperature": NaN}', _json_stdlib_would_also_write(received), {"temperature": None}
+    )
+
+    assert reused is None
 
 
 def test_upstream_json_request_keeps_the_caller_content_type_and_sends_no_body_for_none() -> None:
