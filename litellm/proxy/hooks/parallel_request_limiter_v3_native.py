@@ -1,6 +1,7 @@
 import builtins
 import dataclasses
 import functools
+import itertools
 import math
 import time
 import uuid
@@ -80,6 +81,7 @@ if TYPE_CHECKING:
     )
     from litellm.proxy.utils import InternalUsageCache
     from litellm.redis.stores.rate_limits import RateLimitStore
+    from litellm.router import Router
     from litellm.rust_bridge._rust import (
         ParallelRequestLimiter,
         ParallelRequestLimiterState,
@@ -478,6 +480,7 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
         stash.call_type = call_type
         stash.native_state = state
         stash.native_limiter = self.bridge
+        stash.socket_turn_owner = _socket_turn_owner(_member(view, Field.limiter_request.value))
         metadata: Final = _auth_metadata(auth)
         holds_earlier_state: Final = shared is not None or lender is not None or stash.ptu_ceiling is not None
         if not holds_earlier_state and not takes_over_request_slot and _limits_nothing(view, metadata, lookups):
@@ -498,7 +501,6 @@ class ParallelRequestLimiterNativeLogger(RustLogger):
             )
         finally:
             self._stash_descriptors(stash, state, ceiling)
-            stash.socket_turn_owner = _socket_turn_owner(_member(view, Field.limiter_request.value))
             mirror_rate_limit_response(self.bridge, state)
 
     async def _hosted(
@@ -547,8 +549,28 @@ def _sets_a_limit(value: object) -> bool:
     return value is not None if entries is None else any(map(_sets_a_limit, entries.values()))
 
 
+_DEFAULT_KEY_LIMITS: Final = ("default_api_key_rpm_limit", "default_api_key_tpm_limit")
+
+
+@functools.lru_cache(maxsize=1)
+def _a_deployment_sets_a_default_key_limit(router: "Router", _version: int) -> bool:
+    return any(
+        metadata_member(metadata_member(deployment, "litellm_params"), name) is not None
+        for deployment, name in itertools.product(router.registry().deployments() or (), _DEFAULT_KEY_LIMITS)
+    )
+
+
+def _a_fallback_target_may_be_limited() -> bool:
+    """Whether a router fallback could land on a group whose deployments give every key a default limit,
+    which the fallback check charges to this request's limiter state and its end has to settle."""
+    from litellm.proxy.proxy_server import llm_router
+
+    return llm_router is not None and _a_deployment_sets_a_default_key_limit(llm_router, llm_router.registry().version)
+
+
 def _limits_nothing(view: object, metadata: Mapping[str, object], lookups: Mapping[str, object]) -> bool:
-    """Whether a request carries no limit, prior status or agent error, so Rust would build no descriptor for it."""
+    """Whether a request carries no limit, prior status or agent error, so Rust would build no descriptor for it
+    or for a router fallback target."""
     limits: Final = _plain(_member(view, Field.key_limits.value))
     request: Final = _member(view, Field.limiter_request.value)
     registry_agents: Final = lookups["registry_agents"]
@@ -562,6 +584,7 @@ def _limits_nothing(view: object, metadata: Mapping[str, object], lookups: Mappi
         and not lookups["tag_limits"]
         and not lookups["dynamic_covered"]
         and not _sets_a_limit(lookups["deployment_limits"])
+        and not _a_fallback_target_may_be_limited()
         and isinstance(registry_agents, list)
         and not any(policy is not None for _, policy in registry_agents)  # pyright: ignore[reportUnknownVariableType]  # the id and policy pairs built by _lookups
     )

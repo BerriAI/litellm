@@ -592,6 +592,72 @@ async def test_pre_call_claims_limiter_state_only_for_a_request_something_limits
 
 
 @pytest.mark.asyncio
+async def test_pre_call_claims_limiter_state_when_a_fallback_group_gives_keys_a_default_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm import Router
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o", "api_key": "k", "api_base": "b"}},
+            {
+                "model_name": "gpt-4o-mini",
+                "litellm_params": {
+                    "model": "gpt-4o-mini",
+                    "api_key": "k",
+                    "api_base": "b",
+                    "default_api_key_tpm_limit": 300,
+                },
+            },
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    side: Final = _side(Clock())
+    assert side.native is not None
+    auth: Final = _auth()
+    request: Final = Request(auth, _CHAT)
+    data: Final = _data(0, request)
+    side.datas[0] = data
+    _request_stash.set(None)
+    side.states[0] = side.native.request_state()
+    with PreCallAuthScope(auth):
+        await side.native.run_rust(
+            Hook.pre_call,
+            declared_reads(side.native, Hook.pre_call),
+            _proxy_view(request, data, PRE_CALL_SOURCES),
+            _proxy_ctx(side, 0, Hook.pre_call, request, data),
+        )
+    state: Final = side.states[0]
+    assert isinstance(state, RustState)
+    assert side.native.bridge.is_owned(state.handle)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
+
+
+@pytest.mark.asyncio
+async def test_pre_call_records_the_socket_turn_owner_for_a_request_nothing_limits() -> None:
+    side: Final = _side(Clock())
+    assert side.native is not None
+    auth: Final = _auth(agent_id="agent-1")
+    request: Final = Request(auth, _CHAT)
+    data: Final = _data(0, request)
+    side.datas[0] = data
+    _request_stash.set(None)
+    side.states[0] = side.native.request_state()
+    with PreCallAuthScope(auth):
+        await side.native.run_rust(
+            Hook.pre_call,
+            declared_reads(side.native, Hook.pre_call),
+            _proxy_view(request, data, PRE_CALL_SOURCES),
+            _proxy_ctx(side, 0, Hook.pre_call, request, data),
+        )
+    state: Final = side.states[0]
+    stash: Final = get_request_stash()
+    assert isinstance(state, RustState)
+    assert stash is not None
+    assert not side.native.bridge.is_owned(state.handle)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
+    assert stash.socket_turn_owner == {"agent_id": "agent-1"}
+
+
+@pytest.mark.asyncio
 async def test_rpm_refusal_matches_python(backend: int | None) -> None:
     observed: Final = await _differential(
         [Request(_auth(rpm_limit=2), _CHAT)] * 3,
