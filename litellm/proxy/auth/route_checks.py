@@ -22,6 +22,7 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -85,6 +86,11 @@ _PROXY_ADMIN_VIEW_ONLY_BLOCKED_ROUTES: Final = frozenset(
 # paths directly because the request route carries the resolved key id.
 _PROXY_ADMIN_VIEW_ONLY_BLOCKED_KEY_SUFFIXES: Final = ("/regenerate", "/reset_spend")
 
+_CHANGE_DECISIONS: Final = (
+    "/v1/change_requests/{change_id}/decide",
+    "/v1/change_requests/{change_id}/withdraw",
+    "/v1/agents/{agent_id}/rollback",
+)
 _LLM_API_ROUTE_GROUPS: Final = frozenset(("llm_api_routes", "llm_api_routes_without_mcp"))
 _EU_JEV_DECISION_ROUTE: Final = "/eu_jev/v1/systemone"
 _AUTH_ENFORCED_PASS_THROUGH_ROUTE_GROUPS: Final = frozenset(("openai_routes", *_LLM_API_ROUTE_GROUPS))
@@ -424,6 +430,8 @@ class RouteChecks:
         RouteChecks.custom_admin_only_route_check(
             route=route,
         )
+        if _user_role == LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value:
+            RouteChecks._hide_change_decision(route)
 
         if RouteChecks.is_auth_enforced_pass_through_route(
             route=route,
@@ -1098,6 +1106,12 @@ class RouteChecks:
     )
 
     @staticmethod
+    def _hide_change_decision(route: str) -> None:
+        """A viewer learns nothing about a change it cannot decide or withdraw, not even that it exists."""
+        if change_requests_enabled() and RouteChecks.check_route_access(route=route, allowed_routes=_CHANGE_DECISIONS):
+            raise ProxyException(message="Not Found", type=ProxyErrorTypes.auth_error, param="change_request", code=404)
+
+    @staticmethod
     def _check_proxy_admin_viewer_access(
         route: str,
         _user_role: str,
@@ -1160,6 +1174,8 @@ class RouteChecks:
         # ── Safe HTTP method: default-allow ──────────────────────────────
         if is_safe_method:
             return
+
+        RouteChecks._hide_change_decision(route)
 
         # ── Unsafe HTTP method: explicit checks ──────────────────────────
         # Allow `/user/update` for self-service email change.

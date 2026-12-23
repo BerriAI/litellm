@@ -108,6 +108,7 @@ IGNORE_FUNCTIONS = [
     "_flatten_form_data_field",  # bounded by the nesting depth of the already-parsed request body (a finite JSON tree, no cycles possible).
     "_json_safe",  # max depth set (_MAX_DEPTH) plus a seen-ids cycle guard for self-referential input.
     "_redact_agent_params_tree",  # max depth set (default 10), same shape as _redact_sensitive_litellm_params.
+    "_stored_unless_changed",  # DEFAULT_MAX_RECURSE_DEPTH bound, mirrors get_masked_values on the guardrail write side.
     "_restore_redacted_nested_value",  # max depth set (default 10), mirrors _redact_agent_params_tree on the write side.
     "_unqualified",  # bounded by the qualifier depth of a static TypedDict annotation (Annotated, Required/NotRequired, ReadOnly around one type, no cycles possible).
     "_render_json",  # bounded by the nesting depth of a pydantic-validated JsonValue from the operator's config (a finite JSON tree, no cycles possible).
@@ -137,6 +138,7 @@ IGNORE_FUNCTIONS = [
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
     "_fits_schema",  # bedrock json_schema answer check: max depth set (DEFAULT_MAX_RECURSE_DEPTH calls), plus levels, a step budget and a seen-$ref cycle guard; fits at each cap.
+    "_groups_reached_through",  # OCR fallback reach: max depth set (DEFAULT_MAX_RECURSE_DEPTH); each call adds unseen group names, so a finite config ends sooner.
     "_frozen",  # agent_snapshot: max depth set (MAX_NESTING_DEPTH=128); fails closed by raising ValueError at the cap.
 ]
 

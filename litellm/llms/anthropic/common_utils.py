@@ -238,6 +238,7 @@ OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _SERVER_TOOL_CALLS_ADAPTER: Final = TypeAdapter(tuple[ChatCompletionAssistantToolCall, ...])
 _SERVER_TOOL_CALL_ADAPTER: Final = TypeAdapter(ChatCompletionAssistantToolCall)
 _SERVER_CALL_FIELD_KEYS: Final = ("server_tool_calls", "web_search_calls")
+_SERVER_STATE_FIELD_KEYS: Final = ("server_tool_calls", "tool_results", "container")
 _WEB_SEARCH_CALL_ADAPTER: Final = TypeAdapter(ResponseFunctionWebSearch)
 _TOOL_CALL_FIELDS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _MCP_TOOL_NAMES_ADAPTER: Final = TypeAdapter(tuple[str, ...])
@@ -1493,6 +1494,12 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         ) or AnthropicModelInfo._supports_model_capability(model, "thinking_on_by_default", custom_llm_provider)
 
     @staticmethod
+    def thinks_unless_disabled(model: str, custom_llm_provider: str) -> bool:
+        return not AnthropicModelInfo._is_always_on_thinking_model(
+            model, custom_llm_provider
+        ) and AnthropicModelInfo._supports_model_capability(model, "thinking_on_by_default", custom_llm_provider)
+
+    @staticmethod
     def will_think(model: str, custom_llm_provider: str, request_params: Mapping[str, object]) -> bool:
         if AnthropicModelInfo._is_always_on_thinking_model(model, custom_llm_provider):
             return True
@@ -1603,15 +1610,7 @@ class AnthropicModelInfo(BaseLLMModelInfo):
             return None
 
         budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
-        display: Final = thinking.get("display")
-        keeps_display: Final = display in ("summarized", "omitted") or (
-            display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
-        )
-        supported_display: Final = {"display": display} if keeps_display else {}
-        carried_keys: Final = carried_thinking_keys(
-            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
-        )
-        optional_params["thinking"] = {**carried_keys, "type": "adaptive", **supported_display}
+        optional_params["thinking"] = adaptive_thinking_from_legacy(thinking, custom_llm_provider, drop_params)
         if isinstance(budget_tokens, DroppedThinkingBudget):
             return budget_tokens
         effort: Final = AnthropicModelInfo._legacy_budget_to_effort(
@@ -1625,16 +1624,21 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         return None
 
     @staticmethod
+    def adaptive_only_effort_from_legacy_budget(thinking: Mapping[object, object], drop_params: bool) -> str | None:
+        budget_tokens: Final = _legacy_budget_tokens(thinking.get("budget_tokens", 0), drop_params=drop_params)
+        if isinstance(budget_tokens, DroppedThinkingBudget):
+            return None
+        return _effort_for_budget(budget_tokens, takes_xhigh=True)
+
+    @staticmethod
     def _legacy_budget_to_effort(model: str, budget_tokens: int, custom_llm_provider: str) -> str:
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET and (
-            AnthropicModelInfo._supports_model_capability(model, "supports_xhigh_reasoning_effort", custom_llm_provider)
-        ):
-            return "xhigh"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
-            return "high"
-        if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
-            return "medium"
-        return "low"
+        return _effort_for_budget(
+            budget_tokens,
+            takes_xhigh=budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET
+            and AnthropicModelInfo._supports_model_capability(
+                model, "supports_xhigh_reasoning_effort", custom_llm_provider
+            ),
+        )
 
     def is_effort_used(
         self,
@@ -2616,6 +2620,32 @@ def carried_thinking_keys(
     }
 
 
+def adaptive_thinking_from_legacy(
+    thinking: Mapping[object, object], custom_llm_provider: str, drop_params: bool
+) -> Mapping[object, object]:
+    display: Final = thinking.get("display")
+    keeps_display: Final = display in ("summarized", "omitted") or (
+        display == "updates" and custom_llm_provider in LEGACY_THINKING_DISPLAY_UPDATES_PROVIDERS
+    )
+    return {
+        **carried_thinking_keys(
+            thinking, rebuilt_keys=frozenset(("type", "budget_tokens", "display")), drop_params=drop_params
+        ),
+        "type": "adaptive",
+        **({"display": display} if keeps_display else {}),
+    }
+
+
+def _effort_for_budget(budget_tokens: int, *, takes_xhigh: bool) -> str:
+    if takes_xhigh and budget_tokens >= DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET:
+        return "xhigh"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET:
+        return "high"
+    if budget_tokens >= DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET:
+        return "medium"
+    return "low"
+
+
 def is_anthropic_thinking_binding_mismatch_error(error_text: str) -> bool:
     """messages.N.content.M: Invalid `signature` in `thinking` block. The block is bound to a different conversation."""
     return "bound to a different conversation" in error_text.lower()
@@ -3218,6 +3248,11 @@ def tool_calls_with_server_tool_calls(
         if (call := _client_message_tool_call(tool_call)) is not None
     )
     return (*anthropic_server_tool_calls(message), *client_tool_calls)
+
+
+def carries_anthropic_server_state(holder: object) -> bool:
+    fields: Final = validated_object_mapping(message_field(holder, "provider_specific_fields")) or {}
+    return any(fields.get(key) for key in _SERVER_STATE_FIELD_KEYS)
 
 
 def anthropic_server_call_fields(holder: object) -> Mapping[str, object]:

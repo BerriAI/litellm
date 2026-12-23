@@ -105,6 +105,16 @@ const payloadErrorMessage = (result: Exclude<BuildCreatePayloadResult, { kind: "
   }
 };
 
+/** What the catalog entry says the vendor needs stored, the same as adding the server by name stores. */
+const storedForVendor = ({ oauth_client: client, upstream_resource }: DiscoverableMCPServer) => {
+  const settings = {
+    token_endpoint_auth_method: client?.token_endpoint_auth_method,
+    upstream_resource,
+    scopes: client?.scopes,
+  };
+  return Object.values(settings).some((value) => value?.length) ? settings : undefined;
+};
+
 const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
   userID,
   userRole,
@@ -410,8 +420,8 @@ const CreateMCPServer: React.FC<CreateMCPServerProps> = ({
     } else {
       if (prefillData.url) prefillValues.url = prefillData.url;
       prefillValues.auth_type = prefillData.auth_type || null;
-      const method = prefillData.oauth_client?.token_endpoint_auth_method;
-      if (method) prefillValues.credentials = { token_endpoint_auth_method: method };
+      const vendorSettings = storedForVendor(prefillData);
+      if (vendorSettings) prefillValues.credentials = vendorSettings;
     }
 
     setFieldsValue(form, prefillValues);
