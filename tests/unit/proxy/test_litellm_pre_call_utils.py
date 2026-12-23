@@ -15269,6 +15269,7 @@ _OTHER_PRINCIPAL_METADATA: Final = MappingProxyType(
         "user_api_key_auth": {"user_id": "other-user", "team_id": "other-team"},
         "attempted_fallbacks": 7,
         "original_model_group": "other-group",
+        "requester_ip_address": "203.0.113.9",
     }
 )
 
@@ -15348,6 +15349,7 @@ async def test_user_config_metadata_cannot_change_who_the_request_is_attributed_
     assert metadata.get("user_api_key_team_id") is None
     assert metadata.get("user_api_key_customer_usage") is None
     assert (metadata.get("attempted_fallbacks"), metadata.get("original_model_group")) == (0, "user-config-chat")
+    assert metadata.get("requester_ip_address") == "127.0.0.1"
 
 
 @pytest.mark.asyncio
@@ -15403,3 +15405,71 @@ async def test_user_config_keeps_everything_but_proxy_owned_metadata() -> None:
         ],
         "default_litellm_params": {"temperature": 0, "metadata": {"tags": ["default-tag"]}},
     }
+
+
+async def _send_user_config_chat(
+    caller: UserAPIKeyAuth, user_config: dict[str, object], recorder: _CallbackMetadataRecorder
+) -> Mapping[str, object]:
+    updated: Final = await add_litellm_data_to_request(
+        data={
+            "model": "user-config-chat",
+            "messages": [{"role": "user", "content": "hi"}],
+            "user_config": copy.deepcopy(user_config),
+        },
+        request=_make_request_mock("/v1/chat/completions", {"content-type": "application/json"}),
+        user_api_key_dict=caller,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    logged_before: Final = len(recorder.metadata)
+    recorder.logged.clear()
+    await (await route_request(updated, None, None, "acompletion"))
+    await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+    assert len(recorder.metadata) == logged_before + 1
+    return recorder.metadata[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_shared_user_config_does_not_carry_one_keys_agent_to_another_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _CallbackMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    shared_user_config: Final = {
+        "model_list": [dict(_USER_CONFIG_DEPLOYMENT)],
+        "default_litellm_params": {"litellm_metadata": {"tags": ["shared-config"]}},
+    }
+
+    try:
+        with respx.mock(assert_all_called=True) as respx_mock:
+            respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "gpt-5.4-mini",
+                        "choices": [
+                            {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                        ],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    },
+                )
+            )
+            agent_key_call: Final = await _send_user_config_chat(
+                UserAPIKeyAuth(api_key="hashed-agent-key", agent_id="agent-a"), shared_user_config, recorder
+            )
+            plain_key_call: Final = await _send_user_config_chat(
+                UserAPIKeyAuth(api_key="hashed-plain-key"), shared_user_config, recorder
+            )
+    finally:
+        user_config_routers.clear()
+
+    assert agent_key_call.get("billing_agent_id") == "agent-a"
+    assert plain_key_call.get("user_api_key_hash") == "hashed-plain-key"
+    assert plain_key_call.get("billing_agent_id") is None
+    assert "shared-config" in (plain_key_call.get("tags") or [])
+

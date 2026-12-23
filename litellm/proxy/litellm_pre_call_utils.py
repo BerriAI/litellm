@@ -494,7 +494,10 @@ def sanitize_for_log(value: object) -> str:
     return _sanitize_for_log(value)
 
 
-from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.litellm_core_utils.routing_common_utils import (
+    metadata_defaults_under_request,
+    resolve_model_group_alias,
+)
 from litellm.proxy.pricing_currency import (
     PRICING_CURRENCY_FIELD,
     PricingCurrencyRejected,
@@ -1225,11 +1228,26 @@ def _caller_settable_metadata(metadata: object) -> object:
     return {key: value for key, value in fields.items() if not _is_proxy_or_router_owned_metadata_key(key)}
 
 
+def _with_litellm_metadata_under_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
+    litellm_metadata: Final = as_str_mapping(params.get("litellm_metadata"))
+    metadata: Final = as_str_mapping(params.get("metadata") or {})
+    if litellm_metadata is None or metadata is None:
+        return params
+    merged: Final = {
+        **metadata,
+        **metadata_defaults_under_request(defaults=litellm_metadata, request_metadata=metadata),
+    }
+    return {**{key: value for key, value in params.items() if key != "litellm_metadata"}, "metadata": merged}
+
+
 def _litellm_params_without_proxy_owned_metadata(litellm_params: object) -> object:
     params: Final = as_str_mapping(litellm_params)
     if params is None:
         return litellm_params
-    return {key: _caller_settable_metadata(value) if key in _METADATA_SLOTS else value for key, value in params.items()}
+    return {
+        key: _caller_settable_metadata(value) if key in _METADATA_SLOTS else value
+        for key, value in _with_litellm_metadata_under_metadata(params).items()
+    }
 
 
 def _deployment_without_proxy_owned_metadata(deployment: object) -> object:
@@ -1250,7 +1268,8 @@ def _user_config_entry_without_proxy_owned_metadata(key: str, value: object) -> 
 
 def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[str, object] | None:
     """The router fills request metadata from a client ``user_config``'s defaults and deployments after the
-    request's own metadata strip, so the same proxy- and router-owned names are dropped from those slots too."""
+    request's own metadata strip, so the same proxy- and router-owned names are dropped from those slots too, and a
+    ``litellm_metadata`` slot is folded under ``metadata`` as the request's own is, never left as a second bucket."""
     fields: Final = as_str_mapping(user_config)
     if fields is None:
         return None
