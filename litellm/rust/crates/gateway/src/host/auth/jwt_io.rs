@@ -437,6 +437,7 @@ mod tests {
         }
     }
 
+    #[rstest]
     #[tokio::test]
     async fn userinfo_cached_for_many_callers_never_pushes_out_a_provider_document() {
         let io = JwtIo::new(litellm_http::Client::for_test());
