@@ -107,7 +107,7 @@ def test_a_client_language_cannot_widen_strict_deployment_language_hints():
     assert config.transform_realtime_request(_session_update({"transcription": {"language": "en"}}), MODEL) == ()
 
 
-def test_session_transcription_settings_override_deployment_options_and_prompt_joins_deployment_context():
+def test_session_transcription_settings_override_deployment_flags_and_prompt_adds_to_deployment_context():
     config = SonioxRealtimeConfig(
         options=SonioxRealtimeOptions(enable_speaker_diarization=False, context={"terms": ["Gaza"], "text": "old"})
     )
@@ -126,33 +126,93 @@ def test_session_transcription_settings_override_deployment_options_and_prompt_j
     )
 
     start = _start_request(frames)
-    assert start["context"] == {"terms": ["Gaza"], "text": "UN Security Council briefing"}
+    assert start["context"] == {"terms": ["Gaza"], "text": "old\n\nUN Security Council briefing"}
     assert start["enable_speaker_diarization"] is True
     assert start["enable_language_identification"] is True
 
 
-def test_a_session_context_object_replaces_the_deployment_context_and_wins_over_prompt():
-    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"terms": ["Gaza"]}))
-    context = {"general": [{"key": "domain", "value": "diplomacy"}], "text": "briefing"}
+def test_a_session_context_object_adds_to_every_deployment_context_section_and_its_text_wins_over_prompt():
+    config = SonioxRealtimeConfig(
+        options=SonioxRealtimeOptions(
+            context={"terms": ["Gaza"], "translation_terms": [{"source": "Mr. Smith", "target": "Sr. Smith"}]}
+        )
+    )
+    general = [{"key": "domain", "value": "diplomacy"}]
 
     frames = config.transform_realtime_request(
-        _session_update({"transcription": {"prompt": "ignored", "context": context}}), MODEL
+        _session_update(
+            {
+                "transcription": {
+                    "prompt": "ignored",
+                    "context": {"general": general, "terms": ["Rafah"], "text": "briefing"},
+                }
+            }
+        ),
+        MODEL,
     )
 
-    assert _start_request(frames)["context"] == context
+    assert _start_request(frames)["context"] == {
+        "terms": ["Gaza", "Rafah"],
+        "translation_terms": [{"source": "Mr. Smith", "target": "Sr. Smith"}],
+        "general": general,
+        "text": "briefing",
+    }
 
 
-def test_malformed_session_transcription_settings_are_rejected_without_starting_the_stream():
+@pytest.mark.parametrize(
+    ("deployment_context", "expected"),
+    [
+        (None, {"text": "UN briefing"}),
+        ("operator text", {"text": "operator text\n\nUN briefing"}),
+    ],
+)
+def test_a_plain_string_session_context_is_sent_as_context_text(deployment_context, expected):
+    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
+
+    frames = config.transform_realtime_request(
+        _session_update({"transcription": {"context": "UN briefing"}}), MODEL
+    )
+
+    assert _start_request(frames)["context"] == expected
+
+
+@pytest.mark.parametrize(
+    "transcription",
+    [{"context": ["UN briefing"]}, {"enable_speaker_diarization": "yes"}, {"enable_language_identification": 1}],
+)
+def test_malformed_session_transcription_settings_are_rejected_without_starting_the_stream(transcription):
     config = SonioxRealtimeConfig()
 
-    with pytest.raises(SonioxProtocolError, match="object context"):
-        config.transform_realtime_request(_session_update({"transcription": {"context": "plain text"}}), MODEL)
-    assert "context" not in _start_request(config.transform_realtime_request(_append(), MODEL))
+    with pytest.raises(SonioxProtocolError, match="boolean enable_"):
+        config.transform_realtime_request(_session_update({"transcription": transcription}), MODEL)
+    start = _start_request(config.transform_realtime_request(_append(), MODEL))
+    assert "context" not in start
+    assert "enable_speaker_diarization" not in start
+    assert "enable_language_identification" not in start
+
+
+def test_drop_params_drops_only_the_malformed_session_transcription_setting():
+    config = SonioxRealtimeConfig(drop_params=True)
+
+    frames = config.transform_realtime_request(
+        _session_update(
+            {
+                "format": {"type": "audio/pcm", "rate": 16000},
+                "transcription": {"context": ["UN briefing"], "enable_speaker_diarization": True},
+            }
+        ),
+        MODEL,
+    )
+
+    start = _start_request(frames)
+    assert "context" not in start
+    assert start["enable_speaker_diarization"] is True
+    assert start["sample_rate"] == 16000
 
 
 def test_session_transcription_settings_cannot_change_once_the_stream_has_started():
-    config = SonioxRealtimeConfig()
-    diarized = _session_update({"transcription": {"enable_speaker_diarization": True}})
+    config = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"terms": ["Gaza"], "text": "old"}))
+    diarized = _session_update({"transcription": {"enable_speaker_diarization": True, "prompt": "UN briefing"}})
 
     config.transform_realtime_request(diarized, MODEL)
 
@@ -161,6 +221,8 @@ def test_session_transcription_settings_cannot_change_once_the_stream_has_starte
         config.transform_realtime_request(
             _session_update({"transcription": {"enable_speaker_diarization": False}}), MODEL
         )
+    with pytest.raises(SonioxProtocolError, match="once the stream has started"):
+        config.transform_realtime_request(_session_update({"transcription": {"prompt": "another briefing"}}), MODEL)
 
 
 def test_a_soniox_native_config_frame_is_rejected_without_starting_the_stream():
