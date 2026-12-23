@@ -2701,6 +2701,31 @@ def test_v2_model_info_without_new_filters_returns_everything(client, auth_as, a
     assert len(payload["data"]) == 3
 
 
+@pytest.mark.parametrize(
+    ("params", "enriched_ids"),
+    [
+        ({"page": 2, "size": 1}, ["sales-wildcard"]),
+        ({"page": 2, "size": 1, "sortBy": "model_name"}, ["sales-1"]),
+        ({"page": 2, "size": 1, "sortBy": "costs"}, ["sales-1", "sales-wildcard", "plain-1"]),
+    ],
+)
+def test_v2_model_info_enriches_the_returned_page_unless_the_sort_reads_enriched_fields(
+    client, auth_as, access_group_router, monkeypatch, params, enriched_ids
+):
+    seen = []
+
+    def enrich(model, **kw):
+        seen.append(model["model_info"]["id"])
+        return {**model, "enriched": True}
+
+    monkeypatch.setattr(proxy_server, "_enrich_model_info_with_litellm_data", enrich)
+    with auth_as():
+        payload = client.get("/v2/model/info", params=params).json()
+    assert [row.get("enriched") for row in payload["data"]] == [True], payload
+    assert payload["total_count"] == 3
+    assert seen == enriched_ids, "cost-map enrichment must run for the returned page only, not every deployment"
+
+
 def test_v2_model_info_access_group_filters_rows_and_total(client, auth_as, access_group_router):
     """The table pages off total_count, so the filter must shrink the total, not only the page."""
     with auth_as():
