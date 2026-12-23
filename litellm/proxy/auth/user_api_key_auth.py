@@ -2632,6 +2632,7 @@ async def user_api_key_auth_builder(
             )
             auth_denial.raise_denial(outcome)
         authenticated: Final = await auth_identity.project(outcome, rust_host)
+        record_request_caller(authenticated)
         _set_iap_authenticated(
             request,
             _is_configured_jwt_plan(plan, None if handed_key else custom_litellm_key_header_name, route, auth_settings),

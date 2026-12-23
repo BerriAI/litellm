@@ -3695,6 +3695,9 @@ async def test_customer_model_access_is_checked_against_the_model_the_route_serv
 async def test_cached_admin_service_key_applies_impersonation_header(
     monkeypatch: pytest.MonkeyPatch, blocked: bool, cached_team: bool, last_refreshed_at: float | None
 ) -> None:
+    from litellm.proxy.middleware.access_log_middleware import stored_key_hash
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+
     key: Final = "sk-cached-service-impersonation"
     subject_id: Final = "cached-impersonated-user"
     token: Final = hash_token(key)
@@ -3751,9 +3754,17 @@ async def test_cached_admin_service_key_applies_impersonation_header(
         )
 
     if blocked:
-        with pytest.raises(ProxyException) as denied:
+        slot: Final = RequestAuthSlot()
+        with capture_request_auth(slot), pytest.raises(ProxyException) as denied:
             await authenticate()
         assert denied.value.code == "403"
+        assert slot.auth is not None
+        assert (slot.auth.key_alias, slot.auth.user_id, slot.auth.team_id, stored_key_hash(slot.auth)) == (
+            "cached-service",
+            "service-key-owner",
+            actor.team_id,
+            token,
+        )
     else:
         result: Final = await authenticate()
         assert (result.user_id, result.impersonated_by) == (subject_id, "cached-service")
