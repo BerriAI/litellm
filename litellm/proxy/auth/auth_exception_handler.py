@@ -2,6 +2,7 @@
 Handles Authentication Errors
 """
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
@@ -51,6 +52,37 @@ if TYPE_CHECKING:
     Span = _Span
 else:
     Span = Any
+
+
+_ORGANIZATION_LOOKUP_TIMEOUT_SECONDS: Final = 1.0
+
+
+async def _with_org_s3_destination(identity: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    """A key whose team names its organization is refused before that organization's settings are loaded.
+
+    Only an organization with its own S3 destination gets them here, so every other refusal is logged as it was.
+    """
+    from litellm.proxy.auth.user_api_key_auth import (
+        _inherit_org_identity,  # pyright: ignore[reportPrivateUsage]  # the lookup that answered requests use
+    )
+    from litellm.proxy.common_utils.callback_config_validation import usable_org_s3_entry
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+
+    resolved: Final = identity.model_copy()
+    try:
+        await asyncio.wait_for(
+            _inherit_org_identity(resolved, None, prisma_client, user_api_key_cache, None, None),
+            timeout=_ORGANIZATION_LOOKUP_TIMEOUT_SECONDS,
+        )
+    except Exception as e:  # noqa: BLE001  # the caller gets the refusal, whatever this lookup raises
+        verbose_proxy_logger.warning(
+            "Logging a refused request without the settings of its organization, they failed to load: %s",
+            type(e).__name__,
+        )
+        return identity
+    if usable_org_s3_entry(resolved.organization_metadata) is None:
+        return identity
+    return identity.model_copy(update={"organization_metadata": resolved.organization_metadata})
 
 
 def _as_proxy_exception(e: Exception, general_settings: Mapping[str, object] = EMPTY_MAPPING) -> ProxyException:
@@ -281,7 +313,11 @@ class UserAPIKeyAuthExceptionHandler:
             # is labeled — a fresh UserAPIKeyAuth here would drop everything auth had
             # already looked up (e.g. an expired key whose team/user is known). Copy
             # so the handler is side-effect-free for the caller's identity object.
-            user_api_key_dict = resolved_identity.model_copy() if resolved_identity is not None else UserAPIKeyAuth()
+            user_api_key_dict = (
+                await _with_org_s3_destination(resolved_identity.model_copy())
+                if resolved_identity is not None
+                else UserAPIKeyAuth()
+            )
             user_api_key_dict.parent_otel_span = parent_otel_span
             user_api_key_dict.request_route = normalize_request_route(route)
             user_api_key_dict.api_key = user_api_key_dict.api_key or UserAPIKeyAuth(api_key=api_key).api_key

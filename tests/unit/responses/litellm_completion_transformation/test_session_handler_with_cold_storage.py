@@ -31,6 +31,7 @@ from litellm.responses.litellm_completion_transformation.session_handler import 
 )
 from litellm.types.utils import StandardLoggingMetadata
 from tests.unit.integrations.s3_v2_rust_support import scripted_bucket
+from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
 
 class TestColdStorageObjectKeyIntegration:
@@ -261,3 +262,32 @@ async def test_a_cached_organizations_destination_is_used_for_s3_cold_storage_on
             else {"read_from": "azure", "object_key": "logs/first.json"}
         )
         assert len(bucket.received) == (1 if cold_storage == "s3_v2" else 0)
+
+
+@pytest.mark.asyncio
+async def test_a_log_of_a_deleted_organization_is_read_from_the_proxy_wide_bucket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock(name="a connected database"))
+    with scripted_bucket() as bucket:
+        monkeypatch.setattr(
+            litellm,
+            "s3_callback_params",
+            {
+                "s3_bucket_name": "proxy-bucket",
+                "s3_region_name": "us-east-1",
+                "s3_endpoint_url": bucket.url,
+                "s3_aws_access_key_id": "test-key",
+                "s3_aws_secret_access_key": "test-secret",
+            },
+        )
+        bucket.objects["/proxy-bucket/logs/first.json"] = b'{"read_from": "proxy-bucket"}'
+        found: Final = await ColdStorageHandler(
+            cold_storage_logger=S3Logger()
+        ).get_proxy_server_request_from_cold_storage_with_object_key(
+            object_key="logs/first.json", organization_id="org-deleted"
+        )
+    assert found == {"read_from": "proxy-bucket"}
+    assert [organization_id for organization_id, _ in stores.organization.lookups] == ["org-deleted"]

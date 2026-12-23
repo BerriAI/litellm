@@ -69,17 +69,16 @@ class ColdStorageHandler:
             _init_custom_logger_compatible_class,  # pyright: ignore[reportPrivateUsage]  # the one loggers cache
         )
         from litellm.proxy.auth.auth_checks import get_org_object_for_request
-        from litellm.proxy.common_utils.callback_config_validation import org_s3_logging_entry, string_keyed
+        from litellm.proxy.common_utils.callback_config_validation import usable_org_s3_entry
         from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
-        from litellm.types.integrations.s3_v2 import OrgS3LoggingEntry
 
         if prisma_client is None:
             return None
         org: Final = await get_org_object_for_request(
             str(organization_id), prisma_client, user_api_key_cache, None, None
         )
-        entry: Final = org_s3_logging_entry(string_keyed(attribute_or_none(org, "metadata")).get("logging"))
-        if not isinstance(entry, OrgS3LoggingEntry):
+        entry: Final = usable_org_s3_entry(attribute_or_none(org, "metadata"))
+        if entry is None:
             return None
         return _init_custom_logger_compatible_class(
             "s3_v2",

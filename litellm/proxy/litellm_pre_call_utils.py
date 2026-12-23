@@ -131,6 +131,7 @@ from litellm.proxy.common_utils.callback_config_validation import (
     object_sequence,
     org_s3_logging_entry,
     string_keyed,
+    usable_org_s3_entry,
 )
 from litellm.proxy.common_utils.callback_utils import (
     decrypted_callback_metadata,
@@ -1897,7 +1898,7 @@ def resolve_dynamic_logging_metadata(
     return callback_settings_obj
 
 
-def _usable_org_s3_entry(user_api_key_dict: UserAPIKeyAuth) -> OrgS3LoggingEntry | None:
+def _org_s3_entry_or_warn(user_api_key_dict: UserAPIKeyAuth) -> OrgS3LoggingEntry | None:
     entry: Final = org_s3_logging_entry((user_api_key_dict.organization_metadata or {}).get("logging"))
     if not isinstance(entry, InvalidLoggingMetadata):
         return entry
@@ -1912,21 +1913,24 @@ def _usable_org_s3_entry(user_api_key_dict: UserAPIKeyAuth) -> OrgS3LoggingEntry
 def org_s3_entry_for_nested_call(
     request_auth: UserAPIKeyAuth, call_kwargs: Mapping[str, object] | None
 ) -> OrgS3LoggingEntry | None:
-    """The S3 entry of the organization being served, or None for a call recorded under another organization."""
+    """The S3 entry of the organization being served, or None for a call recorded under another organization.
+
+    An entry that can't be used was already warned about when the request itself was set up.
+    """
     recorded: Final = tuple(
         string_keyed((call_kwargs or {}).get(field)).get("user_api_key_auth")
         for field in ("metadata", "litellm_metadata")
     )
     if any(isinstance(auth, UserAPIKeyAuth) and auth.org_id != request_auth.org_id for auth in recorded):
         return None
-    return _usable_org_s3_entry(request_auth)
+    return usable_org_s3_entry(request_auth.organization_metadata)
 
 
 def with_org_s3_logging(
     settings: TeamCallbackMetadata | None, user_api_key_dict: UserAPIKeyAuth
 ) -> TeamCallbackMetadata | None:
     """An organization's S3 entry applies whatever its keys and teams log to, and none of them can redirect it."""
-    entry: Final = _usable_org_s3_entry(user_api_key_dict)
+    entry: Final = _org_s3_entry_or_warn(user_api_key_dict)
     if entry is None:
         return settings
     current: Final = settings or TeamCallbackMetadata()

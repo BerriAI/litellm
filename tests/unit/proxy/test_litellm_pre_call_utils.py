@@ -82,6 +82,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     get_dynamic_logging_metadata,
     get_metadata_variable_name,
     move_guardrails_to_metadata,
+    org_s3_entry_for_nested_call,
     refused_request_logging_fields,
     resolve_tenant_otel_destinations,
 )
@@ -15319,6 +15320,7 @@ def test_an_unusable_org_logging_value_is_reported_and_leaves_a_request_as_it_wa
     auth: Final = UserAPIKeyAuth(org_id="org-1", organization_metadata={"logging": logging_value})
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         assert get_dynamic_logging_metadata(auth, MagicMock()) is None
+        assert org_s3_entry_for_nested_call(auth, {"metadata": {"user_api_key_auth": auth}}) is None
     assert ["org-1" in message for message in caplog.messages] == [True]
 
 

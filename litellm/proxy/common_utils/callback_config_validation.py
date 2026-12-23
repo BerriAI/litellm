@@ -42,9 +42,7 @@ _ARIZE_SAMPLING_RATE_VARS: Final[frozenset[str]] = frozenset(
 
 def s3_destination_error(callback_vars: object) -> str | None:
     name: Final = next((name for name in string_keyed(callback_vars) if name in S3_DESTINATION_CALLBACK_VARS), None)
-    return (
-        None if name is None else f"{name} can only be set in an organization's metadata.logging, not on a key or team"
-    )
+    return None if name is None else f"{name} can only be set in an organization's metadata.logging"
 
 
 def callback_config_error(
@@ -613,6 +611,11 @@ def org_s3_logging_entry(value: object) -> OrgS3LoggingEntry | InvalidLoggingMet
     except ValidationError as e:
         problems: Final = (f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in e.errors())
         return InvalidLoggingMetadata(f"Invalid organization metadata.logging entry, {', '.join(problems)}")
+
+
+def usable_org_s3_entry(organization_metadata: object) -> OrgS3LoggingEntry | None:
+    entry: Final = org_s3_logging_entry(string_keyed(organization_metadata).get("logging"))
+    return None if isinstance(entry, InvalidLoggingMetadata) else entry
 
 
 def has_invalid_logging_callback_vars(entry: object) -> bool:

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -667,20 +668,88 @@ def test_an_organizations_own_data_under_logging_stays_saveable_and_is_not_a_des
         _ = rig.lands_only_in(BUCKET, marker)
 
 
-def test_an_org_admin_cannot_set_the_destination_of_their_organization(rig: Rig) -> None:
-    entry: Final = _s3_entry("org-bucket")
-    metadata: Final[dict[str, JsonValue]] = {"logging": [_s3_entry("another-bucket")]}
+@pytest.mark.parametrize("route", ("/organization/update", "/v2/organization/*"))
+def test_only_a_proxy_admin_changes_an_organizations_destination(rig: Rig, route: str) -> None:
+    first: Final = _s3_entry("org-bucket")
+    second: Final = _s3_entry("another-bucket")
     with rig.proxy.scenario() as scenario:
-        org: Final = scenario.organization(metadata={"logging": [entry]})
-        key: Final = scenario.key(user_id=scenario.org_member(org, "org_admin"))
-        answers: Final = (
-            rig.proxy.request("PATCH", f"/v2/organization/{org}", {"metadata": metadata}, key=key),
-            rig.proxy.request("PATCH", "/organization/update", {"organization_id": org, "metadata": metadata}, key=key),
-            rig.proxy.request("POST", "/organization/new", {"organization_id": org, "metadata": metadata}, key=key),
+        org: Final = scenario.organization()
+        org_admin: Final = scenario.key(
+            user_id=scenario.org_member(org, "org_admin"), allowed_routes=[route, "/organization/new"]
         )
-        assert {response.status_code for response in answers} <= {401, 403}, answers
-        stored: Final = object_value(rig.proxy.get("/organization/info", {"organization_id": org})["metadata"])
-        assert stored["logging"] == [entry], stored
+
+        def save(metadata: dict[str, JsonValue], key: str | None = None) -> tuple[int, str]:
+            replaces: Final = route != "/organization/update"
+            response: Final = rig.proxy.request(
+                "PATCH",
+                f"/v2/organization/{org}" if replaces else route,
+                {"metadata": metadata} if replaces else {"organization_id": org, "metadata": metadata},
+                key=key,
+            )
+            return response.status_code, response.text
+
+        def stored() -> JsonValue:
+            return rig.proxy.get("/organization/info", {"organization_id": org})["metadata"]
+
+        def only_a_proxy_admin_saves(metadata: dict[str, JsonValue]) -> None:
+            before: Final = stored()
+            status, answer = save(metadata, key=org_admin)
+            assert (status, "Only a proxy admin" in answer) == (403, True), answer
+            assert stored() == before
+            assert save(metadata)[0] == 200
+            assert stored() == metadata
+
+        only_a_proxy_admin_saves({"cost_center": "cc-1", "logging": [first]})
+        assert save({"cost_center": "cc-2", "logging": [first]}, key=org_admin)[0] == 200
+        assert stored() == {"cost_center": "cc-2", "logging": [first]}
+        only_a_proxy_admin_saves({"cost_center": "cc-2", "logging": [second]})
+        only_a_proxy_admin_saves({"cost_center": "cc-2", "logging": []})
+        assert save({"cost_center": "cc-3", "logging": []}, key=org_admin)[0] == 200
+        assert stored() == {"cost_center": "cc-3", "logging": []}
+
+        another: Final[dict[str, JsonValue]] = {"organization_alias": _marker(), "metadata": {"logging": [first]}}
+        created: Final = rig.proxy.request("POST", "/organization/new", another, key=org_admin)
+        assert (created.status_code, "Only admins can create orgs" in created.text) == (401, True), created.text
+
+
+@pytest.mark.parametrize("organization_from", ("key", "team"))
+@pytest.mark.parametrize(
+    "refused_for, refusal", (("model", 403), ("blocked", 401), ("expired", 401), ("over budget", 422))
+)
+def test_a_refused_request_logs_to_the_bucket_of_the_organization_its_log_names(
+    rig: Rig, organization_from: str, refused_for: str, refusal: int
+) -> None:
+    marker: Final = _marker()
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(api_base=rig.provider_url + "/v1", api_key="synthetic-provider-key")
+        org: Final = scenario.organization(models=[model], metadata={"logging": [_s3_entry("org-bucket")]})
+        team: Final = scenario.team(models=[model])
+        limits: Final[dict[str, JsonValue]] = {
+            **({"duration": "1s"} if refused_for == "expired" else {}),
+            **({"max_budget": 0.5} if refused_for == "over budget" else {}),
+        }
+        key: Final = (
+            scenario.key(organization_id=org, models=[model], **limits)
+            if organization_from == "key"
+            else scenario.key(team_id=team, models=[model], **limits)
+        )
+        joined: Final = rig.proxy.request("POST", "/team/update", {"team_id": team, "organization_id": org})
+        assert joined.status_code == 200, joined.text
+        match refused_for:
+            case "blocked":
+                _ = rig.proxy.post("/key/block", {"key": key})
+            case "expired":
+                time.sleep(2)
+            case "over budget":
+                write_rows(
+                    'UPDATE "LiteLLM_VerificationToken" SET spend = 5 WHERE token = %s',
+                    (hashlib.sha256(key.encode()).hexdigest(),),
+                    database_url=rig.proxy.database_url,
+                )
+        status, answer = _chat(rig, "another-model" if refused_for == "model" else model, key, marker)
+        assert status == refusal, answer
+        log: Final = rig.lands_only_in("org-bucket", marker)
+        assert object_value(log.payload["metadata"])["user_api_key_org_id"] == org
 
 
 def _advised(rig: Rig, executor: str, advisor: str, key: str, text: str, **extra: JsonValue) -> int:
@@ -820,6 +889,6 @@ def test_an_open_mcp_session_logs_to_the_proxy_wide_bucket_once_its_key_has_left
         left: Final = rig.proxy.request("POST", "/key/update", {"key": key, "organization_id": None})
         assert left.status_code == 200, left.text
         assert eventually(lambda: calls_into(BUCKET), bool, seconds=60)
-        assert {log.path.split("/", 1)[0] for log in rig.sink.logs_of(hashed) if org not in json.dumps(log.payload)} == {
-            BUCKET
-        }
+        assert {
+            log.path.split("/", 1)[0] for log in rig.sink.logs_of(hashed) if org not in json.dumps(log.payload)
+        } == {BUCKET}
