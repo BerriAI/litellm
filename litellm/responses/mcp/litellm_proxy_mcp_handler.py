@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.redact_messages import (
+    REDACTED_MCP_TOOL_ERROR,
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
@@ -1125,6 +1126,10 @@ class LiteLLM_Proxy_MCP_Handler:
                         },
                     },
                 }
+                if isinstance(request_logging_obj, LiteLLMLoggingObj) and should_redact_message_logging(
+                    request_logging_obj.model_call_details
+                ):
+                    logging_request_data["turn_off_message_logging"] = True
                 if litellm_trace_id:
                     logging_request_data["litellm_trace_id"] = litellm_trace_id
                 if request_trace_id:
@@ -1276,9 +1281,7 @@ class LiteLLM_Proxy_MCP_Handler:
                                     datetime.now(),
                                     typed_user_api_key_auth,
                                     logging_request_data,
-                                    error_in_place_of_result_text="The MCP tool returned an error",
-                                    redact_result=isinstance(request_logging_obj, LiteLLMLoggingObj)
-                                    and should_redact_message_logging(request_logging_obj.model_call_details),
+                                    error_in_place_of_result_text=REDACTED_MCP_TOOL_ERROR,
                                 )
                     except Exception:
                         verbose_logger.exception("Failed to log MCP tool call result for %s", tool_name)

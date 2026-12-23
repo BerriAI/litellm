@@ -6798,6 +6798,42 @@ def test_spend_log_redacts_query_and_documents_only_on_rerank_calls_with_message
     }
 
 
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "call_type,request_headers,stored_arguments",
+    [
+        pytest.param("call_mcp_tool", _REDACTION_ON, None, id="mcp_redaction_on"),
+        pytest.param("call_mcp_tool", {}, {"note": "private note"}, id="mcp_redaction_off"),
+        pytest.param("acompletion", _REDACTION_ON, {"note": "private note"}, id="chat_redaction_on"),
+    ],
+)
+def test_spend_log_drops_request_arguments_only_on_mcp_tool_calls_with_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    request_headers: Mapping[str, str],
+    stored_arguments: Mapping[str, object] | None,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    body: Final = {"name": "records-lookup", "arguments": {"note": "private note"}}
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "MCP: records-lookup",
+            "call_type": call_type,
+            "litellm_params": {"metadata": {"headers": dict(request_headers)}, "proxy_server_request": {"body": body}},
+        },
+        response_obj=None,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert (stored["name"], stored.get("arguments")) == ("records-lookup", stored_arguments)
+    assert body == {"name": "records-lookup", "arguments": {"note": "private note"}}
+
+
 def _attribution_row(
     request_metadata: Mapping[str, object],
     payload_fields: Mapping[str, object],

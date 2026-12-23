@@ -1028,6 +1028,8 @@ class _LoggedOutcomes(CustomLogger):
     def __init__(self, *, turn_off_message_logging: bool = False, message_logging: bool = True) -> None:
         super().__init__(turn_off_message_logging=turn_off_message_logging, message_logging=message_logging)
         self.successes: tuple[str, ...] = ()
+        self.success_payloads: tuple[Mapping[str, object], ...] = ()
+        self.logged_requests: tuple[Mapping[str, object], ...] = ()
         self.failures: tuple[str, ...] = ()
         self.failure_payloads: tuple[Mapping[str, object], ...] = ()
         self.sync_failure_payloads: tuple[Mapping[str, object], ...] = ()
@@ -1042,6 +1044,14 @@ class _LoggedOutcomes(CustomLogger):
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
         self.successes = (*self.successes, str(response_obj))
+        self.success_payloads = (*self.success_payloads, kwargs["standard_logging_object"])
+        self.logged_requests = (
+            *self.logged_requests,
+            {
+                "tool_call": kwargs["mcp_tool_call_metadata"],
+                "request": kwargs["litellm_params"]["proxy_server_request"],
+            },
+        )
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
         self.failures = (*self.failures, str(kwargs["exception"]))
@@ -1084,7 +1094,7 @@ def _serve_an_in_process_tool(monkeypatch: pytest.MonkeyPatch, handler: Callable
     return tool_name
 
 
-async def _call_the_tool(tool_name: str, **context: object) -> str:
+async def _call_the_tool(tool_name: str, arguments: Mapping[str, object] = {}, **context: object) -> str:
     """Call it as a key that holds the server, then wait for the logging callbacks."""
     caller: Final = UserAPIKeyAuth(
         api_key=hash_token("tool-caller"),
@@ -1092,7 +1102,7 @@ async def _call_the_tool(tool_name: str, **context: object) -> str:
     )
     results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
         tool_server_map={tool_name: "report_api"},
-        tool_calls=[{"id": "call-1", "function": {"name": tool_name, "arguments": "{}"}}],
+        tool_calls=[{"id": "call-1", "function": {"name": tool_name, "arguments": json.dumps(arguments)}}],
         user_api_key_auth=caller,
         **context,
     )
@@ -1274,6 +1284,31 @@ async def test_redaction_keeps_a_failed_tools_text_from_every_failure_logger(
             assert "boom" not in str(logged.hook_data)
     else:
         assert all("boom" in response for response in logged.raw_responses)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redacted_by", ["nothing", "the proxy", *_ON_THE_REQUEST])
+async def test_a_successful_tools_arguments_and_result_are_logged_only_while_the_request_logs_messages(
+    monkeypatch: pytest.MonkeyPatch, redacted_by: str
+) -> None:
+    async def tool(note: str) -> str:
+        return f"found {note}"
+
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", redacted_by == "the proxy")
+
+    result: Final = await _call_the_tool(
+        _serve_an_in_process_tool(monkeypatch, tool),
+        arguments={"note": "private-note"},
+        request_logging_obj=await _model_request_log(redacted_by),
+    )
+
+    assert result == "found private-note"
+    (payload,) = logged.success_payloads
+    assert payload["metadata"]["mcp_tool_call_metadata"]["mcp_server_name"] == "report_api"
+    assert ("private-note" in str(payload)) is (redacted_by == "nothing")
+    assert ("private-note" in str(logged.logged_requests)) is (redacted_by == "nothing")
 
 
 @pytest.mark.asyncio

@@ -62,6 +62,7 @@ from litellm.constants import (
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.redact_messages import redacted_mcp_tool_error
 from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
@@ -3169,10 +3170,10 @@ async def log_mcp_tool_result(
     request_data: Mapping[str, object] | None,
     *,
     error_in_place_of_result_text: str | None = None,
-    redact_result: bool = False,
 ) -> CallToolResult:
     """``error_in_place_of_result_text``: log this as the error, and keep the result as the failed call's
-    logged response, where content and redaction settings apply to it. ``redact_result`` redacts that log."""
+    logged response, where content and redaction settings apply to it. With message logging off for this call,
+    a caller that names no error gets the same treatment."""
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     logging_obj.call_type = CallTypes.call_mcp_tool.value
@@ -3183,12 +3184,10 @@ async def log_mcp_tool_result(
 
     logging_obj.mark_logging_complete(event_type="sync_success")
     logging_obj.mark_logging_complete(event_type="async_success")
-    if error_in_place_of_result_text is not None:
+    logged_error: Final = error_in_place_of_result_text or redacted_mcp_tool_error(logging_obj.model_call_details)
+    if logged_error is not None:
         logging_obj.failed_call_response = result  # rebind-ok: the failure handlers read it off this call's log
-    if error_in_place_of_result_text is not None and redact_result:
-        redacting: Final = {**logging_obj.standard_callback_dynamic_params, "turn_off_message_logging": True}
-        logging_obj.model_call_details["standard_callback_dynamic_params"] = redacting  # rebind-ok: this call's log
-    tool_error: Final = MCPToolResultError(error_in_place_of_result_text or error_message)
+    tool_error: Final = MCPToolResultError(logged_error or error_message)
     logging_obj.failure_handler(tool_error, "", start_time, end_time, async_handler_follows=True)
     await logging_obj.async_failure_handler(tool_error, "", start_time, end_time)
 
