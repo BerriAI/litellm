@@ -40,35 +40,37 @@ def test_get_llm_provider_resolves_routerhub_defaults_and_env_overrides(monkeypa
     monkeypatch.setenv("ROUTERHUB_API_KEY", "rh-test-key")
     monkeypatch.delenv("ROUTERHUB_API_BASE", raising=False)
 
-    model, provider, api_key, api_base = get_llm_provider("routerhub/deepseek-v4.1-flash")
+    model, provider, api_key, api_base = get_llm_provider("routerhub/deepseek-v4.1-flash-1214")
 
     assert (model, provider, api_key, api_base) == (
-        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1214",
         "routerhub",
         "rh-test-key",
         "https://routerhub.si/v1",
     )
 
     monkeypatch.setenv("ROUTERHUB_API_BASE", "https://custom.routerhub.example/v1")
-    _, _, _, custom_base = get_llm_provider("routerhub/deepseek-v4.1-flash")
+    _, _, _, custom_base = get_llm_provider("routerhub/deepseek-v4.1-flash-1214")
     assert custom_base == "https://custom.routerhub.example/v1"
 
 
 def test_provider_config_dispatch_matches_model_protocol(routerhub_catalog: dict[str, dict[str, object]]) -> None:
-    assert "routerhub/claude-opus-5-5" in routerhub_catalog
-    chat_cfg: Final = ProviderConfigManager.get_provider_chat_config("deepseek-v4.1-flash", LlmProviders.ROUTERHUB)
-    messages_chat_cfg: Final = ProviderConfigManager.get_provider_chat_config("claude-opus-5-5", LlmProviders.ROUTERHUB)
+    assert "routerhub/claude-opus-5-6" in routerhub_catalog
+    assert "routerhub/claude-sonnet-5-6" in routerhub_catalog
+    assert "routerhub/gemini-4-helium" in routerhub_catalog
+    chat_cfg: Final = ProviderConfigManager.get_provider_chat_config("deepseek-v4.1-flash-1214", LlmProviders.ROUTERHUB)
+    messages_chat_cfg: Final = ProviderConfigManager.get_provider_chat_config("claude-opus-5-6", LlmProviders.ROUTERHUB)
     native_messages_cfg: Final = ProviderConfigManager.get_provider_anthropic_messages_config(
-        "claude-opus-5-5", LlmProviders.ROUTERHUB
+        "claude-opus-5-6", LlmProviders.ROUTERHUB
     )
     non_messages_cfg: Final = ProviderConfigManager.get_provider_anthropic_messages_config(
-        "deepseek-v4.1-flash", LlmProviders.ROUTERHUB
+        "deepseek-v4.1-flash-1214", LlmProviders.ROUTERHUB
     )
     responses_cfg: Final = ProviderConfigManager.get_provider_responses_api_config(
         LlmProviders.ROUTERHUB, "gpt-6.2-sol"
     )
     non_responses_cfg: Final = ProviderConfigManager.get_provider_responses_api_config(
-        LlmProviders.ROUTERHUB, "deepseek-v4.1-flash"
+        LlmProviders.ROUTERHUB, "deepseek-v4.1-flash-1214"
     )
 
     assert isinstance(chat_cfg, RouterHubChatConfig)
@@ -79,13 +81,37 @@ def test_provider_config_dispatch_matches_model_protocol(routerhub_catalog: dict
     assert non_responses_cfg is None
 
 
+def test_unmapped_models_route_by_family_fallback() -> None:
+    ProviderConfigManager._get_provider_anthropic_messages_config_cached.cache_clear()
+    unmapped_claude: Final = "claude-opus-99-unmapped"
+    unmapped_gpt: Final = "gpt-99-unmapped"
+    unmapped_other: Final = "deepseek-v99-unmapped"
+
+    assert isinstance(
+        ProviderConfigManager.get_provider_chat_config(unmapped_claude, LlmProviders.ROUTERHUB),
+        RouterHubMessagesChatConfig,
+    )
+    assert isinstance(
+        ProviderConfigManager.get_provider_anthropic_messages_config(unmapped_claude, LlmProviders.ROUTERHUB),
+        RouterHubMessagesConfig,
+    )
+    assert isinstance(
+        ProviderConfigManager.get_provider_responses_api_config(LlmProviders.ROUTERHUB, unmapped_gpt),
+        RouterHubResponsesConfig,
+    )
+    assert isinstance(
+        ProviderConfigManager.get_provider_chat_config(unmapped_other, LlmProviders.ROUTERHUB),
+        RouterHubChatConfig,
+    )
+
+
 def test_chat_completions_headers_and_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ROUTERHUB_API_BASE", raising=False)
     config: Final = RouterHubChatConfig()
 
     headers: Final = config.validate_environment(
         headers={},
-        model="deepseek-v4.1-flash",
+        model="deepseek-v4.1-flash-1214",
         messages=[{"role": "user", "content": "hi"}],
         optional_params={},
         litellm_params={},
@@ -94,7 +120,7 @@ def test_chat_completions_headers_and_url(monkeypatch: pytest.MonkeyPatch) -> No
     url: Final = config.get_complete_url(
         api_base=None,
         api_key="rh-key",
-        model="deepseek-v4.1-flash",
+        model="deepseek-v4.1-flash-1214",
         optional_params={},
         litellm_params={},
     )
@@ -192,9 +218,9 @@ def test_get_models_parses_routerhub_catalogue() -> None:
     fake_response.content = json.dumps(
         {
             "models": [
-                {"id": "deepseek-v4.1-flash", "protocols": ["chat"]},
+                {"id": "deepseek-v4.1-flash-1214", "protocols": ["chat"]},
                 {"id": "gpt-6.2-sol", "protocols": ["responses"]},
-                {"id": "claude-opus-5-5", "protocols": ["messages"]},
+                {"id": "claude-opus-5-6", "protocols": ["messages"]},
             ]
         }
     ).encode()
@@ -205,9 +231,9 @@ def test_get_models_parses_routerhub_catalogue() -> None:
 
     mock_get.assert_called_once_with(url="https://routerhub.si/models.json")
     assert models == [
-        "routerhub/deepseek-v4.1-flash",
+        "routerhub/deepseek-v4.1-flash-1214",
         "routerhub/gpt-6.2-sol",
-        "routerhub/claude-opus-5-5",
+        "routerhub/claude-opus-5-6",
     ]
 
 
@@ -215,20 +241,21 @@ def test_cost_map_registers_all_three_routerhub_protocols(routerhub_catalog: dic
     backup: Final[dict[str, dict[str, object]]] = json.loads(
         (_REPO_ROOT / "litellm/model_prices_and_context_window_backup.json").read_text()
     )
-    chat_row: Final = routerhub_catalog["routerhub/deepseek-v4.1-flash"]
+    chat_row: Final = routerhub_catalog["routerhub/deepseek-v4.1-flash-1214"]
     responses_row: Final = routerhub_catalog["routerhub/gpt-6.2-sol"]
-    messages_row: Final = routerhub_catalog["routerhub/claude-opus-5-5"]
+    messages_row: Final = routerhub_catalog["routerhub/claude-opus-5-6"]
 
-    assert backup["routerhub/deepseek-v4.1-flash"] == chat_row
+    assert backup["routerhub/deepseek-v4.1-flash-1214"] == chat_row
     assert backup["routerhub/gpt-6.2-sol"] == responses_row
-    assert backup["routerhub/claude-opus-5-5"] == messages_row
+    assert backup["routerhub/claude-opus-5-6"] == messages_row
 
     assert chat_row["litellm_provider"] == "routerhub"
     assert chat_row["mode"] == "chat"
     assert chat_row["supported_endpoints"] == ["/v1/chat/completions"]
     assert isinstance(chat_row["input_cost_per_token"], float) and chat_row["input_cost_per_token"] > 0
     assert (
-        litellm.model_cost["routerhub/deepseek-v4.1-flash"]["input_cost_per_token"] == chat_row["input_cost_per_token"]
+        litellm.model_cost["routerhub/deepseek-v4.1-flash-1214"]["input_cost_per_token"]
+        == chat_row["input_cost_per_token"]
     )
 
     assert responses_row["litellm_provider"] == "routerhub"

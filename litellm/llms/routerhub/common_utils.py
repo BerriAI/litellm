@@ -27,7 +27,14 @@ def routerhub_endpoint(model: str) -> str:
     endpoints: Final = TypeAdapter(tuple[str, ...]).validate_python(
         routerhub_model_info(model).get("supported_endpoints") or ()
     )
-    return next(iter(endpoints), "/v1/chat/completions")
+    if endpoints:
+        return endpoints[0]
+    bare_model: Final = model.removeprefix("routerhub/").lower()
+    if bare_model.startswith("claude-"):
+        return "/v1/messages"
+    if bare_model.startswith("gpt-"):
+        return "/v1/responses"
+    return "/v1/chat/completions"
 
 
 def routerhub_api_base(api_base: str | None) -> str:

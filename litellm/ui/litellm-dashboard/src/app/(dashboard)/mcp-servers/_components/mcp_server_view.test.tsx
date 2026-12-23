@@ -140,6 +140,21 @@ describe("MCPServerView", () => {
     expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument();
   });
 
+  it("offers no Settings tab to someone who may only see servers", () => {
+    renderView({}, { isProxyAdmin: false, permissions: ["mcp.server.read"] });
+    expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument();
+  });
+
+  it("shows the settings read-only to someone who may see a server's configuration", async () => {
+    renderView({}, { isProxyAdmin: false, permissions: ["mcp.server.read", "mcp.server.config.read"] });
+
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByText("MCP Server Settings")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit Settings" })).toBeDisabled();
+    expect(screen.queryByText("edit form")).not.toBeInTheDocument();
+  });
+
   it("opens the tools viewer on the MCP Tools tab", async () => {
     renderView();
 

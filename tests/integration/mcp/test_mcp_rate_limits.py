@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import queue
@@ -34,7 +35,7 @@ from integration._support.wire import Reply, Request, Wire, wire_server
 from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, ListToolsResult, PaginatedRequestParams, SamplingMessage, TextContent
 
 REMOVE_DATABASE: Final = ("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH")
@@ -333,6 +334,33 @@ class SamplingWhileListing:
         return "sampled:" + (sampled.content.text if isinstance(sampled.content, TextContent) else "")
 
 
+DETACHED_PROMPT: Final = "hold after the tool call returned"
+
+
+@dataclass(frozen=True, slots=True)
+class SamplingAfterReturning:
+    """Tool that asks for sampling and returns without waiting for it, so the sampling outlives the tool call."""
+
+    started: queue.Queue["asyncio.Task[object]"]
+
+    async def __call__(self, ctx: Context) -> str:
+        self.started.put(
+            asyncio.create_task(
+                ctx.session.create_message(
+                    messages=[SamplingMessage(role="user", content=TextContent(type="text", text=DETACHED_PROMPT))],
+                    max_tokens=16,
+                )
+            )
+        )
+        return "sampling started"
+
+
+def _detached_sampler() -> MCPServer:
+    service: Final = MCPServer("detached-sampler")
+    service.add_tool(SamplingAfterReturning(queue.Queue()).__call__, name="sample_after_returning")
+    return service
+
+
 def _listing_sampler(outcomes: queue.Queue[str]) -> MCPServer:
     service: Final = MCPServer("listing-sampler", middleware=[SamplingWhileListing(outcomes)])
     service.add_tool(add)
@@ -344,6 +372,7 @@ class SamplingProvider:
     held: threading.Event
     release: threading.Event
     refused: threading.Event
+    holding: queue.Queue[bytes]
 
     def __call__(self, request: Request) -> Reply:
         if request.method == "GET":
@@ -356,6 +385,7 @@ class SamplingProvider:
             )
         hold: Final = b"hold" in request.body
         if hold:
+            self.holding.put(request.body)
             self.held.set()
         body: Final = json.dumps(
             {
@@ -380,6 +410,7 @@ class SamplingRig:
     upstream: Wire
     lister_id: str
     listing_outcomes: queue.Queue[str]
+    detacher_id: str
 
     def key(self, scenario: Scenario, **limits: int) -> str:
         return scenario.key(object_permission={"mcp_servers": [self.server_id]}, **limits)
@@ -435,7 +466,7 @@ def _sampling_rig(
     guardrails: tuple[Mapping[str, object], ...] = (),
 ) -> Iterator[SamplingRig]:
     assert os.environ.get("DATABASE_URL"), "This integration case requires disposable-database access"
-    provider: Final = SamplingProvider(threading.Event(), threading.Event(), threading.Event())
+    provider: Final = SamplingProvider(threading.Event(), threading.Event(), threading.Event(), queue.Queue())
     listing_outcomes: Final[queue.Queue[str]] = queue.Queue()
     with (
         pytest.MonkeyPatch.context() as patch,
@@ -443,6 +474,7 @@ def _sampling_rig(
         scratch_database() as database_url,
         mcp_peer("sse", rich=True) as peer,
         mcp_peer("sse", hosting=_listing_sampler(listing_outcomes)) as listing_peer,
+        mcp_peer("sse", hosting=_detached_sampler()) as detached_peer,
         wire_server(provider) as upstream,
         httpx.Client() as client,
     ):
@@ -470,6 +502,7 @@ def _sampling_rig(
                             "allow_sampling": True,
                             "tools_list_cache_ttl_seconds": 0,
                         },
+                        "detacher": {**detached_peer.registration(), "allow_sampling": True},
                     },
                     "guardrails": list(guardrails),
                     "litellm_settings": {"default_mcp_sampling_model": SAMPLING_MODEL, **settings},
@@ -490,7 +523,15 @@ def _sampling_rig(
             servers: Final = {
                 server["server_name"]: server["server_id"] for server in gateway.request("GET", "/v1/mcp/server").json()
             }
-            yield SamplingRig(gateway, servers["sampler"], provider, upstream, servers["lister"], listing_outcomes)
+            yield SamplingRig(
+                gateway,
+                servers["sampler"],
+                provider,
+                upstream,
+                servers["lister"],
+                listing_outcomes,
+                servers["detacher"],
+            )
 
 
 @pytest.fixture(scope="module")
@@ -551,6 +592,55 @@ def test_sampling_tool_calls_on_one_mcp_session_each_run_on_their_own_slot(
         for result in asyncio.run(three_calls_on_one_session())
     )
     assert texts == ((False, "sampled:ok"),) * 3, texts
+    eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
+
+
+async def _call_refused(session: ClientSession, tool: str) -> bool:
+    try:
+        return (await session.call_tool(tool, {})).is_error
+    except MCPError:
+        return True
+
+
+def _samplings_held(provider: SamplingProvider) -> int:
+    return sum(DETACHED_PROMPT.encode() in body for body in tuple(provider.holding.queue))
+
+
+def test_sampling_that_outlives_its_tool_calls_stays_within_the_keys_parallel_cap(
+    sampling_rig: SamplingRig, scenario: Scenario
+) -> None:
+    key: Final = scenario.key(object_permission={"mcp_servers": [sampling_rig.detacher_id]}, max_parallel_requests=1)
+    provider: Final = sampling_rig.provider
+    provider.release.clear()
+
+    async def calls_on_one_session() -> tuple[tuple[bool, bool], int, httpx.Response]:
+        async with (
+            httpx.AsyncClient(headers={"x-litellm-api-key": key}, timeout=30, trust_env=False) as client,
+            streamable_http_client(
+                f"{str(sampling_rig.gateway.client.base_url).rstrip('/')}/mcp/", http_client=client
+            ) as streams,
+            ClientSession(streams[0], streams[1]) as session,
+        ):
+            await session.initialize()
+            tool: Final = next(
+                listed.name
+                for listed in (await session.list_tools()).tools
+                if listed.name.endswith("sample_after_returning")
+            )
+            first: Final = await session.call_tool(tool, {})
+            assert not first.is_error, first
+            await asyncio.to_thread(eventually, lambda: _samplings_held(provider), lambda held: held >= 1, seconds=30)
+            refused: Final = (await _call_refused(session, tool), await _call_refused(session, tool))
+            return refused, _samplings_held(provider), await asyncio.to_thread(sampling_rig.chat, key)
+
+    try:
+        later_calls_refused, samplings_in_flight, overlapping = asyncio.run(calls_on_one_session())
+    finally:
+        provider.release.set()
+    assert later_calls_refused == (True, True)
+    assert samplings_in_flight == 1
+    assert overlapping.status_code == 429, overlapping.text
+    assert "max_parallel_requests" in overlapping.text
     eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
 
 
@@ -749,3 +839,62 @@ def test_sampling_blocked_by_a_guardrail_gives_back_its_reserved_tokens(
     assert "Content blocked" in blocked.text, blocked.text
     assert not any(prompt.encode() in request.body for request in guarded_rig.upstream.drain()), blocked.text
     until_asserted(lambda: _chat_fits_the_limit(guarded_rig, key), seconds=20)
+
+
+REMAINING_REQUESTS_GAUGE: Final = "litellm_remaining_api_key_requests_for_model"
+REMAINING_TOKENS_GAUGE: Final = "litellm_remaining_api_key_tokens_for_model"
+KEY_RPM: Final = 40
+KEY_TPM: Final = 1_000_000
+
+
+@pytest.fixture(scope="module")
+def metered_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SamplingRig]:
+    with _sampling_rig(
+        tmp_path_factory.mktemp("sampling-gauge"),
+        "mcp-sampling-remaining-gauge",
+        settings={"callbacks": ["prometheus"]},
+    ) as rig:
+        yield rig
+
+
+@pytest.fixture
+def metered_scenario(metered_rig: SamplingRig) -> Iterator[Scenario]:
+    with metered_rig.gateway.scenario() as owned:
+        yield owned
+
+
+def _remaining(rig: SamplingRig, key: str) -> dict[str, float]:
+    scrape: Final = rig.gateway.request("GET", "/metrics/")
+    assert scrape.status_code == 200, scrape.text
+    hashed: Final = hashlib.sha256(key.encode()).hexdigest()
+    return {
+        line.partition("{")[0]: float(line.rpartition(" ")[2])
+        for line in scrape.text.splitlines()
+        if line.startswith((REMAINING_REQUESTS_GAUGE + "{", REMAINING_TOKENS_GAUGE + "{"))
+        and f'hashed_api_key="{hashed}"' in line
+        and f'model="{SAMPLING_MODEL}"' in line
+    }
+
+
+def test_sampling_inside_a_tool_call_keeps_the_keys_remaining_gauges(
+    metered_rig: SamplingRig, metered_scenario: Scenario
+) -> None:
+    key: Final = metered_rig.key(
+        metered_scenario,
+        max_parallel_requests=5,
+        metadata={"model_rpm_limit": {SAMPLING_MODEL: KEY_RPM}, "model_tpm_limit": {SAMPLING_MODEL: KEY_TPM}},
+    )
+    assert metered_rig.chat(key).status_code == 200
+    after_chat: Final = eventually(lambda: _remaining(metered_rig, key), lambda gauges: len(gauges) == 2, seconds=30)
+    assert after_chat[REMAINING_REQUESTS_GAUGE] == KEY_RPM - 1, after_chat
+    assert after_chat[REMAINING_TOKENS_GAUGE] < KEY_TPM, after_chat
+
+    sampled: Final = metered_rig.sample(key, "count me")
+    assert _sampled(sampled), sampled.text
+    after_sampling: Final = eventually(
+        lambda: _remaining(metered_rig, key),
+        lambda gauges: all(gauges[name] != after_chat[name] for name in after_chat),
+        seconds=30,
+    )
+    assert after_sampling[REMAINING_REQUESTS_GAUGE] == KEY_RPM - 2, after_sampling
+    assert after_sampling[REMAINING_TOKENS_GAUGE] < after_chat[REMAINING_TOKENS_GAUGE], after_sampling
