@@ -525,13 +525,13 @@ async def test_public_vault_reads_keep_overrides_cache_and_coroutines(monkeypatc
         assert urlsplit(server.requests[1].path).path == "/v1/secret/data/KEY"
 
 
-@pytest.mark.parametrize("status", (404, 403))
-async def test_public_vault_failed_reads_return_none_without_replay(
-    monkeypatch: pytest.MonkeyPatch, status: int
+@pytest.mark.parametrize(("status", "expected_requests"), ((404, 1), (403, 2)))
+async def test_public_vault_failed_reads_return_none_and_only_a_missing_secret_is_remembered(
+    monkeypatch: pytest.MonkeyPatch, status: int, expected_requests: int
 ) -> None:
     with recording_service() as server:
         server.default_response = ResponseSpec(status=status, body={"errors": ["unavailable"]})
-        server.expected_requests = 2
+        server.expected_requests = expected_requests
         manager: Final = _vault(monkeypatch, server.base_url)
         assert manager.sync_read_secret("KEY") is None
         assert await manager.async_read_secret("KEY") is None
