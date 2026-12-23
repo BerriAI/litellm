@@ -3,7 +3,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
@@ -77,7 +77,7 @@ def _jwks_server(signer: Signer) -> Iterator[Wire]:
         return signer.jwks()
 
     with wire_server(respond) as served:
-        yield served
+        yield replace(served, url=f"{served.url}/{uuid.uuid4().hex}")
 
 
 @contextmanager
