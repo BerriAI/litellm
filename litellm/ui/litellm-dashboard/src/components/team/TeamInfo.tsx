@@ -502,6 +502,7 @@ const buildTeamUpdateFieldsSchema = (t: TFunction) => {
       })
       .optional(),
     mcp_tool_permissions: z.record(z.string(), z.array(z.string())).optional(),
+    mcp_tool_search_enabled: z.boolean().optional(),
     agents_and_groups: z.object({ agents: z.array(z.string()), accessGroups: z.array(z.string()) }).optional(),
     object_permission_search_tools: z.array(z.string()).optional(),
     object_permission_skills: z.array(z.string()).optional(),
@@ -552,6 +553,7 @@ const EMPTY_TEAM_UPDATE_VALUES: TeamUpdateFormValues = {
   allowed_passthrough_routes: [],
   mcp_servers_and_groups: { servers: [], accessGroups: [], toolsets: [] },
   mcp_tool_permissions: {},
+  mcp_tool_search_enabled: false,
   agents_and_groups: { agents: [], accessGroups: [] },
   object_permission_search_tools: [],
   object_permission_skills: [],
@@ -628,6 +630,7 @@ const toTeamFormValues = (
     toolsets: info.object_permission?.mcp_toolsets || [],
   },
   mcp_tool_permissions: info.object_permission?.mcp_tool_permissions || {},
+  mcp_tool_search_enabled: info.object_permission?.mcp_tool_search_enabled === true,
   agents_and_groups: {
     agents: info.object_permission?.agents || [],
     accessGroups: info.object_permission?.agent_access_groups || [],
@@ -1352,8 +1355,12 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       if (toolsets) {
         updateData.object_permission.mcp_toolsets = toolsets;
       }
+      if ((values.mcp_tool_search_enabled === true) !== (info.object_permission?.mcp_tool_search_enabled === true)) {
+        updateData.object_permission.mcp_tool_search_enabled = values.mcp_tool_search_enabled === true;
+      }
       delete values.mcp_servers_and_groups;
       delete values.mcp_tool_permissions;
+      delete values.mcp_tool_search_enabled;
 
       // Handle agent permissions
       const { agents, accessGroups: agentAccessGroups } = values.agents_and_groups || {
@@ -2614,6 +2621,19 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                       onChange={(toolPerms) => form.setValue("mcp_tool_permissions", toolPerms)}
                     />
                   </div>
+
+                  <FormField
+                    control={form.control}
+                    name="mcp_tool_search_enabled"
+                    label={labelWithHint(
+                      t("teams.teamInfo.editForm.mcpToolSearch"),
+                      t("teams.teamInfo.editForm.mcpToolSearchHint"),
+                    )}
+                  >
+                    {({ id, value, onChange }) => (
+                      <Switch id={id} checked={value === true} onCheckedChange={onChange} />
+                    )}
+                  </FormField>
 
                   <FormField
                     control={form.control}

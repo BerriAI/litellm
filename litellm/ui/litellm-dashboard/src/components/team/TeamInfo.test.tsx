@@ -2576,6 +2576,16 @@ describe("TeamInfoView - the exact bytes the update call sends", () => {
     expect(payload.metadata).toMatchObject({ require_trace_id: true });
   });
 
+  it("turns MCP tool search on for the team when the switch is flipped", async () => {
+    const user = userEvent.setup({ delay: null });
+    await openEditor(user);
+
+    fireEvent.click(screen.getByRole("switch", { name: /MCP tool search/i }));
+    const payload = await save(user);
+
+    expect(payload.object_permission).toStrictEqual({ ...mcpPermissions, mcp_tool_search_enabled: true });
+  });
+
   it("hides the switch from non-admins and preserves the stored value on an unrelated save", async () => {
     const user = userEvent.setup({ delay: null });
     authState.userRole = "Internal User";

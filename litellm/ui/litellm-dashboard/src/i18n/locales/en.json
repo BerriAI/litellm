@@ -4090,6 +4090,12 @@
       "noneGrantedDirectly": "No private skills granted directly here. Grants from access groups are not listed on this page; only enabled (public) Claude Code plugins are visible by default.",
       "accessGroupSuffix": " (access group)"
     },
+    "mcpToolSearch": {
+      "title": "MCP tool search",
+      "on": "On. Agents get search tools and look up the MCP tools they need.",
+      "off": "Off. Agents get the full MCP tool list.",
+      "unset": "Not set here. Keys follow their team, and teams default to off."
+    },
     "searchTools": {
       "title": "Search tools",
       "noRestriction": "No restriction — all configured search tools are allowed for this team."
@@ -18234,6 +18240,8 @@
         "passThroughRoutesPlaceholder": "Select pass-through routes",
         "mcpServers": "MCP Servers / Access Groups",
         "mcpServersPlaceholder": "Select MCP servers or access groups (optional)",
+        "mcpToolSearch": "MCP tool search",
+        "mcpToolSearchHint": "Give this team's keys a few search tools instead of every MCP tool, so agents look up tools when they need them. A key that sets its own value wins.",
         "agents": "Agents / Access Groups",
         "agentsPlaceholder": "Select agents or access groups (optional)",
         "searchToolSettings": {

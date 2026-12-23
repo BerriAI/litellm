@@ -103,3 +103,20 @@ describe("ObjectPermissionsView skills card", () => {
     expect(screen.queryByText(/team-plugin/)).not.toBeInTheDocument();
   });
 });
+
+describe("ObjectPermissionsView MCP tool search card", () => {
+  it.each([
+    [true, "On. Agents get search tools and look up the MCP tools they need."],
+    [false, "Off. Agents get the full MCP tool list."],
+    [undefined, "Not set here. Keys follow their team, and teams default to off."],
+  ])("describes mcp_tool_search_enabled=%s", (enabled, text) => {
+    render(
+      <ObjectPermissionsView
+        objectPermission={{ ...objectPermission, mcp_tool_search_enabled: enabled }}
+        variant="inline"
+      />,
+    );
+
+    expect(screen.getByText(text)).toBeInTheDocument();
+  });
+});

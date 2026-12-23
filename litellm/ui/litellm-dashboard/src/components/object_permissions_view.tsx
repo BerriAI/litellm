@@ -38,6 +38,7 @@ export function ObjectPermissionsView({
   const agents = objectPermission?.agents || [];
   const agentAccessGroups = objectPermission?.agent_access_groups || [];
   const searchTools = objectPermission?.search_tools || [];
+  const mcpToolSearchEnabled = objectPermission?.mcp_tool_search_enabled;
   const skills = objectPermission?.skills || [];
   const showsInheritedSkills = inheritedSkills !== undefined;
   const missingAccessGroupIds = unresolvedAccessGroupIds ?? [];
@@ -99,6 +100,14 @@ export function ObjectPermissionsView({
         inheritedAgents={inheritedAgents}
         accessToken={accessToken}
       />
+      <div className="min-w-0 rounded-md border border-border p-4">
+        <p className="text-sm font-medium text-foreground">{t("objectPermissionsView.mcpToolSearch.title")}</p>
+        <p className="mt-1 block text-xs text-foreground">
+          {mcpToolSearchEnabled === true && t("objectPermissionsView.mcpToolSearch.on")}
+          {mcpToolSearchEnabled === false && t("objectPermissionsView.mcpToolSearch.off")}
+          {mcpToolSearchEnabled == null && t("objectPermissionsView.mcpToolSearch.unset")}
+        </p>
+      </div>
       <div className="min-w-0 rounded-md border border-border p-4">
         <p className="text-sm font-medium text-foreground">{t("objectPermissionsView.searchTools.title")}</p>
         {searchTools.length === 0 ? (
