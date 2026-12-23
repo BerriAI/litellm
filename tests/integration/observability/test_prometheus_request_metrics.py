@@ -204,7 +204,6 @@ def test_a_good_call_exports_latency_histograms_on_the_shared_buckets_without_th
 
 
 def _stream(rig: _Rig, model: str) -> float:
-    """Stream one completion and return the seconds from the client's first received chunk to the stream's end."""
     body: Final = {
         "model": model,
         "messages": [{"role": "user", "content": f"metrics {uuid.uuid4().hex}"}],
@@ -214,11 +213,11 @@ def _stream(rig: _Rig, model: str) -> float:
         "POST", "/chat/completions", json=body, headers={"Authorization": f"Bearer {rig.gateway.key}"}
     ) as response:
         chunks: Final = response.iter_bytes()
-        received: Final = [next(chunks)]
+        first_chunk: Final = next(chunks)
         first_chunk_at: Final = time.monotonic()
-        received.extend(chunks)
+        later_chunks: Final = b"".join(chunks)
         ended_at: Final = time.monotonic()
-    text: Final = b"".join(received).decode()
+    text: Final = (first_chunk + later_chunks).decode()
     assert response.status_code == 200, text
     assert text.rstrip().endswith("data: [DONE]"), text
     assert len(rig.upstream.drain()) == 1
