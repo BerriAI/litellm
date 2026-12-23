@@ -1,5 +1,6 @@
 import base64
 import json
+import threading
 from importlib import import_module
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -10,7 +11,9 @@ import respx
 
 import litellm
 from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.model_cost_table import publish
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponseAPILoggingUtils, ResponsesAPIRequestUtils, held_by_a_provider
@@ -1351,3 +1354,99 @@ def test_held_by_a_provider_is_true_only_for_a_turn_a_responses_api_provider_sto
     response_id: str, held: bool
 ) -> None:
     assert held_by_a_provider(response_id) is held
+
+
+class _SuccessRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.billed: tuple[tuple[object, object, object], ...] = ()
+        self.logged: Final = threading.Event()
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+        payload: Final = kwargs["standard_logging_object"]
+        self.billed = (
+            *self.billed,
+            (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]),
+        )
+        self.logged.set()
+
+
+@pytest.mark.parametrize(
+    ("usage", "billed_tokens"),
+    [
+        ({"input_tokens": 1000}, (1000, 0)),
+        ({"output_tokens": 200}, (0, 200)),
+        ({"input_tokens": 1000, "total_tokens": 1200}, (1000, 200)),
+        ({"output_tokens": 200, "total_tokens": 1200}, (1000, 200)),
+        ({"input_tokens": 1000, "output_tokens": None, "total_tokens": 1200}, (1000, 200)),
+        ({"input_tokens": 1000, "output_tokens": None, "total_tokens": None}, (1000, 0)),
+        ({"input_tokens": None, "output_tokens": None, "total_tokens": None}, (0, 0)),
+        (
+            {
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "total_tokens": 1200,
+                "input_tokens_details": {"cached_tokens": None},
+                "output_tokens_details": {"reasoning_tokens": None},
+            },
+            (1000, 200),
+        ),
+    ],
+    ids=[
+        "input_only",
+        "output_only",
+        "output_derived_from_the_total",
+        "input_derived_from_the_total",
+        "null_output_derived_from_the_total",
+        "null_output_and_total",
+        "every_count_null",
+        "null_details",
+    ],
+)
+def test_a_complete_reply_with_partial_usage_logs_one_success_billed_on_the_counts_it_reports(
+    usage: dict[str, object], billed_tokens: tuple[int, int]
+) -> None:
+    reply: Final = {
+        "id": "resp_partial_usage",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-5",
+        "output": [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+            }
+        ],
+        "usage": usage,
+    }
+    recorder: Final = _SuccessRecorder()
+
+    litellm.responses(
+        model="openai/gpt-5",
+        input="hi",
+        api_key="<API_KEY>",
+        input_cost_per_token=0.001,
+        output_cost_per_token=0.01,
+        success_callback=[recorder],
+        client=HTTPHandler(
+            client=httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=reply)))
+        ),
+    )
+
+    assert recorder.logged.wait(timeout=10)
+    prompt_tokens, completion_tokens = billed_tokens
+    assert recorder.billed == (
+        (prompt_tokens, completion_tokens, pytest.approx(prompt_tokens * 0.001 + completion_tokens * 0.01)),
+    )
+
+
+def test_chat_shaped_usage_that_also_names_a_responses_count_keeps_its_chat_counts() -> None:
+    usage: Final = {"prompt_tokens": 1000, "completion_tokens": 200, "total_tokens": 1200, "input_tokens": 1000}
+
+    result: Final = ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage)
+
+    assert (result.prompt_tokens, result.completion_tokens) == (1000, 200)

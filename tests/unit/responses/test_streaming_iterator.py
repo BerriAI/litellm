@@ -2356,8 +2356,16 @@ _PROVIDER_TOOLS_WITH_NULLS: Final = (
             {"input_tokens": None, "output_tokens": 6, "total_tokens": None},
             lambda estimated_input, estimated_output: (estimated_input, 6, estimated_input + 6),
         ),
+        (
+            {"input_tokens": 15},
+            lambda estimated_input, estimated_output: (15, estimated_output, 15 + estimated_output),
+        ),
+        (
+            {"output_tokens": 6},
+            lambda estimated_input, estimated_output: (estimated_input, 6, estimated_input + 6),
+        ),
     ],
-    ids=["null_output", "null_input"],
+    ids=["null_output", "null_input", "input_only", "output_only"],
 )
 async def test_stream_with_a_null_usage_count_serves_every_provider_field_and_bills_filled_counts(
     usage: Mapping[str, object], billed: Callable[[int, int], tuple[int, int, int]]

@@ -3546,7 +3546,7 @@ class TestWebSocketTurnAdmission:
         async def record_turn_usage(turn_litellm_params: Mapping[str, object], total_tokens: int) -> None:
             recorded.append(total_tokens)
 
-        unreadable_usage: Final = {"input_tokens": None, "output_tokens": 3, "total_tokens": 3}
+        unreadable_usage: Final = {"input_tokens": "unknown", "output_tokens": 3, "total_tokens": 3}
         client: Final = _ClientSocket()
         logging_obj: Final = _turn_logged_on_deployment("ws-dep")
         handler: Final = _make_streaming(

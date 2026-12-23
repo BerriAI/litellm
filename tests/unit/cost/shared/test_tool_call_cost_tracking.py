@@ -1,12 +1,14 @@
 from collections.abc import Callable
 from typing import Final
 
+import httpx
 import pytest
 
 import litellm
 from litellm.cost.shared.tool_call_cost_tracking import (
     StandardBuiltInToolCostTracking,
 )
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.llms.openai import FileSearchTool, ResponsesAPIResponse, WebSearchOptions
 from litellm.types.utils import ModelResponse, ServerToolUse, StandardBuiltInToolsParams, Usage
 
@@ -1683,3 +1685,29 @@ def test_bedrock_search_result_citations_add_no_web_search_cost(local_model_cost
     ) == pytest.approx(
         litellm.completion_cost(completion_response=cited_response(None), model=model, custom_llm_provider="bedrock")
     )
+
+
+@pytest.mark.parametrize("output_fields", [{}, {"output": None}], ids=["output_missing", "output_null"])
+def test_a_reply_without_output_is_billed_for_the_tokens_it_reports(output_fields: dict[str, object]) -> None:
+    reply: Final = {
+        "id": "resp_without_output",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "gpt-5",
+        "usage": {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200},
+        **output_fields,
+    }
+
+    response: Final = litellm.responses(
+        model="openai/gpt-5",
+        input="hi",
+        api_key="<API_KEY>",
+        input_cost_per_token=0.001,
+        output_cost_per_token=0.01,
+        client=HTTPHandler(
+            client=httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=reply)))
+        ),
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(1000 * 0.001 + 200 * 0.01)
