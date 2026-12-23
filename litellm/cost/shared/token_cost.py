@@ -55,9 +55,10 @@ def generic_cost_per_character(
     ## CALCULATE INPUT COST
     try:
         if custom_prompt_cost is None:
-            assert "input_cost_per_character" in model_info and model_info["input_cost_per_character"] is not None, (
-                f"model info for model={model} does not have 'input_cost_per_character'-pricing\nmodel_info={model_info}"
-            )
+            if not ("input_cost_per_character" in model_info and model_info["input_cost_per_character"] is not None):
+                raise ValueError(
+                    f"model info for model={model} does not have 'input_cost_per_character'-pricing\nmodel_info={model_info}"
+                )
             custom_prompt_cost = model_info["input_cost_per_character"]
 
         prompt_cost = prompt_characters * custom_prompt_cost
@@ -72,9 +73,10 @@ def generic_cost_per_character(
     ## CALCULATE OUTPUT COST
     try:
         if custom_completion_cost is None:
-            assert "output_cost_per_character" in model_info and model_info["output_cost_per_character"] is not None, (
-                f"model info for model={model} does not have 'output_cost_per_character'-pricing\nmodel_info={model_info}"
-            )
+            if not ("output_cost_per_character" in model_info and model_info["output_cost_per_character"] is not None):
+                raise ValueError(
+                    f"model info for model={model} does not have 'output_cost_per_character'-pricing\nmodel_info={model_info}"
+                )
             custom_completion_cost = model_info["output_cost_per_character"]
         completion_cost = completion_characters * custom_completion_cost
     except Exception as e:
@@ -127,6 +129,7 @@ def generic_cost_per_token(
     model_info: ModelInfo | None = None,
     vertex_location: str | None = None,
     current_time: datetime | None = None,
+    completion_window: str | None = None,
 ) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
@@ -145,6 +148,8 @@ def generic_cost_per_token(
           (e.g. "us-east5", "global"), used to apply the per-model
           regional-endpoint uplift multiplier when non-global.
         - current_time: the moment the request is billed at, for off_peak_pricing; defaults to now, UTC
+        - completion_window: optional OpenAI background `completion_window` ("2h", "8h"), used to apply
+          the per-model completion window discount multiplier on Standard processing.
 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
@@ -154,7 +159,7 @@ def generic_cost_per_token(
     )
     priced: Final = prices_for(row, custom_llm_provider).calculate(
         billed_quantities(usage),
-        call_context(service_tier, data_residency, vertex_location, current_time),
+        call_context(service_tier, data_residency, vertex_location, current_time, completion_window),
     )
     return priced.prompt_cost, priced.completion_cost
 
@@ -230,10 +235,11 @@ def _cost_map_billed_rates(
     data_residency: str | None,
     vertex_location: str | None,
     current_time: datetime | None,
+    completion_window: str | None = None,
 ) -> BilledTokenRates:
     quote: Final = prices_for(model_info, custom_llm_provider).quote(
         whole_token_count(usage.prompt_tokens),
-        call_context(service_tier, data_residency, vertex_location, current_time),
+        call_context(service_tier, data_residency, vertex_location, current_time, completion_window),
     )
     cache_read_rate: Final = billed_cache_read_rate(quote, usage)
     multiplier: Final = (
@@ -269,6 +275,7 @@ def get_billed_token_rates(
     model_info: ModelInfo | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    completion_window: str | None = None,
 ) -> BilledTokenRates | None:
     """Rates the cost calculator bills ``usage`` at, resolved exactly as the totals and the token-type
     breakdown resolve them. None when the model's pricing cannot be resolved."""
@@ -292,6 +299,7 @@ def get_billed_token_rates(
         data_residency=data_residency,
         vertex_location=vertex_location,
         current_time=current_time,
+        completion_window=completion_window,
     )
 
 
@@ -307,6 +315,7 @@ def get_token_type_cost_breakdown(
     model_info: ModelInfo | None = None,
     api_base: str | None = None,
     api_key: str | None = None,
+    completion_window: str | None = None,
 ) -> TokenTypeCostBreakdown:
     """
     Provider-agnostic cost of reasoning and cache tokens, derived from the usage
@@ -334,6 +343,7 @@ def get_token_type_cost_breakdown(
         model_info=model_info,
         api_base=api_base,
         api_key=api_key,
+        completion_window=completion_window,
     )
     if rates is None:
         return TokenTypeCostBreakdown(0.0, 0.0, 0.0)

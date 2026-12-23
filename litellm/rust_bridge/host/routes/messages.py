@@ -63,7 +63,10 @@ from litellm.litellm_core_utils.litellm_logging import (
     use_custom_pricing_for_model,
 )
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
-from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
+from litellm.litellm_core_utils.provider_affinity import (
+    ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
+    add_provider_affinity_header,
+)
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
@@ -73,6 +76,7 @@ from litellm.llms.anthropic.common_utils import (
     anthropic_pass_through_api_base,
     drop_clear_thinking_edits_for_dropped_thinking,
     strip_provider_specific_fields_from_anthropic_messages,
+    with_resolved_native_advisor_models,
 )
 from litellm.llms.anthropic.messages.convertible_blocks import reject_non_string_system_text
 from litellm.llms.anthropic.messages.deferred_tools import (
@@ -408,7 +412,7 @@ def body_params(
 ) -> Mapping[str, object]:
     """`shapes_invoke_tools` is set by Rust for a Bedrock invoke call, whose Python transform shapes the caller's
     own tool dicts in place."""
-    fields: Final = _body_fields(request)
+    fields: Final = _with_native_advisor_models(_body_fields(request), request)
     if shapes_invoke_tools:
         _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
@@ -418,8 +422,18 @@ def body_params(
         **fields,
         "messages": messages,
         **({"system": system} if "system" in fields else {}),
-        **({"tools": tools} if tools is not None and "tools" in fields else {}),
+        **(
+            {"tools": with_resolved_native_advisor_models(tools, request)}
+            if tools is not None and "tools" in fields
+            else {}
+        ),
     }
+
+
+def _with_native_advisor_models(fields: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
+    if "tools" not in fields:
+        return fields
+    return {**fields, "tools": with_resolved_native_advisor_models(fields["tools"], request)}
 
 
 def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
@@ -1675,11 +1689,12 @@ def _affinity_extra_headers(
     api_base: Final = optional_str(request.get("api_base"))
     anthropic_header: Final = get_provider_affinity_header(AnthropicModelInfo.get_api_base(api_base))
     other_header: Final = get_provider_affinity_header(api_base)
-    if anthropic_header is None and other_header is None:
+    configured: Final = request.get("provider_affinity_header") is not None
+    if not configured and anthropic_header is None and other_header is None:
         return None
     provider: Final = explicit_provider or inferred_provider(model, api_base)
     default_header: Final = anthropic_header if provider == "anthropic" else other_header
-    if default_header is None:
+    if not configured and default_header is None:
         return None
     headers: Final = as_str_mapping(request.get("headers"))
     extra_headers: Final = as_str_mapping(request.get("extra_headers"))
@@ -1694,7 +1709,14 @@ def _affinity_extra_headers(
             native_anthropic_messages=True,
         ),
     )
-    added: Final = add_provider_affinity_header(merged, _handler_params(request), default_header)
+    try:
+        added: Final = add_provider_affinity_header(
+            merged, _handler_params(request), default_header, ANTHROPIC_MESSAGES_PROTOCOL_HEADERS
+        )
+    except ValueError as affinity_error:
+        raise litellm.BadRequestError(
+            message=str(affinity_error), model=model, llm_provider=provider or ""
+        ) from affinity_error
     affinity: Final = {name: value for name, value in added.items() if name not in merged}
     if not affinity:
         return None
@@ -1736,6 +1758,10 @@ def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingI
     routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
     fallback."""
     if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
+        return None
+    # Let the same logger price stream events and final spend. The native meter only
+    # knows token rates and cannot tell covered usage from paid overage.
+    if request.get("anthropic_auth_type") == "claude_subscription":
         return None
     if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
         return None

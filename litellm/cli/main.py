@@ -113,7 +113,8 @@ def _initialize(sdk: types.ModuleType) -> None:
         except BaseException:
             _become(sdk, _SDKUntilFirstUse)
             raise
-        _become(sdk, types.ModuleType)
+        if isinstance(sdk, _SDKInitializing):
+            _become(sdk, types.ModuleType)
         _restore_interpreter_imports()
 
 

@@ -10,8 +10,10 @@ from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUEST_MESSAGES: Final = TypeAdapter(object)
 
 
 class PromptLayerLogger:
@@ -32,7 +34,7 @@ class PromptLayerLogger:
         try:
             new_kwargs: Final[dict[str, object]] = {}
             new_kwargs["model"] = kwargs["model"]
-            new_kwargs["messages"] = kwargs["messages"]
+            new_kwargs["messages"] = logged_request_messages(_REQUEST_MESSAGES.validate_python(kwargs["messages"]))
 
             # add kwargs["optional_params"] to new_kwargs
             for optional_param in kwargs["optional_params"]:

@@ -20,6 +20,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.cost.shared.guardrail_cost import object_items, object_mapping
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.core_helpers import (
@@ -57,6 +58,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     split_leading_system_run,
     string_field,
 )
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import invocation_with_half
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.vertex_ai.common_utils import pop_vertex_caller_labels, pop_vertex_request_labels
 from litellm.llms.vertex_ai.request_labels import vertex_request_label_fields
@@ -92,6 +94,7 @@ from ..common_utils import (
     check_text_in_content,
     gemini_fetches_url_itself,
     gemini_media_capability,
+    gemini_row_flag,
     gemini_takes_speech_metadata,
     gemini_video_metadata_from_openai,
     get_supports_response_schema,
@@ -224,6 +227,7 @@ def vertex_supported_media_source(
         source,
         detail=None if in_tool_result else source.detail,
         video_metadata=None if in_tool_result else kept_video_metadata,
+        media_processing=None if in_tool_result else source.media_processing,
         document_metadata=None,
         spreadsheet_metadata=None,
         audio_metadata=None,
@@ -734,6 +738,7 @@ def encode_gemini_media_source(
     )
     return {
         **part,
+        **(PartType(media_processing=source.media_processing) if source.media_processing else PartType()),
         **encode_gemini_file_inspection_metadata(
             document_metadata=source.document_metadata,
             spreadsheet_metadata=source.spreadsheet_metadata,
@@ -907,6 +912,20 @@ def _collect_tool_call_thought_signatures(
     return frozenset(signatures)
 
 
+def _server_side_invocations_joined_by_id(provider_specific_fields: object) -> Sequence[Mapping[str, object]]:
+    """Gemini streams a server-side tool call and its response as separate entries with one id, and a client
+    that collects the stream deltas sends both back, so join them into the single call Gemini expects."""
+    fields: Final = object_mapping(provider_specific_fields) or {}
+    halves: Final = tuple(filter(None, map(object_mapping, object_items(fields.get("server_side_tool_invocations")))))
+    keys: Final = tuple(half.get("id") or index for index, half in enumerate(halves))
+    return tuple(
+        reduce(
+            invocation_with_half, (half for key, half in zip(keys, halves, strict=True) if key == invocation_key), {}
+        )
+        for invocation_key in dict.fromkeys(keys)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _TargetModel:
     model: str | None
@@ -1012,8 +1031,8 @@ def _assistant_text_thought_signature(
     own_image_signatures: frozenset[str],
     tool_call_signatures: frozenset[str],
 ) -> str | None:
-    first: Final = next((signature for signature in message_signatures if signature not in own_image_signatures), None)
-    return first if first is not None and first not in tool_call_signatures else None
+    claimed: Final = own_image_signatures | tool_call_signatures
+    return next((signature for signature in message_signatures if signature not in claimed), None)
 
 
 def _signed_assistant_images(
@@ -1321,7 +1340,9 @@ def gemini_convert_messages_with_history(
 
     from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
-    forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(model or "")
+    forward_function_call_id: Final = VertexGeminiConfig.forward_gemini_function_call_id(
+        model or "", custom_llm_provider
+    )
     signature_model: Final = _thought_signature_model(model, request_settings.get("base_model"))
     supports_multimodal_function_responses: Final = model is None or (
         VertexGeminiConfig.supports_multimodal_function_responses(model, custom_llm_provider)
@@ -1468,35 +1489,31 @@ def gemini_convert_messages_with_history(
                         last_message_with_tool_calls = {**assistant_msg, "tool_calls": list(turn_tool_calls)}
 
                 ## HANDLE SERVER-SIDE TOOL INVOCATIONS (context circulation)
-                _psf = assistant_msg.get("provider_specific_fields")
-                if isinstance(_psf, dict):
-                    _ss_invocations = _psf.get("server_side_tool_invocations")
-                    if isinstance(_ss_invocations, list):
-                        for invocation in _ss_invocations:
-                            # Re-inject toolCall part
-                            tc_part: dict[str, object] = {
-                                "toolCall": {
-                                    "toolType": invocation.get("tool_type"),
-                                    "id": invocation.get("id"),
-                                    "args": invocation.get("args"),
-                                }
-                            }
-                            if "thought_signature" in invocation:
-                                tc_part["thoughtSignature"] = invocation["thought_signature"]
-                            assistant_content.append(tc_part)
+                for invocation in _server_side_invocations_joined_by_id(assistant_msg.get("provider_specific_fields")):
+                    # Re-inject toolCall part
+                    tc_part: dict[str, object] = {
+                        "toolCall": {
+                            "toolType": invocation.get("tool_type"),
+                            "id": invocation.get("id"),
+                            "args": invocation.get("args"),
+                        }
+                    }
+                    if "thought_signature" in invocation:
+                        tc_part["thoughtSignature"] = invocation["thought_signature"]
+                    assistant_content.append(tc_part)
 
-                            # Re-inject toolResponse part if response is present
-                            if "response" in invocation:
-                                tr_dict: dict[str, object] = {
-                                    "id": invocation.get("id"),
-                                    "response": invocation.get("response"),
-                                }
-                                if invocation.get("tool_type"):
-                                    tr_dict["toolType"] = invocation["tool_type"]
-                                tr_part: dict[str, object] = {"toolResponse": tr_dict}
-                                if "response_thought_signature" in invocation:
-                                    tr_part["thoughtSignature"] = invocation["response_thought_signature"]
-                                assistant_content.append(tr_part)
+                    # Re-inject toolResponse part if response is present
+                    if "response" in invocation:
+                        tr_dict: dict[str, object] = {
+                            "id": invocation.get("id"),
+                            "response": invocation.get("response"),
+                        }
+                        if invocation.get("tool_type"):
+                            tr_dict["toolType"] = invocation["tool_type"]
+                        tr_part: dict[str, object] = {"toolResponse": tr_dict}
+                        if "response_thought_signature" in invocation:
+                            tr_part["thoughtSignature"] = invocation["response_thought_signature"]
+                        assistant_content.append(tr_part)
 
                 msg_i += 1
 
@@ -1694,15 +1711,15 @@ def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[
     }
 
 
-def _tools_fit_for_caller_tool_config(tools: Tools, tool_config: JsonValue | None, model: str) -> Tools:
+def _tools_fit_for_caller_tool_config(
+    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str | None = None
+) -> Tools:
     if tool_config is None:
         return tools
-    from .vertex_and_google_ai_studio_gemini import VertexGeminiConfig
-
     json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
     fitted: Final = with_integer_enums_that_fit(
         partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
-        VertexGeminiConfig.is_gemini_3_or_newer(model),
+        gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
     )
     return cast(Tools, fitted)  # cast-ok: same shape back
 
@@ -1860,7 +1877,9 @@ def transform_request_body(
             if system_instructions is not None:
                 data["system_instruction"] = system_instructions
             if tool_fields.tools is not None:
-                data["tools"] = _tools_fit_for_caller_tool_config(tool_fields.tools, caller_tool_config, model)
+                data["tools"] = _tools_fit_for_caller_tool_config(
+                    tool_fields.tools, caller_tool_config, model, custom_llm_provider
+                )
             if tool_fields.tool_config is not None:
                 data["toolConfig"] = tool_fields.tool_config
         if safety_settings is not None:

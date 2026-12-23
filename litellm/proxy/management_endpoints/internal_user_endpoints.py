@@ -31,6 +31,7 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_get
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
@@ -610,7 +611,7 @@ async def new_user(
     - guardrails: Optional[List[str]] - [Not Implemented Yet] List of active guardrails for the user
     - policies: Optional[List[str]] - List of policy names to apply to the user. Policies define guardrails, conditions, and inheritance rules.
     - permissions: Optional[dict] - [Not Implemented Yet] User-specific permissions, eg. turning off pii masking.
-    - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+    - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
     - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
     - model_max_budget: Optional[dict] - Model-specific max budget for user, keyed by model name, `*` pattern, or model access group. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)
     - budget_fallbacks: Optional[Dict[str, List[str]]] - Per-model fallback chain tried in order when that model's own `model_max_budget` is exceeded, e.g. {"gpt-4o": ["gpt-4o-mini"]}.
@@ -664,8 +665,9 @@ async def new_user(
         await _check_duplicate_user_email(data.user_email, prisma_client)
 
         # Check if license is over limit
-        billable_users: Final = await UserRepository(prisma_client).count_billable_users()
-        if billable_users and _license_check.is_over_limit(total_users=billable_users):
+        if _license_check.user_seat_limit() is not None and _license_check.is_over_limit(
+            total_users=await UserRepository(prisma_client).count_billable_users()
+        ):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
@@ -1127,7 +1129,7 @@ async def user_info(
 
     Example request
     ```
-    curl -X GET 'http://localhost:4000/user/info?user_id=krrish7%40berri.ai' \
+    curl -X GET 'http://localhost:4000/user/info?user_id=alice%40example.com' \
     --header "Authorization: Bearer $LITELLM_MASTER_KEY"
     ```
     """
@@ -1140,7 +1142,9 @@ async def user_info(
         from litellm.proxy.admin_mcp import get_admin_mcp_permissions
 
         mcp_permissions: Final = (
-            get_admin_mcp_permissions(user_api_key_dict, request, mcp_tool, mcp_path) if admin_mcp is True else None
+            await get_admin_mcp_permissions(user_api_key_dict, request, mcp_tool, mcp_path)
+            if admin_mcp is True
+            else None
         )
 
         if prisma_client is None:
@@ -1397,6 +1401,7 @@ async def user_info_v2(
                 else None,
                 "tpm_limit": user_data.get("tpm_limit"),
                 "rpm_limit": user_data.get("rpm_limit"),
+                "max_parallel_requests": user_data.get("max_parallel_requests"),
                 "models": user_data.get("models") or [],
                 "budget_duration": user_data.get("budget_duration"),
                 "budget_limits": user_data.get("budget_limits"),
@@ -2102,7 +2107,7 @@ async def user_update(
         - guardrails: Optional[List[str]] - [Not Implemented Yet] List of active guardrails for the user
         - policies: Optional[List[str]] - List of policy names to apply to the user. Policies define guardrails, conditions, and inheritance rules.
         - permissions: Optional[dict] - [Not Implemented Yet] User-specific permissions, eg. turning off pii masking.
-        - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }
+        - metadata: Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "bob@example.com" }
         - max_parallel_requests: Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x.
         - model_max_budget: Optional[dict] - Model-specific max budget for user, keyed by model name, `*` pattern, or model access group. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)
         - budget_fallbacks: Optional[Dict[str, List[str]]] - Per-model fallback chain tried in order when that model's own `model_max_budget` is exceeded, e.g. {"gpt-4o": ["gpt-4o-mini"]}.
@@ -2214,6 +2219,70 @@ async def bulk_update_processed_users(
     except Exception as e:
         verbose_proxy_logger.exception("Failed to update users: %s", e)
         raise HTTPException(status_code=500, detail={"error": str(e)})
+
+
+_BULK_ALL_USERS_SCALAR_COLUMNS: Final[frozenset[str]] = frozenset(
+    {
+        "user_alias",
+        "team_id",
+        "user_role",
+        "max_budget",
+        "spend",
+        "max_parallel_requests",
+        "tpm_limit",
+        "rpm_limit",
+        "budget_duration",
+        "budget_reset_at",
+        "rollover_max_budget",
+        "rollover_credit",
+    }
+)
+_BULK_ALL_USERS_STRING_ARRAY_COLUMNS: Final[frozenset[str]] = frozenset(
+    {"models", "allowed_cache_controls", "policies"}
+)
+_BULK_ALL_USERS_JSON_COLUMNS: Final[frozenset[str]] = frozenset({"model_max_budget", "metadata"})
+_BULK_ALL_USERS_ALLOWED_COLUMNS: Final[frozenset[str]] = (
+    _BULK_ALL_USERS_SCALAR_COLUMNS | _BULK_ALL_USERS_STRING_ARRAY_COLUMNS | _BULK_ALL_USERS_JSON_COLUMNS
+)
+
+
+def _is_string_list(value: object) -> bool:
+    if not isinstance(value, list):
+        return False
+    items: Final = cast(Sequence[object], value)  # cast-ok: narrowed from object by isinstance(list)
+    return all(isinstance(item, str) for item in items)
+
+
+def _prepare_bulk_all_users_update_data(
+    non_default_values: Mapping[str, object],
+) -> Mapping[str, object]:
+    unsupported_fields: Final = sorted(
+        field for field in non_default_values if field not in _BULK_ALL_USERS_ALLOWED_COLUMNS
+    )
+    if unsupported_fields:
+        unsupported_error: Final[HTTPExceptionErrorDetail] = {
+            "error": (
+                f"Fields {', '.join(unsupported_fields)} are not supported with all_users=True. "
+                "Use per-user updates via the 'users' list instead."
+            )
+        }
+        raise HTTPException(status_code=400, detail=unsupported_error)
+
+    invalid_string_array_fields: Final = sorted(
+        field
+        for field in _BULK_ALL_USERS_STRING_ARRAY_COLUMNS
+        if field in non_default_values and not _is_string_list(non_default_values[field])
+    )
+    if invalid_string_array_fields:
+        invalid_list_error: Final[HTTPExceptionErrorDetail] = {
+            "error": f"Field '{invalid_string_array_fields[0]}' must be a list of strings."
+        }
+        raise HTTPException(status_code=400, detail=invalid_list_error)
+
+    return {
+        field: (safe_dumps(value) if field in _BULK_ALL_USERS_JSON_COLUMNS and value is not None else value)
+        for field, value in non_default_values.items()
+    }
 
 
 @router.post(
@@ -2347,8 +2416,8 @@ async def bulk_user_update(
         # Remove user identification fields since we're updating by user_id
         non_default_values.pop("user_id", None)
         non_default_values.pop("user_email", None)
-
         shared_values: Final = MappingProxyType({k: v for k, v in non_default_values.items() if k != "budget_limits"})
+        bulk_update_data: Final = _prepare_bulk_all_users_update_data(shared_values)
         role_defaults: Final = _internal_user_role_defaults(data.user_updates, non_default_values, stored_role=None)
 
         successful_updates = 0
@@ -2383,10 +2452,7 @@ async def bulk_user_update(
                 if shared_values:
                     _ = await user_tx_db(transaction).update_many(
                         where={},
-                        data={
-                            key: json.dumps(value) if key in ("metadata", "model_max_budget") else value
-                            for key, value in shared_values.items()
-                        },
+                        data={key: bulk_update_data[key] for key in shared_values},
                     )
                 if role_defaults:
                     _ = await update_many_in(
@@ -2529,7 +2595,7 @@ async def get_user_key_counts(
     user_ids: list[str] | None = None,
 ) -> Mapping[str, int]:
     """
-    Helper function to get the count of keys for each user using Prisma's count method.
+    Helper function to get the count of keys for each user in one grouped query.
 
     Args:
         prisma_client: The Prisma client instance
@@ -2543,29 +2609,28 @@ async def get_user_key_counts(
     if not user_ids or len(user_ids) == 0:
         return {}
 
-    result: Final[dict[str, int]] = {}
-
-    # Get count for each user_id individually
-    for user_id in user_ids:
-        count = await _verification_token_table(prisma_client).count(
+    grouped: Final = cast(  # cast-ok: prisma group_by returns one row per `by` key with `count=` nested under "_count"
+        "Sequence[Mapping[str, Mapping[str, int]]]",
+        await _verification_token_table(prisma_client).group_by(
+            by=["user_id"],
             where={
-                "user_id": user_id,
+                # bounded-ok: the only caller passes one /user/list page, capped at 100 by the route
+                "user_id": {"in": user_ids},
                 "OR": [
                     {"team_id": None},
                     {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
                 ],
-            }
-        )
-        result[user_id] = count
-
-    return result
+            },
+            count={"user_id": True},
+        ),
+    )
+    counted: Final = {str(row["user_id"]): row.get("_count", {}).get("user_id", 0) for row in grouped}
+    return {user_id: counted.get(user_id, 0) for user_id in user_ids}
 
 
 def _validate_sort_params(
     sort_by: str | None, sort_order: str
 ) -> Mapping[str, object] | Sequence[Mapping[str, object]] | None:
-    order_by: Final[dict[str, str]] = {}
-
     if sort_by is None:
         return None
     # Validate sort_by is a valid column
@@ -2600,9 +2665,9 @@ def _validate_sort_params(
     if sort_by in {"max_budget", "updated_at", "sso_user_id"}:
         nulls: Final = "first" if sort_by == "max_budget" and sort_order.lower() == "desc" else "last"
         return ({sort_by: {"sort": sort_order.lower(), "nulls": nulls}}, {"user_id": "asc"})
-    order_by[sort_by] = sort_order.lower()
-
-    return order_by
+    if sort_by == "user_id":
+        return {"user_id": sort_order.lower()}
+    return ({sort_by: sort_order.lower()}, {"user_id": "asc"})
 
 
 async def _authorize_user_list_request(
@@ -2700,7 +2765,7 @@ async def get_users(
     user_email: str | None = fastapi.Query(default=None, description="Filter users by partial email match"),
     search: str | None = fastapi.Query(
         default=None,
-        description="Combined search: matches users whose 'user_id' or 'user_email' contains the value (case-insensitive).",
+        description="Combined search: matches users whose 'user_id', 'user_email', or 'user_alias' contains the value (case-insensitive).",
     ),
     team: str | None = fastapi.Query(default=None, description="Filter users by team id"),
     page: int = fastapi.Query(default=1, ge=1, description="Page number"),
@@ -2733,7 +2798,7 @@ async def get_users(
         user_email: Optional[str]
             Filter users by partial email match
         search: Optional[str]
-            Combined search: matches users whose user_id or user_email contains the value (case-insensitive)
+            Combined search: matches users whose user_id, user_email, or user_alias contains the value (case-insensitive)
         team: Optional[str]
             Filter users by team id. Will match if user has this team in their teams array.
         page: int
@@ -2812,7 +2877,7 @@ async def get_users(
     ## Filter any none fastapi.Query params - e.g. where_conditions: {'user_email': {'contains': Query(None), 'mode': 'insensitive'}, 'teams': {'has': Query(None)}}
     where: Final[Mapping[str, object]] = {
         key: value
-        for key, value in (*where_conditions.items(), *_user_search_where(search).items())
+        for key, value in (*where_conditions.items(), *_user_search_where(search, include_alias=True).items())
         if value is not None
     }
 
@@ -2848,7 +2913,7 @@ async def get_users(
         where={"AND": (where, {"user_id": {"in": sorted_ids}})} if computed_sort else where,
         skip=0 if computed_sort else skip,
         take=page_size,
-        order=order_by if order_by else {"created_at": "desc"},
+        order=order_by if order_by else ({"created_at": "desc"}, {"user_id": "asc"}),
     )
     positions: Final = {user_id: index for index, user_id in enumerate(sorted_ids)}
     users: Final = sorted(page_users, key=lambda user: positions[user.user_id]) if computed_sort else page_users
@@ -3272,7 +3337,7 @@ async def ui_view_users(
             where=where,
             skip=skip,
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"user_id": "asc"}),
         )
 
         if not users:

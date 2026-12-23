@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import threading
+import uuid
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -682,23 +683,30 @@ class _CacheRecoveredErrorCallback(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.events: list[dict[str, object]] = []
-        self._received = threading.Event()
+        self._received = threading.Condition()
+
+    def _record(self, kwargs: Mapping[str, object]) -> None:
+        with self._received:
+            self.events.append(dict(kwargs))
+            self._received.notify_all()
 
     def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.events.append(dict(kwargs))
-        self._received.set()
+        self._record(kwargs)
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
-        self.events.append(dict(kwargs))
-        self._received.set()
+        self._record(kwargs)
 
-    async def wait_for_event(self) -> dict[str, object]:
+    def _events_for(self, litellm_call_id: str) -> list[dict[str, object]]:
+        return [event for event in self.events if event.get("litellm_call_id") == litellm_call_id]
+
+    async def wait_for_event(self, litellm_call_id: str) -> dict[str, object]:
         await asyncio.sleep(0)
         await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
-        assert self._received.wait(timeout=5.0), "timed out waiting for success callback"
-        assert len(self.events) == 1
-        self._received.clear()
-        return self.events.pop()
+        with self._received:
+            events: Final = self._received.wait_for(lambda: self._events_for(litellm_call_id), timeout=5.0)
+        assert events, "timed out waiting for success callback"
+        assert len(events) == 1
+        return events[0]
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
@@ -724,16 +732,18 @@ async def test_rejected_cache_retry_reports_recovered_error_logs_warning_and_pre
         side_effect=[_generated(stream), _rejected(404, "CachedContent not found"), _generated(stream)]
     )
 
+    first_call_id: Final = str(uuid.uuid4())
+    retried_call_id: Final = str(uuid.uuid4())
     recorder: Final = _CacheRecoveredErrorCallback()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
-    assert await _complete(sync_mode, stream) == "ok"
-    first_event: Final = await recorder.wait_for_event()
+    assert await _complete(sync_mode, stream, litellm_call_id=first_call_id) == "ok"
+    first_event: Final = await recorder.wait_for_event(first_call_id)
     assert "recovered_provider_errors" not in first_event["standard_logging_object"]
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-        assert await _complete(sync_mode, stream) == "ok"
+        assert await _complete(sync_mode, stream, litellm_call_id=retried_call_id) == "ok"
 
-    event: Final = await recorder.wait_for_event()
+    event: Final = await recorder.wait_for_event(retried_call_id)
     standard_logging_object: Final = event["standard_logging_object"]
     assert isinstance(standard_logging_object, Mapping)
     recovered: Final = standard_logging_object["recovered_provider_errors"]

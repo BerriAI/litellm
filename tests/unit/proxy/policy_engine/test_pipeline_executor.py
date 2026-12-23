@@ -8,10 +8,12 @@ import copy
 import json
 import logging
 import pickle
+from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from prometheus_client import REGISTRY
@@ -2693,3 +2695,126 @@ async def test_pipeline_test_run_is_not_counted_in_the_guardrail_prometheus_metr
     assert result["terminal_action"] == "block"
     assert _guardrail_samples("litellm_guardrail_requests_total") == {}
     assert _guardrail_samples("litellm_guardrail_latency_seconds_count") == {}
+
+
+TEAM_A = "team-a"
+TEAM_B = "team-b"
+
+
+def _team_scoped_callback(monkeypatch):
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    handler = InMemoryGuardrailHandler()
+    handler.initialize_guardrail(
+        guardrail={
+            "guardrail_id": "id-team-guard",
+            "guardrail_name": "team-guard",
+            "litellm_params": {
+                "guardrail": "generic_guardrail_api",
+                "mode": ["pre_call", "post_call"],
+                "api_base": "https://callback.example.com",
+                "default_on": True,
+            },
+            "guardrail_info": {},
+            "team_id": TEAM_A,
+        },
+        source="db",
+    )
+    callback = handler.guardrail_id_to_custom_guardrail["id-team-guard"]
+    reply = MagicMock()
+    reply.json.return_value = {"action": "NONE"}
+    reply.raise_for_status.return_value = None
+    post = AsyncMock(return_value=reply)
+    callback.async_handler = SimpleNamespace(post=post)
+    return post
+
+
+class _CheckedBodyTranslation:
+    delivers_ended_stream_rewrites = False
+
+    async def process_output_streaming_response(
+        self, responses_so_far, guardrail_to_apply, litellm_logging_obj=None, user_api_key_dict=None, request_data=None
+    ):
+        await guardrail_to_apply.apply_guardrail(
+            inputs={"texts": ["CHECKED_BODY"]},
+            request_data=request_data or {},
+            input_type="response",
+            logging_obj=litellm_logging_obj,
+        )
+        return responses_so_far
+
+
+def _team_request(team: str) -> dict:
+    return {
+        "model": "model-a",
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"user_api_key_team_id": team},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team,expected_calls", [(TEAM_A, 1), (TEAM_B, 0)], ids=["owning_team", "other_team"])
+async def test_buffered_stream_step_runs_a_team_guardrail_only_for_its_own_team(monkeypatch, team, expected_calls):
+    post = _team_scoped_callback(monkeypatch)
+
+    await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail="team-guard", on_pass="allow", on_fail="block", on_error="next")],
+        mode="post_call",
+        data=_team_request(team),
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="p",
+        streaming_chunks=[object()],
+        endpoint_translation=_CheckedBodyTranslation(),
+    )
+
+    assert post.await_count == expected_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team,expected_calls", [(TEAM_A, 1), (TEAM_B, 0)], ids=["owning_team", "other_team"])
+async def test_chat_stream_step_sends_the_reply_only_for_the_owning_team(monkeypatch, team, expected_calls):
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+    from litellm.types.utils import ModelResponseStream
+
+    post = _team_scoped_callback(monkeypatch)
+    chunks = [
+        ModelResponseStream(choices=[{"index": 0, "delta": {"content": "CHECKED_BODY"}, "finish_reason": None}]),
+        ModelResponseStream(choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+    ]
+
+    await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail="team-guard", on_pass="allow", on_fail="block", on_error="next")],
+        mode="post_call",
+        data=_team_request(team),
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="acompletion",
+        policy_name="p",
+        streaming_chunks=chunks,
+        endpoint_translation=OpenAIChatCompletionsHandler(),
+    )
+
+    sent = [str(call.kwargs.get("json")) for call in post.await_args_list]
+    assert (post.await_count, any("CHECKED_BODY" in body for body in sent)) == (expected_calls, expected_calls == 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team,expected_calls", [(TEAM_A, 1), (TEAM_B, 0)], ids=["owning_team", "other_team"])
+async def test_the_pipeline_preview_runs_a_team_guardrail_for_its_own_team(monkeypatch, team, expected_calls):
+    from litellm.proxy.policy_engine import policy_endpoints
+
+    post = _team_scoped_callback(monkeypatch)
+
+    await policy_endpoints.test_pipeline(
+        request=policy_endpoints.PipelineTestRequest(
+            pipeline={
+                "mode": "pre_call",
+                "steps": [{"guardrail": "team-guard", "on_pass": "allow", "on_fail": "block"}],
+            },
+            test_messages=[{"role": "user", "content": "hello"}],
+        ),
+        user_api_key_dict=UserAPIKeyAuth(team_id=team),
+    )
+
+    assert post.await_count == expected_calls
