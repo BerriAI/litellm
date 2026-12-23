@@ -9141,7 +9141,8 @@ def request_model_access_groups_from_litellm_params(litellm_params: Mapping[str,
 
 
 def _set_prices_only(model_info: ModelInfo) -> ModelInfo:
-    return cast(ModelInfo, {key: value for key, value in model_info.items() if value is not None})
+    set_values: Final = {key: value for key, value in model_info.items() if value is not None}
+    return cast(ModelInfo, set_values)  # cast-ok: a ModelInfo without its None values is still a ModelInfo
 
 
 class StandardLoggingPayloadSetup:
