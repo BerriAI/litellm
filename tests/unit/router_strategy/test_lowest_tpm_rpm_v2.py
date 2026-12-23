@@ -1490,9 +1490,13 @@ async def test_v2_one_deployments_traffic_never_counts_toward_another_whose_id_a
         num_retries=0,
     )
     messages: Final = [{"role": "user", "content": "hi"}]
-    for _ in range(5):
-        await router.acompletion(model="busy", messages=messages)
+    with patch(
+        "litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime",
+        return_value=datetime(2026, 12, 21, 12, 34, tzinfo=timezone.utc),
+    ):
+        for _ in range(5):
+            await router.acompletion(model="busy", messages=messages)
 
-    response: Final = await router.acompletion(model="limited", messages=messages)
+        response: Final = await router.acompletion(model="limited", messages=messages)
 
     assert response.choices[0].message.content == "served by limited"
