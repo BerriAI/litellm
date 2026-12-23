@@ -292,7 +292,7 @@ def create_batch(
         api_base: str | None = None
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
             # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-            api_base = resolve_openai_compatible_api_base(optional_params.api_base, custom_llm_provider)
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base)
             organization: Final = (
                 optional_params.organization
                 or litellm.organization
@@ -441,7 +441,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
     api_base: str | None = None
     if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
         # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-        api_base = resolve_openai_compatible_api_base(optional_params.api_base, custom_llm_provider)
+        api_base = resolve_openai_compatible_api_base(optional_params.api_base)
         organization: Final = (
             optional_params.organization
             or litellm.organization
@@ -781,7 +781,7 @@ def list_batches(
             )
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
             # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-            api_base = resolve_openai_compatible_api_base(optional_params.api_base, custom_llm_provider)
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base)
             organization: Final = (
                 optional_params.organization
                 or litellm.organization
@@ -971,7 +971,7 @@ def cancel_batch(
             )
         api_base: str | None = None
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-            api_base = resolve_openai_compatible_api_base(optional_params.api_base, custom_llm_provider)
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base)
             organization: Final = (
                 optional_params.organization or litellm.organization or os.getenv("OPENAI_ORGANIZATION", None) or None
             )

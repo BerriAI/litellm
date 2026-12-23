@@ -770,22 +770,21 @@ class OpenAICredentials(NamedTuple):
     organization: str | None
 
 
-def _hosted_vllm_api_base(api_base: str | None) -> str | None:
-    return api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE")
-
-
-def resolve_openai_compatible_api_base(api_base: str | None, custom_llm_provider: str | None) -> str:
-    own_api_base: Final = (
-        _hosted_vllm_api_base(api_base) if custom_llm_provider == "hosted_vllm" else api_base or litellm.api_base
+def resolve_openai_compatible_api_base(api_base: str | None) -> str:
+    return (
+        api_base
+        or litellm.api_base
+        or os.getenv("OPENAI_BASE_URL")
+        or os.getenv("OPENAI_API_BASE")
+        or "https://api.openai.com/v1"
     )
-    return own_api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE") or "https://api.openai.com/v1"
 
 
 def resolve_openai_compatible_api_key(
     api_key: str | None, custom_llm_provider: str | None, api_base: str | None = None
 ) -> str | None:
     own_api_key: Final = api_key or litellm.api_key
-    if custom_llm_provider == "hosted_vllm" and _hosted_vllm_api_base(api_base):
+    if custom_llm_provider == "hosted_vllm" and (api_base or litellm.api_base):
         return own_api_key or get_secret_str("HOSTED_VLLM_API_KEY") or "fake-api-key"
     if accepts_openai_key(custom_llm_provider) or custom_llm_provider == "hosted_vllm":
         return own_api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
@@ -799,7 +798,7 @@ def get_openai_credentials(
     custom_llm_provider: str | None = None,
 ) -> OpenAICredentials:
     """Resolve OpenAI credentials from params, litellm globals, and env vars."""
-    resolved_api_base: Final = resolve_openai_compatible_api_base(api_base, custom_llm_provider)
+    resolved_api_base: Final = resolve_openai_compatible_api_base(api_base)
     resolved_organization = organization or litellm.organization or os.getenv("OPENAI_ORGANIZATION", None) or None
     resolved_api_key: Final = resolve_openai_compatible_api_key(api_key, custom_llm_provider, api_base)
     return OpenAICredentials(
