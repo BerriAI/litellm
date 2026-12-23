@@ -15,6 +15,12 @@ from litellm.llms.openai.openai import OpenAIChatCompletion
 from litellm.types.utils import ImageResponse
 
 
+def _image_client() -> MagicMock:
+    client = MagicMock()
+    client.with_options.return_value.images = client.images
+    return client
+
+
 def _raw_image_response(mock_image_data):
     raw_response = MagicMock()
     raw_response.parse.return_value = mock_image_data
@@ -38,9 +44,7 @@ def mock_logging_obj():
 class TestImageGenerationExtraHeaders:
     """Test that extra_headers are properly injected into OpenAI image generation calls."""
 
-    def test_sync_image_generation_with_headers(
-        self, openai_chat_completions, mock_logging_obj
-    ):
+    def test_sync_image_generation_with_headers(self, openai_chat_completions, mock_logging_obj):
         """Sync image_generation should pass headers as extra_headers to images.generate()."""
         mock_image_data = MagicMock()
         mock_image_data.model_dump.return_value = {
@@ -48,7 +52,7 @@ class TestImageGenerationExtraHeaders:
             "data": [{"url": "https://example.com/image.png"}],
         }
 
-        mock_openai_client = MagicMock()
+        mock_openai_client = _image_client()
         mock_openai_client.images.with_raw_response.generate.return_value = _raw_image_response(mock_image_data)
         mock_openai_client.api_key = "test-key"
         mock_openai_client._base_url._uri_reference = "https://api.openai.com"
@@ -69,9 +73,7 @@ class TestImageGenerationExtraHeaders:
         _, kwargs = mock_openai_client.images.with_raw_response.generate.call_args
         assert kwargs.get("extra_headers") == test_headers
 
-    def test_sync_image_generation_without_headers(
-        self, openai_chat_completions, mock_logging_obj
-    ):
+    def test_sync_image_generation_without_headers(self, openai_chat_completions, mock_logging_obj):
         """Sync image_generation without headers should not inject extra_headers."""
         mock_image_data = MagicMock()
         mock_image_data.model_dump.return_value = {
@@ -79,7 +81,7 @@ class TestImageGenerationExtraHeaders:
             "data": [{"url": "https://example.com/image.png"}],
         }
 
-        mock_openai_client = MagicMock()
+        mock_openai_client = _image_client()
         mock_openai_client.images.with_raw_response.generate.return_value = _raw_image_response(mock_image_data)
         mock_openai_client.api_key = "test-key"
         mock_openai_client._base_url._uri_reference = "https://api.openai.com"
@@ -98,9 +100,7 @@ class TestImageGenerationExtraHeaders:
         assert "extra_headers" not in kwargs
 
     @pytest.mark.asyncio
-    async def test_async_image_generation_with_headers(
-        self, openai_chat_completions, mock_logging_obj
-    ):
+    async def test_async_image_generation_with_headers(self, openai_chat_completions, mock_logging_obj):
         """Async aimage_generation should pass headers as extra_headers to images.generate()."""
         mock_image_data = MagicMock()
         mock_image_data.model_dump.return_value = {
@@ -108,10 +108,10 @@ class TestImageGenerationExtraHeaders:
             "data": [{"url": "https://example.com/image.png"}],
         }
 
-        mock_openai_client = MagicMock()
+        mock_openai_client = _image_client()
         mock_openai_client.images.with_raw_response.generate = AsyncMock(
-                return_value=_raw_image_response(mock_image_data)
-            )
+            return_value=_raw_image_response(mock_image_data)
+        )
         mock_openai_client.api_key = "test-key"
 
         test_headers = {"cf-aig-authorization": "Bearer custom-token"}
@@ -131,9 +131,7 @@ class TestImageGenerationExtraHeaders:
         assert kwargs.get("extra_headers") == test_headers
 
     @pytest.mark.asyncio
-    async def test_async_image_generation_without_headers(
-        self, openai_chat_completions, mock_logging_obj
-    ):
+    async def test_async_image_generation_without_headers(self, openai_chat_completions, mock_logging_obj):
         """Async aimage_generation without headers should not inject extra_headers."""
         mock_image_data = MagicMock()
         mock_image_data.model_dump.return_value = {
@@ -141,10 +139,10 @@ class TestImageGenerationExtraHeaders:
             "data": [{"url": "https://example.com/image.png"}],
         }
 
-        mock_openai_client = MagicMock()
+        mock_openai_client = _image_client()
         mock_openai_client.images.with_raw_response.generate = AsyncMock(
-                return_value=_raw_image_response(mock_image_data)
-            )
+            return_value=_raw_image_response(mock_image_data)
+        )
         mock_openai_client.api_key = "test-key"
 
         await openai_chat_completions.aimage_generation(
@@ -174,7 +172,7 @@ class TestImageGenerationExtraHeaders:
             "data": [{"url": "https://example.com/image.png"}],
         }
 
-        mock_openai_client = MagicMock()
+        mock_openai_client = _image_client()
         mock_openai_client.api_key = "test-key"
         mock_openai_client._base_url._uri_reference = "https://api.openai.com"
 
@@ -207,20 +205,14 @@ class TestImageGenerationExtraHeaders:
                 client=mock_openai_client,
             )
 
-        logged_body = mock_logging_obj.pre_call.call_args[1]["additional_args"][
-            "complete_input_dict"
-        ]
+        logged_body = mock_logging_obj.pre_call.call_args[1]["additional_args"]["complete_input_dict"]
         assert "extra_headers" not in logged_body
         _, kwargs = mock_openai_client.images.with_raw_response.generate.call_args
         assert kwargs.get("extra_headers") == test_headers
 
-    def test_sync_image_generation_forwards_headers_to_async(
-        self, openai_chat_completions, mock_logging_obj
-    ):
+    def test_sync_image_generation_forwards_headers_to_async(self, openai_chat_completions, mock_logging_obj):
         """When aimg_generation=True, image_generation should forward headers to aimage_generation."""
-        with patch.object(
-            openai_chat_completions, "aimage_generation"
-        ) as mock_aimage_gen:
+        with patch.object(openai_chat_completions, "aimage_generation") as mock_aimage_gen:
             mock_aimage_gen.return_value = MagicMock()
 
             test_headers = {"x-custom-header": "value"}
@@ -255,10 +247,10 @@ class TestImageGenerationEntryPointHeaders:
             "data": [{"url": "https://example.com/image.png"}],
         }
 
-        mock_openai_client = MagicMock()
+        mock_openai_client = _image_client()
         mock_openai_client.images.with_raw_response.generate = AsyncMock(
-                return_value=_raw_image_response(mock_image_data)
-            )
+            return_value=_raw_image_response(mock_image_data)
+        )
         mock_openai_client.api_key = "test-key"
         mock_openai_client._base_url._uri_reference = "https://api.openai.com"
 
