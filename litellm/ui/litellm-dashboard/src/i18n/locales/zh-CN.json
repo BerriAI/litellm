@@ -410,7 +410,7 @@
       "retry": "提供商允许重试的时间为 {{time}}",
       "noFreshResults": "暂无最新扫描结果。",
       "unknown": "未知。请刷新清单以查看注册状态。",
-      "staleInventory": "所有来源的数据均已过期。正在显示上次获取的清单。",
+      "staleInventory": "没有任何来源有最新结果。正在显示上次获取的清单。",
       "previous": "正在显示{{source}}（{{state}}）的上次查询结果。",
       "missingCoverage_one": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
       "missingCoverage_other": "最新结果中有 {{count}} 个智能体不再列出（{{total}} 个来源中的 {{covered}} 个）",
@@ -426,7 +426,7 @@
       "reason": {
         "lookup_unavailable": "未知。无法查询注册信息",
         "unresolved_registration": "未知。无法排除以下注册：{{names}}",
-        "stale_source": "未知。来源数据已过期"
+        "stale_source": "未知。来源数据不是最新的"
       },
       "stale": {
         "stopped": "已停止",
@@ -443,7 +443,7 @@
         "throttled": "云提供商限制了请求频率",
         "timeout": "扫描超时",
         "invalid": "云提供商返回了无效响应",
-        "scope": "响应与配置的账号或项目不匹配",
+        "scope": "找不到配置的账号或项目，或两者不匹配",
         "limit": "扫描超出大小限制",
         "crash": "扫描意外中止",
         "internal": "代理无法完成扫描",
