@@ -326,6 +326,17 @@ describe("MCPDiscovery", () => {
       expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
     });
 
+    it("labels hosted bearer_token servers as needing keys rather than localhost-only", async () => {
+      const braintrust = { ...hosted("braintrust", "Braintrust"), auth_type: "bearer_token", one_click: false };
+      serves([notion, braintrust]);
+      render(<MCPDiscovery {...defaultProps} />);
+      await install("Notion");
+
+      const rest = within(section("Needs setup first"));
+      expect(rest.getByText("Needs keys or connection details")).toBeInTheDocument();
+      expect(rest.queryByText("Sign-in works only on a localhost gateway")).not.toBeInTheDocument();
+    });
+
     it("installs the one server on one click and says so", async () => {
       vi.mocked(installMCPServers).mockResolvedValue(added("notion"));
       render(<MCPDiscovery {...defaultProps} />);
