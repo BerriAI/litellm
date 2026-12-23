@@ -365,7 +365,11 @@ def test_granian_stops_once_replacements_exit_right_after_their_startup(tmp_path
                 interval_s=0.5,
             )
         except AssertionError as still_running:
-            raise AssertionError(f"{still_running}\n{_console(log)[-4000:]}") from None
+            console: Final = _console(log)
+            raise AssertionError(
+                f"{still_running}\n{console.count('Respawning worker-')} respawns, "
+                f"crash-loop warning printed: {CRASH_LOOP_WARNING in console}\n{console[-4000:]}"
+            ) from None
     finally:
         stop_process_group(proxy, 10)
     assert proxy.returncode == 1
