@@ -1,6 +1,7 @@
 "use client";
 
-import { lazy, Suspense, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { Component, lazy, Suspense, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -13,6 +14,7 @@ import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings"
 import { getProxyBaseUrl } from "@/components/networking";
 import { buttonVariants } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
+import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/cva.config";
 import { hasProxyWideSpendView, isProxyAdminRole } from "@/utils/roles";
 import { AriaAvatar } from "./AriaAvatar";
@@ -21,6 +23,33 @@ import { type LiteAdminSession } from "./useLiteAdmin";
 import { LiteAdminContext } from "./LiteAdminContext";
 
 const AriaSession = lazy(() => import("./AriaSession"));
+
+class AriaLoadBoundary extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}
+
+function AriaPagePlaceholder({ container, failed }: { container: HTMLDivElement | null; failed: boolean }) {
+  const { t } = useTranslation();
+  if (!container) return null;
+  return createPortal(
+    failed ? (
+      <p role="alert" className="p-6 text-sm text-muted-foreground">
+        {t("aria.page.unavailable")}
+      </p>
+    ) : (
+      <Skeleton className="m-6 h-24" aria-label={t("aria.destination.loadingSettings")} />
+    ),
+    container,
+  );
+}
 
 function isInternalUser(userRole: string): boolean {
   return !isProxyAdminRole(userRole) && !hasProxyWideSpendView(userRole);
@@ -110,9 +139,11 @@ export function LiteAdminFrame({ children }: { children: ReactNode }) {
     >
       {children}
       {configured && started && (
-        <Suspense fallback={null}>
-          <AriaSession key={configured.key} session={configured.session} open={Boolean(pageContainer)} />
-        </Suspense>
+        <AriaLoadBoundary fallback={<AriaPagePlaceholder container={pageContainer} failed />}>
+          <Suspense fallback={<AriaPagePlaceholder container={pageContainer} failed={false} />}>
+            <AriaSession key={configured.key} session={configured.session} open={Boolean(pageContainer)} />
+          </Suspense>
+        </AriaLoadBoundary>
       )}
     </LiteAdminContext.Provider>
   );
