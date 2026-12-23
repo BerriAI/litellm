@@ -50,6 +50,7 @@ from litellm.llms.custom_httpx.http_handler import (
     normalize_keepalive_timeout,
 )
 from litellm.llms.openai_like.common_utils import accepts_openai_key
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
 
 
@@ -769,12 +770,26 @@ class OpenAICredentials(NamedTuple):
     organization: str | None
 
 
-def resolve_openai_compatible_api_key(api_key: str | None, custom_llm_provider: str | None) -> str | None:
+def _hosted_vllm_api_base(api_base: str | None) -> str | None:
+    return api_base or litellm.api_base or get_secret_str("HOSTED_VLLM_API_BASE")
+
+
+def resolve_openai_compatible_api_base(api_base: str | None, custom_llm_provider: str | None) -> str:
+    own_api_base: Final = (
+        _hosted_vllm_api_base(api_base) if custom_llm_provider == "hosted_vllm" else api_base or litellm.api_base
+    )
+    return own_api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE") or "https://api.openai.com/v1"
+
+
+def resolve_openai_compatible_api_key(
+    api_key: str | None, custom_llm_provider: str | None, api_base: str | None = None
+) -> str | None:
     own_api_key: Final = api_key or litellm.api_key
     if accepts_openai_key(custom_llm_provider):
-        return own_api_key or litellm.openai_key or os.getenv("OPENAI_API_KEY")
+        return own_api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
     if custom_llm_provider == "hosted_vllm":
-        return litellm.HostedVLLMChatConfig().get_openai_compatible_provider_info(None, own_api_key)[1]
+        hosted_vllm_env_key: Final = get_secret_str("HOSTED_VLLM_API_KEY") if _hosted_vllm_api_base(api_base) else None
+        return own_api_key or hosted_vllm_env_key or "fake-api-key"
     return own_api_key
 
 
@@ -785,15 +800,9 @@ def get_openai_credentials(
     custom_llm_provider: str | None = None,
 ) -> OpenAICredentials:
     """Resolve OpenAI credentials from params, litellm globals, and env vars."""
-    resolved_api_base: Final = (
-        api_base
-        or litellm.api_base
-        or os.getenv("OPENAI_BASE_URL")
-        or os.getenv("OPENAI_API_BASE")
-        or "https://api.openai.com/v1"
-    )
+    resolved_api_base: Final = resolve_openai_compatible_api_base(api_base, custom_llm_provider)
     resolved_organization = organization or litellm.organization or os.getenv("OPENAI_ORGANIZATION", None) or None
-    resolved_api_key: Final = resolve_openai_compatible_api_key(api_key, custom_llm_provider)
+    resolved_api_key: Final = resolve_openai_compatible_api_key(api_key, custom_llm_provider, api_base)
     return OpenAICredentials(
         api_base=resolved_api_base,
         api_key=resolved_api_key,

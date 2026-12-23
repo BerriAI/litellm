@@ -1105,6 +1105,7 @@ def file_content_streaming(
             api_base=optional_params.api_base,
             api_key=optional_params.api_key,
             organization=optional_params.organization,
+            custom_llm_provider=custom_llm_provider,
         )
         response = openai_files_instance.file_content_streaming(
             _is_async=_is_async,

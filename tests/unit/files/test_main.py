@@ -866,3 +866,61 @@ def test_create_file_sends_the_openai_key_only_to_openai(
         )
 
     assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+def test_streamed_file_content_never_sends_the_openai_key_to_hosted_vllm(monkeypatch: pytest.MonkeyPatch):
+    for attribute in ("api_key", "openai_key"):
+        monkeypatch.setattr(litellm, attribute, None)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "vllm-own-key")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.get("https://files.unit-test/v1/files/file-1/content").respond(200, content=b"{}")
+        litellm.file_content(
+            file_id="file-1", custom_llm_provider="hosted_vllm", api_base="https://files.unit-test/v1", stream=True
+        )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer vllm-own-key"
+
+
+@pytest.mark.parametrize(
+    ("hosted_vllm_api_base", "expected_host", "expected_authorization"),
+    (
+        ("https://vllm.unit-test/v1", "vllm.unit-test", "Bearer vllm-own-key"),
+        (None, "api.openai.com", "Bearer fake-api-key"),
+    ),
+    ids=("its-own-base-gets-its-own-key", "the-openai-default-base-never-gets-its-key"),
+)
+def test_hosted_vllm_env_key_only_goes_to_a_hosted_vllm_base(
+    monkeypatch: pytest.MonkeyPatch,
+    hosted_vllm_api_base: str | None,
+    expected_host: str,
+    expected_authorization: str,
+):
+    for attribute in ("api_key", "openai_key", "api_base"):
+        monkeypatch.setattr(litellm, attribute, None)
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "HOSTED_VLLM_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-canary")
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "vllm-own-key")
+    if hosted_vllm_api_base is not None:
+        monkeypatch.setenv("HOSTED_VLLM_API_BASE", hosted_vllm_api_base)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.get(url__regex=r".*/files/file-1$").respond(
+            200,
+            json={
+                "id": "file-1",
+                "object": "file",
+                "bytes": 2,
+                "created_at": 1,
+                "filename": "f.jsonl",
+                "purpose": "batch",
+            },
+        )
+        litellm.file_retrieve(file_id="file-1", custom_llm_provider="hosted_vllm")
+
+    assert route.calls.last.request.url.host == expected_host
+    assert route.calls.last.request.headers["authorization"] == expected_authorization

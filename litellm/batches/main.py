@@ -32,7 +32,7 @@ from litellm.llms.azure.common_utils import resolve_azure_api_key
 from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
-from litellm.llms.openai.common_utils import resolve_openai_compatible_api_key
+from litellm.llms.openai.common_utils import resolve_openai_compatible_api_base, resolve_openai_compatible_api_key
 from litellm.llms.openai.openai import OpenAIBatchesAPI
 from litellm.llms.vertex_ai.batches.handler import VertexAIBatchPrediction
 from litellm.llms.xai.batches.handler import XAIBatchesHandler
@@ -292,13 +292,7 @@ def create_batch(
         api_base: str | None = None
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
             # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-            api_base = (
-                optional_params.api_base
-                or litellm.api_base
-                or os.getenv("OPENAI_BASE_URL")
-                or os.getenv("OPENAI_API_BASE")
-                or "https://api.openai.com/v1"
-            )
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base, custom_llm_provider)
             organization: Final = (
                 optional_params.organization
                 or litellm.organization
@@ -306,7 +300,9 @@ def create_batch(
                 or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
             )
             # set API KEY
-            api_key = resolve_openai_compatible_api_key(optional_params.api_key, custom_llm_provider)
+            api_key = resolve_openai_compatible_api_key(
+                optional_params.api_key, custom_llm_provider, optional_params.api_base
+            )
 
             response = openai_batches_instance.create_batch(
                 api_base=api_base,
@@ -445,13 +441,7 @@ def _handle_retrieve_batch_providers_without_provider_config(
     api_base: str | None = None
     if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
         # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-        api_base = (
-            optional_params.api_base
-            or litellm.api_base
-            or os.getenv("OPENAI_BASE_URL")
-            or os.getenv("OPENAI_API_BASE")
-            or "https://api.openai.com/v1"
-        )
+        api_base = resolve_openai_compatible_api_base(optional_params.api_base, custom_llm_provider)
         organization: Final = (
             optional_params.organization
             or litellm.organization
@@ -459,7 +449,9 @@ def _handle_retrieve_batch_providers_without_provider_config(
             or None  # default - https://github.com/openai/openai-python/blob/284c1799070c723c6a553337134148a7ab088dd8/openai/util.py#L105
         )
         # set API KEY
-        api_key = resolve_openai_compatible_api_key(optional_params.api_key, custom_llm_provider)
+        api_key = resolve_openai_compatible_api_key(
+            optional_params.api_key, custom_llm_provider, optional_params.api_base
+        )
 
         response = openai_batches_instance.retrieve_batch(
             _is_async=_is_async,
@@ -758,7 +750,9 @@ def list_batches(
             custom_llm_provider=custom_llm_provider,
             **kwargs,
         )
-        api_key = resolve_openai_compatible_api_key(optional_params.api_key, custom_llm_provider)
+        api_key = resolve_openai_compatible_api_key(
+            optional_params.api_key, custom_llm_provider, optional_params.api_base
+        )
         ### TIMEOUT LOGIC ###
         timeout = optional_params.timeout or kwargs.get("request_timeout", 600) or 600
         # set timeout for 10 minutes by default
@@ -787,13 +781,7 @@ def list_batches(
             )
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
             # for deepinfra/perplexity/anyscale/groq we check in get_llm_provider and pass in the api base from there
-            api_base = (
-                optional_params.api_base
-                or litellm.api_base
-                or os.getenv("OPENAI_BASE_URL")
-                or os.getenv("OPENAI_API_BASE")
-                or "https://api.openai.com/v1"
-            )
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base, custom_llm_provider)
             organization: Final = (
                 optional_params.organization
                 or litellm.organization
@@ -983,17 +971,13 @@ def cancel_batch(
             )
         api_base: str | None = None
         if custom_llm_provider in OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS:
-            api_base = (
-                optional_params.api_base
-                or litellm.api_base
-                or os.getenv("OPENAI_BASE_URL")
-                or os.getenv("OPENAI_API_BASE")
-                or "https://api.openai.com/v1"
-            )
+            api_base = resolve_openai_compatible_api_base(optional_params.api_base, custom_llm_provider)
             organization: Final = (
                 optional_params.organization or litellm.organization or os.getenv("OPENAI_ORGANIZATION", None) or None
             )
-            api_key = resolve_openai_compatible_api_key(optional_params.api_key, custom_llm_provider)
+            api_key = resolve_openai_compatible_api_key(
+                optional_params.api_key, custom_llm_provider, optional_params.api_base
+            )
 
             response = openai_batches_instance.cancel_batch(
                 _is_async=_is_async,
