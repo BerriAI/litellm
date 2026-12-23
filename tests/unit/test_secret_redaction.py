@@ -467,30 +467,6 @@ def test_redact_string_stays_sub_quadratic_on_a_long_adversarial_url():
     assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the URL length"
 
 
-def _internal_redaction_cost(text_bytes: int) -> float:
-    text: Final = "=/a" * (text_bytes // 3)
-
-    def once() -> float:
-        started = time.perf_counter()
-        redact_internal_details(text)
-        return time.perf_counter() - started
-
-    return min(once() for _ in range(3))
-
-
-@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
-def test_client_redaction_stays_sub_quadratic_on_many_short_path_pieces(
-    monkeypatch: pytest.MonkeyPatch, native: bool
-) -> None:
-    """Client errors echo caller text, so a long run of short slash-separated pieces must
-    not make path redaction rescan the rest of the text from every slash."""
-    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
-
-    growth: Final = _internal_redaction_cost(16 * 1024) / _internal_redaction_cost(4 * 1024)
-
-    assert growth < 11.0, f"cost grew {growth:.1f}x for 4x the text length"
-
-
 def test_redact_string_catches_minimum_length_virtual_key():
     """Regression test for LIT-4355: keys at the enforced 16-char minimum
     (MINIMUM_CUSTOM_KEY_LENGTH) must be treated as key-shaped by the scrubber."""

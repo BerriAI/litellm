@@ -5638,7 +5638,7 @@ class TestHandleLLMApiExceptionDictDetail:
         with pytest.raises(HTTPException) as answered:
             await processor._handle_llm_api_exception(
                 e=limited,
-                user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+                user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>"),
                 proxy_logging_obj=proxy_logging_obj,
             )
         assert answered.value.status_code == 429

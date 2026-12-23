@@ -568,10 +568,19 @@ mod tests {
 
     #[rstest::rstest]
     #[case::server_path("error at /etc/secrets/config", "error at REDACTED")]
-    #[case::nested_system_folder("open failed at /app/tmp/cache/key.json", "open failed at REDACTED")]
-    #[case::relative_paths("cannot read ./var/lib/x and ../tmp/y", "cannot read REDACTED and REDACTED")]
+    #[case::nested_system_folder(
+        "open failed at /app/tmp/cache/key.json",
+        "open failed at REDACTED"
+    )]
+    #[case::relative_paths(
+        "cannot read ./var/lib/x and ../tmp/y",
+        "cannot read REDACTED and REDACTED"
+    )]
     #[case::file_url_path("loaded file:///tmp/model.bin", "loaded file://REDACTED")]
-    #[case::double_slash_path("model hosted_vllm//mnt/models/llama-3 failed", "model hosted_vllm/REDACTED failed")]
+    #[case::double_slash_path(
+        "model hosted_vllm//mnt/models/llama-3 failed",
+        "model hosted_vllm/REDACTED failed"
+    )]
     #[case::empty_host_url_path("socket unix:///var/run/engine.sock", "socket unix://REDACTED")]
     #[case::absolute_sqlite_path("db sqlite:////tmp/cache.db", "db sqlite:///REDACTED")]
     #[case::url_path_with_system_folder_is_kept(
