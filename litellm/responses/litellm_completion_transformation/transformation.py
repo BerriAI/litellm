@@ -2509,7 +2509,9 @@ class LiteLLMCompletionResponsesConfig:
             )
 
         def _calls_only_client_tools(msg: object) -> bool:
-            call_ids: Final = tuple(str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg)))
+            call_ids: Final = tuple(
+                str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg))
+            )
             return (
                 isinstance(_content(msg), (str, type(None)))
                 and bool(call_ids)
