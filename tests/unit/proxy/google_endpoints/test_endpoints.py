@@ -3,6 +3,7 @@ Test for google_endpoints/endpoints.py
 """
 
 import asyncio
+import itertools
 import json
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -267,6 +268,7 @@ _VERTEX_FREE_GROUP: Final = "vertex-free"
 _VERTEX_UNPRICED_GROUP: Final = "vertex-unpriced"
 _VERTEX_INPUT_ONLY_GROUP: Final = "vertex-input-only"
 _SPLIT_GROUP: Final = "vertex-split"
+_SLASHED_VERTEX_GROUP: Final = "google/vertex-argon"
 _SHARED_GROUP: Final = "vertex-shared"
 _LITERAL_STAR_ACCESS_GROUP: Final = "vertex-sha*"
 _SPLIT_DEPLOYMENTS: Final = MappingProxyType({"split-east": "east-project", "split-west": "west-project"})
@@ -276,10 +278,16 @@ _VERTEX_COLLECTION_URL: Final = (
 _VERTEX_INTERACTION_URL: Final = f"{_VERTEX_COLLECTION_URL}/{_INTERACTION_ID}"
 _GEMINI_INTERACTION_URL: Final = f"https://generativelanguage.googleapis.com/v1beta/interactions/{_INTERACTION_ID}"
 _INTERACTION: Final = {"id": _INTERACTION_ID, "object": "interaction", "status": "cancelled"}
-_BY_ID_CALLS: Final = (
-    ("GET", f"/v1beta/interactions/{_INTERACTION_ID}", ""),
-    ("DELETE", f"/v1beta/interactions/{_INTERACTION_ID}", ""),
-    ("POST", f"/v1beta/interactions/{_INTERACTION_ID}/cancel", "/cancel"),
+_GEMINI_REPLY: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi there"}]}, "finishReason": "STOP"}],
+    "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2, "totalTokenCount": 6},
+}
+_INTERACTIONS_COLLECTIONS: Final = ("/v1beta/interactions", "/v1/interactions")
+_BY_ID_CALLS: Final = tuple(
+    (method, f"{collection}/{_INTERACTION_ID}{suffix}", suffix)
+    for collection, (method, suffix) in itertools.product(
+        _INTERACTIONS_COLLECTIONS, (("GET", ""), ("DELETE", ""), ("POST", "/cancel"))
+    )
 )
 _BY_ID_ROUTES: Final = tuple((method, path) for method, path, _ in _BY_ID_CALLS)
 
@@ -342,6 +350,7 @@ def interactions_proxy(
     router: Final = litellm.Router(
         model_list=[
             _vertex_deployment(_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
+            _vertex_deployment(_SLASHED_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
             _vertex_deployment(_VERTEX_DEEP_RESEARCH_GROUP, f"vertex_ai/{_DEEP_RESEARCH_AGENT}"),
             _vertex_deployment(
                 _VERTEX_PRICED_GROUP,
@@ -681,14 +690,13 @@ def _completed_deep_research(respx_mock: respx.MockRouter) -> respx.Route:
     )
 
 
+@pytest.mark.parametrize("collection", _INTERACTIONS_COLLECTIONS)
 def test_routed_create_with_an_agent_sends_the_agent_with_the_deployment_credentials_and_bills_the_agent(
-    interactions_proxy: TestClient, respx_mock: respx.MockRouter
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, collection: str
 ) -> None:
     upstream: Final = _completed_deep_research(respx_mock)
 
-    response: Final = interactions_proxy.post(
-        "/v1beta/interactions", json=_deep_research_create(_VERTEX_DEEP_RESEARCH_GROUP)
-    )
+    response: Final = interactions_proxy.post(collection, json=_deep_research_create(_VERTEX_DEEP_RESEARCH_GROUP))
 
     assert response.status_code == 200, response.text
     assert json.loads(upstream.calls.last.request.content) == {
@@ -809,6 +817,7 @@ def test_a_key_allowed_the_agent_deployment_runs_the_agent(
         ),
     ),
 )
+@pytest.mark.parametrize("collection", _INTERACTIONS_COLLECTIONS)
 def test_a_restricted_key_cannot_run_an_agent_it_was_not_given_the_deployment_for(
     interactions_proxy: TestClient,
     respx_mock: respx.MockRouter,
@@ -817,10 +826,11 @@ def test_a_restricted_key_cannot_run_an_agent_it_was_not_given_the_deployment_fo
     teams: tuple[LiteLLM_TeamTableCachedObj, ...],
     model_group: str,
     status_code: int,
+    collection: str,
 ) -> None:
     with _cached_key(key, *teams) as authorization:
         response: Final = interactions_proxy.post(
-            "/v1beta/interactions", json=_deep_research_create(model_group), headers={"authorization": authorization}
+            collection, json=_deep_research_create(model_group), headers={"authorization": authorization}
         )
 
     assert response.status_code == status_code, response.text
@@ -828,14 +838,15 @@ def test_a_restricted_key_cannot_run_an_agent_it_was_not_given_the_deployment_fo
     assert not google_oauth.calls
 
 
+@pytest.mark.parametrize("collection", _INTERACTIONS_COLLECTIONS)
 def test_routed_create_without_an_agent_still_sends_the_deployment_model(
-    interactions_proxy: TestClient, respx_mock: respx.MockRouter
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, collection: str
 ) -> None:
     upstream: Final = respx_mock.post(_VERTEX_COLLECTION_URL).mock(
         return_value=httpx.Response(200, json={"id": _INTERACTION_ID, "object": "interaction", "status": "completed"})
     )
 
-    response: Final = interactions_proxy.post("/v1beta/interactions", json={"model": _VERTEX_GROUP, "input": "Hi"})
+    response: Final = interactions_proxy.post(collection, json={"model": _VERTEX_GROUP, "input": "Hi"})
 
     assert response.status_code == 200, response.text
     assert json.loads(upstream.calls.last.request.content) == {"model": "gemini-4-argon", "input": "Hi"}
@@ -1076,3 +1087,47 @@ def test_a_follow_up_reaches_a_deployment_the_callers_grant_covers(
 
     assert response.status_code == 200, response.text
     assert upstream.call_count == 1
+
+
+def _gemini_action_reply(request: httpx.Request) -> httpx.Response:
+    action: Final = request.url.path.rsplit(":", 1)[1]
+    match action:
+        case "generateContent":
+            return httpx.Response(200, json=_GEMINI_REPLY)
+        case "streamGenerateContent":
+            return httpx.Response(
+                200, text=f"data: {json.dumps(_GEMINI_REPLY)}\n\n", headers={"content-type": "text/event-stream"}
+            )
+        case "countTokens":
+            return httpx.Response(200, json={"totalTokens": 7})
+        case _:
+            raise AssertionError(action)
+
+
+@pytest.mark.parametrize("version", ["/v1beta", "/v1", ""])
+@pytest.mark.parametrize("model", [_VERTEX_GROUP, _SLASHED_VERTEX_GROUP])
+@pytest.mark.parametrize(
+    ("action", "answer"),
+    [("generateContent", "Hi there"), ("streamGenerateContent", "Hi there"), ("countTokens", "7")],
+)
+def test_a_google_model_action_post_reaches_the_deployment_under_every_api_version(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, version: str, model: str, action: str, answer: str
+) -> None:
+    upstream: Final = respx_mock.post(url__regex=rf"/models/gemini-4-argon:{action}").mock(
+        side_effect=_gemini_action_reply
+    )
+
+    response: Final = interactions_proxy.post(f"{version}/models/{model}:{action}", json=_CONTENTS)
+
+    assert response.status_code == 200, response.text
+    assert answer in response.text
+    assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize("version", ["/v1beta", "/v1", ""])
+def test_proxy_openapi_documents_stream_generate_content_as_server_sent_events(version: str) -> None:
+    from litellm.proxy.proxy_server import app
+
+    operation: Final = app.openapi()["paths"][f"{version}/models/{{model_name}}:streamGenerateContent"]["post"]
+
+    assert "text/event-stream" in operation["responses"]["200"]["content"]

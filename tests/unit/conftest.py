@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Container, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -153,6 +153,7 @@ from litellm._logging import ALL_LOGGERS  # noqa: E402  # same import-time depen
 from litellm.anthropic_beta_headers_manager import (
     reload_beta_headers_config,  # noqa: E402  # same import-time dependency
 )
+from litellm.cost.row_configs import ROW_CONFIG_TYPES  # noqa: E402  # same import-time dependency
 from litellm.litellm_core_utils.cached_imports import (  # noqa: E402  # same import-time dependency
     clear_cached_imports,
 )
@@ -534,6 +535,35 @@ def isolate_model_catalog() -> Iterator[None]:
     litellm.get_model_info.cache_clear()
 
 
+def _config_object_keys(entry: Mapping[str, object], flat_key: str) -> tuple[tuple[dict[str, object], str], ...]:
+    return tuple(
+        (written, key)
+        for row_key, config_type in ROW_CONFIG_TYPES.items()
+        for written in (entry.get(row_key),)
+        if isinstance(written, dict)
+        for key in written
+        if config_type.flat_name(key) == flat_key
+    )
+
+
+def write_cost_map_field(monkeypatch: pytest.MonkeyPatch, model_cost_key: str, flat_key: str, value: object) -> None:
+    """Writes a field on a cost map row, in its flat key and in every config object of the row that carries it."""
+    entry: Final = litellm.model_cost[model_cost_key]
+    monkeypatch.setitem(entry, flat_key, value)
+    for config_object, key in _config_object_keys(entry, flat_key):
+        monkeypatch.setitem(config_object, key, value)
+    litellm.get_model_info.cache_clear()
+
+
+def remove_cost_map_field(monkeypatch: pytest.MonkeyPatch, model_cost_key: str, flat_key: str) -> None:
+    """Removes a field from a cost map row, from its flat key and from every config object of the row that carries it."""
+    entry: Final = litellm.model_cost[model_cost_key]
+    monkeypatch.delitem(entry, flat_key)
+    for config_object, key in _config_object_keys(entry, flat_key):
+        monkeypatch.delitem(config_object, key)
+    litellm.get_model_info.cache_clear()
+
+
 @pytest.fixture
 def local_model_cost_map(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
@@ -565,11 +595,13 @@ def set_native_structured_output(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> Callable[[str, NativeStructuredOutputKey], None]:
     def set_flags(model_cost_key: str, native_key: NativeStructuredOutputKey) -> None:
-        entry: Final = litellm.model_cost[model_cost_key]
-        monkeypatch.setitem(entry, "supports_native_structured_output", native_key == "legacy")
-        monkeypatch.setitem(entry, "supports_bedrock_native_structured_output", native_key in ("bedrock", "default"))
-        monkeypatch.setitem(entry, "supports_bedrock_native_structured_output_by_default", native_key == "default")
-        litellm.get_model_info.cache_clear()
+        flags: Final = {
+            "supports_native_structured_output": native_key == "legacy",
+            "supports_bedrock_native_structured_output": native_key in ("bedrock", "default"),
+            "supports_bedrock_native_structured_output_by_default": native_key == "default",
+        }
+        for flat_key, supported in flags.items():
+            write_cost_map_field(monkeypatch, model_cost_key, flat_key, supported)
 
     return set_flags
 

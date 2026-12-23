@@ -200,6 +200,7 @@ make help                       # Show all available commands
 make install-dev               # Install development dependencies
 make install-proxy-dev         # Install proxy development dependencies
 make install-test-deps         # Install the full local test environment
+make run-proxy                 # Install proxy dependencies and start the local proxy with ./config.yaml and .env if present
 make format                    # Apply ruff format code formatting
 make format-check              # Check ruff format formatting (matches CI)
 make lint                      # Run all linting checks
@@ -257,9 +258,9 @@ For bug fixes, show the failure that was reported at the merge base and the fix 
 
 For proxy PRs, a good proof looks like this:
 
-1. Install the proxy dependencies with `make install-proxy-dev`, then start the proxy from your branch with a config that has the model you changed, `uv run litellm --config your_config.yaml --detailed_debug`
+1. Start the proxy from your branch with a config that has the model you changed, `make run-proxy ARGS="--config your_config.yaml --detailed_debug"`, which installs the proxy dependencies first
 2. Send the request a user would send with `curl`, and paste both the command and the response. When cost or routing is involved, include the response headers, since `x-litellm-response-cost` is what the user sees
-3. For a bug fix do this twice using the before and after revisions above. Find the merge base with `git merge-base origin/main HEAD` (substitute your remote for BerriAI/litellm in a fork clone)
+3. For a bug fix do this twice using the before and after revisions above. Find the merge base with `git merge-base origin/main HEAD` (substitute your remote for BerriAI/litellm in a fork clone). A merge base from before `make run-proxy` existed starts the proxy with `make install-proxy-dev`, then `uv run --no-sync prisma generate --schema litellm/proxy/schema.prisma` when your `.env` sets a `DATABASE_URL`, and then `uv run litellm --config your_config.yaml --detailed_debug`
 4. If your change is reachable from more than one endpoint (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`), show each one
 5. If the request can stream, show a `"stream": true` run too, because streaming builds usage and cost on a different path. A stream sends its headers before its usage exists, so show the `usage.cost` on the last chunk, which `/v1/chat/completions` sends when the request has `"stream_options": {"include_usage": true}` and other endpoints send with `include_cost_in_streaming_usage: true` under `litellm_settings`, or, when the proxy has a database, the request's row on the Admin UI's Logs page or `GET /spend/logs`
 6. For UI changes, add before and after screenshots and name the page
@@ -293,11 +294,11 @@ Provider work (a new provider, a new parameter, a new usage or cost field) is th
 To run the proxy server locally:
 
 ```bash
-# Install proxy dependencies
-make install-proxy-dev
+# Install the proxy dependencies, then start the proxy server with ./config.yaml (when it exists) and .env
+make run-proxy
 
-# Start the proxy server
-uv run litellm --config your_config.yaml
+# Pass any other proxy flags through ARGS, a later --config wins over ./config.yaml
+make run-proxy ARGS="--config your_config.yaml --detailed_debug"
 ```
 
 ### Docker Development

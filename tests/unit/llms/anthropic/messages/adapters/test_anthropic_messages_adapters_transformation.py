@@ -1293,6 +1293,73 @@ def test_chat_translation_ignores_leading_claude_code_billing_header(as_blocks: 
     assert request["system"] == with_billing
 
 
+_APPLICATION_INFERENCE_PROFILE_ARN: Final = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123def456"
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "base_model", "keeps_billing_header"),
+    [
+        ("converse/us.anthropic.claude-fable-5-2", "bedrock", None, True),
+        ("us.anthropic.claude-opus-5", "bedrock", None, True),
+        ("converse/us.amazon.nova-pro-v1:0", "bedrock", None, False),
+        ("anthropic/claude-fable-5-2", "openrouter", None, False),
+        ("us.anthropic.claude-fable-5-2", None, None, False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", None, True),
+        (f"converse/{_APPLICATION_INFERENCE_PROFILE_ARN}", "bedrock", None, True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "bedrock/us.anthropic.claude-fable-5-2", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "anthropic/claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "gpt-4o", False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "us.amazon.nova-pro-v1:0", False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, None, None, False),
+    ],
+)
+def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_claude(
+    model: str, custom_llm_provider: str | None, base_model: str | None, keeps_billing_header: bool
+) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise."}],
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request,
+        custom_llm_provider=custom_llm_provider,
+        deployment_model_info={"base_model": base_model} if base_model else None,
+    )
+
+    assert translated["messages"][0] == {
+        "role": "system",
+        "content": [
+            *([{"type": "text", "text": billing}] if keeps_billing_header else []),
+            {"type": "text", "text": "Be concise."},
+        ],
+    }
+
+
+@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
+def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(model: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": f"{billing}\nBe concise.\nAnswer in French.",
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider="bedrock"
+    )
+
+    assert translated["messages"][0] == {
+        "role": "system",
+        "content": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise.\nAnswer in French."}],
+    }
+
+
 @pytest.mark.parametrize(
     "system",
     [
@@ -3087,6 +3154,65 @@ def test_adaptive_thinking_output_config_effort_preserved_for_claude_model(model
     assert on_the_wire["output_config"] == {"effort": "max"}
 
 
+@pytest.mark.parametrize(
+    "blue_model, red_model",
+    [
+        ("converse/global.openai.gpt-daybreak-blue-6-sol", "converse/global.openai.gpt-6-cyber"),
+        ("global.openai.gpt-daybreak-blue-6-sol", "global.openai.gpt-6-cyber"),
+    ],
+)
+def test_claude_code_adaptive_thinking_reaches_daybreak_blue_on_converse_as_reasoning_effort(
+    blue_model: str, red_model: str, local_model_cost_map: None
+) -> None:
+    """Claude Code sends ``thinking: {"type": "adaptive"}`` plus ``output_config.effort``. For a GPT target the
+    adapter turns that into ``reasoning_effort``, and Converse has to send it as ``reasoning.effort``. Daybreak
+    Blue used to get an Anthropic ``thinking`` block instead (Bedrock 400) while Red, whose row is identical
+    except for the name, got ``reasoning.effort``; the two must now leave byte-identical.
+
+    The body carries a tool, as every Claude Code request does: without one, an unprefixed GPT 5.6+ id such as
+    Red goes to bedrock-runtime's native Chat Completions instead of Converse."""
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+    from litellm.types.llms.anthropic import AnthropicMessagesRequest
+    from litellm.utils import get_optional_params
+
+    def converse_reasoning_fields(model: str) -> Mapping[str, object]:
+        anthropic_request: Final = AnthropicMessagesRequest(
+            model=model,
+            max_tokens=32000,
+            messages=[{"role": "user", "content": "hi"}],
+            thinking={"type": "adaptive", "display": "omitted"},
+            output_config={"effort": "high"},
+            tools=[
+                {
+                    "name": "Read",
+                    "description": "Read a file from the local filesystem.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"file_path": {"type": "string"}},
+                        "required": ["file_path"],
+                    },
+                }
+            ],
+        )
+        openai_request, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+            anthropic_message_request=anthropic_request
+        )
+        request_kwargs: Final = {
+            key: openai_request[key]
+            for key in ("reasoning_effort", "thinking", "output_config", "tools")
+            if key in openai_request
+        }
+        optional_params: Final = get_optional_params(model=model, custom_llm_provider="bedrock", **request_kwargs)
+        _, additional_request_params, _, _ = AmazonConverseConfig()._prepare_request_params(optional_params, model)
+        return additional_request_params
+
+    blue: Final = converse_reasoning_fields(blue_model)
+
+    assert "thinking" not in blue
+    assert blue["reasoning"] == {"effort": "high"}
+    assert blue == converse_reasoning_fields(red_model)
+
+
 def test_adaptive_thinking_format_only_output_config_not_forwarded_for_claude_model():
     """When `output_config` carries only `format`, nothing effort-bearing remains, so the
     translator must not forward an empty `output_config` dict."""
@@ -3211,6 +3337,23 @@ def test_stop_sequences_translated_to_stop_for_non_claude_model():
 
     assert openai_request["stop"] == ["</block>"]
     assert "stop_sequences" not in openai_request
+
+
+@pytest.mark.parametrize(
+    ("anthropic_tier", "openai_tier"),
+    [("standard_only", "default"), ("auto", "auto")],
+)
+def test_anthropic_service_tier_translated_to_openai_tier_for_non_claude_model(
+    anthropic_tier: str, openai_tier: str
+) -> None:
+    completion_kwargs, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+        max_tokens=64,
+        messages=[{"role": "user", "content": "hi"}],
+        model="azure/gpt-4.1",
+        extra_kwargs={"service_tier": anthropic_tier},
+    )
+
+    assert completion_kwargs.get("service_tier") == openai_tier, completion_kwargs
 
 
 def test_empty_stop_sequences_does_not_set_stop():
@@ -4719,6 +4862,30 @@ def test_translate_anthropic_tool_choice_none():
 
     result = adapter.translate_anthropic_tool_choice_to_openai({"type": "none"})
     assert result == "none"
+
+
+_OVERSIZED_TOOL_CHOICE_TYPE = "x" * 5000
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "expected_message"),
+    [
+        ({"name": "get_weather"}, "tool_choice.type: Field required"),
+        ({"type": "web_search"}, "Input tag 'web_search' found using 'type'"),
+        ({"type": _OVERSIZED_TOOL_CHOICE_TYPE}, "Input tag <str> found using 'type'"),
+        ({"type": ["tool"]}, "Input tag <list> found using 'type'"),
+        ("auto", "tool_choice: Input should be a valid dictionary"),
+        ({"type": "tool", "name": 5}, "tool_choice.tool.name: Input should be a valid string"),
+        ({"type": "tool", "name": None}, "tool_choice.tool.name: Input should be a valid string"),
+    ],
+)
+def test_translate_anthropic_tool_choice_rejects_malformed_choice_with_400(tool_choice, expected_message):
+    with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(tool_choice)
+
+    assert raised.value.status_code == 400
+    assert expected_message in raised.value.message
+    assert _OVERSIZED_TOOL_CHOICE_TYPE not in raised.value.message
 
 
 # ---------------------------------------------------------------------------
@@ -7487,9 +7654,7 @@ _APPLICATION_INFERENCE_PROFILE: Final = (
         pytest.param(None, True, {}, False, id="no_thinking_drop_params"),
         pytest.param({"type": "enabled", "budget_tokens": 1024}, False, {}, True, id="thinking"),
         pytest.param({"type": "enabled", "budget_tokens": 1024}, True, {}, True, id="thinking_drop_params"),
-        pytest.param(
-            None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"
-        ),
+        pytest.param(None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"),
         pytest.param(
             None,
             True,

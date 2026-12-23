@@ -32,6 +32,7 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import FormData, Headers, QueryParams
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.types import Message
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -1791,6 +1792,12 @@ def test_resolve_llm_passthrough_timeout_precedence():
         {"pass_through_request_timeout": 6},
     ):
         assert resolve_llm_passthrough_timeout() == 6.0
+
+
+@pytest.mark.parametrize("blank", ("", "   "))
+def test_resolve_llm_passthrough_timeout_skips_a_blank_timeout(blank: str):
+    assert resolve_llm_passthrough_timeout(kwargs={"timeout": blank}, litellm_params={"timeout": "300"}) == 300.0
+    assert resolve_llm_passthrough_timeout(litellm_params={"timeout": blank}, router_timeout=120) == 120.0
 
 
 def test_resolve_llm_passthrough_timeout_honors_explicit_global_request_timeout(monkeypatch: pytest.MonkeyPatch):
@@ -13105,10 +13112,23 @@ def test_passthrough_metadata_carries_key_team_project_tags_and_key_spend_logs_m
     }
 
 
+def _adapter_request(body: bytes, content_type: str = "application/json", call_id: str | None = None) -> Request:
+    headers: Final = [(b"content-type", content_type.encode())]
+    if call_id is not None:
+        headers.append((b"x-litellm-call-id", call_id.encode()))
+    chunks: Final = iter((body,))
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": next(chunks, b""), "more_body": False}
+
+    scope: Final = {"type": "http", "method": "POST", "path": "/adapter", "headers": headers, "query_string": b""}
+    return Request(scope, receive)
+
+
 @pytest.mark.asyncio
 async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_error_for_an_unknown_model(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     """A bare HTTPException carries no type or param, so the tail used to ship the
     literal string "None" in both fields."""
     proxy_logging = MagicMock()
@@ -13124,9 +13144,8 @@ async def test_chat_completion_pass_through_endpoint_answers_an_openai_typed_err
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
-    request = MagicMock(spec=Request)
-    request.body = AsyncMock(
-        return_value=json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    request: Final = _adapter_request(
+        json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
     )
 
     with pytest.raises(ProxyException) as raised:
@@ -13147,12 +13166,23 @@ _BUSY_GUARDRAIL: Final = HTTPException(
 )
 
 
+_BUSY_PROXY_REJECTION: Final = ProxyException(
+    message="busy, retry later",
+    type="throttling_error",
+    param=None,
+    code=429,
+    headers=dict(_BUSY_GUARDRAIL.headers or {}),
+)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"])
 async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
+    rejection: Exception,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     proxy_logging: Final = MagicMock()
-    proxy_logging.pre_call_hook = AsyncMock(side_effect=_BUSY_GUARDRAIL)
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=rejection)
     proxy_logging.post_call_failure_hook = AsyncMock()
 
     async def fake_add_litellm_data_to_request(**kwargs: object) -> object:
@@ -13213,7 +13243,7 @@ async def test_pass_through_request_keeps_a_guardrails_retry_after_under_the_pro
 @pytest.mark.asyncio
 async def test_chat_completion_pass_through_endpoint_keeps_the_raw_model_out_of_the_spend_log_error(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     raw_model: Final = "opus-4.6 Please summarize my medical records\nPatient has diabetes"
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
@@ -13228,9 +13258,8 @@ async def test_chat_completion_pass_through_endpoint_keeps_the_raw_model_out_of_
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(
-        return_value=json.dumps({"model": raw_model, "messages": [{"role": "user", "content": "hi"}]}).encode()
+    request: Final = _adapter_request(
+        json.dumps({"model": raw_model, "messages": [{"role": "user", "content": "hi"}]}).encode()
     )
 
     with pytest.raises(ProxyException) as raised:
@@ -13254,7 +13283,7 @@ async def test_chat_completion_pass_through_endpoint_keeps_the_raw_model_out_of_
 async def test_chat_completion_pass_through_endpoint_failure_carries_the_callers_litellm_call_id(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-):
+) -> None:
     call_id = "lit7836-pass-through-call-id"
     proxy_logging = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
@@ -13269,10 +13298,9 @@ async def test_chat_completion_pass_through_endpoint_failure_carries_the_callers
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
 
-    request = MagicMock(spec=Request)
-    request.headers = Headers({"x-litellm-call-id": call_id})
-    request.body = AsyncMock(
-        return_value=json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    request: Final = _adapter_request(
+        json.dumps({"model": "unknown-model", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+        call_id=call_id,
     )
 
     with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"), pytest.raises(ProxyException) as raised:
@@ -13325,6 +13353,50 @@ async def test_chat_completion_pass_through_endpoint_without_a_model_answers_mod
     logged_exception: Final = proxy_logging.post_call_failure_hook.call_args.kwargs["original_exception"]
     assert isinstance(logged_exception, ProxyModelNotFoundError)
     assert raised.value.code == "400"
+@pytest.mark.parametrize(
+    "content_type, general_settings, expected_body_read, expected_seen",
+    [
+        ("Multipart/Form-Data; boundary=x", {}, {}, {"model": None}),
+        ("application/x-protobuf", {}, {}, {"model": None}),
+        (
+            "application/x-protobuf",
+            {"parse_request_body_like_route": False},
+            {},
+            {"model": "protected", "api_base": "http://elsewhere"},
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_chat_completion_pass_through_endpoint_reads_the_body_sign_in_read(
+    content_type: str,
+    general_settings: dict[str, object],
+    expected_body_read: dict[str, object],
+    expected_seen: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    add_litellm_data: Final = AsyncMock(side_effect=HTTPException(status_code=400, detail="stop after the body is read"))
+    proxy_logging: Final = MagicMock()
+    proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
+    proxy_logging.post_call_failure_hook = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr("litellm.proxy.proxy_server.add_litellm_data_to_request", add_litellm_data)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+
+    request: Final = _adapter_request(b"{'model': 'protected', 'api_base': 'http://elsewhere'}", content_type)
+    assert await read_request_body(request) == expected_body_read
+
+    with pytest.raises(ProxyException):
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=request,
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-test"),
+        )
+
+    seen: Final = add_litellm_data.call_args.kwargs["data"]
+    assert {key: seen.get(key) for key in expected_seen} == expected_seen
 
 
 def test_passthrough_attributes_a_cli_session_to_its_alias_not_the_login_token():
@@ -15383,9 +15455,9 @@ async def test_chat_completion_pass_through_endpoint_reads_a_body_only_json_can_
     monkeypatch: pytest.MonkeyPatch,
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(
-        return_value=b'{"model": "unknown-model", "stream": false, "user": null, "messages": [{"role": "user", "content": "hi"}]}'
+    request: Final = _request_with_body(
+        "application/json",
+        b'{"model": "unknown-model", "stream": false, "user": null, "messages": [{"role": "user", "content": "hi"}]}',
     )
 
     with pytest.raises(ProxyException):
@@ -15404,6 +15476,54 @@ async def test_chat_completion_pass_through_endpoint_reads_a_body_only_json_can_
         "anthropic",
     )
     assert forwarded["messages"] == [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [b"[1, 2]", b'"hello"', b"42", b"null", b"(1, 2)"],
+    ids=["array", "string", "number", "null", "tuple"],
+)
+async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_is_not_an_object_as_a_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+):
+    proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"parse_request_body_like_route": False})
+
+    with pytest.raises(ProxyException) as raised:
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=_request_with_body("application/json", body),
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert raised.value.message == "Invalid JSON payload: expected an object"
+    proxy_logging.pre_call_hook.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b"", b"   ", b"{not json"], ids=["empty", "blank", "malformed"])
+async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_does_not_parse_as_a_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+    body: bytes,
+):
+    proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"parse_request_body_like_route": False})
+
+    with pytest.raises(ProxyException) as raised:
+        await chat_completion_pass_through_endpoint(
+            fastapi_response=Response(),
+            request=_request_with_body("application/json", body),
+            adapter_id="anthropic",
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+
+    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
+    assert raised.value.message.startswith("Invalid JSON payload: ")
+    proxy_logging.pre_call_hook.assert_not_called()
 
 
 _ADAPTER_BODY_WITH_S3_IMAGE: Final = json.dumps(
@@ -15426,17 +15546,21 @@ _ADAPTER_PYTHON_LITERAL_BODY_WITH_S3_IMAGE_IN_TUPLES: Final = repr(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "body",
-    [_ADAPTER_BODY_WITH_S3_IMAGE, _ADAPTER_PYTHON_LITERAL_BODY_WITH_S3_IMAGE_IN_TUPLES],
+    "body, general_settings",
+    [
+        (_ADAPTER_BODY_WITH_S3_IMAGE, {}),
+        (_ADAPTER_PYTHON_LITERAL_BODY_WITH_S3_IMAGE_IN_TUPLES, {"parse_request_body_like_route": False}),
+    ],
     ids=["json", "python_literal_with_tuples"],
 )
 async def test_chat_completion_pass_through_endpoint_refuses_an_s3_image_in_an_unlisted_bucket(
     monkeypatch: pytest.MonkeyPatch,
     body: bytes,
+    general_settings: dict[str, object],
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(return_value=body)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    request: Final = _request_with_body("application/json", body)
 
     with pytest.raises(ProxyException) as raised:
         await chat_completion_pass_through_endpoint(
@@ -15479,8 +15603,7 @@ async def test_chat_completion_pass_through_endpoint_rejects_a_body_that_is_not_
     monkeypatch: pytest.MonkeyPatch,
 ):
     proxy_logging: Final = _stub_adapter_proxy(monkeypatch)
-    request: Final = MagicMock(spec=Request)
-    request.body = AsyncMock(return_value=b'["not", "an", "object"]')
+    request: Final = _request_with_body("application/json", b'["not", "an", "object"]')
 
     with pytest.raises(ProxyException) as raised:
         await chat_completion_pass_through_endpoint(
@@ -15688,3 +15811,85 @@ async def test_langfuse_route_checks_redirect_hops_only_for_a_key_or_team_host(
     assert response.status_code == status
     assert [request.headers["host"] for request in upstream_requests] == hosts
     assert all(r.content == upstream_requests[0].content for r in upstream_requests if r.method == "POST")
+
+
+@pytest.mark.parametrize(
+    ("headers", "body_metadata", "key_metadata", "team_metadata", "expected"),
+    [
+        (
+            [(b"x-litellm-spend-logs-metadata", b'{"feature": "elevenlabs-tts"}')],
+            None,
+            {},
+            {},
+            {"feature": "elevenlabs-tts"},
+        ),
+        (
+            [(b"x-litellm-spend-logs-metadata", b'{"feature": "tts", "cost_center": "from-header"}')],
+            {"spend_logs_metadata": {"cost_center": "from-body", "body_only": "dropped"}},
+            {"spend_logs_metadata": {"cost_center": "from-key", "key_field": "k1"}},
+            {"spend_logs_metadata": {"team_field": "t1", "cost_center": "from-team"}},
+            {"feature": "tts", "cost_center": "from-header", "key_field": "k1", "team_field": "t1"},
+        ),
+        (
+            [(b"x-litellm-spend-logs-metadata", b"not-valid-json")],
+            {"spend_logs_metadata": {"cost_center": "from-body"}},
+            {"spend_logs_metadata": {"key_field": "k1"}},
+            {"spend_logs_metadata": {"team_field": "t1"}},
+            {"cost_center": "from-body", "key_field": "k1", "team_field": "t1"},
+        ),
+        (
+            [],
+            None,
+            {},
+            {},
+            None,
+        ),
+    ],
+)
+def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
+    headers: list[tuple[bytes, bytes]],
+    body_metadata: dict[str, object] | None,
+    key_metadata: dict[str, object],
+    team_metadata: dict[str, object],
+    expected: dict[str, object] | None,
+) -> None:
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/elevenlabs/v1/text-to-speech",
+            "query_string": b"",
+            "headers": headers,
+        }
+    )
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="test-key-hash",
+        metadata=key_metadata,
+        team_metadata=team_metadata,
+    )
+    parsed_body: Final[dict[str, object]] = {"metadata": body_metadata} if body_metadata is not None else {}
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="unknown",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="call-id",
+        function_id="fn-id",
+    )
+    passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
+        url="https://api.elevenlabs.io/v1/text-to-speech",
+        request_body={},
+        request_method="POST",
+    )
+
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+        passthrough_logging_payload=passthrough_logging_payload,
+        logging_obj=logging_obj,
+        _parsed_body=parsed_body,
+    )
+
+    assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
+
