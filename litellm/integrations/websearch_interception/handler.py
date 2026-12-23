@@ -375,7 +375,7 @@ class _ParentRequestCorrelation:
     trace_id: str | None
     parent_request_id: str | None
     parent_otel_span: object | None
-    sent_session_id: str = ""
+    sent_session_id: str | None = None
 
     def as_search_metadata(self) -> Mapping[str, object]:
         return MappingProxyType(
@@ -2241,12 +2241,15 @@ class WebSearchInterceptionLogger(CustomLogger):
             (span for metadata in metadatas if (span := metadata.get("litellm_parent_otel_span")) is not None),
             None if user_api_key_auth is None else user_api_key_auth.parent_otel_span,
         )
+        session_id: Final = first_str("litellm_session_id", "session_id")
+        trace_id: Final = first_str("litellm_trace_id", "trace_id")
+        sent_session_id: Final = get_sent_session_id({**(litellm_params or {}), **kwargs}) or ""
         return _ParentRequestCorrelation(
-            session_id=first_str("litellm_session_id", "session_id"),
-            trace_id=first_str("litellm_trace_id", "trace_id"),
+            session_id=session_id,
+            trace_id=trace_id,
             parent_request_id=first_str("litellm_call_id", None),
             parent_otel_span=parent_otel_span,
-            sent_session_id=get_sent_session_id({**(litellm_params or {}), **kwargs}) or "",
+            sent_session_id=None if sent_session_id == (session_id or trace_id or "") else sent_session_id,
         )
 
     @staticmethod

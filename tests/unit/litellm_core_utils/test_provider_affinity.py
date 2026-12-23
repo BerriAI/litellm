@@ -7,6 +7,7 @@ from litellm.constants import SESSION_ID_GENERATED_METADATA_KEY
 from litellm.litellm_core_utils.provider_affinity import (
     add_provider_affinity_header,
     get_caller_session_id,
+    get_sent_session_id,
     get_stable_session_id,
 )
 
@@ -47,6 +48,23 @@ def test_a_sub_call_does_not_take_its_parents_trace_header_for_a_session(
         "proxy_server_request": own_request,
     }
     assert get_caller_session_id(sub_call) == expected
+
+
+@pytest.mark.parametrize("trace", [{}, {"X-LiteLLM-Trace-Id": "trace"}])
+@pytest.mark.parametrize("carrier", ["metadata", "litellm_metadata", "proxy_server_request"])
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [
+        ({"X-LiteLLM-Session-Id": "session"}, "session"),
+        ({"x-claude-code-session-id": "session"}, "session"),
+        ({}, None),
+    ],
+)
+def test_a_session_header_alone_counts_as_the_sent_session(
+    carrier: str, trace: dict[str, str], sent: dict[str, str], expected: str | None
+) -> None:
+    request: Final = {"litellm_trace_id": "trace", carrier: {"headers": {**trace, **sent}}}
+    assert get_sent_session_id(request) == expected
 
 
 @pytest.mark.parametrize("resolve", [get_stable_session_id, get_caller_session_id])

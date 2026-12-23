@@ -58,10 +58,12 @@ from litellm.constants import (
     MAXIMUM_TRACEBACK_LINES_TO_LOG,
     MCP_SPEND_LOG_MODEL_PREFIX,
     MCP_TOOL_LISTING_TIMEOUT,
+    SENT_SESSION_ID_METADATA_KEY,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
@@ -4122,6 +4124,7 @@ async def _execute_mcp_server_tool_call(
         chain_id: Final = get_chain_id_from_headers(raw_headers)
         if chain_id:
             body_data["litellm_trace_id"] = chain_id
+            body_data["litellm_session_id"] = chain_id
 
         request: Final = build_synthetic_mcp_request(
             path="/mcp/tools/call",
@@ -4152,8 +4155,12 @@ async def _execute_mcp_server_tool_call(
                 user_api_key_dict=guardrail_auth,
                 proxy_config=proxy_config,
             )
+            sent_session: Final = get_sent_session_id(
+                {"litellm_session_id": chain_id, "proxy_server_request": {"headers": raw_headers}}
+            )
+            data.setdefault("metadata", {})[SENT_SESSION_ID_METADATA_KEY] = sent_session or ""
         else:
-            data = {**body_data, "litellm_session_id": chain_id} if chain_id else body_data
+            data = body_data
 
         response: Final = await call_mcp_tool(
             user_api_key_auth=user_api_key_auth,

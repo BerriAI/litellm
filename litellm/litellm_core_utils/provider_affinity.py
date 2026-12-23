@@ -104,9 +104,14 @@ def get_stable_session_id(litellm_params: object | None) -> str | None:
     return _non_generated_litellm_session_id(litellm_params) or _metadata_session_id(litellm_params)
 
 
-def _trace_header(source: object) -> object | None:
+def _header(source: object, name: str) -> str | None:
     headers: Final = as_str_mapping(_get_value(source, "headers")) or {}
-    return next((value for key, value in headers.items() if key.lower() == "x-litellm-trace-id"), None)
+    value: Final = next((value for key, value in headers.items() if key.lower() == name), None)
+    return value if isinstance(value, str) and value else None
+
+
+def _session_header(source: object) -> str | None:
+    return _header(source, "x-litellm-session-id") or _header(source, "x-claude-code-session-id")
 
 
 def get_caller_session_id(litellm_params: object | None) -> str | None:
@@ -129,7 +134,7 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
         return direct_session
 
     proxy_request: Final = _get_value(litellm_params, "proxy_server_request")
-    trace_headers: Final = tuple(_trace_header(source) for source in (proxy_request, *metadata_values))
+    trace_headers: Final = tuple(_header(source, "x-litellm-trace-id") for source in (proxy_request, *metadata_values))
     candidates: Final = (
         get_caller_litellm_session_id(litellm_params),
         *(
@@ -156,7 +161,10 @@ def get_sent_session_id(litellm_params: Mapping[str, object]) -> str | None:
         ),
         None,
     )
-    return (kept or None) if isinstance(kept, str) else get_caller_session_id(litellm_params)
+    if isinstance(kept, str):
+        return kept or None
+    sources: Final = (_get_value(litellm_params, "proxy_server_request"), *metadata_values)
+    return get_caller_session_id(litellm_params) or next(filter(None, map(_session_header, sources)), None)
 
 
 ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})
