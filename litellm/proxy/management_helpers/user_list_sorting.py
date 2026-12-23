@@ -1,5 +1,5 @@
-from collections.abc import Sequence
-from typing import Final, Literal
+from collections.abc import Mapping, Sequence
+from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
@@ -15,6 +15,18 @@ class _UserId(BaseModel):
 _USER_IDS: Final = TypeAdapter(tuple[_UserId, ...])
 
 
+ComputedSort: TypeAlias = Literal["status", "key_count", "spend"]
+
+_SORT_EXPRESSIONS: Final[Mapping[ComputedSort, str]] = {
+    "status": "CASE WHEN u.metadata->'scim_active' = 'false'::jsonb THEN 1 ELSE 0 END",
+    "key_count": '(SELECT COUNT(*) FROM "LiteLLM_VerificationToken" k '
+    "WHERE k.user_id = u.user_id AND k.team_id IS DISTINCT FROM $11::text)",
+    "spend": 'u.spend + COALESCE((SELECT a.spend FROM "LiteLLM_AppliedBudget" a '
+    "WHERE a.entity_type = 'user' AND a.entity_id = u.user_id "
+    "AND a.budget_id = 'applied-own:user:' || u.user_id), 0)",
+}
+
+
 def _csv_values(raw: str | None) -> tuple[str, ...]:
     return tuple(value.strip() for value in (raw or "").split(",") if value.strip())
 
@@ -22,7 +34,7 @@ def _csv_values(raw: str | None) -> tuple[str, ...]:
 async def sorted_user_ids(
     prisma_client: PrismaClient,
     *,
-    sort_by: Literal["status", "key_count"],
+    sort_by: ComputedSort,
     descending: bool,
     skip: int,
     take: int,
@@ -37,12 +49,7 @@ async def sorted_user_ids(
     ids: Final = _csv_values(user_ids)
     sso_ids: Final = _csv_values(sso_user_ids)
     org_ids: Final = _csv_values(organization_ids)
-    expression: Final = (
-        "CASE WHEN u.metadata->'scim_active' = 'false'::jsonb THEN 1 ELSE 0 END"
-        if sort_by == "status"
-        else '(SELECT COUNT(*) FROM "LiteLLM_VerificationToken" k '
-        "WHERE k.user_id = u.user_id AND k.team_id IS DISTINCT FROM $11::text)"
-    )
+    expression: Final = _SORT_EXPRESSIONS[sort_by]
     direction: Final = "DESC" if descending else "ASC"
     sql: Final = f"""
         SELECT u.user_id FROM "LiteLLM_UserTable" u

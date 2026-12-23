@@ -10,7 +10,7 @@ import pytest
 from psycopg.rows import dict_row
 
 from litellm.proxy.applied_budgets.limits import apply_user_limits, delete_applied_budgets
-from litellm.proxy.applied_budgets.spend import USER_SPEND_SQL, record_user_total_spend
+from litellm.proxy.applied_budgets.spend import USER_SPEND_SQL, record_user_total_spend, user_period_spend
 from litellm.proxy.applied_budgets.store import follow_state
 from litellm.repositories.unit_of_work import UserSpendResetWrites
 
@@ -330,3 +330,20 @@ async def test_a_reset_closes_the_period_on_the_applied_budget_and_keeps_a_cost_
         ],
         [{"spend": 0.0, "resets": "2026-12-31 00:00:00"}],
     )
+
+
+async def test_a_counter_rebuild_and_the_user_list_read_the_spend_of_both_sides(database: Database) -> None:
+    await database.enter("on", "moving_spend")
+    await database.user("both-a", max_budget=10.0, spend=3.0)
+    await database.user("both-b", spend=5.0)
+    _ = await apply_user_limits(database, ("both-a",))
+    _ = await database.execute_raw(USER_SPEND_SQL, ["both-a"], [4.0])
+
+    assert await user_period_spend(database, ("both-a", "both-b")) == {"both-a": 7.0, "both-b": 5.0}
+
+
+async def test_a_worker_that_follows_off_asks_nothing_about_applied_spend(database: Database) -> None:
+    await database.user("both-c", spend=3.0)
+    _ = await follow_state(database)
+
+    assert await user_period_spend(database, ("both-c",)) == {}

@@ -25,6 +25,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_COUNTER_RESEED_LOCKS_MAX_SIZE
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.proxy._types import Litellm_EntityType
+from litellm.proxy.applied_budgets.spend import flush_decides_destination, user_period_spend
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.management_helpers.customer_hierarchy import customer_row_reset_at
 from litellm.proxy.spend_tracking.spend_counter_batch import (
@@ -189,6 +190,16 @@ class SpendCounterReseed:
         # or tag names that merely contain ":window:".
         if SpendCounterReseed._is_key_or_team_window_counter(counter_key):
             return None
+        if counter_key.startswith("spend:user:") and flush_decides_destination():
+            user_id: Final = counter_key[len("spend:user:") :]
+            try:
+                both_sides: Final = await bounded_db_lookup(
+                    user_period_spend(prisma_client.db, (user_id,)), name="spend_counter"
+                )
+            except Exception:  # noqa: BLE001  # a failed read falls back to the caller's source, like the row read below
+                verbose_proxy_logger.exception("SpendCounterReseed.from_db: failed for %s", counter_key)
+                return None
+            return both_sides.get(user_id)
         try:
             row: Final = await bounded_db_lookup(
                 SpendCounterReseed._counter_row(prisma_client, counter_key), name="spend_counter"

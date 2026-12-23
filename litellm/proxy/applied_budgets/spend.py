@@ -81,6 +81,16 @@ WHERE entity_type = 'user' AND entity_id = ANY($1::text[]) AND budget_id = 'appl
 """
 
 
+# One statement, so a spend move between the two tables is never seen half done.
+USER_PERIOD_SPEND_SQL: Final[LiteralString] = """
+SELECT u.user_id AS entity_id, u.spend + COALESCE(a.spend, 0) AS spend
+FROM "LiteLLM_UserTable" AS u
+LEFT JOIN "LiteLLM_AppliedBudget" AS a
+    ON a.entity_type = 'user' AND a.entity_id = u.user_id AND a.budget_id = 'applied-own:user:' || u.user_id
+WHERE u.user_id = ANY($1::text[])
+"""
+
+
 class _EntitySpend(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -128,4 +138,12 @@ async def own_user_spend(database: SpendReader, user_ids: Sequence[str]) -> Mapp
     if not user_ids or not flush_decides_destination():
         return {}
     rows: Final = _ENTITY_SPEND.validate_python(await database.query_raw(OWN_USER_SPEND_SQL, list(user_ids)))
+    return {row.entity_id: row.spend for row in rows}
+
+
+async def user_period_spend(database: SpendReader, user_ids: Sequence[str]) -> Mapping[str, float]:
+    """What each user has spent this period on both sides together. Empty while this worker follows ``off``."""
+    if not user_ids or not flush_decides_destination():
+        return {}
+    rows: Final = _ENTITY_SPEND.validate_python(await database.query_raw(USER_PERIOD_SPEND_SQL, list(user_ids)))
     return {row.entity_id: row.spend for row in rows}
