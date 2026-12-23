@@ -2901,7 +2901,7 @@ async def test_enrich_failure_metadata_reads_no_key_row_for_a_jwt_session_but_st
         patch("litellm.proxy.auth.auth_checks.load_key_object", load_key),
         patch("litellm.proxy.hooks.proxy_track_cost_callback.get_team_object", AsyncMock(return_value=team)),
     ):
-        result = await ProxyDBLogger._enrich_failure_metadata_with_key_info(
+        result: Final = await ProxyDBLogger._enrich_failure_metadata_with_key_info(
             {"user_api_key": "jwt-session-alice", "user_api_key_user_id": "alice", "user_api_key_team_id": "team-1"}
         )
 

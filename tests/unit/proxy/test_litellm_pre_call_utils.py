@@ -13118,7 +13118,7 @@ def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
 def test_add_user_api_key_auth_to_request_metadata_logs_a_sign_in_without_a_key_under_its_rows_user(
     caller: UserAPIKeyAuth, logged_key: str | None
 ):
-    metadata = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
         data={"model": "gpt-5.4-nano", "messages": [], "litellm_metadata": {}},
         user_api_key_dict=caller,
         _metadata_variable_name="litellm_metadata",
