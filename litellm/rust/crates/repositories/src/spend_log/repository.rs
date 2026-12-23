@@ -1013,6 +1013,7 @@ mod tests {
     ) -> Result<(), Box<dyn StdError>> {
         let pool = database_pool?;
         let mut tx = pool.begin().await?;
+        insert_charged_owners(&mut tx).await?;
         sqlx::query(
             r#"INSERT INTO "LiteLLM_BudgetWindowSpend" (entity_type, entity_id, window_duration, window_start, spend, updated_at)
                VALUES ('key', 'hashed', '1d', $1, 2.0, NOW())"#,
@@ -1045,6 +1046,7 @@ mod tests {
     ) -> Result<(), Box<dyn StdError>> {
         let pool = database_pool?;
         let mut tx = pool.begin().await?;
+        insert_charged_owners(&mut tx).await?;
         let earlier = SpendLogRecord {
             start_time: at("2026-11-02 08:00:00"),
             ..row("earlier")
