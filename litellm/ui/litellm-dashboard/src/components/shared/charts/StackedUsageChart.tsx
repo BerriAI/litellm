@@ -42,6 +42,9 @@ export interface StackedUsageChartProps {
   totalFor?: (xValue: string) => number | undefined;
   totalLabel?: string;
   scale?: StackedUsageScale;
+  allowDecimals?: boolean;
+  yAxisWidth?: number;
+  evenXTicks?: boolean;
   className?: string;
 }
 
@@ -82,6 +85,9 @@ export function StackedUsageChart({
   totalFor,
   totalLabel = i18n.t("shared.charts.stackedUsageChart.total"),
   scale = "linear",
+  allowDecimals = true,
+  yAxisWidth,
+  evenXTicks = false,
   className,
 }: StackedUsageChartProps) {
   const fill = (index: number) => colors?.[index] ?? stackedUsageColor(index);
@@ -97,19 +103,22 @@ export function StackedUsageChart({
 
   return (
     <ChartContainer config={config} className={cn("aspect-auto h-[380px] w-full", className)}>
-      <BarChart data={[...data]} margin={{ left: 8, right: 8 }} barCategoryGap="15%" maxBarSize={64}>
+      <BarChart data={[...data]} margin={{ top: 10, left: 8, right: 8 }} barCategoryGap="15%" maxBarSize={64}>
         <CartesianGrid vertical={false} />
         <XAxis
           dataKey={xKey}
           tickLine={false}
           axisLine={false}
-          minTickGap={48}
+          minTickGap={evenXTicks ? 32 : 48}
+          interval={evenXTicks ? "equidistantPreserveStart" : "preserveEnd"}
           tickFormatter={(value) => xLabel(String(value))}
         />
         <YAxis
           scale={scale}
+          width={yAxisWidth}
           domain={scale === "log" ? LOG_SCALE_DOMAIN : LINEAR_SCALE_DOMAIN}
           allowDataOverflow
+          allowDecimals={allowDecimals}
           tickLine={false}
           axisLine={false}
           tickFormatter={(value) => format(Number(value))}
@@ -117,7 +126,7 @@ export function StackedUsageChart({
         <ChartTooltip
           content={
             <ChartTooltipContent
-              className="min-w-48"
+              className="min-w-48 [&_div:empty]:hidden"
               labelFormatter={tooltipHeader}
               formatter={(value, _name, item) => (
                 <StackedUsageTooltipRow
