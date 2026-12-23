@@ -52,7 +52,7 @@ def _guardrail_with_instance_hook(seen: list[str]) -> CustomGuardrail:
         seen.append(response)
         return response
 
-    guardrail.async_post_call_streaming_hook = record_chunk  # type: ignore[method-assign]
+    setattr(guardrail, "async_post_call_streaming_hook", record_chunk)
     return guardrail
 
 
