@@ -145,6 +145,7 @@ def test_the_marked_mcp_endpoints() -> None:
         if hasattr(route.endpoint, "litellm_opened_by")
     }
     assert marked == {
+        ("GET", "/v1/mcp/logs"): ["mcp.logs.read"],
         ("PUT", "/v1/mcp/server"): ["mcp.server.limits.update", "mcp.server.metadata.update"],
         ("GET", "/v1/mcp/server"): ["mcp.server.read"],
         ("GET", "/v1/mcp/server/health"): ["mcp.server.health.run"],

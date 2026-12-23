@@ -10,6 +10,7 @@ import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import { useTags } from "@/app/(dashboard)/hooks/tags/useTags";
 import { useUISettings } from "@/app/(dashboard)/hooks/uiSettings/useUISettings";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { useRefreshCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
 import useCan from "@/app/(dashboard)/hooks/useCan";
 import { parseTeamAdminEditableFields } from "@/components/team/teamAdminEditAccess";
 import { useQueryClient } from "@tanstack/react-query";
@@ -338,6 +339,10 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
   });
   const mountedForm = useMemo(() => ({ control: form.control, registry }), [form.control, registry]);
   const [isModalVisible, setIsModalVisible] = useState(false);
+  const refreshCurrentUser = useRefreshCurrentUser();
+  useEffect(() => {
+    if (isModalVisible) void refreshCurrentUser();
+  }, [isModalVisible, refreshCurrentUser]);
   const [apiKey, setApiKey] = useState(null);
   const [userModels, setUserModels] = useState<string[]>([]);
   const [modelsToPick, setModelsToPick] = useState<string[]>([]);
@@ -530,7 +535,7 @@ const CreateKey: React.FC<CreateKeyProps> = ({ team, teams, data, addKey, autoOp
         }
 
         // Set key type
-        if (prefillData.key_type && (prefillData.key_type !== "management" || isProxyAdminRole(userRole))) {
+        if (prefillData.key_type) {
           setKeyType(prefillData.key_type);
           form.setValue("key_type", prefillData.key_type);
         }
