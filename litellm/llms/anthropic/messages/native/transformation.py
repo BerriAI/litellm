@@ -228,6 +228,11 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, self._beta_headers_provider
         )
 
+    def drop_unserved_resumption(self, optional_params: dict[str, object]) -> None:
+        if not self.supports_resumption():
+            optional_params.pop("resumption", None)
+            optional_params.pop("server_timeout_minutes", None)
+
     def supports_safeguards(self) -> bool:
         """
         Whether the upstream platform answers the ``safeguards`` body field itself. A platform
@@ -861,9 +866,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             anthropic_messages_optional_request_params.pop("safeguards")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
-        if not self.supports_resumption():
-            anthropic_messages_optional_request_params.pop("resumption", None)  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
-            anthropic_messages_optional_request_params.pop("server_timeout_minutes", None)  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
+        self.drop_unserved_resumption(anthropic_messages_optional_request_params)  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
 
         output_format: Final[object] = anthropic_messages_optional_request_params.get("output_format")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
         if (
