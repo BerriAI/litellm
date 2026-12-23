@@ -538,6 +538,27 @@ def test_bedrock_converse_reads_tool_result_status_from_the_name_for_an_unlisted
     assert bedrock_converse_reads_tool_result_status(model, None) is expected
 
 
+
+@pytest.mark.parametrize(
+    ("model", "cost_map_flag", "deployment_flag"),
+    [
+        ("us.anthropic.claude-status-deployment-test", True, False),
+        ("us.meta.llama-status-deployment-test", False, True),
+    ],
+)
+def test_a_deployment_tool_result_status_flag_wins_over_the_cost_map(
+    monkeypatch: pytest.MonkeyPatch, model: str, cost_map_flag: bool, deployment_flag: bool
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, model, _tool_result_status_row(cost_map_flag))
+
+    assert (
+        bedrock_converse_reads_tool_result_status(
+            model, None, {"bedrock_converse_supports_tool_result_status": deployment_flag}
+        )
+        is deployment_flag
+    )
+    assert bedrock_converse_reads_tool_result_status(model, None, {"id": "no-override"}) is cost_map_flag
+
 def test_deprecated_is_claude_4_5_on_bedrock_warns_and_matches_new_name(monkeypatch):
     import litellm
     from litellm.llms.bedrock.common_utils import (

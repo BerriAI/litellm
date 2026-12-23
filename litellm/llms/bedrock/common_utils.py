@@ -1942,7 +1942,12 @@ def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | Non
     return _is_claude(_converse_target_model(model, base_model))
 
 
-def bedrock_converse_reads_tool_result_status(model: str, base_model: str | None) -> bool:
+def bedrock_converse_reads_tool_result_status(
+    model: str, base_model: str | None, model_info: Mapping[str, object] | None = None
+) -> bool:
+    deployment_flag: Final = (model_info or {}).get("bedrock_converse_supports_tool_result_status")
+    if isinstance(deployment_flag, bool):
+        return deployment_flag
     target: Final = _converse_target_model(model, base_model)
     declared: Final = _bedrock_converse_model_flag(target, "bedrock_converse_supports_tool_result_status")
     if declared is not None:

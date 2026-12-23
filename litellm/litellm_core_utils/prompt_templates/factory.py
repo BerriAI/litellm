@@ -6151,7 +6151,7 @@ class BedrockConverseMessagesProcessor:
         msg_i = 0
         to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
         drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
-        reads_tool_status: Final = bedrock_converse_reads_tool_result_status(model, base_model)
+        reads_tool_status: Final = bedrock_converse_reads_tool_result_status(model, base_model, model_info)
 
         messages = BedrockConverseMessagesProcessor._initial_message_setup(
             messages, model, llm_provider, user_continue_message
@@ -6647,7 +6647,7 @@ def _bedrock_converse_messages_pt(
     msg_i = 0
     to_claude: Final = bedrock_converse_accepts_redacted_thinking(model, base_model)
     drop_signed_thinking: Final = bedrock_converse_rejects_signed_thinking(model, base_model)
-    reads_tool_status: Final = bedrock_converse_reads_tool_result_status(model, base_model)
+    reads_tool_status: Final = bedrock_converse_reads_tool_result_status(model, base_model, model_info)
 
     messages = BedrockConverseMessagesProcessor._initial_message_setup(
         messages, model, llm_provider, user_continue_message

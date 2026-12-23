@@ -1343,6 +1343,59 @@ def test_a_sibling_box_questions_flag_reaches_the_shared_key_only_as_true(
         _restore_model_cost_entries(model_keys)
 
 
+def _bedrock_tool_result(model: str, model_info: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.prompt_templates.factory import _bedrock_converse_messages_pt
+
+    turns: Final = _bedrock_converse_messages_pt(
+        [
+            {"role": "user", "content": "deploy to prod"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_deploy", "type": "function", "function": {"name": "deploy", "arguments": "{}"}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_deploy", "content": "exit code 1", "is_error": True},
+        ],
+        model,
+        "bedrock_converse",
+        model_info=model_info,
+    )
+    return turns[-1]["content"][0]["toolResult"]
+
+
+def test_a_bedrock_tool_result_status_override_stays_on_its_own_deployment() -> None:
+    backend_model: Final = "us.anthropic.claude-haiku-5-5"
+    model_keys: Final = {
+        **{key: copy.deepcopy(value) for key, value in litellm.model_cost.items() if backend_model in key},
+        "status-off-id": None,
+        "status-sibling-id": None,
+    }
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "status-isolation",
+                "litellm_params": {"model": f"bedrock/converse/{backend_model}"},
+                "model_info": {"id": "status-off-id", "bedrock_converse_supports_tool_result_status": False},
+            },
+            {
+                "model_name": "status-isolation",
+                "litellm_params": {"model": f"bedrock/converse/{backend_model}"},
+                "model_info": {"id": "status-sibling-id"},
+            },
+        ],
+    )
+    try:
+        assert _bedrock_tool_result(backend_model, {"id": "status-sibling-id"}).get("status") == "error"
+        assert "status" not in _bedrock_tool_result(
+            backend_model, {"id": "status-off-id", "bedrock_converse_supports_tool_result_status": False}
+        )
+    finally:
+        router.retire()
+        _restore_model_cost_entries(model_keys)
+
+
 def _box_flag_deployment(
     backend_model: str, model_id: str, flag: bool | None, custom_llm_provider: str | None = None
 ) -> DeploymentTypedDict:

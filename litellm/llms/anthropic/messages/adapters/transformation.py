@@ -642,8 +642,12 @@ EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING: Final = (
 
 
 def _reads_tool_error_flag(
-    model: str | None, custom_llm_provider: str | None, base_model: str | None, api_base: str | None
+    model: str | None,
+    custom_llm_provider: str | None,
+    deployment_model_info: Mapping[str, object] | None,
+    api_base: str | None,
 ) -> bool:
+    base_model: Final = deployment_base_model(deployment_model_info)
     match custom_llm_provider:
         case "gemini":
             return True
@@ -661,14 +665,17 @@ def _reads_tool_error_flag(
             return model is not None and _bedrock_converse_reads_tool_result_status(
                 resolve_model_latest_alias(local_model_name(model, custom_llm_provider), custom_llm_provider),
                 base_model,
+                deployment_model_info,
             )
         case _:
             return False
 
 
-def _bedrock_converse_reads_tool_result_status(model: str, base_model: str | None) -> bool:
+def _bedrock_converse_reads_tool_result_status(
+    model: str, base_model: str | None, deployment_model_info: Mapping[str, object] | None
+) -> bool:
     return BedrockModelInfo.get_bedrock_route(model) == "converse" and bedrock_converse_reads_tool_result_status(
-        model, base_model
+        model, base_model, deployment_model_info
     )
 
 
@@ -1936,7 +1943,7 @@ class LiteLLMAnthropicMessagesAdapter:
                     if _reads_tool_error_flag(
                         model,
                         _named_or_inferred_provider(model, custom_llm_provider),
-                        deployment_base_model(deployment_model_info),
+                        deployment_model_info,
                         api_base,
                     )
                     else "text"
