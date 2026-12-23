@@ -177,6 +177,7 @@ from litellm.llms.base_llm.base_model_iterator import (
     convert_model_response_to_streaming,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
+from litellm.llms.bedrock.chat.signed_thinking_retry import call_with_signed_thinking_retry
 from litellm.llms.bedrock.chat.unresolved_arn_thinking_hint import call_with_unresolved_arn_thinking_hint
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
@@ -3698,13 +3699,34 @@ def _native_output_attempt_timeout(
     return retry_timeout
 
 
+def _complete_bedrock_with_signed_thinking_retry(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    params: Final = dict(ctx.optional_params)
+    litellm_params: Final = dict(ctx.litellm_params)
+    return call_with_signed_thinking_retry(
+        ctx.model,
+        ctx.litellm_params.get("base_model"),
+        ctx.messages,
+        ctx.logging,
+        lambda: _complete_bedrock_attempt(ctx),
+        lambda messages: _complete_bedrock_attempt(
+            replace(
+                ctx,
+                messages=list(messages),
+                optional_params=params,
+                unnarrowed_optional_params=params,
+                litellm_params=litellm_params,
+            )
+        ),
+    )
+
+
 def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
     params: Final = ctx.optional_params
     tier: Final = params.get("service_tier")
     converse_params: Final = as_str_mapping(params.get("serviceTier"))
     requested_tier: Final = converse_params.get("type") if converse_params is not None else tier
     if not isinstance(requested_tier, str) or not drops_unsupported_params(ctx.litellm_params.get("drop_params")):
-        return _complete_bedrock_attempt(ctx)
+        return _complete_bedrock_with_signed_thinking_retry(ctx)
 
     def retry() -> _CompletionDispatchResult:
         verbose_logger.warning(
@@ -3716,7 +3738,7 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         def remap_without_tier(model_info: Mapping[str, object] | None) -> dict[str, object]:
             return without(ctx.optional_params_for_model_info(model_info), "service_tier", "serviceTier")
 
-        return _complete_bedrock_attempt(
+        return _complete_bedrock_with_signed_thinking_retry(
             replace(
                 ctx,
                 optional_params=without_tier,
@@ -3726,7 +3748,9 @@ def _complete_bedrock(ctx: CompletionDispatchContext) -> _CompletionDispatchResu
         )
 
     try:
-        initial: Final = _complete_bedrock_attempt(replace(ctx, unnarrowed_optional_params=dict(params)))
+        initial: Final = _complete_bedrock_with_signed_thinking_retry(
+            replace(ctx, unnarrowed_optional_params=dict(params))
+        )
     except BedrockError as error:
         if not is_bedrock_service_tier_rejection(error, requested_tier):
             raise
