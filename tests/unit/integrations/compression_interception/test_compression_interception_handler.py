@@ -2,14 +2,18 @@
 Unit tests for Compression Interception Handler.
 """
 
+from collections.abc import Iterator, Mapping
 from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import TypeAdapter
 
 from litellm.integrations.compression_interception.handler import (
     CompressionInterceptionLogger,
 )
+from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.types.integrations.compression_interception import CompressionSavingsMetadata
 from litellm.types.utils import CallTypes
 from tests.unit.conftest import write_cost_map_field
 
@@ -662,6 +666,7 @@ def _notes(topic: str, sentence: str) -> dict[str, object]:
         ("azure/gpt-4o", {"model": "gpt-4o", "custom_llm_provider": "azure"}),
         ("azure/gpt-4o", {"model": "azure/my-deployment", "base_model": "azure/gpt-4o"}),
         ("azure/gpt-4o", {"model": "azure/my-deployment", "model_info": {"base_model": "azure/gpt-4o"}}),
+        ("azure/gpt-4o", {"model": "gpt-4o", "model_info": {"supports_thinking_block_binding": True}}),
     ],
 )
 async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_was_generated_after(
@@ -725,3 +730,121 @@ async def test_follow_up_resends_the_compressed_history_its_replayed_thinking_wa
     assert sent_turn_three["messages"] == [*sent_turn_two["messages"], answer, question]
     assert sent_turn_two["tools"] == sent_turn_one["tools"]
     assert sent_turn_three["tools"] == sent_turn_one["tools"]
+
+
+_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
+_SAVINGS_METADATA: Final = TypeAdapter(dict[str, CompressionSavingsMetadata])
+
+
+def _reported_tokens_after(request: Mapping[str, object]) -> int | None:
+    metadata: Final = request.get("litellm_metadata")
+    if metadata is None:
+        return None
+    return _SAVINGS_METADATA.validate_python(metadata)["compression_savings"]["tokens_after"]
+
+
+def _quote_round(turn: int, words: int, thinking: bool = True) -> tuple[dict[str, object], dict[str, object]]:
+    thought: Final = {"type": "thinking", "thinking": f"Fetch quote {turn}.", "signature": f"sig-{turn}"}
+    tool_use: Final = {"type": "tool_use", "id": f"toolu_{turn}", "name": "get_quote", "input": {"lane": turn}}
+    return (
+        {"role": "assistant", "content": [thought, tool_use] if thinking else [tool_use]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": f"toolu_{turn}", "content": f"Lane {turn} pallet quote. " * words}
+            ],
+        },
+    )
+
+
+def _replayed_signatures(messages: list[dict[str, object]]) -> Iterator[tuple[int, object]]:
+    for index, message in enumerate(messages):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in _MESSAGES.validate_python(content):
+            if block.get("type") == "thinking":
+                yield index, block.get("signature")
+
+
+def _replays_against_another_history(
+    request: tuple[list[dict[str, object]], object], produced_after: Mapping[object, tuple[list[dict[str, object]], object]]
+) -> bool:
+    messages, tools = request
+    return any((messages[:index], tools) != produced_after[signature] for index, signature in _replayed_signatures(messages))
+
+
+@pytest.mark.asyncio
+async def test_session_whose_thinking_was_dropped_never_replays_it_against_another_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    logger: Final = CompressionInterceptionLogger(compression_trigger=3000, compression_target=1500)
+    client_tools: Final = [
+        {"name": "get_quote", "input_schema": {"type": "object", "properties": {"lane": {"type": "integer"}}}}
+    ]
+    task: Final = {"role": "user", "content": "Collect a freight quote for every lane, one tool call at a time."}
+    session: Final = [task, *_quote_round(1, 450), *_quote_round(2, 450), *_quote_round(3, 15)]
+
+    requests: Final = [
+        await logger.async_pre_call_deployment_hook(
+            kwargs={"model": "gpt-4o", "messages": session[:length], "tools": list(client_tools)},
+            call_type=CallTypes.anthropic_messages,
+        )
+        for length in (1, 3, 5, 7)
+    ]
+    sent: Final = [(_MESSAGES.validate_python(request["messages"]), request["tools"]) for request in requests if request]
+    produced_after: Final = {f"sig-{turn}": sent[turn - 1] for turn in (1, 2, 3)}
+
+    assert len(sent) == 4
+    assert sent[2][0] != session[:5]
+    assert sent[3][0] == [
+        task,
+        *_quote_round(1, 450, thinking=False),
+        *_quote_round(2, 450, thinking=False),
+        *_quote_round(3, 15, thinking=False),
+    ]
+    assert not any(_replays_against_another_history(request, produced_after) for request in sent)
+    assert [_reported_tokens_after(request) for request in requests if request][2:] == [
+        token_counter(model="gpt-4o", messages=messages) for messages, _ in sent[2:]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_that_turns_thinking_binding_off_compresses_its_follow_up_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    logger: Final = CompressionInterceptionLogger(compression_trigger=2000, compression_target=1000)
+    model_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "The capital of France is Paris.", "signature": "sig"},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Rainy all week in Paris. " * 300}],
+    }
+
+    notes: Final = _notes("gardening", "Tomatoes need six hours of sun and deep watering twice a week. ")
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "gpt-4o",
+            "model_info": {"supports_thinking_block_binding": False},
+            "messages": [
+                notes,
+                {"role": "assistant", "content": "Noted the gardening notes."},
+                {"role": "user", "content": "Think about the capital of France, then call get_weather."},
+                model_turn,
+                tool_result,
+            ],
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    assert notes not in _MESSAGES.validate_python(sent["messages"])
+    assert model_turn in _MESSAGES.validate_python(sent["messages"])

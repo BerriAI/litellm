@@ -268,11 +268,13 @@ def _first_replayed_thinking_index(messages: Sequence[Mapping[str, object]]) -> 
 
 def _binds_thinking_to_history(model: str, custom_llm_provider: str | None) -> bool:
     from litellm.exceptions import BadRequestError
-    from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
     try:
-        _, resolved_provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+        _, resolved_provider = resolve_model_and_provider_for_metadata(
+            model=model, custom_llm_provider=custom_llm_provider
+        )
     except BadRequestError:
         return False
     return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
@@ -345,9 +347,9 @@ def _compress_around_replayed_thinking(
     of them, so the history before the first replayed thinking block is compressed exactly as on the request that
     produced it and the turns from it on stay verbatim. Once the session grows past the trigger, or past the room
     compression made when that history was already over it, which stays so on every later turn, every replayed
-    thinking block is dropped and the whole history compressed, since each later turn's thinking was then signed
-    after a history with none. The size checks score without embeddings, so a request makes one embedding call
-    either way.
+    thinking block is dropped and the rest compressed when anything is left to cut, since each later turn's thinking
+    was then signed after a history with none. The size checks score without embeddings, so a request makes one
+    embedding call either way.
     """
     if _cache_marker_after(original_messages, replayed_thinking_index):
         return _keep_replayed_thinking_turns(None, original_messages, replayed_thinking_index, original_tokens, model)
@@ -369,20 +371,19 @@ def _compress_around_replayed_thinking(
             if embedding_model is None or not sized_without_thinking["cache"]
             else compress_history(stripped, embedding_model)
         )
-        if without_thinking["cache"]:
-            return CompressedResult(
-                messages=without_thinking["messages"],
-                original_tokens=original_tokens,
-                compressed_tokens=without_thinking["compressed_tokens"],
-                compression_ratio=(
-                    round(1 - (without_thinking["compressed_tokens"] / original_tokens), 4)
-                    if original_tokens > 0
-                    else 0.0
-                ),
-                cache=without_thinking["cache"],
-                tools=without_thinking["tools"],
-                replayed_thinking_dropped=True,
-            )
+        history_compressed: Final = bool(without_thinking["cache"])
+        dropped_tokens: Final = (
+            without_thinking["compressed_tokens"] if history_compressed else without_thinking["original_tokens"]
+        )
+        return CompressedResult(
+            messages=without_thinking["messages"] if history_compressed else [dict(turn) for turn in stripped],
+            original_tokens=original_tokens,
+            compressed_tokens=dropped_tokens,
+            compression_ratio=(round(1 - (dropped_tokens / original_tokens), 4) if original_tokens > 0 else 0.0),
+            cache=without_thinking["cache"],
+            tools=without_thinking["tools"],
+            replayed_thinking_dropped=True,
+        )
     if embedding_model is None:
         return sized_kept
     return _keep_replayed_thinking_turns(
@@ -509,6 +510,7 @@ def compress(
     compression_cache: DualCache | None = None,
     custom_llm_provider: str | None = None,
     base_model: str | None = None,
+    thinking_block_binding: bool | None = None,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -542,6 +544,8 @@ def compress(
             replayed thinking to the history before it.
         base_model: The cost map name of a deployment served under its own
             name, read for the same check.
+        thinking_block_binding: The deployment's own
+            ``supports_thinking_block_binding`` flag, which wins over the cost map.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -574,8 +578,10 @@ def compress(
         )
 
     replayed_thinking_index: Final = _first_replayed_thinking_index(original_messages)
-    binds_thinking: Final = replayed_thinking_index is not None and any(
-        _binds_thinking_to_history(name, custom_llm_provider) for name in (model, base_model) if name
+    binds_thinking: Final = replayed_thinking_index is not None and (
+        thinking_block_binding
+        if thinking_block_binding is not None
+        else any(_binds_thinking_to_history(name, custom_llm_provider) for name in (model, base_model) if name)
     )
     if replayed_thinking_index is not None and binds_thinking:
 

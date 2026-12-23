@@ -14,7 +14,9 @@ import httpx
 import pytest
 import respx
 
+import litellm
 from litellm.compression.compress import compress, get_protected_indices
+from litellm.litellm_core_utils import get_llm_provider_logic
 from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.utils import CallTypes
 from tests.unit.conftest import write_cost_map_field
@@ -303,11 +305,20 @@ _SHORT_TOOL_RESULT: Final = {"role": "tool", "tool_call_id": "call_1", "content"
 
 
 @pytest.mark.parametrize(
-    ("binding_row", "model", "custom_llm_provider"),
-    [("gpt-4o", "openai/gpt-4o", None), ("azure/gpt-4o", "azure/gpt-4o", None), ("azure/gpt-4o", "gpt-4o", "azure")],
+    ("binding_row", "model", "custom_llm_provider", "thinking_block_binding"),
+    [
+        ("gpt-4o", "openai/gpt-4o", None, None),
+        ("azure/gpt-4o", "azure/gpt-4o", None, None),
+        ("azure/gpt-4o", "gpt-4o", "azure", None),
+        ("azure/gpt-4o", "gpt-4o", None, True),
+    ],
 )
 def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_blocks(
-    monkeypatch: pytest.MonkeyPatch, binding_row: str, model: str, custom_llm_provider: str | None
+    monkeypatch: pytest.MonkeyPatch,
+    binding_row: str,
+    model: str,
+    custom_llm_provider: str | None,
+    thinking_block_binding: bool | None,
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
     write_cost_map_field(monkeypatch, binding_row, "supports_thinking_block_binding", True)
@@ -318,6 +329,7 @@ def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_b
         compression_trigger=2000,
         compression_target=1000,
         custom_llm_provider=custom_llm_provider,
+        thinking_block_binding=thinking_block_binding,
     )
     second: Final = compress(
         [*_TURN_ONE, _MODEL_TURN, _SHORT_TOOL_RESULT],
@@ -325,6 +337,7 @@ def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_b
         compression_trigger=2000,
         compression_target=1000,
         custom_llm_provider=custom_llm_provider,
+        thinking_block_binding=thinking_block_binding,
     )
 
     assert first["cache"]
@@ -335,14 +348,25 @@ def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_b
     assert second["tools"] == first["tools"]
 
 
-@pytest.mark.parametrize("unbound_model", ["gpt-4o", "a-deployment-alias-no-provider-resolves"])
+@pytest.mark.parametrize(
+    ("unbound_model", "cost_map_binding", "thinking_block_binding"),
+    [
+        ("gpt-4o", False, None),
+        ("a-deployment-alias-no-provider-resolves", False, None),
+        ("gpt-4o", True, False),
+    ],
+)
 def test_follow_up_on_a_model_that_does_not_bind_thinking_compresses_as_before_and_keeps_its_thinking(
-    monkeypatch: pytest.MonkeyPatch, unbound_model: str
+    monkeypatch: pytest.MonkeyPatch, unbound_model: str, cost_map_binding: bool, thinking_block_binding: bool | None
 ) -> None:
-    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", cost_map_binding)
 
     unbound: Final = compress(
-        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model=unbound_model, compression_trigger=2000, compression_target=1000
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT],
+        model=unbound_model,
+        compression_trigger=2000,
+        compression_target=1000,
+        thinking_block_binding=thinking_block_binding,
     )
 
     assert _TOOL_RESULT not in unbound["messages"]
@@ -541,29 +565,30 @@ def test_history_a_moved_cache_marker_still_covers_is_sent_as_the_marked_turn_se
     assert second["compression_skipped_reason"] == "replayed_thinking"
 
 
-def test_bound_thinking_stays_when_nothing_in_the_history_can_be_compressed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bound_thinking_past_the_trigger_is_dropped_even_when_nothing_is_left_to_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
-    messages: Final = [
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
-                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
-            ],
-        },
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}]},
-    ]
+    tool_use: Final = {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}],
+    }
 
     result: Final = compress(
-        messages,
+        [
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}, tool_use]},
+            tool_result,
+        ],
         model="gpt-4o",
         call_type=CallTypes.anthropic_messages,
         compression_trigger=1000,
         compression_target=500,
     )
 
-    assert result["messages"] == messages
-    assert result["compression_skipped_reason"] == "replayed_thinking"
+    assert result["messages"] == [{"role": "assistant", "content": [tool_use]}, tool_result]
+    assert result["replayed_thinking_dropped"] is True
+    assert result["cache"] == {}
 
 
 def test_chat_completions_tool_call_turn_whose_only_content_was_thinking_keeps_its_tool_calls(
@@ -656,8 +681,8 @@ def test_a_bound_follow_up_makes_one_embedding_call_whether_it_keeps_or_drops_it
     assert route.call_count == 1
 
 
-@pytest.mark.respx(assert_all_called=True)
-def test_a_bound_follow_up_with_nothing_left_to_cut_still_makes_one_embedding_call(
+@pytest.mark.respx(assert_all_called=False)
+def test_a_bound_follow_up_with_nothing_left_to_cut_drops_its_thinking_without_an_embedding_call(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
@@ -694,8 +719,9 @@ def test_a_bound_follow_up_with_nothing_left_to_cut_still_makes_one_embedding_ca
         embedding_model_params={"api_key": "sk-test"},
     )
 
-    assert _replays_any_thinking(result["messages"])
-    assert route.call_count == 1
+    assert not _replays_any_thinking(result["messages"])
+    assert result["replayed_thinking_dropped"] is True
+    assert route.call_count == 0
 
 
 def test_session_whose_first_thinking_turn_was_under_the_trigger_drops_thinking_as_soon_as_it_passes_it(
@@ -731,3 +757,25 @@ def test_session_whose_first_thinking_turn_was_under_the_trigger_drops_thinking_
     assert token_counter(model="gpt-4o", messages=history) <= 1600 < token_counter(model="gpt-4o", messages=messages)
     assert result["replayed_thinking_dropped"] is True
     assert not _replays_any_thinking(result["messages"])
+
+
+class _DeviceFlowStarted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("model", ["github_copilot/claude-opus-5.6", "chatgpt/gpt-5.5"])
+def test_binding_check_never_starts_an_interactive_provider_sign_in(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+    def _device_flow_tripwire(model: str, *args: object, **kwargs: object) -> None:
+        raise _DeviceFlowStarted(f"get_llm_provider would run the OAuth device flow for {model}")
+
+    monkeypatch.setattr(get_llm_provider_logic, "get_llm_provider", _device_flow_tripwire)
+    monkeypatch.setattr(litellm, "get_llm_provider", _device_flow_tripwire)
+
+    result: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT],
+        model=model,
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+
+    assert result["cache"]

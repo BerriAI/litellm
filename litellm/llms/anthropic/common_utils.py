@@ -1424,10 +1424,11 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         model does not resolve under that provider or the resolved entry has no
         opinion on ``key``.
         """
+        from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
         from litellm.utils import get_model_info_helper
 
         try:
-            resolved_model, resolved_provider, _, _ = litellm.get_llm_provider(
+            resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(
                 model=model, custom_llm_provider=custom_llm_provider
             )
             value: Final = get_model_info_helper(model=resolved_model, custom_llm_provider=resolved_provider).get(key)

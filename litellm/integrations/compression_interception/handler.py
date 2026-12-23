@@ -166,9 +166,9 @@ class CompressionInterceptionLogger(CustomLogger):
         messages: Final = kwargs.get("messages")
         model: Final = kwargs.get("model")
         custom_llm_provider: Final = kwargs.get("custom_llm_provider")
-        base_model: Final = kwargs.get("base_model") or (object_mapping(kwargs.get("model_info")) or {}).get(
-            "base_model"
-        )
+        model_info: Final = object_mapping(kwargs.get("model_info")) or {}
+        base_model: Final = kwargs.get("base_model") or model_info.get("base_model")
+        thinking_block_binding: Final = model_info.get("supports_thinking_block_binding")
         if not isinstance(messages, list) or not isinstance(model, str):
             return None
 
@@ -187,6 +187,7 @@ class CompressionInterceptionLogger(CustomLogger):
             embedding_model_params=self.embedding_model_params,
             custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
             base_model=base_model if isinstance(base_model, str) else None,
+            thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
         )
 
         cache: Final = compressed.get("cache", {})
@@ -198,7 +199,7 @@ class CompressionInterceptionLogger(CustomLogger):
         # leave ``messages`` and ``tools`` untouched — injecting an empty
         # ``tools: []`` onto a request that originally had no tools breaks
         # Anthropic Messages requests.
-        if cache:
+        if cache or compressed.get("replayed_thinking_dropped"):
             kwargs["messages"] = compressed["messages"]
             if compressed_tools:
                 kwargs["tools"] = self._merge_tools(
@@ -222,7 +223,7 @@ class CompressionInterceptionLogger(CustomLogger):
                 _record_compression_savings(kwargs=kwargs, savings=savings)
             if compressed.get("replayed_thinking_dropped"):
                 verbose_logger.info(
-                    "CompressionInterception: dropped the replayed thinking so the history could compress "
+                    "CompressionInterception: dropped the replayed thinking past the compression trigger "
                     "[call_id=%s model=%s]",
                     call_id,
                     model,
