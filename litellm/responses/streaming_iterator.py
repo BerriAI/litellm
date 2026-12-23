@@ -30,6 +30,7 @@ from typing import (
 import anyio
 import httpx
 from openai._streaming import ServerSentEvent, SSEDecoder
+from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs
 
@@ -112,6 +113,8 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
     ResponsesAPIStreamingResponse,
+    ResponsesToolUsage,
+    WebSearchToolUsage,
     replayable_responses_input,
 )
 from litellm.types.responses.main import GenericResponseOutputItem, OutputText
@@ -500,6 +503,7 @@ class BaseResponsesAPIStreamingIterator:
     _earlier_rounds_spend: BilledRoundsSpend | None = None
     _replays_stored_stream: bool = False
     _caches_incomplete_response: bool = False
+    _relayed_web_search_calls: tuple[ResponseFunctionWebSearch, ...] = ()
 
     def __init__(
         self,
@@ -1340,6 +1344,9 @@ class BaseResponsesAPIStreamingIterator:
     def record_relayed_tool_arguments(self, arguments: str) -> None:
         self._generated_tool_arguments += arguments
 
+    def record_relayed_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
+        self._relayed_web_search_calls = (*self._relayed_web_search_calls, call)
+
     def _record_generated_output(self, event: object) -> None:
         event_type: Final = getattr(event, "type", None)
         delta: Final = getattr(event, "delta", None)
@@ -1357,7 +1364,7 @@ class BaseResponsesAPIStreamingIterator:
         The response.incomplete event to bill when the client went away mid-stream,
         the same shape the success handler assembles for a natural end of stream.
         Its response is the response.created payload (it carries the served
-        service_tier) plus the text and tool arguments relayed so far, with counted
+        service_tier) plus the text, tool arguments and web searches relayed so far, with counted
         usage since the provider never sent any. None when nothing was relayed yet,
         the stream already reached its terminal event and billed itself, or its failure
         log already billed the relayed output. A response the provider failed while the
@@ -1368,7 +1375,7 @@ class BaseResponsesAPIStreamingIterator:
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not self._relayed_billable_output:
+        if reported is None and not (self._relayed_billable_output or self._relayed_web_search_calls):
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
@@ -1384,21 +1391,30 @@ class BaseResponsesAPIStreamingIterator:
             update={
                 "status": "incomplete",
                 "usage": usage,
-                "output": _partial_output_items(self._generated_content),
+                "output": [*_partial_output_items(self._generated_content), *self._relayed_web_search_calls],
+                **self._relayed_search_tool_usage(),
             }
         )
         stamp_responses_usage_cost(partial, self.logging_obj, self._raw_response_headers)
         return ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=partial)
 
+    def _relayed_search_tool_usage(self) -> Mapping[str, ResponsesToolUsage]:
+        """response.created reports zero web searches, so the partial reports the relayed searches that ran."""
+        if not self._relayed_web_search_calls:
+            return {}
+        searches_run: Final = sum(1 for call in self._relayed_web_search_calls if call.status == "completed")
+        return {"tool_usage": ResponsesToolUsage(web_search=WebSearchToolUsage(num_requests=searches_run))}
+
     @property
     def relayed_no_billable_output(self) -> bool:
-        """Whether a consumer leaving now leaves nothing to bill: no text, tool arguments, or reasoning were relayed, and
-        no terminal event or failure log billed the stream."""
+        """Whether a consumer leaving now leaves nothing to bill: no text, tool arguments, reasoning, or web searches were
+        relayed, and no terminal event or failure log billed the stream."""
         return not (
             self._replays_stored_stream
             or self._billed_without_disconnect()
             or self._usage_of_the_response_failed_while_read_on() is not None
             or self._relayed_billable_output
+            or self._relayed_web_search_calls
         )
 
     def _billed_without_disconnect(self) -> bool:
@@ -1847,9 +1863,26 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         usage: Final = response_obj.usage
         if hidden is None or UPSTREAM_USAGE_COST not in hidden or hidden[UPSTREAM_USAGE_COST] is not None:
             return response_obj
-        if not isinstance(usage, ResponseAPIUsage):
+        if not isinstance(usage, ResponseAPIUsage) or self._deployment_price_bills(response_obj, usage):
             return response_obj
         return response_obj.model_copy(update={"usage": usage.model_copy(update={"cost": None})})
+
+    def _deployment_price_bills(self, response_obj: ResponsesAPIResponse, usage: ResponseAPIUsage) -> bool:
+        """A bill from the deployment's own price stays in the cache, so a replay keeps showing what the first
+        request cost after the price changes or on another deployment of the group."""
+        unserved: Final = response_obj.model_copy(
+            update={
+                "usage": ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+                    usage.model_copy(update={"cost": None})
+                )
+            }
+        )
+        unserved.hidden_params = {}
+        try:
+            cost: Final = self.logging_obj.uncached_price(unserved).cost
+        except Exception:  # noqa: BLE001  # a pricing failure means the deployment has no price to keep
+            return False
+        return cost is not None and cost > 0
 
     def __aiter__(self):
         return self

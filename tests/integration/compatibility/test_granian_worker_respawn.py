@@ -357,12 +357,19 @@ def test_granian_stops_once_replacements_exit_right_after_their_startup(tmp_path
         _wait_until_replacing_workers(log, port, scheme="https")
         _rotate_tls_secret(certs)
         kill_stray_process(min(_worker_pids(psutil.Process(proxy.pid))))
-        wait_until(
-            lambda: proxy.poll() is not None,
-            message="the proxy exiting once replacements kept exiting right after their startup",
-            timeout_s=180,
-            interval_s=0.5,
-        )
+        try:
+            wait_until(
+                lambda: proxy.poll() is not None,
+                message="the proxy exiting once replacements kept exiting right after their startup",
+                timeout_s=180,
+                interval_s=0.5,
+            )
+        except AssertionError as still_running:
+            console: Final = _console(log)
+            raise AssertionError(
+                f"{still_running}\n{console.count('Respawning worker-')} respawns, "
+                f"crash-loop warning printed: {CRASH_LOOP_WARNING in console}\n{console[-4000:]}"
+            ) from None
     finally:
         stop_process_group(proxy, 10)
     assert proxy.returncode == 1

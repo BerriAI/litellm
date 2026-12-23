@@ -413,6 +413,7 @@ class WebhookEvent(CallInfo):
     ]
     event_message: str  # human-readable description of event
     event_group: Litellm_EntityType
+    invited_by_proxy_admin: str | None = Field(default=None, exclude=True, repr=False)
 
 
 class InvitationNew(LiteLLMPydanticObjectBase):

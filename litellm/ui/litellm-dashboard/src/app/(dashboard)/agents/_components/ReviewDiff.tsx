@@ -15,6 +15,24 @@ const diffFields = {
 };
 export const reviewDiff = z.object(diffFields);
 
+const printed = (value: unknown) => (value == null ? null : JSON.stringify(value, null, 2));
+
+function Sides({ before, proposed }: { before: string | null; proposed: string | null }) {
+  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
+  return (
+    <div className="mt-1 grid gap-2 sm:grid-cols-2">
+      <div className="min-w-0">
+        <span className="text-muted-foreground">{t("previous")}</span>
+        <ChangeValue json={before ?? t("notSet")} />
+      </div>
+      <div className="min-w-0">
+        <span className="text-muted-foreground">{t("proposedValue")}</span>
+        <ChangeValue json={proposed ?? t("notSet")} />
+      </div>
+    </div>
+  );
+}
+
 export function ReviewDiff({ diff }: { diff: z.infer<typeof reviewDiff> }) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const headers = Object.entries(diff.header_names).filter(([, names]) => Object.values(names).some((n) => n?.length));
@@ -24,24 +42,19 @@ export function ReviewDiff({ diff }: { diff: z.infer<typeof reviewDiff> }) {
       {Object.entries(diff.changed_public_fields).map(([path, values]) => (
         <div key={path} className="min-w-0">
           <code className="break-all">{path}</code>
-          <div className="mt-1 grid gap-2 sm:grid-cols-2">
-            <div className="min-w-0">
-              <span className="text-muted-foreground">{t("previous")}</span>
-              <ChangeValue json={values.old_json ?? t("notSet")} />
-            </div>
-            <div className="min-w-0">
-              <span className="text-muted-foreground">{t("proposedValue")}</span>
-              <ChangeValue json={values.proposed_json ?? t("notSet")} />
-            </div>
-          </div>
+          <Sides before={values.old_json} proposed={values.proposed_json} />
         </div>
       ))}
-      {Object.entries(diff.destinations).map(([key, destination]) => (
-        <div key={key}>
-          <h4 className="font-medium">
+      {Object.entries(diff.destinations).map(([key, { old, proposed, changed }]) => (
+        <div key={key} className="min-w-0">
+          <h4 className="font-medium break-all">
             {t("destination")} · {key}
           </h4>
-          <ChangeValue value={destination} />
+          {changed ? (
+            <Sides before={printed(old)} proposed={printed(proposed)} />
+          ) : (
+            <p className="break-all">{t("destinationSame", { value: printed(proposed) ?? t("notSet") })}</p>
+          )}
         </div>
       ))}
       {headers.map(([key, value]) => (
