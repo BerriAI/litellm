@@ -845,7 +845,14 @@ class AnthropicOutputTokensDetails(LiteLLMBaseModel):
 
 
 AnthropicFinishReason = Literal[
-    "end_turn", "max_tokens", "stop_sequence", "tool_use", "refusal", "pause_turn", "compaction"
+    "end_turn",
+    "max_tokens",
+    "stop_sequence",
+    "tool_use",
+    "refusal",
+    "pause_turn",
+    "compaction",
+    "schema_enforcement_failed",
 ]
 
 

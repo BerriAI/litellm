@@ -781,6 +781,66 @@ def test_normalize_redacted_arguments_skips_custom_tool_calls():
     assert message.tool_calls[1].function.arguments == "{}"
 
 
+def test_stored_tool_call_without_arguments_is_replayed_as_an_empty_json_object():
+    """A previous_response_id turn replays the stored assistant tool call to the provider."""
+    message: Final = Message(
+        content=None,
+        tool_calls=[{"id": "call_f", "type": "function", "function": {"name": "list_files", "arguments": ""}}],
+    )
+
+    _normalize_redacted_tool_call_arguments(message)
+
+    assert json.loads(message.tool_calls[0].function.arguments) == {}
+
+
+def test_stored_custom_tool_call_without_input_is_replayed_with_its_content_wrapper():
+    """The bridged schema of a custom tool requires content, and the cached copy of the same call carries it."""
+    history: Final = []
+
+    ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={
+            "response": {
+                "id": "chatcmpl-stored",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_patch",
+                                    "type": "function",
+                                    "function": {"name": "apply_patch", "arguments": ""},
+                                },
+                                {
+                                    "id": "call_list",
+                                    "type": "function",
+                                    "function": {"name": "list_files", "arguments": ""},
+                                },
+                            ],
+                        },
+                    }
+                ],
+            }
+        },
+        proxy_server_request_dict={
+            "input": "patch it",
+            "tools": [
+                {"type": "custom", "name": "apply_patch"},
+                {"type": "function", "name": "list_files", "parameters": {"type": "object", "properties": {}}},
+            ],
+        },
+        chat_completion_message_history=history,
+    )
+
+    replayed: Final = {
+        tool_call.function.name: json.loads(tool_call.function.arguments) for tool_call in history[-1].tool_calls
+    }
+    assert replayed == {"apply_patch": {"content": ""}, "list_files": {}}
+
+
 @pytest.mark.asyncio
 async def test_message_history_normalizes_redacted_tool_call_arguments():
     """Sessions stored with turn_off_message_logging hold the bare sentinel
@@ -3343,3 +3403,93 @@ async def test_previous_response_replays_past_a_redacted_turn_a_compaction_summa
 
     assert _SUMMARY_TEXT in sent_body
     assert REDACTED_BY_LITELLM not in sent_body
+
+
+EMPTY_PATCH_TOOL: Final = {"type": "custom", "name": "apply_patch", "description": "Apply a patch"}
+
+
+def _stored_empty_patch_call_turn(
+    response_id: str, placement: Callable[[Mapping[str, object]], SentTools]
+) -> dict[str, object]:
+    sent: Final = placement(EMPTY_PATCH_TOOL)
+    return {
+        "request_id": response_id,
+        "call_type": "aresponses",
+        "session_id": "long-member-session",
+        "proxy_server_request": {
+            "input": [*sent.stored_input, {"role": "user", "content": "Patch it"}],
+            "model": "gemini-flash",
+            "tools": sent.tools,
+        },
+        "response": {
+            "id": "chatcmpl-long-member",
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_empty_patch",
+                                "type": "function",
+                                "function": {"name": "apply_patch", "arguments": ""},
+                            }
+                        ],
+                    },
+                }
+            ],
+        },
+    }
+
+
+async def _empty_patch_call_arguments_sent_to_gemini(stored: _StoredSpendLogs, sent: SentTools) -> list[object]:
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        await litellm.aresponses(
+            model="gemini/gemini-3.5-flash",
+            input=[*sent.next_input, {"role": "user", "content": "Go on"}],
+            previous_response_id=_long_member_response_id(),
+            tools=sent.tools,
+            api_key="test-gemini-key",
+        )
+        sent_body: Final = json.loads(route.calls.last.request.content)
+
+    parts: Final = chain.from_iterable(turn["parts"] for turn in sent_body["contents"])
+    return [
+        part["function_call"]["args"]
+        for part in parts
+        if "function_call" in part and part["function_call"]["name"] == "apply_patch"
+    ]
+
+
+@SENT_TOOL_PLACEMENTS
+async def test_previous_response_replays_an_empty_custom_call_with_its_content_wrapper_wherever_the_tool_was_declared(
+    monkeypatch: pytest.MonkeyPatch, placement: Callable[[Mapping[str, object]], SentTools]
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _StoredSpendLogs((_stored_empty_patch_call_turn(_long_member_response_id(), placement),))
+
+    sent_arguments: Final = await _empty_patch_call_arguments_sent_to_gemini(stored, placement(EMPTY_PATCH_TOOL))
+
+    assert sent_arguments == [{"content": ""}]
+
+
+async def test_previous_response_replays_an_empty_custom_call_whose_tool_an_earlier_turn_searched_for(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored: Final = _StoredSpendLogs(
+        (
+            _client_tool_search_turn("client-tool-search-turn", "search_1", EMPTY_PATCH_TOOL),
+            _stored_empty_patch_call_turn(_long_member_response_id(), _searched_on_client_earlier),
+        )
+    )
+
+    sent_arguments: Final = await _empty_patch_call_arguments_sent_to_gemini(
+        stored, _searched_on_client_earlier(EMPTY_PATCH_TOOL)
+    )
+
+    assert sent_arguments == [{"content": ""}]

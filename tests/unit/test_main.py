@@ -14,7 +14,7 @@ import urllib.parse
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from importlib import import_module
 from itertools import chain, product
@@ -27,6 +27,7 @@ import aiohttp
 import httpx
 import pytest
 import respx
+import time_machine
 from openai import APIError, APITimeoutError, AsyncOpenAI, OpenAI
 from openai._legacy_response import LegacyAPIResponse
 from openai.types.chat.chat_completion import ChatCompletion
@@ -63,6 +64,7 @@ from litellm.types.llms.openai import AllMessageValues, HttpxBinaryResponseConte
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.router import ForwardedClientHeaders
 from litellm.types.utils import (
+    ChatCompletionMessageToolCall,
     ChoiceLogprobs,
     Delta,
     LlmProviders,
@@ -1562,7 +1564,7 @@ def set_openrouter_api_key():
     if original_api_key is not None:
         os.environ["OPENROUTER_API_KEY"] = original_api_key
     else:
-        del os.environ["OPENROUTER_API_KEY"]
+        os.environ.pop("OPENROUTER_API_KEY", None)
 
 
 @pytest.mark.asyncio
@@ -1711,18 +1713,6 @@ async def test_openai_env_base(respx_mock: respx.MockRouter, env_base, openai_ap
     finally:
         # Clean up to avoid affecting other tests
         litellm.disable_aiohttp_transport = False
-
-
-def build_database_url(username, password, host, dbname):
-    username_enc = urllib.parse.quote_plus(username)
-    password_enc = urllib.parse.quote_plus(password)
-    dbname_enc = urllib.parse.quote_plus(dbname)
-    return f"postgresql://{username_enc}:{password_enc}@{host}/{dbname_enc}"
-
-
-def test_build_database_url():
-    url = build_database_url("user@name", "p@ss:word", "localhost", "db/name")
-    assert url == "postgresql://user%40name:p%40ss%3Aword@localhost/db%2Fname"
 
 
 def test_bedrock_llama():
@@ -3172,6 +3162,398 @@ def test_openai_responses_bridge_drops_only_a_refused_effort_under_drop_params(
 
     request_body: Final = json.loads(openai_responses_route.calls[0].request.content)
     assert request_body["reasoning"] == expected_reasoning
+
+
+_PERSISTENT_REASONING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+_FUNCTION_TOOL: Final = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+
+@pytest.fixture
+def persistent_reasoning_routes(
+    restore_model_registry, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> tuple[respx.Route, respx.Route]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.delenv("LITELLM_REASONING_AUTO_SUMMARY", raising=False)
+    litellm.register_model(
+        {
+            model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "supports_reasoning": True,
+                "supports_function_calling": True,
+                "supports_tool_choice": True,
+                "input_cost_per_token": 0.0,
+                "output_cost_per_token": 0.0,
+                **capability,
+            }
+            for model, capability in (
+                ("gpt-6.3-persistent", {"supports_persistent_reasoning": True}),
+                ("gpt-6.3-transient", {}),
+            )
+        },
+        persist_across_reloads=False,
+    )
+    responses_route: Final = respx_mock.post("https://api.openai.com/v1/responses").respond(
+        content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+    )
+    chat_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(json=_OPENAI_CHAT_ANSWER)
+    return responses_route, chat_route
+
+
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("tools", "expected_tools"),
+    [
+        ({}, [{"type": "clock"}]),
+        ({"tools": [{"type": "clock"}]}, [{"type": "clock"}]),
+        (
+            {"tools": [_FUNCTION_TOOL]},
+            [
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "parameters": {"type": "object"},
+                    "strict": None,
+                    "description": None,
+                },
+                {"type": "clock"},
+            ],
+        ),
+    ],
+)
+def test_chat_sends_persistent_reasoning_to_responses_with_one_clock_tool(
+    drop_params: bool,
+    tools: dict[str, list[dict[str, object]]],
+    expected_tools: list[dict[str, object]],
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    response: Final = litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        drop_params=drop_params,
+        api_key="fake-key",
+        **tools,
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == expected_tools
+    assert not chat_route.called
+    assert response.choices[0].message.content == "hi"
+
+
+def test_chat_sends_persistent_reasoning_to_responses_on_a_custom_api_base_the_deployment_flags(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route], respx_mock: respx.MockRouter
+):
+    gateway_route: Final = respx_mock.post("https://llm-egress.example/v1/responses").respond(
+        content=_BRIDGED_RESPONSE_ANSWER, headers={"content-type": "application/json"}
+    )
+
+    litellm.completion(
+        model="openai/gpt-6.3-transient",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_base="https://llm-egress.example/v1",
+        model_info={"supports_persistent_reasoning": True},
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(gateway_route.calls[0].request.content)
+    assert request_body["reasoning"] == _PERSISTENT_REASONING
+    assert request_body["tools"] == [{"type": "clock"}]
+
+
+def test_chat_without_persistent_reasoning_adds_no_clock_tool(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort="high",
+        api_key="fake-key",
+    )
+
+    assert not responses_route.called
+    assert "tools" not in json.loads(chat_route.calls[0].request.content)
+
+
+def test_chat_drops_persistent_reasoning_under_drop_params_for_a_model_without_it(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-transient",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        drop_params=True,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(chat_route.calls[0].request.content)
+    assert "reasoning_effort" not in request_body
+    assert "tools" not in request_body
+    assert not responses_route.called
+
+
+def test_chat_rejects_persistent_reasoning_without_drop_params_for_a_model_without_it(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"reasoning_effort\.experimental"):
+        litellm.completion(
+            model="openai/gpt-6.3-transient",
+            messages=[{"role": "user", "content": "hello"}],
+            reasoning_effort=_PERSISTENT_REASONING,
+            api_key="fake-key",
+        )
+
+    assert not responses_route.called
+    assert not chat_route.called
+
+
+def _timing_items(items: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    return [item for item in items if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+@pytest.mark.parametrize(
+    ("messages", "first_answer"),
+    [
+        (
+            [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "and again"},
+            ],
+            {"role": "assistant"},
+        ),
+        (
+            [
+                {"role": "user", "content": "look it up"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "found it"},
+            ],
+            {"type": "function_call", "call_id": "call_1"},
+        ),
+    ],
+)
+def test_chat_continues_persistent_reasoning_with_a_fresh_deadline_before_the_first_answer(
+    messages: list[dict[str, object]],
+    first_answer: dict[str, object],
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    with time_machine.travel(datetime(2026, 12, 16, 10, 7, 30, tzinfo=timezone.utc), tick=False):
+        litellm.completion(
+            model="openai/gpt-6.3-persistent",
+            messages=messages,
+            reasoning_effort=_PERSISTENT_REASONING,
+            tools=[_FUNCTION_TOOL],
+            api_key="fake-key",
+        )
+
+    items: Final = json.loads(responses_route.calls[0].request.content)["input"]
+    deadline, reminder = _timing_items(items)
+    assert items[0]["role"] == "user"
+    assert items[1:3] == [deadline, reminder]
+    assert first_answer.items() <= items[3].items()
+    assert (deadline["type"], deadline["reason"]) == ("reasoning_deadline", "activated")
+    assert (reminder["current_time"], deadline["deadline"]) == ("2026-12-16T10:05:00Z", "2026-12-17T10:05:00Z")
+
+
+def test_chat_starts_persistent_reasoning_without_timing_items(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "system", "content": "be brief"}, {"role": "user", "content": "hello"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    assert _timing_items(json.loads(responses_route.calls[0].request.content)["input"]) == []
+
+
+@pytest.mark.parametrize(
+    ("extra_body", "persistent"),
+    [({}, True), ({"extra_body": {"reasoning": None}}, False)],
+    ids=["persistent-effort", "null-extra-body-reasoning"],
+)
+def test_chat_lets_a_null_extra_body_reasoning_replace_persistent_reasoning_like_the_responses_api(
+    extra_body: dict[str, dict[str, None]],
+    persistent: bool,
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+        **extra_body,
+    )
+
+    sent: Final = json.loads(responses_route.calls[0].request.content)
+    assert (sent.get("reasoning") == _PERSISTENT_REASONING) is persistent
+    assert ("tools" in sent) is persistent
+    assert bool(_timing_items(sent["input"])) is persistent
+
+
+_OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_openai",
+    "deadline": "2026-12-16T00:00:00Z",
+    "reason": "activated",
+}
+_OPENAI_REMINDER: Final = {"type": "current_time_reminder", "id": "ctr_openai", "current_time": "2026-12-15T00:00:00Z"}
+
+
+def _persistent_reply(output: Sequence[Mapping[str, object]]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "resp_persistent",
+            "object": "response",
+            "created_at": 1797299625,
+            "status": "completed",
+            "model": "gpt-6.3-persistent",
+            "output": list(output),
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+
+def test_chat_replays_the_deadline_openai_sent_instead_of_minting_a_new_one(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+    answer: Final = {
+        "type": "message",
+        "id": "msg_answer",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+    }
+    responses_route.side_effect = [
+        _persistent_reply((_OPENAI_DEADLINE, _OPENAI_REMINDER, answer)),
+        _persistent_reply((answer,)),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    request: Final = partial(
+        litellm.completion,
+        model="openai/gpt-6.3-persistent",
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    first: Final = request(messages=[first_user])
+    request(messages=[first_user, first.choices[0].message.model_dump(), {"role": "user", "content": "and again"}])
+
+    items: Final = json.loads(responses_route.calls[1].request.content)["input"]
+    assert items[1:3] == [_OPENAI_DEADLINE, _OPENAI_REMINDER]
+    assert _timing_items(items) == [_OPENAI_DEADLINE, _OPENAI_REMINDER]
+
+
+def test_chat_leaves_the_timing_items_out_when_the_next_turn_is_not_persistent(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, chat_route = persistent_reasoning_routes
+    answer: Final = {
+        "type": "message",
+        "id": "msg_answer",
+        "status": "completed",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "hi"}],
+    }
+    responses_route.side_effect = [
+        _persistent_reply((_OPENAI_DEADLINE, _OPENAI_REMINDER, answer)),
+        _persistent_reply((answer,)),
+    ]
+    first_user: Final = {"role": "user", "content": "hello"}
+    first: Final = litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[first_user],
+        reasoning_effort=_PERSISTENT_REASONING,
+        api_key="fake-key",
+    )
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[first_user, first.choices[0].message.model_dump(), {"role": "user", "content": "and again"}],
+        reasoning_effort="high",
+        tools=[_FUNCTION_TOOL],
+        api_key="fake-key",
+    )
+
+    assert not chat_route.called
+    request_body: Final = json.loads(responses_route.calls[1].request.content)
+    assert _timing_items(request_body["input"]) == []
+    assert {"type": "clock"} not in request_body["tools"]
+
+
+def test_chat_keeps_tool_choice_required_on_the_callers_tools_when_it_adds_the_clock(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[{"role": "user", "content": "look it up"}],
+        reasoning_effort=_PERSISTENT_REASONING,
+        tools=[_FUNCTION_TOOL],
+        tool_choice="required",
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["tool_choice"] == {
+        "type": "allowed_tools",
+        "mode": "required",
+        "tools": [{"type": "function", "name": "lookup"}],
+    }
+    assert {"type": "clock"} in request_body["tools"]
+
+
+def test_chat_sends_a_deadline_it_cannot_read_unchanged_without_timing_items(
+    persistent_reasoning_routes: tuple[respx.Route, respx.Route],
+):
+    responses_route, _ = persistent_reasoning_routes
+    reasoning: Final = {"experimental": {"persistent": {"deadline": "99999999999h"}}}
+
+    litellm.completion(
+        model="openai/gpt-6.3-persistent",
+        messages=[
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"},
+            {"role": "user", "content": "and again"},
+        ],
+        reasoning_effort=reasoning,
+        api_key="fake-key",
+    )
+
+    request_body: Final = json.loads(responses_route.calls[0].request.content)
+    assert request_body["reasoning"] == reasoning
+    assert _timing_items(request_body["input"]) == []
 
 
 def test_openai_responses_bridge_drops_a_reasoning_effort_dict_for_a_model_without_reasoning(
@@ -4922,6 +5304,11 @@ def test_non_openai_responses_bridge_sends_the_whole_reasoning_effort_dict_with_
         ),
         ("xai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
         ("fireworks_ai", {"effort": "low", "mode": "pro", "context": "all_turns"}, {"effort": "low"}),
+        (
+            "litellm_proxy",
+            {"effort": "low", "experimental": {"persistent": {"deadline": "24h"}}},
+            {"effort": "low", "experimental": {"persistent": {"deadline": "24h"}}},
+        ),
     ],
 )
 @pytest.mark.parametrize("summary", [{}, {"summary": "auto"}])
@@ -6738,8 +7125,6 @@ def test_stream_chunk_builder_thinking_blocks():
     assert response.choices[0].message.thinking_blocks is not None
 
 
-import traceback
-
 from litellm.llms.openai.openai import OpenAIChatCompletion
 
 user_message = "Write a short poem about the sky"
@@ -7087,31 +7472,6 @@ def test_mock_completion_infers_provider_when_called_directly_without_one(model:
     assert response._hidden_params.get("custom_llm_provider") == expected_provider
 
 
-def test_mock_request():
-    try:
-        model = "gpt-3.5-turbo"
-        messages = [{"role": "user", "content": "Hey, I'm a mock request"}]
-        response = litellm.mock_completion(model=model, messages=messages, stream=False)
-        print(response)
-        print(type(response))
-    except Exception:
-        traceback.print_exc()
-
-
-def test_streaming_mock_request():
-    try:
-        model = "gpt-3.5-turbo"
-        messages = [{"role": "user", "content": "Hey, I'm a mock request"}]
-        response = litellm.mock_completion(model=model, messages=messages, stream=True)
-        complete_response = ""
-        for chunk in response:
-            complete_response += chunk["choices"][0]["delta"]["content"] or ""
-        if complete_response == "":
-            raise Exception("Empty response received")
-    except Exception:
-        traceback.print_exc()
-
-
 @pytest.mark.asyncio()
 async def test_async_mock_streaming_request():
     generator = await litellm.acompletion(
@@ -7128,33 +7488,111 @@ async def test_async_mock_streaming_request():
     assert complete_response == "LiteLLM is awesome", f"Unexpected response got {complete_response}"
 
 
+_MOCK_TOOL_CALLS: Final = (
+    {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "SF"}'}},
+    {"id": "call_b", "type": "function", "function": {"name": "get_time", "arguments": '{"tz": "UTC"}'}},
+)
+_EXPECTED_MOCK_TOOL_CALLS: Final = [
+    ("call_a", "get_weather", '{"city": "SF"}'),
+    ("call_b", "get_time", '{"tz": "UTC"}'),
+]
+
+
+def _tool_call_fields(tool_calls: Sequence[ChatCompletionMessageToolCall] | None) -> list[tuple[str, str, str]]:
+    return [(call.id, call.function.name, call.function.arguments) for call in tool_calls or []]
+
+
+def _rebuilt_choices(chunks: list[ModelResponseStream]) -> list[tuple[str, list[tuple[str, str, str]]]]:
+    return [
+        (choice.message.content, _tool_call_fields(choice.message.tool_calls))
+        for choice in litellm.stream_chunk_builder(chunks).choices
+    ]
+
+
+@pytest.mark.parametrize(("n", "mock_response"), [(None, "checking"), (2, "checking"), (None, ""), (2, "")])
+def test_mock_tool_calls_reach_the_stream_like_the_non_streaming_response(n: int | None, mock_response: str) -> None:
+    kwargs: Final = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "mock_response": mock_response,
+        "mock_tool_calls": list(_MOCK_TOOL_CALLS),
+        "n": n,
+    }
+    non_streaming: Final = [
+        (choice.message.content, _tool_call_fields(choice.message.tool_calls))
+        for choice in litellm.completion(**kwargs).choices
+    ]
+
+    assert non_streaming[0] == (mock_response, _EXPECTED_MOCK_TOOL_CALLS)
+    assert _rebuilt_choices(list(litellm.completion(**kwargs, stream=True))) == non_streaming
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_malformed_mock_tool_calls_are_rejected_before_any_chunk_is_sent(stream: bool) -> None:
+    with pytest.raises(litellm.APIConnectionError):
+        litellm.completion(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="checking",
+            mock_tool_calls=[{"id": "call_a", "type": "function"}],
+            stream=stream,
+        )
+
+
+def test_mock_tool_calls_without_an_id_reach_the_stream_with_a_generated_id() -> None:
+    chunks: Final = list(
+        litellm.completion(
+            model="gpt-4o",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response="checking",
+            mock_tool_calls=[{"function": {"name": "get_weather", "arguments": "{}"}}],
+            stream=True,
+        )
+    )
+
+    ((content, tool_calls),) = _rebuilt_choices(chunks)
+    assert content == "checking"
+    assert [(bool(call_id), name, arguments) for call_id, name, arguments in tool_calls] == [
+        (True, "get_weather", "{}")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mock_tool_calls_reach_the_async_stream() -> None:
+    stream: Final = await litellm.acompletion(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="checking",
+        mock_tool_calls=list(_MOCK_TOOL_CALLS),
+        stream=True,
+    )
+
+    assert _rebuilt_choices([chunk async for chunk in stream]) == [("checking", _EXPECTED_MOCK_TOOL_CALLS)]
+
+
 def test_mock_request_n_greater_than_1():
-    try:
-        model = "gpt-3.5-turbo"
-        messages = [{"role": "user", "content": "Hey, I'm a mock request"}]
-        response = litellm.mock_completion(model=model, messages=messages, n=5)
-        print("response: ", response)
+    response: Final = litellm.mock_completion(
+        model="gpt-3.5-turbo", messages=[{"role": "user", "content": "Hey, I'm a mock request"}], n=5
+    )
 
-        assert len(response.choices) == 5
-        for choice in response.choices:
-            assert choice.message.content == "This is a mock request"
-
-    except Exception:
-        traceback.print_exc()
+    assert [choice.message.content for choice in response.choices] == ["This is a mock request"] * 5
 
 
 @pytest.mark.asyncio()
 async def test_async_mock_streaming_request_n_greater_than_1():
-    generator = await litellm.acompletion(
+    generator: Final = await litellm.acompletion(
         messages=[{"role": "user", "content": "Why is LiteLLM amazing?"}],
         mock_response="LiteLLM is awesome",
         stream=True,
         model="gpt-3.5-turbo",
         n=5,
     )
-    complete_response = ""
-    async for chunk in generator:
-        print(chunk)
+    chunks: Final = [chunk async for chunk in generator]
+    choices: Final = tuple(chain.from_iterable(chunk.choices for chunk in chunks))
+
+    assert [
+        "".join(choice.delta.content or "" for choice in choices if choice.index == index) for index in range(5)
+    ] == ["LiteLLM is awesome"] * 5
 
 
 _ADMISSION_INPUT_TOKENS: Final = 51234
@@ -8884,10 +9322,15 @@ def _set_or_clear_env(monkeypatch: pytest.MonkeyPatch, values: dict[str, str | N
     [
         ("hosted-vllm-scoped-key", None, "Bearer hosted-vllm-scoped-key"),
         ("hosted-vllm-scoped-key", "generic-openai-key", "Bearer hosted-vllm-scoped-key"),
-        (None, "generic-openai-key", "Bearer generic-openai-key"),
+        (None, "generic-openai-key", "Bearer fake-api-key"),
         (None, None, "Bearer fake-api-key"),
     ],
-    ids=["provider-key-alone", "provider-key-beats-generic", "generic-key-beats-placeholder", "placeholder-when-unset"],
+    ids=[
+        "provider-key-alone",
+        "provider-key-beats-generic",
+        "placeholder-not-the-openai-key",
+        "placeholder-when-unset",
+    ],
 )
 def test_speech_openai_compatible_sends_the_provider_scoped_key(
     respx_mock: respx.MockRouter,
@@ -8918,14 +9361,14 @@ def test_speech_openai_compatible_sends_the_provider_scoped_key(
         ({"ARK_API_KEY": "ark-value", "OPENAI_API_KEY": "openai-env-value"}, None, None, "Bearer ark-value"),
         ({"ARK_API_KEY": "ark-value", "VOLCENGINE_API_KEY": "volcengine-value"}, None, None, "Bearer volcengine-value"),
         ({"ARK_API_KEY": "ark-value"}, "global-value", None, "Bearer global-value"),
-        ({"ARK_API_KEY": "ark-value"}, None, "global-openai-value", "Bearer global-openai-value"),
+        ({"ARK_API_KEY": "ark-value"}, None, "global-openai-value", "Bearer ark-value"),
     ],
     ids=[
         "ark-key-alone",
         "ark-key-beats-openai-env-key",
         "volcengine-key-beats-ark-key",
         "global-api-key-beats-ark-key",
-        "global-openai-key-beats-ark-key",
+        "ark-key-beats-global-openai-key",
     ],
 )
 def test_volcengine_chat_sends_the_ark_key_validate_environment_accepts(
@@ -9158,7 +9601,7 @@ def test_speech_azure_ai_sends_the_provider_scoped_key_next_to_an_ad_token_tts_n
     assert route.calls.last.request.headers["api-key"] == "azure-ai-scoped-key"
 
 
-def test_speech_docker_model_runner_placeholder_does_not_beat_a_real_key(
+def test_speech_docker_model_runner_sends_its_placeholder_and_not_the_openai_key(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     _clear_global_tts_keys(monkeypatch)
@@ -9171,7 +9614,7 @@ def test_speech_docker_model_runner_placeholder_does_not_beat_a_real_key(
         model="docker_model_runner/tts-1", input="which key goes out", voice="alloy", api_base="https://dmr.internal/v1"
     )
 
-    assert route.calls.last.request.headers["authorization"] == "Bearer generic-openai-key"
+    assert route.calls.last.request.headers["authorization"] == "Bearer dummy-key"
 
 
 def test_speech_keeps_an_explicitly_passed_api_key_over_the_provider_scoped_one(
@@ -16928,3 +17371,571 @@ async def test_async_calls_ignore_the_callers_shared_session_for_providers_that_
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
     assert await _requests_sent_on_the_callers_shared_session(monkeypatch, model) == 0
+
+
+_CHAT_COMPLETION_BODY: Final = {
+    "id": "chatcmpl-own-key",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "some-model",
+    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "pong"}}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+
+def _clear_provider_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in tuple(os.environ):
+        if any(marker in name for marker in ("KEY", "TOKEN", "SECRET")):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "openai_key", None)
+
+
+@pytest.mark.parametrize("openai_key_source", ["env", "global"])
+@pytest.mark.parametrize(
+    "provider",
+    [
+        "ai21",
+        "ai21_chat",
+        "aiml",
+        "baseten",
+        "cerebras",
+        "clarifai",
+        "clf_ai_gateway",
+        "codestral",
+        "dashscope",
+        "deepinfra",
+        "empower",
+        "featherless_ai",
+        "friendliai",
+        "galadriel",
+        "github",
+        "hyperbolic",
+        "inception",
+        "lambda_ai",
+        "meta_llama",
+        "modelscope",
+        "moonshot",
+        "morph",
+        "nebius",
+        "novita",
+        "nscale",
+        "nvidia_nim",
+        "perplexity",
+        "qwen_ai_platform",
+        "qwencloud",
+        "sambanova",
+        "tencent",
+        "text-completion-inception",
+        "v0",
+        "vercel_ai_gateway",
+        "volcengine",
+        "wandb",
+        "zai",
+    ],
+)
+def test_openai_compatible_provider_without_its_own_key_never_receives_the_openai_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, openai_key_source: str
+):
+    _clear_provider_credentials(monkeypatch)
+    if openai_key_source == "env":
+        monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    else:
+        monkeypatch.setattr(litellm, "openai_key", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY))
+
+    with pytest.raises(litellm.AuthenticationError) as raised:
+        litellm.completion(
+            model=f"{provider}/a.b.c",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base="https://provider.internal/v1",
+        )
+
+    assert provider in str(raised.value)
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("provider", "sent_authorization"),
+    [
+        ("openai", "Bearer openai-only-value"),
+        ("custom_openai", "Bearer openai-only-value"),
+        ("litellm_proxy", "Bearer openai-only-value"),
+        ("xinference", "Bearer stub-xinference-key"),
+    ],
+)
+def test_openai_key_fallback_stays_on_openai_routes_and_xinference_keeps_its_stub(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, sent_authorization: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    response: Final = litellm.completion(
+        model=f"{provider}/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert response.choices[0].message.content == "pong"
+    assert route.calls.last.request.headers["authorization"] == sent_authorization
+
+
+def test_openai_compatible_provider_sends_its_own_key_when_the_openai_key_is_also_set(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "cerebras-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="cerebras/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer cerebras-value"
+
+
+@pytest.mark.parametrize("openai_base_variable", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda: litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}]),
+        lambda: litellm.text_completion(model="xinference/some-model", prompt="ping"),
+        lambda: litellm.speech(model="xinference/some-model", input="ping", voice="alloy"),
+        lambda: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav")
+        ),
+    ],
+    ids=["chat", "text-completion", "speech", "transcription"],
+)
+def test_xinference_without_its_own_base_or_key_still_follows_the_openai_base_without_the_openai_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call_xinference: Callable[[], object],
+    openai_base_variable: str,
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv(openai_base_variable, "https://shared-gateway.internal/v1")
+    route: Final = respx_mock.route(host="shared-gateway.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    call_xinference()
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer stub-xinference-key"]]
+
+
+@pytest.mark.parametrize("key_source", ["api_key", "litellm.api_key", "XINFERENCE_API_KEY"])
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda **kwargs: litellm.completion(
+            model="xinference/some-model", messages=[{"role": "user", "content": "ping"}], **kwargs
+        ),
+        lambda **kwargs: litellm.text_completion(model="xinference/some-model", prompt="ping", **kwargs),
+        lambda **kwargs: litellm.speech(model="xinference/some-model", input="ping", voice="alloy", **kwargs),
+        lambda **kwargs: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"), **kwargs
+        ),
+    ],
+    ids=["chat", "text-completion", "speech", "transcription"],
+)
+def test_xinference_key_from_any_source_never_follows_the_openai_base(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    call_xinference: Callable[..., object],
+    key_source: str,
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://shared-gateway.internal/v1")
+    if key_source == "litellm.api_key":
+        monkeypatch.setattr(litellm, "api_key", "xinference-only-value")
+    elif key_source == "XINFERENCE_API_KEY":
+        monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-only-value")
+    openai_base_route: Final = respx_mock.route(host="shared-gateway.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+    xinference_route: Final = respx_mock.route(host="127.0.0.1").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    call_xinference(**({"api_key": "xinference-only-value"} if key_source == "api_key" else {}))
+
+    assert openai_base_route.call_count == 0
+    assert [call.request.headers.get_list("authorization") for call in xinference_route.calls] == [
+        ["Bearer xinference-only-value"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("provider", "sent"),
+    [
+        ("nvidia_nim", ["Bearer first-caller-value", "Bearer second-caller-value"]),
+        ("publicai", ["Bearer second-caller-value"]),
+    ],
+)
+@pytest.mark.parametrize("second_spelling", ["Authorization", "AUTHORIZATION"])
+def test_two_spellings_of_the_caller_authorization_header_both_reach_a_provider_without_a_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: str, sent: list[str], second_spelling: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model=f"{provider}/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        extra_headers={"authorization": "Bearer first-caller-value", second_spelling: "Bearer second-caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [sent]
+
+
+def test_xinference_key_goes_to_the_xinference_base_not_the_openai_one(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-value")
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://openai.internal/v1")
+    openai_route: Final = respx_mock.route(host="openai.internal").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+    xinference_route: Final = respx_mock.post("https://xinference.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}])
+
+    assert openai_route.call_count == 0
+    assert xinference_route.calls.last.request.headers["authorization"] == "Bearer xinference-value"
+
+
+@pytest.mark.parametrize("header_param", ["headers", "extra_headers"])
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_for_another_provider(
+    header_param: str, header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="cerebras/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        **{header_param: {header_name: "Bearer caller-value"}},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+def test_lowercase_caller_authorization_header_still_replaces_the_own_key_of_a_json_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("PUBLICAI_API_KEY", "publicai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(
+        model="publicai/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+        extra_headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+def test_text_completion_keeps_sending_the_provider_key_next_to_a_lowercase_caller_authorization_header(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("TOGETHERAI_API_KEY", "together-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.text_completion(
+        model="together_ai/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={"authorization": "Bearer caller-value"},
+    )
+
+    assert [sorted(call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ["Bearer caller-value", "Bearer together-only-value"]
+    ]
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_for_another_provider_text_completion(
+    header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.text_completion(
+        model="together_ai/some-model",
+        prompt="ping",
+        api_base="https://provider.internal/v1",
+        headers={header_name: "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]
+
+
+def test_inception_fim_with_only_a_caller_authorization_header_never_receives_the_openai_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY))
+
+    with pytest.raises(litellm.AuthenticationError):
+        litellm.completion(
+            model="text-completion-inception/some-model",
+            messages=[{"role": "user", "content": "ping"}],
+            api_base="https://provider.internal/v1",
+            headers={"Authorization": "Bearer caller-value"},
+        )
+
+    assert route.call_count == 0
+
+
+def test_inception_fim_on_a_caller_base_still_sends_the_global_litellm_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setattr(litellm, "api_key", "global-litellm-value")
+    route: Final = respx_mock.post("https://provider.internal/v1/fim/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "text_completion",
+                "created": 1,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "pong", "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="text-completion-inception/some-model",
+        messages=[{"role": "user", "content": "ping"}],
+        api_base="https://provider.internal/v1",
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer global-litellm-value"]]
+
+
+def test_xinference_chat_honors_the_global_api_base(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    monkeypatch.setattr(litellm, "api_base", "https://global.internal/v1")
+    route: Final = respx_mock.post("https://global.internal/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=_CHAT_COMPLETION_BODY)
+    )
+
+    litellm.completion(model="xinference/some-model", messages=[{"role": "user", "content": "ping"}])
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer stub-xinference-key"
+
+
+_PROVIDERS_THAT_BORROWED_THE_OPENAI_KEY_OUTSIDE_CHAT: Final = (
+    "cerebras",
+    "fireworks_ai",
+    "nebius",
+    "nvidia_nim",
+    "sambanova",
+    "together_ai",
+    "wandb",
+)
+
+
+def _embed(model: str) -> object:
+    return litellm.embedding(model=model, input=["ping"], api_base="https://provider.internal/v1")
+
+
+def _speak(model: str) -> object:
+    return litellm.speech(model=model, input="ping", voice="alloy", api_base="https://provider.internal/v1")
+
+
+def _transcribe(model: str) -> object:
+    return litellm.transcription(
+        model=model,
+        file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav"),
+        api_base="https://provider.internal/v1",
+    )
+
+
+_NON_CHAT_CALLS: Final = {"embedding": _embed, "speech": _speak, "transcription": _transcribe}
+_NON_CHAT_RESPONSES: Final = {
+    "embedding": httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "model": "some-model",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1]}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        },
+    ),
+    "speech": httpx.Response(200, content=TTS_AUDIO, headers={"content-type": "audio/mpeg"}),
+    "transcription": httpx.Response(200, json={"text": "pong"}),
+}
+_NON_CHAT_PROVIDERS: Final = {
+    "embedding": ("azure_ai", "fireworks_ai", "mistral", "nebius", "nvidia_nim", "together_ai", "wandb"),
+    "speech": (*_PROVIDERS_THAT_BORROWED_THE_OPENAI_KEY_OUTSIDE_CHAT, "groq", "deepseek", "xai", "volcengine"),
+    "transcription": (*_PROVIDERS_THAT_BORROWED_THE_OPENAI_KEY_OUTSIDE_CHAT, "groq", "deepseek", "dashscope"),
+}
+
+
+def _endpoint_provider_pairs() -> Iterator[tuple[str, str]]:
+    for endpoint, providers in _NON_CHAT_PROVIDERS.items():
+        yield from ((endpoint, provider) for provider in providers)
+
+
+def _endpoint_route_authorizations() -> Iterator[tuple[str, str, str]]:
+    for endpoint in _NON_CHAT_PROVIDERS:
+        yield (endpoint, "openai", "Bearer openai-only-value")
+        yield (endpoint, "litellm_proxy", "Bearer openai-only-value")
+        yield (endpoint, "xinference", "Bearer stub-xinference-key")
+
+
+@pytest.mark.parametrize("openai_key_source", ["env", "global"])
+@pytest.mark.parametrize(
+    ("endpoint", "provider"),
+    list(_endpoint_provider_pairs()),
+)
+def test_provider_without_its_own_key_never_receives_the_openai_key_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str, provider: str, openai_key_source: str
+):
+    _clear_provider_credentials(monkeypatch)
+    if openai_key_source == "env":
+        monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    else:
+        monkeypatch.setattr(litellm, "openai_key", "openai-only-value")
+    route: Final = respx_mock.route().mock(return_value=_NON_CHAT_RESPONSES[endpoint])
+
+    with pytest.raises(litellm.AuthenticationError) as raised:
+        _NON_CHAT_CALLS[endpoint](f"{provider}/a.b.c")
+
+    assert provider in str(raised.value)
+    assert route.call_count == 0
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "provider", "sent_authorization"),
+    list(_endpoint_route_authorizations()),
+)
+def test_openai_routes_keep_the_openai_key_and_xinference_keeps_its_stub_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str, provider: str, sent_authorization: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=_NON_CHAT_RESPONSES[endpoint])
+
+    _NON_CHAT_CALLS[endpoint](f"{provider}/some-model")
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [[sent_authorization]]
+
+
+@pytest.mark.parametrize(
+    "call_xinference",
+    [
+        lambda: litellm.embedding(model="xinference/some-model", input=["ping"]),
+        lambda: litellm.speech(model="xinference/some-model", input="ping", voice="alloy"),
+        lambda: litellm.transcription(
+            model="xinference/some-model", file=("tone.wav", b"RIFF\x00\x00\x00\x00WAVE", "audio/wav")
+        ),
+    ],
+    ids=["embedding", "speech", "transcription"],
+)
+def test_xinference_key_only_goes_to_the_xinference_base_outside_chat(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, call_xinference: Callable[[], object], request
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("XINFERENCE_API_KEY", "xinference-only-value")
+    monkeypatch.setenv("XINFERENCE_API_BASE", "https://xinference.internal/v1")
+    route: Final = respx_mock.route().mock(return_value=_NON_CHAT_RESPONSES[request.node.callspec.id])
+
+    call_xinference()
+
+    assert [(call.request.url.host, call.request.headers.get_list("authorization")) for call in route.calls] == [
+        ("xinference.internal", ["Bearer xinference-only-value"])
+    ]
+
+
+@pytest.mark.parametrize("endpoint", ["embedding", "speech", "transcription"])
+def test_provider_sends_its_own_key_outside_chat_when_the_openai_key_is_also_set(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, endpoint: str
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "fireworks-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=_NON_CHAT_RESPONSES[endpoint])
+
+    _NON_CHAT_CALLS[endpoint]("fireworks_ai/some-model")
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer fireworks-only-value"]]
+
+
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_caller_authorization_header_replaces_the_openai_key_on_another_provider_embedding(
+    header_name: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    _clear_provider_credentials(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-value")
+    route: Final = respx_mock.route(host="provider.internal").mock(return_value=_NON_CHAT_RESPONSES["embedding"])
+
+    litellm.embedding(
+        model="together_ai/some-model",
+        input=["ping"],
+        api_base="https://provider.internal/v1",
+        headers={header_name: "Bearer caller-value"},
+    )
+
+    assert [call.request.headers.get_list("authorization") for call in route.calls] == [["Bearer caller-value"]]

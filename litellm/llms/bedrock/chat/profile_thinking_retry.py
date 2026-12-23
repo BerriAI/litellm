@@ -44,17 +44,18 @@ def complete_with_profile_thinking_retry(
     if profile is None:
         return attempt(ctx)
     lookup_params: Final = _lookup_params(ctx)
+    unsent: Final = replace(ctx, litellm_params=dict(ctx.litellm_params))
     if rejects_budget_thinking(profile) and _sends_budget_thinking(ctx.optional_params):
-        return _retry_for(ctx, attempt, profile, lookup_params)
+        return _retry_for(unsent, attempt, profile, lookup_params)
     try:
         first: Final = attempt(ctx)
     except BaseLLMException as error:
         if not is_bedrock_enabled_thinking_rejection(error):
             raise
         remember_budget_thinking_rejection(profile)
-        return _retry_for(ctx, attempt, profile, lookup_params)
+        return _retry_for(unsent, attempt, profile, lookup_params)
     if isinstance(first, Coroutine):
-        return _await_or_retry(first, ctx, attempt, profile, lookup_params)
+        return _await_or_retry(first, unsent, attempt, profile, lookup_params)
     return first
 
 

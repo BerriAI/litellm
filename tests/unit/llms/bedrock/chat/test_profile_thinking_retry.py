@@ -1052,3 +1052,72 @@ def test_async_request_with_an_invalid_provider_param_gets_the_sync_error_and_ma
     assert str(async_error.value) == str(sync_error.value)
     assert "aws_region_name" in str(async_error.value)
     assert bedrock.lookups.call_count == 0
+
+
+@pytest.mark.parametrize("lookup_answer", [_control_plane, _deny], ids=["found", "denied"])
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_retry_keeps_the_deployments_user_continue_message_and_extra_body(
+    router: respx.MockRouter, lookup_answer: Callable[[httpx.Request], httpx.Response], asynchronous: bool
+) -> None:
+    bedrock: Final = _bedrock(router, lookup_answer)
+    guardrail: Final = {"guardrailIdentifier": "gr-profile", "guardrailVersion": "3"}
+
+    answer: Final = _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        {
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello"}],
+            "user_continue_message": {"role": "user", "content": "Please go on."},
+            "extra_body": {"guardrailConfig": guardrail},
+        },
+        asynchronous=asynchronous,
+    )
+
+    assert answer == "hi"
+    assert bedrock.statuses() == (400, 200)
+    assert [(body["messages"][-1], body.get("guardrailConfig")) for body in bedrock.bodies()] == [
+        ({"role": "user", "content": [{"text": "Please go on."}]}, guardrail),
+        ({"role": "user", "content": [{"text": "Please go on."}]}, guardrail),
+    ]
+
+
+def _carries_reasoning(message: Mapping[str, object]) -> bool:
+    content: Final = message["content"]
+    return isinstance(content, list) and any("reasoningContent" in block for block in content)
+
+
+def _runtime_rejecting_signed_thinking(request: httpx.Request) -> httpx.Response:
+    if _rejects_budget_thinking(request):
+        return httpx.Response(400, content=BUDGET_THINKING_REJECTION.encode())
+    if any(map(_carries_reasoning, _body(request)["messages"])):
+        return httpx.Response(
+            400, json={"message": "The model returned the following errors: invalid encrypted reasoning"}
+        )
+    return _runtime_answering("hi")(request)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_denied_lookup_retry_resends_without_the_signed_thinking_the_profile_rejects(
+    router: respx.MockRouter, asynchronous: bool
+) -> None:
+    bedrock: Final = _bedrock(router, _deny, _runtime_rejecting_signed_thinking)
+    signed: Final = {"type": "thinking", "thinking": "Greet them back.", "signature": "signed-elsewhere"}
+
+    answer: Final = _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        {
+            "reasoning_effort": "high",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Hello", "thinking_blocks": [signed]},
+                {"role": "user", "content": "And now?"},
+            ],
+        },
+        asynchronous=asynchronous,
+    )
+
+    _, adaptive, resent = bedrock.bodies()
+    assert answer == "hi"
+    assert bedrock.statuses() == (400, 400, 200)
+    assert [any(map(_carries_reasoning, body["messages"])) for body in bedrock.bodies()] == [True, True, False]
+    assert _model_fields(adaptive) == _model_fields(resent) == _summarized("high")

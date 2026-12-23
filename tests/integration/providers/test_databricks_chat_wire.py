@@ -471,6 +471,22 @@ def _shape_reply(identity: str, stream: bool) -> Reply:
             id="A8d-chat-json-object-trailing-thinking-turn-dropped",
         ),
         pytest.param(
+            "json-object-trailing-reasoning-turn-on-reasoning-model",
+            "/v1/chat/completions",
+            "databricks-gpt-oss-120b",
+            {
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "Reply"}, {"type": "text", "text": " in JSON"}]},
+                    {"role": "assistant", "content": "", "reasoning_content": "Plan."},
+                ],
+                "response_format": {"type": "json_object"},
+            },
+            [{"role": "user", "content": "Reply in JSON"}],
+            False,
+            "/chat/completions",
+            id="A8f-chat-json-object-trailing-reasoning-turn-dropped-on-reasoning-model",
+        ),
+        pytest.param(
             "json-object-external-endpoint",
             "/v1/chat/completions",
             "openai-gpt-external",
