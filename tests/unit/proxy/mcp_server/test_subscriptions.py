@@ -1554,7 +1554,60 @@ async def test_a_legacy_listener_frees_its_caller_slot_once_no_relay_is_left(
                 ),
                 1,
             )
-    assert [item.client.run_with_session.await_count for item in targets] == [2, 2]
+    assert [item.client.run_with_session.await_count for item in targets] == [
+        1 if upstream is _offer_no_notifications else 2 for upstream in upstreams
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_that_offers_no_notifications_is_not_reconnected_for_each_new_legacy_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock: Final = Mock(return_value=1_000.0)
+    monkeypatch.setattr(subscriptions.time, "monotonic", clock)
+    silent_client: Final = Mock(spec=MCPClient)
+    silent_client.run_with_session = AsyncMock(side_effect=_offer_no_notifications)
+    refusing_client: Final = Mock(spec=MCPClient)
+    refusing_client.run_with_session = AsyncMock(side_effect=_refuse_connection)
+
+    def targets_as(credential: str) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return tuple(
+            subscriptions.SubscriptionTarget(
+                MCPServer(server_id=server_id, name=server_id, url="http://localhost/mcp", transport="http"),
+                client,
+                credential,
+            )
+            for server_id, client in (("silent", silent_client), ("refusing", refusing_client))
+        )
+
+    credential: Final = Mock(return_value="first-fingerprint")
+
+    async def resolve(_: OperationContext) -> tuple[subscriptions.SubscriptionTarget, ...]:
+        return targets_as(credential())
+
+    service: Final = subscriptions.GatewaySubscriptions(resolve_targets=resolve)
+    caller: Final = OperationContext(_caller=UserAPIKeyAuth(user_id="alice"))
+
+    async def open_legacy_session() -> int:
+        session: Final = Mock(spec=ServerSession)
+        session.client_params = Mock()
+        with pytest.RaisesGroup(ConnectionError, flatten_subgroups=True):
+            await asyncio.wait_for(
+                service.legacy_session(
+                    context(session, "2025-11-25"),
+                    subscriptions.SubscriptionAuthorization(caller, AsyncMock(return_value=caller), lambda *_: "alice"),
+                ),
+                1,
+            )
+        return silent_client.run_with_session.await_count
+
+    assert await open_legacy_session() == 1
+    assert await open_legacy_session() == 1
+    credential.return_value = "second-fingerprint"
+    assert await open_legacy_session() == 2
+    clock.return_value += subscriptions._SILENT_UPSTREAM_TTL_SECONDS  # pyright: ignore[reportPrivateUsage]  # the clock moves by exactly the remembered window
+    assert await open_legacy_session() == 3
+    assert refusing_client.run_with_session.await_count == 4
 
 
 @pytest.mark.asyncio
