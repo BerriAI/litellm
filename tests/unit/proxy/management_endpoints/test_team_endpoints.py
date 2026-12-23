@@ -18360,7 +18360,10 @@ async def test_get_team_spend_by_user_folds_rows_without_a_key_owner_into_one_un
         ("olga", {"team-alpha": 5}, {"alice": 5, "bob": 2}, {"alice": 3, "olga": 2}),
         ("olga", {"team-alpha": 5}, {"alice": 4, "bob": 3, "": 1}, {"alice": 1, "olga": 4}),
         ("olga", {"team-alpha": 2, "team-hidden": 1}, {"alice": 2, "bob": 1}, {"olga": 2}),
-        ("olga", {"team-alpha": 2, "": 1}, {"alice": 2, "bob": 1}, {"olga": 2}),
+        ("olga", {"team-alpha": 2, "": 1}, {"alice": 2, "bob": 1}, {"alice": 1, "olga": 1}),
+        ("olga", {"team-alpha": 3, "": 1}, {"alice": 3}, {"alice": 2, "olga": 1}),
+        ("olga", {"team-alpha": 3, "": 1}, {"alice": 4, "bob": 1}, {"alice": 2, "olga": 1}),
+        ("olga", {"team-alpha": 2, "team-hidden": 1, "": 1}, {"alice": 3, "bob": 1}, {"olga": 2}),
     ],
     ids=[
         "every-request-names-a-user",
@@ -18371,7 +18374,10 @@ async def test_get_team_spend_by_user_folds_rows_without_a_key_owner_into_one_un
         "spend-outside-the-team-is-never-shown",
         "spend-outside-the-team-counts-requests-without-a-user",
         "a-key-of-two-teams-stays-with-its-owner",
-        "a-key-with-spend-of-an-unknown-team-stays-with-its-owner",
+        "spend-with-no-team-is-taken-off-each-user",
+        "spend-with-no-team-is-taken-off-while-the-user-rollup-lags",
+        "whatever-else-the-users-spent-outside-the-team-is-taken-off-too",
+        "a-key-of-two-teams-and-no-team-stays-with-its-owner",
     ],
 )
 async def test_get_team_spend_by_user_splits_a_shared_key_without_changing_the_team_total(
@@ -18447,6 +18453,34 @@ async def test_get_team_spend_by_user_counts_every_failure_of_a_shared_key_also_
     assert all(requests == succeeded + failed for requests, succeeded, failed in counted.values())
     assert tuple(sum(counts) for counts in zip(*counted.values(), strict=True)) == (3, 2, 1)
     assert counted == {"alice": (1, 0, 1), "bob": (2, 2, 0)}
+
+
+@pytest.mark.asyncio
+async def test_get_team_spend_by_user_takes_the_larger_amount_outside_the_team_off_counter_by_counter(mock_db_client):
+    from litellm.proxy.management_endpoints.team_endpoints import get_team_spend_by_user
+
+    admin = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    alpha = _team_spend_by_user_team("team-alpha", "Team Alpha", Member(user_id="alice", role="admin"), [])
+    _team_spend_by_user_database(
+        mock_db_client,
+        teams=[alpha],
+        key_spend=[
+            {**_served_requests("team-alpha", "sk-shared", 4), "api_requests": 5, "failed_requests": 1},
+            {**_served_requests("", "sk-shared", 0), "api_requests": 1, "failed_requests": 1},
+        ],
+        user_spend=[
+            {**_served_requests("alice", "sk-shared", 3), "api_requests": 4, "failed_requests": 1},
+            _served_requests("bob", "sk-shared", 2),
+        ],
+        keys=[_team_spend_by_user_key("sk-shared", "olga")],
+    )
+
+    response = await get_team_spend_by_user(
+        user_api_key_dict=admin, team_ids="team-alpha", start_date="2026-09-01", end_date="2026-09-04"
+    )
+
+    counted = {row.user_id: (row.successful_requests, row.failed_requests) for row in response.results}
+    assert counted == {"alice": (2, 0), "bob": (1, 0), "olga": (1, 1)}
 
 
 @pytest.mark.asyncio

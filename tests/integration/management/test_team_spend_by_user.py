@@ -156,6 +156,11 @@ ROLLED_UP: Final = (
     'FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
 )
 LOGGED: Final = 'SELECT COUNT(*)::int AS logged FROM "LiteLLM_SpendLogs" WHERE team_id = %s'
+REQUESTS_OF_KEY: Final = (
+    'SELECT team_id AS name, SUM(api_requests)::int AS requests FROM "LiteLLM_DailyTeamSpend" '
+    "WHERE api_key = %s GROUP BY 1 UNION ALL "
+    'SELECT user_id, SUM(api_requests)::int FROM "LiteLLM_DailyUserSpend" WHERE api_key = %s GROUP BY 1'
+)
 KEYS_ROLLED_UP: Final = 'SELECT DISTINCT api_key FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
 DELETE_SPEND_LOGS_OF_TEAM: Final = 'DELETE FROM "LiteLLM_SpendLogs" WHERE team_id = %s'
 DELETE_ROLLUP_OF_TEAM: Final = 'DELETE FROM "LiteLLM_DailyTeamSpend" WHERE team_id = %s'
@@ -565,28 +570,36 @@ def test_spend_of_users_who_sign_in_without_a_key_is_reported_under_each_user(
     assert own == [pytest.approx(_served(team, once, 1))]
 
 
-@pytest.mark.shares_worker_state
-def test_a_key_shared_by_header_mapped_users_is_split_between_them(gateway: Gateway, tmp_path: Path) -> None:
+def _config_with_mapped_users(directory: Path) -> Path:
     shipped: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
-    path: Final = tmp_path / "shared_key_team_spend_by_user.yaml"
+    path: Final = directory / "shared_key_team_spend_by_user.yaml"
     settings: Final = {**shipped["general_settings"], "user_header_mappings": USER_HEADER_MAPPINGS}
     path.write_text(yaml.safe_dump({**shipped, "general_settings": settings}))
+    return path
+
+
+def _chat_as(proxy: Gateway, model: str, key: str, user: str) -> None:
+    sent: Final = proxy.request(
+        "POST",
+        "/v1/chat/completions",
+        {"model": model, "messages": [{"role": "user", "content": _prompt()}]},
+        key=key,
+        headers={USER_HEADER: user},
+    )
+    assert sent.status_code == 200, sent.text
+
+
+@pytest.mark.shares_worker_state
+def test_a_key_shared_by_header_mapped_users_is_split_between_them(gateway: Gateway, tmp_path: Path) -> None:
     with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
         model: Final = _priced_model(scenario, wire.url)
         team: Final = scenario.team(models=[model])
         owner: Final = _member(scenario, team)
         twice: Final = _member(scenario, team)
         once: Final = _member(scenario, team)
-        with owned_proxy(gateway, tmp_path, {}, config=path) as candidate:
+        with owned_proxy(gateway, tmp_path, {}, config=_config_with_mapped_users(tmp_path)) as candidate:
             for user in (twice.user, twice.user, once.user):
-                sent: httpx.Response = candidate.request(
-                    "POST",
-                    "/v1/chat/completions",
-                    {"model": model, "messages": [{"role": "user", "content": _prompt()}]},
-                    key=owner.key,
-                    headers={USER_HEADER: user},
-                )
-                assert sent.status_code == 200, sent.text
+                _chat_as(candidate, model, owner.key, user)
             _rolled_up(team, 3)
             _delete_spend_logs_once_logged(team, 3)
             every: Final = _reported(_spend_by_user(candidate, (team,), *_around_today()))
@@ -595,6 +608,38 @@ def test_a_key_shared_by_header_mapped_users_is_split_between_them(gateway: Gate
     assert every == [pytest.approx(_served(team, twice, 2)), pytest.approx(_served(team, once, 1))]
     assert own == [pytest.approx(_served(team, twice, 2))]
     assert of_owner == []
+
+
+@pytest.mark.shares_worker_state
+def test_a_request_a_shared_key_served_before_it_joined_the_team_is_taken_off_its_users(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with wire_server(answering_model_discovery(_answer)) as wire, gateway.scenario() as scenario:
+        model: Final = _priced_model(scenario, wire.url)
+        team: Final = scenario.team(models=[model])
+        owner_id, owner_email = _user_in(scenario, team)
+        owner: Final = Member(owner_id, owner_email, scenario.key(user_id=owner_id))
+        user: Final = _member(scenario, team)
+        user_before: Final = _member(scenario, team)
+        with owned_proxy(gateway, tmp_path, {}, config=_config_with_mapped_users(tmp_path)) as candidate:
+            _chat_as(candidate, model, owner.key, user_before.user)
+            candidate.post("/key/update", {"key": owner.key, "team_id": team})
+            for _ in range(3):
+                _chat_as(candidate, model, owner.key, user.user)
+            eventually(
+                lambda: read_rows(REQUESTS_OF_KEY, (owner.stored_key, owner.stored_key)),
+                lambda rows: (
+                    {row["name"]: row["requests"] for row in rows}
+                    == {"": 1, team: 3, user_before.user: 1, user.user: 3}
+                ),
+                seconds=70,
+            )
+            every: Final = _reported(_spend_by_user(candidate, (team,), *_around_today()))
+            own: Final = _reported(_spend_by_user(candidate, (team,), *_around_today(), key=user.key))
+            of_owner: Final = _reported(_spend_by_user(candidate, (team,), *_around_today(), key=owner.key))
+    assert every == [pytest.approx(_served(team, user, 2)), pytest.approx(_served(team, owner, 1))]
+    assert own == [pytest.approx(_served(team, user, 2))]
+    assert of_owner == [pytest.approx(_served(team, owner, 1))]
 
 
 def test_spend_a_shared_key_does_not_explain_stays_with_its_owner(gateway: Gateway, scenario: Scenario) -> None:
@@ -632,6 +677,36 @@ def test_spend_on_a_shared_key_outside_the_team_is_never_shown_as_the_teams(
         pytest.approx(_seeded(team, owner.user, owner.email, 2)),
     ]
     assert of_outside == []
+
+
+@pytest.mark.parametrize(
+    "requests_of_user,requests_of_another_user",
+    [(3, 1), (3, 0), (4, 1)],
+    ids=["both_rollups_agree", "user_rollup_lags", "user_rollup_holds_more"],
+)
+def test_spend_of_a_shared_key_with_no_team_is_taken_off_each_user(
+    gateway: Gateway, scenario: Scenario, requests_of_user: int, requests_of_another_user: int
+) -> None:
+    team, _ = _team_with_rollup_rows(scenario, 0)
+    owner: Final = _member(scenario, team)
+    user: Final = _member(scenario, team)
+    another: Final = _member(scenario, team)
+    rows_of_key: Final = (
+        *_requests_of_teams(owner.stored_key, {team: 3, "": 1}),
+        *_requests_of_users(owner.stored_key, {user.user: requests_of_user, another.user: requests_of_another_user}),
+    )
+    with daily_rows(rows_of_key):
+        rows: Final = _reported(_spend_by_user(gateway, (team,), DAY, DAY))
+        of_user, of_owner, of_another = (
+            _reported(_spend_by_user(gateway, (team,), DAY, DAY, key=member.key)) for member in (user, owner, another)
+        )
+    assert rows == [
+        pytest.approx(_seeded(team, user.user, user.email, 2)),
+        pytest.approx(_seeded(team, owner.user, owner.email, 1)),
+    ]
+    assert of_user == [pytest.approx(_seeded(team, user.user, user.email, 2))]
+    assert of_owner == [pytest.approx(_seeded(team, owner.user, owner.email, 1))]
+    assert of_another == []
 
 
 def test_a_key_used_in_a_team_the_caller_cannot_see_stays_with_its_owner(gateway: Gateway, scenario: Scenario) -> None:
@@ -746,17 +821,16 @@ def test_requests_of_no_user_go_to_the_owner_when_both_rollups_agree(gateway: Ga
     ]
 
 
-@pytest.mark.parametrize("in_another_team", [True, False], ids=["another_team", "no_team"])
+@pytest.mark.parametrize("without_a_team", [0, 1], ids=["another_team", "another_team_and_no_team"])
 def test_a_key_also_used_elsewhere_stays_with_its_owner_when_its_users_add_up_to_the_team(
-    gateway: Gateway, scenario: Scenario, in_another_team: bool
+    gateway: Gateway, scenario: Scenario, without_a_team: int
 ) -> None:
     team, _ = _team_with_rollup_rows(scenario, 0)
     another_team, _ = _team_with_rollup_rows(scenario, 0)
     owner: Final = _member(scenario, team)
     user: Final = _member(scenario, team)
     rows_of_key: Final = (
-        *_requests_of_teams(owner.stored_key, {team: 3}),
-        _requests_of_key(TEAM_SPEND, "team_id", another_team if in_another_team else None, owner.stored_key, 1),
+        *_requests_of_teams(owner.stored_key, {team: 3, another_team: 1, "": without_a_team}),
         *_requests_of_users(owner.stored_key, {user.user: 3}),
     )
     with daily_rows(rows_of_key):

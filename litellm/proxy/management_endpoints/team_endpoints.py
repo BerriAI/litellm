@@ -7988,6 +7988,10 @@ def _spend_beyond(limit: _SpendCounters, rows: Sequence[_SpendCounters]) -> _Spe
     }
 
 
+def _larger_of_each(one: _SpendCounters, other: _SpendCounters) -> _SpendCounters:
+    return _spend_beyond(_NO_SPEND, (one, _spend_beyond(one, (other,))))
+
+
 def _has_usage(spend: _SpendCounters) -> bool:
     return {**spend, "spend": round(spend["spend"], 9)} != _NO_SPEND
 
@@ -7997,11 +8001,14 @@ def _spend_within_team(user_row: _SpendCounters, outside: _SpendCounters) -> _Sp
     return {**within, "api_requests": within["successful_requests"] + within["failed_requests"]}
 
 
-def _split_by_user(team_row: _KeySpendDbRow, user_rows: Sequence[_KeySpendDbRow], owner: str) -> tuple[_UserSpend, ...]:
+def _split_by_user(
+    team_row: _KeySpendDbRow, no_team_rows: Sequence[_KeySpendDbRow], user_rows: Sequence[_KeySpendDbRow], owner: str
+) -> tuple[_UserSpend, ...]:
     """Each user gets the spend that is surely this team's, the key's owner gets the rest of the team's total.
-    Spend the user rollup holds beyond that total is an unknown user's from outside the team, so every user loses it."""
+    Nothing says whose the spend outside the team is, so every user loses it. The user rollup can lag behind the
+    team rollup, so that spend is the larger of the no-team rows and what the users hold beyond the team's total."""
     team: Final = team_row["entity_id"]
-    outside: Final = _spend_beyond(team_row, user_rows)
+    outside: Final = _larger_of_each(_spend_beyond(_NO_SPEND, no_team_rows), _spend_beyond(team_row, user_rows))
     named: Final = tuple(
         _UserSpend(team, row["entity_id"], _spend_within_team(row, outside)) for row in user_rows if row["entity_id"]
     )
@@ -8061,11 +8068,13 @@ async def _spend_of_shared_keys(
     if not shared:
         return {}
     users_of_key: Final = _by_key(users)
-    teams_of_key: Final = _by_key(
-        await _daily_rows(prisma_client, "LiteLLM_DailyTeamSpend", _KEY_TEAMS_SQL, shared, start_date, end_date)
+    team_rows: Final = await _daily_rows(
+        prisma_client, "LiteLLM_DailyTeamSpend", _KEY_TEAMS_SQL, shared, start_date, end_date
     )
+    teams_of_key: Final = _by_key(row for row in team_rows if row["entity_id"])
+    no_team_of_key: Final = _by_key(row for row in team_rows if not row["entity_id"])
     return {
-        key: _split_by_user(teams[0], users_of_key[key], owners.get(key, ""))
+        key: _split_by_user(teams[0], no_team_of_key.get(key, ()), users_of_key[key], owners.get(key, ""))
         for key, teams in teams_of_key.items()
         if len(teams) == 1
     }
