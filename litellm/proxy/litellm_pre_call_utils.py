@@ -3803,12 +3803,15 @@ async def add_litellm_data_to_request(
     # attacker-forged user_api_key_* fields.
     _litellm_received_at: Final[datetime | None] = getattr(request.state, "litellm_received_at", None)
     arrival_time: Final = _litellm_received_at.timestamp() if _litellm_received_at is not None else time.time()
+    sent_fields: Final = _REQUEST_FIELDS.validate_python(data)
     data["proxy_server_request"] = {
         "url": str(request.url),
         "method": request.method,
         "headers": _logging_safe_headers,
         "body": None,  # filled in post-strip; see below
-        "credential_fields": tuple(sorted(name for name in _TRANSPORT_ONLY_CREDENTIAL_KEYS if name in data)),
+        "credential_fields": tuple(
+            sorted(name for name in _TRANSPORT_ONLY_CREDENTIAL_KEYS if not is_blank_credential(sent_fields.get(name)))
+        ),
         "arrival_time": arrival_time,  # Track when request arrived at proxy
     }
 

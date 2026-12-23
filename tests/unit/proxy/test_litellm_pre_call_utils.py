@@ -1221,6 +1221,14 @@ async def test_caller_credential_fields_ignore_the_user_information_the_proxy_ad
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_credential_fields_leave_out_a_blank_api_key(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy({"api_key": blank}, {}, {})
+
+    assert updated["proxy_server_request"]["credential_fields"] == ()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "sent,request_headers,general_settings,expected",
     [
