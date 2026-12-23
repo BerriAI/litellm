@@ -847,6 +847,12 @@ def _opt_in_model_groups(
 _MAX_OPT_IN_FALLBACK_MODELS: Final = 100
 
 
+def _runs_as_comma_batch(route: str | None, request_body: Mapping[str, object]) -> bool:
+    if "api_key" in request_body or "api_base" in request_body:
+        return False
+    return route is None or route.endswith("/chat/completions")
+
+
 def _batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ...]:
     if not runs_as_batch:
         return models
@@ -1293,7 +1299,7 @@ def is_request_body_safe(
             served_models=served,
             unresolved=unresolved,
             aws_fields_reach_provider=aws_fields_reach_provider,
-            runs_as_batch="api_key" not in request_body and "api_base" not in request_body,
+            runs_as_batch=_runs_as_comma_batch(route, request_body),
         )
     )
     _check_banned_params(

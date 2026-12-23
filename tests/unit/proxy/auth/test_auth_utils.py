@@ -5883,8 +5883,9 @@ def test_body_aws_credentials_and_region_pass_when_every_deployment_opts_in(para
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
 @pytest.mark.parametrize("model", ["openai/gpt-6-luna,pinned-bedrock", "openai/gpt-6-luna, pinned-bedrock"])
 @pytest.mark.parametrize("judged_after_key_lookup", [False, True])
+@pytest.mark.parametrize("route", [None, "/v1/chat/completions"])
 def test_body_aws_fields_are_judged_against_every_model_of_a_comma_separated_batch(
-    param: str, model: str, judged_after_key_lookup: bool
+    param: str, model: str, judged_after_key_lookup: bool, route: str | None
 ) -> None:
     with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
         is_request_body_safe(
@@ -5892,6 +5893,7 @@ def test_body_aws_fields_are_judged_against_every_model_of_a_comma_separated_bat
             general_settings={},
             llm_router=_pinned_bedrock_router(()),
             model=model,
+            route=route,
             served_models=(model,) if judged_after_key_lookup else None,
         )
 
@@ -5928,11 +5930,17 @@ def test_a_comma_separated_batch_counts_toward_the_opt_in_model_cap() -> None:
 
 
 @pytest.mark.parametrize(
-    ("batch_skipping_field", "value"), [("api_base", "https://caller.example.com/v1"), ("api_key", "sk-caller")]
+    ("route", "batch_skipping_fields"),
+    [
+        ("/v1/chat/completions", (("api_base", "https://caller.example.com/v1"),)),
+        ("/v1/chat/completions", (("api_key", "sk-caller"),)),
+        ("/v1/embeddings", ()),
+    ],
+    ids=["chat-with-api-base", "chat-with-api-key", "embeddings"],
 )
 @pytest.mark.parametrize("judged_after_key_lookup", [False, True])
-def test_a_model_group_named_with_a_comma_keeps_its_opt_in_when_the_body_skips_the_batch(
-    batch_skipping_field: str, value: str, judged_after_key_lookup: bool
+def test_a_model_group_named_with_a_comma_keeps_its_opt_in_when_the_proxy_serves_the_whole_name(
+    route: str, batch_skipping_fields: tuple[tuple[str, str], ...], judged_after_key_lookup: bool
 ) -> None:
     router: Final = Router(
         model_list=[
@@ -5950,10 +5958,11 @@ def test_a_model_group_named_with_a_comma_keeps_its_opt_in_when_the_body_skips_t
     )
     assert (
         is_request_body_safe(
-            request_body={"model": "haiku,us", batch_skipping_field: value, "aws_region_name": "us-west-2"},
+            request_body={"model": "haiku,us", **dict(batch_skipping_fields), "aws_region_name": "us-west-2"},
             general_settings={},
             llm_router=router,
             model="haiku,us",
+            route=route,
             served_models=("haiku,us",) if judged_after_key_lookup else None,
         )
         is True
