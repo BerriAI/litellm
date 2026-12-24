@@ -6963,3 +6963,45 @@ async fn a_router_not_told_to_enforce_the_limits_counts_nothing() {
         None
     );
 }
+
+/// `primary`, `backup` and `third`, one deployment each.
+fn three_groups() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1"}, "model_info": {"id": "p1"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/b1"}, "model_info": {"id": "b1"}},
+            {"model_name": "third", "litellm_params": {"model": "anthropic/t1"}, "model_info": {"id": "t1"}},
+        ]
+    }))
+    .unwrap()
+}
+
+/// A response served two hops down reports two attempted fallbacks: the outer level's own
+/// count does not overwrite the deeper one on the way back up (#58485).
+#[rstest]
+#[case::a_nested_chain(json!([{"primary": ["backup"]}, {"backup": ["third"]}]))]
+#[case::a_flat_list(json!([{"primary": ["backup", "third"]}]))]
+#[tokio::test]
+async fn a_response_two_hops_down_reports_two_attempted_fallbacks(#[case] fallbacks: Value) {
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![server_error()]),
+        ("backup", vec![server_error()]),
+    ]));
+    let router = router(
+        three_groups(),
+        json!({"num_retries": 0, "fallbacks": fallbacks}),
+        host.clone(),
+    );
+    let response = router
+        .call(Op::from("acompletion"), request())
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            response.deployment_id.as_str(),
+            response.attempted_fallbacks
+        ),
+        ("t1", 2)
+    );
+    assert_eq!(host.selected(), ["p1", "b1", "t1"]);
+}
