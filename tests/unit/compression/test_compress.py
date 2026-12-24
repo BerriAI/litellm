@@ -420,6 +420,31 @@ def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
     assert result["compressed_tokens"] <= 10_000
 
 
+def test_a_tool_exchange_sent_whole_leaves_the_budget_to_the_rest_of_the_session() -> None:
+    tool_call, tool_result = _tool_exchange("toolu_1", "read_log", "Disk usage climbed past 90 percent.\n" * 300)
+    messages: Final = [
+        {"role": "user", "content": "Check the server."},
+        tool_call,
+        tool_result,
+        {"role": "assistant", "content": "The disk is nearly full."},
+        {"role": "user", "content": "Here is my packing list:\n" + "socks, shirts, chargers\n" * 20},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+        stub_tool_results=False,
+    )
+
+    assert result["messages"] == messages
+    assert result["cache"] == {}
+
+
 def test_a_stubbed_tool_result_and_a_stubbed_message_naming_the_same_file_read_back_their_own_text() -> None:
     file_call, file_result = _tool_exchange("toolu_1", "read_file", "# auth.py\n" + "def login(): pass\n" * 300)
     notes: Final = "# auth.py\n" + "Notes: rotate the session secret.\n" * 300

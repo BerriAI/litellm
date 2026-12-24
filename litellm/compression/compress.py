@@ -7,6 +7,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from functools import partial
+from itertools import chain
 from typing import Final, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -448,6 +449,7 @@ def _select_kept_indices_for_budget(
     initial_kept_indices: set[int],
     tool_exchange_spans: list[set[int]],
     tool_exchange_costs: Sequence[tuple[int, int]],
+    uncounted_indices: AbstractSet[int],
 ) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = sum(
@@ -455,7 +457,7 @@ def _select_kept_indices_for_budget(
         for span, (_whole, left_out) in zip(tool_exchange_spans, tool_exchange_costs)
         if not span & kept_indices
     )
-    for i in kept_indices:
+    for i in kept_indices - uncounted_indices:
         current_tokens += token_counter(
             model=model,
             text=cast(str, normalized_messages[i].get("content", "") or ""),
@@ -740,6 +742,11 @@ def compress(
             if not stub_tool_results or any(idx in kept_indices for idx in span):
                 kept_indices.update(span)
 
+    sent_whole_exchanges: Final[frozenset[int]] = (
+        frozenset()
+        if stub_tool_results
+        else frozenset(chain.from_iterable(span for span in tool_exchange_spans if span.isdisjoint(protected_indices)))
+    )
     tool_exchange_costs: Final = tuple(
         (0, 0) if span & kept_indices else _tool_exchange_costs(original_messages, span, model)
         for span in tool_exchange_spans
@@ -753,6 +760,7 @@ def compress(
         initial_kept_indices=kept_indices,
         tool_exchange_spans=tool_exchange_spans,
         tool_exchange_costs=tool_exchange_costs,
+        uncounted_indices=sent_whole_exchanges,
     )
 
     # Build compressed messages and cache

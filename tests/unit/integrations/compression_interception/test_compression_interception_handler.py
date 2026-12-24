@@ -906,5 +906,31 @@ async def test_stubs_tool_results_only_where_the_route_answers_the_retrieval_too
     forwarded: Final = _MESSAGES.validate_python(sent["messages"])
     sent_result: Final = _MESSAGES.validate_python(forwarded[2]["content"])[0]["content"]
     assert forwarded[1] == _LONG_SESSION[1]
-    assert forwarded[4] != _LONG_SESSION[4]
+    assert (sent_result != _WEATHER_REPORT) is stubs_tool_results
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_params", "stubs_tool_results"),
+    [
+        ({}, True),
+        ({"stream": True, "thinking": {"type": "disabled"}}, True),
+        ({"stream": True}, False),
+        ({"stream": True, "thinking": {"type": "enabled", "budget_tokens": 2048}}, False),
+    ],
+)
+async def test_a_streamed_request_that_can_think_sends_its_left_out_tool_results_whole(
+    request_params: dict[str, object], stubs_tool_results: bool
+) -> None:
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={"model": "anthropic/claude-haiku-5-5", **request_params, "messages": list(_LONG_SESSION)},
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
+    sent_result: Final = _MESSAGES.validate_python(forwarded[2]["content"])[0]["content"]
+    assert forwarded[1] == _LONG_SESSION[1]
     assert (sent_result != _WEATHER_REPORT) is stubs_tool_results

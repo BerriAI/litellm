@@ -63,6 +63,13 @@ def _text_blocks_streamed_before_first_tool_use(response: object) -> tuple[Mappi
     return tuple({"type": "text", "text": text} for text in texts if isinstance(text, str) and text)
 
 
+def _streams_thinking(kwargs: Mapping[str, object]) -> bool:
+    # TODO(#57426): stub streamed tool results too once a streamed read-back hands the client one response's
+    # thinking, since today the client's replay of the merged message answers 400 on the next turn.
+    thinking: Final = object_mapping(kwargs.get("thinking")) or {}
+    return kwargs.get("stream") is True and thinking.get("type") != "disabled"
+
+
 def _compression_savings_from_counts(
     original_tokens: object, compressed_tokens: object
 ) -> CompressionSavingsMetadata | None:
@@ -191,7 +198,7 @@ class CompressionInterceptionLogger(CustomLogger):
             custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
             base_model=base_model if isinstance(base_model, str) else None,
             thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
-            stub_tool_results=self._route_answers_retrieval(model, kwargs),
+            stub_tool_results=self._route_answers_retrieval(model, kwargs) and not _streams_thinking(kwargs),
         )
 
         cache: Final = compressed.get("cache", {})
