@@ -100,11 +100,15 @@ def truncate_message(message: dict, max_tokens: int) -> dict:
     if isinstance(content, list):
         content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
 
+    return {**message, "content": truncate_text(content, max_tokens)}
+
+
+def truncate_text(content: str, max_tokens: int) -> str:
     # Rough conversion: 1 token ≈ 3 characters
     target_chars: Final = max(100, max_tokens * 3)
 
     if len(content) <= target_chars:
-        return {**message, "content": content}
+        return content
 
     lines: Final = content.split("\n")
 
@@ -113,11 +117,8 @@ def truncate_message(message: dict, max_tokens: int) -> dict:
     target_lines: Final = max(2, target_chars // avg_line_len)
 
     if len(lines) <= target_lines:
-        return {**message, "content": content}
+        return content
 
     first_count: Final = (target_lines * 7) // 10
     last_count: Final = target_lines - first_count
-    truncated: Final = (
-        "\n".join(lines[:first_count]) + "\n...[truncated for context window]...\n" + "\n".join(lines[-last_count:])
-    )
-    return {**message, "content": truncated}
+    return "\n".join(lines[:first_count]) + "\n...[truncated for context window]...\n" + "\n".join(lines[-last_count:])

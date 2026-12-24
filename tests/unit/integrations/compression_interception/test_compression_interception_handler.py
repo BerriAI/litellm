@@ -858,7 +858,7 @@ async def test_a_deployment_that_turns_thinking_binding_off_compresses_its_follo
     assert model_turn in _MESSAGES.validate_python(sent["messages"])
 
 
-_WEATHER_REPORT: Final = "Wind gusts reach 47 km/h from the north-northwest. " * 150
+_WEATHER_REPORT: Final = "Wind gusts reach 47 km/h from the north-northwest.\n" * 150
 _LONG_SESSION: Final = (
     {"role": "user", "content": "Check the weather in Paris."},
     {
@@ -873,9 +873,24 @@ _LONG_SESSION: Final = (
 )
 
 
+async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[str, bool]:
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={**deployment, "messages": list(_LONG_SESSION)},
+        call_type=CallTypes.anthropic_messages,
+    )
+    assert sent is not None
+    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
+    offered_tools: Final = _MESSAGES.validate_python(sent.get("tools", []))
+    assert forwarded[1] == _LONG_SESSION[1]
+    sent_result: Final = _MESSAGES.validate_python(forwarded[2]["content"])[0]["content"]
+    assert isinstance(sent_result, str) and len(sent_result) < len(_WEATHER_REPORT)
+    return sent_result, any(tool.get("name") == "litellm_content_retrieve" for tool in offered_tools)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("deployment", "stubs_tool_results"),
+    ("deployment", "retrieval_offered"),
     [
         ({"model": "anthropic/claude-haiku-5-5"}, True),
         ({"model": "bedrock/us.anthropic.claude-sonnet-4-5"}, True),
@@ -890,47 +905,19 @@ _LONG_SESSION: Final = (
         ),
         ({"model": "openai/gpt-5.5"}, False),
         ({"model": "gemini/gemini-3-pro"}, False),
+        ({"model": "anthropic/claude-haiku-5-5", "stream": True}, False),
+        (
+            {"model": "anthropic/claude-haiku-5-5", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 2048}},
+            False,
+        ),
+        ({"model": "anthropic/claude-haiku-5-5", "stream": True, "thinking": {"type": "disabled"}}, True),
     ],
 )
-async def test_stubs_tool_results_only_where_the_route_answers_the_retrieval_tool(
-    deployment: dict[str, object], stubs_tool_results: bool
+async def test_a_left_out_tool_result_is_stubbed_only_where_the_proxy_can_answer_its_read_back(
+    deployment: dict[str, object], retrieval_offered: bool
 ) -> None:
-    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+    sent_result, offers_retrieval = await _left_out_weather_result(deployment)
 
-    sent: Final = await logger.async_pre_call_deployment_hook(
-        kwargs={**deployment, "messages": list(_LONG_SESSION)},
-        call_type=CallTypes.anthropic_messages,
-    )
-
-    assert sent is not None
-    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
-    sent_result: Final = _MESSAGES.validate_python(forwarded[2]["content"])[0]["content"]
-    assert forwarded[1] == _LONG_SESSION[1]
-    assert (sent_result != _WEATHER_REPORT) is stubs_tool_results
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("request_params", "stubs_tool_results"),
-    [
-        ({}, True),
-        ({"stream": True, "thinking": {"type": "disabled"}}, True),
-        ({"stream": True}, False),
-        ({"stream": True, "thinking": {"type": "enabled", "budget_tokens": 2048}}, False),
-    ],
-)
-async def test_a_streamed_request_that_can_think_sends_its_left_out_tool_results_whole(
-    request_params: dict[str, object], stubs_tool_results: bool
-) -> None:
-    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
-
-    sent: Final = await logger.async_pre_call_deployment_hook(
-        kwargs={"model": "anthropic/claude-haiku-5-5", **request_params, "messages": list(_LONG_SESSION)},
-        call_type=CallTypes.anthropic_messages,
-    )
-
-    assert sent is not None
-    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
-    sent_result: Final = _MESSAGES.validate_python(forwarded[2]["content"])[0]["content"]
-    assert forwarded[1] == _LONG_SESSION[1]
-    assert (sent_result != _WEATHER_REPORT) is stubs_tool_results
+    assert offers_retrieval is retrieval_offered
+    assert ("litellm_content_retrieve" in sent_result) is retrieval_offered
+    assert sent_result.startswith("Wind gusts reach 47 km/h") is not retrieval_offered

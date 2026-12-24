@@ -427,14 +427,16 @@ def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
     assert result["compressed_tokens"] <= 10_000
 
 
-def test_a_tool_exchange_sent_whole_leaves_the_budget_to_the_rest_of_the_session() -> None:
-    tool_call, tool_result = _tool_exchange("toolu_1", "read_log", "Disk usage climbed past 90 percent.\n" * 300)
+def test_without_retrieval_left_out_content_becomes_an_excerpt_and_no_retrieval_tool_is_offered() -> None:
+    log: Final = "Disk usage climbed past 90 percent.\n" * 300
+    notes: Final = "Here is my packing list:\n" + "socks, shirts, chargers\n" * 300
+    tool_call, tool_result = _tool_exchange("toolu_1", "read_log", log)
     messages: Final = [
         {"role": "user", "content": "Check the server."},
         tool_call,
         tool_result,
         {"role": "assistant", "content": "The disk is nearly full."},
-        {"role": "user", "content": "Here is my packing list:\n" + "socks, shirts, chargers\n" * 20},
+        {"role": "user", "content": notes},
         {"role": "assistant", "content": "Noted."},
         {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
     ]
@@ -445,11 +447,30 @@ def test_a_tool_exchange_sent_whole_leaves_the_budget_to_the_rest_of_the_session
         call_type=CallTypes.anthropic_messages,
         compression_trigger=1000,
         compression_target=500,
-        stub_tool_results=False,
+        retrieval_available=False,
     )
 
+    sent_result: Final = _COMPRESSED_STUB_KEY.validate_python(
+        _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
+    )
+    sent_notes: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][4]["content"])
+    assert result["messages"][1] == tool_call
+    assert sent_result.startswith("Disk usage climbed past 90 percent.") and len(sent_result) < len(log)
+    assert sent_notes.startswith("Here is my packing list:") and len(sent_notes) < len(notes)
+    assert (result["cache"], result["tools"]) == ({}, [])
+
+
+def test_compression_whose_retrieval_tool_costs_more_than_it_saves_sends_the_session_unchanged() -> None:
+    messages: Final = [
+        {"role": "user", "content": "Context:\n" + "a short note\n" * 20},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=500)
+
     assert result["messages"] == messages
-    assert result["cache"] == {}
+    assert (result["cache"], result["tools"]) == ({}, [])
 
 
 def test_a_stubbed_tool_result_and_a_stubbed_message_naming_the_same_file_read_back_their_own_text() -> None:

@@ -64,8 +64,8 @@ def _text_blocks_streamed_before_first_tool_use(response: object) -> tuple[Mappi
 
 
 def _streams_thinking(kwargs: Mapping[str, object]) -> bool:
-    # TODO(#57426): stub streamed tool results too once a streamed read-back hands the client one response's
-    # thinking, since today the client's replay of the merged message answers 400 on the next turn.
+    # TODO(#57426): offer the retrieval tool on these requests too once a streamed read-back hands the client one
+    # response's thinking, since today the client's replay of the merged message answers 400 on the next turn.
     thinking: Final = object_mapping(kwargs.get("thinking")) or {}
     return kwargs.get("stream") is True and thinking.get("type") != "disabled"
 
@@ -187,6 +187,7 @@ class CompressionInterceptionLogger(CustomLogger):
 
         self._prune_expired_cache()
 
+        retrieval_available: Final = self._route_answers_retrieval(model, kwargs) and not _streams_thinking(kwargs)
         compressed: Final = await asyncify(compress)(
             messages=messages,
             model=model,
@@ -198,7 +199,7 @@ class CompressionInterceptionLogger(CustomLogger):
             custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
             base_model=base_model if isinstance(base_model, str) else None,
             thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
-            stub_tool_results=self._route_answers_retrieval(model, kwargs) and not _streams_thinking(kwargs),
+            retrieval_available=retrieval_available,
         )
 
         cache: Final = compressed.get("cache", {})
@@ -210,7 +211,8 @@ class CompressionInterceptionLogger(CustomLogger):
         # leave ``messages`` and ``tools`` untouched — injecting an empty
         # ``tools: []`` onto a request that originally had no tools breaks
         # Anthropic Messages requests.
-        if cache or compressed.get("replayed_thinking_dropped"):
+        excerpted: Final = not retrieval_available and "compression_skipped_reason" not in compressed
+        if cache or excerpted or compressed.get("replayed_thinking_dropped"):
             kwargs["messages"] = compressed["messages"]
             if compressed_tools:
                 kwargs["tools"] = self._merge_tools(

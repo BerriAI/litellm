@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.bridged_audio_output import (
 from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
@@ -1133,17 +1134,10 @@ def anthropic_messages_handler(
 def serves_messages_natively(model: str, kwargs: Mapping[str, object]) -> bool:
     """Whether /v1/messages sends this deployment's calls to a provider's own Messages API, the only route whose
     agentic loop answers a server-side tool the proxy added."""
-    custom_llm_provider: Final = optional_str(kwargs.get("custom_llm_provider"))
     api_base: Final = optional_str(kwargs.get("api_base"))
-    litellm_params: Final = GenericLiteLLMParams(
-        **{name: value for name, value in kwargs.items() if name not in ("api_key", "api_base", "custom_llm_provider")},
-        api_key=optional_str(kwargs.get("api_key")),
-        api_base=api_base,
-        custom_llm_provider=custom_llm_provider,
-    )
     try:
-        resolved_model, resolved_provider, _, _ = _resolve_requested_provider(
-            model, custom_llm_provider, litellm_params
+        resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(
+            model, optional_str(kwargs.get("custom_llm_provider")), api_base
         )
     except litellm.BadRequestError:
         return False

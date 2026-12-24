@@ -7,7 +7,6 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from functools import partial
-from itertools import chain
 from typing import Final, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -18,6 +17,7 @@ from litellm.compression.message_stubbing import (
     stub_message,
     stub_tool_result_text,
     truncate_message,
+    truncate_text,
 )
 from litellm.compression.retrieval_tool import build_retrieval_tool
 from litellm.compression.scoring.bm25 import bm25_score_messages
@@ -449,7 +449,6 @@ def _select_kept_indices_for_budget(
     initial_kept_indices: set[int],
     tool_exchange_spans: list[set[int]],
     tool_exchange_costs: Sequence[tuple[int, int]],
-    uncounted_indices: AbstractSet[int],
 ) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = sum(
@@ -457,7 +456,7 @@ def _select_kept_indices_for_budget(
         for span, (_whole, left_out) in zip(tool_exchange_spans, tool_exchange_costs)
         if not span & kept_indices
     )
-    for i in kept_indices - uncounted_indices:
+    for i in kept_indices:
         current_tokens += token_counter(
             model=model,
             text=cast(str, normalized_messages[i].get("content", "") or ""),
@@ -567,16 +566,58 @@ def _stub_tool_results(
     return {**message, "content": stubbed_blocks}, {keys[position]: results[position] for position in keys}
 
 
+def _excerpt_tool_results(message: Mapping[str, object]) -> Mapping[str, object]:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(message.get("content"))
+    except ValidationError:
+        return message
+    return {**message, "content": [_excerpt_tool_result(block) for block in blocks]}
+
+
+def _excerpt_tool_result(block: Mapping[str, object]) -> Mapping[str, object]:
+    text: Final = _readable_text(block.get("content", "")) if block.get("type") == "tool_result" else None
+    return block if text is None else {**block, "content": truncate_text(text, 0)}
+
+
+def _left_out_tool_results(
+    message: Mapping[str, object], index: int, retrieval_available: bool
+) -> Mapping[str, object]:
+    if retrieval_available:
+        return _stub_tool_results(message, index=index, taken_keys=frozenset())[0]
+    return _excerpt_tool_results(message)
+
+
 def _tool_exchange_costs(
-    messages: Sequence[Mapping[str, object]], span: AbstractSet[int], model: str
+    messages: Sequence[Mapping[str, object]], span: AbstractSet[int], model: str, retrieval_available: bool
 ) -> tuple[int, int]:
     """Tokens a tool exchange costs kept whole, and what it still costs left out, since the call stays and only
-    the results it can read back become stubs."""
-    exchange: Final = [dict(messages[index]) for index in sorted(span)]
-    left_out: Final = [
-        dict(_stub_tool_results(messages[index], index=index, taken_keys=frozenset())[0]) for index in sorted(span)
-    ]
-    return token_counter(model=model, messages=exchange), token_counter(model=model, messages=left_out)
+    its results shrink."""
+    call_index, result_index = sorted(span)
+    call_tokens: Final = token_counter(model=model, messages=[dict(messages[call_index])])
+    whole_result: Final = token_counter(model=model, messages=[dict(messages[result_index])])
+    left_out_result: Final = token_counter(
+        model=model,
+        messages=[dict(_left_out_tool_results(messages[result_index], result_index, retrieval_available))],
+    )
+    return call_tokens + whole_result, call_tokens + left_out_result
+
+
+def _left_out_message(
+    message: Mapping[str, object],
+    index: int,
+    normalized: Mapping[str, object],
+    in_tool_exchange: bool,
+    retrieval_available: bool,
+    taken_keys: AbstractSet[str],
+) -> tuple[Mapping[str, object], Mapping[str, str]]:
+    if in_tool_exchange and not retrieval_available:
+        return _excerpt_tool_results(message), {}
+    if in_tool_exchange:
+        return _stub_tool_results(message, index=index, taken_keys=taken_keys)
+    if not retrieval_available:
+        return _MAPPING.validate_python(truncate_message(dict(message), 0)), {}
+    key: Final = extract_key(dict(normalized), fallback_index=index, used_keys=set(taken_keys))
+    return stub_message(dict(message), key), {key: _content_to_text(message.get("content", ""))}
 
 
 def compress(
@@ -591,7 +632,7 @@ def compress(
     custom_llm_provider: str | None = None,
     base_model: str | None = None,
     thinking_block_binding: bool | None = None,
-    stub_tool_results: bool = True,
+    retrieval_available: bool = True,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -627,9 +668,9 @@ def compress(
             name, read for the same check.
         thinking_block_binding: The deployment's own
             ``supports_thinking_block_binding`` flag, which wins over the cost map.
-        stub_tool_results: Whether a tool exchange left out of the budget may
-            have its results swapped for stubs. Pass ``False`` when nothing will
-            answer ``litellm_content_retrieve`` for them, so the exchange is sent whole.
+        retrieval_available: Whether something will answer ``litellm_content_retrieve``
+            for the stubs. Pass ``False`` when nothing will, so content left out of the
+            budget is cut to a short excerpt instead and no retrieval tool is returned.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -683,7 +724,7 @@ def compress(
                 compression_cache=compression_cache,
                 custom_llm_provider=custom_llm_provider,
                 base_model=base_model,
-                stub_tool_results=stub_tool_results,
+                retrieval_available=retrieval_available,
             )
 
         return _compress_around_replayed_thinking(
@@ -739,16 +780,11 @@ def compress(
 
         for span in tool_exchange_spans:
             # If any message in the span is protected, keep the whole span.
-            if not stub_tool_results or any(idx in kept_indices for idx in span):
+            if any(idx in kept_indices for idx in span):
                 kept_indices.update(span)
 
-    sent_whole_exchanges: Final[frozenset[int]] = (
-        frozenset()
-        if stub_tool_results
-        else frozenset(chain.from_iterable(span for span in tool_exchange_spans if span.isdisjoint(protected_indices)))
-    )
     tool_exchange_costs: Final = tuple(
-        (0, 0) if span & kept_indices else _tool_exchange_costs(original_messages, span, model)
+        (0, 0) if span & kept_indices else _tool_exchange_costs(original_messages, span, model, retrieval_available)
         for span in tool_exchange_spans
     )
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(
@@ -760,7 +796,6 @@ def compress(
         initial_kept_indices=kept_indices,
         tool_exchange_spans=tool_exchange_spans,
         tool_exchange_costs=tool_exchange_costs,
-        uncounted_indices=sent_whole_exchanges,
     )
 
     # Build compressed messages and cache
@@ -772,20 +807,21 @@ def compress(
     )
 
     for i, msg in enumerate(original_messages):
-        if i in dropped_tool_span_indices:
-            stubbed_exchange, exchange_cache = _stub_tool_results(msg, index=i, taken_keys=used_keys)
-            compressed_messages.append(dict(stubbed_exchange))
-            cache.update(exchange_cache)
-            used_keys.update(exchange_cache)
-            continue
         if i in kept_indices:
             # Use the truncated version if we made one, otherwise the original
             compressed_messages.append(truncated_overrides.get(i, msg))
-        else:
-            key = extract_key(normalized_messages[i], fallback_index=i, used_keys=used_keys)
-            content = _content_to_text(msg.get("content", ""))
-            cache[key] = content
-            compressed_messages.append(stub_message(msg, key))
+            continue
+        left_out, left_out_cache = _left_out_message(
+            msg,
+            index=i,
+            normalized=normalized_messages[i],
+            in_tool_exchange=i in dropped_tool_span_indices,
+            retrieval_available=retrieval_available,
+            taken_keys=used_keys,
+        )
+        compressed_messages.append(dict(left_out))
+        cache.update(left_out_cache)
+        used_keys.update(left_out_cache)
 
     # Build retrieval tool in the target request schema
     tools: Final = _build_retrieval_tools(list(cache.keys()), call_type=call_type_str)
@@ -794,7 +830,8 @@ def compress(
         model=model,
         messages=compressed_messages,
     )
-    if compressed_tokens >= original_tokens:
+    retrieval_tool_tokens: Final = token_counter(model=model, text=json.dumps(tools)) if tools else 0
+    if compressed_tokens + retrieval_tool_tokens >= original_tokens:
         return CompressedResult(
             messages=original_messages,
             original_tokens=original_tokens,
