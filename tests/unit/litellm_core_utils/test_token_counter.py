@@ -5350,6 +5350,21 @@ def test_token_counter_never_counts_less_than_the_thinking_blocks() -> None:
     assert both_count >= blocks_count
 
 
+@pytest.mark.parametrize("joiner", ["", "\n"], ids=["no_separator", "newline"])
+def test_token_counter_counts_reasoning_content_joined_from_the_blocks_once(joiner: str) -> None:
+    texts: Final = ("The sum checks out, so I am done", "next I write the answer")
+    with_blocks: Final = {
+        "role": "assistant",
+        "content": "391",
+        "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"} for text in texts],
+    }
+    with_joined_reasoning: Final = {**with_blocks, "reasoning_content": joiner.join(texts)}
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_joined_reasoning]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_blocks]
+    )
+
+
 @pytest.mark.parametrize("blank", ["   ", "\n" * 200], ids=["spaces", "newlines"])
 def test_token_counter_counts_nothing_for_whitespace_only_thinking_text(blank: str) -> None:
     base_message: Final = {"role": "assistant", "content": "Done."}

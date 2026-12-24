@@ -1462,6 +1462,7 @@ def _count_messages(
 
 
 _OBJECT_LIST: Final = TypeAdapter(list[object])
+_THINKING_TEXT_JOINERS: Final = ("", "\n")
 REPLY_PRIMER_TOKENS: Final = 3
 
 
@@ -1484,7 +1485,11 @@ def _skipped_reasoning_tokens(
     if msg_map is None or not thinking_block_texts:
         return 0
     reasoning_content: Final = msg_map.get("reasoning_content")
-    return count_function(reasoning_content) if isinstance(reasoning_content, str) else 0
+    if not isinstance(reasoning_content, str) or any(
+        reasoning_content == joiner.join(thinking_block_texts) for joiner in _THINKING_TEXT_JOINERS
+    ):
+        return 0
+    return count_function(reasoning_content)
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:
