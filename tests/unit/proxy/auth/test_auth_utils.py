@@ -579,11 +579,13 @@ def _client_router_config(placement: str, litellm_params: dict[str, str]) -> dic
         return {"model_list": [{"model_name": "gpt-5.4-nano", "litellm_params": litellm_params}]}
     if placement == "search_tools":
         return {"search_tools": [{"search_tool_name": "web", "litellm_params": litellm_params}]}
+    if placement in ("fallbacks", "context_window_fallbacks", "default_fallbacks"):
+        return {placement: [{"gpt-5.4-nano": [litellm_params]}]}
     return {"default_litellm_params": litellm_params}
 
 
 @pytest.mark.parametrize("param", server_owned_wif_litellm_params)
-@pytest.mark.parametrize("placement", ["model_list", "default_litellm_params"])
+@pytest.mark.parametrize("placement", ["model_list", "default_litellm_params", "fallbacks"])
 def test_every_server_owned_auth_param_is_refused_from_a_client_router_config(param: str, placement: str):
     user_config: Final = _client_router_config(placement, {"model": "openai/gpt-5.4-nano", param: "attacker-chosen"})
     with pytest.raises(ValueError, match=f"{param} is a server-owned .* parameter and cannot be set in a request body"):
@@ -791,7 +793,10 @@ def test_checking_a_client_router_configs_credential_name_leaves_its_other_field
     )
 
 
-@pytest.mark.parametrize("placement", ["model_list", "default_litellm_params", "search_tools"])
+@pytest.mark.parametrize(
+    "placement",
+    ["model_list", "default_litellm_params", "search_tools", "fallbacks", "context_window_fallbacks", "default_fallbacks"],
+)
 def test_opting_in_a_client_router_config_does_not_opt_in_naming_a_stored_credential(placement: str) -> None:
     user_config: Final = _client_router_config(
         placement, {"model": "openai/gpt-5.4-nano", "litellm_credential_name": "team-b-key"}

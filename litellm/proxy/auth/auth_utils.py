@@ -1060,6 +1060,7 @@ _FALLBACK_FIELDS: Final[tuple[str, ...]] = (
     "context_window_fallbacks",
     "content_policy_fallbacks",
 )
+_USER_CONFIG_FALLBACK_FIELDS: Final[tuple[str, ...]] = (*_FALLBACK_FIELDS, "default_fallbacks")
 
 
 def _iter_fallback_field_values(request_body: Mapping[str, object]) -> Iterator[object]:
@@ -1096,10 +1097,18 @@ def _reject_client_chosen_federation(litellm_params: Mapping[str, object], *, ma
         reject_federated_credential_reference(litellm_params)
 
 
+def _iter_user_config_fallback_targets(user_config: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    for field in _USER_CONFIG_FALLBACK_FIELDS:
+        for target in _iter_fallback_targets(user_config.get(field), 0):
+            if isinstance(target, Mapping):
+                yield target
+
+
 def _iter_user_config_litellm_params(user_config: object) -> Iterator[Mapping[str, object]]:
     config: Final = _coerce_metadata_to_dict(user_config)
     if config is None:
         return
+    yield from _iter_user_config_fallback_targets(config)
     if (defaults := _coerce_metadata_to_dict(config.get("default_litellm_params"))) is not None:
         yield defaults
     model_list: Final = config.get("model_list")
@@ -1440,7 +1449,8 @@ def _user_config_litellm_params(request_body: Mapping[str, object]) -> tuple[Map
         if (litellm_params := _coerce_metadata_to_dict(entry.get("litellm_params"))) is not None
     )
     defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params"))
-    return nested if defaults is None else (*nested, defaults)
+    fallback_targets: Final = tuple(_iter_user_config_fallback_targets(user_config))
+    return (*nested, *fallback_targets) if defaults is None else (*nested, *fallback_targets, defaults)
 
 
 def _nested_configs(params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
