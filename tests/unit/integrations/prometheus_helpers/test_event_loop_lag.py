@@ -38,7 +38,7 @@ def fresh_registry() -> Generator[None]:
 
 async def test_a_timer_that_fires_late_is_reported_as_lag_and_an_early_one_as_zero() -> None:
     interval: Final = 1.0
-    clock: Final = iter((10.0, 13.5, 13.5, 14.4))
+    clock: Final = iter((10.0, 13.5, 13.5, 14.4, 14.4))
     samples_left: Final = iter(range(2))
     gauge: Final = Mock(spec_set=["set"])
 
