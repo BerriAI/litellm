@@ -38,6 +38,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
+from litellm.litellm_core_utils.redact_messages import KEEP_MCP_TOOL_ARGUMENTS
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.proxy._types import (
@@ -58,6 +59,12 @@ from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_response_for_spend_logs_payload,
     _scrub_raw_model_from_error_information,
     _stored_request_without_requester_ip_address,
+)
+from litellm.proxy.spend_tracking.spend_event import (
+    SpendEvent,
+    build_spend_event,
+    decode_spend_event,
+    spend_event_callback_args,
 )
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
@@ -6810,6 +6817,81 @@ def test_spend_log_redacts_query_and_documents_only_on_rerank_calls_with_message
         **stored_content,
         "top_n": 3,
     }
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "call_type,request_headers,stored_arguments",
+    [
+        pytest.param("call_mcp_tool", _REDACTION_ON, None, id="mcp_redaction_on"),
+        pytest.param("call_mcp_tool", {}, {"note": "private note"}, id="mcp_redaction_off"),
+        pytest.param("acompletion", _REDACTION_ON, {"note": "private note"}, id="chat_redaction_on"),
+    ],
+)
+def test_spend_log_drops_request_arguments_only_on_mcp_tool_calls_with_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    request_headers: Mapping[str, str],
+    stored_arguments: Mapping[str, object] | None,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    body: Final = {"name": "records-lookup", "arguments": {"note": "private note"}}
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "MCP: records-lookup",
+            "call_type": call_type,
+            "litellm_params": {"metadata": {"headers": dict(request_headers)}, "proxy_server_request": {"body": body}},
+        },
+        response_obj=None,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert (stored["name"], stored.get("arguments")) == ("records-lookup", stored_arguments)
+    assert body == {"name": "records-lookup", "arguments": {"note": "private note"}}
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize("queued", [False, True], ids=["written at once", "queued first"])
+def test_spend_log_of_an_opted_out_tool_call_keeps_only_the_arguments_under_global_redaction(
+    monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    arguments: Final = {"note": "private note"}
+    logged: Final[Mapping[str, object]] = {
+        "model": "MCP: records-lookup",
+        "call_type": "call_mcp_tool",
+        "standard_callback_dynamic_params": {KEEP_MCP_TOOL_ARGUMENTS: True},
+        "litellm_params": {
+            "metadata": {},
+            "proxy_server_request": {"body": {"arguments": arguments, "input": "private input"}},
+        },
+    }
+
+    def queued_and_read_back() -> Mapping[str, object]:
+        line: Final = build_spend_event(logged, None, _ATTRIBUTION_TIME, _ATTRIBUTION_TIME, store_bodies=True)
+        assert isinstance(line, bytes), line
+        event: Final = decode_spend_event(line)
+        assert isinstance(event, SpendEvent), event
+        return spend_event_callback_args(event).kwargs
+
+    row: Final = get_logging_payload(
+        kwargs=dict(queued_and_read_back() if queued else logged),
+        response_obj=None,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert stored["arguments"] == arguments
+    assert "private input" not in str(stored)
 
 
 def _attribution_row(

@@ -86,6 +86,7 @@ from litellm.constants import (
     NON_INFERENCE_CALL_TYPES,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
+    PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
@@ -139,6 +140,7 @@ from litellm.litellm_core_utils.model_cost_table import (
     VersionCached,
     changed_in_place,
     model_cost_version,
+    row_fingerprint,
 )
 from litellm.litellm_core_utils.model_cost_table import (
     published as published_model_cost,
@@ -8145,8 +8147,11 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
         return None
 
 
-@VersionCached
-def cached_get_model_info_helper(
+def _model_cost_row_read(model_info: ModelInfoBase) -> int:
+    return row_fingerprint(model_info["key"])
+
+
+def _uncached_get_model_info_helper(
     model: str,
     custom_llm_provider: str | None,
     api_base: str | None = None,
@@ -8163,6 +8168,7 @@ def cached_get_model_info_helper(
     )
 
 
+cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, rows_read=_model_cost_row_read)
 _cached_get_model_info_helper = cached_get_model_info_helper
 
 
@@ -8823,6 +8829,11 @@ def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str |
     return provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
 
 
+def _model_info_comes_from_a_server(model: str | None, custom_llm_provider: str | None) -> bool:
+    provider: Final = custom_llm_provider or (model or "").partition("/")[0]
+    return provider in PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER
+
+
 def model_info_lookup_api_key(model: str | None, custom_llm_provider: str | None, api_key: str | None) -> str | None:
     return api_key if looks_up_model_info_at_runtime(model, custom_llm_provider) else None
 
@@ -8860,7 +8871,10 @@ def _uncached_get_model_info(
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
 
 
-_cached_get_model_info: Final = VersionCached(_uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE)
+_cached_get_model_info: Final = VersionCached(
+    _uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+)
+_cached_get_server_derived_model_info: Final = VersionCached(_uncached_get_model_info)
 
 
 _cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
@@ -8876,7 +8890,9 @@ def _uncached_get_catalog_model_info(
     return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
 
 
-get_catalog_model_info: Final = VersionCached(_uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE)
+get_catalog_model_info: Final = VersionCached(
+    _uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+)
 
 
 def _uncached_model_info_with_batch_rates(
@@ -8889,8 +8905,9 @@ def _uncached_model_info_with_batch_rates(
 
 
 _cached_model_info_with_batch_rates: Final = VersionCached(
-    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE
+    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
 )
+_cached_server_derived_model_info_with_batch_rates: Final = VersionCached(_uncached_model_info_with_batch_rates)
 
 
 def get_model_info(
@@ -8980,23 +8997,29 @@ def get_model_info(
     if api_key is not None:
         built: Final = _build_model_info(model, custom_llm_provider, api_base, api_key)
         return with_batch_rates(built.value if isinstance(built, FailedLookup) else built)
-    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+    if not _model_info_comes_from_a_server(model, custom_llm_provider):
         return _cached_model_info_with_batch_rates(model, custom_llm_provider)
-    return _cached_model_info_with_batch_rates(model, custom_llm_provider, api_base)
+    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+        return _cached_server_derived_model_info_with_batch_rates(model, custom_llm_provider)
+    return _cached_server_derived_model_info_with_batch_rates(model, custom_llm_provider, api_base)
 
 
 def get_model_info_for_call(
     model: str, custom_llm_provider: str | None, api_base: str | None, api_key: str | None
 ) -> ModelInfo:
-    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+    if not _model_info_comes_from_a_server(model, custom_llm_provider):
         return _cached_get_model_info(model, custom_llm_provider)
+    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+        return _cached_get_server_derived_model_info(model, custom_llm_provider)
     return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 
 def _clear_model_info_caches() -> None:
     _cached_get_model_info.cache_clear()
+    _cached_get_server_derived_model_info.cache_clear()
     _cached_server_model_info.cache_clear()
     _cached_model_info_with_batch_rates.cache_clear()
+    _cached_server_derived_model_info_with_batch_rates.cache_clear()
 
 
 get_model_info.cache_clear = _clear_model_info_caches

@@ -361,6 +361,19 @@
       "/v1/messages"
     ]
   },
+  "cysuo": {
+    "base_url": "https://api.cysuo.com/v1",
+    "api_key_env": "CYSUO_API_KEY",
+    "api_base_env": "CYSUO_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/responses",
+      "/v1/messages"
+    ],
+    "special_handling": {
+      "rejects_native_responses_websocket": true
+    }
+  },
   "oathbreaker": {
     "base_url": "https://oathbreaker.ai/v1",
     "api_key_env": "OATHBREAKER_API_KEY",

@@ -63,6 +63,7 @@ class _LitellmParams(_NoLogParam, total=False):
 
 class _DynamicParams(TypedDict, total=False):
     turn_off_message_logging: ReadOnly[bool | None]
+    keep_mcp_tool_arguments: ReadOnly[bool | None]
 
 
 class _RequestBody(TypedDict, total=False):
