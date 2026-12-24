@@ -6536,14 +6536,18 @@ class TestHostedWebSearchReplay:
         (
             ({"status": "completed", "note": object()}, "input[1].note"),
             ({"action": {"type": "search", "query": "litellm release", "note": object()}}, "input[1].action.note"),
+            (
+                {"status": "completed", "found": ActionSearch(type="search", query="litellm"), "note": object()},
+                "input[1].note",
+            ),
         ),
-        ids=("item-key", "action-key"),
+        ids=("item-key", "action-key", "beside-an-sdk-object"),
     )
     def test_names_the_extra_key_of_a_partial_search_holding_a_value_nothing_can_serialize(
         self, search: Mapping[str, object], param: str
     ) -> None:
         with pytest.raises(
-            litellm.BadRequestError, match=re.escape(f"{param}: input was not a valid JSON value")
+            litellm.BadRequestError, match=re.escape(f"{param}: Input should be JSON serializable")
         ) as error:
             LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
                 input=[

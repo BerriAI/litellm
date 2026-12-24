@@ -12,7 +12,7 @@ from openai.types.responses.response_function_web_search import (
     ResponseFunctionWebSearch,
 )
 from openai.types.responses.response_output_refusal import ResponseOutputRefusal
-from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject
@@ -197,35 +197,35 @@ def with_hosted_web_tool_arguments(action: Action, arguments: str) -> Action:
             return action
 
 
-class _ReplayedSearchSource(TypedDict, extra_items=JsonValue):
+class _ReplayedSearchSource(TypedDict):
     type: ReadOnly[str]
     url: NotRequired[ReadOnly[str | None]]
     name: NotRequired[ReadOnly[str | None]]
 
 
-class _ReplayedSearchAction(TypedDict, extra_items=JsonValue):
+class _ReplayedSearchAction(TypedDict):
     type: ReadOnly[Literal["search"]]
     query: NotRequired[ReadOnly[str | None]]
     queries: NotRequired[ReadOnly[tuple[str, ...] | None]]
     sources: NotRequired[ReadOnly[tuple[_ReplayedSearchSource, ...] | None]]
 
 
-class _ReplayedOpenPageAction(TypedDict, extra_items=JsonValue):
+class _ReplayedOpenPageAction(TypedDict):
     type: ReadOnly[Literal["open_page"]]
     url: NotRequired[ReadOnly[str | None]]
 
 
-class _ReplayedFindAction(TypedDict, extra_items=JsonValue):
+class _ReplayedFindAction(TypedDict):
     type: ReadOnly[Literal["find_in_page"]]
     url: NotRequired[ReadOnly[str | None]]
     pattern: NotRequired[ReadOnly[str | None]]
 
 
-class _ReplayedOtherAction(TypedDict, extra_items=JsonValue):
+class _ReplayedOtherAction(TypedDict):
     type: ReadOnly[Literal["other"]]
 
 
-class _ReplayedWebSearchCall(TypedDict, extra_items=JsonValue):
+class _ReplayedWebSearchCall(TypedDict):
     type: ReadOnly[Literal["web_search_call"]]
     id: NotRequired[ReadOnly[str | None]]
     status: NotRequired[ReadOnly[str | None]]

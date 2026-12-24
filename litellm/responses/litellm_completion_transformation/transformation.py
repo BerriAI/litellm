@@ -30,7 +30,7 @@ from openai.types.responses.tool_choice_custom_param import ToolChoiceCustomPara
 from openai.types.responses.tool_choice_function_param import ToolChoiceFunctionParam
 from openai.types.responses.tool_param import FunctionToolParam
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from pydantic_core import ErrorDetails, PydanticSerializationError, to_jsonable_python
+from pydantic_core import ErrorDetails, PydanticSerializationError, to_json, to_jsonable_python
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -741,7 +741,36 @@ def _plain_search_action(action: object) -> object:
     return MappingProxyType({**fields, "sources": tuple(map(_without_sdk_model, source_parts))})
 
 
-def _plain_web_search_call(item: object) -> Mapping[str, object] | None:
+@dataclass(frozen=True, slots=True)
+class _UnserializableSearch:
+    fields: Mapping[str, object]
+    path: tuple[str | int, ...]
+
+
+def _serializes(value: object) -> bool:
+    try:
+        return bool(to_json(_without_sdk_model(value), fallback=dict))
+    except (PydanticSerializationError, TypeError, ValueError):
+        return False
+
+
+def _first_unserializable_path(entries: Iterable[tuple[str | int, object]]) -> tuple[str | int, ...] | None:
+    paths: Final = ((key, _unserializable_path(entry)) for key, entry in entries)
+    return next(((key, *path) for key, path in paths if path is not None), None)
+
+
+def _unserializable_path(value: object) -> tuple[str | int, ...] | None:
+    try:
+        fields: Final = _INPUT_ITEM_FIELDS.validate_python(value)
+    except ValidationError:
+        parts: Final = parts_of(value)
+        if parts:
+            return _first_unserializable_path(enumerate(parts))
+        return None if _serializes(value) else ()
+    return _first_unserializable_path(fields.items())
+
+
+def _plain_web_search_call(item: object) -> Mapping[str, object] | _UnserializableSearch | None:
     try:
         fields: Final = _INPUT_ITEM_FIELDS.validate_python(_without_sdk_model(item))
     except ValidationError:
@@ -754,39 +783,58 @@ def _plain_web_search_call(item: object) -> Mapping[str, object] | None:
             to_jsonable_python(with_plain_action, exclude_none=True, fallback=dict)
         )
     except (PydanticSerializationError, TypeError, ValueError):
-        return with_plain_action
+        return _UnserializableSearch(with_plain_action, _unserializable_path(with_plain_action) or ())
 
 
-def _validate_replayed_web_search_call(item: object) -> None:
-    plain: Final = _plain_web_search_call(item)
-    REPLAYED_WEB_SEARCH_CALL.validate_python(item if plain is None else plain)
+def _validated_fields(item: object, plain: Mapping[str, object] | _UnserializableSearch | None) -> object:
+    match plain:
+        case None:
+            return item
+        case _UnserializableSearch(fields=fields):
+            return fields
+        case _:
+            return plain
 
 
 _UNION_TAG_ERRORS: Final = frozenset({"union_tag_invalid", "union_tag_not_found"})
+
+
+def _path_text(item_path: str, loc: Sequence[str | int]) -> str:
+    segments: Final = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in loc)
+    return (item_path + segments).lstrip(".")
 
 
 def _request_path(item_path: str, error: ErrorDetails) -> str:
     loc: Final = error["loc"]
     member_loc: Final = loc[:1] + loc[2:] if loc[:1] == ("action",) and len(loc) > 1 else loc
     request_loc: Final = (*member_loc, "type") if error["type"] in _UNION_TAG_ERRORS else member_loc
-    segments: Final = "".join(f"[{part}]" if isinstance(part, int) else f".{part}" for part in request_loc)
-    return (item_path + segments).lstrip(".")
+    return _path_text(item_path, request_loc)
+
+
+def _invalid_search(param: str, detail: str) -> _InvalidWebSearchCall:
+    return _InvalidWebSearchCall(
+        message=f"Invalid web_search_call input item. {detail}",
+        model="",
+        llm_provider="",
+        body={"param": param},
+    )
 
 
 def _invalid_web_search_call(item: object, item_path: str = "") -> _InvalidWebSearchCall | None:
+    plain: Final = _plain_web_search_call(item)
     try:
-        _validate_replayed_web_search_call(item)
+        REPLAYED_WEB_SEARCH_CALL.validate_python(_validated_fields(item, plain))
     except ValidationError as exc:
         errors: Final = exc.errors(include_url=False, include_input=False)
         paths: Final = [_request_path(item_path, error) for error in errors]
         fields: Final = (f"{path}: {error['msg']}" for path, error in zip(paths, errors, strict=True))
-        return _InvalidWebSearchCall(
-            message=f"Invalid web_search_call input item. {'; '.join(fields)}",
-            model="",
-            llm_provider="",
-            body={"param": paths[0]},
-        )
-    return None
+        return _invalid_search(paths[0], "; ".join(fields))
+    match plain:
+        case _UnserializableSearch(path=path):
+            param: Final = _path_text(item_path, path)
+            return _invalid_search(param, f"{param}: Input should be JSON serializable")
+        case _:
+            return None
 
 
 def _invalid_web_search_call_at(index: int, item: object) -> _InvalidWebSearchCall | None:
@@ -3072,7 +3120,7 @@ class LiteLLMCompletionResponsesConfig:
                     raise invalid_search from exc
                 plain_search: Final = _plain_web_search_call(input_item)
                 replay: Final = ResponseFunctionWebSearch.model_construct(
-                    None, **(input_item if plain_search is None else plain_search)
+                    None, **(plain_search if isinstance(plain_search, Mapping) else input_item)
                 )
                 return [
                     GenericChatCompletionMessage(
