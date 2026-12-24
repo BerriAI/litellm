@@ -214,6 +214,38 @@ def test_the_callers_traceparent_and_baggage_still_set_the_session_while_ignorin
     assert conversations == {caller_session}, conversations
 
 
+@pytest.mark.parametrize(
+    ("traceparent", "body"),
+    [
+        pytest.param("01-{trace_id}-" + CALLER_SPAN + "-01-future", {}, id="higher-version"),
+        pytest.param("00-{trace_id}-" + CALLER_SPAN + "-01", {"litellm_trace_id": None}, id="body-null"),
+        pytest.param("00-{trace_id}-" + CALLER_SPAN + "-01", {"litellm_trace_id": ""}, id="body-empty"),
+    ],
+)
+def test_the_callers_trace_sets_the_session_when_litellm_reads_it_from_the_server_span(
+    rig: Rig, traceparent: str, body: Mapping[str, JsonValue]
+) -> None:
+    caller_trace_id: Final = uuid.uuid4().hex
+    with rig.proxy.scenario() as scenario:
+        model: Final = scenario.model()
+        response: Final = rig.proxy.request(
+            "POST",
+            "/v1/chat/completions",
+            {"model": model, "messages": [{"role": "user", "content": f"session {uuid.uuid4().hex}"}], **body},
+            headers={"traceparent": traceparent.format(trace_id=caller_trace_id)},
+        )
+        assert response.status_code == 200, response.text
+        call_id: Final = response.headers["x-litellm-call-id"]
+        rows: Final = eventually(
+            lambda: rig.proxy.rows('SELECT session_id FROM "LiteLLM_SpendLogs" WHERE litellm_call_id = %s', (call_id,)),
+            lambda found: len(found) == 1,
+            seconds=70,
+        )
+
+    assert rows[0]["session_id"] == caller_trace_id, rows
+    assert (response.headers["traceresponse"].split("-")[1] != caller_trace_id) is rig.ignores, response.headers
+
+
 def test_a_metadata_trace_id_names_the_langfuse_trace_of_a_request_with_a_traceparent_when_ignoring_propagation(
     rig: Rig, audit_sinks: SpanSinks
 ) -> None:

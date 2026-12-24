@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
@@ -674,6 +675,31 @@ def test_a_requests_spend_session_is_its_own_server_trace_whatever_trace_it_name
 
     assert [r["litellm_trace_id"] for r in responses] == [r["server_trace"] for r in responses]
     assert len({r["server_trace"] for r in responses}) == 2
+
+
+@pytest.mark.parametrize("setting", ["true", "false"])
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        pytest.param(
+            {"json": {"litellm_trace_id": None}, "headers": {"traceparent": f"00-{OTHER_HEX}-00f067aa0ba902b7-01"}},
+            id="body-null",
+        ),
+        pytest.param(
+            {"json": {}, "headers": {"traceparent": f"01-{OTHER_HEX}-00f067aa0ba902b7-01-ab"}}, id="higher-version"
+        ),
+    ],
+)
+def test_a_requests_spend_session_follows_the_callers_trace_when_the_proxy_ignores_context_propagation(
+    monkeypatch: pytest.MonkeyPatch, setting: str, request_kwargs: Mapping[str, object]
+) -> None:
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", setting)
+    client: Final = _instrumented(monkeypatch, route=_spend_session).client
+
+    response: Final = client.post(PATHS[0], **request_kwargs).json()
+
+    assert response["litellm_trace_id"] == OTHER_HEX
+    assert (response["server_trace"] != OTHER_HEX) is (setting == "true")
 
 
 @pytest.mark.parametrize(

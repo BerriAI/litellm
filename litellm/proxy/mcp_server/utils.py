@@ -1079,14 +1079,6 @@ def upstream_credential_headers(header_names: Iterable[str]) -> frozenset[str]:
     )
 
 
-def _ignores_context_propagation() -> bool:
-    try:
-        from litellm.integrations.otel.plumbing.named_trace import ignores_context_propagation
-    except ImportError:
-        return False
-    return ignores_context_propagation()
-
-
 def build_synthetic_mcp_request(
     *,
     path: str,
@@ -1106,18 +1098,14 @@ def build_synthetic_mcp_request(
     would let a caller choose the URL every logging callback records. Upstream
     MCP credentials and the deployment's proxy key header, including a custom
     ``litellm_key_header_name``, are dropped so they cannot reach a callback or a guardrail
-    through the derived metadata even when a caller omits ``general_settings``. When OTel
-    ignores context propagation the server span no longer names the caller's trace, so the
-    caller's ``traceparent`` stays even when a server forwards it, and the request's LiteLLM
-    trace id still follows the caller's trace.
+    through the derived metadata even when a caller omits ``general_settings``.
     """
     from fastapi import Request
 
     custom_key_header: Final = _custom_litellm_key_header_name()
-    credentials: Final = upstream_credential_headers(raw_headers.keys() if raw_headers else ())
     excluded: Final = (
         _SYNTHETIC_REQUEST_EXCLUDED_HEADERS
-        | (credentials - {"traceparent"} if _ignores_context_propagation() else credentials)
+        | upstream_credential_headers(raw_headers.keys() if raw_headers else ())
         | (frozenset({custom_key_header.lower()}) if custom_key_header else frozenset[str]())
     )
     forwarded: Final = tuple(
