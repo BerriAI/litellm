@@ -1,5 +1,6 @@
 import asyncio
 import contextvars
+import copy
 import inspect
 import json
 import time
@@ -943,14 +944,7 @@ def _deployment_model_info_after_prompt_swap(
 class _AsyncPromptManagementOutcome:
     merged_optional_params: Mapping[str, object]
     deployment_model_info: object
-    extra_body: Mapping[str, object] | None
     chat_bridge_prompt_kwargs: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
-
-
-def _extra_body_the_prompt_hook_left(
-    prompt_params: Mapping[str, object], request_kwargs: Mapping[str, object]
-) -> Mapping[str, object] | None:
-    return as_str_mapping(prompt_params.get("extra_body", request_kwargs.get("extra_body")))
 
 
 @cache
@@ -960,6 +954,44 @@ def _named_params(function: Callable[..., object]) -> frozenset[str]:
         for name, parameter in inspect.signature(function).parameters.items()
         if parameter.kind is not inspect.Parameter.VAR_KEYWORD
     )
+
+
+def _extra_body_after_the_prompt_hook(
+    returned_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    left_in_place: Final = as_str_mapping(request_kwargs.get("extra_body"))
+    returned: Final = as_str_mapping(returned_params.get("extra_body"))
+    if returned is None or returned is left_in_place:
+        return left_in_place
+    return {**(left_in_place or {}), **returned}
+
+
+def _params_the_prompt_hook_set(
+    returned_params: Mapping[str, object],
+    request_kwargs: Mapping[str, object],
+    function: Callable[..., object],
+    callers_extra_body: Mapping[str, object] | None,
+) -> Mapping[str, object]:
+    written_in_place: Final = {name: request_kwargs[name] for name in _named_params(function) & request_kwargs.keys()}
+    extra_body: Final = _extra_body_after_the_prompt_hook(returned_params, request_kwargs)
+    return MappingProxyType(
+        {
+            **written_in_place,
+            **returned_params,
+            **({"extra_body": extra_body} if extra_body is not None or callers_extra_body is not None else {}),
+        }
+    )
+
+
+def _with_prompt_values(callers: Mapping[str, object] | None, prompt_value: object) -> Mapping[str, object] | None:
+    prompt_values: Final = as_str_mapping(prompt_value)
+    return callers if prompt_values is None else {**(callers or {}), **prompt_values}
+
+
+def _prompt_timeout(prompt_value: object, callers: float | httpx.Timeout | None) -> float | httpx.Timeout | None:
+    if isinstance(prompt_value, bool) or not isinstance(prompt_value, int | float | httpx.Timeout):
+        return callers
+    return prompt_value
 
 
 def _chat_bridge_prompt_kwargs(
@@ -1459,9 +1491,9 @@ async def aresponses(
                 ),
             ):
                 _stamp_injection_points_for_the_hook(kwargs, model, custom_llm_provider, input, tools)
-                if extra_body is not None:
-                    kwargs["extra_body"] = {**extra_body}  # rebind-ok: the prompt hook reads the live request kwargs
                 params_the_hook_saw: Final[Mapping[str, object]] = MappingProxyType({**kwargs})
+                if extra_body is not None:
+                    kwargs["extra_body"] = copy.deepcopy(extra_body)  # rebind-ok: the hook reads live kwargs
                 (
                     model,
                     merged_input,
@@ -1495,19 +1527,19 @@ async def aresponses(
                     prompt_id=prompt_id,
                 )
             kwargs.pop("prompt_id", None)
+            prompt_params: Final = _params_the_prompt_hook_set(merged_optional_params, kwargs, aresponses, extra_body)
             kwargs["_async_prompt_merged_params"] = _AsyncPromptManagementOutcome(
-                merged_optional_params=MappingProxyType({**merged_optional_params}),
+                merged_optional_params=prompt_params,
                 deployment_model_info=_deployment_model_info_after_prompt_swap(
                     requested_provider, custom_llm_provider, kwargs.get("model_info")
                 ),
-                extra_body=_extra_body_the_prompt_hook_left(merged_optional_params, kwargs),
                 chat_bridge_prompt_kwargs=_chat_bridge_prompt_kwargs(
                     original_model,
                     model,
                     client_messages_before_the_hook,
                     merged_input,
                     params_the_hook_saw,
-                    merged_optional_params,
+                    prompt_params,
                 ),
             )
             for name in _named_params(aresponses) & kwargs.keys():
@@ -1629,12 +1661,12 @@ def _apply_prompt_management_to_responses_call(
     local_vars: dict[str, object],
     use_chat_completions_api: bool,
     extra_body: Mapping[str, object] | None,
-) -> tuple[str | ResponseInputParam, str, str | None, object, Mapping[str, object], Mapping[str, object] | None]:
+) -> tuple[str | ResponseInputParam, str, str | None, object, Mapping[str, object], Mapping[str, object]]:
     """Returns the prompt-managed input, model and provider, the deployment metadata that still
     describes the upstream (``None`` once the prompt manager moved the request to another provider),
     what a chat call bridged from here inherits: the marker that the prompt template already applied and the
-    template's settings the Responses request cannot carry, and the extra_body to send: the one the prompt
-    manager's params carry, else what it left in the request kwargs it was handed, as on chat completions."""
+    template's settings the Responses request cannot carry, and the params the prompt manager set, both those
+    it returned and those it wrote into the request kwargs, handed a copy of the caller's extra_body."""
     carried_outcome: Final[object] = kwargs.get("_async_prompt_merged_params")
     kwargs.pop("_async_prompt_merged_params", None)
     if carried_outcome is not None:
@@ -1649,7 +1681,7 @@ def _apply_prompt_management_to_responses_call(
             custom_llm_provider,
             async_outcome.deployment_model_info,
             async_outcome.chat_bridge_prompt_kwargs,
-            async_outcome.extra_body,
+            async_outcome.merged_optional_params,
         )
 
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
@@ -1675,9 +1707,9 @@ def _apply_prompt_management_to_responses_call(
             ),
         ):
             _stamp_injection_points_for_the_hook(kwargs, model, custom_llm_provider, input, tools)
-            if extra_body is not None:
-                kwargs["extra_body"] = {**extra_body}  # rebind-ok: the prompt hook reads the live request kwargs
             params_the_hook_saw: Final[Mapping[str, object]] = MappingProxyType({**kwargs})
+            if extra_body is not None:
+                kwargs["extra_body"] = copy.deepcopy(extra_body)  # rebind-ok: the hook reads live kwargs
             (
                 model,
                 merged_input,
@@ -1715,8 +1747,7 @@ def _apply_prompt_management_to_responses_call(
             )
         )
         local_vars["custom_llm_provider"] = resolved_provider
-        prompt_params: Final[Mapping[str, object]] = MappingProxyType({**merged_optional_params})
-        request_extra_body: Final = _extra_body_the_prompt_hook_left(prompt_params, kwargs)
+        prompt_params: Final = _params_the_prompt_hook_set(merged_optional_params, kwargs, responses, extra_body)
         for name in _named_params(responses) & kwargs.keys():
             kwargs.pop(name)
         for key, value in prompt_params.items():
@@ -1734,10 +1765,10 @@ def _apply_prompt_management_to_responses_call(
                 params_the_hook_saw,
                 prompt_params,
             ),
-            request_extra_body,
+            prompt_params,
         )
 
-    return input, model, custom_llm_provider, kwargs.get("model_info"), MappingProxyType({}), extra_body
+    return input, model, custom_llm_provider, kwargs.get("model_info"), MappingProxyType({}), MappingProxyType({})
 
 
 # Opt-in via model id (mirrors the `responses/` prefix pattern on chat completions).
@@ -1854,7 +1885,7 @@ def _responses_try_dispatch_mcp_gateway(
     truncation: Literal["auto", "disabled"] | None,
     user: str | None,
     extra_headers: dict[str, object] | None,
-    extra_query: dict[str, object] | None,
+    extra_query: Mapping[str, object] | None,
     extra_body: Mapping[str, object] | None,
     timeout: float | httpx.Timeout | None,
     custom_llm_provider: str | None,
@@ -1941,7 +1972,7 @@ def _responses_try_dispatch_emulated_file_search(
     text_format: type[BaseModel] | dict[str, object] | None,
     allowed_openai_params: list[str] | None,
     extra_headers: dict[str, object] | None,
-    extra_query: dict[str, object] | None,
+    extra_query: Mapping[str, object] | None,
     extra_body: Mapping[str, object] | None,
     timeout: float | httpx.Timeout | None,
     custom_llm_provider: str | None,
@@ -2094,7 +2125,7 @@ def responses(
             )
         )
 
-        input, model, custom_llm_provider, deployment_model_info, chat_bridge_prompt_kwargs, request_extra_body = (
+        input, model, custom_llm_provider, deployment_model_info, chat_bridge_prompt_kwargs, prompt_params = (
             _apply_prompt_management_to_responses_call(
                 input=input,
                 tools=tools,
@@ -2108,12 +2139,16 @@ def responses(
             )
         )
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
+        request_extra_body: Final = as_str_mapping(prompt_params.get("extra_body", extra_body))
+        request_extra_headers: Final = _with_prompt_values(extra_headers, prompt_params.get("extra_headers"))
+        request_extra_query: Final = _with_prompt_values(extra_query, prompt_params.get("extra_query"))
+        call_timeout: Final = _prompt_timeout(prompt_params.get("timeout"), timeout)
 
         from litellm.litellm_core_utils.core_helpers import attribute_or_none
 
-        litellm_params: Final = GenericLiteLLMParams(extra_headers=extra_headers, **kwargs)
+        litellm_params: Final = GenericLiteLLMParams(extra_headers=request_extra_headers, **kwargs)
         provider_headers: Final = ResponsesAPIRequestUtils.merge_provider_specific_headers(
-            extra_headers=extra_headers,
+            extra_headers=request_extra_headers,
             provider_specific_header=attribute_or_none(litellm_params, "provider_specific_header"),
             custom_llm_provider=custom_llm_provider,
         )
@@ -2199,9 +2234,9 @@ def responses(
             truncation=truncation,
             user=user,
             extra_headers=effective_extra_headers,
-            extra_query=extra_query,
+            extra_query=request_extra_query,
             extra_body=request_extra_body,
-            timeout=timeout,
+            timeout=call_timeout,
             custom_llm_provider=custom_llm_provider,
             kwargs=kwargs,
             _is_async=_is_async,
@@ -2334,9 +2369,9 @@ def responses(
             text_format=text_format,
             allowed_openai_params=allowed_openai_params,
             extra_headers=effective_extra_headers,
-            extra_query=extra_query,
+            extra_query=request_extra_query,
             extra_body=request_extra_body,
-            timeout=timeout,
+            timeout=call_timeout,
             custom_llm_provider=custom_llm_provider,
             kwargs=kwargs,
             _is_async=_is_async,
@@ -2365,7 +2400,7 @@ def responses(
                 request_kwargs={
                     **chat_kwargs,
                     "extra_body": request_extra_body,
-                    "timeout": timeout if timeout is not None else request_timeout,
+                    "timeout": call_timeout if call_timeout is not None else request_timeout,
                     "allowed_openai_params": allowed_openai_params,
                 },
             )
@@ -2437,7 +2472,7 @@ def responses(
         )
         applied_timeout: Final = CompletionTimeout.for_stream(
             (StreamKind.FAKED if fake_stream else StreamKind.LIVE) if stream is True else StreamKind.NOT_STREAMED,
-            CompletionTimeout.as_limit(timeout or request_timeout),
+            CompletionTimeout.as_limit(call_timeout or request_timeout),
             None
             if stream is not True or litellm_params.stream_timeout is None
             else float(litellm_params.stream_timeout),

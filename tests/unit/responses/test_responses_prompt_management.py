@@ -940,10 +940,10 @@ def _leaves_extra_body_alone(params: dict[str, object]) -> dict[str, object]:
     return {**params, "temperature": 0.2}
 
 
-def _writes_in_place(field: str, value: object) -> _ParamsRender:
+def _writes_in_place(field: str, value: object, returns_the_params_it_was_handed: bool) -> _ParamsRender:
     def render(params: dict[str, object]) -> dict[str, object]:
         params[field] = value
-        return params
+        return params if returns_the_params_it_was_handed else {}
 
     return render
 
@@ -972,16 +972,17 @@ async def _send_with_template(
     render: _ParamsRender,
     is_async: bool,
     bridged: bool,
-) -> dict[str, object]:
+    callers_extra_body: dict[str, object] | None = None,
+) -> httpx.Request:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(render)])
     upstream: Final = _mock_upstream(respx_mock, bridged)
     request: Final = {
         "input": "What is the weather in Bogota?",
         "model": "openai/chat_completions/gpt-4o" if bridged else "gpt-4o",
-        "api_key": "sk-test",
+        "api_key": "<API_KEY>",
         "prompt_id": "template",
-        "extra_body": {"tier": "caller", "kept": "caller"},
+        "extra_body": callers_extra_body if callers_extra_body is not None else {"tier": "caller", "kept": "caller"},
         "litellm_logging_obj": _real_logging_obj(),
     }
 
@@ -991,7 +992,7 @@ async def _send_with_template(
         litellm.responses(**request)
 
     assert upstream.call_count == 1
-    return json.loads(upstream.calls.last.request.content)
+    return upstream.calls.last.request
 
 
 @pytest.mark.asyncio
@@ -1001,7 +1002,7 @@ async def _send_with_template(
     ("render", "sent_extra_body"),
     [
         (_adds_a_tier_to_the_callers_extra_body_in_place, {"tier": "template", "kept": "caller"}),
-        (_returns_its_own_extra_body, {"tier": "template", "kept": None}),
+        (_returns_its_own_extra_body, {"tier": "template", "kept": "caller"}),
         (_removes_the_callers_extra_body_in_place, {"tier": None, "kept": None}),
         (_leaves_extra_body_alone, {"tier": "caller", "kept": "caller"}),
     ],
@@ -1015,13 +1016,14 @@ async def test_the_extra_body_a_prompt_manager_leaves_in_its_params_is_sent(
     is_async: bool,
     bridged: bool,
 ) -> None:
-    sent_body: Final = await _send_with_template(respx_mock, monkeypatch, render, is_async, bridged)
+    sent_body: Final = json.loads((await _send_with_template(respx_mock, monkeypatch, render, is_async, bridged)).content)
 
     assert {key: sent_body.get(key) for key in sent_extra_body} == sent_extra_body
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("returns_the_params_it_was_handed", [True, False], ids=["returns_them", "returns_empty"])
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -1032,10 +1034,79 @@ async def test_the_extra_body_a_prompt_manager_leaves_in_its_params_is_sent(
     ],
 )
 async def test_a_request_field_a_prompt_manager_writes_in_place_is_sent(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, field: str, value: object, is_async: bool
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: object,
+    returns_the_params_it_was_handed: bool,
+    is_async: bool,
 ) -> None:
-    sent_body: Final = await _send_with_template(
-        respx_mock, monkeypatch, _writes_in_place(field, value), is_async, bridged=False
+    sent_body: Final = json.loads(
+        (
+            await _send_with_template(
+                respx_mock,
+                monkeypatch,
+                _writes_in_place(field, value, returns_the_params_it_was_handed),
+                is_async,
+                bridged=False,
+            )
+        ).content
     )
 
     assert sent_body[field] == value
+
+
+def _tags_the_callers_extra_body_in_place(calls: list[str]) -> _ParamsRender:
+    def render(params: dict[str, object]) -> dict[str, object]:
+        calls.append("render")
+        extra_body: Final = params.get("extra_body")
+        tags: Final = extra_body.get("tags") if isinstance(extra_body, dict) else None
+        if isinstance(tags, list):
+            tags.append("template")
+        return params
+
+    return render
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("bridged", [False, True], ids=["native", "chat_bridge"])
+async def test_a_prompt_manager_editing_the_callers_extra_body_runs_once_and_leaves_the_callers_dict_alone(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, bridged: bool
+) -> None:
+    calls: Final[list[str]] = []
+    callers_extra_body: Final[dict[str, object]] = {"tags": ["caller"]}
+
+    request: Final = await _send_with_template(
+        respx_mock, monkeypatch, _tags_the_callers_extra_body_in_place(calls), is_async, bridged, callers_extra_body
+    )
+
+    assert (json.loads(request.content)["tags"], len(calls), callers_extra_body) == (
+        ["caller", "template"],
+        1,
+        {"tags": ["caller"]},
+    )
+
+
+def _sets_transport_settings(in_place: bool) -> _ParamsRender:
+    def render(params: dict[str, object]) -> dict[str, object]:
+        settings: Final = {"extra_headers": {"x-template": "on"}, "timeout": 7.0}
+        if not in_place:
+            return {**params, **settings}
+        params.update(settings)
+        return params
+
+    return render
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("in_place", [True, False], ids=["in_place", "returned"])
+async def test_the_headers_and_timeout_a_prompt_manager_sets_reach_the_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, in_place: bool
+) -> None:
+    request: Final = await _send_with_template(
+        respx_mock, monkeypatch, _sets_transport_settings(in_place), is_async, bridged=False
+    )
+
+    assert (request.headers.get("x-template"), request.extensions["timeout"]["read"]) == ("on", 7.0)

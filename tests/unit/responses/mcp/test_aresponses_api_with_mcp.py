@@ -3758,7 +3758,7 @@ def test_a_sync_gateway_mcp_call_sends_the_callers_extra_body_with_the_prompt_ma
             model="openai/gpt-5.6",
             input="Call echo with PING",
             tools=[dict(_ECHO_MCP_TOOL)],
-            api_key="sk-mcp-rounds",
+            api_key="<API_KEY>",
             api_base="https://mcp-rounds.example.com/v1",
             prompt_id="extra-body-template",
             extra_body={"kept": "caller"},

@@ -905,7 +905,7 @@ async def test_aresponses_forwards_prompt_managed_reasoning_effort(
         model="openai/gpt-5.4",
         input="hi",
         _async_prompt_merged_params=_AsyncPromptManagementOutcome(
-            merged_optional_params={"reasoning_effort": 5}, deployment_model_info=None, extra_body=None
+            merged_optional_params={"reasoning_effort": 5}, deployment_model_info=None
         ),
     )
 
@@ -933,9 +933,7 @@ async def test_aresponses_forwards_prompt_managed_reasoning_dict(
         model="openai/gpt-5.4",
         input="hi",
         _async_prompt_merged_params=_AsyncPromptManagementOutcome(
-            merged_optional_params={"reasoning": {"effort": "high", "summary": "detailed"}},
-            deployment_model_info=None,
-            extra_body=None,
+            merged_optional_params={"reasoning": {"effort": "high", "summary": "detailed"}}, deployment_model_info=None
         ),
     )
 
