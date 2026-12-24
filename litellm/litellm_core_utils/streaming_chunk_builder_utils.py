@@ -823,8 +823,9 @@ class ChunkProcessor:
                     delta_names = tuple(_iter_name_pieces(tool_call))
                     accumulated = tool_call_map[index]
                     if delta_id and accumulated.id is not None and delta_id != accumulated.id:
-                        # A relay splits an id before the call's arguments start. A differing id after they
-                        # started is a new call reusing the index, or an upstream replacing the id.
+                        # A relay splits an id before the call's arguments start. A differing id after they started
+                        # is a new call reusing the index, and one that brings argument text without a name is the
+                        # upstream replacing the id, as OCI does when it mints an id for every argument fragment.
                         if delta_names and (
                             accumulated.arguments_started or _tool_call_kind_switched(name_pieces, index, delta_names)
                         ):
@@ -833,7 +834,9 @@ class ChunkProcessor:
                             tool_call_map[index] = replace(
                                 accumulated, id=delta_id, type=None, caller=None, arguments_started=False
                             )
-                        elif not accumulated.arguments_started and isinstance(delta_id, str):
+                        elif isinstance(delta_id, str) and _continues_id(
+                            accumulated, tool_call, has_names=bool(delta_names)
+                        ):
                             tool_call_map[index] = replace(accumulated, id=f"{accumulated.id}{delta_id}")
                         else:
                             tool_call_map[index] = replace(accumulated, id=delta_id)
@@ -1739,6 +1742,10 @@ def _carries_arguments(tool_call: object) -> bool:
     return bool(
         _field_of(_field_of(tool_call, "function"), "arguments") or _field_of(_field_of(tool_call, "custom"), "input")
     )
+
+
+def _continues_id(accumulated: _ToolCallAccumulator, tool_call: object, *, has_names: bool) -> bool:
+    return not accumulated.arguments_started and (has_names or not _carries_arguments(tool_call))
 
 
 def _code_execution_caller(caller: object) -> Mapping[str, object] | None:

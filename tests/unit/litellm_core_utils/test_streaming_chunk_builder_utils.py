@@ -1890,6 +1890,23 @@ def test_get_combined_tool_content_joins_a_same_kind_index_reuse_and_keeps_its_c
     ]
 
 
+def test_get_combined_tool_content_keeps_the_name_when_a_later_delta_changes_the_id_without_a_name() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {"index": 0, "id": "call_placeholder", "function": {"name": "get_weather", "arguments": ""}},
+            {"index": 0, "id": "call_final", "function": {"arguments": "{}"}},
+            ChatCompletionDeltaToolCall(index=1, id="call_placeholder", function=Function(name="get_weather")),
+            ChatCompletionDeltaToolCall(index=1, id="call_final", function=Function(arguments="{}")),
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.name) for tool_call in combined] == [("call_final", "get_weather")] * 2
+
+
 @pytest.mark.parametrize("id_pieces", [("call_", "9f2c"), ("call_", "9f", "2c")])
 def test_get_combined_tool_content_joins_id_pieces_that_arrive_without_a_name_before_the_arguments(
     id_pieces: tuple[str, ...],
