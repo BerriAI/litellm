@@ -3812,6 +3812,72 @@ def test_gemini_stream_that_names_its_finish_after_earlier_chunks_completes(
     assert finish_reasons == [expected]
 
 
+async def _gemini_stream_text_and_finish_reasons(
+    respx_mock: respx.MockRouter, body: str, sync_stream: bool
+) -> tuple[str, list[str]]:
+    respx_mock.post(f"{GEMINI_MODELS_URL}/gemini-2.5-flash:streamGenerateContent?alt=sse").mock(
+        return_value=httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+    )
+    request: Final = {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "stream": True,
+        "api_key": "test-api-key",
+    }
+    chunks: Final = (
+        list(litellm.completion(**request))
+        if sync_stream
+        else [chunk async for chunk in await litellm.acompletion(**request)]
+    )
+    choices: Final = [chunk.choices[0] for chunk in chunks if chunk.choices]
+    return (
+        "".join(choice.delta.content or "" for choice in choices),
+        [choice.finish_reason for choice in choices if choice.finish_reason],
+    )
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("comment_index", [0, 1, 2], ids=["before_first_event", "between_events", "after_last_event"])
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_gemini_stream_ignores_sse_comment_lines(
+    respx_mock: respx.MockRouter, comment_index: int, line_break: str, sync_stream: bool
+) -> None:
+    events: Final = tuple(
+        f"data: {json.dumps(event)}"
+        for event in (
+            _gemini_stream_chunk({"text": "The capital of France "}),
+            _gemini_stream_chunk({"text": "is Paris."}, finish_reason="STOP"),
+        )
+    )
+    blocks: Final = (*events[:comment_index], ": keep-alive", *events[comment_index:])
+
+    text, finish_reasons = await _gemini_stream_text_and_finish_reasons(
+        respx_mock, "".join(f"{block}{line_break}{line_break}" for block in blocks), sync_stream
+    )
+
+    assert text == "The capital of France is Paris."
+    assert finish_reasons == ["stop"]
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_gemini_stream_keeps_a_json_line_that_starts_with_a_colon(
+    respx_mock: respx.MockRouter, sync_stream: bool
+) -> None:
+    event: Final = json.dumps(_gemini_stream_chunk({"text": "Paris."}, finish_reason="STOP"))
+    key, separator, rest = event.partition(":")
+
+    text, finish_reasons = await _gemini_stream_text_and_finish_reasons(
+        respx_mock, f"{key}\n{separator}{rest}\n", sync_stream
+    )
+
+    assert text == "Paris."
+    assert finish_reasons == ["stop"]
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_system_message_with_no_user_message(respx_mock: respx.MockRouter) -> None:
     route: Final = respx_mock.post(f"{GEMINI_MODELS_URL}/gemini-2.5-flash:generateContent").mock(

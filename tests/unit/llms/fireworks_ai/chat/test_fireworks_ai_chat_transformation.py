@@ -1907,6 +1907,19 @@ def test_custom_firerouter_id_accepts_the_same_tool_choice_and_reasoning_params_
     assert {"tools", "tool_choice", "reasoning_effort"} <= set(params), params
 
 
+@pytest.mark.parametrize("model", ["ultramarine-1-flash", "ultramarine-1-flash-us"])
+def test_ultramarine_1_flash_accepts_tools_and_tool_choice(model: str) -> None:
+    params: Final = litellm.get_optional_params(
+        model=f"accounts/fireworks/models/{model}",
+        custom_llm_provider="fireworks_ai",
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        tool_choice="auto",
+    )
+
+    assert [tool["function"]["name"] for tool in params["tools"]] == ["get_weather"]
+    assert params["tool_choice"] == "auto"
+
+
 @pytest.mark.parametrize("model", ["firerouter-v2", "models/firerouter-opus", "routers/firerouter-opus"])
 def test_names_that_only_start_with_firerouter_do_not_inherit_the_firerouter_row(model: str) -> None:
     params: Final = FireworksAIConfig().get_supported_openai_params(model)

@@ -173,3 +173,28 @@ def test_a_server_write_is_given_nothing_to_report_to(
     else:
         monkeypatch.setenv("LITELLM_ENABLE_ROLES", released)
     assert audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone")) is None
+
+
+@pytest.mark.asyncio
+async def test_an_entry_leaves_out_an_address_saved_as_a_name(
+    rows: list[LiteLLM_AuditLogs], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    address: Final = "https://mcp.example.com/zq-path"
+    server: Final = LiteLLM_MCPServerTable(
+        server_id="s",
+        server_name="mcp.example.com/zq-path",
+        alias=address,
+        transport="http",
+        url=address,
+        mcp_info={"server_name": address},
+    )
+    record: Final = audit_mcp_server("created", UserAPIKeyAuth(user_id="someone"))
+    assert record is not None
+
+    record("s", None, server)
+    await drain_audit_tasks()
+
+    (row,) = rows
+    assert "zq-path" not in row.updated_values
+    assert json.loads(row.updated_values)["mcp_info"] == {"server_name": "s"}

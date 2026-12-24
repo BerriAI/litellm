@@ -591,6 +591,7 @@ def _unit_embeddings(input: list[str], **_: object) -> EmbeddingResponse:
         (CallTypes.acompletion.value, {"messages": [{"role": "user", "content": "first second"}]}, [["first second"]]),
         (CallTypes.aembedding.value, {"input": ["first", "second"]}, []),
         (CallTypes.embedding.value, {"input": "first second"}, []),
+        ("alist_batches", {}, []),
     ],
 )
 async def test_pre_call_hook_matches_chat_text_and_skips_embedding_input(

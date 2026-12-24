@@ -45,6 +45,7 @@ from litellm.constants import (
     LITELLM_PROXY_ADMIN_NAME,
     TEAM_DELETE_TRANSACTION_TIMEOUT_SECONDS,
 )
+from litellm.cost.shared.model_resolution import provider_base_model_key
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -84,6 +85,7 @@ from litellm.proxy.auth.model_checks import (
     WildcardDeployment,
     deployment_model_info,
     model_info_cost_map_entry,
+    run_model_info_lookup,
     wildcard_deployment_priced_model,
     wildcard_row_filled_model,
 )
@@ -209,6 +211,7 @@ from litellm.types.proxy.management_endpoints.model_management_endpoints import 
     PatchModelRequest,
     UpdateUsefulLinksRequest,
 )
+from litellm.types.proxy.public_endpoints.public_endpoints import ProviderCreateInfo, ProviderCredentialField
 from litellm.types.router import (
     SPECIAL_MODEL_INFO_PARAMS,
     Deployment,
@@ -233,6 +236,8 @@ from litellm.utils import get_utc_datetime
 if TYPE_CHECKING:
     from prisma import models as prisma_models
     from prisma import types as prisma_types
+
+    from litellm.provider_plugins import ProviderMetadata
 
 router: Final = APIRouter()
 
@@ -1503,11 +1508,21 @@ def _live_cost_map_model(db_model: Deployment, listed_row: _ListedRow) -> str | 
     )
 
 
+def _served_litellm_params(db_model: Deployment, llm_router: Router | None) -> Mapping[str, object]:
+    live: Final = llm_router.registry().deployment(db_model.model_info.id or "") if llm_router is not None else None
+    return (
+        _decrypted_litellm_params(db_model.litellm_params) if live is None else _dump_without_none(live.litellm_params)
+    )
+
+
 def _looked_up_model(
     db_model: Deployment, incoming_model_info: Mapping[str, object], listed_row: _ListedRow
 ) -> str | None:
     base_model: Final = incoming_model_info.get("base_model")
-    return base_model if isinstance(base_model, str) else _live_cost_map_model(db_model, listed_row)
+    if not isinstance(base_model, str):
+        return _live_cost_map_model(db_model, listed_row)
+    served: Final = _served_litellm_params(db_model, listed_row.llm_router)
+    return provider_base_model_key(base_model, served.get("model"), served.get("custom_llm_provider")) or base_model
 
 
 def _cost_map_entry(
@@ -1515,13 +1530,6 @@ def _cost_map_entry(
 ) -> Mapping[str, object]:
     lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
     return MappingProxyType({}) if lookup is None else model_info_cost_map_entry(lookup)
-
-
-def _served_litellm_params(db_model: Deployment, llm_router: Router | None) -> Mapping[str, object]:
-    live: Final = llm_router.registry().deployment(db_model.model_info.id or "") if llm_router is not None else None
-    return (
-        _decrypted_litellm_params(db_model.litellm_params) if live is None else _dump_without_none(live.litellm_params)
-    )
 
 
 def _displayed_entry(
@@ -1761,6 +1769,46 @@ def update_db_model(
         prisma_compatible_model_dict["blocked"] = updated_patch.blocked
 
     return prisma_compatible_model_dict
+
+
+class PluginProviderInfo(ProviderCreateInfo):
+    model_config = ConfigDict(frozen=True)
+
+    logo: str | None
+    models: tuple[str, ...]
+
+
+def _plugin_provider_info(prefix: str, metadata: "ProviderMetadata") -> PluginProviderInfo:
+    return PluginProviderInfo(
+        provider=prefix,
+        litellm_provider=prefix,
+        provider_display_name=metadata.display_name or prefix,
+        logo=metadata.logo,
+        models=tuple(f"{prefix}/{name}" for name in metadata.models),
+        default_model_placeholder=f"{prefix}/model",
+        credential_fields=[
+            ProviderCredentialField(
+                key="api_key", label="API Key", field_type="password", required=metadata.api_key_required
+            )
+        ],
+    )
+
+
+@router.get(
+    "/model/provider_plugins",
+    tags=["model management"],
+    dependencies=[Depends(user_api_key_auth)],
+)
+async def get_provider_plugins() -> tuple[PluginProviderInfo, ...]:
+    """List enabled provider plugins and their Add Model fields."""
+    from litellm.llms.custom_llm import CustomLLM
+    from litellm.provider_plugins import plugin_metadata
+
+    return tuple(
+        _plugin_provider_info(entry["provider"], plugin_metadata(entry["custom_handler"]))
+        for entry in litellm.custom_provider_map
+        if entry.get("is_plugin") and isinstance(entry["custom_handler"], CustomLLM)
+    )
 
 
 @router.get(
@@ -2534,8 +2582,14 @@ async def _update_team_model_in_db(
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
         return await write_row(
-            update_db_model(
-                db_model=db_model, updated_patch=patch_data, llm_router=llm_router, caller_aliases=caller_aliases
+            await run_model_info_lookup(
+                partial(
+                    update_db_model,
+                    db_model=db_model,
+                    updated_patch=patch_data,
+                    llm_router=llm_router,
+                    caller_aliases=caller_aliases,
+                )
             )
         )
 
@@ -2559,12 +2613,15 @@ async def _update_team_model_in_db(
         }
     )
     row: Final = await write_row(
-        update_db_model(
-            db_model=db_model,
-            updated_patch=team_patch,
-            llm_router=llm_router,
-            caller_aliases=caller_aliases,
-            listed_name=patch_data.model_name,
+        await run_model_info_lookup(
+            partial(
+                update_db_model,
+                db_model=db_model,
+                updated_patch=team_patch,
+                llm_router=llm_router,
+                caller_aliases=caller_aliases,
+                listed_name=patch_data.model_name,
+            )
         )
     )
     if isinstance(row, _ModelRowChangedBeforeLock):

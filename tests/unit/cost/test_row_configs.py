@@ -115,10 +115,23 @@ def test_a_price_is_read_from_the_flat_field_and_never_from_the_config_object() 
         pytest.param(
             "bedrock_provider_config", "supports_tool_call_streaming", False, "bedrock_supports_tool_call_streaming"
         ),
+        pytest.param(
+            "bedrock_provider_config",
+            "supports_converse_ultrafast_service_tier",
+            True,
+            "bedrock_supports_converse_ultrafast_service_tier",
+        ),
+        pytest.param(
+            "vertex_ai_provider_config",
+            "supports_speaker_labels_with_custom_vocabulary",
+            True,
+            "vertex_ai_supports_speaker_labels_with_custom_vocabulary",
+        ),
         pytest.param("anthropic_provider_config", "supports_fast_mode", True, "supports_fast_mode"),
         pytest.param("anthropic_provider_config", "supports_compaction", True, "supports_anthropic_compaction"),
         pytest.param("gemini_realtime_model_config", "native_audio", True, "gemini_native_audio"),
         pytest.param("gemini_chat_model_config", "supports_image_size", True, "supports_image_size"),
+        pytest.param("gemini_chat_model_config", "max_image_size", "8K", "gemini_max_image_size"),
         pytest.param("vertex_ai_provider_config", "audio_api", "lyria_predict", "vertex_ai_audio_api"),
         pytest.param("openai_chat_model_config", "reasoning_modes", ["standard", "pro"], "reasoning_modes"),
         pytest.param(
@@ -284,10 +297,7 @@ def test_no_bundled_row_leaves_a_defaulted_key_to_its_config_types_default() -> 
 
 def test_no_bundled_row_carries_an_empty_config_object() -> None:
     empty: Final = [
-        (key, row_key)
-        for key, row in _bundled_rows().items()
-        for row_key in ROW_CONFIG_TYPES
-        if row.get(row_key) == {}
+        (key, row_key) for key, row in _bundled_rows().items() for row_key in ROW_CONFIG_TYPES if row.get(row_key) == {}
     ]
 
     assert empty == []

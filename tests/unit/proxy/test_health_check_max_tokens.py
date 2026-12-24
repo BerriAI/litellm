@@ -1507,13 +1507,18 @@ async def test_background_health_check_timeout_marks_a_blocked_provider_unhealth
 
 @pytest.mark.asyncio
 async def test_background_health_check_timeout_does_not_cancel_a_sibling(
-    httpx_transport: None, respx_mock: respx.MockRouter
+    httpx_transport: None, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     never_release: Final = asyncio.Event()
     slow_request_started: Final = asyncio.Event()
+    slow_timeout: Final = 60
+    loop: Final = asyncio.get_running_loop()
+    loop_time: Final = loop.time
 
     async def blocked_response(_: httpx.Request) -> httpx.Response:
         slow_request_started.set()
+        # The slow probe's timeout can only expire once its request is on the wire.
+        monkeypatch.setattr(loop, "time", lambda: loop_time() + slow_timeout)
         await never_release.wait()
         return httpx.Response(200, content=b"audio", headers={"content-type": "audio/mpeg"})
 
@@ -1529,7 +1534,7 @@ async def test_background_health_check_timeout_does_not_cancel_a_sibling(
                 "api_key": "fake-key",
                 "api_base": "https://slow.example/v1",
             },
-            "model_info": {"id": "slow", "mode": "audio_speech", "health_check_timeout": 1},
+            "model_info": {"id": "slow", "mode": "audio_speech", "health_check_timeout": slow_timeout},
         },
         {
             "litellm_params": {
@@ -1537,13 +1542,13 @@ async def test_background_health_check_timeout_does_not_cancel_a_sibling(
                 "api_key": "fake-key",
                 "api_base": "https://fast.example/v1",
             },
-            "model_info": {"id": "fast", "mode": "audio_speech", "health_check_timeout": 2},
+            "model_info": {"id": "fast", "mode": "audio_speech", "health_check_timeout": slow_timeout},
         },
     ]
 
     healthy, unhealthy, _ = await asyncio.wait_for(
         hc_module.perform_health_check(model_list, max_concurrency=1),
-        timeout=4,
+        timeout=slow_timeout + 30,
     )
     healthy_model_ids: Final = {endpoint["model_id"] for endpoint in healthy}
     unhealthy_model_ids: Final = {endpoint["model_id"] for endpoint in unhealthy}

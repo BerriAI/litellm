@@ -1295,6 +1295,55 @@ def test_batch_upload_for_a_provider_model_still_goes_to_the_provider(batch_uplo
     assert provider_upload.call_args.kwargs["custom_llm_provider"] == "gemini"
 
 
+class _UploadTargetRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[tuple[object, object]] = []
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        if call_type == "acreate_file":
+            self.seen.append((data.get("model"), data.get("target_model_names")))
+
+
+@pytest.mark.parametrize(
+    "headers, form",
+    [
+        ({}, {"target_model_names": "my-vllm"}),
+        ({}, {"model": "my-vllm"}),
+        ({"x-litellm-model": "my-vllm"}, {}),
+        ({}, {"model": "gemini-2.0-flash", "target_model_names": "my-vllm", "target_storage": "azure_storage"}),
+    ],
+    ids=["target_model_names form field", "model form field", "x-litellm-model header", "explicit target_storage"],
+)
+def test_upload_pre_call_hook_sees_the_model_the_upload_targets(
+    batch_upload_seams, monkeypatch: pytest.MonkeyPatch, headers: dict[str, str], form: dict[str, str]
+):
+    stored, _, _ = batch_upload_seams
+    recorder = _UploadTargetRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    response = _upload_batch_file(headers, form)
+
+    assert response.status_code == 200, response.text
+    assert recorder.seen == [(None, ("my-vllm",))]
+    assert tuple(stored.call_args.kwargs["target_model_names"]) == ("my-vllm",)
+
+
+def test_upload_pre_call_hook_target_models_stay_out_of_the_provider_upload(
+    batch_upload_seams, monkeypatch: pytest.MonkeyPatch
+):
+    _, provider_upload, _ = batch_upload_seams
+    recorder = _UploadTargetRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    response = _upload_batch_file({}, {"model": "gemini-2.0-flash"})
+
+    assert response.status_code == 200, response.text
+    assert recorder.seen == [(None, ("gemini-2.0-flash",))]
+    provider_upload.assert_awaited_once()
+    assert "target_model_names" not in provider_upload.call_args.kwargs
+
+
 def _upload_as_team_a(bucket: str | None):
     import litellm.proxy.proxy_server as ps
 
