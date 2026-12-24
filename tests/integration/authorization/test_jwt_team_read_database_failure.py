@@ -54,7 +54,9 @@ def _signed_subject(private_key: RSAPrivateKey, subject: str) -> str:
     )
 
 
-def _jwt_team_config(directory: Path, model: str, upstream_url: str, jwks_url: str) -> Path:
+def _jwt_team_config(
+    directory: Path, model: str, upstream_url: str, jwks_url: str, general_settings: Mapping[str, bool]
+) -> Path:
     config: Final = directory / "jwt_team_id_field.yaml"
     config.write_text(
         json.dumps(
@@ -70,6 +72,7 @@ def _jwt_team_config(directory: Path, model: str, upstream_url: str, jwks_url: s
                     },
                 ),
                 "general_settings": {
+                    **general_settings,
                     "master_key": "os.environ/LITELLM_MASTER_KEY",
                     "database_url": "os.environ/DATABASE_URL",
                     "disable_model_info_refresh": True,
@@ -151,6 +154,7 @@ def _jwt_proxy(
     model: str,
     *,
     environment: Mapping[str, str] = MappingProxyType({}),
+    general_settings: Mapping[str, bool] = MappingProxyType({}),
     workers: int = WORKERS,
 ) -> Generator[OwnedProxy]:
     with owned_proxy_process(
@@ -161,7 +165,7 @@ def _jwt_proxy(
             "PRISMA_HEALTH_WATCHDOG_ENABLED": "false",
             **environment,
         },
-        config=_jwt_team_config(directory, model, gateway.upstream_url, jwks_url),
+        config=_jwt_team_config(directory, model, gateway.upstream_url, jwks_url, general_settings),
         remove_environment=("DATABASE_URL_READ_REPLICA",),
         workers=workers,
     ) as owned:
@@ -286,3 +290,37 @@ def test_team_and_key_reads_that_pass_the_lookup_deadline_are_counted_as_failed_
         assert _timed_out_reads(proxy, "_get_team_db_check") == 1
 
         _assert_served(_chat(proxy, private_key, model, slow_team))
+
+
+@pytest.mark.timeout(300)
+def test_lookup_timeouts_let_through_while_the_database_is_unavailable_stay_counted_as_get_key_object(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    private_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    slow_team: Final = _google_subject()
+    model: Final = f"jwt-team-read-{uuid.uuid4().hex[:8]}"
+    with (
+        _jwks(private_key) as jwks_url,
+        scratch_database() as database_url,
+        _jwt_proxy(
+            gateway,
+            tmp_path,
+            database_url,
+            jwks_url,
+            model,
+            environment=MappingProxyType({"PROXY_DB_LOOKUP_DEADLINE_SECONDS": "1"}),
+            general_settings=MappingProxyType({"allow_requests_on_db_unavailable": True}),
+            workers=1,
+        ) as proxy,
+    ):
+        _seed_teams(database_url, (slow_team,))
+
+        with _locked(database_url, "LiteLLM_TeamTable"):
+            _assert_served(_chat(proxy, private_key, model, slow_team))
+        assert _timed_out_reads(proxy, "get_key_object") == 1
+        assert _timed_out_reads(proxy, "_get_team_db_check") == 0
+
+        with _locked(database_url, "LiteLLM_VerificationToken"):
+            slow_key_read: Final = proxy.gateway.request("GET", "/v1/models", key=f"sk-{uuid.uuid4().hex}")
+        assert slow_key_read.status_code == 200, slow_key_read.text
+        assert _timed_out_reads(proxy, "get_key_object") == 2

@@ -32,10 +32,6 @@ class DBLookupDeadlineExceeded(asyncio.TimeoutError):
         super().__init__(f"{lookup} lookup did not answer within {deadline_seconds:g}s")
         self.lookup: Final = lookup
         self.deadline_seconds: Final = deadline_seconds
-        self.counted_as_db_failure = False
-
-    def mark_counted_as_db_failure(self) -> None:
-        self.counted_as_db_failure = True
 
 
 class DBLookupStallTracker:

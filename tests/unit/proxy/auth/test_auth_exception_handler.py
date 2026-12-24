@@ -2,8 +2,7 @@ import asyncio
 import copy
 import json
 import sys
-from collections.abc import Mapping
-from contextlib import nullcontext
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -51,6 +50,7 @@ from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPExceptio
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded, bounded_db_lookup
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.log_db_metrics import log_db_metrics
 from litellm.proxy.db.request_error_tracking import RequestErrorAccumulator
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import PrismaClient, dequeue_spend_logs
@@ -99,32 +99,34 @@ async def test_handle_authentication_error_db_unavailable_connectivity(db_error)
         assert result.token == "failed-to-connect-to-db"
 
 
-async def _timed_out_lookup(call_type: str | None) -> None:
-    async with db_span(call_type, None) if call_type is not None else nullcontext():
-        await bounded_db_lookup(asyncio.Event().wait(), name="stalled", deadline_seconds=0.01)
+async def _timed_out_in_a_span() -> None:
+    async with db_span("_get_team_db_check", "LiteLLM_TeamTable"):
+        await bounded_db_lookup(asyncio.Event().wait(), name="team", deadline_seconds=0.01)
+
+
+@log_db_metrics
+async def _timed_out_in_a_decorated_read() -> None:
+    await bounded_db_lookup(asyncio.Event().wait(), name="user", deadline_seconds=0.01)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("counted_as", "sink_error", "expected"),
+    "read",
     [
-        pytest.param("_get_team_db_check", None, "_get_team_db_check", id="counted-where-it-was-read"),
-        pytest.param(
-            "_get_team_db_check", RuntimeError("later sink failed"), "_get_team_db_check", id="counted-then-a-sink-failed"
-        ),
-        pytest.param(None, None, "get_key_object", id="not-counted-yet"),
+        pytest.param(_timed_out_in_a_span, id="db_span"),
+        pytest.param(_timed_out_in_a_decorated_read, id="log_db_metrics"),
     ],
 )
-async def test_a_lookup_timeout_let_through_as_db_unavailable_is_counted_once(
-    counted_as: str | None, sink_error: Exception | None, expected: str, monkeypatch: pytest.MonkeyPatch
+async def test_a_lookup_timeout_let_through_as_db_unavailable_is_counted_once_as_get_key_object(
+    read: Callable[[], Awaitable[None]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy import proxy_server
 
-    failure_hook: Final = AsyncMock(side_effect=sink_error)
+    failure_hook: Final = AsyncMock()
     monkeypatch.setattr(proxy_server.proxy_logging_obj.service_logging_obj, "async_service_failure_hook", failure_hook)
     monkeypatch.setattr(proxy_server, "general_settings", {"allow_requests_on_db_unavailable": True})
     with pytest.raises(DBLookupDeadlineExceeded) as timed_out:
-        await _timed_out_lookup(counted_as)
+        await read()
 
     admitted: Final = await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
         timed_out.value, MagicMock(), {}, "/test", None, "test-key"
@@ -132,7 +134,7 @@ async def test_a_lookup_timeout_let_through_as_db_unavailable_is_counted_once(
     await asyncio.sleep(0)
 
     assert admitted.user_id == DB_UNAVAILABLE_FALLBACK_USER_ID
-    assert [event.kwargs["call_type"] for event in failure_hook.await_args_list] == [expected]
+    assert [event.kwargs["call_type"] for event in failure_hook.await_args_list] == ["get_key_object"]
 
 
 @pytest.mark.asyncio
