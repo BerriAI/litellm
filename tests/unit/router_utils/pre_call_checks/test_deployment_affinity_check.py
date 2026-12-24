@@ -1633,7 +1633,7 @@ async def _served_by(router: litellm.Router) -> list[str]:
     return [response._hidden_params["model_id"] for response in responses]
 
 
-COMPLEXITY_ROUTER_WITH_AFFINITY: Final = {
+COMPLEXITY_ROUTER_OVER_MOCKS: Final = {
     "model_name": "smart",
     "litellm_params": {
         "model": "auto_router/complexity_router",
@@ -1646,7 +1646,7 @@ COMPLEXITY_ROUTER_WITH_AFFINITY: Final = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("other_models", [[], [COMPLEXITY_ROUTER_WITH_AFFINITY]], ids=["alone", "complexity-router"])
+@pytest.mark.parametrize("other_models", [[], [COMPLEXITY_ROUTER_OVER_MOCKS]], ids=["alone", "complexity-router"])
 async def test_caller_affinity_holds_again_after_the_pinned_deployment_is_recreated(
     other_models: list[dict[str, object]],
 ):
