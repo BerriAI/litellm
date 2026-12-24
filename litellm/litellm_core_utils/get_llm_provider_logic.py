@@ -1,5 +1,6 @@
+from types import MappingProxyType
 from typing import Final, cast
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 from pydantic import ValidationError
 
@@ -21,6 +22,8 @@ from litellm.secret_managers.main import get_secret, get_secret_str
 
 from ..types.router import GenericLiteLLMParams, LiteLLM_Params
 
+_DEFAULT_PORT_BY_SCHEME: Final = MappingProxyType({"http": 80, "https": 443})
+
 
 def _get_together_ai_api_key() -> str | None:
     return next(filter(None, (get_secret_str(name) for name in TOGETHER_AI_API_KEY_ENV_VARS)), None)
@@ -40,8 +43,9 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
     Both inputs may be a bare hostname (``api.perplexity.ai``), host+path
     (``api.deepinfra.com/v1/openai``), or a full URL
     (``https://api.cerebras.ai/v1``). Hostnames must match exactly
-    (case-insensitive); if the registered endpoint has a non-trivial path,
-    the api_base path must start with it on a segment boundary.
+    (case-insensitive), and so must the scheme and effective port, a bare
+    value counting as https. If the registered endpoint has a non-trivial
+    path, the api_base path must start with it on a segment boundary.
 
     The naive ``endpoint in api_base`` shape lets a caller pass
     ``https://attacker.com/api.groq.com/openai/v1`` to coerce the proxy
@@ -63,20 +67,24 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
         return False
 
     endpoint_path: Final = parsed_endpoint.path.rstrip("/")
-    if not endpoint_path:
-        return True
     url_path: Final = parsed_url.path.rstrip("/")
-    return url_path == endpoint_path or url_path.startswith(endpoint_path + "/")
+    if endpoint_path and url_path != endpoint_path and not url_path.startswith(endpoint_path + "/"):
+        return False
+
+    url_port: Final = _effective_port(parsed_url)
+    return (
+        url_port is not None
+        and parsed_url.scheme == parsed_endpoint.scheme
+        and url_port == _effective_port(parsed_endpoint)
+    )
 
 
-def _is_default_https_origin(api_base: str) -> bool:
-    """True when ``api_base`` is HTTPS on the default port, the only origin a provider is inferred for."""
-    parsed: Final = urlparse(api_base if "://" in api_base else f"https://{api_base}")
+def _effective_port(parsed: ParseResult) -> int | None:
     try:
         port: Final = parsed.port
     except ValueError:
-        return False
-    return parsed.scheme.lower() == "https" and port in (None, 443)
+        return None
+    return port if port is not None else _DEFAULT_PORT_BY_SCHEME.get(parsed.scheme)
 
 
 def is_openai_compatible_endpoint(api_base: str) -> bool:
@@ -452,7 +460,7 @@ def _get_llm_provider(
                     elif endpoint in (
                         "https://api.hyperbolic.ai/inference/v1",
                         "https://api.hyperbolic.xyz/v1",
-                    ) and _is_default_https_origin(api_base):
+                    ):
                         custom_llm_provider = "hyperbolic"
                         dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":

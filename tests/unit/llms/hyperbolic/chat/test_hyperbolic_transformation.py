@@ -234,9 +234,8 @@ def test_hyperbolic_is_not_inferred_off_the_default_https_origin(
 ) -> None:
     monkeypatch.setenv("HYPERBOLIC_API_KEY", "env-key")
 
-    _, provider, dynamic_api_key, _ = get_llm_provider(model="glm-5.3-flash", api_base=api_base)
-
-    assert (provider, dynamic_api_key) == (None, None)
+    with pytest.raises(litellm.BadRequestError, match="LLM Provider NOT provided"):
+        get_llm_provider(model="glm-5.3-flash", api_base=api_base)
 
 
 @pytest.mark.parametrize("stream_options", [{"include_usage": True}, {"include_usage": False}])
