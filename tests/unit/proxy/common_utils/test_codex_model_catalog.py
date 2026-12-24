@@ -654,6 +654,34 @@ def test_merged_catalog_at_the_byte_limit_leaves_out_only_an_oversized_descripti
     ]
 
 
+_NON_ASCII_DESCRIBED: Final = tuple(
+    _row(f"model-{index}", description="说" * (100 + 10 * index)) for index in range(10)
+)
+
+
+def test_at_the_byte_limit_only_the_fewest_longest_non_ascii_descriptions_are_left_out() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 0}]}).encode()
+    four_shortest: Final = tuple(
+        row if index < 4 else replace(row, description=None) for index, row in enumerate(_NON_ASCII_DESCRIBED)
+    )
+    expected: Final = [
+        (row.id, row.description if index < 4 else None) for index, row in enumerate(_NON_ASCII_DESCRIBED)
+    ]
+    merged_fitting: Final = merged_codex_catalog(
+        upstream, four_shortest, stock=_STOCK, instructions=_PROMPT, byte_limit=None
+    )
+    assert merged_fitting is not None
+
+    direct: Final = _body(*_NON_ASCII_DESCRIBED, byte_limit=len(_body(*four_shortest, byte_limit=None).json.encode()))
+    merged: Final = merged_codex_catalog(
+        upstream, _NON_ASCII_DESCRIBED, stock=_STOCK, instructions=_PROMPT, byte_limit=len(merged_fitting.encode())
+    )
+
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(direct.json)["models"]] == expected
+    assert merged is not None
+    assert [(entry["slug"], entry.get("description")) for entry in json.loads(merged)["models"][1:]] == expected
+
+
 _LARGE_PROMPT: Final = "x" * 20_000
 
 

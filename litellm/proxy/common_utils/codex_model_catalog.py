@@ -89,6 +89,7 @@ _BODY_PREFIX: Final = '{"models":['
 _BODY_SUFFIX: Final = "]}"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_OBJECTS: Final = TypeAdapter(tuple[dict[str, object], ...])
+_JSON_STRING: Final = TypeAdapter(str)
 _NO_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 
 
@@ -675,12 +676,14 @@ _Limited = TypeVar("_Limited", bound=_HasPacked)
 @dataclass(frozen=True, slots=True)
 class _DescriptionFit(Generic[_Built]):
     """How to rebuild a catalog from rows with fewer configured descriptions, whether a build fits, how many bytes a
-    build is over by, the row positions whose descriptions a round may leave out, and the build without any."""
+    build is over by, the row positions whose descriptions a round may leave out, the bytes a description takes in
+    the build's JSON, and the build without any."""
 
     build: Callable[[Sequence[CodexCatalogRow]], _Built]
     fits: Callable[[_Built], bool]
     excess: Callable[[_Built], int]
     candidates: frozenset[int]
+    description_bytes: Callable[[str], int]
     bare: Callable[[], _Built]
 
 
@@ -692,14 +695,22 @@ def _without_descriptions(rows: Sequence[CodexCatalogRow]) -> tuple[CodexCatalog
     return tuple(replace(row, description=None) for row in rows)
 
 
+def _utf8_json_bytes(text: str) -> int:
+    return len(_JSON_STRING.dump_json(text))
+
+
+def _ascii_json_bytes(text: str) -> int:
+    return len(_compact_json(text).encode())
+
+
 def _without_longest_descriptions(
-    rows: Sequence[CodexCatalogRow], excess: int, candidates: frozenset[int]
+    rows: Sequence[CodexCatalogRow], excess: int, candidates: frozenset[int], description_bytes: Callable[[str], int]
 ) -> tuple[CodexCatalogRow, ...] | None:
-    """`rows` minus the fewest longest configured descriptions of the rows at `candidates` whose JSON adds up to
-    `excess` bytes, or None when all of them together fall short."""
+    """`rows` minus the fewest longest configured descriptions of the rows at `candidates` whose JSON, measured by
+    `description_bytes`, adds up to `excess` bytes, or None when all of them together fall short."""
     sizes: Final = sorted(
         (
-            (len(_compact_json(row.description).encode()), index)
+            (description_bytes(row.description), index)
             for index, row in enumerate(rows)
             if row.description and index in candidates
         ),
@@ -727,7 +738,9 @@ def _descriptions_shortened_to_fit(
     if fit.fits(built):
         return rows, built
     longest: Final = (
-        None if rounds_left == 0 else _without_longest_descriptions(rows, fit.excess(built), fit.candidates)
+        None
+        if rounds_left == 0
+        else _without_longest_descriptions(rows, fit.excess(built), fit.candidates, fit.description_bytes)
     )
     if longest is None:
         return None
@@ -741,12 +754,14 @@ def _fitted_to_discovery_limit(
     built: _Built,
     build: Callable[[Sequence[CodexCatalogRow]], _Built],
     json_of: Callable[[_Built], str],
+    description_bytes: Callable[[str], int],
 ) -> _Built:
     fit: Final = _DescriptionFit(
         build=build,
         fits=lambda candidate: not _over_discovery_limit(json_of(candidate)),
         excess=lambda candidate: len(json_of(candidate).encode()) - CODEX_CATALOG_BYTE_LIMIT,
         candidates=frozenset(range(len(rows))),
+        description_bytes=description_bytes,
         bare=lambda: build(_without_descriptions(rows)),
     )
     fitted: Final = _descriptions_shortened_to_fit(rows, built, fit, _SHORTENING_ROUNDS)
@@ -765,6 +780,7 @@ def _fitted_to_byte_limit(
     build: Callable[[Sequence[CodexCatalogRow]], _Limited],
     budget: int,
     byte_limit: int,
+    description_bytes: Callable[[str], int],
 ) -> _Limited:
     """`built` when it lists every model `plain`, the build without any configured description, lists, else the
     build that leaves out the longest descriptions of those models until it lists them all again, within a few
@@ -775,6 +791,7 @@ def _fitted_to_byte_limit(
         fits=lambda candidate: needed <= candidate.packed.kept,
         excess=lambda candidate: sum(candidate.packed.sizes[position] for position in needed) - budget,
         candidates=needed,
+        description_bytes=description_bytes,
         bare=lambda: plain,
     )
     fitted: Final = _descriptions_shortened_to_fit(rows, built, fit, _SHORTENING_ROUNDS)
@@ -847,13 +864,20 @@ def codex_models_response_json(
             built,
             lambda shortened: _response_body(shortened, stock, instructions, None, alias_defaults, client_version),
             lambda candidate: candidate.body.json,
+            _utf8_json_bytes,
         ).body
 
     def build(shortened: Sequence[CodexCatalogRow]) -> _PackedBody:
         return _response_body(shortened, stock, instructions, byte_limit, alias_defaults, client_version)
 
     return _fitted_to_byte_limit(
-        drivable, built, build(_without_descriptions(drivable)), build, _body_budget(byte_limit), byte_limit
+        drivable,
+        built,
+        build(_without_descriptions(drivable)),
+        build,
+        _body_budget(byte_limit),
+        byte_limit,
+        _utf8_json_bytes,
     ).body
 
 
@@ -943,7 +967,13 @@ def merged_codex_catalog(
         described
         if byte_limit is None or len(described.kept) == len(added) or not _describes_any(added)
         else _fitted_to_byte_limit(
-            added, described, build(_without_descriptions(added)), build, byte_limit - upstream_bytes, byte_limit
+            added,
+            described,
+            build(_without_descriptions(added)),
+            build,
+            byte_limit - upstream_bytes,
+            byte_limit,
+            _ascii_json_bytes,
         )
     )
     if len(chosen.kept) < len(added):
@@ -967,6 +997,7 @@ def merged_codex_catalog(
             top, upstream, _added_models(shortened, stock, instructions, first_priority, client_version, None)
         ),
         str,
+        _ascii_json_bytes,
     )
 
 
