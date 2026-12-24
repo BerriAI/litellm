@@ -254,7 +254,7 @@ GeminiResponseModalities = Literal["TEXT", "IMAGE", "AUDIO", "VIDEO"]
 
 GeminiImageAspectRatio = Literal["1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9", "21:9"]
 
-GeminiImageSize = Literal["1K", "2K", "4K"]
+GeminiImageSize = Literal["1K", "2K", "4K", "8K"]
 
 
 class GeminiImageConfig(TypedDict, total=False):
@@ -784,6 +784,12 @@ class VertexRpcStatus(TypedDict, total=False):
     message: ReadOnly[str]
 
 
+class VertexCompletionStats(TypedDict, total=False):
+    successfulCount: ReadOnly[int | str]
+    failedCount: ReadOnly[int | str]
+    incompleteCount: ReadOnly[int | str]
+
+
 class VertexBatchPredictionResponse(TypedDict, total=False):
     name: str
     displayName: str
@@ -793,8 +799,11 @@ class VertexBatchPredictionResponse(TypedDict, total=False):
     outputInfo: OutputInfo
     state: str
     createTime: str
+    startTime: ReadOnly[str]
+    endTime: ReadOnly[str]
     updateTime: str
     modelVersionId: str
+    completionStats: ReadOnly[VertexCompletionStats]
     error: ReadOnly[VertexRpcStatus]
 
 

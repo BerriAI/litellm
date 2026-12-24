@@ -939,6 +939,34 @@
     "default_model_placeholder": "bespoke/nimble"
   },
   {
+    "provider": "Bivia",
+    "provider_display_name": "Bivia (Articul8)",
+    "litellm_provider": "bivia",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.articul8.ai/bivia",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "bivia/dec-1"
+  },
+  {
     "provider": "BYTEZ",
     "provider_display_name": "Bytez",
     "litellm_provider": "bytez",
@@ -1696,6 +1724,37 @@
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "Eevo",
+    "provider_display_name": "Eevo",
+    "litellm_provider": "eevo",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "EEVO_API_BASE, else https://eevo.io/api",
+        "tooltip": "Eevo endpoint. Use eu.eevo.io to run requests in the EU region. Leave empty to use the proxy's EEVO_API_BASE, else the global region.",
+        "required": false,
+        "field_type": "select",
+        "options": [
+          "https://eevo.io/api",
+          "https://eu.eevo.io/api"
+        ],
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "eevo/eevo-1"
   },
   {
     "provider": "EU_JEV",
@@ -3064,6 +3123,34 @@
     "default_model_placeholder": "nvidia_riva/nvidia/parakeet-ctc-1_1b-asr"
   },
   {
+    "provider": "OATHBREAKER",
+    "provider_display_name": "Oathbreaker",
+    "litellm_provider": "oathbreaker",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://oathbreaker.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "oathbreaker/oathbreaker-glm-5.3-flash"
+  },
+  {
     "provider": "Ollama",
     "provider_display_name": "Ollama",
     "litellm_provider": "ollama",
@@ -3896,6 +3983,34 @@
     "default_model_placeholder": "huawei_maas/glm-5.3"
   },
   {
+    "provider": "COREWEAVE",
+    "provider_display_name": "CoreWeave",
+    "litellm_provider": "coreweave",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.inference.wandb.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "Forge API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "coreweave/zai-org/GLM-5.3-Flash"
+  },
+  {
     "provider": "LYCEUM",
     "provider_display_name": "Lyceum",
     "litellm_provider": "lyceum",
@@ -4557,7 +4672,7 @@
   },
   {
     "provider": "WANDB",
-    "provider_display_name": "Wandb",
+    "provider_display_name": "CoreWeave (wandb)",
     "litellm_provider": "wandb",
     "credential_fields": [
       {
@@ -4581,7 +4696,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "gpt-3.5-turbo"
+    "default_model_placeholder": "wandb/zai-org/GLM-5.3-Flash"
   },
   {
     "provider": "WATSONX",

@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloaded,
     install_model_cost_map,
 )
+from litellm.litellm_core_utils.reasoning_effort_utils import requests_persistent_reasoning
 from litellm.litellm_core_utils.token_counter import REPLY_PRIMER_TOKENS
 from litellm.litellm_core_utils.tokenizer import HuggingFace
 from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
@@ -2310,6 +2311,30 @@ async def test_an_opted_in_azure_grok_answers_the_xai_error_its_admin_chose_to_c
     assert route.call_count == 1
     assert isinstance(response, JSONResponse) and response.status_code == 429
     assert json.loads(bytes(response.body))["error"] == {"type": "rate_limit_error", "message": "slow down"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("xai_status", "error_type"),
+    [(400, "invalid_request_error"), (401, "authentication_error"), (429, "rate_limit_error"), (500, "api_error")],
+)
+async def test_a_bedrock_mantle_grok_answers_the_xai_error_its_admin_chose_to_count_with(
+    monkeypatch: pytest.MonkeyPatch, xai_status: int, error_type: str
+) -> None:
+    monkeypatch.setenv("XAI_API_KEY", "xai-env-key")
+    deployment: Final = {
+        "model_name": "mantle-grok",
+        "litellm_params": {"model": "bedrock_mantle/xai.grok-4.3", "api_base": "https://unused.invalid"},
+        "model_info": {"token_count_model": {"model": "grok-4.3", "litellm_provider": "xai"}},
+    }
+
+    response, route = await _count_with_xai_mocked(
+        monkeypatch, deployment, token_ids=0, xai_reply=httpx.Response(xai_status, text="xai refused")
+    )
+
+    assert route.call_count == 1
+    assert isinstance(response, JSONResponse) and response.status_code == xai_status, response
+    assert json.loads(bytes(response.body))["error"] == {"type": error_type, "message": "xai refused"}
 
 
 @pytest.mark.asyncio
@@ -10437,3 +10462,514 @@ async def test_responses_input_tokens_estimates_the_instructions_the_chat_bridge
         expected["input_tokens"],
         generated is not None,
     )
+
+
+_MANTLE_US_EAST_1_COUNT_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/anthropic/v1/messages/count_tokens"
+_AWS_TEST_CREDENTIALS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {"aws_access_key_id": "<AWS_ACCESS_KEY_ID>", "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>"}
+)
+_PARIS_WEATHER_TURN: Final[dict[str, JsonValue]] = {"role": "user", "content": "What is the weather in Paris?"}
+
+
+@pytest.fixture
+def no_ambient_aws_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "BEDROCK_MANTLE_API_KEY",
+        "BEDROCK_MANTLE_API_BASE",
+        "BEDROCK_MANTLE_REGION",
+        "AWS_REGION_NAME",
+        "AWS_REGION",
+        "AWS_PROFILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+async def _count_through_route(route: str, request_body: Mapping[str, JsonValue]) -> object:
+    from litellm.proxy.google_endpoints.endpoints import google_count_tokens
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    request: Final = _json_request({**request_body, "model": "counted"}, "python-httpx/0.28.1")
+    if route == "responses":
+        return await responses_input_tokens(
+            request=request,
+            fastapi_response=Response(),
+            general_settings=MappingProxyType({}),
+            token_counter=count_request_tokens,
+            llm_router=litellm.proxy.proxy_server.llm_router,
+            user_api_key_dict=UserAPIKeyAuth(),
+            response_id_security=None,
+            managed_files=None,
+        )
+    if route == "google":
+        return await google_count_tokens(request, "counted", Response(), UserAPIKeyAuth())
+    return await anthropic_count_tokens(request, Response(), UserAPIKeyAuth())
+
+
+async def _count_on_one_bedrock_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: Mapping[str, JsonValue],
+    request_body: Mapping[str, JsonValue],
+    peer_reply: Mapping[str, JsonValue],
+    route: str = "messages",
+    model_info: Mapping[str, JsonValue] | None = None,
+    peer_status: int = 200,
+) -> tuple[object, tuple[httpx.Request, ...]]:
+    peer: Final = _CountTokensPeer(peer_reply, peer_status)
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(peer))
+    deployment: Final = {
+        "model_name": "counted",
+        "litellm_params": dict(litellm_params),
+        **({} if model_info is None else {"model_info": dict(model_info)}),
+    }
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", Router(model_list=[deployment]))
+    with (
+        patch.object(bedrock_count_tokens_http, "get_async_httpx_client", return_value=client),
+        patch.object(bedrock_mantle_count_tokens_http, "get_async_httpx_client", return_value=client),
+    ):
+        response: Final = await _count_through_route(route, request_body)
+    return response, peer.requests
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_params", "mantle_api_key", "expected_url", "expected_authorization", "count_model"),
+    [
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "aws_region_name": "us-east-1",
+            },
+            None,
+            _MANTLE_US_EAST_1_COUNT_URL,
+            "/us-east-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/us.anthropic.claude-opus-5-5",
+                "aws_region_name": "us-east-1",
+            },
+            None,
+            _MANTLE_US_EAST_1_COUNT_URL,
+            "/us-east-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "aws_region_name": "us-west-2",
+            },
+            None,
+            "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
+                "aws_region_name": "us-west-2",
+            },
+            None,
+            "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            "anthropic.claude-haiku-4-5",
+        ),
+        (
+            {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5"},
+            None,
+            "https://bedrock-mantle.us-gov-west-1.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-gov-west-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/us-gov-west-1/anthropic.claude-opus-5-5",
+                "aws_region_name": "us-gov-west-1",
+            },
+            None,
+            "https://bedrock-mantle.us-gov-west-1.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-gov-west-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-unlisted-test-model",
+                "api_base": "https://bedrock-mantle.us-west-2.api.aws/openai/v1",
+            },
+            None,
+            "https://bedrock-mantle.us-west-2.api.aws/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            None,
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-unlisted-test-model",
+                "api_base": "https://bedrock-mantle.eu-west-1.api.aws/v1",
+            },
+            None,
+            "https://bedrock-mantle.eu-west-1.api.aws/anthropic/v1/messages/count_tokens",
+            "/eu-west-1/bedrock/aws4_request",
+            None,
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "api_base": "https://mantle.internal.example.com/v1",
+                "aws_region_name": "us-east-1",
+            },
+            None,
+            "https://mantle.internal.example.com/anthropic/v1/messages/count_tokens",
+            "/us-east-1/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                **_AWS_TEST_CREDENTIALS,
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "api_base": "https://mantle.internal.example.com/v1",
+                "aws_region_name": "us-west-2",
+            },
+            None,
+            "https://mantle.internal.example.com/anthropic/v1/messages/count_tokens",
+            "/us-west-2/bedrock/aws4_request",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {
+                "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+                "aws_region_name": "us-east-1",
+                "api_key": "<MANTLE_API_KEY>",
+            },
+            None,
+            _MANTLE_US_EAST_1_COUNT_URL,
+            "Bearer <MANTLE_API_KEY>",
+            "anthropic.claude-opus-5-5",
+        ),
+        (
+            {"model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
+            "<BEDROCK_MANTLE_API_KEY>",
+            _MANTLE_US_EAST_1_COUNT_URL,
+            "Bearer <BEDROCK_MANTLE_API_KEY>",
+            "anthropic.claude-opus-5-5",
+        ),
+    ],
+    ids=[
+        "opus-pinned-sigv4",
+        "us-opus",
+        "opus-in-its-region",
+        "haiku-in-its-region",
+        "us-gov-region-prefix",
+        "us-gov-region-name",
+        "unlisted-claude-public-host-openai-v1",
+        "unlisted-claude-public-host-v1",
+        "custom-host",
+        "custom-host-in-its-region",
+        "api-key",
+        "bedrock-mantle-api-key-env",
+    ],
+)
+async def test_messages_count_on_a_bedrock_mantle_claude_deployment_is_one_count_where_its_inference_goes(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: Mapping[str, JsonValue],
+    mantle_api_key: str | None,
+    expected_url: str,
+    expected_authorization: str,
+    count_model: str | None,
+) -> None:
+    if mantle_api_key is not None:
+        monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", mantle_api_key)
+
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch, litellm_params, {"messages": [_PARIS_WEATHER_TURN]}, {"input_tokens": 27}
+    )
+
+    assert response == (
+        {"input_tokens": 27, "litellm_count_source": "provider"}
+        if count_model is None
+        else {"input_tokens": 27, "litellm_count_source": "token_count_model", "litellm_count_model": count_model}
+    )
+    assert [str(request.url) for request in sent] == [expected_url]
+    assert expected_authorization in sent[0].headers["Authorization"]
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_status", [400, 401, 403, 404, 429, 500, 503])
+@pytest.mark.parametrize(
+    "model_info",
+    [None, {"token_count_model": {"model": "anthropic.claude-opus-5-5", "litellm_provider": "bedrock_mantle"}}],
+    ids=["no-count-model", "configured-count-model"],
+)
+async def test_a_bedrock_mantle_claude_count_mantle_cannot_answer_falls_back_to_the_local_estimate_it_answered_before(
+    monkeypatch: pytest.MonkeyPatch, failed_status: int, model_info: Mapping[str, JsonValue] | None
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"message": "Mantle could not count"},
+        model_info=model_info,
+        peer_status=failed_status,
+    )
+
+    assert [str(request.url) for request in sent] == [_MANTLE_US_EAST_1_COUNT_URL]
+    assert isinstance(response, dict)
+    assert response["litellm_count_source"] == "local_estimate"
+    assert response["input_tokens"] > 0
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("timeout_params", "expected_read_timeout"),
+    [({}, 30.0), ({"timeout": 5}, 5.0)],
+    ids=["no-deployment-timeout", "shorter-deployment-timeout"],
+)
+async def test_a_bedrock_mantle_claude_count_waits_on_mantle_no_longer_than_30_seconds_or_the_deployment_timeout(
+    monkeypatch: pytest.MonkeyPatch, timeout_params: Mapping[str, JsonValue], expected_read_timeout: float
+) -> None:
+    _, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {
+            **_AWS_TEST_CREDENTIALS,
+            "model": "bedrock_mantle/anthropic.claude-opus-5-5",
+            "aws_region_name": "us-east-1",
+            **timeout_params,
+        },
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"input_tokens": 27},
+    )
+
+    assert [request.extensions["timeout"]["read"] for request in sent] == [expected_read_timeout]
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+async def test_messages_count_on_a_bedrock_mantle_deployment_uses_its_runtime_count_model_on_bedrock_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {
+            **_AWS_TEST_CREDENTIALS,
+            "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
+            "api_base": "https://bedrock-mantle.us-east-1.api.aws/v1",
+            "aws_region_name": "us-east-1",
+        },
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"inputTokens": 27},
+        model_info={
+            "token_count_model": {"model": "anthropic.claude-haiku-4-5-20251001-v1:0", "litellm_provider": "bedrock"}
+        },
+    )
+
+    assert response == {
+        "input_tokens": 27,
+        "litellm_count_source": "token_count_model",
+        "litellm_count_model": "anthropic.claude-haiku-4-5-20251001-v1:0",
+    }
+    assert [(request.url.host, request.url.path) for request in sent] == [
+        ("bedrock-runtime.us-east-1.amazonaws.com", "/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens")
+    ]
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_fields",
+    [
+        {},
+        {"tools": [_READ_FILE_TOOL]},
+        {"thinking": {"type": "adaptive", "display": "updates"}},
+    ],
+    ids=["plain", "tools", "thinking"],
+)
+async def test_bedrock_mantle_deployment_sends_mantle_the_count_a_bedrock_deployment_sends_for_the_same_model(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, JsonValue]
+) -> None:
+    request_body: Final = {"messages": [_PARIS_WEATHER_TURN], "system": "Be concise.", **request_fields}
+
+    counts: Final = [
+        await _count_on_one_bedrock_deployment(
+            monkeypatch,
+            {**_AWS_TEST_CREDENTIALS, "model": model, "aws_region_name": "us-east-1"},
+            request_body,
+            {"input_tokens": 27},
+        )
+        for model in ("bedrock_mantle/anthropic.claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5")
+    ]
+
+    (mantle_response, mantle_sent), (bedrock_response, bedrock_sent) = counts
+    assert (
+        mantle_response
+        == bedrock_response
+        == {
+            "input_tokens": 27,
+            "litellm_count_source": "token_count_model",
+            "litellm_count_model": "anthropic.claude-opus-5-5",
+        }
+    )
+    assert [str(request.url) for request in (*mantle_sent, *bedrock_sent)] == [_MANTLE_US_EAST_1_COUNT_URL] * 2
+    mantle_body: Final = json.loads(mantle_sent[0].content)
+    assert mantle_body == json.loads(bedrock_sent[0].content)
+    assert {"messages", "system", *request_fields} <= mantle_body.keys()
+    assert [
+        (request.headers.get("anthropic-version"), request.headers.get("anthropic-beta"))
+        for request in (*mantle_sent, *bedrock_sent)
+    ] == [(mantle_sent[0].headers.get("anthropic-version"), mantle_sent[0].headers.get("anthropic-beta"))] * 2
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "request_body", "count_field"),
+    [
+        ("responses", {"input": "What is the weather in Paris?"}, "input_tokens"),
+        (
+            "google",
+            {"contents": [{"role": "user", "parts": [{"text": "What is the weather in Paris?"}]}]},
+            "totalTokens",
+        ),
+    ],
+    ids=["responses", "google"],
+)
+async def test_responses_and_google_counts_on_a_bedrock_mantle_claude_deployment_are_counted_once_on_mantle(
+    monkeypatch: pytest.MonkeyPatch, route: str, request_body: Mapping[str, JsonValue], count_field: str
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {**_AWS_TEST_CREDENTIALS, "model": "bedrock_mantle/anthropic.claude-opus-5-5", "aws_region_name": "us-east-1"},
+        request_body,
+        {"input_tokens": 27},
+        route,
+    )
+
+    assert [str(request.url) for request in sent] == [_MANTLE_US_EAST_1_COUNT_URL]
+    assert json.loads(sent[0].content)["messages"] == [_PARIS_WEATHER_TURN]
+    assert isinstance(response, dict)
+    assert (response[count_field], response["litellm_count_source"]) == (27, "token_count_model")
+
+
+@pytest.mark.usefixtures("checked_in_cost_map", "no_ambient_aws_settings")
+@pytest.mark.asyncio
+async def test_non_claude_bedrock_mantle_deployment_keeps_its_local_estimate_on_the_messages_count_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, sent = await _count_on_one_bedrock_deployment(
+        monkeypatch,
+        {**_AWS_TEST_CREDENTIALS, "model": _MANTLE_GROK_4_3, "aws_region_name": "us-east-1"},
+        {"messages": [_PARIS_WEATHER_TURN]},
+        {"input_tokens": 27},
+    )
+
+    assert sent == ()
+    assert isinstance(response, dict)
+    assert response["litellm_count_source"] == "local_estimate"
+
+
+_PERSISTENT_SETTING: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+_CHAT_ANSWER: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-6.3-astra",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_RESPONSES_ANSWER: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 0,
+    "status": "completed",
+    "model": "gpt-6.3-astra",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hi", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+
+
+def _sends_clock(body: Mapping[str, object]) -> bool:
+    tools: Final = body.get("tools")
+    return isinstance(tools, list) and any(isinstance(tool, dict) and tool.get("type") == "clock" for tool in tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_params", "caller_effort"),
+    [
+        ({}, {}),
+        ({}, {"reasoning_effort": None}),
+        ({}, {"extra_body": {"reasoning": {"effort": "low"}}}),
+        ({}, {"extra_body": {"reasoning": None}}),
+        ({"extra_body": {"reasoning": None}}, {}),
+    ],
+    ids=(
+        "deployment-effort",
+        "explicit-null-effort",
+        "client-extra-body-reasoning",
+        "client-null-extra-body-reasoning",
+        "deployment-null-extra-body-reasoning",
+    ),
+)
+async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_sends_it(
+    monkeypatch: pytest.MonkeyPatch,
+    deployment_params: Mapping[str, Mapping[str, None]],
+    caller_effort: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "astra",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "<API_KEY>",
+                    "reasoning_effort": _PERSISTENT_SETTING,
+                    **deployment_params,
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    messages: Final = [{"role": "user", "content": "hello"}]
+    with respx.mock:
+        chat: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_ANSWER)
+        )
+        responses: Final = respx.post("https://api.openai.com/v1/responses").mock(
+            return_value=httpx.Response(200, json=_RESPONSES_ANSWER)
+        )
+        await router.acompletion(model="astra", messages=messages, **caller_effort)
+        count: Final = respx.post("https://api.openai.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9})
+        )
+        await token_counter(
+            request=TokenCountRequest(model="astra", messages=messages, **caller_effort),
+            call_endpoint=True,
+            http_request=_json_request({}, "python-httpx/0.28.1"),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(),
+        )
+    inference_sent: Final = json.loads((responses if responses.called else chat).calls.last.request.content)
+    counted: Final = json.loads(count.calls.last.request.content)
+    sent_reasoning: Final = inference_sent.get("reasoning")
+
+    assert counted.get("reasoning") == (sent_reasoning if requests_persistent_reasoning(sent_reasoning) else None)
+    assert _sends_clock(counted) is _sends_clock(inference_sent)

@@ -92,14 +92,22 @@ def _decisions_output_price_failure(
     ):
         return None
     return (
-        f"{key}: mode decisions rows bill input only; output_cost_per_token must be 0 unless the vendor "
-        "prices output tokens for this model (add the source to DECISIONS_OUTPUT_PRICE_SOURCES)"
+        f"{key}: after merging into the base branch this row has mode decisions, which bills input only; "
+        "output_cost_per_token must be 0 unless the vendor prices output tokens for this model "
+        "(add the source to DECISIONS_OUTPUT_PRICE_SOURCES)"
     )
+
+
+def _merged_rows(merged: Snapshot | None) -> CostMap:
+    if merged is None:
+        return {}
+    merged_map: Final = _parse_object(merged.cost_map, COST_MAP_PATH)
+    return {} if isinstance(merged_map, str) else merged_map
 
 
 def _file_failures(
     head: Snapshot,
-    head_map: CostMap,
+    merged_rows: CostMap,
     *,
     decisions_output_price_sources: Mapping[str, str] = DECISIONS_OUTPUT_PRICE_SOURCES,
 ) -> tuple[str, ...]:
@@ -112,13 +120,8 @@ def _file_failures(
         *backup_failure,
         *(
             failure
-            for key, entry in head_map.items()
-            if (
-                failure := _decisions_output_price_failure(
-                    key, entry, decisions_output_price_sources
-                )
-            )
-            is not None
+            for key, entry in merged_rows.items()
+            if (failure := _decisions_output_price_failure(key, entry, decisions_output_price_sources)) is not None
         ),
     )
 
@@ -245,7 +248,9 @@ def guard_failures(
         return (head_map,)
     return (
         *_file_failures(
-            head, head_map, decisions_output_price_sources=decisions_output_price_sources
+            head,
+            _merged_rows(merged),
+            decisions_output_price_sources=decisions_output_price_sources,
         ),
         *_merged_pin_failures(base, merged),
         *(_bot_failures(base, head_map, changed_files) if bot else ()),

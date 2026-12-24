@@ -92,6 +92,32 @@ func parseAdditionalDropParams(raw string) ([]string, error) {
 	return names, nil
 }
 
+func customizeLiteLLMModelDiff(ctx context.Context, d *schema.ResourceDiff, m interface{}) error {
+	if err := validateAdditionalDropParams(ctx, d, m); err != nil {
+		return err
+	}
+	return skipAccessGroupsOnlyUpdate(d)
+}
+
+// State written before access_groups existed has no value for it, so under -refresh=false that alone would plan an update of every model.
+func skipAccessGroupsOnlyUpdate(d *schema.ResourceDiff) error {
+	state, config := d.GetRawState(), d.GetRawConfig()
+	if d.Id() == "" || state.IsNull() || config.IsNull() || !state.GetAttr("access_groups").IsNull() || !config.GetAttr("access_groups").IsNull() {
+		return nil
+	}
+	attrs := resourceLiteLLMModel().Schema
+	for _, key := range d.GetChangedKeysPrefix("") {
+		// The SDK drops write-only values from the plan after CustomizeDiff, so they are not a planned change.
+		if attr := attrs[key]; attr != nil && attr.WriteOnly {
+			continue
+		}
+		if !strings.HasPrefix(key, "access_groups.") {
+			return nil
+		}
+	}
+	return d.Clear("access_groups")
+}
+
 func validateAdditionalDropParams(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
 	params, _ := d.Get("additional_litellm_params").(map[string]interface{})
 	raw, set := params[additionalDropParamsKey].(string)
@@ -452,6 +478,10 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 		},
 		Additional: make(map[string]interface{}),
 	}
+	// On update, access_groups goes only through the PATCH below so an omitted attribute never resends stale state.
+	if !isUpdate && modelConfigAttrSet(d, "access_groups") {
+		modelReq.ModelInfo.AccessGroups = expandStringList(d.Get("access_groups").(*schema.Set).List())
+	}
 
 	endpoint := endpointModelNew
 	if isUpdate {
@@ -484,6 +514,12 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 		}
 	}
 
+	if isUpdate && d.HasChange("access_groups") {
+		if err := patchModelAccessGroups(client, modelID, expandStringList(d.Get("access_groups").(*schema.Set).List())); err != nil {
+			return fmt.Errorf("failed to update model access_groups: %w", err)
+		}
+	}
+
 	d.SetId(modelID)
 
 	log.Printf("[INFO] Model created with ID %s. Starting retry mechanism to read the model...", modelID)
@@ -511,6 +547,21 @@ func patchModelClearedLiteLLMParams(client *Client, modelID string, keys []strin
 func patchModelDisplayName(client *Client, modelID, displayName string) error {
 	resp, err := MakeRequest(client, "PATCH", fmt.Sprintf(endpointModelPatch, url.PathEscape(modelID)), ModelInfoPatch{
 		ModelInfo: ModelInfoPatchFields{ID: modelID, DisplayName: displayName},
+	})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = handleAPIResponse(resp, nil, client)
+	return err
+}
+
+func patchModelAccessGroups(client *Client, modelID string, groups []string) error {
+	if groups == nil {
+		groups = []string{}
+	}
+	resp, err := MakeRequest(client, "PATCH", fmt.Sprintf(endpointModelPatch, url.PathEscape(modelID)), ModelAccessGroupsPatch{
+		ModelInfo: ModelAccessGroupsPatchFields{ID: modelID, AccessGroups: groups},
 	})
 	if err != nil {
 		return err
@@ -573,6 +624,7 @@ func resourceLiteLLMModelRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("mode", GetStringValue(modelResp.ModelInfo.Mode, d.Get("mode").(string)))
 	d.Set("team_id", GetStringValue(modelResp.ModelInfo.TeamID, d.Get("team_id").(string)))
 	d.Set("display_name", modelResp.ModelInfo.DisplayName)
+	d.Set("access_groups", []string(modelResp.ModelInfo.AccessGroups))
 
 	// Preserve credential name from state since it might not be returned by API
 	d.Set("litellm_credential_name", d.Get("litellm_credential_name").(string))

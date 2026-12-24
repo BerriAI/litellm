@@ -21,7 +21,7 @@ use crate::{
         common_utils::{API_KEY_PLACEMENT, existing_betas, strip_trailing_slashes},
         messages::transformation::{
             ANTHROPIC_MESSAGES_CONFIG, drop_sampling_params_removed_by_requested_version,
-            update_headers_with_safeguards_beta,
+            update_headers_with_safeguards_beta, without_unserved_resumption,
         },
     },
     azure_ai::common_utils::{
@@ -235,6 +235,7 @@ impl MessagesDialect for AzureAiMessagesConfig {
             context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::AzureAi,
         );
+        let request = without_unserved_resumption(request, BetaProvider::AzureAi);
         let request = normalize_system_role_messages(
             request,
             context
@@ -1027,7 +1028,10 @@ mod tests {
     #[rstest]
     #[case::string(json!("plain string system"), Some(json!([{"type": "text", "text": "plain string system"}])))]
     #[case::empty_string(json!(""), None)]
-    #[case::billing_string(json!("x-anthropic-billing-header: cc_version=1"), None)]
+    #[case::billing_string(
+        json!("x-anthropic-billing-header: cc_version=1"),
+        Some(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}]))
+    )]
     fn finalize_request_sends_the_system_as_blocks_like_python(
         #[case] system: serde_json::Value,
         #[case] expected: Option<serde_json::Value>,
@@ -1135,13 +1139,13 @@ mod tests {
         json!([{"type": "text", "text": "sys block"}]),
         json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]),
     )]
-    #[case::billing_block_in_a_leading_turn_is_dropped(
+    #[case::billing_block_in_a_leading_turn_is_kept(
         json!({"messages": [
             {"role": "system", "content": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "keep"}]},
             {"role": "user", "content": "hi"}
         ]}),
         false,
-        json!([{"type": "text", "text": "keep"}]),
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "keep"}]),
         json!([{"role": "user", "content": "hi"}]),
     )]
     #[case::later_turn_is_converted_in_place_for_a_model_without_the_capability(
