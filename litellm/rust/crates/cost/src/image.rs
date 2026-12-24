@@ -71,8 +71,8 @@ pub struct ImageQuery {
     /// The request's `steps`, which picks a Bedrock Stability 1 model's row
     #[cfg_attr(feature = "serde", serde(default))]
     pub steps: Option<u64>,
-    /// Volcengine: the row holds only the prices a deployment set, and an image it does not price is left for
-    /// the query on the merged row
+    /// Volcengine and RunwayML: the row holds only the prices one source set (a deployment, a runtime
+    /// registration), and an image it does not price is left for the query on the next source's row
     #[cfg_attr(feature = "serde", serde(default))]
     pub own_prices_only: bool,
     /// fal.ai: no size keyed row and no megapixel price applies, so each image bills the row's flat price
@@ -371,6 +371,9 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                     .map(|tier| Meter::Output(OutputUnit::ImageAt(tier)))
                     .filter(|meter| quote.rate(meter).is_some())
                     .or(lists_output.then_some(OUTPUT_IMAGE));
+                if query.own_prices_only && meter.is_none() {
+                    return Billed::NextCandidate;
+                }
                 return Billed::Charges(
                     meter
                         .map(|meter| {
@@ -668,6 +671,11 @@ mod tests {
     #[case::an_image_the_row_prices(volcengine_image("2048x2048", true), Some(0.75))]
     #[case::an_image_a_deployments_own_prices_leave_out(volcengine_image("1024x1024", true), None)]
     #[case::an_image_the_merged_row_leaves_out(volcengine_image("1024x1024", false), Some(0.0))]
+    #[case::a_runwayml_call_a_sources_own_prices_leave_out(
+        ImageQuery { own_prices_only: true, ..returned("runwayml", 2, 0) },
+        None
+    )]
+    #[case::a_runwayml_call_the_last_row_leaves_out(returned("runwayml", 2, 0), Some(0.0))]
     fn volcengine_leaves_an_image_a_deployment_does_not_price_to_the_merged_row(
         #[case] query: ImageQuery,
         #[case] expected: Option<f64>,

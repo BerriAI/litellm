@@ -93,14 +93,6 @@ def test_token_billed_image_on_a_deployments_own_prices_bills_the_same_from_rust
     [
         pytest.param("fal_ai", "fal-ai/flux-pro/v1.1", {"output_cost_per_image": 0.07}, None, 2 * 0.07, id="fal_ai"),
         pytest.param(
-            "runwayml",
-            "gen4_image",
-            {"output_cost_per_image_2K": 0.03},
-            {"ratio": "1280:720"},
-            2 * 0.05,
-            id="runwayml_row_without_a_tier_price_bills_the_cost_map_tier",
-        ),
-        pytest.param(
             "tencent", "seedream-image-v5.0-flash", {"output_cost_per_image": 0.04}, None, 2 * 0.04, id="tencent"
         ),
     ],
@@ -143,6 +135,14 @@ def test_image_on_a_deployments_own_prices_bills_the_same_from_rust_and_python(
 @pytest.mark.parametrize(
     ("provider", "model", "model_info", "optional_params", "expected"),
     [
+        pytest.param(
+            "runwayml",
+            "gen4_image",
+            {"output_cost_per_image_2K": 0.03},
+            {"ratio": "1280:720"},
+            2 * 0.05,
+            id="runwayml_row_without_a_tier_price_bills_the_cost_map_tier",
+        ),
         pytest.param(
             "xai", "grok-imagine-image", {"output_cost_per_image_1K": 0.03}, {"resolution": "1k"}, 2 * 0.03, id="xai"
         ),
