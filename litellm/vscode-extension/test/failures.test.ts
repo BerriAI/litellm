@@ -1,6 +1,7 @@
 import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortError } from "openai";
 import { describe, expect, it } from "vitest";
 import {
+  fallbackWarning,
   classifyHttpFailure,
   classifyThrown,
   copilotFallbackIn,
@@ -26,14 +27,14 @@ const context: FailureContext = {
 describe("classifyHttpFailure", () => {
   it("maps each gateway error the extension has a fix for", () => {
     const cases: readonly (readonly [number, string, GatewayFailure])[] = [
-      [401, envelope("Authentication Error - Expired Key", "expired_key", 401), { kind: "signed_out", expired: true, reason: "Authentication Error - Expired Key" }],
+      [401, envelope("Authentication Error - Expired Key", "expired_key", 401), { kind: "signed_out", cause: "expired_key", reason: "Authentication Error - Expired Key" }],
       [
         401,
         envelope("Authentication Error, Invalid proxy server token passed", "auth_error", 401),
-        { kind: "signed_out", expired: false, reason: "Authentication Error, Invalid proxy server token passed" },
+        { kind: "signed_out", cause: "auth_error", reason: "Authentication Error, Invalid proxy server token passed" },
       ],
-      [401, envelope(NOT_CONNECTED, "authentication_error", 401), { kind: "copilot_not_connected", credential: "copilot-seat" }],
-      [401, envelope(REJECTED, "authentication_error", 401), { kind: "copilot_not_connected", credential: "copilot-seat" }],
+      [401, envelope(NOT_CONNECTED, "authentication_error", 401), { kind: "copilot_not_connected", credential: "copilot-seat", rejected: false }],
+      [401, envelope(REJECTED, "authentication_error", 401), { kind: "copilot_not_connected", credential: "copilot-seat", rejected: true }],
       [
         422,
         envelope("Budget has been exceeded! Current cost: 200.0, Max budget: 200.0", "budget_exceeded", 422),
@@ -51,15 +52,15 @@ describe("classifyHttpFailure", () => {
       [
         401,
         envelope("Authentication Error, user 'u-1' no longer exists.", "auth_error", 401),
-        { kind: "signed_out", expired: false, reason: "Authentication Error, user 'u-1' no longer exists." },
+        { kind: "signed_out", cause: "auth_error", reason: "Authentication Error, user 'u-1' no longer exists." },
       ],
       [
         401,
         envelope("Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.", "auth_error", 401),
-        { kind: "signed_out", expired: false, reason: "Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin." },
+        { kind: "signed_out", cause: "auth_error", reason: "Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin." },
       ],
-      [401, envelope("Invalid proxy server token passed.", "token_not_found_in_db", 401), { kind: "signed_out", expired: false, reason: "Invalid proxy server token passed." }],
-      [401, '{"detail":"Unauthorized"}', { kind: "signed_out", expired: false, reason: "Unauthorized" }],
+      [401, envelope("Invalid proxy server token passed.", "token_not_found_in_db", 401), { kind: "signed_out", cause: "token_not_found_in_db", reason: "Invalid proxy server token passed." }],
+      [401, '{"detail":"Unauthorized"}', { kind: "signed_out", cause: "detail_only", reason: "Unauthorized" }],
     ];
     cases.forEach(([status, body, expected]) => expect(classifyHttpFailure(status, body)).toEqual(expected));
   });
@@ -83,8 +84,8 @@ describe("classifyThrown", () => {
   it("maps the OpenAI SDK's errors from the chat stream", () => {
     const expired = APIError.generate(401, { error: { message: "Expired Key", type: "expired_key", param: null, code: "401" } }, undefined, new Headers());
     const midStream = new APIError(undefined, { message: NOT_CONNECTED, type: "authentication_error" }, undefined, new Headers());
-    expect(classifyThrown(expired)).toEqual({ kind: "signed_out", expired: true, reason: "Expired Key" });
-    expect(classifyThrown(midStream)).toEqual({ kind: "copilot_not_connected", credential: "copilot-seat" });
+    expect(classifyThrown(expired)).toEqual({ kind: "signed_out", cause: "expired_key", reason: "Expired Key" });
+    expect(classifyThrown(midStream)).toEqual({ kind: "copilot_not_connected", credential: "copilot-seat", rejected: false });
   });
 
   it("treats connection errors, DNS failures, and timeouts as an unreachable gateway", () => {
@@ -102,9 +103,9 @@ describe("classifyThrown", () => {
 describe("describeFailure", () => {
   it("gives each failure one plain-language message and the one button that fixes it", () => {
     const cases: readonly (readonly [GatewayFailure, string, string | undefined, string | undefined])[] = [
-      [{ kind: "signed_out", expired: true, reason: undefined }, "You were signed out of LiteLLM. Your chat is kept", "Sign in again", Commands.signIn],
+      [{ kind: "signed_out", cause: "expired_key", reason: undefined }, "You were signed out of LiteLLM. Your chat is kept", "Sign in again", Commands.signIn],
       [
-        { kind: "copilot_not_connected", credential: "copilot-seat" },
+        { kind: "copilot_not_connected", credential: "copilot-seat", rejected: false },
         "claude-sonnet-4-5 runs on a GitHub Copilot seat that is not connected",
         "Connect Copilot seat",
         Commands.connectCopilotSeat,
@@ -141,15 +142,15 @@ describe("describeFailure", () => {
 
 describe("copilotFallbackIn", () => {
   it("finds a Copilot connection error a fallback hid", () => {
-    expect(copilotFallbackIn(JSON.stringify([{ message: "rate limited", type: "rate_limit_error", code: "429" }, { message: REJECTED, type: "authentication_error", code: "401" }]))).toBe(true);
-    expect(copilotFallbackIn(JSON.stringify([{ message: NOT_CONNECTED, type: "authentication_error", code: "401" }]))).toBe(true);
+    expect(copilotFallbackIn(JSON.stringify([{ message: "rate limited", type: "rate_limit_error", code: "429" }, { message: REJECTED, type: "authentication_error", code: "401" }]))).toEqual({ credential: "copilot-seat", rejected: true });
+    expect(copilotFallbackIn(JSON.stringify([{ message: NOT_CONNECTED, type: "authentication_error", code: "401" }]))).toEqual({ credential: "copilot-seat", rejected: false });
   });
 
   it("ignores unrelated fallbacks, a missing header, and a header that is not JSON", () => {
-    expect(copilotFallbackIn(JSON.stringify([{ message: "rate limited", type: "rate_limit_error", code: "429" }]))).toBe(false);
-    expect(copilotFallbackIn(undefined)).toBe(false);
-    expect(copilotFallbackIn("not json")).toBe(false);
-    expect(copilotFallbackIn(JSON.stringify({ message: NOT_CONNECTED }))).toBe(false);
+    expect(copilotFallbackIn(JSON.stringify([{ message: "rate limited", type: "rate_limit_error", code: "429" }]))).toBeUndefined();
+    expect(copilotFallbackIn(undefined)).toBeUndefined();
+    expect(copilotFallbackIn("not json")).toBeUndefined();
+    expect(copilotFallbackIn(JSON.stringify({ message: NOT_CONNECTED }))).toBeUndefined();
   });
 });
 
@@ -195,6 +196,33 @@ describe("a 401 from a gateway older than v1.101.0", () => {
 
   it("still recognizes a Copilot connection error with no type", () => {
     const body = JSON.stringify({ error: { message: NOT_CONNECTED, type: null } });
-    expect(classifyHttpFailure(401, body)).toEqual({ kind: "copilot_not_connected", credential: "copilot-seat" });
+    expect(classifyHttpFailure(401, body)).toEqual({ kind: "copilot_not_connected", credential: "copilot-seat", rejected: false });
+  });
+});
+
+describe("a Copilot seat GitHub stopped accepting", () => {
+  it("offers to reconnect that credential instead of Connect, which would say it is already connected", () => {
+    const failure = classifyHttpFailure(401, envelope(REJECTED, "authentication_error", 401));
+    expect(failure).toEqual({ kind: "copilot_not_connected", credential: "copilot-seat", rejected: true });
+    expect(describeFailure(failure, context)).toEqual({
+      message: "claude-sonnet-4-5 runs on a GitHub Copilot seat that GitHub no longer accepts",
+      action: { label: "Reconnect Copilot seat", command: "litellm.reconnectCopilotSeat", args: ["copilot-seat"] },
+    });
+    expect(describeFailure(classifyHttpFailure(401, envelope(NOT_CONNECTED, "authentication_error", 401)), context).action).toEqual({
+      label: "Connect Copilot seat",
+      command: Commands.connectCopilotSeat,
+    });
+  });
+
+  it("reconnects from a fallback warning too when the hidden error was GitHub rejecting the seat", () => {
+    const header = JSON.stringify([{ message: REJECTED, type: "authentication_error", code: "401" }]);
+    const problem = copilotFallbackIn(header);
+    expect(problem).toEqual({ credential: "copilot-seat", rejected: true });
+    expect(fallbackWarning("copilot-gpt-5", problem).action).toEqual({
+      label: "Reconnect Copilot seat",
+      command: Commands.reconnectCopilotSeat,
+      args: ["copilot-seat"],
+    });
+    expect(fallbackWarning("copilot-gpt-5", undefined).action).toEqual({ label: "Connect Copilot seat", command: Commands.connectCopilotSeat });
   });
 });

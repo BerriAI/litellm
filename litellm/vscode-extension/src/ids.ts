@@ -6,6 +6,7 @@ export const Commands = {
   signIn: "litellm.signIn",
   signOut: "litellm.signOut",
   connectCopilotSeat: "litellm.connectCopilotSeat",
+  reconnectCopilotSeat: "litellm.reconnectCopilotSeat",
   refreshModels: "litellm.refreshModels",
   pickModel: "litellm.pickModel",
   retryGateway: "litellm.retryGateway",

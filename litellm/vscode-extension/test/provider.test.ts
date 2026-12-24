@@ -153,6 +153,7 @@ const fakeCopilot = (connections: readonly CopilotConnection[]): FakeCopilot => 
       },
       start: unused,
       poll: unused,
+      disconnect: unused,
     }),
   };
 };
@@ -185,6 +186,12 @@ interface Harness {
 }
 
 const SESSION_ROOT = "https://litellm.example.com";
+
+const BLOCKED_LISTING: ModelGroupsResult = {
+  kind: "http_error",
+  status: 401,
+  body: JSON.stringify({ error: { message: "Authentication Error, Key is blocked.", type: "auth_error", param: null, code: "401" } }),
+};
 
 const harness = (overrides: Partial<ProviderDeps> & { readonly connection?: () => ConnectionSettings } = {}): Harness => {
   const errors: FailureNotice[] = [];
@@ -730,7 +737,7 @@ describe("fallback errors on the extension's own session", () => {
 
 describe("a session the gateway no longer accepts", () => {
   it("clears a revoked virtual key on the first 401 and says why the gateway rejected it", async () => {
-    const client = fakeGateway(modelGroups, () => gatewayError(401, "auth_error", "Authentication Error, Key is blocked."));
+    const client = fakeGateway(BLOCKED_LISTING, () => gatewayError(401, "auth_error", "Authentication Error, Key is blocked."));
     const sessions = new FakeSessions("sk-revoked", "never-used", "key");
     const { provider, errors } = harness({ gateway: client, sessions });
     await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
@@ -915,9 +922,13 @@ describe("a mid-chat rejection with the real session store", () => {
       onDidChange: (change) => inputs.fire(change),
     });
     await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "sk-blocked" });
-    const client = fakeGateway(modelGroups, (config) =>
+    const listing = fakeGateway(modelGroups, (config) =>
       config.apiKey === "sk-blocked" ? gatewayError(401, "auth_error", "Authentication Error, Key is blocked.") : emptyStream(),
     );
+    const client: FakeGateway = {
+      ...listing,
+      listModelGroups: async (config, signal) => (config.apiKey === "sk-blocked" ? BLOCKED_LISTING : listing.listModelGroups(config, signal)),
+    };
     const errors: FailureNotice[] = [];
     const provider = new LiteLLMChatProvider({
       gateway: client,
@@ -1224,5 +1235,68 @@ describe("a policy that breaks after this window listed models", () => {
       connection: () => ({ blocked, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
     });
     await expect(provider.provideLanguageModelChatInformation(prepare(undefined), token())).rejects.toThrow(blocked);
+  });
+});
+
+describe("a 401 auth_error that is not about the credential", () => {
+  const ENFORCE_USER = "Authentication Error, 'user' param not passed in. 'enforce_user_param'=True";
+
+  const gatewayWithProbe = (probe: ModelGroupsResult): FakeGateway => {
+    const base = fakeGateway(probe, () => gatewayError(401, "auth_error", ENFORCE_USER));
+    return { ...base, listModelGroups: async (config) => (await base.listModelGroups(config, new AbortController().signal), probe) };
+  };
+
+  it.each(["sso", "key"] as const)("keeps the %s session and shows the gateway's message when the credential still lists models", async (mode) => {
+    const client = gatewayWithProbe(modelGroups);
+    const sessions = new FakeSessions("token", "renewed", mode);
+    const { provider, errors } = harness({ gateway: client, sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(ENFORCE_USER);
+    expect(sessions.ended).toEqual([]);
+    expect(errors).toEqual([]);
+    expect(client.listCalls).toEqual([{ baseUrl: SESSION_ROOT, apiKey: mode === "sso" ? "renewed" : "token" }]);
+  });
+
+  it.each(["sso", "key"] as const)("clears the %s session when the probe is rejected by the gateway's own auth check too", async (mode) => {
+    const probeRejected: ModelGroupsResult = {
+      kind: "http_error",
+      status: 401,
+      body: JSON.stringify({ error: { message: "Authentication Error, Key is blocked.", type: "auth_error", param: null, code: "401" } }),
+    };
+    const sessions = new FakeSessions("token", "renewed", mode);
+    const { provider, errors } = harness({ gateway: gatewayWithProbe(probeRejected), sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(mode === "key" ? /Your LiteLLM key was rejected/ : /You were signed out/);
+    expect(sessions.ended).toEqual([mode === "sso" ? "renewed" : "token"]);
+    expect(errors).toHaveLength(1);
+  });
+
+  it("keeps the session and shows the unreachable notice when the probe cannot reach the gateway", async () => {
+    const sessions = new FakeSessions("sk", undefined, "key");
+    const { provider, errors } = harness({ gateway: gatewayWithProbe({ kind: "unreachable", reason: "ECONNREFUSED" }), sessions });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(`Could not reach ${SESSION_ROOT}`);
+    expect(sessions.ended).toEqual([]);
+    expect(errors.map((notice) => notice.action?.command)).toEqual([Commands.retryGateway]);
+  });
+
+  it("still clears an expired or unknown key without a probe", async () => {
+    const client = fakeGateway(modelGroups, () => gatewayError(401, "token_not_found_in_db", "Invalid proxy server token passed."));
+    const sessions = new FakeSessions("sk", undefined, "key");
+    await expect(collect(harness({ gateway: client, sessions }).provider, model({ route: sessionRoute })).run).rejects.toThrow(/key was rejected/);
+    expect(client.listCalls).toEqual([]);
+    expect(sessions.ended).toEqual(["sk"]);
+  });
+});
+
+describe("a chat on a Copilot seat GitHub stopped accepting", () => {
+  it("offers to reconnect that credential", async () => {
+    const client = fakeGateway(modelGroups, () =>
+      gatewayError(
+        401,
+        "authentication_error",
+        "GitHub rejected the GitHub Copilot connection for credential 'copilot-seat'. Reconnect GitHub Copilot for credential 'copilot-seat' in the LiteLLM UI (LLM Credentials)",
+      ),
+    );
+    const { provider, errors } = harness({ gateway: client, sessions: new FakeSessions("sso") });
+    await expect(collect(provider, copilotModel()).run).rejects.toThrow("copilot-gpt-5 runs on a GitHub Copilot seat that GitHub no longer accepts");
+    expect(errors.map((notice) => notice.action)).toEqual([{ label: "Reconnect Copilot seat", command: Commands.reconnectCopilotSeat, args: ["copilot-seat"] }]);
   });
 });

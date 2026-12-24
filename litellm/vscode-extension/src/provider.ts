@@ -10,7 +10,7 @@ import {
   copilotFallbackIn,
   describeFailure,
   fallbackWarning,
-  namesCopilotError,
+  copilotProblemAmong,
   type FailureNotice,
   type GatewayFailure,
   type Notifier,
@@ -393,12 +393,12 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       throw await this.openingError(model, route, opened);
     }
     const { stream } = opened;
-    const headerNamesCopilot = copilotFallbackIn(stream.fallbackErrors);
-    if (headerNamesCopilot) {
-      this.deps.notifier.warning(fallbackWarning(model.id));
+    const headerProblem = copilotFallbackIn(stream.fallbackErrors);
+    if (headerProblem !== undefined) {
+      this.deps.notifier.warning(fallbackWarning(model.id, headerProblem));
     }
     const seatMissing =
-      !headerNamesCopilot && stream.attemptedFallbacks > 0 && model.providers.includes(GITHUB_COPILOT_PROVIDER)
+      headerProblem === undefined && stream.attemptedFallbacks > 0 && model.providers.includes(GITHUB_COPILOT_PROVIDER)
         ? hasUnconnectedCopilotSeat(this.deps.copilotApi(route.gatewayRoot))
         : Promise.resolve(false);
     const relayed = await relay(stream.chunks, progress);
@@ -415,8 +415,9 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       answered: relayed.kind === "done",
       cost: relayed.kind === "done" && answer.prices !== undefined ? requestCost(relayed.facts.usage, answer.prices) : undefined,
     });
-    if (!headerNamesCopilot && !signal.aborted && (namesCopilotError(relayed.facts.fallbackErrors) || (await seatMissing))) {
-      this.deps.notifier.warning(fallbackWarning(model.id));
+    const streamProblem = copilotProblemAmong(relayed.facts.fallbackErrors);
+    if (headerProblem === undefined && !signal.aborted && (streamProblem !== undefined || (await seatMissing))) {
+      this.deps.notifier.warning(fallbackWarning(model.id, streamProblem));
     }
     if (relayed.kind === "failed") {
       throw await this.thrownError(model, route, relayed.error, opened.credential);
@@ -430,7 +431,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       case "signed_out":
         return this.lastRejection?.root === route.gatewayRoot
           ? new Error(this.lastRejection.notice.message)
-          : this.surface(model, { kind: "signed_out", expired: false, reason: undefined });
+          : this.surface(model, { kind: "signed_out", cause: "no_credential", reason: undefined });
       case "renewal_unavailable":
         return this.surface(model, { kind: "renewal_unavailable", reason: opened.reason });
       case "rejected":
@@ -446,7 +447,26 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     if (failure.kind !== "signed_out") {
       return this.surface(model, failure);
     }
+    if (failure.cause === "auth_error") {
+      const probe = await this.probeCredential(route.gatewayRoot, credential.apiKey);
+      switch (probe) {
+        case "accepted":
+          return error;
+        case "unreachable":
+          return this.surface(model, { kind: "unreachable", reason: "the credential check could not reach the gateway" });
+        case "rejected":
+          break;
+      }
+    }
     return new Error((await this.rejectSession(route.gatewayRoot, credential, failure.reason)).message);
+  }
+
+  private async probeCredential(root: string, apiKey: string): Promise<"accepted" | "rejected" | "unreachable"> {
+    const result = await this.deps.gateway.listModelGroups({ baseUrl: root, apiKey }, new AbortController().signal);
+    if (result.kind === "unreachable") {
+      return "unreachable";
+    }
+    return isSessionRejection(result) ? "rejected" : "accepted";
   }
 
   private async rejectSession(root: string, credential: UsedCredential, reason: string | undefined): Promise<FailureNotice> {

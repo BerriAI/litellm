@@ -71,12 +71,13 @@ The chat keeps your conversation and shows what happened in plain words, and a n
 | SSO sign-in ended or was revoked | You were signed out of LiteLLM. Your chat is kept | Sign in again |
 | Virtual key blocked or revoked | Your LiteLLM key was rejected, with the gateway's reason | Sign in again |
 | Copilot seat not connected | The model runs on a GitHub Copilot seat that is not connected | Connect Copilot seat |
+| GitHub stopped accepting the seat | The model runs on a GitHub Copilot seat that GitHub no longer accepts | Reconnect Copilot seat |
 | Budget reached | You have used $X of $Y. Resets on the reset date | View my usage |
 | Model not allowed | Your team or key cannot use the model on this gateway | Pick a model |
 | Gateway unreachable | Could not reach the gateway. Check your VPN. The request was not sent anywhere else | Try again |
 | Sign-in renewal unavailable | Could not renew your LiteLLM sign-in right now. You are still signed in | Try again |
 
-When the gateway rejects the extension's own sign-in, the extension forgets it and the status bar goes back to `LiteLLM: Sign in`. A provider group added by hand keeps showing the gateway's raw message, since its key lives in the Language Models editor. Pick a model lists the models again before it opens the picker. Try again first checks that the gateway answers at `/health/liveliness`, and only then lists the models again, so the LiteLLM models stay put while the gateway is still down. Anything else shows the gateway's own error message
+When the gateway rejects the extension's own sign-in, the extension forgets it and the status bar goes back to `LiteLLM: Sign in`. The gateway also answers some failures that are not about your credential with the same `auth_error`, such as a chat without `user` on a gateway with `enforce_user_param`, or a blocked team. So before it forgets a sign-in on an `auth_error`, the extension checks that the same credential is rejected for the model list too, and otherwise keeps you signed in and shows the gateway's message. Reconnect Copilot seat drops the connection GitHub stopped accepting and starts GitHub's device sign-in again for that credential. A provider group added by hand keeps showing the gateway's raw message, since its key lives in the Language Models editor. Pick a model lists the models again before it opens the picker. Try again first checks that the gateway answers at `/health/liveliness`, and only then lists the models again, so the LiteLLM models stay put while the gateway is still down. Anything else shows the gateway's own error message
 
 When the gateway answers from a fallback model because your Copilot seat is not connected, you get the answer plus a warning with a Connect Copilot seat button, so a fallback never hides a seat problem. When you signed in with SSO, the extension asks the gateway for the errors a fallback hid, and the gateway sends the exact reason when an admin turns it on
 

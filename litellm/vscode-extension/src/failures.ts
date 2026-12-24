@@ -12,9 +12,16 @@ export interface ErrorEnvelope {
 
 export type AccessScope = "team" | "key" | "user" | "org" | "project" | "other";
 
+export type SignOutCause = "expired_key" | "auth_error" | "token_not_found_in_db" | "detail_only" | "no_credential";
+
+export interface CopilotProblem {
+  readonly credential: string;
+  readonly rejected: boolean;
+}
+
 export type GatewayFailure =
-  | { readonly kind: "signed_out"; readonly expired: boolean; readonly reason: string | undefined }
-  | { readonly kind: "copilot_not_connected"; readonly credential: string }
+  | { readonly kind: "signed_out"; readonly cause: SignOutCause; readonly reason: string | undefined }
+  | { readonly kind: "copilot_not_connected"; readonly credential: string; readonly rejected: boolean }
   | { readonly kind: "budget_exceeded"; readonly spend: number | undefined; readonly maxBudget: number | undefined }
   | { readonly kind: "model_not_allowed"; readonly scope: AccessScope }
   | { readonly kind: "unreachable"; readonly reason: string }
@@ -44,12 +51,13 @@ export interface FailureContext {
   readonly budgetResetsAt: string | undefined;
 }
 
-const COPILOT_MESSAGES: readonly RegExp[] = [
-  /has not connected GitHub Copilot for '([^']*)'/,
-  /GitHub rejected the GitHub Copilot connection for credential '([^']*)'/,
-];
+const NOT_CONNECTED = /has not connected GitHub Copilot for '([^']*)'/;
+const REJECTED_BY_GITHUB = /GitHub rejected the GitHub Copilot connection for credential '([^']*)'/;
 
-const GATEWAY_AUTH_TYPES: ReadonlySet<string> = new Set(["expired_key", "auth_error", "token_not_found_in_db"]);
+const GATEWAY_AUTH_TYPES: ReadonlyMap<string, SignOutCause> = new Map([
+  ["auth_error", "auth_error"],
+  ["token_not_found_in_db", "token_not_found_in_db"],
+]);
 
 const BUDGET_NUMBERS = /Current cost:\s*([-+0-9.eE]+),\s*Max budget:\s*([-+0-9.eE]+)/;
 
@@ -61,8 +69,14 @@ const ACCESS_SCOPES: ReadonlyMap<string, AccessScope> = new Map([
   ["project_model_access_denied", "project"],
 ]);
 
-export const copilotCredentialIn = (message: string): string | undefined =>
-  COPILOT_MESSAGES.map((pattern) => pattern.exec(message)?.[1]).find((credential) => credential !== undefined);
+export const copilotProblemIn = (message: string): CopilotProblem | undefined => {
+  const rejected = REJECTED_BY_GITHUB.exec(message)?.[1];
+  if (rejected !== undefined) {
+    return { credential: rejected, rejected: true };
+  }
+  const notConnected = NOT_CONNECTED.exec(message)?.[1];
+  return notConnected === undefined ? undefined : { credential: notConnected, rejected: false };
+};
 
 const finiteNumber = (text: string | undefined): number | undefined => {
   const value = text === undefined ? Number.NaN : Number(text);
@@ -76,9 +90,9 @@ const budgetNumbers = (message: string): { readonly spend: number | undefined; r
 
 export const classifyFailure = (status: number | undefined, envelope: ErrorEnvelope, summary: string): GatewayFailure => {
   const message = envelope.message ?? summary;
-  const credential = copilotCredentialIn(message);
-  if (credential !== undefined) {
-    return { kind: "copilot_not_connected", credential };
+  const copilot = copilotProblemIn(message);
+  if (copilot !== undefined) {
+    return { kind: "copilot_not_connected", ...copilot };
   }
   const type = envelope.type;
   if (type === "budget_exceeded") {
@@ -88,10 +102,14 @@ export const classifyFailure = (status: number | undefined, envelope: ErrorEnvel
     return { kind: "model_not_allowed", scope: ACCESS_SCOPES.get(type) ?? "other" };
   }
   if (type === "expired_key") {
-    return { kind: "signed_out", expired: true, reason: message };
+    return { kind: "signed_out", cause: "expired_key", reason: message };
   }
-  if (status === 401 && (envelope.detailOnly || (type !== undefined && GATEWAY_AUTH_TYPES.has(type)))) {
-    return { kind: "signed_out", expired: false, reason: message };
+  const gatewayCause = type === undefined ? undefined : GATEWAY_AUTH_TYPES.get(type);
+  if (status === 401 && gatewayCause !== undefined) {
+    return { kind: "signed_out", cause: gatewayCause, reason: message };
+  }
+  if (status === 401 && envelope.detailOnly) {
+    return { kind: "signed_out", cause: "detail_only", reason: message };
   }
   return { kind: "other", message: summary };
 };
@@ -144,7 +162,7 @@ export const classifyThrown = (error: unknown): GatewayFailure | undefined => {
 };
 
 export const isExpiredSession = (failure: GatewayFailure | undefined): boolean =>
-  failure?.kind === "signed_out" && failure.expired;
+  failure?.kind === "signed_out" && failure.cause === "expired_key";
 
 export const formatResetDate = (iso: string): string | undefined => {
   const date = new Date(iso);
@@ -197,15 +215,28 @@ export const renewalUnavailableNotice = (gateway: string): FailureNotice => ({
   action: { label: "Try again", command: Commands.retryGateway, args: [gateway] },
 });
 
+const CONNECT_ACTION: FixAction = { label: "Connect Copilot seat", command: Commands.connectCopilotSeat };
+
+const reconnectAction = (credential: string): FixAction => ({
+  label: "Reconnect Copilot seat",
+  command: Commands.reconnectCopilotSeat,
+  args: [credential],
+});
+
 export const describeFailure = (failure: GatewayFailure, context: FailureContext): FailureNotice => {
   switch (failure.kind) {
     case "signed_out":
       return SIGNED_OUT_NOTICE;
     case "copilot_not_connected":
-      return {
-        message: `${context.model} runs on a GitHub Copilot seat that is not connected`,
-        action: { label: "Connect Copilot seat", command: Commands.connectCopilotSeat },
-      };
+      return failure.rejected
+        ? {
+            message: `${context.model} runs on a GitHub Copilot seat that GitHub no longer accepts`,
+            action: reconnectAction(failure.credential),
+          }
+        : {
+            message: `${context.model} runs on a GitHub Copilot seat that is not connected`,
+            action: CONNECT_ACTION,
+          };
     case "budget_exceeded":
       return {
         message: budgetMessage(failure, context.budgetResetsAt),
@@ -232,11 +263,19 @@ const fallbackMessages = (header: string): readonly string[] => {
     : [];
 };
 
-export const namesCopilotError = (messages: readonly string[]): boolean => messages.some((message) => copilotCredentialIn(message) !== undefined);
+export const copilotProblemAmong = (messages: readonly string[]): CopilotProblem | undefined =>
+  messages.map(copilotProblemIn).find((problem) => problem !== undefined);
 
-export const copilotFallbackIn = (header: string | undefined): boolean => header !== undefined && namesCopilotError(fallbackMessages(header));
+export const copilotFallbackIn = (header: string | undefined): CopilotProblem | undefined =>
+  header === undefined ? undefined : copilotProblemAmong(fallbackMessages(header));
 
-export const fallbackWarning = (model: string): FailureNotice => ({
-  message: `This answer came from a fallback model, not ${model}, because your GitHub Copilot seat is not connected`,
-  action: { label: "Connect Copilot seat", command: Commands.connectCopilotSeat },
-});
+export const fallbackWarning = (model: string, problem: CopilotProblem | undefined): FailureNotice =>
+  problem?.rejected === true
+    ? {
+        message: `This answer came from a fallback model, not ${model}, because GitHub no longer accepts your GitHub Copilot seat`,
+        action: reconnectAction(problem.credential),
+      }
+    : {
+        message: `This answer came from a fallback model, not ${model}, because your GitHub Copilot seat is not connected`,
+        action: CONNECT_ACTION,
+      };

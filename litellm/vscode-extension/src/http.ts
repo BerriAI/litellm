@@ -11,7 +11,7 @@ export type HttpResult =
   | { readonly kind: "unreachable"; readonly reason: string };
 
 export type HttpRequest =
-  | { readonly method: "GET"; readonly url: string; readonly bearer?: string; readonly signal?: AbortSignal }
+  | { readonly method: "GET" | "DELETE"; readonly url: string; readonly bearer?: string; readonly signal?: AbortSignal }
   | {
       readonly method: "POST";
       readonly url: string;
@@ -57,7 +57,7 @@ const headersFor = (request: HttpRequest): Record<string, string> => ({
 });
 
 const bodyFor = (request: HttpRequest): string | URLSearchParams | undefined => {
-  if (request.method === "GET") {
+  if (request.method !== "POST") {
     return undefined;
   }
   return "form" in request.body ? new URLSearchParams(request.body.form) : JSON.stringify(request.body.json);
@@ -76,7 +76,7 @@ const receive = async (fetchImpl: typeof fetch, request: HttpRequest, signal: Ab
     method: request.method,
     headers: headersFor(request),
     body: bodyFor(request),
-    redirect: request.method === "POST" ? "manual" : "follow",
+    redirect: request.method === "GET" ? "follow" : "manual",
     signal,
   });
   if (response.status >= 300 && response.status < 400) {

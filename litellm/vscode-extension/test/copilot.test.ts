@@ -7,6 +7,7 @@ import {
   createCopilotApi,
   hasUnconnectedCopilotSeat,
   pollUntilSettled,
+  reconnectCopilotSeat,
   seatReady,
   type CopilotApi,
   type CopilotConnection,
@@ -57,6 +58,10 @@ const scriptedApi = (
     poll: async (credentialName, flowHandle) => {
       polled.push(`${credentialName}:${flowHandle}`);
       return polls[polled.length - 1] ?? poll("pending");
+    },
+    disconnect: async (credentialName) => {
+      started.push(`disconnect:${credentialName}`);
+      return ok(undefined);
     },
   };
 };
@@ -267,5 +272,64 @@ describe("createCopilotApi", () => {
     const result = await createCopilotApi(fetchImpl, signedIn("old", "new"), root).listConnections();
     expect(calls.map((call) => call.authorization)).toEqual(["Bearer old", "Bearer new"]);
     expect(result).toEqual({ kind: "failed", failure: { kind: "other", message: "Not Found" }, status: 404 });
+  });
+});
+
+describe("reconnectCopilotSeat", () => {
+  it("drops the connection GitHub stopped accepting and runs the device flow for that credential", async () => {
+    const api = scriptedApi([poll("connected", { githubLogin: "priya" })], [connection("copilot-seat", true, "github_copilot", "priya")]);
+    const prompted: string[] = [];
+    const result = await reconnectCopilotSeat(api, "copilot-seat", async (started) => void prompted.push(started.userCode), fakeClock(), signal());
+    expect(api.started).toEqual(["disconnect:copilot-seat", "copilot-seat"]);
+    expect(prompted).toEqual(["8F2K-QX7P"]);
+    expect(result).toEqual({ kind: "finished", credentialName: "copilot-seat", outcome: { kind: "connected", githubLogin: "priya" } });
+  });
+
+  it("starts no device flow when the old connection cannot be dropped", async () => {
+    const api: CopilotApi = {
+      ...scriptedApi([]),
+      disconnect: async () => ({ kind: "failed", failure: { kind: "unreachable", reason: "ECONNREFUSED" }, status: undefined }),
+    };
+    const started: string[] = [];
+    const tracked: CopilotApi = {
+      ...api,
+      start: async (name) => {
+        started.push(name);
+        return api.start(name);
+      },
+    };
+    expect(await reconnectCopilotSeat(tracked, "copilot-seat", async () => undefined, fakeClock(), signal())).toEqual({
+      kind: "failed",
+      failure: { kind: "unreachable", reason: "ECONNREFUSED" },
+    });
+    expect(started).toEqual([]);
+  });
+
+  it("shares the one-flow-at-a-time guard with Connect", async () => {
+    const release = { resolve: (): void => undefined };
+    const approved = new Promise<void>((resolve) => {
+      release.resolve = resolve;
+    });
+    const api = scriptedApi([poll("connected")], [connection("copilot-seat", false)]);
+    const waitingClock: PollClock = { now: () => 0, sleep: () => approved };
+    const guard = new OneAtATime();
+    const connecting = guard.run(() => connectCopilotSeats(api, async () => undefined, waitingClock, signal()));
+    expect(await guard.run(() => reconnectCopilotSeat(api, "copilot-seat", async () => undefined, waitingClock, signal()))).toEqual({ kind: "busy" });
+    release.resolve();
+    await connecting;
+    expect(api.started).toEqual(["copilot-seat"]);
+  });
+});
+
+describe("createCopilotApi.disconnect", () => {
+  it("deletes the caller's connection for that credential", async () => {
+    const { fetch: fetchImpl, calls } = recordingFetch(() => json(200, { status: "disconnected" }));
+    expect(await createCopilotApi(fetchImpl, signedIn("sso-token"), "https://litellm.example.com").disconnect("team/copilot")).toEqual({
+      kind: "ok",
+      value: undefined,
+    });
+    expect(calls).toEqual([
+      { url: "https://litellm.example.com/credentials/team%2Fcopilot/user_connection", method: "DELETE", authorization: "Bearer sso-token", body: undefined },
+    ]);
   });
 });

@@ -5,6 +5,8 @@ import {
   connectCopilotSeats,
   copilotConnections,
   createCopilotApi,
+  reconnectCopilotSeat,
+  type CopilotApi,
   type ConnectOutcome,
   type OneAtATime,
   type SeatPrompt,
@@ -226,7 +228,9 @@ const reportSeat = async (deps: CommandDeps, result: SeatResult, root: string): 
   }
 };
 
-export const connectCopilotSeat = async (deps: CommandDeps): Promise<void> => {
+type SeatFlow = (api: CopilotApi, prompt: SeatPrompt, signal: AbortSignal) => Promise<SeatResult>;
+
+const runSeatFlow = async (deps: CommandDeps, title: string, flow: SeatFlow): Promise<void> => {
   if (await policyBlocked(deps)) {
     return;
   }
@@ -240,13 +244,13 @@ export const connectCopilotSeat = async (deps: CommandDeps): Promise<void> => {
   }
   const api = createCopilotApi(deps.fetch, deps.sessions, root);
   const guarded = await deps.seatFlow.run(() =>
-    withCancellableProgress("Connecting your GitHub Copilot seat", (progress, signal) => {
-      const prompt: SeatPrompt = async (flow) => {
-        await vscode.env.clipboard.writeText(flow.userCode);
-        progress.report({ message: `Enter code ${flow.userCode} on GitHub. It is on your clipboard` });
-        await openExternal(flow.verificationUri);
+    withCancellableProgress(title, (progress, signal) => {
+      const prompt: SeatPrompt = async (started) => {
+        await vscode.env.clipboard.writeText(started.userCode);
+        progress.report({ message: `Enter code ${started.userCode} on GitHub. It is on your clipboard` });
+        await openExternal(started.verificationUri);
       };
-      return connectCopilotSeats(api, prompt, SYSTEM_CLOCK, signal);
+      return flow(api, prompt, signal);
     }),
   );
   if (guarded.kind === "busy") {
@@ -256,6 +260,14 @@ export const connectCopilotSeat = async (deps: CommandDeps): Promise<void> => {
   await deps.status.refresh({ budget: "reuse", seat: "now" });
   await reportSeat(deps, guarded.value, root);
 };
+
+export const connectCopilotSeat = (deps: CommandDeps): Promise<void> =>
+  runSeatFlow(deps, "Connecting your GitHub Copilot seat", (api, prompt, signal) => connectCopilotSeats(api, prompt, SYSTEM_CLOCK, signal));
+
+export const reconnectCopilotSeatCommand = (deps: CommandDeps, credentialName: string): Promise<void> =>
+  runSeatFlow(deps, "Reconnecting your GitHub Copilot seat", (api, prompt, signal) =>
+    reconnectCopilotSeat(api, credentialName, prompt, SYSTEM_CLOCK, signal),
+  );
 
 export const showBudget = async (deps: CommandDeps): Promise<void> => {
   if (await policyBlocked(deps)) {
@@ -305,6 +317,9 @@ export const registerCommands = (deps: CommandDeps): readonly vscode.Disposable[
   vscode.commands.registerCommand(Commands.signIn, () => signIn(deps)),
   vscode.commands.registerCommand(Commands.signOut, () => signOut(deps)),
   vscode.commands.registerCommand(Commands.connectCopilotSeat, () => connectCopilotSeat(deps)),
+  vscode.commands.registerCommand(Commands.reconnectCopilotSeat, (credentialName: unknown) =>
+    typeof credentialName === "string" ? reconnectCopilotSeatCommand(deps, credentialName) : connectCopilotSeat(deps),
+  ),
   vscode.commands.registerCommand(Commands.refreshModels, async () => {
     await deps.settings.reloadPolicy();
     deps.provider.refresh();

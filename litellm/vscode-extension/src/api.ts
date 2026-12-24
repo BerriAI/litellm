@@ -6,7 +6,7 @@ export type ApiResult<T> =
   | { readonly kind: "ok"; readonly value: T }
   | { readonly kind: "failed"; readonly failure: GatewayFailure; readonly status: number | undefined };
 
-export const SIGNED_OUT_FAILURE: ApiResult<never> = { kind: "failed", failure: { kind: "signed_out", expired: false, reason: undefined }, status: undefined };
+export const SIGNED_OUT_FAILURE: ApiResult<never> = { kind: "failed", failure: { kind: "signed_out", cause: "no_credential", reason: undefined }, status: undefined };
 
 const isExpiredKeyResponse = (result: HttpResult): boolean => result.kind === "http_error" && isExpiredKeyBody(result.status, result.body);
 

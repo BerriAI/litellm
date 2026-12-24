@@ -35,6 +35,7 @@ export interface CopilotApi {
   listConnections(): Promise<ApiResult<readonly CopilotConnection[]>>;
   start(credentialName: string): Promise<ApiResult<StartedFlow>>;
   poll(credentialName: string, flowHandle: string): Promise<ApiResult<PollResponse>>;
+  disconnect(credentialName: string): Promise<ApiResult<undefined>>;
 }
 
 export interface PollClock {
@@ -120,6 +121,8 @@ export const seatReady = (connections: readonly CopilotConnection[]): boolean =>
 const connectionPath = (root: string, credentialName: string, action: "start" | "poll"): string =>
   `${root}/credentials/${encodeURIComponent(credentialName)}/user_connection/${action}`;
 
+const DISCONNECTED: undefined = undefined;
+
 export const createCopilotApi = (fetchImpl: typeof fetch, sessions: SessionAccess, root: string): CopilotApi => ({
   async listConnections() {
     const result = await gatewayCall(fetchImpl, sessions, root, (apiKey) => ({
@@ -146,6 +149,14 @@ export const createCopilotApi = (fetchImpl: typeof fetch, sessions: SessionAcces
       body: { json: { flow_handle: flowHandle } },
     }));
     return mapApi(result, parsePollResponse, "user_connection/poll");
+  },
+  async disconnect(credentialName) {
+    const result = await gatewayCall(fetchImpl, sessions, root, (apiKey) => ({
+      method: "DELETE",
+      url: `${root}/credentials/${encodeURIComponent(credentialName)}/user_connection`,
+      bearer: apiKey,
+    }));
+    return result.kind === "failed" ? result : { kind: "ok", value: DISCONNECTED };
   },
 });
 
@@ -215,6 +226,21 @@ const connectEach = async (
   return outcome.kind === "connected" && next !== undefined
     ? connectEach(api, [next, ...remaining], prompt, clock, signal)
     : { kind: "finished", credentialName: first.credentialName, outcome };
+};
+
+export const reconnectCopilotSeat = async (
+  api: CopilotApi,
+  credentialName: string,
+  prompt: SeatPrompt,
+  clock: PollClock,
+  signal: AbortSignal,
+): Promise<SeatResult> => {
+  const disconnected = await api.disconnect(credentialName);
+  if (disconnected.kind === "failed") {
+    return { kind: "failed", failure: disconnected.failure };
+  }
+  const outcome = await connectOne(api, { credentialName, provider: GITHUB_COPILOT_PROVIDER, connected: false, githubLogin: undefined }, prompt, clock, signal);
+  return { kind: "finished", credentialName, outcome };
 };
 
 export const connectCopilotSeats = async (api: CopilotApi, prompt: SeatPrompt, clock: PollClock, signal: AbortSignal): Promise<SeatResult> => {
