@@ -1008,8 +1008,10 @@ async def test_an_inference_component_scaled_to_zero_is_retried_until_it_has_cap
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.usefixtures("fake_provider_credentials")
 @pytest.mark.parametrize("sync_mode", [True, False])
-async def test_a_key_in_the_models_message_is_masked_without_losing_the_containers_status(
-    respx_mock: respx.MockRouter, sync_mode: bool
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat"])
+async def test_a_key_in_the_models_message_is_masked_without_losing_the_containers_status_or_text(
+    respx_mock: respx.MockRouter, sync_mode: bool, stream: bool, provider: str
 ) -> None:
     respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
         return_value=_sagemaker_error_response(
@@ -1018,16 +1020,17 @@ async def test_a_key_in_the_models_message_is_masked_without_losing_the_containe
             {
                 "Message": "Received client error (422) from primary",
                 "OriginalStatusCode": 422,
-                "OriginalMessage": '{"error":"could not fetch https://files.example/doc?key=sk-secret-123"}',
+                "OriginalMessage": '{"error":"could not fetch https://files.example/doc?key=sk-secret-123 in us-east-1"}',
             },
         )
     )
 
     with pytest.raises(litellm.BadRequestError) as exc_info:
-        await _complete_sagemaker(sync_mode)
+        await _complete_sagemaker(sync_mode, model=f"{provider}/my-endpoint", stream=stream)
 
     assert exc_info.value.status_code == 422
     assert "could not fetch https://files.example/doc?key=" in exc_info.value.message
+    assert " in us-east-1" in exc_info.value.message
     assert "sk-secret-123" not in exc_info.value.message
 
 

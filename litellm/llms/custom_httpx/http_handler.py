@@ -773,8 +773,12 @@ def _masked_key_parameter(found: re.Match[str]) -> str:
     return f"key={found.group('open') or ''}{_REDACTED_API_KEY}"
 
 
+def mask_key_values(text: str) -> str:
+    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, text)
+
+
 def decode_streamed_error_body(body: bytes) -> str:
-    return _KEY_PARAMETER_VALUE.sub(_masked_key_parameter, body.decode("utf-8", errors="replace"))
+    return mask_key_values(body.decode("utf-8", errors="replace"))
 
 
 def _safe_get_response_text(response: httpx.Response) -> str:

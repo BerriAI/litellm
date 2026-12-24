@@ -15,7 +15,7 @@ from litellm import verbose_logger
 from litellm.constants import AWS_ERROR_TYPE_HEADER
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, mask_sensitive_info
+from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError, mask_key_values
 from litellm.types.utils import GenericStreamingChunk as GChunk
 from litellm.types.utils import LlmProviders, StreamingChatCompletionChunk
 
@@ -272,10 +272,10 @@ def _caller_status(
             return 429
         case _, "NO_SUCH_ENDPOINT":
             return 404
-        case _ if message is not None and _INFERENCE_COMPONENT_WITHOUT_CAPACITY in message:
-            return 503
         case "ModelError", _:
             return _container_status(original_status_code)
+        case _ if message is not None and _INFERENCE_COMPONENT_WITHOUT_CAPACITY in message:
+            return 503
         case _ if _is_http_error(status_code):
             return status_code
         case _:
@@ -299,16 +299,15 @@ def http_error_details(status_code: int, headers: httpx.Headers, body: str) -> t
     caller_status: Final = _caller_status(
         status_code, _error_type(headers), parsed.error_code, parsed.original_status_code, parsed.message
     )
-    return caller_status, parsed.original_message or parsed.message or body
+    return caller_status, mask_key_values(parsed.original_message or parsed.message or body)
 
 
 def client_error_details(error: Exception) -> tuple[int, str]:
     match error:
         case MaskedHTTPStatusError(text=str() as masked_body) if masked_body:
-            status_code, message = http_error_details(
+            return http_error_details(
                 error.response.status_code, error.response.headers, error.response.text or masked_body
             )
-            return status_code, mask_sensitive_info(message)
         case httpx.HTTPStatusError():
             return _caller_status(
                 error.response.status_code, _error_type(error.response.headers), None, None, None
@@ -329,7 +328,7 @@ def _boto_client_error_details(error: Exception) -> tuple[int, str]:
         response.original_status_code,
         response.error.message,
     )
-    return status_code, response.original_message or response.error.message or str(error)
+    return status_code, mask_key_values(response.original_message or response.error.message or str(error))
 
 
 class _EventStreamMessage(Protocol):

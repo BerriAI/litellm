@@ -906,6 +906,37 @@ def test_throttles_answer_429_and_model_errors_answer_the_containers_status(erro
     assert client_error_details(error)[0] == expected_status
 
 
+def test_a_containers_error_quoting_the_no_capacity_text_keeps_the_containers_status():
+    error: Final = _sagemaker_http_error(
+        424,
+        "ModelError",
+        {
+            "Message": 'Received client error (422) from primary with message "the prompt quoted: Inference Component '
+            'has no capacity to process this request".',
+            "OriginalStatusCode": 422,
+            "OriginalMessage": "the prompt quoted: Inference Component has no capacity to process this request",
+        },
+    )
+    assert client_error_details(_masked(error))[0] == 422
+
+
+def test_an_embedding_error_masks_a_key_value_and_keeps_the_rest_of_the_message():
+    error: Final = ClientError(
+        {
+            "Error": {"Code": "ModelError", "Message": "Received client error (400) from primary"},
+            "ResponseMetadata": {"HTTPStatusCode": 424},
+            "OriginalStatusCode": 400,
+            "OriginalMessage": "could not fetch https://files.example/doc?key=sk-secret-123 in us-east-1",
+        },
+        "InvokeEndpoint",
+    )
+    status, message = client_error_details(error)
+    assert status == 400
+    assert "sk-secret-123" not in message
+    assert message.startswith("could not fetch https://files.example/doc?key=")
+    assert message.endswith(" in us-east-1")
+
+
 @pytest.mark.parametrize(
     "wrap", [_masked, lambda error: MaskedHTTPStatusError(error, text=decode_streamed_error_body(error.response.content))]
 )
