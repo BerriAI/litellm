@@ -143,7 +143,7 @@ test.describe("Budget group and default forms", () => {
         await api(page, "GET", customerEndpoint)
       ).json();
       await go(page, route);
-      await page.getByRole("button", { name: /^(Edit|Add) budget$/ }).click();
+      await page.getByRole("button", { name: /^(Edit|Set) budget$/ }).click();
       const dialog = page.getByRole("dialog");
       const limit = dialog.locator('input[type="number"]').first();
       await expect(limit).toBeVisible();
