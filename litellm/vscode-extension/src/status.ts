@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
-import { bindingBudget, fetchAccount, statusBarText, tooltipLines, type AccountSnapshot, type LastRequest } from "./account";
+import { budgetResetsOf, fetchAccount, statusBarText, tooltipLines, type AccountSnapshot, type LastRequest } from "./account";
+import type { NamedBudget } from "./failures";
 import type { ApiResult } from "./api";
 import { createCopilotApi, seatReady, type CopilotConnection } from "./copilot";
 import { Commands, ContextKeys, type Logger } from "./ids";
@@ -73,6 +74,7 @@ export class StatusController implements vscode.Disposable {
   private seatRead: SeatRead | undefined;
   private pendingBudget: Cancel | undefined;
   private renderedRoot: string | undefined;
+  private blockedBy: NamedBudget | undefined;
 
   constructor(private readonly deps: StatusDeps) {
     this.item.name = "LiteLLM";
@@ -84,9 +86,12 @@ export class StatusController implements vscode.Disposable {
     return this.account;
   }
 
+  get lastBlockedBy(): NamedBudget | undefined {
+    return this.blockedBy;
+  }
+
   accountContext(): AccountContext {
-    const binding = this.account === undefined ? undefined : bindingBudget(this.account.budgets);
-    return { teamName: this.account?.teamName, budgetResetsAt: binding?.resetsAt };
+    return { teamName: this.account?.teamName, budgetResets: budgetResetsOf(this.account) };
   }
 
   async seatConnections(): Promise<readonly CopilotConnection[] | undefined> {
@@ -95,6 +100,9 @@ export class StatusController implements vscode.Disposable {
   }
 
   recordRequest(summary: RequestSummary): void {
+    if (summary.blockedBy !== undefined) {
+      this.blockedBy = summary.blockedBy;
+    }
     if (summary.answered) {
       this.lastRequest = { model: summary.model, answeredBy: summary.answeredBy, cost: summary.cost };
       if (this.renderedRoot !== undefined) {
@@ -175,6 +183,7 @@ export class StatusController implements vscode.Disposable {
     if (identity !== this.identity) {
       this.lastRequest = undefined;
       this.account = undefined;
+      this.blockedBy = undefined;
     }
     this.identity = identity;
   }

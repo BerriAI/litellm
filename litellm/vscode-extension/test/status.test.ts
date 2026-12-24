@@ -92,7 +92,7 @@ const statusFor = (sessions: SwitchableSessions, blocked: string | undefined = u
 
 const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-const answered = { model: "claude-sonnet-5-6", answeredBy: undefined, answered: true, cost: 0.5 } as const;
+const answered = { model: "claude-sonnet-5-6", answeredBy: undefined, answered: true, cost: 0.5, blockedBy: undefined } as const;
 
 describe("StatusController", () => {
   it("drops the last request's cost when the session ends and does not bring it back for the next sign-in", async () => {
@@ -194,8 +194,22 @@ describe("the last request in the tooltip", () => {
   it("shows the answer's model and cost as soon as the request finishes, before the throttled budget read", async () => {
     const { controller, item, scheduled } = statusFor(new SwitchableSessions({ kind: "key", apiKey: "sk-first" }));
     await controller.refresh();
-    controller.recordRequest({ model: "copilot-gpt-5", answeredBy: "claude-sonnet-4-5", answered: true, cost: 0.18 });
+    controller.recordRequest({ model: "copilot-gpt-5", answeredBy: "claude-sonnet-4-5", answered: true, cost: 0.18, blockedBy: undefined });
     expect(item.tooltip).toContain("Last request: claude-sonnet-4-5 instead of copilot-gpt-5, $0.18");
     expect(scheduled.every((task) => task.delayMs > 0)).toBe(true);
+  });
+});
+
+describe("the budget that stopped the last request", () => {
+  it("is remembered for View budget details until the session changes", async () => {
+    const sessions = new SwitchableSessions({ kind: "key", apiKey: "sk-first" });
+    const { controller } = statusFor(sessions);
+    await controller.refresh();
+    controller.recordRequest({ model: "m", answeredBy: undefined, answered: false, cost: undefined, blockedBy: "user" });
+    controller.recordRequest({ model: "m", answeredBy: undefined, answered: true, cost: 0.1, blockedBy: undefined });
+    expect(controller.lastBlockedBy).toBe("user");
+    sessions.current = { kind: "key", apiKey: "sk-second" };
+    await controller.refresh();
+    expect(controller.lastBlockedBy).toBeUndefined();
   });
 });

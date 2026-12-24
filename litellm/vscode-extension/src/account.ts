@@ -1,5 +1,5 @@
 import { gatewayCall, mapApi, type ApiResult } from "./api";
-import { formatResetDate } from "./failures";
+import { formatResetDate, namedBudgetLabel, type BudgetResets, type NamedBudget } from "./failures";
 import { isRecord, optionalNumber, optionalString } from "./http";
 import { formatUsd } from "./models";
 import type { SessionAccess, StoredSession } from "./session";
@@ -38,6 +38,7 @@ export interface AccountSnapshot {
   readonly userLabel: string | undefined;
   readonly teamName: string | undefined;
   readonly budgets: readonly BudgetLine[];
+  readonly statusScopes: readonly BudgetScope[];
 }
 
 export interface LastRequest {
@@ -104,7 +105,7 @@ export const buildSnapshot = (session: StoredSession, user: UserInfo | undefined
   const team = teamId === undefined ? undefined : user?.teams.find((candidate) => candidate.teamId === teamId);
   const teamName = team?.alias ?? teamId;
   const lines: readonly (BudgetLine | undefined)[] = [
-    user === undefined || teamId !== undefined ? undefined : budget("user", "Your budget", user),
+    user === undefined ? undefined : budget("user", "Your personal budget", user),
     team === undefined ? undefined : budget("team", `${teamName ?? team.teamId} team budget`, team),
     key === undefined ? undefined : budget("key", key.keyAlias === undefined ? "Key budget" : `Key ${key.keyAlias} budget`, key),
   ];
@@ -112,6 +113,7 @@ export const buildSnapshot = (session: StoredSession, user: UserInfo | undefined
     userLabel: userLabelFor(session, user, key),
     teamName,
     budgets: lines.filter((line): line is BudgetLine => line !== undefined),
+    statusScopes: teamId === undefined ? ["user", "key"] : ["team", "key"],
   };
 };
 
@@ -124,8 +126,28 @@ export const bindingBudget = (budgets: readonly BudgetLine[]): BudgetLine | unde
 
 export const formatBudgetLimit = (amount: number): string => (Number.isInteger(amount) ? `$${amount}` : formatUsd(amount));
 
+export const statusBudget = (account: AccountSnapshot): BudgetLine | undefined =>
+  bindingBudget(account.budgets.filter((line) => account.statusScopes.includes(line.scope)));
+
+export const budgetResetsOf = (account: AccountSnapshot | undefined): BudgetResets =>
+  Object.fromEntries((account?.budgets ?? []).flatMap((line) => (line.resetsAt === undefined ? [] : [[line.scope, line.resetsAt] as const])));
+
+export const budgetDetails = (account: AccountSnapshot | undefined, blockedBy: NamedBudget | undefined): readonly string[] => {
+  const blockedLine = (blocked: NamedBudget): string =>
+    `Your last request was stopped by ${namedBudgetLabel(blocked, account?.teamName)}`;
+  if (account === undefined) {
+    return [
+      ...(blockedBy === undefined ? [] : [blockedLine(blockedBy)]),
+      "Your budget could not be read from the gateway. Check the LiteLLM log for details",
+    ];
+  }
+  const listed = account.budgets.map((line) => (line.scope === blockedBy ? `${budgetLine(line)} (stopped your last request)` : budgetLine(line)));
+  const unlisted = blockedBy !== undefined && !account.budgets.some((line) => line.scope === blockedBy) ? [blockedLine(blockedBy)] : [];
+  return listed.length === 0 && unlisted.length === 0 ? ["No budget applies to you on this gateway"] : [...unlisted, ...listed];
+};
+
 export const statusBarText = (account: AccountSnapshot | undefined): string => {
-  const binding = account === undefined ? undefined : bindingBudget(account.budgets);
+  const binding = account === undefined ? undefined : statusBudget(account);
   return binding?.maxBudget === undefined ? "LiteLLM" : `LiteLLM ${formatUsd(binding.spend)} / ${formatBudgetLimit(binding.maxBudget)}`;
 };
 
@@ -149,7 +171,7 @@ const budgetSummary = (account: AccountSnapshot | undefined, binding: BudgetLine
 };
 
 export const tooltipLines = (view: StatusView): readonly string[] => {
-  const binding = view.account === undefined ? undefined : bindingBudget(view.account.budgets);
+  const binding = view.account === undefined ? undefined : statusBudget(view.account);
   return [
     view.account?.userLabel === undefined ? "Signed in to LiteLLM" : `Signed in as ${view.account.userLabel}`,
     ...(view.account?.teamName === undefined ? [] : [`Team: ${view.account.teamName}`]),

@@ -11,8 +11,10 @@ import {
   describeFailure,
   fallbackWarning,
   copilotProblemAmong,
+  type BudgetResets,
   type FailureNotice,
   type GatewayFailure,
+  type NamedBudget,
   type Notifier,
 } from "./failures";
 import {
@@ -53,7 +55,7 @@ export interface LiteLLMModel extends vscode.LanguageModelChatInformation {
 
 export interface AccountContext {
   readonly teamName: string | undefined;
-  readonly budgetResetsAt: string | undefined;
+  readonly budgetResets: BudgetResets;
 }
 
 export interface RequestSummary {
@@ -61,6 +63,7 @@ export interface RequestSummary {
   readonly answeredBy: string | undefined;
   readonly answered: boolean;
   readonly cost: number | undefined;
+  readonly blockedBy: NamedBudget | undefined;
 }
 
 export interface Subscription {
@@ -173,6 +176,11 @@ const isSessionRejection = (result: ModelGroupsResult): boolean => sessionReject
 
 const signedOutNotice = (mode: StoredSession["kind"], reason: string | undefined): FailureNotice =>
   mode === "key" ? keyRejectedNotice(reason) : SIGNED_OUT_NOTICE;
+
+const budgetThatBlocked = (error: unknown): NamedBudget | undefined => {
+  const failure = classifyThrown(error);
+  return failure?.kind === "budget_exceeded" ? failure.budget : undefined;
+};
 
 const toVscodePart = (part: ResponsePart): vscode.LanguageModelResponsePart => {
   switch (part.kind) {
@@ -389,7 +397,13 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     const route = model.route;
     const opened = await this.openSession(route, params, signal);
     if (opened.kind !== "opened") {
-      this.deps.onRequestFinished({ model: model.id, answeredBy: undefined, answered: false, cost: undefined });
+      this.deps.onRequestFinished({
+        model: model.id,
+        answeredBy: undefined,
+        answered: false,
+        cost: undefined,
+        blockedBy: opened.kind === "rejected" ? budgetThatBlocked(opened.error) : undefined,
+      });
       throw await this.openingError(model, route, opened);
     }
     const { stream } = opened;
@@ -414,6 +428,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       answeredBy: answer.answeredBy,
       answered: relayed.kind === "done",
       cost: relayed.kind === "done" && answer.prices !== undefined ? requestCost(relayed.facts.usage, answer.prices) : undefined,
+      blockedBy: relayed.kind === "failed" ? budgetThatBlocked(relayed.error) : undefined,
     });
     const streamProblem = copilotProblemAmong(relayed.facts.fallbackErrors);
     if (headerProblem === undefined && !signal.aborted && (streamProblem !== undefined || (await seatMissing))) {

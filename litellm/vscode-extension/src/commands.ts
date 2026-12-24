@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { budgetLine } from "./account";
+import { budgetDetails } from "./account";
 import {
   SYSTEM_CLOCK,
   connectCopilotSeats,
@@ -274,13 +274,7 @@ export const showBudget = async (deps: CommandDeps): Promise<void> => {
     return;
   }
   await deps.status.refresh({ budget: "now", seat: "reuse" });
-  const account = deps.status.snapshot;
-  const lines =
-    account === undefined
-      ? ["Your budget could not be read from the gateway. Check the LiteLLM log for details"]
-      : account.budgets.length === 0
-        ? ["No budget applies to you on this gateway"]
-        : account.budgets.map(budgetLine);
+  const lines = budgetDetails(deps.status.snapshot, deps.status.lastBlockedBy);
   await vscode.window.showInformationMessage("LiteLLM budget", { modal: true, detail: lines.join("\n") });
 };
 

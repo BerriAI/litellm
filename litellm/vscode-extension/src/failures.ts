@@ -12,6 +12,10 @@ export interface ErrorEnvelope {
 
 export type AccessScope = "team" | "key" | "user" | "org" | "project" | "other";
 
+export type NamedBudget = "user" | "team" | "team_member" | "key" | "end_user" | "project" | "organization";
+
+export type BudgetResets = Readonly<Partial<Record<NamedBudget, string>>>;
+
 export type SignOutCause = "expired_key" | "auth_error" | "token_not_found_in_db" | "detail_only" | "no_credential";
 
 export interface CopilotProblem {
@@ -22,7 +26,12 @@ export interface CopilotProblem {
 export type GatewayFailure =
   | { readonly kind: "signed_out"; readonly cause: SignOutCause; readonly reason: string | undefined }
   | { readonly kind: "copilot_not_connected"; readonly credential: string; readonly rejected: boolean }
-  | { readonly kind: "budget_exceeded"; readonly spend: number | undefined; readonly maxBudget: number | undefined }
+  | {
+      readonly kind: "budget_exceeded";
+      readonly budget: NamedBudget | undefined;
+      readonly spend: number | undefined;
+      readonly maxBudget: number | undefined;
+    }
   | { readonly kind: "model_not_allowed"; readonly scope: AccessScope }
   | { readonly kind: "unreachable"; readonly reason: string }
   | { readonly kind: "renewal_unavailable"; readonly reason: string }
@@ -48,7 +57,7 @@ export interface FailureContext {
   readonly model: string;
   readonly gateway: string;
   readonly teamName: string | undefined;
-  readonly budgetResetsAt: string | undefined;
+  readonly budgetResets: BudgetResets;
 }
 
 const NOT_CONNECTED = /has not connected GitHub Copilot for '([^']*)'/;
@@ -59,7 +68,27 @@ const GATEWAY_AUTH_TYPES: ReadonlyMap<string, SignOutCause> = new Map([
   ["token_not_found_in_db", "token_not_found_in_db"],
 ]);
 
-const BUDGET_NUMBERS = /Current cost:\s*([-+0-9.eE]+),\s*Max budget:\s*([-+0-9.eE]+)/;
+const BUDGET_NUMBERS: readonly RegExp[] = [
+  /Current cost:\s*([-+0-9.eE]+),(?:\s*Estimated request cost:\s*[-+0-9.eE]+,)?\s*Max budget:\s*([-+0-9.eE]+)/,
+  /Spend=([-+0-9.eE]+),\s*Budget=([-+0-9.eE]+)/,
+];
+
+const BUDGET_SUBJECT = /(?:Budget has been exceeded!|ExceededBudget:)\s+(.*)$/;
+
+const NAMED_BUDGETS: readonly (readonly [RegExp, NamedBudget])[] = [
+  [/^(?:TeamMember=|User=\S+ in Team=)/, "team_member"],
+  [/^(?:End ?User=)/, "end_user"],
+  [/^User=/, "user"],
+  [/^Team=/, "team"],
+  [/^Key(?:=|\s)/, "key"],
+  [/^Project=/, "project"],
+  [/^(?:Organization|customer_org|customer_team|customer_member)=/, "organization"],
+];
+
+export const budgetNamedIn = (message: string): NamedBudget | undefined => {
+  const subject = BUDGET_SUBJECT.exec(message)?.[1];
+  return subject === undefined ? undefined : NAMED_BUDGETS.find(([pattern]) => pattern.test(subject))?.[1];
+};
 
 const ACCESS_SCOPES: ReadonlyMap<string, AccessScope> = new Map([
   ["team_model_access_denied", "team"],
@@ -84,7 +113,7 @@ const finiteNumber = (text: string | undefined): number | undefined => {
 };
 
 const budgetNumbers = (message: string): { readonly spend: number | undefined; readonly maxBudget: number | undefined } => {
-  const match = BUDGET_NUMBERS.exec(message);
+  const match = BUDGET_NUMBERS.map((pattern) => pattern.exec(message)).find((found) => found !== null);
   return { spend: finiteNumber(match?.[1]), maxBudget: finiteNumber(match?.[2]) };
 };
 
@@ -96,7 +125,7 @@ export const classifyFailure = (status: number | undefined, envelope: ErrorEnvel
   }
   const type = envelope.type;
   if (type === "budget_exceeded") {
-    return { kind: "budget_exceeded", ...budgetNumbers(message) };
+    return { kind: "budget_exceeded", budget: budgetNamedIn(message), ...budgetNumbers(message) };
   }
   if (type?.endsWith("_model_access_denied") === true) {
     return { kind: "model_not_allowed", scope: ACCESS_SCOPES.get(type) ?? "other" };
@@ -186,11 +215,33 @@ const whoCannotUse = (scope: AccessScope, teamName: string | undefined): string 
   }
 };
 
-const budgetMessage = (failure: Extract<GatewayFailure, { kind: "budget_exceeded" }>, resetsAt: string | undefined): string => {
-  const used =
-    failure.spend === undefined || failure.maxBudget === undefined
-      ? "You have reached your LiteLLM budget"
-      : `You have used ${formatUsd(failure.spend)} of ${formatUsd(failure.maxBudget)}`;
+export const namedBudgetLabel = (budget: NamedBudget, teamName: string | undefined): string => {
+  switch (budget) {
+    case "user":
+      return "your personal budget";
+    case "team":
+      return teamName === undefined ? "your team's budget" : `the ${teamName} team budget`;
+    case "team_member":
+      return "your budget within the team";
+    case "key":
+      return "this key's budget";
+    case "end_user":
+      return "the end user's budget";
+    case "project":
+      return "the project's budget";
+    case "organization":
+      return "the organization's budget";
+  }
+};
+
+const budgetMessage = (failure: Extract<GatewayFailure, { kind: "budget_exceeded" }>, context: FailureContext): string => {
+  const amounts = failure.spend === undefined || failure.maxBudget === undefined ? undefined : `${formatUsd(failure.spend)} of ${formatUsd(failure.maxBudget)}`;
+  if (failure.budget === undefined) {
+    return amounts === undefined ? "You have reached your LiteLLM budget" : `You have used ${amounts}`;
+  }
+  const label = namedBudgetLabel(failure.budget, context.teamName);
+  const used = amounts === undefined ? `You have reached ${label}` : `You have used ${amounts} on ${label}`;
+  const resetsAt = context.budgetResets[failure.budget];
   const reset = resetsAt === undefined ? undefined : formatResetDate(resetsAt);
   return reset === undefined ? used : `${used}. Resets on ${reset}`;
 };
@@ -239,7 +290,7 @@ export const describeFailure = (failure: GatewayFailure, context: FailureContext
           };
     case "budget_exceeded":
       return {
-        message: budgetMessage(failure, context.budgetResetsAt),
+        message: budgetMessage(failure, context),
         action: { label: "View my usage", command: Commands.showBudget },
       };
     case "model_not_allowed":

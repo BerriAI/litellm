@@ -1,6 +1,7 @@
 import { APIConnectionError, APIConnectionTimeoutError, APIError, APIUserAbortError } from "openai";
 import { describe, expect, it } from "vitest";
 import {
+  budgetNamedIn,
   fallbackWarning,
   classifyHttpFailure,
   classifyThrown,
@@ -8,6 +9,7 @@ import {
   describeFailure,
   type FailureContext,
   type GatewayFailure,
+  type NamedBudget,
 } from "../src/failures";
 import { Commands } from "../src/ids";
 
@@ -21,7 +23,7 @@ const context: FailureContext = {
   model: "claude-sonnet-4-5",
   gateway: "https://litellm.example.com",
   teamName: "Payments Platform",
-  budgetResetsAt: "2027-01-01T00:00:00Z",
+  budgetResets: { user: "2027-01-01T00:00:00Z" },
 };
 
 describe("classifyHttpFailure", () => {
@@ -38,12 +40,12 @@ describe("classifyHttpFailure", () => {
       [
         422,
         envelope("Budget has been exceeded! Current cost: 200.0, Max budget: 200.0", "budget_exceeded", 422),
-        { kind: "budget_exceeded", spend: 200, maxBudget: 200 },
+        { kind: "budget_exceeded", budget: undefined, spend: 200, maxBudget: 200 },
       ],
       [
         429,
         envelope("Budget has been exceeded! Current cost: 63.4, Max budget: 50", "budget_exceeded", 429),
-        { kind: "budget_exceeded", spend: 63.4, maxBudget: 50 },
+        { kind: "budget_exceeded", budget: undefined, spend: 63.4, maxBudget: 50 },
       ],
       [403, envelope("team not allowed", "team_model_access_denied", 403), { kind: "model_not_allowed", scope: "team" }],
       [403, envelope("key not allowed", "key_model_access_denied", 403), { kind: "model_not_allowed", scope: "key" }],
@@ -110,7 +112,12 @@ describe("describeFailure", () => {
         "Connect Copilot seat",
         Commands.connectCopilotSeat,
       ],
-      [{ kind: "budget_exceeded", spend: 200, maxBudget: 200 }, "You have used $200.00 of $200.00. Resets on January 1", "View my usage", Commands.showBudget],
+      [
+        { kind: "budget_exceeded", budget: "user", spend: 200, maxBudget: 200 },
+        "You have used $200.00 of $200.00 on your personal budget. Resets on January 1",
+        "View my usage",
+        Commands.showBudget,
+      ],
       [
         { kind: "model_not_allowed", scope: "team" },
         "Payments Platform cannot use claude-sonnet-4-5 on this gateway",
@@ -133,9 +140,11 @@ describe("describeFailure", () => {
   });
 
   it("leaves out the reset date and the team name when they are not known", () => {
-    const unknown: FailureContext = { ...context, teamName: undefined, budgetResetsAt: undefined };
-    expect(describeFailure({ kind: "budget_exceeded", spend: 12.5, maxBudget: 10 }, unknown).message).toBe("You have used $12.50 of $10.00");
-    expect(describeFailure({ kind: "budget_exceeded", spend: undefined, maxBudget: undefined }, unknown).message).toBe("You have reached your LiteLLM budget");
+    const unknown: FailureContext = { ...context, teamName: undefined, budgetResets: {} };
+    expect(describeFailure({ kind: "budget_exceeded", budget: undefined, spend: 12.5, maxBudget: 10 }, unknown).message).toBe("You have used $12.50 of $10.00");
+    expect(describeFailure({ kind: "budget_exceeded", budget: undefined, spend: undefined, maxBudget: undefined }, unknown).message).toBe(
+      "You have reached your LiteLLM budget",
+    );
     expect(describeFailure({ kind: "model_not_allowed", scope: "team" }, unknown).message).toBe("Your team cannot use claude-sonnet-4-5 on this gateway");
   });
 });
@@ -224,5 +233,45 @@ describe("a Copilot seat GitHub stopped accepting", () => {
       args: ["copilot-seat"],
     });
     expect(fallbackWarning("copilot-gpt-5", undefined).action).toEqual({ label: "Connect Copilot seat", command: Commands.connectCopilotSeat });
+  });
+});
+
+describe("which budget stopped the request", () => {
+  const ENFORCED_PERSONAL = "ExceededBudget: User=priya over budget. Spend=0.0866, Budget=0.001";
+  const withResets: FailureContext = { ...context, budgetResets: { team: "2027-01-01T00:00:00Z" } };
+
+  it("reads the budget every gateway message form names", () => {
+    const cases: readonly (readonly [string, NamedBudget | undefined])[] = [
+      [ENFORCED_PERSONAL, "user"],
+      ["Budget has been exceeded! User=u1 Current cost: 2.0, Max budget: 1.0", "user"],
+      ["ExceededBudget: User=u1 over 30d budget. Spend resumes when the budget window resets.", "user"],
+      ["Budget has been exceeded! Team=t1 Current cost: 11.0, Max budget: 10.0", "team"],
+      ["Budget has been exceeded! Team=t1 Current cost: 9.5, Estimated request cost: 1.0, Max budget: 10.0", "team"],
+      ["ExceededBudget: Team=t1 over 7d budget.", "team"],
+      ["Budget has been exceeded! Key=my-alias (sk-...abcd) Current cost: 10.0, Max budget: 10.0", "key"],
+      ["ExceededBudget: Key over 1d budget.", "key"],
+      ["Budget has been exceeded! User=u1 in Team=t1 Current cost: 5.0, Max budget: 5.0", "team_member"],
+      ["Budget has been exceeded! TeamMember=u1:t1 Current cost: 5.0, Max budget: 5.0", "team_member"],
+      ["ExceededBudget: End User=e1 over budget. Spend=3, Budget=2", "end_user"],
+      ["Budget has been exceeded! EndUser=e1 Current cost: 3.0, Max budget: 2.0", "end_user"],
+      ["Budget has been exceeded! Project=p1 Current cost: 3.0, Max budget: 2.0", "project"],
+      ["ExceededBudget: customer_org=o1 over budget. Spend=3, Budget=2.", "organization"],
+      ["Budget has been exceeded! Current cost: 200.0, Max budget: 200.0", undefined],
+      ["Budget has been exceeded!", undefined],
+    ];
+    cases.forEach(([message, budget]) => expect([message, budgetNamedIn(message)]).toEqual([message, budget]));
+  });
+
+  it("names the personal budget the gateway enforced on a team key, with its own numbers and no team reset date", () => {
+    const failure = classifyHttpFailure(422, envelope(ENFORCED_PERSONAL, "budget_exceeded", 422));
+    expect(failure).toEqual({ kind: "budget_exceeded", budget: "user", spend: 0.0866, maxBudget: 0.001 });
+    expect(describeFailure(failure, withResets).message).toBe("You have used $0.09 of $0.0010 on your personal budget");
+  });
+
+  it("gives the reset date only of the budget that stopped the request", () => {
+    const team = classifyHttpFailure(429, envelope("Budget has been exceeded! Team=t1 Current cost: 5.0, Max budget: 5.0", "budget_exceeded", 429));
+    expect(describeFailure(team, withResets).message).toBe("You have used $5.00 of $5.00 on the Payments Platform team budget. Resets on January 1");
+    const unnamed = classifyHttpFailure(429, envelope("Budget has been exceeded! Current cost: 5.0, Max budget: 5.0", "budget_exceeded", 429));
+    expect(describeFailure(unnamed, withResets).message).toBe("You have used $5.00 of $5.00");
   });
 });

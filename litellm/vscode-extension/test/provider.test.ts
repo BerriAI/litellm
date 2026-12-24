@@ -203,7 +203,7 @@ const harness = (overrides: Partial<ProviderDeps> & { readonly connection?: () =
     sessions: new FakeSessions(undefined),
     connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
     notifier: { error: (notice) => errors.push(notice), warning: (notice) => warnings.push(notice) },
-    account: () => ({ teamName: "Payments Platform", budgetResetsAt: "2027-01-01T00:00:00Z" }),
+    account: () => ({ teamName: "Payments Platform", budgetResets: { user: "2027-01-01T00:00:00Z", team: "2027-02-01T00:00:00Z" } }),
     onRequestFinished: (summary) => finished.push(summary),
     copilotApi: fakeCopilot([]).api,
     onDidChangeInputs: inputs.subscribe,
@@ -459,12 +459,27 @@ describe("provideLanguageModelChatResponse", () => {
 
   it("puts the plain-language budget message in the chat and offers the usage view", async () => {
     const client = fakeGateway(modelGroups, () =>
-      gatewayError(422, "budget_exceeded", "Budget has been exceeded! Current cost: 200.0, Max budget: 200.0"),
+      gatewayError(422, "budget_exceeded", "Budget has been exceeded! Team=team-payments Current cost: 200.0, Max budget: 200.0"),
     );
     const { provider, errors, finished } = harness({ gateway: client, sessions: new FakeSessions("sso") });
-    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow("You have used $200.00 of $200.00. Resets on January 1");
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
+      "You have used $200.00 of $200.00 on the Payments Platform team budget. Resets on February 1",
+    );
     expect(errors).toEqual([expect.objectContaining({ action: { label: "View my usage", command: Commands.showBudget } })]);
-    expect(finished).toEqual([{ model: "gpt-5.6", answered: false, cost: undefined }]);
+    expect(finished).toEqual([{ model: "gpt-5.6", answered: false, cost: undefined, blockedBy: "team" }]);
+  });
+
+  it("names the personal budget an admin applied to team keys, without the team's reset date", async () => {
+    const client = fakeGateway(modelGroups, () =>
+      gatewayError(422, "budget_exceeded", "ExceededBudget: User=priya over budget. Spend=0.0866, Budget=0.001"),
+    );
+    const { provider, finished } = harness({
+      gateway: client,
+      sessions: new FakeSessions("sso"),
+      account: () => ({ teamName: "Payments Platform", budgetResets: { team: "2027-01-01T00:00:00Z" } }),
+    });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(/^You have used \$0\.09 of \$0\.0010 on your personal budget$/);
+    expect(finished.map((summary) => summary.blockedBy)).toEqual(["user"]);
   });
 
   it("names the gateway and stays on it when the gateway cannot be reached", async () => {
@@ -935,7 +950,7 @@ describe("a mid-chat rejection with the real session store", () => {
       sessions,
       connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
       notifier: { error: (notice) => errors.push(notice), warning: () => undefined },
-      account: () => ({ teamName: undefined, budgetResetsAt: undefined }),
+      account: () => ({ teamName: undefined, budgetResets: {} }),
       onRequestFinished: () => undefined,
       copilotApi: fakeCopilot([]).api,
       onDidChangeInputs: inputs.subscribe,
