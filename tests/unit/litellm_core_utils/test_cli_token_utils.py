@@ -1295,6 +1295,31 @@ class _StagingBlockedUntilReleased(_DeleteThenAddKeyringModule):
         super().set_password(service_name, username, password)
 
 
+class _AddBlockedUntilReleased(_DeleteThenAddKeyringModule):
+    """A keychain that, once `block_account` names an entry, deletes that entry and then blocks before its add
+    until the test releases it, and says when anything takes that entry back afterwards."""
+
+    def __init__(self):
+        super().__init__()
+        self.block_account = None
+        self.release = threading.Event()
+        self.taken_back = threading.Event()
+
+    def set_password(self, service_name, username, password):
+        if username != self.block_account:
+            super().set_password(service_name, username, password)
+            return
+        self.calls.append(("set", service_name, username))
+        self.entries.pop(username, None)
+        self.release.wait()
+        self.entries[username] = password
+
+    def delete_password(self, service_name, username):
+        super().delete_password(service_name, username)
+        if username == self.block_account and self.release.is_set():
+            self.taken_back.set()
+
+
 class _NeverAnsweringKeyringModule(_FakeKeyringModule):
     """A keychain whose writes block instead of returning, the way macOS does under a HOME that
     has no usable login keychain."""
@@ -1710,6 +1735,23 @@ class TestARenewalStoppedMidSave:
         assert outcome == KeyringUnreachable()
         assert not fake.live_written.wait(1.0)
         assert fake.entries[KEYRING_ACCOUNT] == before
+
+    @pytest.mark.timeout(30)
+    def test_a_live_write_that_lands_after_a_logout_is_taken_back(self, isolated_home, install_fake_keyring):
+        """The renewal had already fallen back to the token file when the blocked add came back, so the logout
+        in between ended the login that add would put back."""
+        fake = install_fake_keyring(_AddBlockedUntilReleased())
+        save_cli_token(_about_to_expire(), vault=KeyringVault())
+        fake.block_account = KEYRING_ACCOUNT
+
+        assert save_cli_token(_renewed(), vault=KeyringVault(preflight_timeout_seconds=0.2), renewal=True) == (
+            KeyringUnreachable()
+        )
+        assert clear_cli_token(vault=KeyringVault()) == SecretErased()
+        fake.release.set()
+
+        assert fake.taken_back.wait(5)
+        assert fake.entries == {}
 
     def test_a_logout_afterwards_leaves_no_credential_behind(self, isolated_home, renewal_stopped_at):
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))

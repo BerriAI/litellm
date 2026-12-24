@@ -245,11 +245,8 @@ def _replace(api: KeyringApi, blob: str) -> SecretWrite:
 
 
 def _renew(api: KeyringApi, blob: str, given_up: threading.Event) -> SecretWrite:
-    """Stage the renewal, then replace the live entry, never starting a keychain call once the caller gave up.
-
-    A call already blocked when the caller timed out can still land, but nothing after it starts, so a
-    logout that runs after the caller fell back to the token file cannot have its erase undone.
-    """
+    """Stage the renewal, then replace the live entry, once the caller gave up starting no keychain call and
+    taking back the one that lands late, so a logout after the caller fell back to the token file stands."""
     try:
         live: Final = api.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
         unfinished: Final = _parse_staged_write(api.get_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT))
@@ -258,21 +255,33 @@ def _renew(api: KeyringApi, blob: str, given_up: threading.Event) -> SecretWrite
     newest: Final = _newest(live, unfinished)
     replaced: Final = newest.blob if isinstance(newest, SecretFound) else None
     if replaced is not None and replaced != live:
-        promoted: Final = _unless_given_up(given_up, lambda: _store(api, KEYRING_ACCOUNT, replaced))
+        promoted: Final = _store_unless_given_up(api, KEYRING_ACCOUNT, replaced, given_up)
         if not isinstance(promoted, SecretStored):
             return promoted
     staging: Final = _StagedWrite(replaces=_fingerprint(replaced), secret=blob).model_dump_json()
-    staged: Final = _unless_given_up(given_up, lambda: _store(api, KEYRING_STAGING_ACCOUNT, staging))
+    staged: Final = _store_unless_given_up(api, KEYRING_STAGING_ACCOUNT, staging, given_up)
     if not isinstance(staged, SecretStored):
         return staged
-    stored: Final = _unless_given_up(given_up, lambda: _store(api, KEYRING_ACCOUNT, blob))
+    stored: Final = _store_unless_given_up(api, KEYRING_ACCOUNT, blob, given_up)
     if isinstance(stored, SecretStored):
         _retire_the_staged_copy(api)
     return stored
 
 
-def _unless_given_up(given_up: threading.Event, call: Callable[[], SecretWrite]) -> SecretWrite:
-    return KeyringUnreachable() if given_up.is_set() else call()
+def _store_unless_given_up(api: KeyringApi, account: str, value: str, given_up: threading.Event) -> SecretWrite:
+    if given_up.is_set():
+        return KeyringUnreachable()
+    stored: Final = _store(api, account, value)
+    if not given_up.is_set():
+        return stored
+    _take_back(api, account, value)
+    return KeyringUnreachable()
+
+
+def _take_back(api: KeyringApi, account: str, value: str) -> None:
+    with suppress(Exception):
+        if api.get_password(KEYRING_SERVICE, account) == value:
+            api.delete_password(KEYRING_SERVICE, account)
 
 
 def _within(timeout_seconds: float, call: Callable[[], SecretWrite]) -> SecretWrite | None:
