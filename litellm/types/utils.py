@@ -2074,9 +2074,7 @@ def _with_cache_creation_split(
 ) -> PromptTokensDetailsWrapper | None:
     if split is None:
         return details
-    if details is None:
-        return PromptTokensDetailsWrapper(cache_creation_token_details=split)
-    return details.model_copy(update={"cache_creation_token_details": split})
+    return (details or PromptTokensDetailsWrapper()).model_copy(update={"cache_creation_token_details": split})
 
 
 class Usage(SafeAttributeModel, CompletionUsage):
