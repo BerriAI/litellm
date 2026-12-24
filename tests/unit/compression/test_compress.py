@@ -7,14 +7,19 @@ the two agree on what "never compress this" means.
 """
 
 import json
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 import httpx
 import pytest
 import respx
 
+import litellm
 from litellm.compression.compress import compress, get_protected_indices
+from litellm.litellm_core_utils import get_llm_provider_logic
+from litellm.litellm_core_utils.token_counter import token_counter
 from litellm.types.utils import CallTypes
+from tests.unit.conftest import write_cost_map_field
 
 
 def test_protects_system_last_user_and_last_assistant():
@@ -257,7 +262,7 @@ def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
         call_type=CallTypes.completion,
         compression_trigger=1000,
         embedding_model="text-embedding-3-small",
-        embedding_model_params={"api_key": "sk-test"},
+        embedding_model_params={"api_key": "<API_KEY>"},
     )
 
     assert json.loads(route.calls.last.request.content) == {
@@ -535,3 +540,497 @@ def test_compress_responses_api_preserves_structured_content_for_refusal_only_as
     assert stubbed_refusal["content"][0]["type"] == "output_text"
     assert stubbed_refusal["content"][0]["annotations"] == []
     assert "litellm_content_retrieve" in stubbed_refusal["content"][0]["text"]
+
+
+_TURN_ONE: Final = (
+    {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 300},
+    {"role": "assistant", "content": "Noted."},
+    {"role": "user", "content": "Astronomy notes: Jupiter has a storm. " * 300},
+    {"role": "assistant", "content": "Noted."},
+    {"role": "user", "content": "Call get_weather for the capital of France."},
+)
+_MODEL_TURN: Final = {
+    "role": "assistant",
+    "content": None,
+    "thinking_blocks": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}],
+    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}],
+}
+_TOOL_RESULT: Final = {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris. " * 300}
+_SHORT_TOOL_RESULT: Final = {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris."}
+
+
+@pytest.mark.parametrize(
+    ("binding_row", "model", "custom_llm_provider", "thinking_block_binding"),
+    [
+        ("gpt-4o", "openai/gpt-4o", None, None),
+        ("azure/gpt-4o", "azure/gpt-4o", None, None),
+        ("azure/gpt-4o", "gpt-4o", "azure", None),
+        ("azure/gpt-4o", "gpt-4o", None, True),
+    ],
+)
+def test_chat_completions_follow_up_keeps_the_history_before_replayed_thinking_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+    binding_row: str,
+    model: str,
+    custom_llm_provider: str | None,
+    thinking_block_binding: bool | None,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", False)
+    write_cost_map_field(monkeypatch, binding_row, "supports_thinking_block_binding", True)
+
+    first: Final = compress(
+        list(_TURN_ONE),
+        model=model,
+        compression_trigger=2000,
+        compression_target=1000,
+        custom_llm_provider=custom_llm_provider,
+        thinking_block_binding=thinking_block_binding,
+    )
+    second: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _SHORT_TOOL_RESULT],
+        model=model,
+        compression_trigger=2000,
+        compression_target=1000,
+        custom_llm_provider=custom_llm_provider,
+        thinking_block_binding=thinking_block_binding,
+    )
+
+    assert first["cache"]
+    assert second["messages"] == [*first["messages"], _MODEL_TURN, _SHORT_TOOL_RESULT]
+    assert second["compressed_tokens"] == token_counter(model=model, messages=second["messages"])
+    assert second["compressed_tokens"] < second["original_tokens"]
+    assert second["cache"] == first["cache"]
+    assert second["tools"] == first["tools"]
+
+
+@pytest.mark.parametrize(
+    ("unbound_model", "cost_map_binding", "thinking_block_binding"),
+    [
+        ("gpt-4o", False, None),
+        ("a-deployment-alias-no-provider-resolves", False, None),
+        ("gpt-4o", True, False),
+    ],
+)
+def test_follow_up_on_a_model_that_does_not_bind_thinking_compresses_as_before_and_keeps_its_thinking(
+    monkeypatch: pytest.MonkeyPatch, unbound_model: str, cost_map_binding: bool, thinking_block_binding: bool | None
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", cost_map_binding)
+
+    unbound: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT],
+        model=unbound_model,
+        compression_trigger=2000,
+        compression_target=1000,
+        thinking_block_binding=thinking_block_binding,
+    )
+
+    assert _TOOL_RESULT not in unbound["messages"]
+    assert _MODEL_TURN in unbound["messages"]
+    assert "replayed_thinking_dropped" not in unbound
+
+
+def _replays_any_thinking(messages: Sequence[Mapping[str, object]]) -> bool:
+    return any(
+        message.get("thinking_blocks")
+        or (
+            isinstance(message.get("content"), list)
+            and any(
+                isinstance(block, Mapping) and block.get("type") in ("thinking", "redacted_thinking")
+                for block in message["content"]
+            )
+        )
+        for message in messages
+    )
+
+
+@pytest.mark.parametrize(
+    "thinking_block",
+    [
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+        {"type": "redacted_thinking", "data": "opaque"},
+    ],
+)
+def test_bound_thinking_is_dropped_once_the_history_kept_with_it_is_over_the_trigger(
+    monkeypatch: pytest.MonkeyPatch, thinking_block: dict[str, str]
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    messages: Final = [
+        {"role": "user", "content": "Short question about the weather."},
+        {"role": "assistant", "content": "Sure."},
+        {"role": "user", "content": "Call get_weather for Paris."},
+        {
+            "role": "assistant",
+            "content": [
+                thinking_block,
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}]},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+    )
+
+    assert result["cache"]
+    assert not _replays_any_thinking(result["messages"])
+    assert result["messages"][-1] == messages[-1]
+
+
+def _tool_round(call_id: str, output: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": f"Reading {call_id}.", "signature": f"sig-{call_id}"},
+                {"type": "tool_use", "id": call_id, "name": "read_file", "input": {"path": call_id}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": output}]},
+    )
+
+
+def test_bound_thinking_is_dropped_when_that_lets_a_long_session_compress_under_the_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    messages: Final = [
+        {"role": "user", "content": "Project notes: the lexer splits text and the reporter emails a summary. " * 120},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Read the three files and tell me which one defines the parser."},
+        *_tool_round("toolu_1", "def tokenize(text): return text.split() # lexer module. " * 150),
+        *_tool_round("toolu_2", "SELECT name FROM users WHERE active = 1; -- reporting job. " * 150),
+        *_tool_round("toolu_3", "def parse(tokens): return Tree(tokens)"),
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=700,
+    )
+
+    assert result["cache"]
+    assert result["compressed_tokens"] <= 2000 < token_counter(model="gpt-4o", messages=messages)
+    assert result["replayed_thinking_dropped"] is True
+    assert not _replays_any_thinking(result["messages"])
+
+    next_turn: Final = compress(
+        [*messages, *_tool_round("toolu_4", "class Tree: pass  # the parser's output. " * 400)],
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=700,
+    )
+
+    assert not _replays_any_thinking(next_turn["messages"])
+
+
+@pytest.mark.parametrize(
+    "model_turn",
+    [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+                {"type": "text", "text": "Rainy."},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "Rainy.",
+            "thinking_blocks": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}],
+        },
+    ],
+)
+def test_chat_completions_replayed_thinking_is_dropped_in_either_shape(
+    monkeypatch: pytest.MonkeyPatch, model_turn: dict[str, object]
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+
+    result: Final = compress(
+        [
+            {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 30},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": "Is it raining in Paris?"},
+            model_turn,
+            {"role": "user", "content": "And tomorrow? " + "Rainy all week in Paris. " * 400},
+        ],
+        model="gpt-4o",
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+
+    assert result["cache"]
+    assert not _replays_any_thinking(result["messages"])
+
+
+def test_history_a_moved_cache_marker_still_covers_is_sent_as_the_marked_turn_sent_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    history: Final = list(_TURN_ONE[:-1])
+    marked_question: Final = {
+        "role": "user",
+        "content": [{"type": "text", "text": "Call get_weather for Paris.", "cache_control": {"type": "ephemeral"}}],
+    }
+    model_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    marked_tool_result: Final = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": "Sunny",
+                "cache_control": {"type": "ephemeral"},
+            }
+        ],
+    }
+    unmarked_question: Final = {"role": "user", "content": [{"type": "text", "text": "Call get_weather for Paris."}]}
+
+    first: Final = compress(
+        [*history, marked_question],
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+    second: Final = compress(
+        [*history, unmarked_question, model_turn, marked_tool_result],
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+
+    assert first["messages"] == [*history, marked_question]
+    assert second["messages"] == [*history, unmarked_question, model_turn, marked_tool_result]
+    assert second["compressed_tokens"] == second["original_tokens"]
+    assert second["compression_skipped_reason"] == "replayed_thinking"
+
+
+def test_bound_thinking_past_the_trigger_is_dropped_even_when_nothing_is_left_to_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    tool_use: Final = {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}],
+    }
+
+    result: Final = compress(
+        [
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}, tool_use]},
+            tool_result,
+        ],
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+    )
+
+    assert result["messages"] == [{"role": "assistant", "content": [tool_use]}, tool_result]
+    assert result["replayed_thinking_dropped"] is True
+    assert result["cache"] == {}
+
+
+def test_chat_completions_tool_call_turn_whose_only_content_was_thinking_keeps_its_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    tool_calls: Final = [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]
+    model_turn: Final = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}],
+        "tool_calls": tool_calls,
+    }
+
+    result: Final = compress(
+        [
+            {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 30},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": "Is it raining in Paris?"},
+            model_turn,
+            {"role": "tool", "tool_call_id": "call_1", "content": "Rainy all week in Paris. " * 400},
+        ],
+        model="gpt-4o",
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+
+    assert result["cache"]
+    assert not _replays_any_thinking(result["messages"])
+    assert {"role": "assistant", "content": None, "tool_calls": tool_calls} in result["messages"]
+
+
+def test_session_whose_first_compressed_turn_overshot_the_trigger_drops_thinking_once_it_grows_past_the_headroom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    first: Final = compress(list(_TURN_ONE), model="gpt-4o", compression_trigger=2000, compression_target=1000)
+    within_headroom: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _SHORT_TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
+    )
+    past_headroom: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT], model="gpt-4o", compression_trigger=2000, compression_target=1000
+    )
+
+    assert first["compressed_tokens"] > 2000
+    assert within_headroom["messages"] == [*first["messages"], _MODEL_TURN, _SHORT_TOOL_RESULT]
+    assert "replayed_thinking_dropped" not in within_headroom
+    assert past_headroom["replayed_thinking_dropped"] is True
+    assert past_headroom["compression_ratio"] == round(
+        1 - past_headroom["compressed_tokens"] / past_headroom["original_tokens"], 4
+    )
+    assert not _replays_any_thinking(past_headroom["messages"])
+    assert past_headroom["compressed_tokens"] < token_counter(
+        model="gpt-4o", messages=[*first["messages"], _MODEL_TURN, _TOOL_RESULT]
+    )
+
+
+def _embeddings_for_each_input(request: httpx.Request) -> httpx.Response:
+    inputs: Final = json.loads(request.content)["input"]
+    return httpx.Response(
+        200,
+        json={
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [
+                {"object": "embedding", "index": index, "embedding": [1.0, float(index % 3)]}
+                for index in range(len(inputs))
+            ],
+            "usage": {"prompt_tokens": len(inputs), "total_tokens": len(inputs)},
+        },
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("tool_result", [_SHORT_TOOL_RESULT, _TOOL_RESULT])
+def test_a_bound_follow_up_makes_one_embedding_call_whether_it_keeps_or_drops_its_thinking(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tool_result: dict[str, str]
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(side_effect=_embeddings_for_each_input)
+
+    compress(
+        [*_TURN_ONE, _MODEL_TURN, tool_result],
+        model="gpt-4o",
+        compression_trigger=2000,
+        compression_target=1000,
+        embedding_model="text-embedding-3-small",
+        embedding_model_params={"api_key": "<API_KEY>"},
+    )
+
+    assert route.call_count == 1
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_a_bound_follow_up_with_nothing_left_to_cut_drops_its_thinking_without_an_embedding_call(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/embeddings").mock(side_effect=_embeddings_for_each_input)
+    marked_notes: Final = {
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": "Gardening notes: tomatoes need sun. " * 300,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ],
+    }
+    messages: Final = [
+        marked_notes,
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}]},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=2000,
+        compression_target=1000,
+        embedding_model="text-embedding-3-small",
+        embedding_model_params={"api_key": "<API_KEY>"},
+    )
+
+    assert not _replays_any_thinking(result["messages"])
+    assert result["replayed_thinking_dropped"] is True
+    assert route.call_count == 0
+
+
+def test_session_whose_first_thinking_turn_was_under_the_trigger_drops_thinking_as_soon_as_it_passes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    history: Final = [
+        {"role": "user", "content": "Gardening notes: tomatoes need sun. " * 180},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Call get_weather for Paris."},
+    ]
+    model_turn: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+            {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+        ],
+    }
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Rainy all week. " * 100}],
+    }
+    messages: Final = [*history, model_turn, tool_result]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1600,
+        compression_target=1000,
+    )
+
+    assert token_counter(model="gpt-4o", messages=history) <= 1600 < token_counter(model="gpt-4o", messages=messages)
+    assert result["replayed_thinking_dropped"] is True
+    assert not _replays_any_thinking(result["messages"])
+
+
+class _DeviceFlowStarted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("model", ["github_copilot/claude-opus-5.6", "chatgpt/gpt-5.5"])
+def test_binding_check_never_starts_an_interactive_provider_sign_in(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+    def _device_flow_tripwire(model: str, *args: object, **kwargs: object) -> None:
+        raise _DeviceFlowStarted(f"get_llm_provider would run the OAuth device flow for {model}")
+
+    monkeypatch.setattr(get_llm_provider_logic, "get_llm_provider", _device_flow_tripwire)
+    monkeypatch.setattr(litellm, "get_llm_provider", _device_flow_tripwire)
+
+    result: Final = compress(
+        [*_TURN_ONE, _MODEL_TURN, _TOOL_RESULT],
+        model=model,
+        compression_trigger=2000,
+        compression_target=1000,
+    )
+
+    assert result["cache"]

@@ -75,7 +75,14 @@ pub fn route_table() -> Vec<(String, Vec<String>)> {
         group("spend_tracking_routes", &["/spend/logs"]),
         group(
             "google_routes",
-            &["/v1beta/models/{model_name:path}:generateContent"],
+            &[
+                "/v1beta/models/{model_name:path}:generateContent",
+                "/v1/models/{model_name:path}:generateContent",
+            ],
+        ),
+        group(
+            "internal_user_routes",
+            &["/v1/models", "/v1/models/{model_id}"],
         ),
     ]
 }

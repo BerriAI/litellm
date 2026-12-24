@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
-from typing import Final
+from typing import Final, override
 from unittest.mock import AsyncMock
 
 import httpx
@@ -615,7 +615,16 @@ def _prisma_client(**table_overrides: object) -> object:
             )
         ),
     )
-    db: Final = SimpleNamespace(**{**vars(default_tables), **table_overrides})
+    tables: Final = {**vars(default_tables), **table_overrides}
+
+    async def query_raw(sql: str, *params: object) -> tuple[Mapping[str, object], ...]:
+        assert "LiteLLM_TeamTable" in sql, sql
+        return tuple(
+            {"team_id": row.team_id, "team_alias": row.team_alias}
+            for row in await tables["litellm_teamtable"].find_many(where={"team_id": {"in": ["team-a", "team-b"]}})
+        )
+
+    db: Final = SimpleNamespace(**tables, query_raw=query_raw)
     return SimpleNamespace(db=db, writer_db=db)
 
 
@@ -1294,6 +1303,34 @@ def test_entity_routes_keep_spend_and_blank_the_alias_when_the_alias_lookup_hits
     assert failed.json()["metadata"] == healthy.json()["metadata"]
     assert healthy_metadata and set(map(str, healthy_metadata)) == {str(alias)}
     assert failed_metadata and set(map(str, failed_metadata)) == {str({})}
+
+
+def test_admin_gets_team_aliases_without_reading_whole_team_rows_when_the_team_filter_is_omitted() -> None:
+    class _WholeRowReadsFail(_PrismaTable):
+        @override
+        async def find_many(self, *, where: Mapping[str, object] | None = None, **kwargs: object) -> tuple[object, ...]:
+            if not where:
+                raise AssertionError("read every whole team row")
+            return await super().find_many(where=where, **kwargs)
+
+    teams: Final = tuple(
+        LiteLLM_TeamTable(team_id=team_id, team_alias=alias) for team_id, alias in (("team-a", "Team A"), ("team-b", None))
+    )
+    with _daily_activity_test_client(
+        _FakeRepository(_seeded_activity()), _prisma_client(litellm_teamtable=_WholeRowReadsFail(teams))
+    ) as client:
+        response: Final = client.get("/team/daily/activity/aggregated", params=_DATE_PARAMS)
+
+    assert response.status_code == 200, response.text
+    entities: Final = tuple(
+        chain.from_iterable(result["breakdown"]["entities"].items() for result in response.json()["results"])
+    )
+    assert entities, response.text
+    assert {team_id: entity["metadata"] for team_id, entity in entities} == {
+        team_id: {"team_alias": alias}
+        for team_id, alias in (("team-a", "Team A"), ("team-b", None))
+        if team_id in dict(entities)
+    }, response.text
 
 
 @_ENTITY_ALIAS_LOOKUPS

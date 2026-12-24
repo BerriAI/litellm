@@ -8,9 +8,13 @@ router, because the exception propagated up and was caught by the
 catch-all handler in _update_llm_router.
 """
 
+import logging
+from typing import Final
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from litellm import Router
 from litellm.proxy.proxy_server import ProxyConfig
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
@@ -61,7 +65,7 @@ class TestUpdateLlmRouterResilience:
                 return_value=0,
             ),
             patch("litellm.proxy.proxy_server.llm_router", mock_router),
-            patch("litellm.proxy.proxy_server.master_key", "sk-test"),
+            patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
             patch("litellm.proxy.proxy_server.llm_model_list", []),
             patch("litellm.proxy.proxy_server.general_settings", {}),
         ):
@@ -101,7 +105,7 @@ class TestUpdateLlmRouterResilience:
                 return_value=0,
             ),
             patch("litellm.proxy.proxy_server.llm_router", mock_router),
-            patch("litellm.proxy.proxy_server.master_key", "sk-test"),
+            patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
             patch("litellm.proxy.proxy_server.llm_model_list", []),
             patch("litellm.proxy.proxy_server.general_settings", {}),
         ):
@@ -111,6 +115,100 @@ class TestUpdateLlmRouterResilience:
             )
 
             mock_add.assert_called_once_with(db_models=db_models)
+
+    @pytest.mark.asyncio
+    async def test_bad_stored_router_setting_lets_the_db_sync_continue(self, caplog: pytest.LogCaptureFixture) -> None:
+        proxy_config: Final = ProxyConfig()
+        stored_router_settings: Final = MagicMock()
+        stored_router_settings.param_value = {"routing_strategy": "nope"}
+        prisma: Final = MagicMock()
+        prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_router_settings)
+
+        from litellm.proxy import proxy_server
+
+        with (
+            patch("litellm.proxy.proxy_server.user_config_file_path", None),
+            patch("litellm.proxy.proxy_server.llm_router", Router(model_list=[])),
+            patch("litellm.proxy.proxy_server.prisma_client", prisma),
+            patch("litellm.proxy.proxy_server.master_key", MASTER_KEY),
+            patch("litellm.proxy.proxy_server.llm_model_list", []),
+            patch("litellm.proxy.proxy_server.general_settings", {}),
+            caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
+        ):
+            still_desired: Final = await proxy_config._update_llm_router(
+                new_models=[],
+                proxy_logging_obj=proxy_server.proxy_logging_obj,
+            )
+
+        assert still_desired == frozenset()
+        assert any("router_settings" in record.getMessage() for record in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_bad_stored_routing_strategy_still_applies_content_policy_fallbacks(self) -> None:
+        proxy_config: Final = ProxyConfig()
+        stored_router_settings: Final = MagicMock()
+        stored_router_settings.param_value = {
+            "routing_strategy": "nope",
+            "content_policy_fallbacks": [{"primary": ["backup"]}],
+        }
+        prisma: Final = MagicMock()
+        prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_router_settings)
+        router: Final = Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": f"openai/{name}", "api_key": "<API_KEY>"}}
+                for name in ("primary", "backup")
+            ]
+        )
+
+        await proxy_config._add_router_settings_from_db_config(llm_router=router, prisma_client=prisma)
+
+        assert router.settings().content_policy_fallbacks == [{"primary": ["backup"]}]
+
+    @pytest.mark.asyncio
+    async def test_bad_stored_routing_strategy_still_applies_the_router_settings_saved_after_it(self) -> None:
+        proxy_config: Final = ProxyConfig()
+        stored_router_settings: Final = MagicMock()
+        stored_router_settings.param_value = {
+            "routing_strategy": "nope",
+            "model_group_alias": {"house-model": "primary"},
+        }
+        prisma: Final = MagicMock()
+        prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_router_settings)
+        router: Final = Router(
+            model_list=[
+                {"model_name": "primary", "litellm_params": {"model": "openai/primary", "api_key": "<API_KEY>"}}
+            ]
+        )
+
+        await proxy_config._add_router_settings_from_db_config(llm_router=router, prisma_client=prisma)
+
+        assert len(router.get_model_list(model_name="house-model")) == 1
+
+    @pytest.mark.asyncio
+    async def test_bad_stored_router_setting_keeps_the_strategy_args_saved_beside_it(self) -> None:
+        proxy_config: Final = ProxyConfig()
+        strategy_args: Final = {"ttl": 7, "lowest_latency_buffer": 0.5}
+        stored_router_settings: Final = MagicMock()
+        stored_router_settings.param_value = {
+            "num_retries": "three",
+            "routing_strategy": "latency-based-routing",
+            "routing_strategy_args": strategy_args,
+        }
+        prisma: Final = MagicMock()
+        prisma.db.litellm_config.find_first = AsyncMock(return_value=stored_router_settings)
+        router: Final = Router(
+            model_list=[
+                {"model_name": "primary", "litellm_params": {"model": "openai/primary", "api_key": "<API_KEY>"}}
+            ],
+            routing_strategy_args=strategy_args,
+        )
+
+        await proxy_config._add_router_settings_from_db_config(llm_router=router, prisma_client=prisma)
+
+        settings: Final = router.settings().as_dict()
+        assert settings["routing_strategy"] == "latency-based-routing"
+        assert settings["routing_strategy_args"]["ttl"] == 7
+        assert settings["routing_strategy_args"]["lowest_latency_buffer"] == 0.5
 
 
 class TestDeleteDeploymentResilience:

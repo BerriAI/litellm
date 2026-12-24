@@ -14,7 +14,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, TypeVar
 
 from pydantic import TypeAdapter
 
@@ -37,6 +37,7 @@ else:
 from collections import OrderedDict
 
 _BACKFILL_VALUE: Final = TypeAdapter(object)
+_KwargT = TypeVar("_KwargT")
 
 
 class LimitedSizeOrderedDict(OrderedDict):
@@ -133,17 +134,26 @@ class DualCache(BaseCache):
             return {**kwargs, "ttl": self.default_in_memory_ttl}
         return kwargs
 
+    def _redis_write_kwargs(self, kwargs: Mapping[str, _KwargT]) -> Mapping[str, _KwargT | float]:
+        """
+        Kwargs for writing to the Redis tier.
+
+        A caller's explicit ``ttl`` wins, then ``default_redis_ttl``. With neither,
+        Redis keeps the in-memory tier's TTL.
+        """
+        if "ttl" in kwargs:
+            return kwargs
+        ttl: Final = self.default_redis_ttl if self.default_redis_ttl is not None else self.default_in_memory_ttl
+        return kwargs if ttl is None else {**kwargs, "ttl": ttl}
+
     def set_cache(self, key, value: object, local_only: bool = False, **kwargs: object):
         # Update both Redis and in-memory cache
         try:
             if self.in_memory_cache is not None:
-                if "ttl" not in kwargs and self.default_in_memory_ttl is not None:
-                    kwargs["ttl"] = self.default_in_memory_ttl
-
-                self.in_memory_cache.set_cache(key, value, **kwargs)
+                self.in_memory_cache.set_cache(key, value, **self._backfill_kwargs(kwargs))
 
             if self.redis_cache is not None and local_only is False:
-                self.redis_cache.set_cache(key, value, **kwargs)
+                self.redis_cache.set_cache(key, value, **self._redis_write_kwargs(kwargs))
         except Exception as e:
             print_verbose(e)
 
@@ -469,12 +479,10 @@ class DualCache(BaseCache):
         print_verbose("async set cache: cache key: %s; local_only: %s; value: %s", key, local_only, value)
         try:
             if self.in_memory_cache is not None:
-                if "ttl" not in kwargs and self.default_in_memory_ttl is not None:
-                    kwargs["ttl"] = self.default_in_memory_ttl
-                await self.in_memory_cache.async_set_cache(key, value, **kwargs)
+                await self.in_memory_cache.async_set_cache(key, value, **self._backfill_kwargs(kwargs))
 
             if self.redis_cache is not None and local_only is False:
-                await self.redis_cache.async_set_cache(key, value, **kwargs)
+                await self.redis_cache.async_set_cache(key, value, **self._redis_write_kwargs(kwargs))
         except Exception as e:
             log_redis_failure(
                 verbose_logger, logging.ERROR, "LiteLLM Cache: exception in async add_cache", e, with_traceback=True
@@ -490,13 +498,13 @@ class DualCache(BaseCache):
         print_verbose("async batch set cache: cache keys: %s; local_only: %s", cache_list, local_only)
         try:
             if self.in_memory_cache is not None:
-                if "ttl" not in kwargs and self.default_in_memory_ttl is not None:
-                    kwargs["ttl"] = self.default_in_memory_ttl
-                await self.in_memory_cache.async_set_cache_pipeline(cache_list=cache_list, **kwargs)
+                await self.in_memory_cache.async_set_cache_pipeline(
+                    cache_list=cache_list, **self._backfill_kwargs(kwargs)
+                )
 
             if self.redis_cache is not None and local_only is False:
                 await self.redis_cache.async_set_cache_pipeline(
-                    cache_list=cache_list, ttl=kwargs.pop("ttl", None), **kwargs
+                    cache_list=cache_list, **self._redis_write_kwargs(kwargs)
                 )
         except Exception as e:
             log_redis_failure(

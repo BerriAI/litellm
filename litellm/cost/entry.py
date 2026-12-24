@@ -48,6 +48,7 @@ from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
     bedrock_pricing_info,
+    deployment_rates_by_origin,
     foreign_deployment_model_info,
     get_provider_for_cost_calc,
     invoked_model_id_for_cost,
@@ -71,6 +72,7 @@ from litellm.cost.shared.response_usage import (
     get_usage_object,
     infer_call_type,
     normalize_service_tier,
+    requested_completion_window,
     resolve_billable_service_tier,
     served_service_tier,
 )
@@ -169,12 +171,7 @@ def _response_carries_usage(completion_response: object) -> bool:
     )
 
 
-def _sets_a_speech_price(row: ModelInfo) -> bool:
-    """Whether ``row`` sets a price speech is billed by. Speech is never billed per second."""
-    return any(
-        row.get(key) is not None
-        for key in ("input_cost_per_character", "input_cost_per_token", "output_cost_per_token")
-    )
+_SPEECH_PRICE_FIELDS: Final = frozenset({"input_cost_per_character", "input_cost_per_token", "output_cost_per_token"})
 
 
 def _cost_request(
@@ -218,7 +215,12 @@ def _cost_request(
         explicit_tier
         if explicit_tier is not None
         else resolve_billable_service_tier(
-            requested=optional_params.get("service_tier") if optional_params is not None else None,
+            requested=(
+                optional_params.get("service_tier")
+                if optional_params is not None
+                and getattr(litellm_logging_obj, "service_tier_dropped_before_sending", False) is not True
+                else None
+            ),
             served=served_service_tier(completion_response, cost_per_token_usage_object),
         )
     )
@@ -265,29 +267,42 @@ def _cost_request(
         if requested_model_info_override is None and call_type not in CALL_TYPES_WITH_DEDICATED_PRICING
         else None
     )
-    deployment_row_cannot_price_speech: Final = (
-        deployment_row is not None and call_type in SPEECH_CALL_TYPES and not _sets_a_speech_price(deployment_row)
+    registered_rates, catalog_rates = (
+        deployment_rates_by_origin(router_model_id, custom_pricing)
+        if requested_model_info_override is None and call_type in SPEECH_CALL_TYPES
+        else (frozenset[str](), frozenset[str]())
     )
-    deployment_model_info: Final = None if deployment_row_cannot_price_speech else deployment_row
+    # Speech is never billed per second, so a deployment whose own prices are all ones speech cannot use is billed
+    # from the catalog: its declared base model first, then the model it called, then the model its id names.
+    deployment_cannot_price_speech: Final = bool(registered_rates) and registered_rates.isdisjoint(_SPEECH_PRICE_FIELDS)
+    id_names_a_speech_priced_model: Final = deployment_cannot_price_speech and not catalog_rates.isdisjoint(
+        _SPEECH_PRICE_FIELDS
+    )
     selected_model: Final = select_model_name_for_cost_calc(
         model=model,
         completion_response=completion_response,
         custom_llm_provider=pricing_provider_override or custom_llm_provider,
         custom_pricing=custom_pricing,
         base_model=priced_base_model,
-        router_model_id=None if deployment_row_cannot_price_speech else router_model_id,
+        router_model_id=None if deployment_cannot_price_speech else router_model_id,
         region_name=region_name,
         invoked_model_id=invoked_model_id,
     )
 
-    model_info_override: Final = requested_model_info_override or deployment_model_info
+    model_info_override: Final = requested_model_info_override or (
+        None if deployment_cannot_price_speech else deployment_row
+    )
+    selected_candidate: Final = (selected_model, pricing_provider_override or request_pricing_provider)
     raw_candidates: Final = (
-        (
-            selected_model,
-            pricing_provider_override or request_pricing_provider,
+        *(
+            ((priced_base_model, request_pricing_provider),)
+            if deployment_cannot_price_speech and priced_base_model is not None
+            else ()
         ),
+        selected_candidate,
         (get_response_model(completion_response), request_pricing_provider),
         *(((model, request_pricing_provider),) if model is not None else ()),
+        *(((router_model_id, selected_candidate[1]),) if id_names_a_speech_priced_model else ()),
     )
     potential_model_names: Final = (
         raw_candidates if custom_pricing is True else priced_candidates_before_unpriced_rules(raw_candidates)
@@ -320,12 +335,13 @@ def _cost_request(
         selected_model=selected_model,
         priced_base_model=priced_base_model,
         model_info_override=model_info_override,
-        deployment_model_info=deployment_model_info,
+        deployment_model_info=None if deployment_cannot_price_speech else deployment_row,
         bedrock_model_info=bedrock_model_info,
         router_model_id=router_model_id,
         standard_built_in_tools_params=standard_built_in_tools_params,
         litellm_logging_obj=litellm_logging_obj,
         service_tier=billable_service_tier,
+        completion_window=requested_completion_window(call_type, completion_response, optional_params),
         data_residency=data_residency,
         vertex_location=vertex_location,
         response_api_base=response_api_base,
@@ -400,7 +416,9 @@ def completion_cost(
         custom_pricing=custom_pricing,
         custom_cost_per_token=custom_cost_per_token,
         custom_cost_per_second=custom_cost_per_second,
-        requested_model_info_override=requested_model_info_override,
+        requested_model_info_override=requested_model_info_override
+        if getattr(litellm_logging_obj, "per_call_pricing_beats_provider_total", True) is True
+        else None,
         request_set_prices=getattr(litellm_logging_obj, "prices_set_by_request", False) is True,
         router_model_id=router_model_id,
         call_type=infer_call_type(call_type, completion_response),
