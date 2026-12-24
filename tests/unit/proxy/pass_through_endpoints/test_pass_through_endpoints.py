@@ -1213,6 +1213,79 @@ async def test_sync_keeps_serving_a_broken_route_that_was_saved_without_an_id(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("saved_id", [None, "test-sync-old-id"], ids=["gained-an-id", "changed-its-id"])
+async def test_sync_keeps_serving_a_broken_route_whose_id_changed_in_the_same_save(
+    monkeypatch: pytest.MonkeyPatch, saved_id: str | None
+) -> None:
+    from fastapi import FastAPI
+    from starlette.routing import Route
+
+    from litellm.proxy import proxy_server
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+        LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
+    )
+
+    saved: Final[dict[str, object]] = {"path": "/sync-reidentified", "target": "http://example.com"}
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        app: Final = FastAPI()
+        monkeypatch.setattr(proxy_server, "app", app)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints([saved if saved_id is None else {**saved, "id": saved_id}])
+        broken: Final = {**saved, "id": "test-sync-new-id", "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}
+
+        first_failures: Final = await initialize_pass_through_endpoints([dict(broken)])
+        second_failures: Final = await initialize_pass_through_endpoints([dict(broken)])
+
+        assert [
+            [(failure.path, type(failure.error)) for failure in failures]
+            for failures in (first_failures, second_failures)
+        ] == [[("/sync-reidentified", KeyError)]] * 2
+        served_paths: Final = [
+            route.path
+            for route in app.router.routes
+            if isinstance(route, Route) and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
+        ]
+        assert served_paths == ["/sync-reidentified"]
+        assert [route["path"] for route in _registered_pass_through_routes.values()] == ["/sync-reidentified"]
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
+async def test_sync_does_not_grow_the_registry_when_a_broken_route_shares_its_path_with_a_working_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+
+    working: Final[dict[str, object]] = {"path": "/sync-shared", "target": "http://example.com"}
+    broken: Final = {**working, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        monkeypatch.setattr(proxy_server, "app", FastAPI())
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+
+        registry_sizes: Final = []
+        for _ in range(3):
+            await initialize_pass_through_endpoints([dict(broken), dict(working)])
+            registry_sizes.append(len(_registered_pass_through_routes))
+
+        assert registry_sizes == [1, 1, 1]
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
 async def test_sync_keeps_a_departed_route_when_builtin_routes_come_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -5222,15 +5222,23 @@ class PassThroughRouteFailure:
 def _owned_route_keys(
     endpoint: Mapping[str, object] | PassThroughGenericEndpoint,
     registered_routes: Mapping[str, _RegisteredPassThroughRoute],
+    served_paths: frozenset[str | None],
 ) -> frozenset[str]:
+    """
+    The registry keys a route that failed to register keeps: those under its id, plus those on its path
+    when nothing registered that path this sync (the route may have been saved under another id, or none).
+    """
     endpoint_id, path = (
         (endpoint.id, endpoint.path)
         if isinstance(endpoint, PassThroughGenericEndpoint)
         else (endpoint.get("id"), endpoint.get("path"))
     )
-    if endpoint_id is not None:
-        return frozenset(key for key, route in registered_routes.items() if route["endpoint_id"] == endpoint_id)
-    return frozenset(key for key, route in registered_routes.items() if route["path"] == path)
+    return frozenset(
+        key
+        for key, route in registered_routes.items()
+        if (endpoint_id is not None and route["endpoint_id"] == endpoint_id)
+        or (route["path"] == path and path not in served_paths)
+    )
 
 
 async def _registration_failure(
@@ -5293,15 +5301,11 @@ async def initialize_pass_through_endpoints(
     # mark the ones that are visited in the list
     # remove the ones that are not visited from the list
     registered_routes: Final = MappingProxyType(dict(_registered_pass_through_routes))
-    owned_route_keys: Final = tuple(
-        _owned_route_keys(endpoint, registered_routes) for endpoint in combined_pass_through_endpoints
-    )
-
     visited_endpoints: Final[set[str]] = set()
 
     failures: Final = [
         (
-            owned,
+            endpoint,
             await _registration_failure(
                 endpoint,
                 _register_pass_through_endpoint(
@@ -5313,10 +5317,17 @@ async def initialize_pass_through_endpoints(
                 ),
             ),
         )
-        for endpoint, owned in zip(combined_pass_through_endpoints, owned_route_keys)
+        for endpoint in combined_pass_through_endpoints
     ]
+    served_paths: Final = frozenset(
+        route["path"] for key, route in _registered_pass_through_routes.items() if key in visited_endpoints
+    )
     kept_route_keys: Final = frozenset(visited_endpoints).union(
-        *(owned for owned, failure in failures if failure is not None)
+        *(
+            _owned_route_keys(endpoint, registered_routes, served_paths)
+            for endpoint, failure in failures
+            if failure is not None
+        )
     )
 
     # Drop stale registry entries by their exact route key. registered_routes is keyed by route key
