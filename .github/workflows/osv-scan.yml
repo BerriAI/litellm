@@ -1,6 +1,19 @@
 name: OSV Scan
 
 on:
+  # The schedule only scans the default branch, so release branches are
+  # scanned when a push changes what the scan reads.
+  push:
+    branches:
+      - "rc/**"
+      - "stable/**"
+      - "lts/**"
+    paths:
+      - uv.lock
+      - litellm/ui/litellm-dashboard/package-lock.json
+      - litellm/vscode-extension/package-lock.json
+      - .github/osv-scanner.toml
+      - .github/workflows/osv-scan.yml
   schedule:
     - cron: "23 6 * * *"
   workflow_dispatch:
@@ -8,7 +21,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
