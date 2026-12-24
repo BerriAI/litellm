@@ -13,10 +13,19 @@ from openai import (
     BadRequestError,
     OpenAI,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 import litellm
 from litellm.constants import DEFAULT_MAX_RETRIES
+from litellm.images.streaming import (
+    AsyncImageStream,
+    ImageStream,
+    aimage_events_from_sse,
+    image_events_from_sse,
+    image_stream_requested,
+    is_event_stream,
+)
+from litellm.litellm_core_utils.audio_utils.transcription_streaming import litellm_exception_mapper
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
@@ -65,6 +74,8 @@ from .image_generation import (
     get_azure_image_generation_config,
 )
 from .image_generation.http_utils import azure_deployment_image_generation_json_body
+
+_IMAGE_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
 
 
 class _HasResponseText(Protocol):
@@ -833,6 +844,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         data: dict[str, object],
         headers: Mapping[str, object],
         deployment_name: str | None = None,
+        stream: bool = False,
     ) -> httpx.Response:
         if client is None:
             _params: Final = {}
@@ -857,6 +869,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             url=api_base,
             json=request_json,
             headers=headers,
+            stream=stream,
         )
 
     def make_sync_azure_httpx_request(
@@ -869,6 +882,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         data: dict,
         headers: Mapping[str, object],
         deployment_name: str | None = None,
+        stream: bool = False,
     ) -> httpx.Response:
         if client is None:
             _params: Final = {}
@@ -890,6 +904,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             url=api_base,
             json=request_json,
             headers=headers,
+            stream=stream,
         )
 
     def create_azure_base_url(
@@ -951,7 +966,8 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         client: object = None,
         timeout: float | httpx.Timeout | None = None,
         model: str | None = None,
-    ) -> ImageResponse:
+        streams: bool = False,
+    ) -> ImageResponse | AsyncImageStream:
         try:
             # response = await azure_client.images.generate(**data, timeout=timeout)
             api_base: str = azure_client_params.get("api_base", "")  # "https://example-endpoint.openai.azure.com"
@@ -983,7 +999,18 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 data=data,
                 headers=headers,
                 deployment_name=model,
+                stream=streams,
             )
+            if streams and is_event_stream(httpx_response.headers):
+                return AsyncImageStream(
+                    events=aimage_events_from_sse(httpx_response.aiter_text()),
+                    close=httpx_response.aclose,
+                    headers=httpx_response.headers,
+                    logging_obj=logging_obj,
+                    map_exception=litellm_exception_mapper(logging_obj.model_call_details),
+                )
+            if streams:
+                _ = await httpx_response.aread()
 
             AzureFoundryFluxImageGenerationConfig.raise_if_flux2_refused(model, httpx_response)
             provider_config: Final = get_azure_image_generation_config(data.get("model", ""))
@@ -1040,7 +1067,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
         client: object = None,
         aimg_generation: object = None,
         litellm_params: dict | None = None,
-    ) -> ImageResponse:
+    ) -> ImageResponse | ImageStream | Coroutine[object, object, ImageResponse | AsyncImageStream]:
         try:
             if model and len(model) > 0:
                 model = model
@@ -1063,6 +1090,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
             max_retries: Final = data.pop("max_retries", 2)
             if not isinstance(max_retries, int):
                 raise AzureOpenAIError(status_code=422, message="max retries must be an int")
+            streams: Final = image_stream_requested(_IMAGE_REQUEST_BODY.validate_python(data).get("stream"))
 
             auth_params: Final[dict[str, object]] = {  # mutable-ok: SDK init takes a dict
                 **(litellm_params or {}),
@@ -1095,6 +1123,7 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                     timeout=timeout,
                     headers=request_headers,
                     model=model,
+                    streams=streams,
                 )
 
             img_gen_api_base: Final = self.create_azure_base_url(
@@ -1122,7 +1151,18 @@ class AzureChatCompletion(BaseAzureLLM, BaseLLM):
                 data=data,
                 headers=request_headers,
                 deployment_name=model,
+                stream=streams,
             )
+            if streams and is_event_stream(httpx_response.headers):
+                return ImageStream(
+                    events=image_events_from_sse(httpx_response.iter_text()),
+                    close=httpx_response.close,
+                    headers=httpx_response.headers,
+                    logging_obj=logging_obj,
+                    map_exception=litellm_exception_mapper(logging_obj.model_call_details),
+                )
+            if streams:
+                _ = httpx_response.read()
             AzureFoundryFluxImageGenerationConfig.raise_if_flux2_refused(model, httpx_response)
             provider_config: Final = get_azure_image_generation_config(data.get("model", ""))
             if isinstance(provider_config, AzureFoundryMAIImageGenerationConfig):
