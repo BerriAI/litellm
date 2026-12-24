@@ -1840,15 +1840,6 @@ def test_streamed_tool_request_to_model_without_tool_streaming_is_replayed_from_
     assert route.call_count == 1
 
 
-_WEATHER_TOOL: Final = {
-    "type": "function",
-    "function": {
-        "name": "get_weather",
-        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
-    },
-}
-
-
 @pytest.mark.usefixtures("fake_provider_credentials", "local_model_cost_map")
 @pytest.mark.respx(assert_all_called=True)
 def test_streamed_tool_with_null_parameters_is_replayed_from_converse(respx_mock: respx.Router) -> None:
