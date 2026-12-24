@@ -4273,6 +4273,39 @@ class TestWebSocketTurnAdmission:
         assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
 
     @pytest.mark.asyncio
+    async def test_an_error_on_another_lane_leaves_a_frame_that_is_not_a_turn_still_unanswered(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "input_audio_buffer.append"),
+                ("backend", json.dumps(json.loads(self._SOCKET_ERROR) | {"stream_id": "a"})),
+                ("client", "turn:valid"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_during_a_turn_running_on_an_unechoed_stream_lane_never_settles_a_queued_turn(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:running@a"),
+                ("backend", self._backend_event("response.created", "resp_running")),
+                ("client", "turn:queued"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.completed", "resp_running", 5)),
+                ("backend", self._backend_event("response.created", "resp_queued")),
+                ("backend", self._backend_event("response.completed", "resp_queued", 9)),
+            )
+        )
+
+        assert settled == [("turn:running@a", 5, 5), ("turn:queued", 9, 9)]
+
+    @pytest.mark.asyncio
     async def test_turns_on_a_stream_lane_settle_to_their_usage_when_the_provider_never_echoes_the_stream_id(
         self,
     ) -> None:
