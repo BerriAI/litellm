@@ -14,6 +14,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import api_base_or_base_url
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.common_utils import is_whitespace_user_message
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
@@ -325,8 +326,7 @@ def drop_refused_extra_body_reasoning(
 
 
 def drop_refused_forwarded_reasoning(forwarded_kwargs: Mapping[str, object], *, model: str) -> Mapping[str, object]:
-    requested_api_base: Final = forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")
-    api_base: Final = requested_api_base if isinstance(requested_api_base, str) else None
+    api_base: Final = api_base_or_base_url(forwarded_kwargs)
     if (
         forwarded_kwargs.get("custom_llm_provider") != "openai"
         or not _targets_openai_api(api_base)

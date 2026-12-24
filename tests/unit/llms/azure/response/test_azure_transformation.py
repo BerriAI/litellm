@@ -269,6 +269,33 @@ def test_websocket_url_on_an_openai_v1_base_dials_v1_responses_once(api_base: st
     assert AzureOpenAIResponsesAPIConfig().get_websocket_url(api_base=api_base, litellm_params={}) == expected_url
 
 
+@pytest.mark.parametrize(
+    ("deployment_path", "query"),
+    [
+        ("/openai/deployments/gpt-6.1-sol", ""),
+        ("/openai/deployments/gpt-6.1-sol/", ""),
+        ("/openai/deployments/gpt-6.1-sol/chat/completions", "?api-version=2025-04-01-preview"),
+    ],
+)
+@pytest.mark.parametrize("api_version", [None, "2025-04-01-preview", "preview"])
+def test_a_deployment_scoped_base_reaches_the_resource_responses_routes(
+    deployment_path: str, query: str, api_version: str | None
+) -> None:
+    config: Final = AzureOpenAIResponsesAPIConfig()
+    resource: Final = "https://x.openai.azure.com"
+    scoped: Final = f"{resource}{deployment_path}{query}"
+    params: Final[dict[str, object]] = {} if api_version is None else {"api_version": api_version}
+
+    assert config.get_complete_url(api_base=scoped, litellm_params=params) == config.get_complete_url(
+        api_base=f"{resource}{query}", litellm_params=params
+    )
+    assert config.get_websocket_url(api_base=scoped, litellm_params=params) == config.get_websocket_url(
+        api_base=resource, litellm_params=params
+    )
+    assert config.compact_url(scoped) == config.compact_url(f"{resource}{query}")
+    assert "/deployments/" not in config.get_complete_url(api_base=scoped, litellm_params=params)
+
+
 @pytest.mark.serial
 @pytest.mark.parametrize(
     ("api_base", "api_version", "expected_url"),

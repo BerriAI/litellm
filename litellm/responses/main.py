@@ -66,6 +66,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import api_base_or_base_url, with_base_url_as_api_base
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     update_responses_input_with_model_file_ids,
@@ -1157,12 +1158,11 @@ def _stored_response_provider_config(
 
 
 def _api_base_kwarg(kwargs: Mapping[str, object]) -> str | None:
-    api_base: Final = kwargs.get("api_base") or kwargs.get("base_url")
-    return api_base if isinstance(api_base, str) else None
+    return api_base_or_base_url(kwargs)
 
 
 def _responses_litellm_params(kwargs: Mapping[str, object]) -> GenericLiteLLMParams:
-    return GenericLiteLLMParams(**{**kwargs, "api_base": _api_base_kwarg(kwargs)})
+    return GenericLiteLLMParams(**with_base_url_as_api_base(kwargs))
 
 
 def _dispatched_model_name(model: str, custom_llm_provider: str) -> str:

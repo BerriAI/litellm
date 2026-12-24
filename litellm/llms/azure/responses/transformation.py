@@ -75,9 +75,17 @@ def _resolve_responses_api_version(api_base: str | None, litellm_params: Mapping
     return api_version
 
 
+_DEPLOYMENT_SCOPED_PATH: Final = re.compile(r"/openai/deployments/[^/]+(?:/.*)?$")
+
+
+def _resource_level_base(api_base: str) -> str:
+    parts: Final = urlsplit(api_base)
+    return parts._replace(path=_DEPLOYMENT_SCOPED_PATH.sub("", parts.path)).geturl()
+
+
 def _v1_responses_url(api_base: str) -> httpx.URL:
     parsed_url: Final = httpx.URL(api_base)
-    path: Final = parsed_url.path.rstrip("/")
+    path: Final = _DEPLOYMENT_SCOPED_PATH.sub("", parsed_url.path).rstrip("/")
     root: Final = next(
         (
             path.removesuffix(route)
@@ -244,7 +252,8 @@ class AzureOpenAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
         - A complete URL string, e.g.,
         "https://litellm8397336933.openai.azure.com/openai/responses?api-version=2024-05-01-preview"
         """
-        base: Final = BaseAzureLLM.resolve_azure_api_base(api_base)
+        configured_base: Final = BaseAzureLLM.resolve_azure_api_base(api_base)
+        base: Final = None if configured_base is None else _resource_level_base(configured_base)
         parsed_url: Final = httpx.URL(base) if base is not None else None
         resolved_api_base: Final = (
             str(parsed_url.copy_with(params=parsed_url.params.remove("api-version")))

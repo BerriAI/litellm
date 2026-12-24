@@ -2001,6 +2001,47 @@ def _json_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+async def test_openai_count_routes_go_to_the_deployment_host_whichever_key_names_it(
+    monkeypatch: pytest.MonkeyPatch, host_key: str
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gateway-mini",
+                "litellm_params": {"model": "openai/gpt-5.6", "api_key": "gateway-key", host_key: "https://gw.invalid/v1"},
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    body: Final = {"model": "gateway-mini", "messages": [{"role": "user", "content": "hello"}]}
+
+    with respx.mock:
+        route: Final = respx.post("https://gw.invalid/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 9})
+        )
+        messages_count: Final = await anthropic_count_tokens(
+            _json_request(body, "claude-cli/2.1.0 (external, cli)"), Response(), UserAPIKeyAuth()
+        )
+        responses_count: Final = await count_request_tokens(
+            request=TokenCountRequest(model="gateway-mini", messages=[{"role": "user", "content": "hello"}]),
+            call_endpoint=True,
+            responses_request={"model": "gateway-mini", "input": "hello"},
+        )
+        authorizations: Final = [call.request.headers.get("authorization") for call in route.calls]
+
+    assert messages_count["input_tokens"] == 9
+    assert (responses_count.error, responses_count.total_tokens) == (False, 9)
+    assert authorizations == ["Bearer gateway-key", "Bearer gateway-key"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_drop_params", "user_agent"),
     (({"drop_params": True}, "python-httpx/0.28.1"), ({}, "claude-cli/2.1.0 (external, cli)")),

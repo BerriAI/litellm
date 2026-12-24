@@ -120,6 +120,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     _init_custom_logger_compatible_class,
     initialize_sentry,
 )
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import api_base_or_base_url, with_base_url_as_api_base
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER, LoggingWorker
 from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
@@ -17248,9 +17249,7 @@ def _native_responses_count(
 def _deployment_api_base(
     deployment: _TokenCountDeployment, responses_request: Mapping[str, object] | None = None
 ) -> str | None:
-    return _non_empty_str(
-        _inference_params(deployment.get("litellm_params", {}), responses_request or {}).get("api_base")
-    )
+    return api_base_or_base_url(_inference_params(deployment.get("litellm_params", {}), responses_request or {}))
 
 
 def _inference_base_model(deployment: _TokenCountDeployment, responses_request: Mapping[str, object]) -> str | None:
@@ -17842,8 +17841,10 @@ async def _count_request_tokens(
         litellm_model_name = _with_get(deployment.get("litellm_params", _EMPTY_MAPPING)).get("model")
         deployment = {  # rebind-ok: merge the named credential into a copy
             **deployment,
-            "litellm_params": _with_chat_timeout(
-                with_named_credential(_LITELLM_PARAMS_COPY.validate_python(deployment.get("litellm_params", {})))
+            "litellm_params": with_base_url_as_api_base(
+                _with_chat_timeout(
+                    with_named_credential(_LITELLM_PARAMS_COPY.validate_python(deployment.get("litellm_params", {})))
+                )
             ),
         }
         # remove the custom_llm_provider_prefix in the litellm_model_name

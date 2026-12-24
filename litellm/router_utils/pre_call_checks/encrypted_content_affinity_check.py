@@ -52,6 +52,7 @@ from litellm.integrations.custom_logger import CustomLogger, Span
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider, get_llm_provider
 from litellm.litellm_core_utils.litellm_logging import has_sensitive_keyword
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import api_base_or_base_url
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     anthropic_content_lists,
     encrypted_content_of_block,
@@ -337,7 +338,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
     @staticmethod
     def _resolve_encryption_boundary(effective_params: Mapping[str, object]) -> _EncryptionBoundary | None:
         explicit_api_key: Final = effective_params.get("api_key")
-        explicit_api_base: Final = effective_params.get("api_base") or effective_params.get("base_url")
+        explicit_api_base: Final = api_base_or_base_url(effective_params)
         account_scope: Final = EncryptedContentAffinityCheck._account_scope(effective_params)
         if explicit_api_key and explicit_api_base:
             return _EncryptionBoundary(
