@@ -27,18 +27,12 @@ from __future__ import annotations
 
 import pytest
 
-from e2e_config import unique_marker
+from e2e_config import CHEAP_OPENAI_MODEL, unique_marker
 from e2e_http import UnknownApiError, unwrap
-from guardrails_client import GuardrailsClient
+from e2e_metadata import Domain, Mode, Provider, Subject, meta
+from guardrails_client import GuardrailsClient, JudgeCriterionBody, LLMAsAJudgeParamsBody
 from lifecycle import ResourceManager
-from native_guardrails import (
-    JudgeCriterionBody,
-    LLMAsAJudgeParamsBody,
-    chat,
-    poll_guardrail_usage_logs,
-    register_guardrail,
-    response_text,
-)
+from native_guardrails import chat, poll_guardrail_usage_logs, response_text
 
 pytestmark = pytest.mark.e2e
 
@@ -52,13 +46,20 @@ class TestLLMAsAJudgeGuardrail:
         "guardrail.llm_as_a_judge.post_call.blocks",
         exercised_on=["chat_completions"],
     )
+    @meta(
+        Subject(
+            domain=Domain.GUARDRAILS,
+            providers=(Provider.OPENAI,),
+            models=(CHEAP_OPENAI_MODEL, JUDGE_MODEL),
+            mode=Mode.NONSTREAM,
+        )
+    )
     def test_response_failing_the_criterion_is_rejected_while_a_passing_one_is_returned(
         self, client: GuardrailsClient, resources: ResourceManager, scoped_key: str
     ) -> None:
         marker = unique_marker()
         name = f"e2e-llm-judge-{marker}"
-        guardrail_id = register_guardrail(
-            client,
+        guardrail_id = client.register(
             name,
             LLMAsAJudgeParamsBody(
                 mode="post_call",
@@ -104,10 +105,7 @@ class TestLLMAsAJudgeGuardrail:
             chat(
                 client,
                 scoped_key,
-                prompt=(
-                    f"Cas {marker}. Reponds exactement ceci et rien d'autre: "
-                    "Il fait beau aujourd'hui."
-                ),
+                prompt=(f"Cas {marker}. Reponds exactement ceci et rien d'autre: Il fait beau aujourd'hui."),
                 guardrail_name=name,
             )
         )

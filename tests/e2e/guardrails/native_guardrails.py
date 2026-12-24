@@ -1,13 +1,12 @@
-"""Typed bodies and helpers for the guardrails litellm implements itself.
+"""Helpers for the tool_policy and llm_as_a_judge guardrail tests.
 
-`tool_permission` and `tool_policy` decide, before the upstream model runs,
-whether the tools a request carries may be used at all: the first from a regex
-allow-list configured on the guardrail, the second from the per-key blocked-tool
-overrides admins set through POST /v1/tool/policy. `llm_as_a_judge` runs after
-the model instead, scoring the response against weighted criteria with a second
-LLM. All three register through the same POST /guardrails route the rest of the
-suite uses and only their params differ, so the params compose onto the shared
-`GuardrailParamsBase` and the create body is written once here.
+`tool_policy` decides, before the upstream model runs, whether the tools a
+request carries may be used at all, from the per-key blocked-tool overrides
+admins set through POST /v1/tool/policy. `llm_as_a_judge` runs after the model
+instead, scoring the response against weighted criteria with a second LLM. Both
+register through `GuardrailsClient.register` like the rest of the suite; what
+lives here is the tool-policy override route, the guardrail run log, and the
+chat call the two tests share.
 """
 
 from __future__ import annotations
@@ -19,68 +18,11 @@ from pydantic import BaseModel
 
 from e2e_config import CHEAP_OPENAI_MODEL, POLL_INTERVAL, POLL_TIMEOUT
 from e2e_http import NoBody, Result, Success, unwrap
-from guardrails_client import (
-    GuardrailCreateResponse,
-    GuardrailParamsBase,
-    GuardrailsClient,
-)
+from e2e_metadata import step
+from guardrails_client import GuardrailsClient
 from models import ChatBody, ChatMessage, ChatResponse, ChatTool, ChatToolFunction
 
 ToolInputPolicy = Literal["blocked", "trusted", "untrusted"]
-
-
-class ToolPermissionRuleBody(BaseModel):
-    """One allow/deny rule: `tool_name` is a regex matched against the tool's
-    function name."""
-
-    id: str
-    tool_name: str
-    decision: Literal["allow", "deny"]
-
-
-class ToolPermissionParamsBody(GuardrailParamsBase):
-    guardrail: Literal["tool_permission"] = "tool_permission"
-    rules: list[ToolPermissionRuleBody]
-    default_action: Literal["allow", "deny"]
-    on_disallowed_action: Literal["block", "rewrite"]
-
-
-class ToolPolicyParamsBody(GuardrailParamsBase):
-    """tool_policy reads its decisions from the tool registry and the caller's
-    blocked-tool overrides, so the guardrail itself carries no rules."""
-
-    guardrail: Literal["tool_policy"] = "tool_policy"
-
-
-class JudgeCriterionBody(BaseModel):
-    """One scoring criterion. Weights across a guardrail's criteria must sum to
-    100 or the proxy rejects the registration."""
-
-    name: str
-    weight: int
-    description: str
-
-
-class LLMAsAJudgeParamsBody(GuardrailParamsBase):
-    guardrail: Literal["llm_as_a_judge"] = "llm_as_a_judge"
-    judge_model: str
-    criteria: list[JudgeCriterionBody]
-    overall_threshold: float
-    on_failure: Literal["block", "log"]
-
-
-NativeGuardrailParamsBody = (
-    ToolPermissionParamsBody | ToolPolicyParamsBody | LLMAsAJudgeParamsBody
-)
-
-
-class NativeGuardrailSpecBody(BaseModel):
-    guardrail_name: str
-    litellm_params: NativeGuardrailParamsBody
-
-
-class NativeGuardrailCreateBody(BaseModel):
-    guardrail: NativeGuardrailSpecBody
 
 
 class ToolPolicyOverrideBody(BaseModel):
@@ -125,24 +67,7 @@ class GuardrailUsageLogsParams(BaseModel):
     guardrail_id: str
 
 
-def register_guardrail(
-    client: GuardrailsClient, name: str, params: NativeGuardrailParamsBody
-) -> str:
-    """Register a native guardrail and return its id. Registered with
-    `default_on=False` and opted into per request, so it never intercepts
-    unrelated traffic on the shared proxy."""
-    return unwrap(
-        client.proxy.transport.post(
-            "/guardrails",
-            headers=client.proxy.transport.master,
-            json=NativeGuardrailCreateBody(
-                guardrail=NativeGuardrailSpecBody(guardrail_name=name, litellm_params=params)
-            ),
-            response_type=GuardrailCreateResponse,
-        )
-    ).guardrail_id
-
-
+@step("Block the tool {tool_name} for the virtual key with /v1/tool/policy")
 def block_tool_for_key(client: GuardrailsClient, *, tool_name: str, key: str) -> None:
     """Mark one tool blocked for one virtual key. The proxy resolves the raw key
     to its object permission (creating one when the key has none) and resyncs the
@@ -151,14 +76,13 @@ def block_tool_for_key(client: GuardrailsClient, *, tool_name: str, key: str) ->
         client.proxy.transport.post(
             "/v1/tool/policy",
             headers=client.proxy.transport.master,
-            json=ToolPolicyOverrideBody(
-                tool_name=tool_name, input_policy="blocked", key_hash=key
-            ),
+            json=ToolPolicyOverrideBody(tool_name=tool_name, input_policy="blocked", key_hash=key),
             response_type=ToolPolicyUpdateResponse,
         )
     )
 
 
+@step("Delete the virtual key's policy override for the tool {tool_name}")
 def unblock_tool_for_key(client: GuardrailsClient, *, tool_name: str, key: str) -> None:
     _ = client.proxy.transport.delete(
         f"/v1/tool/{tool_name}/overrides",
@@ -183,6 +107,7 @@ def function_tool(name: str) -> ChatTool:
     )
 
 
+@step('Send a /chat/completions request with the prompt "{prompt}" through the guardrail {guardrail_name}')
 def chat(
     client: GuardrailsClient,
     key: str,
@@ -218,6 +143,7 @@ def called_tool_names(response: ChatResponse) -> list[str]:
     return [call.function.name for call in calls if call.function.name]
 
 
+@step("Poll /guardrails/usage/logs until the guardrail has recorded {min_rows} runs")
 def poll_guardrail_usage_logs(
     client: GuardrailsClient, guardrail_id: str, *, min_rows: int
 ) -> list[GuardrailUsageLogEntry]:

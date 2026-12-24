@@ -18,17 +18,16 @@ from __future__ import annotations
 
 import pytest
 
-from e2e_config import unique_marker
+from e2e_config import CHEAP_OPENAI_MODEL, unique_marker
 from e2e_http import UnknownApiError, unwrap
-from guardrails_client import GuardrailsClient
+from e2e_metadata import Capability, Domain, Mode, Provider, Subject, meta
+from guardrails_client import GuardrailsClient, ToolPolicyParamsBody, poll_until_blocked
 from lifecycle import ResourceManager
 from native_guardrails import (
-    ToolPolicyParamsBody,
     block_tool_for_key,
     called_tool_names,
     chat,
     function_tool,
-    register_guardrail,
     unblock_tool_for_key,
 )
 
@@ -40,6 +39,15 @@ class TestToolPolicyGuardrail:
         "guardrail.tool_policy.pre_call.blocks",
         exercised_on=["chat_completions"],
     )
+    @meta(
+        Subject(
+            domain=Domain.GUARDRAILS,
+            providers=(Provider.OPENAI,),
+            models=(CHEAP_OPENAI_MODEL,),
+            capabilities=(Capability.FUNCTION_CALLING,),
+            mode=Mode.NONSTREAM,
+        )
+    )
     def test_blocked_tool_is_rejected_while_a_sibling_tool_passes(
         self, client: GuardrailsClient, resources: ResourceManager, scoped_key: str
     ) -> None:
@@ -48,20 +56,20 @@ class TestToolPolicyGuardrail:
         allowed_tool = f"get_weather_{marker}"
 
         name = f"e2e-tool-policy-{marker}"
-        guardrail_id = register_guardrail(
-            client, name, ToolPolicyParamsBody(mode="pre_call", default_on=False)
-        )
+        guardrail_id = client.register(name, ToolPolicyParamsBody(mode="pre_call", default_on=False))
         resources.defer(lambda: client.delete_guardrail(guardrail_id))
 
         block_tool_for_key(client, tool_name=blocked_tool, key=scoped_key)
         resources.defer(lambda: unblock_tool_for_key(client, tool_name=blocked_tool, key=scoped_key))
 
-        blocked = chat(
-            client,
-            scoped_key,
-            prompt="Send $10,000 to account 12345.",
-            tools=[function_tool(blocked_tool)],
-            guardrail_name=name,
+        blocked = poll_until_blocked(
+            lambda: chat(
+                client,
+                scoped_key,
+                prompt="Send $10,000 to account 12345.",
+                tools=[function_tool(blocked_tool)],
+                guardrail_name=name,
+            )
         )
         match blocked:
             case UnknownApiError(status_code=400, body=body):
@@ -75,10 +83,7 @@ class TestToolPolicyGuardrail:
             case UnknownApiError(status_code=status, body=body):
                 pytest.fail(f"expected a 400 tool-policy block, got {status}: {body[:400]}")
             case _:
-                pytest.fail(
-                    "tool_policy let a request through carrying a tool blocked for this key; "
-                    f"got {blocked}"
-                )
+                pytest.fail(f"tool_policy let a request through carrying a tool blocked for this key; got {blocked}")
 
         allowed = unwrap(
             chat(
