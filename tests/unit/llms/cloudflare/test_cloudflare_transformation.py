@@ -295,6 +295,28 @@ def test_async_transform_request_flattens_content_part_arrays_to_string():
     assert body["messages"][0]["content"] == "Hello\nMore text"
 
 
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "tool_reference", "tool_name": "get_weather"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+    ],
+    ids=lambda part: part["type"],
+)
+def test_transform_request_flattens_a_tool_message_left_with_only_text(part: dict[str, object]):
+    config = CloudflareChatConfig()
+    request = {
+        "model": "@cf/meta/llama-3.2-11b-vision-instruct",
+        "messages": [{"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "72F"}, part]}],
+        "optional_params": {},
+        "litellm_params": {},
+        "headers": {},
+    }
+
+    assert config.transform_request(**request)["messages"][0]["content"] == "72F"
+    assert asyncio.run(config.async_transform_request(**request))["messages"][0]["content"] == "72F"
+
+
 def _chat_response() -> dict[str, object]:
     return {
         "id": "chatcmpl-cf",

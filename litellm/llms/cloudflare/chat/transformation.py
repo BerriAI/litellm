@@ -115,10 +115,17 @@ class CloudflareChatConfig(OpenAIGPTConfig):
         model: str,
         is_async: bool = False,
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:  # mutable-ok: base signature
-        flattened: Final = list(handle_messages_with_text_only_content_lists_as_str(messages))
+        # Join after the base transform: it can leave a tool message with only its text parts.
+        transform: Final = super()._transform_messages
+
+        async def _async_transform() -> list[AllMessageValues]:  # mutable-ok: base signature
+            transformed: Final = await transform(messages=messages, model=model, is_async=True)
+            return list(handle_messages_with_text_only_content_lists_as_str(transformed))
+
         if is_async:
-            return super()._transform_messages(messages=flattened, model=model, is_async=True)
-        return super()._transform_messages(messages=flattened, model=model, is_async=False)
+            return _async_transform()
+        transformed: Final = transform(messages=messages, model=model, is_async=False)
+        return list(handle_messages_with_text_only_content_lists_as_str(transformed))
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: Mapping[str, object] | httpx.Headers
