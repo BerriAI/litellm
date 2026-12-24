@@ -16,6 +16,7 @@ _DEFAULT_GATEWAY: Final = "/aigateways/SNOWFLAKE"
 _GATEWAY_PATH: Final = re.compile(r"/aigateways/[^/]+")
 _SYSTEMONE_ROUTE: Final = "v1/systemone"
 _MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_ENTRIES: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 
 
 def snowflake_gateway_base(api_base: str) -> str:
@@ -33,6 +34,32 @@ def _mapping(value: object) -> Mapping[str, object] | None:
         return _MAPPING.validate_python(value)
     except ValidationError:
         return None
+
+
+def _entries(value: object) -> tuple[object, ...]:
+    try:
+        return _ENTRIES.validate_python(value)
+    except ValidationError:
+        return ()
+
+
+def _raw_message(entry: object) -> Mapping[str, object] | None:
+    fields: Final = _mapping(entry)
+    return None if fields is None else _mapping(fields.get("raw_message"))
+
+
+def _detailed_answers(response: Mapping[str, object]) -> Mapping[str, object] | None:
+    raw_messages: Final = (_raw_message(entry) for entry in _entries(response.get("structured_output")))
+    return next((raw for raw in raw_messages if raw is not None and "answers" in raw), None)
+
+
+def _answered(response: Mapping[str, object]) -> Mapping[str, object]:
+    detailed: Final = None if "answers" in response else _detailed_answers(response)
+    if detailed is None:
+        return response
+    return MappingProxyType(
+        {**{key: value for key, value in response.items() if key != "structured_output"}, **detailed}
+    )
 
 
 def _systemone_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
@@ -90,7 +117,8 @@ class SnowflakeDecisionsConfig(BaseDecisionsConfig):
 
     def unwrap_response(self, payload: object) -> object:
         response: Final = _mapping(payload)
-        usage: Final = None if response is None else _mapping(response.get("usage"))
-        if response is None or usage is None:
+        if response is None:
             return payload
-        return MappingProxyType({**response, "usage": _systemone_usage(usage)})
+        answered: Final = _answered(response)
+        usage: Final = _mapping(answered.get("usage"))
+        return answered if usage is None else MappingProxyType({**answered, "usage": _systemone_usage(usage)})
