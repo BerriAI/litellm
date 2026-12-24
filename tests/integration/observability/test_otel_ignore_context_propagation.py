@@ -1,5 +1,7 @@
+import io
 import json
 import uuid
+import wave
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -462,3 +464,83 @@ def test_an_a2a_agent_call_continues_the_proxys_own_trace_while_ignoring_propaga
     assert (parent_id == CALLER_SPAN) is not rig.ignores, post.headers
     if source == "forwarded" or not rig.ignores:
         assert post.headers.get("tracestate") == (None if rig.ignores else CALLER_TRACESTATE), post.headers
+
+
+def _mcp_call_headers(call: Mapping[str, object]) -> dict[str, str]:
+    return {
+        name.decode() if isinstance(name, bytes) else str(name): value.decode()
+        if isinstance(value, bytes)
+        else str(value)
+        for name, value in dict(call["headers"]).items()
+    }
+
+
+@pytest.mark.parametrize("forwarding", [True, False], ids=["forwarding-server", "plain-server"])
+def test_an_mcp_tool_call_with_a_higher_version_traceparent_keeps_the_callers_session(
+    rig: Rig, forwarding: bool
+) -> None:
+    caller_trace_id: Final = uuid.uuid4().hex
+    with mcp_peer() as peer, rig.proxy.scenario() as scenario:
+        alias: Final = "trace" + uuid.uuid4().hex[:8]
+        register_mcp(scenario, peer, alias, **({"extra_headers": ["traceparent", "tracestate"]} if forwarding else {}))
+        caller: Final = McpCaller(
+            rig.proxy,
+            rig.proxy.key,
+            "server_mcp",
+            alias,
+            headers={"traceparent": f"01-{caller_trace_id}-{CALLER_SPAN}-01-future", "tracestate": CALLER_TRACESTATE},
+        )
+        peer.drain()
+        outcome: Final = caller.call(f"{alias}-add", {"a": 2, "b": 3})
+        assert outcome.ok, outcome.raw
+        (call,) = tool_calls(peer.drain())
+        sessions: Final = eventually(
+            lambda: rig.proxy.rows(
+                'SELECT session_id FROM "LiteLLM_SpendLogs" WHERE call_type = %s AND session_id = %s',
+                ("call_mcp_tool", caller_trace_id),
+            ),
+            lambda rows: len(rows) == 1,
+            seconds=70,
+        )
+
+    trace_id: Final = _mcp_call_headers(call)["traceparent"].split("-")[1]
+    assert sessions == [{"session_id": caller_trace_id}], sessions
+    assert (trace_id == caller_trace_id) is not rig.ignores, call
+
+
+def _transcription(_: Request) -> Reply:
+    return Reply(body=json.dumps({"text": "hello"}).encode())
+
+
+def _silence() -> bytes:
+    buffer: Final = io.BytesIO()
+    with wave.open(buffer, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(8000)
+        audio.writeframes(bytes(1600))
+    return buffer.getvalue()
+
+
+def test_a_transcription_with_an_empty_trace_id_form_field_keeps_the_callers_session(rig: Rig) -> None:
+    caller_trace_id: Final = uuid.uuid4().hex
+    with wire_server(_transcription) as upstream, rig.proxy.scenario() as scenario:
+        model: Final = scenario.model(
+            model="openai/whisper-1", api_base=upstream.url + "/v1", model_info={"mode": "audio_transcription"}
+        )
+        response: Final = rig.proxy.client.post(
+            "/v1/audio/transcriptions",
+            data={"model": model, "litellm_trace_id": ""},
+            files={"file": ("silence.wav", _silence(), "audio/wav")},
+            headers={"Authorization": f"Bearer {rig.proxy.key}", "traceparent": _caller_traceparent(caller_trace_id)},
+        )
+        assert response.status_code == 200, response.text
+        call_id: Final = response.headers["x-litellm-call-id"]
+        rows: Final = eventually(
+            lambda: rig.proxy.rows('SELECT session_id FROM "LiteLLM_SpendLogs" WHERE litellm_call_id = %s', (call_id,)),
+            lambda found: len(found) == 1,
+            seconds=70,
+        )
+
+    assert rows[0]["session_id"] == caller_trace_id, rows
+    assert (response.headers["traceresponse"].split("-")[1] != caller_trace_id) is rig.ignores, response.headers
