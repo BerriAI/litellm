@@ -738,7 +738,9 @@ def attempt_inherited_request(
     drops_key: Final = leaves_caller_key_behind(
         request, target_params, owner_provider, deployment_params, router_defaults
     )
-    inherited: Final = without(request, "api_key") if drops_key else request
+    inherited: Final = _without_caller_aws_fields_the_deployment_does_not_opt_in(
+        without(request, "api_key") if drops_key else request, deployment_params
+    )
     stamp: Final = forwarded_client_headers(request)
     if stamp is None or "headers" in target_params:
         return inherited
@@ -746,6 +748,17 @@ def attempt_inherited_request(
     out_of_scope: Final = rechecks_header_scope and stamp.model_group_scoped and not header_forwarding_admits()
     removed: Final = forwarded if out_of_scope else (forwarded & {"x-api-key"} if drops_key else frozenset[str]())
     return _without_forwarded_headers(inherited, stamp, removed)
+
+
+def _without_caller_aws_fields_the_deployment_does_not_opt_in(
+    request: Mapping[str, object], deployment_params: Mapping[str, object]
+) -> Mapping[str, object]:
+    if request_user_api_key_auth(request) is None:
+        return request
+    from litellm.proxy.auth.auth_utils import without_unopted_aws_fields
+    from litellm.proxy.proxy_server import current_general_settings
+
+    return without_unopted_aws_fields(request, deployment_params, current_general_settings())
 
 
 def forwarded_caller_authorization(kwargs: Mapping[str, object], deployment_params: Mapping[str, object]) -> str | None:

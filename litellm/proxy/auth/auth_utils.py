@@ -74,6 +74,7 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
 )
 from litellm.types.router import (
     CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS,
+    ConfigurableClientsideParamsCustomAuth,
     Deployment,
     DeploymentTypedDict,
     LiteLLMParamsTypedDict,
@@ -418,12 +419,15 @@ _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS: Final = _AWS_CREDENTIAL_READING
 )
 
 
-def _deployment_provider(litellm_params: LiteLLMParamsTypedDict) -> str | None:
+_AGENT_MODEL_PREFIX: Final = f"{LlmProviders.LITELLM_AGENT.value}/"
+
+
+def _deployment_provider(litellm_params: Mapping[str, object]) -> str | None:
     match litellm_params:
-        case {"custom_llm_provider": str(declared)} if declared:
+        case {"custom_llm_provider": str(declared)} if declared and declared != LlmProviders.LITELLM_AGENT.value:
             return declared
         case {"model": str(model)}:
-            return inferred_provider(model)
+            return inferred_provider(model.removeprefix(_AGENT_MODEL_PREFIX))
         case _:
             return None
 
@@ -1510,6 +1514,60 @@ def unopted_aws_field_error(
         None,
     )
     return _banned_param_error(unopted) if unopted is not None else None
+
+
+_ClientsideAuthParams: TypeAlias = list[str | ConfigurableClientsideParamsCustomAuth] | None
+_CLIENTSIDE_AUTH_PARAMS: Final[TypeAdapter[_ClientsideAuthParams]] = TypeAdapter(_ClientsideAuthParams)
+
+
+def _deployment_opt_ins(deployment_params: Mapping[str, object]) -> _ClientsideAuthParams:
+    try:
+        return _CLIENTSIDE_AUTH_PARAMS.validate_python(deployment_params.get("configurable_clientside_auth_params"))
+    except ValidationError:
+        return None
+
+
+def _unopted_aws_fields(body: Mapping[str, object], opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS) -> frozenset[str]:
+    return frozenset(
+        param
+        for param in AWS_CREDENTIAL_AND_REGION_PARAMS
+        if param in body and not _is_param_allowed(param, body[param], opt_ins)
+    )
+
+
+def _nested_without_unopted_aws_fields(
+    value: object, opt_ins: CONFIGURABLE_CLIENTSIDE_AUTH_PARAMS
+) -> Mapping[str, object] | None:
+    body: Final = _coerce_metadata_to_dict(value)
+    unopted: Final = _unopted_aws_fields(body, opt_ins) if body is not None else frozenset[str]()
+    if body is None or not unopted:
+        return None
+    return MappingProxyType({key: item for key, item in body.items() if key not in unopted})
+
+
+def without_unopted_aws_fields(
+    request: Mapping[str, object], deployment_params: Mapping[str, object], general_settings: Mapping[str, object]
+) -> Mapping[str, object]:
+    provider: Final = _deployment_provider(deployment_params)
+    if general_settings.get("allow_client_side_credentials") is True or (
+        provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
+    ):
+        return request
+    opt_ins: Final = _deployment_opt_ins(deployment_params)
+    unopted: Final = _unopted_aws_fields(request, opt_ins)
+    nested: Final = {
+        key: stripped
+        for key in _NESTED_CONFIG_KEYS
+        if (stripped := _nested_without_unopted_aws_fields(request.get(key), opt_ins)) is not None
+    }
+    if not unopted and not nested:
+        return request
+    return MappingProxyType(
+        {
+            **{key: value for key, value in request.items() if key not in unopted},
+            **{k: dict(v) for k, v in nested.items()},
+        }
+    )
 
 
 def deployment_reads_aws_fields(deployment: Deployment | None) -> bool:

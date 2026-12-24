@@ -6246,6 +6246,34 @@ def test_a_strategy_router_group_needs_an_opt_in_before_it_forwards_aws_fields(p
 
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
 @pytest.mark.parametrize(
+    "agent_params, is_allowed",
+    [
+        ({"model": "litellm_agent/bedrock/us.anthropic.claude-haiku-5-5"}, False),
+        ({"model": "bedrock/us.anthropic.claude-haiku-5-5", "custom_llm_provider": "litellm_agent"}, False),
+        ({"model": "litellm_agent/openai/gpt-6-luna"}, True),
+    ],
+    ids=["agent_prefix_on_bedrock", "agent_provider_on_bedrock", "agent_prefix_on_openai"],
+)
+def test_an_agent_deployment_is_judged_by_the_provider_it_wraps(
+    param: str, agent_params: dict[str, str], is_allowed: bool
+) -> None:
+    check: Final = partial(
+        is_request_body_safe,
+        request_body={"model": "agent", param: "caller-chosen"},
+        general_settings={},
+        llm_router=Router(model_list=[{"model_name": "agent", "litellm_params": agent_params}]),
+        model="agent",
+        served_models=("agent",),
+    )
+    if is_allowed:
+        assert check() is True
+        return
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        check()
+
+
+@pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
+@pytest.mark.parametrize(
     "placement",
     [
         lambda param: {param: None},

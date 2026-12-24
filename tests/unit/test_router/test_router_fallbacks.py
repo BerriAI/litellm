@@ -1642,6 +1642,93 @@ async def test_context_window_fallback_that_never_reached_anthropic_still_leaves
     assert not _carries_caller_key(aws.calls[0].request)
 
 
+def _pinned_and_region_opted_in_bedrock_router() -> Router:
+    params: Final = {"model": _AWS_FALLBACK_TARGETS["bedrock"][0], **_AWS_DEPLOYMENT_CREDENTIALS}
+    return Router(
+        model_list=[
+            {"model_name": "pinned", "litellm_params": dict(params)},
+            {
+                "model_name": "region-opted-in",
+                "litellm_params": {**params, "configurable_clientside_auth_params": ["aws_region_name"]},
+            },
+        ],
+        fallbacks=[{"region-opted-in": ["pinned"]}],
+        num_retries=0,
+    )
+
+
+def _proxy_caller_metadata() -> dict[str, object]:
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    return {"user_api_key_auth": UserAPIKeyAuth(api_key="<API_KEY>")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+@pytest.mark.parametrize(
+    ("model", "metadata", "general_settings", "expected_host"),
+    (
+        pytest.param("pinned", _proxy_caller_metadata(), {}, "bedrock-runtime.us-east-1.amazonaws.com", id="proxy-pinned"),
+        pytest.param(
+            "region-opted-in", _proxy_caller_metadata(), {}, "bedrock-runtime.us-west-2.amazonaws.com", id="proxy-opted-in"
+        ),
+        pytest.param(
+            "pinned",
+            _proxy_caller_metadata(),
+            {"allow_client_side_credentials": True},
+            "bedrock-runtime.us-west-2.amazonaws.com",
+            id="proxy-allows-client-side-credentials",
+        ),
+        pytest.param("pinned", {}, {}, "bedrock-runtime.us-west-2.amazonaws.com", id="sdk-caller"),
+    ),
+)
+async def test_proxy_caller_region_reaches_only_a_deployment_that_opts_in(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    metadata: dict[str, object],
+    general_settings: dict[str, object],
+    expected_host: str,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", general_settings)
+    bedrock: Final = respx_mock.post(host__regex=r"bedrock-runtime\..*\.amazonaws\.com").mock(
+        return_value=_aws_answer("bedrock")
+    )
+
+    await _pinned_and_region_opted_in_bedrock_router().acompletion(
+        model=model, messages=[{"role": "user", "content": "hi"}], aws_region_name="us-west-2", metadata=metadata
+    )
+
+    assert bedrock.calls[0].request.url.host == expected_host
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
+async def test_proxy_caller_null_keys_leave_a_pinned_fallback_signing_with_its_own_keys(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    bedrock: Final = respx_mock.post(host__regex=r"bedrock-runtime\..*\.amazonaws\.com").mock(
+        side_effect=(_aws_unavailable(), _aws_answer("bedrock"))
+    )
+
+    await _pinned_and_region_opted_in_bedrock_router().acompletion(
+        model="region-opted-in",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-west-2",
+        aws_access_key_id=None,
+        aws_secret_access_key=None,
+        metadata=_proxy_caller_metadata(),
+    )
+
+    fallback_request: Final = bedrock.calls[1].request
+    assert (bedrock.calls[0].request.url.host, fallback_request.url.host) == (
+        "bedrock-runtime.us-west-2.amazonaws.com",
+        "bedrock-runtime.us-east-1.amazonaws.com",
+    )
+    assert f"Credential={_AWS_DEPLOYMENT_CREDENTIALS['aws_access_key_id']}/" in fallback_request.headers["authorization"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
 async def test_aws_bearer_sent_to_bedrock_is_kept_on_a_bedrock_mantle_fallback(respx_mock: respx.MockRouter) -> None:
