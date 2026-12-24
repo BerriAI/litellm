@@ -492,6 +492,7 @@ def _logged_queue_request(
     monkeypatch: pytest.MonkeyPatch,
     headers: dict[str, str],
     key_metadata: dict[str, object] | None = None,
+    body: dict[str, object] | None = None,
 ) -> dict[str, object]:
     _queue_router(monkeypatch, default_priority=0)
     logger: Final = _QueueRequestLogger()
@@ -499,7 +500,7 @@ def _logged_queue_request(
     with auth_as(metadata=key_metadata or {}):
         response: Final = client.post(
             "/queue/chat/completions",
-            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], **(body or {})},
             headers=headers,
         )
     assert response.status_code == 200, response.text
@@ -543,11 +544,18 @@ def test_a_queued_call_logs_the_caller_headers_without_their_credentials(
     }
 
 
+@pytest.mark.parametrize(
+    ("opt_out", "body"),
+    [({"litellm-disable-message-redaction": "true"}, {}), ({}, {"turn_off_message_logging": False})],
+    ids=["header", "body"],
+)
 @pytest.mark.parametrize(("key_allows_opt_out", "redacted"), [(False, True), (True, False)])
-def test_a_queued_call_honors_the_message_redaction_opt_out_header_only_when_its_key_allows_it(
+def test_a_queued_call_honors_a_message_redaction_opt_out_only_when_its_key_allows_it(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     monkeypatch: pytest.MonkeyPatch,
+    opt_out: dict[str, str],
+    body: dict[str, object],
     key_allows_opt_out: bool,
     redacted: bool,
 ) -> None:
@@ -556,8 +564,9 @@ def test_a_queued_call_honors_the_message_redaction_opt_out_header_only_when_its
         client,
         auth_as,
         monkeypatch,
-        headers={"litellm-disable-message-redaction": "true"},
+        headers=opt_out,
         key_metadata={"allow_client_message_redaction_opt_out": key_allows_opt_out},
+        body=body,
     )
     assert should_redact_message_logging(logged_call) is redacted
 

@@ -1052,7 +1052,7 @@ def drop_client_set_user_api_key_metadata_fields(
             drop_client_set_user_api_key_fields(normalized_metadata_slot(data, slot))
 
 
-def _key_or_team_allows_client_message_redaction_opt_out(
+def key_or_team_allows_client_message_redaction_opt_out(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> bool:
     return _key_or_team_metadata_flag_is_true(
@@ -1082,7 +1082,9 @@ def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
     return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
 
 
-def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
+def strip_client_message_redaction_opt_out(data: dict[str, object], *, opt_out_allowed: bool) -> None:
+    if opt_out_allowed or litellm.turn_off_message_logging is not True:
+        return
     stripped: Final[list[str]] = []
     if _opts_out_of_message_redaction(data):
         stripped.append("turn_off_message_logging")
@@ -3753,7 +3755,7 @@ def caller_request_headers(
     return _cleaned_request_headers(
         request,
         general_settings,
-        allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
+        allow_client_message_redaction_opt_out=key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
     )
 
 
@@ -3794,7 +3796,7 @@ async def add_litellm_data_to_request(
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
-    _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    _allow_client_message_redaction_opt_out = key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
     drop_client_set_user_api_key_fields(_body)
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
@@ -4046,8 +4048,7 @@ async def add_litellm_data_to_request(
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
     _strip_client_callback_credentials(data)
 
-    if not _allow_client_message_redaction_opt_out and litellm.turn_off_message_logging is True:
-        _strip_client_message_redaction_opt_out(data)
+    strip_client_message_redaction_opt_out(data, opt_out_allowed=_allow_client_message_redaction_opt_out)
 
     # Fill in the proxy_server_request body snapshot now that metadata has
     # been parsed. Consumers (standard_logging_payload, lago,
