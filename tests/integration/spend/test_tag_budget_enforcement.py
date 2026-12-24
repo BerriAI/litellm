@@ -1,3 +1,4 @@
+import hashlib
 import os
 import uuid
 from pathlib import Path
@@ -162,6 +163,44 @@ def test_tag_new_counts_spend_from_creation_not_before(gateway: Gateway) -> None
         )
         assert blocked.status_code == 422, blocked.text
         assert "budget" in blocked.text.lower(), blocked.text
+
+
+def test_tag_new_admits_its_first_request_after_older_spend_is_written_to_the_database(gateway: Gateway) -> None:
+    tag: Final = f"tag-created-late-{uuid.uuid4().hex}"
+
+    def delete_tag() -> None:
+        gateway.post("/tag/delete", {"name": tag})
+
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model(input_cost_per_token=0.01, output_cost_per_token=0.01)
+        key: Final = scenario.key()
+
+        def tagged(text: str) -> httpx.Response:
+            return gateway.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": f"{text} {uuid.uuid4().hex}"}],
+                    "metadata": {"tags": [tag]},
+                },
+                key=key,
+            )
+
+        untracked: Final = tagged("spend before the tag exists")
+        assert untracked.status_code == 200, untracked.text
+        with Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"])) as cache:
+            eventually(lambda: float(cache.get(f"spend:tag:{tag}") or 0), lambda spend: spend > 0.0001, seconds=70)
+        gateway.post("/tag/new", {"name": tag, "max_budget": 0.0001})
+        scenario.cleanups.callback(delete_tag)
+        key_hash: Final = hashlib.sha256(key.encode()).hexdigest()
+        eventually(
+            lambda: read_rows('SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s', (key_hash,)),
+            lambda rows: float(str(rows[0]["spend"])) > 0,
+            seconds=70,
+        )
+        admitted: Final = tagged("first request under the new budget")
+        assert admitted.status_code == 200, admitted.text
 
 
 def test_tag_object_rpm_limit_rejects_the_second_request_across_keys(gateway: Gateway) -> None:
