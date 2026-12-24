@@ -6792,39 +6792,65 @@ class _PassThroughHookView:
     upstream_body: Mapping[str, object]
 
 
-async def _send_through_pass_through(
-    request: Request, strip_litellm_params: bool, auth: UserAPIKeyAuth
-) -> _PassThroughHookView:
-    pre_call_data: Final[list[dict[str, object]]] = []
-    post_call_data: Final[list[dict[str, object]]] = []
-    upstream_bodies: Final[list[bytes]] = []
+class _HeaderRecordingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(
+            guardrail_name="header-guardrail",
+            event_hook=[GuardrailEventHooks.pre_call, GuardrailEventHooks.post_call],
+            default_on=True,
+        )
+        self.pre_call_data: list[dict[str, object]] = []
+        self.post_call_data: list[dict[str, object]] = []
 
-    def capture_hook_context(**kwargs: dict[str, object]) -> dict[str, object]:
-        context: Final = kwargs["data"].get("proxy_server_request")
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        context: Final = data.get("proxy_server_request")
         if isinstance(context, dict):
             context["headers"]["hl-roundtrip-id"] = "stamped-by-pre-call"
-        pre_call_data.append(copy.copy(kwargs["data"]))
-        return kwargs["data"]
+        self.pre_call_data.append(copy.copy(data))
+        return data
+
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        self.post_call_data.append(copy.copy(data))
+        return response
+
+
+async def _send_through_pass_through(
+    request: Request, strip_litellm_params: bool, auth: UserAPIKeyAuth, monkeypatch: pytest.MonkeyPatch
+) -> _PassThroughHookView:
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    guardrail: Final = _HeaderRecordingGuardrail()
+    upstream_bodies: Final[list[bytes]] = []
 
     def logged_metadata() -> Mapping[str, object]:
-        logging_obj: Final = pre_call_data[0]["litellm_logging_obj"]
+        logging_obj: Final = guardrail.pre_call_data[0]["litellm_logging_obj"]
         assert isinstance(logging_obj, LiteLLMLoggingObj)
         return dict(logging_obj.model_call_details["litellm_params"]["metadata"])
-
-    def capture_post_call_context(**kwargs: dict[str, object]) -> object:
-        post_call_data.append(copy.copy(kwargs["data"]))
-        return kwargs["response"]
 
     def upstream(upstream_request: httpx.Request) -> httpx.Response:
         upstream_bodies.append(upstream_request.read())
         return httpx.Response(200, json={"ok": True}, request=upstream_request)
 
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
     fake_client, cleanup = _inject_fake_passthrough_client(httpx.MockTransport(upstream), timeout=None)
     try:
         with ExitStack() as stack:
-            mock_proxy_logging, _ = _enter_relay_logging_mocks(stack, {})
-            mock_proxy_logging.pre_call_hook = AsyncMock(side_effect=capture_hook_context)
-            mock_proxy_logging.post_call_success_hook = AsyncMock(side_effect=capture_post_call_context)
+            stack.enter_context(
+                patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+            )
+            stack.enter_context(
+                patch(
+                    "litellm.proxy.pass_through_endpoints.pass_through_endpoints.pass_through_endpoint_logging.pass_through_async_success_handler",
+                    new=AsyncMock(return_value=None),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    GLOBAL_LOGGING_WORKER,
+                    "ensure_initialized_and_enqueue",
+                    new=MagicMock(side_effect=lambda async_coroutine: async_coroutine.close()),
+                )
+            )
             response: Final = await pass_through_request(
                 request=request,
                 target="http://upstream.test/v1/messages",
@@ -6839,10 +6865,10 @@ async def _send_through_pass_through(
 
     assert response.status_code == 200
     return _PassThroughHookView(
-        pre_call_context=pre_call_data[0].get("proxy_server_request"),
-        pre_call_metadata=dict(pre_call_data[0].get("metadata") or {}),
-        post_call_context=post_call_data[0].get("proxy_server_request"),
-        post_call_metadata=dict(post_call_data[0].get("metadata") or {}),
+        pre_call_context=guardrail.pre_call_data[0].get("proxy_server_request"),
+        pre_call_metadata=dict(guardrail.pre_call_data[0].get("metadata") or {}),
+        post_call_context=guardrail.post_call_data[0].get("proxy_server_request"),
+        post_call_metadata=dict(guardrail.post_call_data[0].get("metadata") or {}),
         logged_metadata=logged_metadata(),
         upstream_body=json.loads(upstream_bodies[0]),
     )
@@ -6877,7 +6903,9 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
         body,
     )
 
-    view: Final = await _send_through_pass_through(request, strip_litellm_params, UserAPIKeyAuth(api_key=virtual_key))
+    view: Final = await _send_through_pass_through(
+        request, strip_litellm_params, UserAPIKeyAuth(api_key=virtual_key), monkeypatch
+    )
     hook_context: Final = view.pre_call_context
 
     assert isinstance(hook_context, dict)
@@ -6899,7 +6927,9 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
 
 
 @pytest.mark.asyncio
-async def test_pass_through_pre_call_hook_url_hides_a_virtual_key_sent_as_the_key_query_param() -> None:
+async def test_pass_through_pre_call_hook_url_hides_a_virtual_key_sent_as_the_key_query_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     virtual_key: Final = f"sk-{uuid.uuid4().hex}"
     request: Final = _client_json_request(
         "/gemini/v1beta/models/gemini-3.8-flash:generateContent",
@@ -6909,7 +6939,7 @@ async def test_pass_through_pre_call_hook_url_hides_a_virtual_key_sent_as_the_ke
     )
 
     hook_context: Final = (
-        await _send_through_pass_through(request, strip_litellm_params=True, auth=UserAPIKeyAuth())
+        await _send_through_pass_through(request, strip_litellm_params=True, auth=UserAPIKeyAuth(), monkeypatch=monkeypatch)
     ).pre_call_context
 
     assert isinstance(hook_context, dict)
