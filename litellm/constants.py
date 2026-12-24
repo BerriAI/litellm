@@ -1060,7 +1060,11 @@ RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS: Final = 1.0
 RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS: Final = 30.0
 RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS: Final = 32
 RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE: Final = 1024
-MODEL_INFO_CACHE_SIZE: Final = get_env_int("MODEL_INFO_CACHE_SIZE", 8192)
+MODEL_INFO_CACHE_SIZE: Final = get_env_int(
+    "MODEL_INFO_CACHE_SIZE",
+    DEFAULT_MAX_LRU_CACHE_SIZE if (os.getenv("DEFAULT_MAX_LRU_CACHE_SIZE") or "").strip() else 8192,
+)
+PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER: Final = PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS | {"huggingface"}
 
 SUBSCRIPTION_BACKED_PROVIDERS: Final = frozenset({"chatgpt"})
 PROVIDERS_WHOSE_ROW_DESCRIBES_AN_UNPREFIXED_BASE_MODEL: Final = frozenset({"github_copilot"})
@@ -1405,6 +1409,7 @@ _openai_like_providers: Final[list[str]] = [
     "lemonade",
     "watsonx",
     "inferenceapis",
+    "cysuo",
 ]  # private helper. similar to openai but require some custom auth / endpoint handling, so can't use the openai sdk
 # well supported replicate llms
 replicate_models: Final[set[str]] = set(
@@ -2080,6 +2085,8 @@ CLI_SSO_SESSION_CACHE_KEY_PREFIX: Final = "cli_sso_session"
 CLI_SSO_SESSION_TTL_SECONDS: Final = 600
 CLI_SESSION_KEY_PREFIX: Final = "cli-session"
 JWT_SESSION_KEY_PREFIX: Final = "jwt-session"
+JWT_SESSION_KEY_MAX_USER_ID_BYTES: Final = 512
+JWT_SESSION_KEY_HASHED_USER_ID_PREFIX: Final = "sha256:"
 # Support both CLI_JWT_EXPIRATION_HOURS and LITELLM_CLI_JWT_EXPIRATION_HOURS for backwards compatibility
 CLI_JWT_EXPIRATION_HOURS: Final = get_env_int(
     "CLI_JWT_EXPIRATION_HOURS", get_env_int("LITELLM_CLI_JWT_EXPIRATION_HOURS", 24)

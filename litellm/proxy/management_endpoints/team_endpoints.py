@@ -133,6 +133,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
+from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
@@ -1891,6 +1892,13 @@ def _should_auto_add_team_creator(
 
 
 #### TEAM MANAGEMENT ####
+async def _license_blocks_new_team(license_check: LicenseCheck, prisma_client: PrismaClient) -> bool:
+    if license_check.team_limit() is None:
+        return False
+    total_teams: Final = await _team_db(prisma_client).count()
+    return total_teams > 0 and license_check.is_team_count_over_limit(team_count=total_teams)
+
+
 @router.post(
     "/team/new",
     tags=["team management"],
@@ -2090,9 +2098,7 @@ async def new_team(
         )
 
         # Check if license is over limit
-        if _license_check.team_limit() is not None and _license_check.is_team_count_over_limit(
-            team_count=await _team_db(prisma_client).count()
-        ):
+        if await _license_blocks_new_team(_license_check, prisma_client):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
@@ -7850,9 +7856,6 @@ class _TeamDailyActivityScope(NamedTuple):
     api_key_filter: str | list[str] | None  # mutable-ok: downstream daily-activity signatures take str | list unions
 
 
-_EVERY_TEAM_ALIAS_SQL: Final = 'SELECT team_id, team_alias FROM "LiteLLM_TeamTable"'
-
-
 class _TeamAliasRow(TypedDict):
     team_id: ReadOnly[str]
     team_alias: ReadOnly[str | None]
@@ -7864,7 +7867,7 @@ _TEAM_ALIAS_ROWS: Final = TypeAdapter(tuple[_TeamAliasRow, ...])
 async def _alias_metadata_of_every_team(
     prisma_client: PrismaClient,
 ) -> dict[str, dict[str, object]]:  # mutable-ok: entity_metadata_field shape
-    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await prisma_client.db.query_raw(_EVERY_TEAM_ALIAS_SQL))
+    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await _team_db(prisma_client).group_by(by=["team_id", "team_alias"]))
     return {row["team_id"]: {"team_alias": row["team_alias"]} for row in rows}
 
 
