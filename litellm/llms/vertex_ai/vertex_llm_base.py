@@ -15,12 +15,13 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar
 from urllib.parse import urlparse
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, VERTEX_AI_TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
@@ -704,6 +705,8 @@ class VertexBase:
 
         token_state: Final = getattr(credentials, "token_state", None)
         if isinstance(token_state, _TokenState):
+            if token_state == _TokenState.STALE and self._expires_within_safety_margin(credentials):
+                return _TokenState.INVALID
             return token_state
         # Fallback for credentials without a real token_state (e.g. mocks)
         if getattr(credentials, "expired", True):
@@ -711,6 +714,15 @@ class VertexBase:
         if getattr(credentials, "valid", False):
             return _TokenState.FRESH
         return _TokenState.INVALID
+
+    @staticmethod
+    def _expires_within_safety_margin(credentials: _VertexCredentialsObject) -> bool:
+        from google.auth import _helpers
+
+        expiry: Final = getattr(credentials, "expiry", None)
+        if not isinstance(expiry, datetime):
+            return False
+        return (expiry - _helpers.utcnow()).total_seconds() <= VERTEX_AI_TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS
 
     async def _load_and_cache_credentials(
         self,

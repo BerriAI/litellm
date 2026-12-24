@@ -22,7 +22,11 @@ import pytest
 import requests
 import responses
 
-from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE, DEFAULT_MAX_RECURSE_DEPTH
+from litellm.constants import (
+    DEFAULT_MAX_LRU_CACHE_SIZE,
+    DEFAULT_MAX_RECURSE_DEPTH,
+    VERTEX_AI_TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS,
+)
 
 
 import litellm
@@ -2622,6 +2626,31 @@ async def test_expired_credentials_shared_by_an_inferred_and_an_explicit_project
 
         assert tokens == (("token-2", "shared"), ("token-2", "shared"))
         assert len(oauth.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_token_about_to_expire_is_replaced_before_use_and_an_earlier_stale_one_is_still_served() -> None:
+    vertex: Final = VertexBase()
+    minted: Final = datetime(2025, 1, 1)
+    expiry: Final = minted + timedelta(seconds=3600)
+    credentials: Final = _authorized_user_cache_credentials("expiry-edge")
+
+    def token_response(request: requests.PreparedRequest) -> tuple[int, dict[str, str], str]:
+        return 200, {}, json.dumps({"access_token": f"token-{len(oauth.calls) + 1}", "expires_in": 3600})
+
+    with patch("google.auth._helpers.utcnow", return_value=minted) as clock, responses.RequestsMock() as oauth:
+        oauth.add_callback(responses.POST, "https://oauth2.googleapis.com/token", callback=token_response)
+        assert await vertex.get_access_token_async(credentials, "unit-project") == ("token-1", "unit-project")
+
+        refreshed: Final = expiry - timedelta(seconds=VERTEX_AI_TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS + 1)
+        clock.return_value = refreshed
+        assert await vertex.get_access_token_async(credentials, "unit-project") == ("token-1", "unit-project")
+        await asyncio.gather(*vertex._background_refresh_tasks.values())
+        assert len(oauth.calls) == 2
+
+        clock.return_value = refreshed + timedelta(seconds=3600 - VERTEX_AI_TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS)
+        assert await vertex.get_access_token_async(credentials, "unit-project") == ("token-3", "unit-project")
+        assert len(oauth.calls) == 3
 
 
 def test_callers_that_join_a_rejected_google_token_fetch_share_its_error_and_the_next_call_retries() -> None:

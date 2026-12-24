@@ -921,6 +921,7 @@ OPENAI_MODEL_NAME_MAX_DASHES: Final = 16
 COST_MAP_KEY_MAX_SEGMENTS: Final = 8
 OPENAI_CHAT_MODES: Final = frozenset({"chat", "responses"})
 VERTEX_BATCH_PREDICTION_JOBS_ROUTE: Final = "batchPredictionJobs"
+VERTEX_AI_TOKEN_EXPIRY_SAFETY_MARGIN_SECONDS: Final = 30
 ANTHROPIC_WEB_SEARCH_TOOL_MAX_USES: Final = {
     "low": 1,
     "medium": 5,
