@@ -1041,6 +1041,8 @@ class TestModelManagementAuthChecks:
             ({"access_groups": ["a", "my-tag"]}, ["a"]),
             ({"access_groups": "ab"}, ["a"]),
             ({"access_groups": [7]}, ["7"]),
+            ({"access_groups": "ab"}, ["a", "b"]),
+            ({"access_groups": ["a"]}, "abc"),
             ({"team_id": "other_team", "access_groups": ["a", "my-tag"]}, ["a"]),
         ],
     )

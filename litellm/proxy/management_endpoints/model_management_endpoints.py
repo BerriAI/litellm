@@ -2976,7 +2976,7 @@ def _access_groups_value(model_info: ModelInfo | None) -> object:
 
 def _access_group_names(value: object) -> frozenset[str] | None:
     if isinstance(value, str):
-        return frozenset(value)
+        return None if value else frozenset()
     try:
         items: Final = _OBJECT_LIST.validate_python(value)
     except ValidationError:
