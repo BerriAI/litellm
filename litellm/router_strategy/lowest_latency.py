@@ -97,6 +97,16 @@ def _shared_usage_key(model_group: str, deployment_id: str, minute: str, kind: L
     return f"{_SHARED_USAGE_KEY_PREFIX}:{len(model_group)}:{model_group}:{deployment_id}:{minute}:{kind}"
 
 
+def _configured_limit(deployment: Mapping[str, object], kind: Literal["tpm", "rpm"]) -> float:
+    sections: Final = (
+        deployment,
+        as_str_mapping(deployment.get("litellm_params")) or {},
+        as_str_mapping(deployment.get("model_info")) or {},
+    )
+    limits: Final = (section.get(kind) for section in sections)
+    return next((limit for limit in limits if isinstance(limit, (int, float))), float("inf"))
+
+
 def _limited_deployment_id(deployment: Mapping[str, object]) -> str | None:
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
     sections: Final = (deployment, as_str_mapping(deployment.get("litellm_params")) or {}, model_info)
@@ -586,7 +596,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
     def _get_available_deployments(
         self,
         model_group: str,
-        healthy_deployments: list,
+        healthy_deployments: Sequence[Mapping[str, Any]],
         input_tokens: Callable[[object], int],
         request_kwargs: dict | None = None,
         request_count_dict: dict | None = None,
@@ -636,19 +646,10 @@ class LowestLatencyLoggingHandler(CustomLogger):
             if _deployment is None:
                 continue  # skip to next one
 
-            _deployment_tpm = (
-                _deployment.get("tpm", None)
-                or _deployment.get("litellm_params", {}).get("tpm", None)
-                or _deployment.get("model_info", {}).get("tpm", None)
-                or float("inf")
-            )
-
-            _deployment_rpm = (
-                _deployment.get("rpm", None)
-                or _deployment.get("litellm_params", {}).get("rpm", None)
-                or _deployment.get("model_info", {}).get("rpm", None)
-                or float("inf")
-            )
+            _deployment_tpm = _configured_limit(_deployment, "tpm")
+            _deployment_rpm = _configured_limit(_deployment, "rpm")
+            if _deployment_tpm <= 0 or _deployment_rpm <= 0:
+                continue
             item_latency = item_map.get("latency_normalized", [])
             item_ttft_latency = item_map.get("time_to_first_token_seconds", [])
             item_rpm = item_map.get(precise_minute, {}).get("rpm", 0)
