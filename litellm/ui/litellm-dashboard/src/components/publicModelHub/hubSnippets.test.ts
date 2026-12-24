@@ -33,6 +33,21 @@ describe("model snippets", () => {
     expect(snippet).not.toContain("ui.example.com");
   });
 
+  it("shows a rerank request for a rerank model instead of a chat call", () => {
+    const snippet = modelSnippet(model({ model_group: "example-reranker", mode: "rerank" }));
+    expect(snippet).toContain("https://gateway.example.com/rerank");
+    expect(snippet).toContain('"query":');
+    expect(snippet).toContain('"documents": [');
+    expect(snippet).not.toContain("chat.completions");
+  });
+
+  it("still generates an embeddings call for an embedding model", () => {
+    vi.stubGlobal("window", { location: { origin: "http://ui.example.com" } });
+    const snippet = modelSnippet(model({ model_group: "example-embedder", mode: "embedding" }));
+    expect(snippet).toContain("client.embeddings.create(");
+    expect(snippet).not.toContain("/rerank");
+  });
+
   it("offers cURL for chat models but not embeddings", () => {
     expect(curlSnippet(model({ mode: "chat" }))).toContain("curl https://gateway.example.com/v1/chat/completions");
     expect(curlSnippet(model({ mode: undefined }))).not.toBeNull();

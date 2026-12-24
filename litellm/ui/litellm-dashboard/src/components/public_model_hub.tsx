@@ -58,7 +58,7 @@ import { getEndpointType } from "@/components/chat_ui/mode_endpoint_mapping";
 import { MessageType } from "@/components/chat_ui/types";
 import { getProviderLogoAndName } from "./provider_info_helpers";
 import { isDecisionMode } from "@/lib/decisionModels";
-import { modelUsageExample } from "@/components/AIHub/modelUsageExample";
+import { hasDedicatedUsageExample, modelUsageExample } from "@/components/AIHub/modelUsageExample";
 import { filterBySearchTerm, rankBySearchRelevance } from "@/utils/searchUtils";
 import { ModelCustomMetadata } from "@/components/AIHub/ModelCustomMetadata";
 import { DeploymentPricingBreakdown } from "@/components/molecules/models/DeploymentPricingBreakdown";
@@ -71,7 +71,7 @@ interface PublicModelHubProps {
 }
 
 const usageExample = (model: ModelGroupInfo): string =>
-  isDecisionMode(model.mode)
+  hasDedicatedUsageExample(model.mode)
     ? modelUsageExample(model.mode, getProxyBaseUrl(), model.model_group, getGlobalLitellmHeaderName())
     : generateCodeSnippet({
         apiKeySource: "custom",

@@ -1,4 +1,4 @@
-import { modelUsageExample } from "@/components/AIHub/modelUsageExample";
+import { hasDedicatedUsageExample, modelUsageExample } from "@/components/AIHub/modelUsageExample";
 import type { Plugin } from "@/components/claude_code_plugins/types";
 import { formatInstallCommand } from "@/components/claude_code_plugins/helpers";
 import { generateCodeSnippet } from "@/components/chat_ui/CodeSnippets";
@@ -35,7 +35,7 @@ export const passThroughSnippet = (model: ModelGroupInfo): string | null => {
 export const modelSnippet = (model: ModelGroupInfo): string => {
   if (model.mode === "passthrough" || model.pass_through_path) return passThroughSnippet(model) ?? "";
   const name = wildcardExample(model.model_group);
-  if (isDecisionMode(model.mode)) {
+  if (hasDedicatedUsageExample(model.mode)) {
     return modelUsageExample(model.mode, gatewayUrl(), name, getGlobalLitellmHeaderName());
   }
   const params: Parameters<typeof generateCodeSnippet>[0] = {

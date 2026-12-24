@@ -409,6 +409,19 @@ describe("PublicModelHub", () => {
     expect(example).not.toHaveTextContent("chat.completions");
   });
 
+  it("shows a rerank model's usage example on /rerank with a query and documents instead of chat completions", async () => {
+    respondWith([model({ model_group: "example-reranker", providers: ["infinity"], mode: "rerank" })]);
+    renderHub();
+
+    fireEvent.click(await screen.findByRole("button", { name: "example-reranker" }));
+
+    const example = (await screen.findByText(/\/rerank/)).closest("pre");
+    expect(example).toHaveTextContent('"model": "example-reranker"');
+    expect(example).toHaveTextContent('"query":');
+    expect(example).toHaveTextContent('"documents": [');
+    expect(example).not.toHaveTextContent("chat.completions");
+  });
+
   it("keeps the chat completions usage example for a chat model", async () => {
     renderHub();
 
