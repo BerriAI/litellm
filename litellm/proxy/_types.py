@@ -2459,10 +2459,12 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
 
     disable_spend_logs: bool = Field(
         False,
+        strict=True,
         description="Do not persist request details to SpendLogs. Spend accounting remains enabled.",
     )
     disable_error_logs: bool = Field(
         False,
+        strict=True,
         description="Do not persist request details for failed requests. Spend accounting remains enabled.",
     )
 

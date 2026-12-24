@@ -444,6 +444,41 @@ def test_config_field_update_persists_request_log_flags(
     assert ps.disable_spend_logs is (flag == "disable_spend_logs")
 
 
+@pytest.mark.parametrize("flag", ["disable_spend_logs", "disable_error_logs"])
+@pytest.mark.parametrize("value", ["true", "yes", "on", 1])
+def test_config_field_update_rejects_non_boolean_request_log_flags(
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager[object]],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    flag: str,
+    value: str | int,
+) -> None:
+    """A truthy string must not be stored as-is: the runtime checks only honor a real boolean."""
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table: Final = _install_litellm_config(mock_prisma)
+    table.find_first = AsyncMock(return_value=None)
+    table.upsert = AsyncMock(return_value={"param_value": {flag: value}})
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    _seed_settings_store(monkeypatch, {})
+    monkeypatch.setattr(ps, "general_settings", {})
+    monkeypatch.setattr(ps, "disable_spend_logs", False)
+
+    with auth_as(LitellmUserRoles.PROXY_ADMIN):
+        response: Final = client.post(
+            "/config/field/update",
+            json={"field_name": flag, "field_value": value, "config_type": "general_settings"},
+        )
+
+    assert response.status_code == 400, response.text
+    assert "Invalid type of field value" in response.json()["detail"]["error"]
+    table.upsert.assert_not_awaited()
+    assert flag not in ps.general_settings
+    assert ps.disable_spend_logs is False
+
+
 def test_config_field_update_non_admin_rejected(client, auth_as, mock_prisma, monkeypatch):
     """Non-admin cannot update config fields — returns 400 with not-allowed
     detail (handler uses 400 for the auth gate, not 403)."""
