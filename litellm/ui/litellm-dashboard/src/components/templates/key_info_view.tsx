@@ -68,6 +68,8 @@ import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolset
 import { useTeamMemberBudgets } from "@/app/(dashboard)/hooks/teams/useTeamMemberBudgets";
 import { extractMcpEntitlement } from "../mcp_server_management/mcpEntitlement";
 import ObjectPermissionsView from "../object_permissions_view";
+import { useAccessGroups } from "@/app/(dashboard)/hooks/accessGroups/useAccessGroups";
+import { mcpKeyOwnedAccessGroups } from "../mcp_server_management/effectiveMcpServers";
 import { RegenerateKeyModal } from "../organisms/RegenerateKeyModal";
 import { parseErrorMessage } from "../shared/errorUtils";
 import { appliedBudgets, type AppliedBudget } from "../shared/appliedBudgets";
@@ -126,6 +128,7 @@ export default function KeyInfoView({
   const controlPlane = useControlPlane();
   const enterpriseRegenTooltip = premiumUser ? undefined : t("keyDetail.keyInfoView.header.enterpriseOnly");
   const accessGroupNames = useModelAccessGroupNames();
+  const { data: accessGroups } = useAccessGroups();
   const activityDateRange = useActivityDateRange();
   const [activeTab, setActiveTab] = useUrlTab(
     ["overview", "activity", "lens", "savings", "auto-router-usage", "settings"],
@@ -1253,6 +1256,14 @@ export default function KeyInfoView({
                       variant="inline"
                       className="pt-4 border-t border-border"
                       accessToken={accessToken}
+                      toolGrantingAccessGroups={mcpKeyOwnedAccessGroups(
+                        currentKeyData.access_group_ids ?? [],
+                        accessGroups,
+                        {
+                          teamId: currentKeyData.team_id,
+                          keyToken: currentKeyData.token,
+                        },
+                      )}
                     />
 
                     <LoggingSettingsView

@@ -6,11 +6,11 @@ import { createApiClient } from "@/lib/http/client";
 import { refusal, type Refusal, type SyncResult } from "./discoveryRefusal";
 import type { Health, Inventory, SyncQueued } from "./discoveryTypes";
 
-const client = createApiClient({
+export const client = createApiClient({
   getBaseUrl: () => getProxyBaseUrl(),
   getAuthHeaderName: () => getGlobalLitellmHeaderName(),
 });
-const base = "/v1/agents/discovery";
+export const base = "/v1/agents/discovery";
 
 export type InventoryPage = Inventory & { source: string; state: "listed" | "missing" };
 
@@ -84,6 +84,7 @@ export function useDiscovery(token: string) {
   const [unknownSource, setUnknownSource] = useState<string>();
   const [revoked, setRevoked] = useState(false);
   const refusals = useRef(0);
+  const reading = useRef<AbortController>(undefined);
   const selectionKey = JSON.stringify([source, state, cursor, refresh]);
   const healthOnly = conflict === selectionKey;
 
@@ -99,6 +100,7 @@ export function useDiscovery(token: string) {
   // A change of `revoked` restarts this effect, so the next read asks for the whole inventory.
   useEffect(() => {
     const controller = new AbortController();
+    reading.current = controller;
     const { signal } = controller;
     const query = { state, source_id: source || undefined, cursor: cursor || undefined };
     let loading = false;
@@ -177,6 +179,13 @@ export function useDiscovery(token: string) {
     }
   }
 
+  function changed(change?: (old: Health) => Partial<Health>) {
+    // A read sent before the change must not undo it.
+    reading.current?.abort();
+    if (change) setPage((old) => old && { ...old, ...change(old) });
+    setRefresh((value) => value + 1);
+  }
+
   const previous = page && (page.source !== source || page.state !== state) ? page : undefined;
 
   return {
@@ -193,6 +202,8 @@ export function useDiscovery(token: string) {
     restartRequired: Boolean(previous || conflict || source === unknownSource),
     startOver,
     nextPage,
+    changed,
+    accessLost: revoke,
     ...syncRequests,
   };
 }

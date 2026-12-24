@@ -25,6 +25,7 @@ const METRIC_LABELS = new Map<string, ParseKeys>([
   ["metrics.avg_response_time_ms", "activityMetrics.series.avgResponseTimeMs"],
   ["metrics.cache_read_input_tokens", "activityMetrics.series.cacheReadInputTokens"],
   ["metrics.cache_creation_input_tokens", "activityMetrics.series.cacheCreationInputTokens"],
+  ["cache_hit_rate", "activityMetrics.series.cacheHitRate"],
 ]);
 
 export const formatCategoryName = (name: string, t = i18n.t): string => {

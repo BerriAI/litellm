@@ -178,7 +178,9 @@ _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
 _CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,8}")
-_CLAUDE_CODE_TAG_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+_CLAUDE_CODE_TAG_WORD: Final = r"[A-Za-z]{1,16}[0-9]{0,3}"
+_CLAUDE_CODE_TAG_PATTERN: Final = rf"(?=.{{1,32}}\Z){_CLAUDE_CODE_TAG_WORD}(?:[_.-]{_CLAUDE_CODE_TAG_WORD})*"
+_CLAUDE_CODE_TAG_RE: Final = re.compile(_CLAUDE_CODE_TAG_PATTERN)
 _CLAUDE_CODE_TURN_ORIGINS: Final = (
     "human",
     "sdk",
@@ -199,7 +201,10 @@ _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
         "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
         "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
         "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_entrypoint": re.compile(rf"claude-desktop-3p|{_CLAUDE_CODE_TAG_PATTERN}"),
         "cc_gateway": re.compile(r"1|env"),
+        "cc_prev_req": re.compile(rf"req_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
+        "cc_project": re.compile(rf"claude_proj_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
     }
 )
 OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
@@ -632,7 +637,8 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
 
 
 def _is_claude_code_billing_field(key: str, value: str) -> bool:
-    """A known field must hold its own shape. Any other `cc_` field may hold one short tag, never prose."""
+    """A known field must hold its own shape. Any other `cc_` field may hold one short tag of
+    plain words. Prose and credential-shaped values stay in the guardrail scan."""
     value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key, _CLAUDE_CODE_TAG_RE)
     is_known_or_tag_key: Final = key in _CLAUDE_CODE_BILLING_FIELD_VALUES or (
         key.startswith("cc_") and _CLAUDE_CODE_TAG_RE.fullmatch(key) is not None
@@ -1397,10 +1403,11 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         model does not resolve under that provider or the resolved entry has no
         opinion on ``key``.
         """
+        from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
         from litellm.utils import get_model_info_helper
 
         try:
-            resolved_model, resolved_provider, _, _ = litellm.get_llm_provider(
+            resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(
                 model=model, custom_llm_provider=custom_llm_provider
             )
             value: Final = get_model_info_helper(model=resolved_model, custom_llm_provider=resolved_provider).get(key)

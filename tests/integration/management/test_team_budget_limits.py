@@ -28,7 +28,7 @@ import pytest
 
 from litellm.proxy.utils import hash_token
 
-from tests.integration._support.actors import Actor
+from tests.integration._support.actors import Actor, ActorSet, GatewayClient, ManagementDatabase, ScratchResources
 from tests.integration._support.actors import create_scratch_org, create_scratch_team
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -102,6 +102,18 @@ _ORG_MODEL_SCENARIOS = [
         {"models": ["any-model-at-all"]},
         200,
     ),
+    (
+        "org_models/no_default_models_accepted",
+        ["allowed-model"],
+        {"models": ["no-default-models"]},
+        200,
+    ),
+    (
+        "org_models/no_default_models_does_not_excuse_other_models",
+        ["allowed-model"],
+        {"models": ["no-default-models", "forbidden-model"]},
+        400,
+    ),
 ]
 
 
@@ -137,6 +149,34 @@ async def test_check_org_team_limits_models_subset(
 
     rows = await db.db.litellm_teamtable.find_many(where={"team_id": team_id})
     assert len(rows) == (1 if expected_status == 200 else 0)
+
+
+@pytest.mark.parametrize(
+    "team_models,status",
+    [(["no-default-models"], 200), (["no-default-models", "forbidden-model"], 400)],
+)
+async def test_team_update_to_no_default_models_passes_the_org_model_check(
+    team_models: list[str],
+    status: int,
+    gateway_client: GatewayClient,
+    db: ManagementDatabase,
+    resources: ScratchResources,
+    actors: ActorSet,
+) -> None:
+    org_id: Final = await create_scratch_org(db, resources.prefix, models=["allowed-model"])
+    team_id: Final = await create_scratch_team(
+        db, resources.tag("team"), organization_id=org_id, models=["allowed-model"]
+    )
+
+    updated: Final = await gateway_client.post(
+        "/team/update",
+        headers={"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"},
+        json={"team_id": team_id, "models": team_models},
+    )
+
+    assert updated.status_code == status, updated.text
+    row: Final = await db.db.litellm_teamtable.find_unique(where={"team_id": team_id})
+    assert row.models == (team_models if status == 200 else ["allowed-model"])
 
 
 # ---------------------------------------------------------------------------

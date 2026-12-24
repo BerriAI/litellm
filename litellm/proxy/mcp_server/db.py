@@ -783,11 +783,10 @@ def _audit_row(
     """The row as the typed server. A row that no longer reads must not fail a change already committed."""
     if row is None or isinstance(row, LiteLLM_MCPServerTable):
         return row
-    try:
-        return next(iter(_readable_mcp_servers((row,))), None)
-    except ValueError:
+    server: Final = readable_mcp_server(row)
+    if server is None:
         verbose_proxy_logger.warning("Cannot read MCP server %s for audit", row.server_id)
-        return None
+    return server
 
 
 def _report_change(
@@ -978,6 +977,14 @@ def decrypt_credentials(
                 return_original_value=True,
             )
     return credentials
+
+
+def readable_mcp_server(row: "prisma_db_models.LiteLLM_MCPServerTable") -> LiteLLM_MCPServerTable | None:
+    """None when the row no longer reads as a server."""
+    try:
+        return next(iter(_readable_mcp_servers((row,))), None)
+    except ValueError:
+        return None
 
 
 def _readable_mcp_servers(
