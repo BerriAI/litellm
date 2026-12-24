@@ -385,6 +385,7 @@ def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, ob
     logprobs: Final = _logprobs_by_chunk(
         getattr(choice, "logprobs", None), tuple(chunk.delta.content or "" for chunk in chunks)
     )
+    set_extra_attribute(choice, "logprobs", None)  # each frame copies the response, and gets its own logprobs
     for index, chunk in enumerate(chunks):
         yield _replay_frame(
             response,
