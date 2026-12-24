@@ -121914,10 +121914,10 @@
         "litellm_provider": "fal_ai",
         "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 1080p rate"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.32,
-        "output_cost_per_second_1080p": 0.32,
-        "output_cost_per_second_480p": 0.08,
-        "output_cost_per_second_768p": 0.16,
+        "output_cost_per_second": 0.16,
+        "output_cost_per_second_1080p": 0.16,
+        "output_cost_per_second_480p": 0.04,
+        "output_cost_per_second_768p": 0.08,
         "source": "https://fal.ai/models/pixelcut/looping-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -157504,6 +157504,45 @@
         "output_cost_per_second_1080p": 0.246,
         "output_cost_per_second_480p": 0.066,
         "source": "https://fal.ai/models/kling/v4.5-preview/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/minimax/h3-max/text-to-video/loop": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 768p rate; standard rate; the page still prints a 35% promotion ending October 31, which has passed, and fal billed the standard $0.05 per second at 480p on 2026-12-24 (ruling fal-ai-promotional-rates-apply-until-promotion-ends)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.08,
+        "output_cost_per_second_1080p": 0.16,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_768p": 0.08,
+        "source": "https://fal.ai/models/minimax/h3-max/text-to-video/loop",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
+    },
+    "fal_ai/minimax/h3-max/image-to-video/loop": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution; output_cost_per_second is the default resolution 768p rate; standard rate; the page still prints a 35% promotion ending October 31, which has passed, and fal billed the standard $0.05 per second at 480p on 2026-12-24 (ruling fal-ai-promotional-rates-apply-until-promotion-ends)"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.08,
+        "output_cost_per_second_1080p": 0.16,
+        "output_cost_per_second_480p": 0.05,
+        "output_cost_per_second_768p": 0.08,
+        "source": "https://fal.ai/models/minimax/h3-max/image-to-video/loop",
         "supported_endpoints": [
             "/v1/videos"
         ],
