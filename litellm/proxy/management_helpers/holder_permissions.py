@@ -103,14 +103,14 @@ async def save_permission_edit(tx: "PrismaTransaction", edit: PermissionEdit) ->
 
 
 async def _permissions(
-    db: "PrismaWrapper | RoutingPrismaWrapper | PrismaTransaction", permission_ids: Iterable[str]
+    db: "PrismaWrapper | RoutingPrismaWrapper", permission_ids: Iterable[str]
 ) -> Mapping[str, LiteLLM_ObjectPermissionTable]:
     rows: Final = await query_raw_rows(db, _PERMISSIONS, json.dumps(tuple(permission_ids)))
     return {row.object_permission_id: row for row in map(LiteLLM_ObjectPermissionTable.model_validate, rows)}
 
 
 async def _read_assignments(
-    db: "PrismaWrapper | RoutingPrismaWrapper | PrismaTransaction", permission_ids: Iterable[str]
+    db: "PrismaWrapper | RoutingPrismaWrapper", permission_ids: Iterable[str]
 ) -> Mapping[str, Mapping[str, str] | StoredProfileGrantError]:
     """The maps of the rows that have one, in one query. A failed read marks every asked row unavailable."""
     asked: Final = tuple(permission_ids)
@@ -126,7 +126,7 @@ _Listed = TypeVar("_Listed")
 
 
 async def _shown_maps(
-    db: "PrismaWrapper | RoutingPrismaWrapper | PrismaTransaction",
+    db: "PrismaWrapper | RoutingPrismaWrapper",
     caller: UserAPIKeyAuth,
     permission_ids: Iterable[object],
 ) -> Mapping[str, Mapping[str, str] | StoredProfileGrantError]:
