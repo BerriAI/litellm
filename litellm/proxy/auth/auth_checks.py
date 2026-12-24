@@ -1360,6 +1360,7 @@ async def common_checks(
     request: Request,
     skip_budget_checks: bool | None = None,
     project_object: LiteLLM_ProjectTableCachedObj | None = None,
+    defer_user_param_check: bool = False,
 ) -> bool:
     """
     Common checks across jwt + key-based auth.
@@ -1866,7 +1867,8 @@ async def common_checks(
         enforce=not skip_all_budget_checks,
     )
 
-    _enforce_user_param_check(general_settings, request, request_body, route)
+    if not defer_user_param_check:
+        _enforce_user_param_check(general_settings, request, request_body, route)
     _global_proxy_budget_check(global_proxy_spend, skip_all_budget_checks, route)
     guardrail_modification_check(_typed_request_body(request_body), team_object)
 

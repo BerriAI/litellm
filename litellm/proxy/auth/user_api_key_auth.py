@@ -3020,6 +3020,7 @@ async def run_centralized_common_checks(
     *,
     force_virtual_key_checks: bool = False,
     sub_call: bool = False,
+    defer_user_param_check: bool = False,
 ) -> None:
     """Run ``common_checks`` once at the ``user_api_key_auth`` wrapper
     boundary, regardless of which ``user_api_key_auth_builder`` path
@@ -3417,6 +3418,7 @@ async def run_centralized_common_checks(
             valid_token=user_api_key_auth_obj,
             skip_budget_checks=skip_budget_checks,
             project_object=project_object,
+            defer_user_param_check=defer_user_param_check,
         )
         if not skip_budget_checks:
             models: Final = get_model_names_for_budget_checks(

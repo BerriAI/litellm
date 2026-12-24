@@ -79,7 +79,7 @@ from litellm.proxy.auth.auth_checks import (
 from litellm.proxy.auth.auth_exception_handler import (
     _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # one auth-failure mapping, shared with user_api_key_auth
 )
-from litellm.proxy.auth.auth_utils import carries_client_side_overrides
+from litellm.proxy.auth.auth_utils import carries_client_side_overrides, route_in_additonal_public_routes
 from litellm.proxy.auth.user_api_key_auth import (
     UserAPIKeyAuth,
     is_no_auth_dev_mode,
@@ -2343,17 +2343,15 @@ def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, objec
     return MappingProxyType({key: value for key, value in hints.items() if value is not None})
 
 
+_RESPONSES_WS_ROUTE: Final = "/v1/responses"
+
+
 def _responses_ws_failure_frame(failure: Exception) -> str:
     if isinstance(failure, EndpointNotSupportedByModelError):
         return responses_ws_error_frame(400, "invalid_request_error", failure.message.split("\n\n", 1)[0])
     proxy_exception: Final = handle_exception_on_proxy(failure)
     status: Final = int(proxy_exception.code) if str(proxy_exception.code).isdigit() else 500
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
-
-
-def _response_create_fields(frame: Mapping[str, object]) -> Mapping[str, object]:
-    nested: Final = frame.get("response")
-    return {**frame, **_WS_FRAME.validate_python(nested)} if isinstance(nested, dict) else frame
 
 
 def _responses_ws_skips_common_checks() -> bool:
@@ -2366,7 +2364,7 @@ def _responses_ws_skips_common_checks() -> bool:
 
 
 def _frame_user_refusal(frame_fields: Mapping[str, object]) -> ProxyException | None:
-    if _responses_ws_skips_common_checks():
+    if route_in_additonal_public_routes(current_route=_RESPONSES_WS_ROUTE) or _responses_ws_skips_common_checks():
         return None
     missing_user: Final = missing_user_param_error(_proxy_general_settings(), frame_fields)
     return None if missing_user is None else _as_proxy_exception(missing_user)
@@ -2375,7 +2373,6 @@ def _frame_user_refusal(frame_fields: Mapping[str, object]) -> ProxyException | 
 async def _enforce_responses_ws_first_frame_model_auth(
     request: Request,
     model: str,
-    first_message: str,
     user_api_key_dict: UserAPIKeyAuth,
     llm_router: "Router | None",
 ) -> None:
@@ -2385,17 +2382,10 @@ async def _enforce_responses_ws_first_frame_model_auth(
     )
     from litellm.proxy.proxy_server import llm_model_list
 
+    request_data: Final[dict[str, object]] = {"model": model}
+    route: Final = request.scope.get("path") or _RESPONSES_WS_ROUTE
     if _responses_ws_skips_common_checks():
         return
-    first_frame: Final = _response_create_fields(_WS_FRAME.validate_json(first_message))
-    user_refusal: Final = _frame_user_refusal(first_frame)
-    if user_refusal is not None:
-        raise user_refusal
-    request_data: Final[dict[str, object]] = {
-        "model": model,
-        **({"user": first_frame["user"]} if "user" in first_frame else {}),
-    }
-    route: Final = request.scope.get("path") or "/v1/responses"
     await enforce_key_and_fallback_model_access(
         valid_token=user_api_key_dict,
         request_data=request_data,
@@ -2409,6 +2399,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
         request=request,
         request_data=request_data,
         route=route,
+        defer_user_param_check=True,
     )
 
 
@@ -2585,7 +2576,7 @@ def _responses_ws_frame_guard(
             },
             is_streaming=True,
         )
-        missing_user: Final = user_refusal({**frame_obj, **body})
+        missing_user: Final = user_refusal(body)
         if missing_user is not None:
             raise await rejection(missing_user, failure_row(turn_data, started_at)) from missing_user
         try:
@@ -3008,7 +2999,6 @@ async def _responses_websocket_session(
             await _enforce_responses_ws_first_frame_model_auth(
                 request=request,
                 model=resolved_model,
-                first_message=first_message,
                 user_api_key_dict=user_api_key_dict,
                 llm_router=llm_router,
             )
