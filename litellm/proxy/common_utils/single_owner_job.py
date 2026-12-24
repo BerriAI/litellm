@@ -23,20 +23,9 @@ from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManage
 
 T = TypeVar("T")
 
-#: Scheduler ids of jobs that elect an owner before touching the database, so on any
-#: given tick one replica does the work and the rest cost a single Redis read.
-#:
-#: These are the ids whose phase offset must NOT vary by pod. A per-pod offset spreads
-#: replicas across the stagger window, and a lease released when its body returns only
-#: dedupes for that body's runtime, so replicas further apart than that each find the
-#: lock free and each run. Offsetting by job id alone keeps different jobs on different
-#: instants, which is what staggering is for, while leaving every replica of one job on
-#: the same instant, which is what lets the election do its job.
-#:
-#: Membership is "this job elects an owner", not "a serving pod skips it". The two differ:
-#: the batch and responses cost pollers and the budget reset sweep are all role-gated while
-#: taking no lock, so firing them together would have every replica do the work at once
-#: rather than one. Add a job here only once its own entry point elects.
+#: Scheduler ids of jobs that elect an owner; ``scheduled_job_stagger`` explains why that
+#: matters. Membership is "this job elects an owner", not "a serving pod skips it": the cost
+#: pollers and the budget reset sweep are role-gated while taking no lock.
 SINGLE_OWNER_JOB_IDS: Final = frozenset(
     {
         "spend_log_cleanup_job",
