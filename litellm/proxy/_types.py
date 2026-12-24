@@ -550,6 +550,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/mcp/server",
         "/v1/mcp/server/{path:path}",
         "/v1/mcp/sessions",
+        "/v1/mcp/logs",
     ]
 
     # Backwards-compat union — virtual keys may be configured with
@@ -579,9 +580,18 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
     )
 
+    agent_change_routes = (
+        "/v1/change_requests",
+        "/v1/change_requests/agents",
+        "/v1/change_requests/{change_id}",
+        "/v1/change_requests/{change_id}/withdraw",
+        "/v1/change_requests/{change_id}/decide",
+        "/v1/agents/{agent_id}/rollback",
+    )
+
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
-    agent_routes = agent_inference_routes + agent_management_routes
+    agent_routes = agent_inference_routes + agent_management_routes + agent_change_routes
 
     google_routes = [
         "/antigravity/code-assist/v1internal:{method}",
@@ -595,6 +605,7 @@ class LiteLLMRoutes(enum.Enum):
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
+        "/v1beta/decisions",
         # Google Interactions API
         "/interactions",
         "/v1beta/interactions",
@@ -785,6 +796,7 @@ class LiteLLMRoutes(enum.Enum):
         + key_management_routes
         + mcp_management_routes
         + list(agent_management_routes)
+        + list(agent_change_routes)
         + list(skill_hub_routes)
     )
 
@@ -1051,6 +1063,7 @@ class LiteLLMRoutes(enum.Enum):
         # Agent registry - reads are role-scoped and writes are proxy-admin-gated
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
+        *agent_change_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 
@@ -3531,6 +3544,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "(see GitHub issue #12905)."
         ),
     )
+    enable_change_requests: bool = Field(
+        default=False,
+        description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
+    )
     agent_access_default_deny: bool = Field(
         False,
         description=(
@@ -3963,6 +3980,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     drop_params: bool | None = Field(default=None, validation_alias=AliasChoices("drop_params", "best_effort"))
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    allowed_openai_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
     reasoning_effort: JsonValue = None
@@ -5684,8 +5702,10 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
             "If True, when a configured team_id_jwt_field / team_ids_jwt_field "
             "claim is present but does not resolve to any known team, defer to "
             "the single-team DB fallback (caller's only team membership) "
-            "instead of raising. Default False preserves strict claim-based "
-            "authorization."
+            "instead of raising. With team_id_upsert on, a caller without exactly "
+            "one team membership gets a 401 when the claimed team, or the "
+            "team_id_default team when the token has no claim, cannot be created. "
+            "Default False preserves strict claim-based authorization."
         ),
     )
     fallback_to_db_teams: bool = Field(

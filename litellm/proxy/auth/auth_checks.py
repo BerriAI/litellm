@@ -140,6 +140,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.guardrails.tool_name_extraction import (
     TOOL_CAPABLE_CALL_TYPES,
     extract_request_tool_names,
@@ -419,6 +420,28 @@ def _route_requires_customer_headers(route: str, request: Request | None) -> boo
     ) and not RouteChecks.is_info_route(route)
 
 
+async def required_customer_header_names(
+    authenticated: UserAPIKeyAuth, prisma_client: PrismaClient | None, user_api_key_cache: UserApiKeyCache
+) -> tuple[str, ...]:
+    """The customer headers the proxy, the caller's team and the caller's key require on an inference request."""
+    from litellm.proxy import proxy_server
+
+    team: Final = (
+        await get_team_object(
+            team_id=authenticated.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+        )
+        if authenticated.team_id is not None and authenticated.team_id != UI_TEAM_ID
+        else None
+    )
+    return _required_customer_headers(
+        (
+            getattr(proxy_server, "general_settings", None),
+            _scope_metadata(team),
+            _scope_metadata(authenticated),
+        )
+    )
+
+
 async def missing_required_customer_header(
     request: Request | None,
     route: str,
@@ -427,26 +450,11 @@ async def missing_required_customer_header(
     user_api_key_cache: UserApiKeyCache,
 ) -> str | None:
     """The first header this route's required-customer-header policy needs that the request lacks, or None."""
-    from litellm.proxy import proxy_server
-
     if not _route_requires_customer_headers(route, request):
         return None
-    team: Final = (
-        await get_team_object(
-            team_id=authenticated.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
-        )
-        if authenticated.team_id is not None and authenticated.team_id != UI_TEAM_ID
-        else None
-    )
     return _missing_customer_header(
         _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request=request)),
-        _required_customer_headers(
-            (
-                getattr(proxy_server, "general_settings", None),
-                _scope_metadata(team),
-                _scope_metadata(authenticated),
-            )
-        ),
+        await required_customer_header_names(authenticated, prisma_client, user_api_key_cache),
     )
 
 
@@ -495,6 +503,9 @@ email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 
 _TEAM_MEMBERSHIP_INFLIGHT_MAX: Final = 10000
 _team_membership_inflight: Final = LimitedSizeOrderedDict(max_size=_TEAM_MEMBERSHIP_INFLIGHT_MAX)
+
+_TEAMS_SEEN_ON_THE_WRITER_MAX: Final = 10000
+_teams_seen_on_the_writer: Final = LimitedSizeOrderedDict(max_size=_TEAMS_SEEN_ON_THE_WRITER_MAX)
 
 
 class _TeamMembershipCacheMiss:
@@ -3769,6 +3780,13 @@ class TeamNotFoundError(HTTPException):
         super().__init__(status_code=404, detail=detail)
 
 
+class ObjectPermissionNotFoundError(HTTPException):
+    """The object permission row is provably absent, as opposed to merely unreadable."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=403, detail="Referenced object permission does not exist")
+
+
 class AccessGroupNotFoundError(HTTPException):
     """The access group row is provably absent, as opposed to merely unreadable. ``get_access_object``
     reports every failure as a 404, so a group that was never created and a database that would not
@@ -3795,28 +3813,91 @@ async def _find_team_retrying_a_lost_connection(
     return await teams.find_with_model_aliases(team_id, use_writer=use_writer)
 
 
+def _remember_the_writer_has_team(team_id: str) -> None:
+    if team_id in _teams_seen_on_the_writer:
+        del _teams_seen_on_the_writer[team_id]
+    _teams_seen_on_the_writer[team_id] = time.monotonic_ns()
+
+
+def _forget_a_team_the_writer_lacked_when_asked(team_id: str, asked_at: int) -> None:
+    if team_id in _teams_seen_on_the_writer and _teams_seen_on_the_writer[team_id] < asked_at:
+        del _teams_seen_on_the_writer[team_id]
+
+
+async def _find_team(
+    team_id: str, prisma_client: PrismaClient, *, use_writer: bool
+) -> LiteLLM_TeamTableCachedObj | None:
+    asked_at: Final = time.monotonic_ns()
+    stored: Final = await bounded_db_lookup(
+        _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
+    )
+    if stored is not None:
+        _remember_the_writer_has_team(team_id)
+    elif use_writer:
+        _forget_a_team_the_writer_lacked_when_asked(team_id, asked_at)
+    return stored
+
+
+def _the_replica_may_lag_on_a_team_the_writer_had(team_id: str, prisma_client: PrismaClient) -> bool:
+    return team_id in _teams_seen_on_the_writer and isinstance(prisma_client.db, RoutingPrismaWrapper)
+
+
+async def _find_team_on_the_writer_when_the_replica_misses_one_it_had(
+    team_id: str, prisma_client: PrismaClient, *, use_writer: bool
+) -> LiteLLM_TeamTableCachedObj | None:
+    stored: Final = await _find_team(team_id, prisma_client, use_writer=use_writer)
+    if stored is not None or use_writer or not _the_replica_may_lag_on_a_team_the_writer_had(team_id, prisma_client):
+        return stored
+    return await _find_team(team_id, prisma_client, use_writer=True)
+
+
 async def _get_team_db_check(
     team_id: str, prisma_client: PrismaClient, team_id_upsert: bool | None = None, *, use_writer: bool = False
 ) -> LiteLLM_TeamTableCachedObj | None:
-    response: LiteLLM_TeamTableCachedObj | None = await bounded_db_lookup(
-        _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
+    stored: Final = await _find_team_on_the_writer_when_the_replica_misses_one_it_had(
+        team_id, prisma_client, use_writer=use_writer
     )
+    if stored is not None or not team_id_upsert:
+        return stored
+    return await _create_team_or_read_it_from_the_writer(team_id, prisma_client)
 
-    if response is None and team_id_upsert:
-        from litellm.proxy.management_endpoints.team_endpoints import new_team
 
-        new_team_data: Final = NewTeamRequest(team_id=team_id)
+async def _create_team_or_read_it_from_the_writer(
+    team_id: str, prisma_client: PrismaClient
+) -> LiteLLM_TeamTableCachedObj:
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
 
-        mock_request: Final = Request(scope={"type": "http"})
-        system_admin_user: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
-
+    try:
         created_team_dict: Final = await new_team(
-            data=new_team_data,
-            http_request=mock_request,
-            user_api_key_dict=system_admin_user,
+            data=NewTeamRequest(team_id=team_id),
+            http_request=Request(scope={"type": "http"}),
+            user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
         )
-        response = LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
-    return response
+    except Exception as error:
+        on_writer: Final = await _find_team_on_the_writer_after_a_failed_create(team_id, prisma_client, error)
+        if on_writer is None:
+            raise
+        return on_writer
+    _remember_the_writer_has_team(team_id)
+    return LiteLLM_TeamTableCachedObj.model_validate(created_team_dict)
+
+
+async def _find_team_on_the_writer_after_a_failed_create(
+    team_id: str, prisma_client: PrismaClient, create_error: Exception
+) -> LiteLLM_TeamTableCachedObj | None:
+    try:
+        on_writer: Final = await _find_team(team_id, prisma_client, use_writer=True)
+    except Exception as read_error:  # noqa: BLE001  # best-effort read: its failure must not hide the create error
+        verbose_proxy_logger.warning(
+            "Could not create claimed team %s: %s, and could not read it on the writer: %s",
+            team_id,
+            create_error,
+            read_error,
+        )
+        return None
+    if on_writer is None:
+        verbose_proxy_logger.warning("Could not create claimed team %s: %s", team_id, create_error)
+    return on_writer
 
 
 async def _get_team_object_from_user_api_key_cache(
@@ -4724,7 +4805,7 @@ async def get_object_permission(
 
         if _perm_obj is None:
             if use_writer:
-                raise HTTPException(status_code=403, detail="Referenced object permission does not exist")
+                raise ObjectPermissionNotFoundError()
             return None
         payload: Final = _dump_keeping_grant_read(_perm_obj)
         ttl: Final = get_management_object_ttl(user_api_key_cache)
@@ -5194,6 +5275,16 @@ def _owning_team_names_for_team_deployment(
     return (*((public_name,) if public_name else ()), *legacy_aliases)
 
 
+def _global_or_router_alias_target(
+    model: str, llm_router: RegistryReader | None, *, include_global_aliases: bool = True
+) -> str | None:
+    if include_global_aliases and model in litellm.model_alias_map:
+        return litellm.model_alias_map[model]
+    if llm_router is not None and model in llm_router.registry().aliases():
+        return llm_router.registry().resolve(model, kind="alias")
+    return None
+
+
 def _can_object_call_model(
     model: str | list[str],
     llm_router: RegistryReader | None,
@@ -5203,6 +5294,7 @@ def _can_object_call_model(
     key_model_aliases: Mapping[str, str] | None = None,
     object_type: Literal["user", "customer", "team", "key", "org", "project", "agent"] = "user",
     fallback_depth: int = 0,
+    team_aliases_grant_access: bool = True,
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5233,6 +5325,7 @@ def _can_object_call_model(
                 key_model_aliases=key_model_aliases,
                 object_type=object_type,
                 fallback_depth=fallback_depth + 1,
+                team_aliases_grant_access=team_aliases_grant_access,
             )
         return True
 
@@ -5241,17 +5334,25 @@ def _can_object_call_model(
 
     resolved_target: Final = isinstance(model, ResolvedModelTarget)
     compaction_parent: Final = None if resolved_target else native_compaction_parent(model)
-    global_or_router_alias_target: Final = (
-        litellm.model_alias_map[model]
-        if not resolved_target and model in litellm.model_alias_map
-        else (
-            llm_router.registry().resolve(model, kind="alias")
-            if llm_router is not None and model in llm_router.registry().aliases()
-            else None
-        )
-    )
     after_team_alias: Final = (
         model if resolved_target or not team_model_aliases else team_model_aliases.get(model, model)
+    )
+    team_aliases_in_scope: Final = None if resolved_target else team_model_aliases
+    live_team_alias_target: Final = (
+        _live_team_alias_target(model, team_aliases_in_scope, team_id, llm_router) if team_aliases_in_scope else model
+    )
+    global_or_router_alias_target: Final = (
+        _global_or_router_alias_target(model, llm_router, include_global_aliases=not resolved_target)
+        if live_team_alias_target == model
+        else None
+    )
+    team_alias_target: Final = model if team_aliases_grant_access else live_team_alias_target
+    team_alias_target_names: Final = (
+        ()
+        if team_alias_target == model
+        else tuple(
+            name for name in (team_alias_target, _global_or_router_alias_target(team_alias_target, llm_router)) if name
+        )
     )
     after_key_alias: Final = (
         after_team_alias
@@ -5273,14 +5374,17 @@ def _can_object_call_model(
         else (
             *((model, compaction_parent) if compaction_parent is not None else (model,)),
             *((global_or_router_alias_target,) if global_or_router_alias_target else ()),
+            *team_alias_target_names,
         )
     )
-    effective_team_aliases: Final = None if resolved_target else team_model_aliases
     owning_team_names: Final = (
         ()
         if key_alias_applied
         else _owning_team_names_for_team_deployment(
-            model=model, llm_router=llm_router, team_id=team_id, team_model_aliases=effective_team_aliases
+            model=team_alias_target,
+            llm_router=llm_router,
+            team_id=team_id,
+            team_model_aliases=team_aliases_in_scope if team_alias_target == model else None,
         )
     )
 
@@ -5290,7 +5394,7 @@ def _can_object_call_model(
             model=m,
             llm_router=llm_router,
             models=models,
-            team_model_aliases=effective_team_aliases,
+            team_model_aliases=team_aliases_in_scope if team_aliases_grant_access else None,
             team_id=team_id,
         ):
             return True
@@ -5359,7 +5463,13 @@ async def can_agent_call_model(
     if model and valid_token is not None and managed_policy is not None:
         managed_models: Final = (managed_policy.object_permission or {}).get("models", ())
         if not isinstance(managed_models, (list, tuple)) or not managed_models:
-            raise HTTPException(403, "This agent has no model grants")
+            raise ModelAccessDeniedProxyException(
+                message="This agent has no model grants",
+                internal_message=f"agent {valid_token.agent_id} has no model grants",
+                type=ProxyErrorTypes.agent_model_access_denied,
+                param="model",
+                code=status.HTTP_403_FORBIDDEN,
+            )
         can_object_call_model(
             model=_resolve_team_alias(
                 model, team_model_aliases_for_auth_check(valid_token), valid_token.team_id, llm_router
@@ -5523,6 +5633,10 @@ def key_model_aliases_for_auth_check(valid_token: UserAPIKeyAuth | None) -> Mapp
 
 def team_model_aliases_for_auth_check(valid_token: UserAPIKeyAuth) -> Mapping[str, str] | None:
     return alias_map(valid_token.team_model_aliases) if valid_token.team_model_aliases else None
+
+
+def _key_inherits_team_models(valid_token: UserAPIKeyAuth) -> bool:
+    return SpecialModelNames.all_team_models.value in (valid_token.models or [])
 
 
 def _resolve_key_models_for_auth_check(valid_token: UserAPIKeyAuth) -> list[str]:
@@ -5750,6 +5864,7 @@ async def can_key_call_model(
     valid_token: UserAPIKeyAuth,
     llm_router: RegistryReader | None,
     prisma_client: DatabaseClient | None = None,
+    team_aliases_grant_access: bool = False,
 ) -> Literal[True]:
     """
     Checks if token can call a given model
@@ -5785,6 +5900,7 @@ async def can_key_call_model(
             proxy_logging_obj=proxy_logging_obj,
         )
     key_models: Final = _resolve_key_models_for_auth_check(valid_token=valid_token)
+    inherits_team_models: Final = team_aliases_grant_access or _key_inherits_team_models(valid_token)
     try:
         return can_object_call_model(
             model=model,
@@ -5794,6 +5910,7 @@ async def can_key_call_model(
             team_id=valid_token.team_id,
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             object_type="key",
+            team_aliases_grant_access=inherits_team_models,
         )
     except ProxyException:
         # Fallback: check key's access_group_ids
@@ -5812,6 +5929,7 @@ async def can_key_call_model(
                     team_id=valid_token.team_id,
                     key_model_aliases=key_model_aliases_for_auth_check(valid_token),
                     object_type="key",
+                    team_aliases_grant_access=inherits_team_models,
                 )
         raise
 
@@ -5869,10 +5987,7 @@ async def _can_key_call_resolved_model(
     check_customer_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
     if valid_token.customer_hierarchy is not None:
         check_customer_hierarchy_model_access(valid_token.customer_hierarchy, model, llm_router)
-    skip_key_model_check: Final = (
-        isinstance(valid_token.models, list) and SpecialModelNames.all_team_models.value in valid_token.models
-    )
-    if not skip_key_model_check:
+    if not _key_inherits_team_models(valid_token):
         await can_key_call_model(
             model=model,
             llm_model_list=llm_model_list,

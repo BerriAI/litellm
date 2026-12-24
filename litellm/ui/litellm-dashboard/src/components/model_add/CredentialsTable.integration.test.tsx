@@ -197,6 +197,20 @@ describe("CredentialsTable", () => {
     expect(mockOnDelete).not.toHaveBeenCalled();
   });
 
+  it("prevents editing a local Claude login as an API key but allows removing it", async () => {
+    const user = userEvent.setup();
+    const personal: CredentialItem = {
+      credential_name: "personal",
+      source: "db",
+      credential_values: { anthropic_auth_type: "claude_code_per_user" },
+      credential_info: { custom_llm_provider: "anthropic" },
+    };
+    render(<CredentialsTable {...defaultProps} credentials={[personal]} />);
+    await user.click(screen.getByTestId("credential-actions-personal"));
+    expect(await screen.findByTestId("credential-action-edit")).toHaveAttribute("data-disabled");
+    expect(screen.getByTestId("credential-action-delete")).not.toHaveAttribute("data-disabled");
+  });
+
   it("should keep editing enabled for a DB credential", async () => {
     const user = userEvent.setup();
     const credentials: CredentialItem[] = [

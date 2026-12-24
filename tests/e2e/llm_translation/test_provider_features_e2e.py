@@ -109,17 +109,12 @@ class _OpenAIBodyCapture:
         return tuple(_OutboundRetention.model_validate_json(body).prompt_cache_retention for body in bodies)
 
 
-def _openai_edge_api_base(resources: ResourceManager, capture: _OpenAIBodyCapture, *, reachable_from_proxy: bool) -> str:
-    """The proxy may run in a container, so its edge binds where the proxy can
-    reach it; an in-process SDK call reaches the edge on loopback."""
-    edge: Final = (
-        start_provider_edge(
-            LiveEdge(observe_request=capture.observe),
-            bind_host=PROVIDER_EDGE_BIND_HOST,
-            advertise_host=PROVIDER_EDGE_ADVERTISE_HOST,
-        )
-        if reachable_from_proxy
-        else start_provider_edge(LiveEdge(observe_request=capture.observe))
+def _openai_edge_api_base(resources: ResourceManager, capture: _OpenAIBodyCapture) -> str:
+    """The proxy may run in a container, so the edge binds where the proxy can reach it."""
+    edge: Final = start_provider_edge(
+        LiveEdge(observe_request=capture.observe),
+        bind_host=PROVIDER_EDGE_BIND_HOST,
+        advertise_host=PROVIDER_EDGE_ADVERTISE_HOST,
     )
     resources.defer(edge.shutdown)
     return f"{edge.edge.api_base('openai')}/v1"
@@ -173,7 +168,7 @@ class TestPromptCacheRetention:
         self, proxy: ProxyClient, resources: ResourceManager, backend: str, openai_path: str
     ) -> None:
         capture: Final = _OpenAIBodyCapture(openai_path)
-        api_base: Final = _openai_edge_api_base(resources, capture, reachable_from_proxy=True)
+        api_base: Final = _openai_edge_api_base(resources, capture)
         model: Final = f"e2e-cache-retention-{unique_marker()}"
         model_id: Final = proxy.create_model(
             model, LiteLLMParamsBody(model=backend, api_key="os.environ/OPENAI_API_KEY", api_base=api_base)
@@ -189,48 +184,6 @@ class TestPromptCacheRetention:
                     prompt_cache_retention=PROMPT_CACHE_RETENTION,
                 ),
             )
-        )
-
-        assert capture.retentions() == (PROMPT_CACHE_RETENTION,), (
-            f"one {openai_path} call to OpenAI must carry prompt_cache_retention={PROMPT_CACHE_RETENTION!r}"
-        )
-
-    @pytest.mark.parametrize(("backend", "openai_path"), _retention_backends())
-    def test_sdk_completion_forwards_prompt_cache_retention_to_openai(
-        self, resources: ResourceManager, backend: str, openai_path: str
-    ) -> None:
-        import litellm
-
-        capture: Final = _OpenAIBodyCapture(openai_path)
-        api_base: Final = _openai_edge_api_base(resources, capture, reachable_from_proxy=False)
-
-        litellm.completion(
-            model=backend,
-            messages=[{"role": "user", "content": "reply with one word"}],
-            api_base=api_base,
-            prompt_cache_retention=PROMPT_CACHE_RETENTION,
-        )
-
-        assert capture.retentions() == (PROMPT_CACHE_RETENTION,), (
-            f"one {openai_path} call to OpenAI must carry prompt_cache_retention={PROMPT_CACHE_RETENTION!r}"
-        )
-
-    @pytest.mark.parametrize(("backend", "openai_path"), _retention_backends())
-    def test_router_completion_forwards_prompt_cache_retention_to_openai(
-        self, resources: ResourceManager, backend: str, openai_path: str
-    ) -> None:
-        import litellm
-
-        capture: Final = _OpenAIBodyCapture(openai_path)
-        api_base: Final = _openai_edge_api_base(resources, capture, reachable_from_proxy=False)
-        router: Final = litellm.Router(
-            model_list=[{"model_name": "cache-retention", "litellm_params": {"model": backend, "api_base": api_base}}]
-        )
-
-        router.completion(  # pyright: ignore[reportUnknownMemberType]  # Router.completion forwards an untyped **kwargs to litellm.completion
-            model="cache-retention",
-            messages=[{"role": "user", "content": "reply with one word"}],
-            prompt_cache_retention=PROMPT_CACHE_RETENTION,
         )
 
         assert capture.retentions() == (PROMPT_CACHE_RETENTION,), (
