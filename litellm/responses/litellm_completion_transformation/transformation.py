@@ -4200,9 +4200,15 @@ class LiteLLMCompletionResponsesConfig:
     def _web_search_calls_by_call_id(
         chat_completion_response: ModelResponse,
     ) -> Mapping[str, ResponseFunctionWebSearch]:
+        return LiteLLMCompletionResponsesConfig._web_search_calls_of_messages(
+            choice.message for choice in chat_completion_response.choices
+        )
+
+    @staticmethod
+    def _web_search_calls_of_messages(messages: Iterable[Message]) -> Mapping[str, ResponseFunctionWebSearch]:
         calls: Final[dict[str, ResponseFunctionWebSearch]] = {}  # mutable-ok: indexes provider-built calls
-        for choice in chat_completion_response.choices:
-            provider_fields = choice.message.provider_specific_fields
+        for message in messages:
+            provider_fields = message.provider_specific_fields
             if not isinstance(provider_fields, Mapping):
                 continue
             web_search_calls = provider_fields.get("web_search_calls")
@@ -4224,6 +4230,17 @@ class LiteLLMCompletionResponsesConfig:
                     continue
                 calls[call.id.removeprefix("ws_")] = call
         return MappingProxyType(calls)
+
+    @staticmethod
+    def ends_on_a_call(message: Message) -> bool:
+        """
+        A turn's client tool calls come after its text, and a hosted web search
+        still waiting on its result can only be the last thing written.
+        """
+        return bool(message.tool_calls) or any(
+            call.status == "in_progress"
+            for call in LiteLLMCompletionResponsesConfig._web_search_calls_of_messages((message,)).values()
+        )
 
     @staticmethod
     def _map_chat_completion_finish_reason_to_responses_status(
@@ -4661,7 +4678,7 @@ class LiteLLMCompletionResponsesConfig:
                                 choice,
                                 bool(message.content)
                                 or openai_chat_refusal_text(message) is not None
-                                or bool(message.tool_calls),
+                                or LiteLLMCompletionResponsesConfig.ends_on_a_call(message),
                             ),
                             role="assistant",
                             content=[
@@ -4734,7 +4751,9 @@ class LiteLLMCompletionResponsesConfig:
                     "id": reasoning.id if index == first_run else mint_reasoning_item_id(),
                     "status": LiteLLMCompletionResponsesConfig.output_item_status(
                         choices[0],
-                        index < len(runs) - 1 or parts_after_last_thinking or bool(chat_message.tool_calls),
+                        index < len(runs) - 1
+                        or parts_after_last_thinking
+                        or LiteLLMCompletionResponsesConfig.ends_on_a_call(chat_message),
                     ),
                     "content": [
                         OutputText(type="output_text", text=text, annotations=[])
@@ -4890,7 +4909,7 @@ class LiteLLMCompletionResponsesConfig:
                         type="message",
                         id=f"msg_{uuid.uuid4()}",
                         status=LiteLLMCompletionResponsesConfig.output_item_status(
-                            choice, bool(choice.message.tool_calls)
+                            choice, LiteLLMCompletionResponsesConfig.ends_on_a_call(choice.message)
                         ),
                         role=choice.message.role,
                         content=list(content),

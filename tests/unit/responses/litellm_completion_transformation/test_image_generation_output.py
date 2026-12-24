@@ -176,6 +176,7 @@ class TestExtractMessageOutputItemsIntegration:
         mock_message.role = "assistant"
         mock_message.content = "Just text, no images"
         mock_message.tool_calls = None
+        mock_message.provider_specific_fields = None
 
         mock_choice = Mock(spec=Choices)
         mock_choice.message = mock_message
