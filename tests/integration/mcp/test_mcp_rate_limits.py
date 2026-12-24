@@ -374,8 +374,10 @@ class SamplingLateAfterReturning:
 
     async def _sample_late(self, ctx: Context) -> None:
         await asyncio.to_thread(self.go.wait)
-        for outcome in await asyncio.gather(*(self._sample(ctx, LATE_PROMPT) for _ in range(LATE_SAMPLINGS))):
-            self.outcomes.put(outcome)
+        await asyncio.gather(*(self._report(ctx) for _ in range(LATE_SAMPLINGS)))
+
+    async def _report(self, ctx: Context) -> None:
+        self.outcomes.put(await self._sample(ctx, LATE_PROMPT))
 
     @staticmethod
     async def _sample(ctx: Context, prompt: str) -> str:
