@@ -889,13 +889,20 @@ async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[ob
     return sent_result, any(tool.get("name") == "litellm_content_retrieve" for tool in offered_tools)
 
 
+_KNOWN_WINDOW: Final = {"max_input_tokens": 1_000_000}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("deployment", "retrieval_offered"),
+    ("deployment", "retrieval_offered", "results_stubbed"),
     [
-        ({"model": "anthropic/claude-haiku-5-5"}, True),
-        ({"model": "bedrock/us.anthropic.claude-sonnet-4-5"}, True),
-        ({"model": "openai/gpt-5.5", "model_info": {"supported_endpoints": ["/v1/messages"]}}, True),
+        ({"model": "anthropic/claude-haiku-5-5"}, True, True),
+        ({"model": "bedrock/us.anthropic.claude-sonnet-4-5"}, True, True),
+        (
+            {"model": "openai/gpt-5.5", "model_info": {**_KNOWN_WINDOW, "supported_endpoints": ["/v1/messages"]}},
+            True,
+            True,
+        ),
         (
             {
                 "model": "github_copilot/claude-sonnet-4-5",
@@ -903,24 +910,27 @@ async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[ob
                 "github_copilot_auth_type": "per_user_oauth",
             },
             True,
+            True,
         ),
-        ({"model": "openai/gpt-5.5"}, False),
-        ({"model": "gemini/gemini-3-pro"}, False),
-        ({"model": "anthropic/claude-haiku-5-5", "stream": True}, False),
+        ({"model": "openai/gpt-5.5", "model_info": _KNOWN_WINDOW}, False, False),
+        ({"model": "gemini/gemini-3-pro", "model_info": _KNOWN_WINDOW}, False, False),
+        ({"model": "openai/my-company-finetune"}, True, True),
+        ({"model": "anthropic/claude-haiku-5-5", "stream": True}, True, False),
         (
             {"model": "anthropic/claude-haiku-5-5", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 2048}},
+            True,
             False,
         ),
-        ({"model": "anthropic/claude-haiku-5-5", "stream": True, "thinking": {"type": "disabled"}}, True),
+        ({"model": "anthropic/claude-haiku-5-5", "stream": True, "thinking": {"type": "disabled"}}, True, True),
     ],
 )
-async def test_a_left_out_tool_result_is_stubbed_only_where_the_proxy_can_answer_its_read_back(
-    deployment: dict[str, object], retrieval_offered: bool
+async def test_a_left_out_tool_result_is_stubbed_only_where_the_proxy_can_safely_read_it_back(
+    deployment: dict[str, object], retrieval_offered: bool, results_stubbed: bool
 ) -> None:
     sent_result, offers_retrieval = await _left_out_weather_result(deployment)
 
     assert offers_retrieval is retrieval_offered
-    assert (sent_result != _WEATHER_REPORT) is retrieval_offered
+    assert (sent_result != _WEATHER_REPORT) is results_stubbed
 
 
 @pytest.mark.asyncio
@@ -934,7 +944,7 @@ async def test_a_streamed_request_reads_stubs_back_unless_its_model_thinks_by_de
         {"model": "anthropic/claude-haiku-4-5", "stream": True}
     )
 
-    assert offers_retrieval is not thinks_by_default
+    assert offers_retrieval is True
     assert (sent_result != _WEATHER_REPORT) is not thinks_by_default
 
 

@@ -521,6 +521,62 @@ def test_a_left_out_server_tool_turn_keeps_its_call(server_call: dict[str, objec
     assert result["messages"][1] == server_turn
 
 
+def test_tool_results_kept_whole_still_let_other_messages_become_read_back_stubs() -> None:
+    tool_call, tool_result = _tool_exchange("toolu_1", "read_log", "Disk usage climbed past 90 percent.\n" * 300)
+    notes: Final = "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400
+    messages: Final = [
+        {"role": "user", "content": "Check the server."},
+        tool_call,
+        tool_result,
+        {"role": "assistant", "content": "The disk is nearly full."},
+        {"role": "user", "content": notes},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=300,
+        stub_tool_results=False,
+    )
+
+    assert result["messages"][1:3] == [tool_call, tool_result]
+    assert notes in result["cache"].values()
+
+
+def test_a_request_past_the_read_back_threshold_stubs_image_results_too() -> None:
+    screenshot_call, screenshot_result = _tool_exchange(
+        "toolu_1",
+        "take_screenshot",
+        [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}}],
+    )
+    messages: Final = [
+        {"role": "user", "content": "Take a screenshot."},
+        screenshot_call,
+        screenshot_result,
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    def sent_screenshot(read_back_past_tokens: int | None) -> object:
+        result: Final = compress(
+            messages,
+            model="gpt-4o",
+            call_type=CallTypes.anthropic_messages,
+            compression_trigger=1000,
+            compression_target=300,
+            retrieval_available=False,
+            read_back_past_tokens=read_back_past_tokens,
+        )
+        return _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
+
+    assert sent_screenshot(None) == screenshot_result["content"][0]["content"]
+    assert sent_screenshot(1000) != screenshot_result["content"][0]["content"]
+
+
 def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
     exchanges: Final = [
         message
@@ -799,6 +855,39 @@ def test_bound_thinking_is_dropped_once_the_history_kept_with_it_is_over_the_tri
     assert result["cache"]
     assert not _replays_any_thinking(result["messages"])
     assert result["messages"][-1] == messages[-1]
+
+
+def test_bound_thinking_dropped_without_read_back_still_sends_the_compressed_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
+    notes: Final = "Notes on the garden:\n" + "Tomatoes need six hours of sun.\n" * 300
+    messages: Final = [
+        {"role": "user", "content": notes},
+        {"role": "assistant", "content": "Sure."},
+        {"role": "user", "content": "Call get_weather for Paris."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig"},
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}},
+            ],
+        },
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 3000}]},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+        retrieval_available=False,
+    )
+
+    assert result["replayed_thinking_dropped"] is True
+    assert result["messages"][0]["content"] != notes
+    assert result["compressed_tokens"] < token_counter(model="gpt-4o", messages=messages)
 
 
 def _tool_round(call_id: str, output: str) -> tuple[dict[str, object], dict[str, object]]:

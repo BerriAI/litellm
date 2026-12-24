@@ -74,7 +74,7 @@ _COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
 
 
 def _streams_thinking(model: str, kwargs: Mapping[str, object]) -> bool:
-    # TODO(#57426): offer the retrieval tool on these requests too once a streamed read-back hands the client one
+    # TODO(#57426): stub these requests' tool results too once a streamed read-back hands the client one
     # response's thinking, since today the client's replay of the merged message answers 400 on the next turn.
     if kwargs.get("stream") is not True:
         return False
@@ -87,10 +87,10 @@ def _streams_thinking(model: str, kwargs: Mapping[str, object]) -> bool:
     return AnthropicModelInfo.will_think(resolved_model, provider, kwargs)
 
 
-def _read_back_past_tokens(model: str, model_info: Mapping[str, object]) -> int | None:
+def _read_back_past_tokens(model: str, model_info: Mapping[str, object], compression_trigger: int) -> int:
     deployment_limit: Final = model_info.get("max_input_tokens")
     limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
-    return None if limit is None else int(limit * _COUNTED_SHARE_OF_CONTEXT_WINDOW)
+    return compression_trigger if limit is None else int(limit * _COUNTED_SHARE_OF_CONTEXT_WINDOW)
 
 
 def _compression_savings_from_counts(
@@ -210,9 +210,7 @@ class CompressionInterceptionLogger(CustomLogger):
 
         self._prune_expired_cache()
 
-        retrieval_available: Final = self._route_answers_retrieval(model, kwargs) and not _streams_thinking(
-            model, kwargs
-        )
+        retrieval_available: Final = self._route_answers_retrieval(model, kwargs)
         compressed: Final = await asyncify(compress)(
             messages=messages,
             model=model,
@@ -225,7 +223,8 @@ class CompressionInterceptionLogger(CustomLogger):
             base_model=base_model if isinstance(base_model, str) else None,
             thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
             retrieval_available=retrieval_available,
-            read_back_past_tokens=_read_back_past_tokens(model, model_info),
+            stub_tool_results=not _streams_thinking(model, kwargs),
+            read_back_past_tokens=_read_back_past_tokens(model, model_info, self.compression_trigger),
         )
 
         cache: Final = compressed.get("cache", {})

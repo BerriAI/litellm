@@ -84,6 +84,11 @@ def with_retrieval_hint(truncated: str, key: str) -> str:
     )
 
 
+UNREADABLE_TOOL_RESULT_STUB: Final = (
+    "[Compressed after you read it: this tool result held an image or file that is no longer in the conversation.]"
+)
+
+
 def stub_tool_result_text(content: str, key: str) -> str:
     """
     Stub for a tool result the model already read, worded so it does not take the stub for what the tool returned.
