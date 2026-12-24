@@ -665,8 +665,8 @@ def test_sparkmaas_chat_uses_the_maas_key_and_forwards_thinking(
     (
         ("spark-x2.6-4b", "minimal", "low"),
         ("spark-x2.6-4b", "medium", "high"),
-        ("spark-x2.6-4b", "max", "high"),
-        ("spark-x2.6-4b", "xhigh", "high"),
+        ("spark-x2.6-4b", "max", "xhigh"),
+        ("spark-x2.6-4b", "xhigh", "xhigh"),
         ("spark-x2.6-4b", "low", "low"),
         ("spark-x2.6", "medium", "medium"),
         ("spark-x2.6", "max", "max"),
@@ -762,3 +762,34 @@ def test_sparkmaas_sends_tools_to_a_spark_model_the_cost_map_does_not_list(monke
     assert payload["tools"] == tools
     assert payload["tool_choice"] == "auto"
     assert payload["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    ("param", "fixed", "other"),
+    (("temperature", 1, 0), ("top_p", 0.95, 0.1), ("presence_penalty", 0, 1.5), ("frequency_penalty", 0, 1.5)),
+)
+def test_sparkmaas_keeps_only_the_sampling_values_spark_honors(
+    monkeypatch: pytest.MonkeyPatch, param: str, fixed: float, other: float
+):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.delenv("SPARKMAAS_API_BASE", raising=False)
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6"}
+        )
+        litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, drop_params=True, **{param: other})
+        dropped: Final = json.loads(route.calls.last.request.content)
+        litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, **{param: fixed})
+        kept: Final = json.loads(route.calls.last.request.content)
+        with pytest.raises(litellm.UnsupportedParamsError):
+            litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, **{param: other})
+
+    assert param not in dropped
+    assert kept[param] == fixed
+    assert route.call_count == 2
