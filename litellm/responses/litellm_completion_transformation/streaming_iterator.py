@@ -109,6 +109,7 @@ from litellm.types.utils import (
 from litellm.types.utils import Delta as ChatCompletionDelta
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_MAX_STREAMED_TOOL_CALL_ID_PIECES: Final = 256
 
 
 def _int_or_zero(value: object) -> int:
@@ -576,7 +577,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 existing: Final = self._tool_call_id_by_index.get(index)
                 if existing is not None and existing != call_id:
                     self._ambiguous_tool_call_indexes.add(index)
-                if existing != call_id or not self._tool_args_by_call_id.get(call_id):
+                if len(self._streamed_tool_call_ids) < _MAX_STREAMED_TOOL_CALL_ID_PIECES and (
+                    existing != call_id or not self._tool_args_by_call_id.get(call_id)
+                ):
                     self._streamed_tool_call_ids = (*self._streamed_tool_call_ids, (index, call_id))
                 self._tool_call_id_by_index[index] = call_id
             return call_id
