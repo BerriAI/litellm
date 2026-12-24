@@ -920,3 +920,28 @@ async def test_a_left_out_tool_result_is_stubbed_only_where_the_proxy_can_answer
 
     assert offers_retrieval is retrieval_offered
     assert (sent_result != _WEATHER_REPORT) is retrieval_offered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thinks_by_default", [False, True])
+async def test_a_streamed_request_reads_stubs_back_unless_its_model_thinks_by_default(
+    monkeypatch: pytest.MonkeyPatch, thinks_by_default: bool
+) -> None:
+    write_cost_map_field(monkeypatch, "claude-haiku-4-5", "thinking_on_by_default", thinks_by_default)
+
+    sent_result, offers_retrieval = await _left_out_weather_result(
+        {"model": "anthropic/claude-haiku-4-5", "stream": True}
+    )
+
+    assert offers_retrieval is not thinks_by_default
+    assert (sent_result != _WEATHER_REPORT) is not thinks_by_default
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_request_whole_exchanges_would_overflow_falls_back_to_stubs() -> None:
+    sent_result, offers_retrieval = await _left_out_weather_result(
+        {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": 1200}}
+    )
+
+    assert offers_retrieval is True
+    assert sent_result != _WEATHER_REPORT

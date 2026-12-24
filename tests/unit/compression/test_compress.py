@@ -446,6 +446,81 @@ def test_a_web_search_whose_result_comes_after_a_parallel_tool_call_keeps_the_se
     assert (result["messages"][1], result["messages"][3]) == (call_turn, search_result_turn)
 
 
+def test_without_retrieval_a_left_out_message_with_no_text_is_sent_whole() -> None:
+    screenshot: Final = {
+        "role": "user",
+        "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}}
+        ],
+    }
+    messages: Final = [
+        screenshot,
+        {"role": "assistant", "content": "I see the screenshot."},
+        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=300,
+        retrieval_available=False,
+    )
+
+    assert result["messages"][0] == screenshot
+    assert result["messages"][2] != messages[2]
+
+
+def test_a_truncated_message_can_be_read_back_in_full() -> None:
+    notes: Final = "Trip notes:\n" + "".join(f"Note {note}: receipt {1000 + note}\n" for note in range(300))
+    messages: Final = [
+        {"role": "user", "content": notes},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Which receipt number is on trip note 150?"},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=500)
+
+    sent_notes: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][0]["content"])
+    key: Final = _stub_key(sent_notes)
+    assert "Note 150: receipt 1150" not in sent_notes
+    assert result["cache"][key] == notes
+
+
+@pytest.mark.parametrize(
+    "server_call",
+    [
+        {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris rain"}},
+        {"type": "mcp_tool_use", "id": "mcptoolu_1", "name": "create_ticket", "server_name": "tracker", "input": {}},
+    ],
+)
+def test_a_left_out_server_tool_turn_keeps_its_call(server_call: dict[str, object]) -> None:
+    result_block: Final = {
+        "type": "web_search_tool_result" if server_call["type"] == "server_tool_use" else "mcp_tool_result",
+        "tool_use_id": server_call["id"],
+        "content": [{"type": "text", "text": "Done.\n" * 200}],
+    }
+    server_turn: Final = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "On it."}, server_call, result_block],
+    }
+    messages: Final = [
+        {"role": "user", "content": "Do the task."},
+        server_turn,
+        {"role": "user", "content": "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400},
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=100)
+
+    assert result["messages"][2] != messages[2]
+    assert result["messages"][1] == server_turn
+
+
 def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
     exchanges: Final = [
         message

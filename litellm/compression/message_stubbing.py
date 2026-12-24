@@ -73,6 +73,17 @@ def stub_message(message: dict, key: str) -> dict[str, object]:
     return {**message, "content": stub_content}
 
 
+TRUNCATION_MARKER: Final = "...[truncated for context window]..."
+
+
+def with_retrieval_hint(truncated: str, key: str) -> str:
+    return truncated.replace(
+        TRUNCATION_MARKER,
+        f'...[truncated for context window, call litellm_content_retrieve on "{key}" for the full text]...',
+        1,
+    )
+
+
 def stub_tool_result_text(content: str, key: str) -> str:
     """
     Stub for a tool result the model already read, worded so it does not take the stub for what the tool returned.
@@ -117,7 +128,5 @@ def truncate_message(message: dict, max_tokens: int) -> dict:
 
     first_count: Final = (target_lines * 7) // 10
     last_count: Final = target_lines - first_count
-    truncated: Final = (
-        "\n".join(lines[:first_count]) + "\n...[truncated for context window]...\n" + "\n".join(lines[-last_count:])
-    )
+    truncated: Final = "\n".join(lines[:first_count]) + f"\n{TRUNCATION_MARKER}\n" + "\n".join(lines[-last_count:])
     return {**message, "content": truncated}
