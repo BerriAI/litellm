@@ -763,6 +763,48 @@ async def test_a_router_deployment_in_us_bills_the_regional_multiplier(
     )
 
 
+@pytest.mark.parametrize(
+    ("api_base_location", "vertex_location", "uplifted"),
+    (("us", None, True), ("global", "us", False)),
+    ids=("us-api-base", "global-api-base-with-us-location"),
+)
+def test_a_location_in_api_base_decides_the_billed_location(
+    api_base_location: str, vertex_location: str | None, uplifted: bool, respx_mock: respx.MockRouter
+) -> None:
+    usage: Final = _usage(47, cached_tokens=11)
+    global_cost: Final = _billed(respx_mock, "gpt-6.2-sol", usage)
+    host: Final = "aiplatform.us.rep.googleapis.com" if api_base_location == "us" else "aiplatform.googleapis.com"
+    api_base_cost: Final = _billed(
+        respx_mock,
+        "gpt-6.2-sol",
+        usage,
+        api_base=f"https://{host}/v1/projects/unit-project/locations/{api_base_location}",
+        vertex_location=vertex_location,
+    )
+    multiplier: Final = RATE.validate_python(_row("gpt-6.2-sol")["regional_endpoint_uplift_multiplier"])
+    assert api_base_cost == pytest.approx(multiplier * global_cost if uplifted else global_cost)
+
+
+@pytest.mark.parametrize(("env_location", "warns"), (("europe-west4", True), ("us-central1", False), ("us", False)))
+def test_an_env_location_outside_the_publisher_regions_logs_that_global_serves_it(
+    env_location: str,
+    warns: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("VERTEXAI_LOCATION", env_location)
+    respx_mock.post(url__regex=r".*/publishers/openai/v1/responses$").mock(
+        return_value=httpx.Response(200, json=_response("gpt-6-luna"))
+    )
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        _ = litellm.responses(
+            model="vertex_ai/openai/gpt-6-luna", input="Say hello", vertex_project="unit-project", num_retries=0
+        )
+    logged: Final = any(f"VERTEXAI_LOCATION={env_location} is served from global" in r.getMessage() for r in caplog.records)
+    assert logged is warns
+
+
 async def _proxy_style_cost(endpoint: str, location: str) -> float:
     request: Final = (
         {"messages": [{"role": "user", "content": "Say hello"}]} if endpoint == "completion" else {"input": "Say hello"}

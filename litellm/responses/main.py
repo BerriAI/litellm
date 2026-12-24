@@ -1163,9 +1163,10 @@ def _continues_stored_responses(provider_config: BaseResponsesAPIConfig, model: 
 
 
 def _vertex_location_for_cost(kwargs: Mapping[str, object]) -> Mapping[str, str]:
+    from litellm.llms.vertex_ai.responses.transformation import api_base_vertex_location
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
-    location: Final = VertexBase.explicit_vertex_ai_location(kwargs)
+    location: Final = api_base_vertex_location(kwargs.get("api_base")) or VertexBase.explicit_vertex_ai_location(kwargs)
     return {} if location is None else {"vertex_location": location}
 
 

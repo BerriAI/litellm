@@ -1,12 +1,14 @@
 import json
 import re
 from collections.abc import Mapping
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
 import httpx
 from pydantic import JsonValue, TypeAdapter
 
+from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
@@ -34,6 +36,7 @@ _CREDENTIALS: Final[TypeAdapter[str | Mapping[str, JsonValue] | None]] = TypeAda
 )
 _AUTH: Final = VertexBase()
 _VERTEX_LOCATION_PATH: Final = re.compile(r".*/projects/[^/]+/locations/[^/]+")
+_API_BASE_LOCATION: Final = re.compile(r"/projects/[^/]+/locations/([^/]+)")
 
 
 def vertex_responses_publisher(model: str | None) -> VertexResponsesPublisher | None:
@@ -46,6 +49,13 @@ def vertex_responses_publisher(model: str | None) -> VertexResponsesPublisher | 
 
 def serves_vertex_responses(model: str | None) -> bool:
     return vertex_responses_publisher(model) is not None
+
+
+def api_base_vertex_location(api_base: object) -> str | None:
+    if not isinstance(api_base, str):
+        return None
+    location_path: Final = _API_BASE_LOCATION.search(urlparse(api_base).path)
+    return None if location_path is None else location_path.group(1)
 
 
 def served_vertex_responses_location(model: str | None, requested_location: str | None) -> str | None:
@@ -116,7 +126,19 @@ class VertexAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
             )
             or self._access_token(litellm_params)[1]
         )
-        location: Final = self._publisher.served_location(VertexBase.explicit_vertex_ai_location(litellm_params))
+        explicit_location: Final = VertexBase.explicit_vertex_ai_location(litellm_params)
+        location: Final = self._publisher.served_location(explicit_location)
+        env_location: Final = (
+            None if explicit_location is not None else VertexBase.safe_get_vertex_ai_location(MappingProxyType({}))
+        )
+        if env_location is not None and self._publisher.serving_location(env_location) is None:
+            verbose_logger.warning(
+                "Vertex AI serves %s publisher models from %s only, so VERTEXAI_LOCATION=%s is served from %s",
+                self._publisher.name,
+                " and ".join(self._publisher.locations),
+                env_location,
+                location,
+            )
         responses_path: Final = f"{self._publisher.path}/responses"
         default_url: Final = (
             f"{get_vertex_base_url(location)}/v1/projects/{encode_url_path_segment(project)}"

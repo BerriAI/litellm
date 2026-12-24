@@ -29,7 +29,7 @@ class VertexResponsesPublisher:
     def path(self) -> str:
         return f"/publishers/{self.name}/v1"
 
-    def _serving_location(self, location: str | None) -> str | None:
+    def serving_location(self, location: str | None) -> str | None:
         if location is None or location in self.locations:
             return location
         multi_region: Final = containing_multi_region(location)
@@ -39,11 +39,11 @@ class VertexResponsesPublisher:
         candidate: Final = (
             requested if requested is not None else VertexBase.safe_get_vertex_ai_location(MappingProxyType({}))
         )
-        return self._serving_location(candidate) or self.locations[0]
+        return self.serving_location(candidate) or self.locations[0]
 
     def refuses_location(self, litellm_params: GenericLiteLLMParams) -> bool:
         location: Final = VertexBase.explicit_vertex_ai_location(FIELDS.validate_python(litellm_params.model_dump()))
-        return location is not None and self._serving_location(location) is None
+        return location is not None and self.serving_location(location) is None
 
     def bare_model(self, model: str) -> str:
         return model.removeprefix("vertex_ai/").removeprefix(f"{self.name}/")
