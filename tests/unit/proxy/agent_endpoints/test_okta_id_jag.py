@@ -158,6 +158,20 @@ async def test_assertions_without_a_delegated_binding_redeem_exactly_as_today(
     assert (gateway.lookups() > 0) is looks_up
 
 
+@pytest.mark.asyncio
+async def test_id_jag_on_the_org_issuer_stamps_an_agent_in_both_mode(gateway: Gateway) -> None:
+    agent: Final = okta_agent(mode="both")
+    assert agent.identity is not None
+    gateway.bind(agent.model_copy(update={"identity": agent.identity.model_copy(update={"issuer": ORG_SERVER})}))
+    _person(gateway)
+
+    identity: Final = await _redeem()
+
+    assert isinstance(identity, AssertionIdentity)
+    assert identity.user_id == MARIA
+    assert identity.agent is not None and identity.agent.agent_id == "invoice-bot"
+
+
 def _no_grant(gateway: Gateway) -> None:
     gateway.bind(okta_agent(mode="delegated"))
     _person(gateway, granted=False)
