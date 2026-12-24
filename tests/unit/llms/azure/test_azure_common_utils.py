@@ -3598,3 +3598,169 @@ def test_base_validate_azure_environment_explicit_api_key_wins_over_deployment_e
     )
 
     assert headers == {"api-key": "explicit-deployment-key"}
+
+
+_HOST_ENTRA_SOURCES: Final = ("client_secret", "username_password", "token_refresh")
+
+
+def _use_host_entra(source: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AZURE_CLIENT_ID", "host-client-id")
+    match source:
+        case "client_secret":
+            monkeypatch.setenv("AZURE_TENANT_ID", "host-tenant-id")
+            monkeypatch.setenv("AZURE_CLIENT_SECRET", "host-client-secret")
+            monkeypatch.setattr(
+                "litellm.llms.azure.common_utils.get_azure_ad_token_from_entra_id", lambda **_: lambda: "host-token"
+            )
+        case "username_password":
+            monkeypatch.setenv("AZURE_USERNAME", "host-user")
+            monkeypatch.setenv("AZURE_PASSWORD", "host-password")
+            monkeypatch.setattr(
+                "litellm.llms.azure.common_utils.get_azure_ad_token_from_username_password",
+                lambda **_: lambda: "host-token",
+            )
+        case "token_refresh":
+            monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", True)
+            monkeypatch.setattr(
+                "litellm.llms.azure.common_utils._cached_azure_ad_token_refresh_provider", lambda _scope: lambda: "host-token"
+            )
+        case _:
+            raise AssertionError(source)
+
+
+@pytest.fixture
+def no_host_azure_credentials(no_azure_api_key, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AZURE_OPENAI_AD_TOKEN", raising=False)
+    monkeypatch.delenv("AZURE_SCOPE", raising=False)
+    monkeypatch.setattr(litellm, "enable_azure_ad_token_refresh", False)
+
+
+@pytest.mark.parametrize("source", _HOST_ENTRA_SOURCES)
+@pytest.mark.parametrize(
+    ("call_azure_ad_token", "expected_token"),
+    [("caller-token", "caller-token"), (None, "host-token"), ("", "host-token")],
+    ids=["call-sends-token", "call-sends-none", "call-sends-blank"],
+)
+def test_azure_auth_header_uses_the_calls_ad_token_over_the_hosts_entra_identity(
+    no_host_azure_credentials,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    call_azure_ad_token: str | None,
+    expected_token: str,
+) -> None:
+    _use_host_entra(source, monkeypatch)
+
+    headers: Final = BaseAzureLLM.base_validate_azure_environment(
+        headers={},
+        litellm_params=GenericLiteLLMParams(azure_ad_token=call_azure_ad_token),
+    )
+
+    assert headers == {"Authorization": f"Bearer {expected_token}"}
+
+
+_CHAT_BODY: Final = MappingProxyType(
+    {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-4.1",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    }
+)
+
+
+def _chat_with(api_base: str, api_version: str, credential: Mapping[str, str]) -> object:
+    return litellm.completion(
+        model="azure/gpt-4.1",
+        api_base=api_base,
+        api_version=api_version,
+        messages=[{"role": "user", "content": "hi"}],
+        max_retries=0,
+        **credential,
+    )
+
+
+def _embed_with(api_base: str, api_version: str, credential: Mapping[str, str]) -> object:
+    return litellm.embedding(
+        model="azure/text-embedding-3-small",
+        api_base=api_base,
+        api_version=api_version,
+        input=["hi"],
+        max_retries=0,
+        **credential,
+    )
+
+
+_V1_CALLS: Final = {
+    "chat": (_chat_with, "/openai/v1/chat/completions", _CHAT_BODY),
+    "embedding": (_embed_with, "/openai/v1/embeddings", _EMBEDDING_BODY),
+}
+
+
+@pytest.mark.parametrize("source", _HOST_ENTRA_SOURCES)
+@pytest.mark.parametrize(("call", "route_path", "upstream_body"), _V1_CALLS.values(), ids=_V1_CALLS.keys())
+@pytest.mark.parametrize(
+    ("credential", "expected_authorization"),
+    [({"azure_ad_token": "caller-token"}, "Bearer caller-token"), ({}, "Bearer host-token")],
+    ids=["call-sends-token", "call-sends-none"],
+)
+def test_azure_v1_api_sends_the_calls_ad_token_over_the_hosts_entra_identity(
+    no_host_azure_credentials,
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    call: Callable[[str, str, Mapping[str, str]], object],
+    route_path: str,
+    upstream_body: Mapping[str, object],
+    credential: Mapping[str, str],
+    expected_authorization: str,
+) -> None:
+    _use_host_entra(source, monkeypatch)
+    host: Final = f"{uuid.uuid4().hex}.openai.azure.com"
+    route: Final = respx_mock.post(host=host, path=route_path).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    call(f"https://{host}/openai/v1", "v1", credential)
+
+    assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+_DEPLOYMENT_CALLS: Final = {
+    "chat": (_chat_with, "/openai/deployments/gpt-4.1/chat/completions", _CHAT_BODY),
+    "embedding": (_embed_with, "/openai/deployments/text-embedding-3-small/embeddings", _EMBEDDING_BODY),
+}
+
+
+@pytest.mark.parametrize(("call", "route_path", "upstream_body"), _DEPLOYMENT_CALLS.values(), ids=_DEPLOYMENT_CALLS.keys())
+@pytest.mark.parametrize(
+    ("credential", "expected_header", "expected_value", "host_token_sent"),
+    [
+        ({"api_key": "caller-key"}, "api-key", "caller-key", False),
+        ({}, "authorization", "Bearer host-token", True),
+    ],
+    ids=["call-sends-api-key", "call-sends-none"],
+)
+def test_azure_call_api_key_wins_over_the_hosts_username_and_password(
+    no_host_azure_credentials,
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[str, str, Mapping[str, str]], object],
+    route_path: str,
+    upstream_body: Mapping[str, object],
+    credential: Mapping[str, str],
+    expected_header: str,
+    expected_value: str,
+    host_token_sent: bool,
+) -> None:
+    _use_host_entra("username_password", monkeypatch)
+    host: Final = f"{uuid.uuid4().hex}.openai.azure.com"
+    route: Final = respx_mock.post(host=host, path=route_path).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    call(f"https://{host}", "2025-04-01-preview", credential)
+
+    sent: Final = route.calls.last.request.headers
+    assert sent[expected_header] == expected_value
+    assert (sent.get("authorization") == "Bearer host-token") is host_token_sent

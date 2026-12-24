@@ -647,10 +647,13 @@ def get_azure_ad_token(
     Returns:
         Azure AD token as string if successful, None otherwise
     """
+    call_azure_ad_token: Final = str_param(litellm_params, "azure_ad_token")
     # Extract parameters
     # Use `or` instead of default parameter to handle cases where key exists but value is None
     azure_ad_token_provider = litellm_params.get("azure_ad_token_provider")
-    azure_ad_token = str_param(litellm_params, "azure_ad_token") or get_secret_str("AZURE_AD_TOKEN")
+    if call_azure_ad_token and not call_azure_ad_token.startswith("oidc/") and azure_ad_token_provider is None:
+        return call_azure_ad_token
+    azure_ad_token = call_azure_ad_token or get_secret_str("AZURE_AD_TOKEN")
     tenant_id: Final = str_param(litellm_params, "tenant_id") or os.getenv("AZURE_TENANT_ID")
     client_id: Final = str_param(litellm_params, "client_id") or os.getenv("AZURE_CLIENT_ID")
     client_secret: Final = str_param(litellm_params, "client_secret") or os.getenv("AZURE_CLIENT_SECRET")
@@ -910,8 +913,8 @@ class BaseAzureLLM(BaseOpenAILLM):
             )
             v1_token_provider: Final = (
                 v1_client_params.get("api_key")
-                or v1_client_params.get("azure_ad_token_provider")
                 or v1_client_params.get("azure_ad_token")
+                or v1_client_params.get("azure_ad_token_provider")
             )
             v1_api_key: Final[str | Callable[[], str | Awaitable[str]] | None] = (
                 _async_azure_ad_token_provider(v1_token_provider)
@@ -1005,7 +1008,7 @@ class BaseAzureLLM(BaseOpenAILLM):
                 client_secret=client_secret,
                 scope=scope,
             )
-        if azure_ad_token_provider is None and azure_username and azure_password and client_id:
+        if not api_key and azure_ad_token_provider is None and azure_username and azure_password and client_id:
             verbose_logger.debug("Using Azure Username and Password for Azure Auth")
             azure_ad_token_provider = get_azure_ad_token_from_username_password(
                 azure_username=azure_username,
