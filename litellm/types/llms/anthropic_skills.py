@@ -89,31 +89,3 @@ class DeleteSkillResponse(LiteLLMBaseModel):
 
     type: str = "skill_deleted"
     """Deleted object type, always 'skill_deleted'"""
-
-
-class SkillVersion(LiteLLMBaseModel):
-    """Represents a skill version"""
-
-    id: str
-    """Unique identifier for the version"""
-
-    skill_id: str
-    """ID of the parent skill"""
-
-    created_at: str
-    """ISO 8601 timestamp of when the version was created"""
-
-    display_title: str | None = None
-    """Display title for this version"""
-
-    description: str | None = None
-    """Description of this version"""
-
-    instructions: str | None = None
-    """Instructions for this version"""
-
-    metadata: dict[str, object] | None = None
-    """Additional metadata"""
-
-    type: str = "skill.version"
-    """Object type"""

@@ -9,13 +9,6 @@ from typing import Literal
 from typing_extensions import TypedDict
 
 
-# Request Types
-class AgentCoreRequestPayload(TypedDict):
-    """Payload for AgentCore request."""
-
-    prompt: str
-
-
 class AgentCoreMessageStart(TypedDict):
     """Message start event."""
 
@@ -66,25 +59,6 @@ class AgentCoreMetadata(TypedDict):
 
     usage: AgentCoreUsage
     metrics: AgentCoreMetrics
-
-
-class AgentCoreEventPayload(TypedDict, total=False):
-    """Union payload for different event types."""
-
-    # messageStart event
-    messageStart: AgentCoreMessageStart | None
-
-    # contentBlockDelta event
-    contentBlockDelta: AgentCoreContentBlockDeltaEvent | None
-
-    # contentBlockStop event
-    contentBlockStop: AgentCoreContentBlockStop | None
-
-    # messageStop event
-    messageStop: AgentCoreMessageStop | None
-
-    # metadata event
-    metadata: AgentCoreMetadata | None
 
 
 class AgentCoreContentBlock(TypedDict):

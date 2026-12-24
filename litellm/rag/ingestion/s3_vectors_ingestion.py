@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, TypedDict
 
 from pydantic import TypeAdapter
 
@@ -71,15 +71,7 @@ class S3VectorsQueryMatch(TypedDict, total=False):
     metadata: Mapping[str, str]
 
 
-class S3VectorsQueryResponse(TypedDict, total=False):
-    vectors: Sequence[S3VectorsQueryMatch]
-
-
 _DECODED_JSON: Final = TypeAdapter(object)
-
-
-class _SupportsLower(Protocol):
-    def lower(self) -> object: ...
 
 
 def _configured_dimension(config: Mapping[str, object]) -> int | None:

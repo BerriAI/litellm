@@ -31,15 +31,6 @@ class RepelloAIGuardrailConfigModel(GuardrailConfigModel[BaseModel]):
         return "RepelloAI Argus"
 
 
-class RepelloAIScanData(TypedDict, total=False):
-    """The text payload sent to the RepelloAI Argus analyze endpoints.
-    Only one of 'prompt' or 'response' is set per request.
-    """
-
-    prompt: str | None
-    response: str | None
-
-
 class RepelloAIViolatedPolicy(TypedDict, total=False):
     policy_name: str | None
     policy_id: str | None

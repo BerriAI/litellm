@@ -15,12 +15,6 @@ class MCPTool(LiteLLMBaseModel):
     server_id: str | None = Field(default=None, frozen=True)
 
 
-class ToolSchema(LiteLLMBaseModel):
-    name: str
-    description: str
-    inputSchema: dict[str, object]
-
-
 class CallToolRequest(LiteLLMBaseModel):
     method: str = "tools/call"
     params: dict[str, object]

@@ -789,20 +789,6 @@ class VertexVideoImage(TypedDict, total=False):
     mimeType: str
 
 
-class VertexVideoGenerationInstance(TypedDict, total=False):
-    """Instance object for Vertex AI video generation request"""
-
-    prompt: Required[str]
-    image: VertexVideoImage
-
-
-class VertexVideoGenerationParameters(TypedDict, total=False):
-    """Parameters for Vertex AI video generation"""
-
-    aspectRatio: Literal["9:16", "16:9"]
-    durationSeconds: int
-
-
 VERTEX_CREDENTIALS_TYPES = str | dict[str, str]
 
 

@@ -12,7 +12,6 @@ from io import BytesIO
 from typing import Final
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.skills import LiteLLM_SkillsTable
 
 
@@ -186,54 +185,6 @@ class SkillPromptInjectionHandler:
 
         data["messages"] = messages
         return data
-
-    def convert_skill_to_tool(self, skill: LiteLLM_SkillsTable) -> Mapping[str, object]:
-        """
-        Convert a LiteLLM skill to an OpenAI-style tool.
-
-        The skill's instructions are used as the function description,
-        allowing the model to understand when and how to use the skill.
-
-        Args:
-            skill: The skill from LiteLLM database
-
-        Returns:
-            OpenAI-style tool definition
-        """
-        # Create a function name from skill_id (sanitize for function naming)
-        func_name: Final = skill.skill_id.replace("-", "_").replace(" ", "_")
-
-        # Use instructions as description, fall back to description or title
-        description = skill.instructions or skill.description or skill.display_title or f"Skill: {skill.skill_id}"
-
-        # Truncate description if too long (OpenAI has limits)
-        max_desc_length: Final = 1024
-        if len(description) > max_desc_length:
-            description = description[: max_desc_length - 3] + "..."
-
-        params: Final = (
-            as_str_mapping(skill.metadata.get("parameters"))
-            if skill.metadata and isinstance(skill.metadata, dict)
-            else None
-        )
-        parameters: Final[Mapping[str, object]] = (
-            params
-            if params and isinstance(params, dict)
-            else {
-                "type": "object",
-                "properties": {},
-                "required": [],
-            }
-        )
-
-        return {
-            "type": "function",
-            "function": {
-                "name": func_name,
-                "description": description,
-                "parameters": parameters,
-            },
-        }
 
     def convert_skill_to_anthropic_tool(self, skill: LiteLLM_SkillsTable) -> Mapping[str, object]:
         """

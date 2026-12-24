@@ -695,57 +695,6 @@ print('No executable skill module found')
 
         return await self._execute_code(code, skill_files, executor, generated_files)
 
-    async def _execute_code_tool(
-        self,
-        tool_call: _ChatToolCall,
-        skill_files: dict[str, bytes],
-        executor: "SkillsSandboxExecutor",
-        generated_files: list[dict[str, object]],
-    ) -> str:
-        """Execute a litellm_code_execution tool call and return result string."""
-        try:
-            args: Final = _TOOL_CALL_ARGS_ADAPTER.validate_python(json.loads(tool_call.function.arguments))
-            code: Final[str] = args.get("code", "")
-
-            verbose_proxy_logger.debug("SkillsInjectionHook: Executing code (%s chars)", len(code))
-
-            exec_result: Final = executor.execute(
-                code=code,
-                skill_files=skill_files,
-            )
-
-            # Build tool result content
-            tool_result = exec_result.get("output", "") or ""
-
-            # Collect generated files
-            if exec_result.get("files"):
-                tool_result += "\n\nGenerated files:"
-                files: Final = _EXEC_RESULT_FILES_ADAPTER.validate_python(exec_result["files"])
-                for f in files:
-                    file_content = base64.b64decode(f["content_base64"])
-                    generated_files.append(
-                        {
-                            "name": f["name"],
-                            "mime_type": f["mime_type"],
-                            "content_base64": f["content_base64"],
-                            "size": len(file_content),
-                        }
-                    )
-                    tool_result += f"\n- {f['name']} ({len(file_content)} bytes)"
-
-                    verbose_proxy_logger.debug(
-                        "SkillsInjectionHook: Generated file %s (%s bytes)", f["name"], len(file_content)
-                    )
-
-            if exec_result.get("error"):
-                tool_result += f"\n\nError:\n{exec_result['error']}"
-
-            return tool_result
-
-        except Exception as e:
-            verbose_proxy_logger.error("SkillsInjectionHook: Code execution failed: %s", e)
-            return f"Code execution failed: {e}"
-
     def _attach_files_to_response(
         self,
         response: object,

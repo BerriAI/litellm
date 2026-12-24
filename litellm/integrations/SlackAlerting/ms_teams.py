@@ -41,10 +41,6 @@ class MSTeamsMessage(TypedDict):
     attachments: ReadOnly[tuple[MSTeamsAttachment, ...]]
 
 
-class MSTeamsAlertText(TypedDict):
-    text: ReadOnly[str]
-
-
 def get_ms_teams_webhook_url() -> str | None:
     return os.getenv(MS_TEAMS_WEBHOOK_URL_ENV)
 

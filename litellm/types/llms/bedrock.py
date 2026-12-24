@@ -846,25 +846,8 @@ class NovaSegmentedEmbeddingParams(TypedDict, total=False):
     audio: NovaAudioParamsWithSegmentation
 
 
-class NovaEmbeddingRequest(TypedDict, total=False):
-    schemaVersion: str  # "nova-multimodal-embed-v1"
-    taskType: Literal["SINGLE_EMBEDDING", "SEGMENTED_EMBEDDING"]
-    singleEmbeddingParams: NovaSingleEmbeddingParams
-    segmentedEmbeddingParams: NovaSegmentedEmbeddingParams
-
-
-class NovaEmbeddingItem(TypedDict, total=False):
-    embeddingType: NOVA_EMBEDDING_TYPES
-    embedding: Required[list[float]]
-    truncatedCharLength: int  # Only for text
-
-
 class NovaS3OutputDataConfig(TypedDict):
     s3Uri: str
-
-
-class NovaOutputDataConfig(TypedDict):
-    s3OutputDataConfig: NovaS3OutputDataConfig
 
 
 AmazonEmbeddingRequest = (

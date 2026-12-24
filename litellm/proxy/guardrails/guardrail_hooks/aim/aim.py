@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Se
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict
 from websockets.asyncio.client import ClientConnection, connect
 
 from litellm import DualCache
@@ -46,19 +46,6 @@ if TYPE_CHECKING:
 
 class AimGuardrailMissingSecrets(Exception):
     pass
-
-
-class AimRequiredAction(TypedDict):
-    """The ``required_action`` block of an Aim ``/fw/v1/analyze`` response."""
-
-    action_type: ReadOnly[NotRequired[str]]
-    detection_message: ReadOnly[str]
-
-
-class AimAnalysisResult(TypedDict):
-    """The ``analysis_result`` block of an Aim ``/fw/v1/analyze`` response."""
-
-    policy_drill_down: ReadOnly[Mapping[str, object]]
 
 
 class AimRedactedMessage(TypedDict):

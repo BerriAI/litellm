@@ -2,7 +2,6 @@
 Type definitions for RAG (Retrieval Augmented Generation) Ingest API.
 """
 
-from collections.abc import Mapping
 from typing import Literal
 
 from pydantic import ConfigDict
@@ -234,22 +233,3 @@ class RAGIngestRequest(LiteLLMBaseModel):
     ingest_options: dict[str, object]  # RAGIngestOptions as dict for flexibility
 
     model_config = ConfigDict(extra="allow")  # Allow additional fields
-
-
-class RAGRetrievalConfig(TypedDict, total=False):
-    """Configuration for vector store retrieval."""
-
-    vector_store_id: ReadOnly[str]
-    custom_llm_provider: ReadOnly[str]
-    top_k: ReadOnly[int]
-    filters: ReadOnly[Mapping[str, object] | None]
-    retrieval_filter: ReadOnly[Mapping[str, object] | None]
-
-
-class RAGRerankConfig(TypedDict, total=False):
-    """Configuration for reranking results."""
-
-    enabled: bool
-    model: str
-    top_n: int  # final number of chunks after reranking
-    return_documents: bool | None

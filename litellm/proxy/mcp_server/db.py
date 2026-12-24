@@ -60,10 +60,6 @@ from litellm.repositories.table_repositories import (
     MCPUserCredentialsRepository,
     PrismaTableRepository,
 )
-from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import MCPCredentials, MCPTransportType, MCPUpstreamProtocol, validate_mcp_protocol_transport
 from litellm.types.mcp_server.mcp_server_manager import MCPInfo, PinnedMCPTool, resolve_configured_oauth2_flow
@@ -640,22 +636,6 @@ def _mcp_server_table_actions(
     table: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = MCPServerRepository(
         prisma_client, use_writer=use_writer
     ).table
-    return table
-
-
-def _verification_token_table_actions(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_db_models.LiteLLM_VerificationToken]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_VerificationToken]] = VerificationTokenRepository(
-        prisma_client
-    ).table
-    return table
-
-
-def _team_table_actions(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_db_models.LiteLLM_TeamTable]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_TeamTable]] = TeamRepository(prisma_client).table
     return table
 
 

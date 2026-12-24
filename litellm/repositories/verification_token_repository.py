@@ -4,7 +4,6 @@ VerificationToken repository for database operations on LiteLLM_VerificationToke
 
 import json
 from collections.abc import Mapping, Sequence
-from datetime import datetime
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -162,73 +161,6 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
         """Find all tokens belonging to a team."""
         records: Final[Sequence[PrismaVerificationToken]] = await self.table.find_many(where={"team_id": team_id})
         return self._to_model_list(records)
-
-    def _build_token_data(
-        self,
-        token: str,
-        key_name: str | None = None,
-        key_alias: str | None = None,
-        max_budget: float | None = None,
-        expires: datetime | None = None,
-        models: list[str] | None = None,
-        aliases: dict[str, str] | None = None,
-        config: Mapping[str, object] | None = None,
-        user_id: str | None = None,
-        team_id: str | None = None,
-        agent_id: str | None = None,
-        project_id: str | None = None,
-        max_parallel_requests: int | None = None,
-        metadata: Mapping[str, object] | None = None,
-        tpm_limit: int | None = None,
-        rpm_limit: int | None = None,
-        budget_duration: str | None = None,
-        allowed_cache_controls: list[str] | None = None,
-        allowed_routes: list[str] | None = None,
-        permissions: Mapping[str, object] | None = None,
-        org_id: str | None = None,
-        created_by: str | None = None,
-        object_permission_id: str | None = None,
-        access_group_ids: list[str] | None = None,
-        budget_id: str | None = None,
-    ) -> dict[str, object]:
-        """Build data dictionary for token creation."""
-        json_fields: Final = {
-            "aliases": aliases,
-            "config": config,
-            "metadata": metadata,
-            "permissions": permissions,
-        }
-        simple_fields: Final = {
-            "token": token,
-            "key_name": key_name,
-            "key_alias": key_alias,
-            "max_budget": max_budget,
-            "expires": expires,
-            "models": models,
-            "user_id": user_id,
-            "team_id": team_id,
-            "agent_id": agent_id,
-            "project_id": project_id,
-            "max_parallel_requests": max_parallel_requests,
-            "tpm_limit": tpm_limit,
-            "rpm_limit": rpm_limit,
-            "budget_duration": budget_duration,
-            "allowed_cache_controls": allowed_cache_controls,
-            "allowed_routes": allowed_routes,
-            "object_permission_id": object_permission_id,
-            "access_group_ids": access_group_ids,
-            "budget_id": budget_id,
-        }
-        data: Final[dict[str, object]] = {k: v for k, v in simple_fields.items() if v is not None}
-        for key, val in json_fields.items():
-            if val is not None:
-                data[key] = json.dumps(val)
-        if org_id is not None:
-            data["organization_id"] = org_id
-        if created_by is not None:
-            data["created_by"] = created_by
-            data["updated_by"] = created_by
-        return data
 
     def _build_archive_data(self, token: LiteLLM_VerificationToken) -> dict[str, object]:
         """Build archive data with only columns present in LiteLLM_DeletedVerificationToken.

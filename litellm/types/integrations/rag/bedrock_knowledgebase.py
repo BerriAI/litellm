@@ -73,10 +73,6 @@ class BedrockKBImplicitFilterConfiguration(TypedDict, total=False):
     metadataAttributes: list[BedrockKBMetadataAttribute] | None
     modelArn: str | None
 
-
-class BedrockKBSelectiveModeConfiguration(TypedDict, total=False):
-    """Configuration for selective mode in reranking."""
-
     # This can be expanded based on actual requirements
 
 
@@ -117,13 +113,6 @@ class BedrockKBRetrievalQuery(TypedDict, total=False):
     text: str | None
     type: ReadOnly[Literal["TEXT", "IMAGE"]]
     image: ReadOnly[BedrockKBInputImage]
-
-
-class BedrockKBGuardrailConfiguration(TypedDict, total=False):
-    """Configuration for guardrails."""
-
-    guardrailId: str | None
-    guardrailVersion: str | None
 
 
 class BedrockKBUserContext(TypedDict):

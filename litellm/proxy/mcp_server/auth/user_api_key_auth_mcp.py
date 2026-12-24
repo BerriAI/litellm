@@ -5171,16 +5171,3 @@ class MCPRequestHandler:
         except Exception as e:
             verbose_logger.warning("Failed to get MCP access groups for team: %s", e)
             return []
-
-    @staticmethod
-    def get_mcp_access_groups_from_headers(headers: Headers) -> list[str] | None:
-        """
-        Extract and parse the x-mcp-access-groups header as a list of strings.
-        """
-        mcp_access_groups_header: Final = headers.get(MCPRequestHandler.LITELLM_MCP_ACCESS_GROUPS_HEADER_NAME)
-        if mcp_access_groups_header is not None:
-            try:
-                return [s.strip() for s in mcp_access_groups_header.split(",") if s.strip()]
-            except Exception:
-                return None
-        return None

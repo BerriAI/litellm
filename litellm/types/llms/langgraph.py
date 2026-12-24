@@ -15,19 +15,3 @@ class LangGraphMessage(TypedDict, total=False):
 
     role: Literal["human", "assistant", "system"]
     content: str
-
-
-class LangGraphInput(TypedDict, total=False):
-    """Input structure for LangGraph request."""
-
-    messages: list[LangGraphMessage]
-
-
-# Response Types - Non-streaming
-class LangGraphResponseMessage(TypedDict, total=False):
-    """Message in LangGraph response."""
-
-    type: str
-    content: str
-    id: str | None
-    name: str | None

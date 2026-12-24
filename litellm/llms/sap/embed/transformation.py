@@ -37,13 +37,6 @@ class EmbeddingItem(LiteLLMBaseModel):
     index: int
 
 
-class FinalResult(LiteLLMBaseModel):
-    object: Literal["list"]
-    data: list[EmbeddingItem]
-    model: str
-    usage: Usage
-
-
 class EmbeddingModel(LiteLLMBaseModel):
     name: str
     version: str = "latest"
