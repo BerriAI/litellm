@@ -824,7 +824,6 @@ def bedrock_search_interception(monkeypatch: pytest.MonkeyPatch, perplexity_sear
     ("search_ask", "offered", "forced"),
     [
         ({"web_search_options": {}}, [SEARCH_TOOL_NAME], None),
-        ({"web_search_options": {}, "drop_params": True}, [SEARCH_TOOL_NAME], None),
         ({"web_search_options": {}, "tools": [WEATHER_FUNCTION_TOOL]}, ["get_weather", SEARCH_TOOL_NAME], None),
         ({"web_search_options": {}, "tools": [_HOSTED_SEARCH]}, [SEARCH_TOOL_NAME], None),
         ({"web_search_options": {}, "tool_choice": _HOSTED_SEARCH}, [SEARCH_TOOL_NAME], SEARCH_TOOL_NAME),
@@ -837,7 +836,6 @@ def bedrock_search_interception(monkeypatch: pytest.MonkeyPatch, perplexity_sear
     ],
     ids=[
         "options",
-        "options under drop_params",
         "options beside a client function",
         "options beside a hosted tool",
         "options with a forced search",
@@ -865,8 +863,18 @@ async def test_bedrock_claude_chat_runs_the_search_the_client_asked_for_and_forc
 
 
 @pytest.mark.asyncio
-async def test_bedrock_claude_chat_does_not_search_when_the_deployment_drops_web_search_options(
-    bedrock_search_interception: respx.Route, respx_mock: respx.MockRouter
+@pytest.mark.parametrize(
+    "request_params",
+    [
+        {"additional_drop_params": ["web_search_options"]},
+        {"drop_params": True},
+        {"drop_params": True, "tool_choice": "none"},
+        {"drop_params": True, "tools": [WEATHER_FUNCTION_TOOL], "tool_choice": "required"},
+    ],
+    ids=["named drop", "drop_params", "drop_params and no tools", "drop_params and a forced function"],
+)
+async def test_bedrock_claude_chat_does_not_add_a_search_to_a_request_that_drops_web_search_options(
+    request_params: dict[str, object], bedrock_search_interception: respx.Route, respx_mock: respx.MockRouter
 ):
     claude: Final = _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE, searches=False)
 
@@ -875,61 +883,98 @@ async def test_bedrock_claude_chat_does_not_search_when_the_deployment_drops_web
         messages=NEWS_QUESTION,
         aws_region_name="us-east-1",
         web_search_options={},
-        additional_drop_params=["web_search_options"],
+        **request_params,
     )
 
     assert response.choices[0].message.content == FINAL_ANSWER
-    assert "toolConfig" not in request_bodies(claude)[0]
+    assert SEARCH_TOOL_NAME not in claude.calls.last.request.content.decode()
+    assert (claude.call_count, bedrock_search_interception.call_count) == (1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_params",
+    [
+        {"stream": True},
+        {"tool_choice": "none"},
+        {"tools": [WEATHER_FUNCTION_TOOL], "tool_choice": "required"},
+        {
+            "tools": [WEATHER_FUNCTION_TOOL],
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+        },
+    ],
+    ids=["streamed", "no tools", "any client function", "one client function"],
+)
+async def test_web_search_options_stay_refused_when_the_request_leaves_no_room_for_a_search(
+    request_params: dict[str, object], bedrock_search_interception: respx.Route
+):
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
+        await litellm.acompletion(
+            model=_CONVERSE_CLAUDE,
+            messages=NEWS_QUESTION,
+            aws_region_name="us-east-1",
+            web_search_options={},
+            **request_params,
+        )
+
     assert bedrock_search_interception.call_count == 0
+
+
+async def _web_search_options_request_after_tool_permission(
+    rules: list[dict[str, str]], on_disallowed_action: Literal["block", "rewrite"]
+) -> dict[str, object]:
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="tools",
+        rules=rules,
+        default_action="deny",
+        on_disallowed_action=on_disallowed_action,
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+    )
+    return await guardrail.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        cache=DualCache(),
+        data={"model": _CONVERSE_CLAUDE, "messages": NEWS_QUESTION, "web_search_options": {}, "metadata": {}},
+        call_type="acompletion",
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("on_disallowed_action", ["block", "rewrite"])
 @pytest.mark.parametrize(
-    ("rules", "default_action", "searches"),
+    "rules",
     [
-        ([{"id": "no_search", "tool_type": "^web_search$", "decision": "deny"}], "allow", 0),
-        ([{"id": "own_function", "tool_name": "^get_weather$", "decision": "allow"}], "deny", 0),
-        ([{"id": "search", "tool_type": "^web_search$", "decision": "allow"}], "deny", 1),
+        [{"id": "no_search", "tool_type": "^web_search$", "decision": "deny"}],
+        [{"id": "own_function", "tool_name": "^get_weather$", "decision": "allow"}],
     ],
-    ids=["denied by rule", "denied by default", "allowed by rule"],
+    ids=["denied by rule", "denied by default"],
 )
-async def test_web_search_options_only_search_when_the_tool_permission_guardrail_allows_web_search(
+async def test_web_search_options_stay_refused_when_the_tool_permission_guardrail_denies_web_search(
     rules: list[dict[str, str]],
-    default_action: Literal["allow", "deny"],
-    searches: int,
     on_disallowed_action: Literal["block", "rewrite"],
     bedrock_search_interception: respx.Route,
-    respx_mock: respx.MockRouter,
 ):
-    claude: Final = _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE, searches=bool(searches))
-    guardrail: Final = ToolPermissionGuardrail(
-        guardrail_name="tools",
-        rules=rules,
-        default_action=default_action,
-        on_disallowed_action=on_disallowed_action,
-        event_hook=GuardrailEventHooks.pre_call,
-        default_on=True,
-    )
-    request: Final = await guardrail.async_pre_call_hook(
-        user_api_key_dict=UserAPIKeyAuth(),
-        cache=DualCache(),
-        data={
-            "model": _CONVERSE_CLAUDE,
-            "messages": NEWS_QUESTION,
-            "web_search_options": {},
-            "drop_params": True,
-            "metadata": {},
-        },
-        call_type="acompletion",
+    request: Final = await _web_search_options_request_after_tool_permission(rules, on_disallowed_action)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
+        await litellm.acompletion(**request, aws_region_name="us-east-1")
+
+    assert bedrock_search_interception.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_web_search_options_search_when_the_tool_permission_guardrail_allows_web_search(
+    bedrock_search_interception: respx.Route, respx_mock: respx.MockRouter
+):
+    _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE)
+    request: Final = await _web_search_options_request_after_tool_permission(
+        [{"id": "search", "tool_type": "^web_search$", "decision": "allow"}], "block"
     )
 
-    assert request["web_search_options"] == {}
     response: Final = await litellm.acompletion(**request, aws_region_name="us-east-1")
 
     assert response.choices[0].message.content == FINAL_ANSWER
-    assert bedrock_search_interception.call_count == searches
-    assert ("toolConfig" in request_bodies(claude)[0]) is bool(searches)
+    assert bedrock_search_interception.call_count == 1
 
 
 @pytest.mark.asyncio

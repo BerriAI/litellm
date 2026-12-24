@@ -66,6 +66,8 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 )
 from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
+from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import AmazonAnthropicClaudeConfig
+from litellm.llms.bedrock.common_utils import get_bedrock_chat_config
 from litellm.responses.bridge_check import (
     bridge_reasoning_effort,
     chat_completion_ends_in_responses_api,
@@ -564,11 +566,33 @@ def _searches_through_web_search_options_on_the_responses_api(
     ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider)
 
 
+def _bedrock_rejects_hosted_web_search(model: str, custom_llm_provider: str) -> bool:
+    resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+    return provider == LlmProviders.BEDROCK.value and isinstance(
+        get_bedrock_chat_config(resolved_model), AmazonAnthropicClaudeConfig
+    )
+
+
+def _tool_choice_leaves_room_for_a_search(tool_choice: object) -> bool:
+    return tool_choice in (None, "auto") or _forces_responses_web_search(tool_choice)
+
+
+def _request_rules_out_an_added_search(kwargs: Mapping[str, object]) -> bool:
+    drops_the_options: Final = drops_unsupported_params(
+        kwargs.get("drop_params")
+    ) or _deployment_drops_web_search_options(kwargs)
+    return (
+        bool(kwargs.get("stream"))
+        or drops_the_options
+        or not _tool_choice_leaves_room_for_a_search(kwargs.get("tool_choice"))
+    )
+
+
 def _needs_interception_to_search_through_web_search_options(
     kwargs: Mapping[str, object], custom_llm_provider: str
 ) -> bool:
     if (
-        _deployment_drops_web_search_options(kwargs)
+        _request_rules_out_an_added_search(kwargs)
         or _hands_the_request_to_another_model(kwargs)
         or web_search_was_denied(kwargs)
     ):
@@ -580,7 +604,9 @@ def _needs_interception_to_search_through_web_search_options(
         or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
     ):
         return False
-    return not _model_accepts_param("web_search_options", kwargs, model, custom_llm_provider)
+    return _bedrock_rejects_hosted_web_search(model, custom_llm_provider) or not _model_accepts_param(
+        "web_search_options", kwargs, model, custom_llm_provider
+    )
 
 
 def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
