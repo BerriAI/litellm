@@ -986,8 +986,20 @@ def _params_the_prompt_hook_set(
         {
             **written_in_place,
             **returned_params,
-            **({"extra_body": extra_body} if extra_body is not None or callers_extra_body is not None else {}),
+            **(
+                {"extra_body": callers_extra_body if extra_body == callers_extra_body else extra_body}
+                if extra_body is not None or callers_extra_body is not None
+                else {}
+            ),
         }
+    )
+
+
+def _params_the_prompt_hook_sees(
+    request_kwargs: Mapping[str, object], callers_extra_body: Mapping[str, object] | None
+) -> Mapping[str, object]:
+    return MappingProxyType(
+        {**request_kwargs, **({"extra_body": callers_extra_body} if callers_extra_body is not None else {})}
     )
 
 
@@ -1508,7 +1520,7 @@ async def aresponses(
                 ),
             ):
                 _stamp_injection_points_for_the_hook(kwargs, model, custom_llm_provider, input, tools)
-                params_the_hook_saw: Final[Mapping[str, object]] = MappingProxyType({**kwargs})
+                params_the_hook_saw: Final = _params_the_prompt_hook_sees(kwargs, callers_extra_body)
                 if callers_extra_body is not None:
                     kwargs["extra_body"] = copy.deepcopy({**callers_extra_body})  # rebind-ok: hook reads live kwargs
                 (
@@ -1727,7 +1739,7 @@ def _apply_prompt_management_to_responses_call(
             ),
         ):
             _stamp_injection_points_for_the_hook(kwargs, model, custom_llm_provider, input, tools)
-            params_the_hook_saw: Final[Mapping[str, object]] = MappingProxyType({**kwargs})
+            params_the_hook_saw: Final = _params_the_prompt_hook_sees(kwargs, callers_extra_body)
             if callers_extra_body is not None:
                 kwargs["extra_body"] = copy.deepcopy({**callers_extra_body})  # rebind-ok: hook reads live kwargs
             (
@@ -1772,7 +1784,6 @@ def _apply_prompt_management_to_responses_call(
         )
         for name in _named_params(responses) & kwargs.keys():
             kwargs.pop(name)
-        kwargs.pop("prompt_id", None)
         for key, value in prompt_params.items():
             local_vars[key] = value
         return (
@@ -2164,7 +2175,7 @@ def responses(
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
         request_extra_body: Final = _request_extra_body(extra_body, prompt_params)
         tool_round_kwargs: Final = {
-            **kwargs,
+            **{key: value for key, value in kwargs.items() if key != "prompt_id"},
             **{key: value for key, value in prompt_params.items() if key in _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY},
         }
         request_extra_headers: Final = _with_prompt_values(extra_headers, prompt_params.get("extra_headers"))

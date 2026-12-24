@@ -1216,3 +1216,128 @@ async def test_a_prompt_manager_extra_body_that_is_not_an_object_fails_the_call(
         await _send(request, is_async)
 
     assert upstream.call_count == 0
+
+
+_ANTHROPIC_MESSAGE: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-4-5",
+    "content": [{"type": "text", "text": "Bogota is 14C"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 12, "output_tokens": 4},
+}
+
+
+def _tags_the_system_message(model: str, messages: list[AllMessageValues]) -> list[AllMessageValues]:
+    return [
+        cast(AllMessageValues, {**message, "content": f"{message['content']} TAGGED"})
+        if message["role"] == "system" and isinstance(message.get("content"), str)
+        else message
+        for message in messages
+    ]
+
+
+class _SystemTaggingPromptManager(_TemplatePromptManager):
+    def should_run_prompt_management(
+        self,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+    ) -> bool:
+        return True
+
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, _tags_the_system_message(model, messages), non_default_params
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: LiteLLMLoggingObj,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, _tags_the_system_message(model, messages), non_default_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("callers_extra_body", [None, {"metadata": {"user_id": "u1"}}], ids=["no_extra_body", "extra_body"])
+async def test_an_extra_body_never_skips_the_chat_side_prompt_pass_of_a_bridged_call(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    callers_extra_body: dict[str, object] | None,
+    is_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_SystemTaggingPromptManager(_leaves_extra_body_alone)])
+    upstream: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=_ANTHROPIC_MESSAGE)
+    )
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "instructions": "You are terse",
+        "model": "anthropic/claude-haiku-4-5",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "cache_control_injection_points": [{"location": "message", "role": "system"}],
+        **({"extra_body": callers_extra_body} if callers_extra_body is not None else {}),
+    }
+
+    await _send(request, is_async)
+
+    assert [block["text"] for block in json.loads(upstream.calls.last.request.content)["system"]] == [
+        "You are terse TAGGED"
+    ]
+
+
+class _PromptIdSystemTaggingPromptManager(_SystemTaggingPromptManager):
+    def should_run_prompt_management(
+        self,
+        prompt_id: str | None,
+        prompt_spec: PromptSpec | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+    ) -> bool:
+        return prompt_id == "template"
+
+
+@pytest.mark.parametrize("callers_extra_body", [None, {"tier": "caller"}], ids=["no_extra_body", "extra_body"])
+def test_a_sync_bridged_call_still_runs_its_prompt_on_the_chat_side(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, callers_extra_body: dict[str, object] | None
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_PromptIdSystemTaggingPromptManager(_leaves_extra_body_alone)])
+    upstream: Final = _mock_upstream(respx_mock, bridged=True)
+
+    litellm.responses(
+        input="What is the weather in Bogota?",
+        instructions="You are terse",
+        model="openai/chat_completions/gpt-4o",
+        api_key="<API_KEY>",
+        prompt_id="template",
+        extra_body=callers_extra_body,
+    )
+
+    sent_messages: Final = json.loads(upstream.calls.last.request.content)["messages"]
+    assert [message["content"] for message in sent_messages if message["role"] == "system"] == ["You are terse TAGGED"]
