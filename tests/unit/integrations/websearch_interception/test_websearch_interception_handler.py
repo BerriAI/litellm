@@ -434,7 +434,7 @@ TRACE_HEADER_METADATA: Final = {
     ],
     ids=["trace-id-header", "session-beside-a-trace-id-header", "sdk-trace-id"],
 )
-async def test_execute_search_keeps_the_parents_trace_and_only_a_session_the_caller_sent(
+async def test_execute_search_keeps_the_parents_ids_and_passes_on_only_a_session_the_caller_sent(
     monkeypatch: pytest.MonkeyPatch, parent_kwargs: dict[str, object], session: str | None
 ):
     import litellm
@@ -448,8 +448,8 @@ async def test_execute_search_keeps_the_parents_trace_and_only_a_session_the_cal
     await logger._execute_search("what is litellm", kwargs=parent_kwargs)
 
     forwarded = mock_asearch.await_args.kwargs
-    assert forwarded["litellm_trace_id"] == "trace-abc"
-    assert get_caller_session_id(forwarded) == session
+    assert forwarded["litellm_trace_id"] == forwarded["litellm_session_id"] == "trace-abc"
+    assert get_caller_session_id(get_litellm_params(**forwarded)) == session
 
 
 @pytest.mark.asyncio

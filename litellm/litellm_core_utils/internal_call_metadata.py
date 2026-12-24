@@ -30,7 +30,6 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
-from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
     BackgroundResponseSettlement,
@@ -236,12 +235,6 @@ def parent_session_kwargs(request_kwargs: Mapping[str, object] | None) -> Mappin
     return MappingProxyType(
         {k: v for k in ("litellm_session_id", "litellm_trace_id") if isinstance(v := kwargs.get(k), str)}
     )
-
-
-def caller_session_kwargs(request_kwargs: Mapping[str, object]) -> Mapping[str, str]:
-    """The parent's trace id for a sub-call, and its session id only when the caller sent one."""
-    ids: Final = {**request_kwargs, "litellm_session_id": get_caller_session_id(request_kwargs)}
-    return parent_session_kwargs(ids)
 
 
 def minted_session_metadata(parent_metadata: Mapping[str, object]) -> Mapping[str, object]:

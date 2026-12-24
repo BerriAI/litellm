@@ -279,7 +279,7 @@ async def test_compaction_counts_the_parents_session_as_the_callers_only_when_th
 ) -> None:
     protocol, child = await _compaction_child(surface, parent_metadata)
     child_metadata_key: Final = "litellm_metadata" if protocol == "messages" else "metadata"
-    child_params: Final = {"litellm_session_id": child.get("litellm_session_id"), child_metadata_key: child[child_metadata_key]}
+    child_params: Final = {"litellm_session_id": child["litellm_session_id"], child_metadata_key: child[child_metadata_key]}
     assert caller_session_for_accounting({"litellm_params": child_params}) == counted_session
 
 
@@ -292,6 +292,7 @@ async def test_compaction_passes_on_a_session_the_caller_sent_and_never_the_trac
 ) -> None:
     _, child = await _compaction_child(surface, {"headers": {"x-litellm-trace-id": "parent-session"}, **sent})
     assert get_caller_session_id(child) == session
+    assert child["litellm_session_id"] == "parent-session"
 
 
 @pytest.mark.parametrize("surface", ["chat", "messages", "responses"])

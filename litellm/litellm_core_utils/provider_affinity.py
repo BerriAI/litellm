@@ -5,6 +5,7 @@ from typing import Final
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
+    SENT_SESSION_ID_PARAM_KEY,
     SESSION_ID_FROM_TRACE_ID_PARAM_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
@@ -129,6 +130,9 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
     first turn, which replaces the preserved one when a Responses call continues an earlier response."""
     if litellm_params is None:
         return None
+    passed_on: Final = _get_value(litellm_params, SENT_SESSION_ID_PARAM_KEY)
+    if isinstance(passed_on, str):
+        return passed_on or None
     metadata_values: Final = _metadata_values(litellm_params)
     chain_id: Final = _get_value(litellm_params, "litellm_trace_id")
     preserved_session: Final = next(
@@ -161,6 +165,12 @@ def get_caller_session_id(litellm_params: object | None) -> str | None:
     )
     resolved: Final = (value for value in candidates if isinstance(value, str) and value not in trace_headers)
     return next(filter(None, (*resolved, *map(_session_id_header, request_headers))), None)
+
+
+def sent_session_kwargs(*parent_scopes: object) -> Mapping[str, str]:
+    """Tells a sub-call which session the caller sent, or that there was none. Its other session ids can be a trace id,
+    and spend logs and other loggers rely on those."""
+    return {SENT_SESSION_ID_PARAM_KEY: next(filter(None, map(get_caller_session_id, parent_scopes)), "")}
 
 
 ANTHROPIC_MESSAGES_PROTOCOL_HEADERS: Final = frozenset({"anthropic-beta", "anthropic-version"})

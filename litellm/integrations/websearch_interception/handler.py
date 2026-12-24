@@ -22,7 +22,7 @@ import litellm
 from litellm._internal_context import billed_separately
 from litellm._logging import verbose_logger
 from litellm.anthropic_interface import messages as anthropic_messages
-from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.tools import (
     get_litellm_web_search_tool,
@@ -57,7 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
-from litellm.litellm_core_utils.provider_affinity import get_caller_session_id
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
     model_group_from_metadata,
@@ -375,7 +375,6 @@ class _ParentRequestCorrelation:
     trace_id: str | None
     parent_request_id: str | None
     parent_otel_span: object | None
-    session_beside_trace: str | None = None
 
     def as_search_metadata(self) -> Mapping[str, object]:
         return MappingProxyType(
@@ -386,7 +385,6 @@ class _ParentRequestCorrelation:
                     ("trace_id", self.trace_id),
                     ("parent_request_id", self.parent_request_id),
                     ("litellm_parent_otel_span", self.parent_otel_span),
-                    (CALLER_SESSION_ID_METADATA_KEY, self.session_beside_trace),
                 )
                 if value is not None
             }
@@ -2113,7 +2111,11 @@ class WebSearchInterceptionLogger(CustomLogger):
                 if rich_objective and "objective" not in configured_search_kwargs:
                     configured_search_kwargs["objective"] = rich_objective
             search_kwargs: Final = MappingProxyType(
-                {**configured_search_kwargs, **parent_correlation.as_search_kwargs()}
+                {
+                    **configured_search_kwargs,
+                    **parent_correlation.as_search_kwargs(),
+                    **sent_session_kwargs(kwargs, (kwargs or {}).get("litellm_params")),
+                }
             )
             requested_domains: Final = None if kwargs is None else kwargs.get(WEBSEARCH_DOMAIN_FILTER_KEY)
             domains: Final = requested_domains if isinstance(requested_domains, WebSearchDomainFilter) else None
@@ -2241,14 +2243,11 @@ class WebSearchInterceptionLogger(CustomLogger):
             (span for metadata in metadatas if (span := metadata.get("litellm_parent_otel_span")) is not None),
             None if user_api_key_auth is None else user_api_key_auth.parent_otel_span,
         )
-        session_id: Final = first_str("litellm_session_id", "session_id")
-        caller_session: Final = next(filter(None, map(get_caller_session_id, scopes)), None)
         return _ParentRequestCorrelation(
-            session_id=session_id if session_id == caller_session else None,
+            session_id=first_str("litellm_session_id", "session_id"),
             trace_id=first_str("litellm_trace_id", "trace_id"),
             parent_request_id=first_str("litellm_call_id", None),
             parent_otel_span=parent_otel_span,
-            session_beside_trace=caller_session if caller_session != session_id else None,
         )
 
     @staticmethod
