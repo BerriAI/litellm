@@ -204,13 +204,12 @@ def _granian_events(log: Path) -> str:
 def _granian_events_on_failure(log: Path) -> Generator[None, None, None]:
     try:
         yield
-    except BaseException:
+    except BaseException as failure:
         console: Final = _console(log)
-        print(
+        failure.add_note(
             f"{console.count('Respawning worker-')} respawns, "
             f"crash-loop warning printed: {CRASH_LOOP_WARNING in console}\n"
-            f"Granian worker events in {log}:\n{_granian_events(log)}\n{console[-4000:]}",
-            file=sys.stderr,
+            f"Granian worker events in {log}:\n{_granian_events(log)}\n{console[-4000:]}"
         )
         raise
 
