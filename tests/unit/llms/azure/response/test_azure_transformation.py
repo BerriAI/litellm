@@ -1228,6 +1228,30 @@ def test_dated_ga_api_version_sends_responses_to_the_unset_api_version_url(
     assert route.calls[0].request.url == _unset_api_version_responses_url()
 
 
+@pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+@pytest.mark.parametrize(
+    ("base", "sent_model"),
+    [
+        (f"{_AZURE_RESOURCE}/openai/deployments/prod-sol", "prod-sol"),
+        (f"{_AZURE_RESOURCE}/openai/deployments/prod-sol/chat/completions", "prod-sol"),
+        (_AZURE_RESOURCE, "gpt-6.1-sol"),
+    ],
+)
+@pytest.mark.parametrize("operation", ["create", "compact"])
+def test_a_responses_call_names_the_deployment_its_base_names(
+    respx_mock: respx.MockRouter, host_key: str, base: str, sent_model: str, operation: str
+) -> None:
+    route: Final = respx_mock.post(host="example-resource.openai.azure.com").mock(
+        return_value=httpx.Response(200, json=_COMPLETED_RESPONSE)
+    )
+    call: Final = litellm.responses if operation == "create" else litellm.compact_responses
+    call(model="azure/gpt-6.1-sol", input="hi", api_key="azure-test-key", **{host_key: base})
+
+    sent: Final = route.calls[0].request
+    assert "/deployments/" not in sent.url.path
+    assert json.loads(sent.content)["model"] == sent_model
+
+
 _COMPLETED_RESPONSE_SSE: Final = "".join(
     f"data: {json.dumps(event)}\n\n"
     for event in (

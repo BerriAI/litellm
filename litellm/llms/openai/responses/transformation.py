@@ -720,7 +720,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         final_request_params: Final = cast(  # cast-ok: typed dict spread is inferred as Unknown by basedpyright
             dict[str, object],
             {
-                "model": model,
+                "model": self.model_sent_upstream(model, litellm_params),
                 "input": replay_safe_input,
                 **placed_params,
                 **tools_override,
@@ -729,6 +729,9 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         )
 
         return final_request_params
+
+    def model_sent_upstream(self, model: str, litellm_params: GenericLiteLLMParams) -> str:
+        return model
 
     def _system_item_placement(
         self,
@@ -1578,7 +1581,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
         if sanitized_tools is not None:
             response_api_optional_request_params["tools"] = sanitized_tools
         data: Final = {
-            "model": model,
+            "model": self.model_sent_upstream(model, litellm_params),
             "input": replay_safe_input,
             **{key: value for key, value in request_params.items() if key not in dropped_params},
         }

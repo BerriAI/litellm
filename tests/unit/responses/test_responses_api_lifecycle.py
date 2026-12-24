@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import json
 import queue
 import threading
@@ -996,9 +997,7 @@ _GATEWAY_HOSTS: Final[tuple[Mapping[str, str], ...]] = (
     {"base_url": _GATEWAY_ENDPOINT.api_base},
     {"api_base": _GATEWAY_ENDPOINT.api_base, "base_url": "https://elsewhere.invalid/v1"},
 )
-_GATEWAY_CASES: Final = tuple(
-    (operation, host) for operation in get_args(LoggedOperation) for host in _GATEWAY_HOSTS
-)
+_GATEWAY_CASES: Final = tuple(itertools.product(get_args(LoggedOperation), _GATEWAY_HOSTS))
 
 
 @pytest.mark.parametrize(
