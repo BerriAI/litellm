@@ -2654,23 +2654,33 @@ async def test_a_token_about_to_expire_is_replaced_before_use_and_an_earlier_sta
 
 
 @pytest.mark.asyncio
-async def test_a_token_about_to_expire_is_still_served_while_google_cannot_be_reached_and_not_after_it_expires() -> None:
+@pytest.mark.parametrize(
+    ("failed_refresh", "error_after_expiry"),
+    [
+        ({"body": requests.ConnectionError("unreachable")}, google.auth.exceptions.TransportError),
+        ({"status": 400, "json": {"error": "invalid_grant"}}, google.auth.exceptions.RefreshError),
+    ],
+    ids=["unreachable", "rejected"],
+)
+async def test_a_token_about_to_expire_is_still_served_when_its_refresh_fails_and_not_after_it_expires(
+    failed_refresh: dict[str, object], error_after_expiry: type[Exception]
+) -> None:
     vertex: Final = VertexBase()
     minted: Final = datetime(2025, 1, 1)
     expiry: Final = minted + timedelta(seconds=3600)
-    credentials: Final = _authorized_user_cache_credentials("unreachable-at-expiry")
+    credentials: Final = _authorized_user_cache_credentials("failing-at-expiry")
     token_url: Final = "https://oauth2.googleapis.com/token"
 
     with patch("google.auth._helpers.utcnow", return_value=minted) as clock, responses.RequestsMock() as oauth:
         oauth.add(responses.POST, token_url, json={"access_token": "token-1", "expires_in": 3600})
-        oauth.add(responses.POST, token_url, body=requests.ConnectionError("unreachable"))
+        oauth.add(responses.POST, token_url, **failed_refresh)
         assert await vertex.get_access_token_async(credentials, "unit-project") == ("token-1", "unit-project")
 
         clock.return_value = expiry - timedelta(seconds=1)
         assert await vertex.get_access_token_async(credentials, "unit-project") == ("token-1", "unit-project")
 
         clock.return_value = expiry
-        with pytest.raises(google.auth.exceptions.TransportError):
+        with pytest.raises(error_after_expiry):
             await vertex.get_access_token_async(credentials, "unit-project")
 
 
