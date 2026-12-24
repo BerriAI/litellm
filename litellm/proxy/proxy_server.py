@@ -4555,6 +4555,12 @@ def shared_health_checks_enabled() -> bool:
     return use_shared_health_check is not False
 
 
+def _shared_health_check_ttl_seconds() -> int:
+    if use_shared_health_check is True:
+        return DEFAULT_SHARED_HEALTH_CHECK_TTL
+    return min(DEFAULT_SHARED_HEALTH_CHECK_TTL, int(_health_check_interval_seconds()))
+
+
 def _postgres_shared_health_check() -> "PostgresSharedHealthCheck":
     from litellm.proxy.db.postgres_shared_health_check import PostgresSharedHealthCheck
 
@@ -4758,7 +4764,7 @@ async def _run_background_health_check():
 
         shared_health_manager = SharedHealthCheckManager(
             redis_cache=redis_usage_cache,
-            health_check_ttl=DEFAULT_SHARED_HEALTH_CHECK_TTL,
+            health_check_ttl=_shared_health_check_ttl_seconds(),
             lock_ttl=DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
         )
         verbose_proxy_logger.info("Initialized shared health check manager")
@@ -8266,7 +8272,7 @@ class ProxyConfig:
             # Enable background health checks
             use_background_health_checks = general_settings.get("background_health_checks", False)
             # Enable shared health check state across pods (requires Redis)
-            use_shared_health_check = general_settings.get("use_shared_health_check", True)
+            use_shared_health_check = general_settings.get("use_shared_health_check")
             health_check_interval = general_settings.get("health_check_interval", DEFAULT_HEALTH_CHECK_INTERVAL)
             health_check_concurrency = general_settings.get("health_check_concurrency", None)
             health_check_details = general_settings.get("health_check_details", True)

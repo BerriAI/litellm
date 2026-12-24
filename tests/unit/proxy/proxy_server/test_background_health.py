@@ -29,7 +29,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.caching.redis_cache import RedisCache
-from litellm.constants import BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME
+from litellm.constants import BACKGROUND_HEALTH_CHECK_DB_SAVE_JOB_NAME, DEFAULT_SHARED_HEALTH_CHECK_TTL
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.health_endpoints._health_endpoints import health_endpoint
@@ -1048,3 +1048,20 @@ async def test_run_background_health_check_keeps_checking_when_building_wildcard
         await _run_background_health_check()
 
     assert proxy_server.health_check_results["healthy_endpoints"] == [{"model": "m", "model_id": "explicit"}]
+
+
+@pytest.mark.parametrize(
+    ("configured", "interval", "expected_ttl"),
+    [
+        pytest.param(None, 20, 20, id="shared by default keeps probing once per interval"),
+        pytest.param(None, 3600, DEFAULT_SHARED_HEALTH_CHECK_TTL, id="a long interval never caches longer than before"),
+        pytest.param(True, 20, DEFAULT_SHARED_HEALTH_CHECK_TTL, id="an explicit opt in keeps its cache lifetime"),
+    ],
+)
+def test_redis_shared_health_checks_reuse_a_result_for_one_interval_unless_the_operator_opted_in(
+    monkeypatch: pytest.MonkeyPatch, configured: bool | None, interval: int, expected_ttl: int
+) -> None:
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", configured)
+    monkeypatch.setattr(proxy_server, "health_check_interval", interval)
+
+    assert proxy_server._shared_health_check_ttl_seconds() == expected_ttl
