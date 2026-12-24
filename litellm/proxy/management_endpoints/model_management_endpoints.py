@@ -1311,7 +1311,12 @@ async def _raise_if_team_write_leaves_projects_short(
 
     projects: Final = await ProjectRepository(prisma_client).table.find_many(where={"team_id": team_id})
     listed: Final = frozenset(itertools.chain.from_iterable(_models_short_in(project) for project in projects))
-    if not any(team_write_serves(proxy_server.llm_router, team_id, public_name, model) for model in listed):
+    if not listed:
+        return
+    serving: Final = proxy_server.llm_router
+    if serving is not None:
+        await proxy_server.proxy_config.reload_db_router_settings(serving, prisma_client)
+    if not any(team_write_serves(serving, team_id, public_name, model) for model in listed):
         return
     llm_router: Final = await model_router_reconciled_with_db(requested_at)
     served: Final = sorted(model for model in listed if team_write_serves(llm_router, team_id, public_name, model))

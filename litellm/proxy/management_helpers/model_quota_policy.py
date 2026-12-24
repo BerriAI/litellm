@@ -244,18 +244,39 @@ def _without(deployments: Sequence[Mapping[str, object]], replaced_id: str | Non
     return tuple(deployment for deployment in deployments if _deployment_id(deployment) != replaced_id)
 
 
+def _served_deployment(deployment: Mapping[str, object], matched: re.Match[str]) -> Mapping[str, object]:
+    litellm_params: Final = deployment.get("litellm_params")
+    called: Final = litellm_params.get("model") if is_str_keyed_mapping(litellm_params) else None
+    if not is_str_keyed_mapping(litellm_params) or not isinstance(called, str):
+        return deployment
+    served_model: Final = PatternMatchRouter.set_deployment_model_name(
+        matched_pattern=matched, litellm_deployment_litellm_model=called
+    )
+    return MappingProxyType(
+        {**deployment, "litellm_params": MappingProxyType({**litellm_params, "model": served_model})}
+    )
+
+
+def _pattern_match(regex: str, spellings: frozenset[str]) -> re.Match[str] | None:
+    return next((matched for spelling in spellings if (matched := re.match(regex, spelling)) is not None), None)
+
+
 def _first_pattern_deployments_without(
     pattern_router: PatternMatchRouter | None, model: str, replaced_id: str | None
 ) -> tuple[Mapping[str, object], ...]:
     if pattern_router is None:
         return ()
     spellings: Final = _wildcard_spellings(frozenset((model,)))
-    matching: Final = (
-        _without(deployments, replaced_id)
+    matches: Final = (
+        (matched, _without(deployments, replaced_id))
         for regex, deployments in pattern_router.patterns.items()
-        if any(re.match(regex, spelling) is not None for spelling in spellings)
+        if (matched := _pattern_match(regex, spellings)) is not None
     )
-    return next((kept for kept in matching if kept), ())
+    first: Final = next(((matched, kept) for matched, kept in matches if kept), None)
+    if first is None:
+        return ()
+    first_match, kept = first
+    return tuple(_served_deployment(deployment, first_match) for deployment in kept)
 
 
 def _routed_deployments_without(

@@ -10460,7 +10460,7 @@ class ProxyConfig:
             return ModelRoutesReload(routes_current=False)
         if read.changed and not await self._reload_db_environment_and_credentials(prisma_client):
             return ModelRoutesReload(routes_current=False)
-        if not await self._reload_db_router_settings(router, prisma_client):
+        if not await self.reload_db_router_settings(router, prisma_client):
             return ModelRoutesReload(routes_current=False)
         self._evict_db_models_missing_from(router, frozenset(read.versions))
         with model_cost_registration_batch():
@@ -10492,7 +10492,7 @@ class ProxyConfig:
         built: Final = llm_router
         if built is None:
             return ModelRoutesReload(routes_current=not rows or master_key is None)
-        return ModelRoutesReload(routes_current=await self._reload_db_router_settings(built, prisma_client))
+        return ModelRoutesReload(routes_current=await self.reload_db_router_settings(built, prisma_client))
 
     def _rows_still_loaded_on(self, router: Router) -> Mapping[str, str]:
         loaded: Final = self._db_rows_loaded
@@ -10588,7 +10588,7 @@ class ProxyConfig:
             return False
         return applied is not None and applied.upserted[0] is not None
 
-    async def _reload_db_router_settings(self, router: Router, prisma_client: PrismaClient) -> bool:
+    async def reload_db_router_settings(self, router: Router, prisma_client: PrismaClient) -> bool:
         from prisma.errors import PrismaError
 
         try:
