@@ -11,7 +11,8 @@ except ImportError:
     from json import loads as _loads
 
 _FLOAT_ONLY: Final = frozenset({float})
-_INT_BEYOND_64_BITS: Final = float(2**64)
+# The fast decoder keeps ints from -(2**63) to 2**64 - 1 and rounds the rest to floats
+_ROUNDED_INT_MAGNITUDE: Final = float(2**63)
 
 
 def _as_float(value: object) -> object:
@@ -31,7 +32,7 @@ def _may_hold_a_rounded_integer(body: object) -> bool:
     pending: Final[list[object]] = [body]  # mutable-ok: a stack, since recursion overflows on a deeply nested body
     while pending:
         value: object = pending.pop()
-        if isinstance(value, float) and abs(value) >= _INT_BEYOND_64_BITS:
+        if isinstance(value, float) and abs(value) >= _ROUNDED_INT_MAGNITUDE:
             return True
         if isinstance(value, dict):
             pending.extend(value.values())  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # decoded JSON
@@ -44,7 +45,7 @@ def _vector_may_hold_a_rounded_integer(vector: object) -> bool:
     if not isinstance(vector, list):
         return _may_hold_a_rounded_integer(vector)
     try:
-        return math.hypot(*vector) >= _INT_BEYOND_64_BITS  # pyright: ignore[reportUnknownArgumentType]  # decoded JSON
+        return math.hypot(*vector) >= _ROUNDED_INT_MAGNITUDE  # pyright: ignore[reportUnknownArgumentType]  # decoded JSON
     except (TypeError, OverflowError):
         return _may_hold_a_rounded_integer(vector)  # pyright: ignore[reportUnknownArgumentType]  # decoded JSON
 

@@ -117,6 +117,11 @@ def _raw_body(vector: str, usage: str = _USAGE) -> str:
         pytest.param(_raw_body("[9007199254740993,0.25,3]").encode(), id="integer-a-float-cannot-hold"),
         pytest.param(_raw_body("[0.5,-36893488147419103233]").encode(), id="vector-integer-wider-than-64-bits"),
         pytest.param(_raw_body("[1,36893488147419103233]").encode(), id="integers-only-vector-wider-than-64-bits"),
+        pytest.param(_raw_body("[0.5,-9223372036854775809]").encode(), id="vector-integer-below-the-signed-64-bit-range"),
+        pytest.param(
+            _raw_body("[0.5]", '{"prompt_tokens":-9223372036854775809,"total_tokens":1}').encode(),
+            id="usage-integer-below-the-signed-64-bit-range",
+        ),
         pytest.param(
             _raw_body("[0.5]", '{"prompt_tokens":36893488147419103233,"total_tokens":1}').encode(),
             id="usage-integer-wider-than-64-bits",
