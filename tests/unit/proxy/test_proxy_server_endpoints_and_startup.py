@@ -1064,7 +1064,8 @@ async def test_startup_warns_once_about_a_db_model_storing_the_cost_map_cache_re
                 ("copied-in-db", "db-copied-cache-read", True),
                 ("copied-in-config", "config-copied-cache-read", False),
             )
-        ]
+        ],
+        model_group_alias={"copied-alias": "copied-in-db"},
     )
     mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
     mock_proxy_logging.slack_alerting_instance = MagicMock()
@@ -1095,7 +1096,8 @@ async def test_startup_warns_once_about_a_db_model_storing_the_cost_map_cache_re
         if '{"litellm_params": {"cache_read_input_token_cost": null}}' in message
     )
     assert len(copied_price_warnings) == 1
-    assert "(id db-copied-cache-read)" in copied_price_warnings[0]
+    assert copied_price_warnings[0].count("(id db-copied-cache-read)") == 1
+    assert "'copied-in-db' (id db-copied-cache-read)" in copied_price_warnings[0]
     assert "config-copied-cache-read" not in copied_price_warnings[0]
 
 

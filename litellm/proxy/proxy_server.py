@@ -13336,9 +13336,7 @@ class ProxyStartupEvent:
             # this will load all existing credentials and models on proxy startup
             await proxy_config.add_deployment(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
             if llm_router is not None:
-                warn_on_copied_cache_read_prices(
-                    Deployment.model_validate(entry) for entry in llm_router.registry().deployments() or ()
-                )
+                warn_on_copied_cache_read_prices(map(Deployment.model_validate, llm_router.registry().all()))
 
             proxy_config.start_config_sync_subscriber(
                 prisma_client=prisma_client,
