@@ -57,6 +57,8 @@ interface UISettings {
   SSO_ENABLED: boolean;
 }
 
+const headerRowDelimiter = (csv: string): string => Papa.parse(csv.split(/\r\n|\n|\r/, 1)[0]).meta.delimiter;
+
 const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCreated }: BulkCreateUsersProps) => {
   const { t, i18n: locale } = useTranslation();
   const controlPlane = useControlPlane();
@@ -279,6 +281,7 @@ const BulkCreateUsersButton = ({ accessToken, teams, possibleUIRoles, onUsersCre
         setParsedData([]);
       },
       header: false,
+      delimiter: headerRowDelimiter,
     });
   };
 
