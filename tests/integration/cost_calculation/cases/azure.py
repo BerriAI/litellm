@@ -6184,7 +6184,19 @@ def _azure_gpt_6_3_astra_case(base: CostTrackingTestCase, name: str, expected: E
 
 
 def _azure_gpt_6_1_terra_case(base: CostTrackingTestCase, name: str, expected: ExactExpected) -> CostTrackingTestCase:
-    return _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.1-terra", "gpt-6.1-terra-2026-10-26", expected)
+    case: Final = _azure_case_from_gpt_6_1_sol(
+        base, name, "azure/gpt-6.1-terra", "gpt-6.1-terra-2026-10-26", expected
+    )
+    response: Final = (
+        case.response.model_copy(
+            update={"frames": tuple(_frame_without_latency_checkpoint(frame) for frame in case.response.frames)}
+        )
+        if isinstance(case.response, SseResponse)
+        else cast(JsonResponse, case.response).model_copy(
+            update={"body": _without_latency_checkpoint(cast(JsonResponse, case.response).body)}
+        )
+    )
+    return case.model_copy(update={"response": response})
 
 
 AZURE_GPT_6_2_SOL_INPUT_TEXT: Final = _azure_gpt_6_2_sol_case(
@@ -6265,6 +6277,11 @@ AZURE_GPT_6_2_SOL_TIERED_AT_272K_BOUNDARY: Final = _azure_gpt_6_2_sol_case(
     AZURE_GPT_6_1_SOL_TIERED_AT_272K_BOUNDARY,
     "azure-gpt-6.2-sol-tiered_at_272k_boundary",
     ExactExpected(spend=0.739962, input_cost=0.7344, output_cost=0.005562, prompt_tokens=272000, completion_tokens=412),
+)
+AZURE_GPT_6_2_SOL_SERVICE_TIER_FLEX: Final = _azure_gpt_6_2_sol_case(
+    AZURE_GPT_6_1_SOL_SERVICE_TIER_FLEX,
+    "azure-gpt-6.2-sol-service_tier_flex",
+    ExactExpected(spend=0.005265, input_cost=0.002484, output_cost=0.002781, prompt_tokens=1840, completion_tokens=412),
 )
 AZURE_GPT_6_3_ASTRA_TIERED_AT_272K_BOUNDARY: Final = _azure_gpt_6_3_astra_case(
     AZURE_GPT_6_1_SOL_TIERED_AT_272K_BOUNDARY,
@@ -6460,7 +6477,11 @@ AZURE_GPT_6_1_TERRA_MESSAGES_BRIDGED_STREAM: Final = _azure_messages_stream_case
     "azure-gpt-6.1-terra-messages_bridged_stream",
 )
 AZURE_GPT_6_1_TERRA_RESPONSES_JSON: Final = _azure_responses_json_case(
-    AZURE_GPT_6_1_TERRA_INPUT_TEXT, "azure-gpt-6.1-terra-responses_json", "gpt-6.1-terra", None
+    AZURE_GPT_6_1_TERRA_INPUT_TEXT,
+    "azure-gpt-6.1-terra-responses_json",
+    "gpt-6.1-terra",
+    None,
+    cache_write_ttl_details=True,
 )
 AZURE_GPT_6_1_TERRA_RESPONSES_STREAM: Final = _responses_stream_case(
     AZURE_GPT_6_1_TERRA_RESPONSES_JSON,
@@ -6468,6 +6489,7 @@ AZURE_GPT_6_1_TERRA_RESPONSES_STREAM: Final = _responses_stream_case(
     "gpt-6.1-terra",
     14,
     include_content_filters=True,
+    cache_write_ttl_details=True,
 )
 _AZURE_GPT_6_SOL_TOOL_CALL_REQUEST_WITHOUT_EFFORT: Final[dict[str, JsonValue]] = {
     **{key: value for key, value in AZURE_GPT_6_SOL_TOOL_CALL.request.items() if key != "reasoning_effort"},
@@ -6554,6 +6576,7 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     AZURE_GPT_6_2_SOL_TIERED_CACHE_READ_ABOVE_272K,
     AZURE_GPT_6_3_ASTRA_TIERED_CACHE_READ_ABOVE_272K,
     AZURE_GPT_6_2_SOL_TIERED_AT_272K_BOUNDARY,
+    AZURE_GPT_6_2_SOL_SERVICE_TIER_FLEX,
     AZURE_GPT_6_3_ASTRA_TIERED_AT_272K_BOUNDARY,
     AZURE_GPT_6_2_SOL_MESSAGES_BRIDGED_JSON,
     AZURE_GPT_6_3_ASTRA_MESSAGES_BRIDGED_JSON,

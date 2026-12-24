@@ -9570,6 +9570,26 @@ def test_redact_credential_headers_classifies_each_header(header, expected_redac
     assert headers[header] == "secret-value"
 
 
+@pytest.mark.parametrize(
+    "protocols, expected",
+    [
+        ("realtime, openai-insecure-api-key.{key}", "realtime, openai-insecure-api-key.***REDACTED***"),
+        (
+            "openai-insecure-api-key.{key},openai-beta.realtime-v1",
+            "openai-insecure-api-key.***REDACTED***, openai-beta.realtime-v1",
+        ),
+        ("realtime,openai-beta.realtime-v1", "realtime,openai-beta.realtime-v1"),
+    ],
+    ids=["key-last", "key-first", "no-key"],
+)
+def test_redact_credential_headers_masks_an_api_key_websocket_subprotocol(protocols: str, expected: str):
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    sent: Final = protocols.format(key="-".join(("sk", uuid.uuid4().hex)))
+
+    assert redact_credential_headers({"Sec-WebSocket-Protocol": sent}) == {"Sec-WebSocket-Protocol": expected}
+
+
 def test_configured_proxy_header_is_stripped_and_redacted(monkeypatch):
     from litellm.proxy import proxy_server
     from litellm.proxy.litellm_pre_call_utils import litellm_auth_header_name, redact_credential_headers

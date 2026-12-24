@@ -218,5 +218,5 @@ async def test_a_credential_holding_the_project_address(store: Store, monkeypatc
         )
         await tx.db.execute("""INSERT INTO "LiteLLM_AgentsTable" VALUES ('one','a',%s,'{}')""", (Jsonb(params),))
         answer: Final = registration(FOUNDRY, FOUNDRY.scope + "/agentB", await registrations(tx.db), True)
-    assert answer.status == "registered"
+    assert answer.status == "registered", f"an agent with no address of its own takes the credential's {key}"
     assert [agent.name for agent in answer.agents] == ["a", "config"]

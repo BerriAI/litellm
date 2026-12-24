@@ -1621,12 +1621,12 @@ def _mock_deployment(deployment_id: str) -> dict[str, object]:
     }
 
 
-async def _served_by(router: litellm.Router) -> list[str]:
+async def _served_by(router: litellm.Router, team_id: str | None = None) -> list[str]:
     responses: Final = [
         await router.acompletion(
             model="g",
             messages=[{"role": "user", "content": "hi"}],
-            metadata={"user_api_key_hash": "caller-1"},
+            metadata={"user_api_key_hash": "caller-1", "user_api_key_team_id": team_id},
         )
         for _ in range(20)
     ]
@@ -1692,7 +1692,7 @@ async def test_a_caller_pin_moves_only_from_a_deleted_deployment_to_a_registered
         ttl_seconds=60,
         enable_user_key_affinity=True,
         enable_responses_api_affinity=False,
-        registered_deployment_ids=lambda model_group: registered if model_group == "g" else (),
+        registered_deployment_ids=lambda model_group, team_id: registered if model_group == "g" else (),
     )
     cache_key: Final = DeploymentAffinityCheck.get_affinity_cache_key(model_group="g", user_key="caller-1")
     await pins.set(cache_key, pinned, 60)
@@ -1706,3 +1706,39 @@ async def test_a_caller_pin_moves_only_from_a_deleted_deployment_to_a_registered
     )
 
     assert await pins.get(cache_key) == kept
+
+
+def _team_deployment(deployment_id: str, team_id: str = "team-1") -> dict[str, object]:
+    return {
+        **_mock_deployment(deployment_id),
+        "model_name": f"model_name_{team_id}_{deployment_id}",
+        "model_info": {"id": deployment_id, "team_id": team_id, "team_public_model_name": "g"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_caller_affinity_holds_for_team_models_sharing_a_public_name():
+    router: Final = litellm.Router(
+        model_list=[_team_deployment("a"), _team_deployment("b")],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+    (pinned,) = set(await _served_by(router, team_id="team-1"))
+
+    router.delete_deployment(id=pinned)
+    router.add_deployment(litellm.types.router.Deployment(**_team_deployment(f"{pinned}-recreated")))
+
+    served: Final = await _served_by(router, team_id="team-1")
+    assert set(served) == {served[0]}
+
+
+@pytest.mark.asyncio
+async def test_one_caller_keeps_a_separate_pin_per_team_for_the_same_public_name():
+    router: Final = litellm.Router(
+        model_list=[_team_deployment(f"{team}-{name}", team) for team in ("team-1", "team-2") for name in "ab"],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+    (first,) = set(await _served_by(router, team_id="team-1"))
+    (second,) = set(await _served_by(router, team_id="team-2"))
+
+    assert (first.split("-")[1], second.split("-")[1]) == ("1", "2")
+    assert set(await _served_by(router, team_id="team-1")) == {first}
