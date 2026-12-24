@@ -147,6 +147,34 @@ def test_account_id_and_jwt_come_from_the_environment(
     assert sent.headers["X-Snowflake-Authorization-Token-Type"] == "KEYPAIR_JWT"
 
 
+@pytest.mark.parametrize(
+    ("call_params", "url"),
+    (
+        ({"account_id": "myorg-myaccount"}, _SYSTEMONE_URL),
+        (
+            {"account_id": "myorg-myaccount", "api_base": "https://myorg-other.snowflakecomputing.com/api/v2"},
+            "https://myorg-other.snowflakecomputing.com/api/v2/aigateways/SNOWFLAKE/v1/systemone",
+        ),
+    ),
+    ids=("account_id_over_the_environment", "api_base_over_account_id"),
+)
+def test_a_deployment_account_id_picks_the_account_unless_api_base_is_set(
+    call_params: Mapping[str, str], url: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SNOWFLAKE_ACCOUNT_ID", "myorg-environment")
+    route: Final = respx_mock.post(url).respond(json=_SNOWFLAKE_RESPONSE)
+
+    litellm.systemone(
+        model="snowflake/snowflake-decision",
+        state=_STATE,
+        questions=_QUESTIONS,
+        api_key="pat/test-token",
+        **call_params,
+    )
+
+    assert route.called
+
+
 @pytest.mark.parametrize("account_id", ("attacker.example/steal#", "myorg-myaccount\n", "a.b"))
 def test_an_account_id_that_is_not_a_bare_identifier_is_refused_before_any_request(
     account_id: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

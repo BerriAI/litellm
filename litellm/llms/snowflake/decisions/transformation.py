@@ -47,17 +47,26 @@ def _systemone_usage(usage: Mapping[str, object]) -> Mapping[str, object]:
     )
 
 
+def _account_id(litellm_params: Mapping[str, object]) -> str | None:
+    account_id: Final = litellm_params.get("account_id")
+    return account_id if isinstance(account_id, str) and account_id else None
+
+
 class SnowflakeDecisionsConfig(BaseDecisionsConfig):
     api_key_env = ("SNOWFLAKE_JWT",)
 
-    def get_default_api_base(self) -> str | None:
-        account_id: Final = get_secret_str("SNOWFLAKE_ACCOUNT_ID")
+    def resolve_call_api_base(
+        self, api_base: str | None, model: str, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        if api_base is not None:
+            return api_base
+        account_id: Final = _account_id(litellm_params) or get_secret_str("SNOWFLAKE_ACCOUNT_ID")
         return None if account_id is None else snowflake_account_api_base(account_id)
 
     def missing_api_base_message(self, custom_llm_provider: str) -> str:
         return (
             "Snowflake Decisions needs api_base set to https://<account>.snowflakecomputing.com/api/v2 or a Cortex AI "
-            "Gateway endpoint, or SNOWFLAKE_ACCOUNT_ID set"
+            "Gateway endpoint, or account_id or SNOWFLAKE_ACCOUNT_ID set"
         )
 
     def missing_api_key_message(self, custom_llm_provider: str) -> str:

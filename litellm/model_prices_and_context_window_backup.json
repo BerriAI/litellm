@@ -62769,7 +62769,7 @@
         "litellm_provider": "snowflake",
         "max_input_tokens": 65535,
         "mode": "decisions",
-        "output_cost_per_token": 4.2e-08,
+        "output_cost_per_token": 0.0,
         "source": "https://docs.snowflake.com/en/release-notes/2026/other/2026-11-20-ai-complete-snowflake-decision-public-preview",
         "supported_endpoints": [
             "/v1/decisions",
