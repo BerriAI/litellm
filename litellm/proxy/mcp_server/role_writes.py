@@ -9,14 +9,13 @@ from fastapi import HTTPException, status
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
 from litellm.proxy._types import LitellmUserRoles, UpdateMCPServerRequest, UserAPIKeyAuth
 from litellm.proxy.management.roles.authorize import held, require
-from litellm.proxy.management.roles.permissions import NeedsProxyAdmin
+from litellm.proxy.management.roles.permissions import NeedsPermissions, NeedsProxyAdmin
 from litellm.proxy.mcp_server.db import changed_meanwhile, get_mcp_server
 from litellm.proxy.mcp_server.oauth_utils import strip_admin_oauth_url_trust
 from litellm.proxy.mcp_server.role_write_rules import (
     EDIT_PERMISSION,
     SERVER_MANAGED,
     edit_needs,
-    fields_need,
     info_needs,
     not_text,
     written_as,
@@ -60,10 +59,16 @@ async def prepare_role_edit(
     if caller.user_role == LitellmUserRoles.PROXY_ADMIN or held(caller).isdisjoint(EDIT_PERMISSION.values()):
         return None
     sent_info: Final = strip_admin_oauth_url_trust(payload.mcp_info) or {}
-    # What names alone decide is refused before anything stored is read.
-    by_name: Final = fields_need(fields)
-    if by_name is not None:
-        require(caller, by_name)
+    # Names alone decide these, before anything stored is read, so no answer says anything about a stored value.
+    admins_only: Final = sorted(fields - SERVER_MANAGED - {"mcp_info"} - EDIT_PERMISSION.keys())
+    if admins_only:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": f"Only a proxy admin can change {', '.join(admins_only)}. No role includes it."},
+        )
+    by_name: Final = frozenset(EDIT_PERMISSION[name] for name in fields & EDIT_PERMISSION.keys())
+    if by_name:
+        require(caller, NeedsPermissions(by_name))
     stored: Final = await get_mcp_server(prisma_client, payload.server_id, use_writer=True)
     if stored is None:
         raise HTTPException(
@@ -80,6 +85,13 @@ async def prepare_role_edit(
         key: value for key, value in sent_info.items() if written_as(shown, key) != written_as(sent_info, key)
     }
     _check_info(caller, changes)
+
+    def judge(before: LiteLLM_MCPServerTable, after: LiteLLM_MCPServerTable) -> None:
+        needs: Final = edit_needs(fields, stored=before, merged=after, sent=frozenset(changes))
+        if needs is not None:
+            require(caller, needs)
+
+    judge(stored, stored)
     merged: Final = (
         payload.model_copy(update={"mcp_info": {**(stored.mcp_info or {}), **changes}})
         if "mcp_info" in fields
@@ -90,7 +102,7 @@ async def prepare_role_edit(
         # A save that landed since the read would otherwise look like this caller undoing it.
         if before.updated_at != stored.updated_at:
             raise changed_meanwhile()
-        require(caller, edit_needs(fields, stored=before, merged=after, sent=frozenset(changes)))
+        judge(before, after)
 
     return RoleEdit(
         stored=stored,

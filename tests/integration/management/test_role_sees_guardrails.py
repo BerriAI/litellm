@@ -119,6 +119,8 @@ def test_guardrail_read_shows_another_teams_guardrail_without_its_settings(
     assert [status for status, _ in (listed, submissions, one, details)] == [200, 200, 200, 200]
     assert secret not in str((listed, submissions, one, details))
     assert [each["guardrail_name"] for each in listed[1]] == [name]
+    picked: Final = second.request("GET", "/v2/guardrails/list", key=key, params={"usable_only": "true"})
+    assert [each for each in picked.json()["guardrails"] if each["guardrail_id"] == guardrail_id] == []
     assert one[1] == submissions[1][0]
     assert one[1]["litellm_params"] == {
         "guardrail": "generic_guardrail_api",
@@ -198,6 +200,10 @@ def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, gateway:
     guardrail_id, name = _submit(scenario, gateway, f"zqmarker{uuid.uuid4().hex}")
     before: Final = _answers(gateway, key, guardrail_id, name)
 
+    plain: Final = gateway.request("GET", "/v2/guardrails/list", key=key)
     _give(scenario, user_id, "guardrail.read", "guardrail.approve")
     assert _answers(gateway, key, guardrail_id, name) == before
+    for value in ("true", "zz"):
+        asked = gateway.request("GET", "/v2/guardrails/list", key=key, params={"usable_only": value})
+        assert (asked.status_code, asked.json()) == (plain.status_code, plain.json())
     assert [status for status, _ in before] == [200, 200, 403, 401]

@@ -10315,6 +10315,7 @@ async def test_call_tool_with_legacy_db_m2m_server_resolves_oauth2_flow():
     ):
         mock_manager.get_allowed_mcp_servers = AsyncMock(return_value=["legacy-m2m-id"])
         mock_manager.get_mcp_server_by_id = MagicMock(return_value=legacy_server)
+        mock_manager.filter_server_ids_by_ip_with_info = lambda server_ids, client_ip: (server_ids, 0)
 
         await call_mcp_tool(name="legacy_m2m-tool", arguments={}, user_api_key_auth=user_auth)
 

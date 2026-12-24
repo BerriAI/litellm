@@ -23,7 +23,7 @@ from datetime import datetime as dt_object
 from enum import Enum
 from functools import lru_cache
 from types import FunctionType, MappingProxyType, MethodType, TracebackType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol, TypeAlias, TypeVar, cast
 
 from httpx import Response, Timeout
 from openai import AsyncStream as OpenAIAsyncStream
@@ -204,6 +204,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
 )
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
 from litellm.litellm_core_utils.logging_utils import (
+    content_leaves,
     logged_call_details,
     logged_call_input,
     logged_request_body,
@@ -232,6 +233,7 @@ from litellm.litellm_core_utils.redact_messages import (
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
+    with_served_output_texts,
 )
 from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier, usage_with_service_tier
 from litellm.litellm_core_utils.socket_logging import settles_socket_turn, socket_turn_settled
@@ -813,6 +815,8 @@ _LITELLM_PARAMS: Final = TypeAdapter(dict[str, object])
 _SERVED_ANTHROPIC_BODY: Final = TypeAdapter(dict[str, object])
 _GOOGLE_USAGE_FIELDS: Final = frozenset(UsageMetadata.__annotations__)
 _REDACTED_RESULT: Final = TypeAdapter(object)
+_LoggableMessages: TypeAlias = str | list[object] | dict[str, object] | None
+_LOGGABLE_MESSAGES: Final = TypeAdapter[_LoggableMessages](_LoggableMessages)
 _AGENT_PRICE: Final[TypeAdapter[float]] = TypeAdapter(Annotated[NonNegativeFloat, AllowInfNan(False)])
 _DECODED_BODY: Final = TypeAdapter(object)
 _LoggedResponse = TypeVar("_LoggedResponse")
@@ -835,7 +839,8 @@ def _without_guardrail_information(metadata: Mapping[str, object]) -> Mapping[st
 
 
 def _provider_response_id(source: object) -> str | None:
-    candidate: Final = source.get("id") if isinstance(source, dict) else getattr(source, "id", None)
+    mapping: Final = as_str_mapping(source)
+    candidate: Final = mapping.get("id") if mapping is not None else getattr(source, "id", None)
     return candidate if isinstance(candidate, str) and candidate else None
 
 
@@ -1203,6 +1208,91 @@ class _LogHookRun:
 
 _SYNC_STREAMED_REPLY_KEYS: Final = ("complete_streaming_response", "complete_response")
 _ASYNC_STREAMED_REPLY_KEYS: Final = ("async_complete_streaming_response",)
+
+
+@dataclass(frozen=True, slots=True)
+class _LoggedContent:
+    messages: tuple[object, ...]
+    reply: tuple[object, ...]
+
+
+def _logged_content(details: Mapping[str, object], reply: object) -> _LoggedContent:
+    return _LoggedContent(content_leaves(details.get("messages")), content_leaves(reply))
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardrailHookInput:
+    unhooked_result: object
+    served_text_differs: bool
+    prompt_fields_fingerprint: bytes | None
+    content: _LoggedContent | None
+
+
+@dataclass(slots=True, eq=False)
+class _GuardrailHookRun:
+    details: dict[str, object]  # mutable-ok: legacy logging hooks take and return the live call details
+    result: object
+    hook_input: _GuardrailHookInput
+
+
+def _guardrail_masked_logged_messages(run: _GuardrailHookRun) -> bool:
+    content: Final = run.hook_input.content
+    return (
+        content is not None
+        and as_str_mapping(run.details.get("standard_logging_object")) is not None
+        and content_leaves(run.details.get("messages")) != content.messages
+    )
+
+
+def _guardrail_masked_reply(run: _GuardrailHookRun) -> bool:
+    content: Final = run.hook_input.content
+    return content is not None and (run.hook_input.served_text_differs or content_leaves(run.result) != content.reply)
+
+
+def _loggable_messages(messages: object) -> _LoggableMessages | ValidationError:
+    try:
+        return _LOGGABLE_MESSAGES.validate_python(messages)
+    except ValidationError as error:
+        return error
+
+
+@dataclass(frozen=True, slots=True)
+class _LoggedReply:
+    reply: object
+
+
+def _with_logged_reply(
+    details: Mapping[str, object], logged: _LoggedReply
+) -> dict[str, object]:  # mutable-ok: legacy logging hooks take and return the live call details
+    return {
+        **{key: value for key, value in details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
+        **{
+            key: logged.reply
+            for key in (*_SYNC_STREAMED_REPLY_KEYS, *_ASYNC_STREAMED_REPLY_KEYS)
+            if details.get(key) is not None
+        },
+    }
+
+
+def _with_built_usage(built: object, rebuilt: object) -> object:
+    built_response: Final = as_str_mapping(built)
+    rebuilt_response: Final = as_str_mapping(rebuilt)
+    if built_response is None or rebuilt_response is None or "usage" not in built_response:
+        return rebuilt
+    return {**rebuilt_response, "usage": built_response["usage"]}
+
+
+def _logged_response_field(
+    payload: Mapping[str, object],
+    logged: _LoggedReply,
+    details: dict[str, object],  # mutable-ok: get_final_response_obj takes the call details as a plain dict
+) -> Mapping[str, object]:
+    rebuilt: Final = _REDACTED_RESULT.validate_python(
+        StandardLoggingPayloadSetup.get_final_response_obj(
+            _extract_response_obj_and_hidden_params(logged.reply, None)[0], logged.reply, details
+        )
+    )
+    return {"response": _with_built_usage(payload.get("response"), rebuilt)}
 
 
 def _own_hook_outcome_from(
@@ -3024,17 +3114,27 @@ class Logging(LiteLLMLoggingBaseClass):
         details: dict[str, object],  # mutable-ok: legacy logging hooks take and return the live call details
         result: object,
         hook_name: str,
-    ) -> Generator[_LogHookRun, None, None]:
+    ) -> Generator[_GuardrailHookRun, None, None]:
         self.shadow_eval_request_snapshot = None
-        fingerprint: Final = logged_content_fingerprint(details, result)
-        run: Final = _LogHookRun(details=details, result=result)
+        rewrites_content: Final = subclass_overrides_hook(type(callback), hook_name, CustomGuardrail)
+        hook_input: Final = (
+            with_served_output_texts(result, details.get(SERVED_OUTPUT_TEXTS_KEY)) if rewrites_content else result
+        )
+        run: Final = _GuardrailHookRun(
+            details=details,
+            result=hook_input,
+            hook_input=_GuardrailHookInput(
+                unhooked_result=result,
+                served_text_differs=hook_input is not result,
+                prompt_fields_fingerprint=logged_content_fingerprint(details, hook_input),
+                content=_logged_content(details, hook_input) if rewrites_content else None,
+            ),
+        )
         if _guardrail_action_metrics_enabled():
             recorded_before: Final = self._recorded_guardrail_count(details)
             slo_before: Final = len(_standard_logging_guardrail_entries(details))
             snapshot: Final = (
-                self._guardrail_logging_content_snapshot(details, result)
-                if subclass_overrides_hook(type(callback), hook_name, CustomGuardrail)
-                else None
+                self._guardrail_logging_content_snapshot(details, hook_input) if rewrites_content else None
             )
 
             def content_changed() -> bool:
@@ -3064,9 +3164,80 @@ class Logging(LiteLLMLoggingBaseClass):
                 record(None)
         else:
             yield run
-        self.logging_only_guardrail_masked, run.details, run.result = logs_without_prompt_fields_once_masked(
-            self.logging_only_guardrail_masked, fingerprint, run.details, run.result
+
+    def _logged_guardrail_run(self, run: _GuardrailHookRun) -> _LogHookRun:
+        return self._logged_hook_run(
+            run, self._logged_messages(run.details) if _guardrail_masked_logged_messages(run) else {}
         )
+
+    async def _async_logged_guardrail_run(self, run: _GuardrailHookRun) -> _LogHookRun:
+        logged_messages: Final[Mapping[str, object]] = (
+            await self._async_logged_messages(run.details) if _guardrail_masked_logged_messages(run) else {}
+        )
+        return self._logged_hook_run(run, logged_messages)
+
+    def _logged_hook_run(self, run: _GuardrailHookRun, logged_messages: Mapping[str, object]) -> _LogHookRun:
+        details, result = self._logged_as_the_guardrail_left_it(run, logged_messages)
+        self.logging_only_guardrail_masked, logged_details, logged_result = logs_without_prompt_fields_once_masked(
+            self.logging_only_guardrail_masked, run.hook_input.prompt_fields_fingerprint, details, result
+        )
+        return _LogHookRun(details=logged_details, result=logged_result)
+
+    def _logged_as_the_guardrail_left_it(
+        self, run: _GuardrailHookRun, logged_messages: Mapping[str, object]
+    ) -> tuple[dict[str, object], object]:  # mutable-ok: legacy logging hooks take and return the live call details
+        if run.hook_input.content is None:
+            return run.details, run.result
+        masked_reply: Final = _guardrail_masked_reply(run)
+        hooked_result: Final = run.result if masked_reply else run.hook_input.unhooked_result
+        logged_reply: Final = self._loggable_reply(run.result) if masked_reply else None
+        logged_details: Final = run.details if logged_reply is None else _with_logged_reply(run.details, logged_reply)
+        payload: Final = as_str_mapping(logged_details.get("standard_logging_object"))
+        if payload is None or (not logged_messages and logged_reply is None):
+            return logged_details, hooked_result
+        payload_fields: Final = {
+            **logged_messages,
+            **({} if logged_reply is None else _logged_response_field(payload, logged_reply, logged_details)),
+        }
+        return {**logged_details, "standard_logging_object": {**payload, **payload_fields}}, hooked_result
+
+    def _logged_messages(self, details: Mapping[str, object]) -> Mapping[str, object]:
+        with_system_prompt: Final = StandardLoggingPayloadSetup.append_system_prompt_messages(
+            kwargs=details, messages=details.get("messages")
+        )
+        loggable: Final = _loggable_messages(with_system_prompt)
+        if isinstance(loggable, ValidationError):
+            return {"messages": with_system_prompt}
+        return self._logged_truncated_messages(logged_request_messages(truncate_base64_in_messages(loggable)))
+
+    async def _async_logged_messages(self, details: Mapping[str, object]) -> Mapping[str, object]:
+        with_system_prompt: Final = StandardLoggingPayloadSetup.append_system_prompt_messages(
+            kwargs=details, messages=details.get("messages")
+        )
+        loggable: Final = _loggable_messages(with_system_prompt)
+        if isinstance(loggable, ValidationError):
+            return {"messages": with_system_prompt}
+        return self._logged_truncated_messages(
+            logged_request_messages(await truncate_base64_in_messages_async(loggable))
+        )
+
+    def _logged_truncated_messages(self, logged: _LoggableMessages) -> Mapping[str, object]:
+        self.truncated_messages_for_logging = logged
+        return {"messages": logged}
+
+    def _loggable_reply(self, reply: object) -> _LoggedReply | None:
+        if self.stream is not True:
+            return _LoggedReply(reply)
+        streamed: Final = (
+            self._as_served_chat_response(reply.response)
+            if isinstance(reply, ResponseCompletedEvent | ResponseIncompleteEvent | ResponseFailedEvent)
+            else reply
+        )
+        if isinstance(
+            streamed, ModelResponse | TextCompletionResponse | ResponsesAPIResponse | InteractionsAPIResponse
+        ):
+            return _LoggedReply(self._client_facing_streaming_response(streamed))
+        return None
 
     @staticmethod
     def _guardrail_logging_content_snapshot(details: Mapping[str, object], result: object) -> str | None:
@@ -5575,9 +5746,9 @@ class Logging(LiteLLMLoggingBaseClass):
 
             with self._logging_guardrail_run(callback, prepared.details, prepared.result, "logging_hook") as run:
                 run.details, run.result = callback.logging_hook(
-                    kwargs=prepared.details, result=prepared.result, call_type=self.call_type
+                    kwargs=run.details, result=run.result, call_type=self.call_type
                 )
-            return _LogHookRun(details=run.details, result=run.result)
+            return self._logged_guardrail_run(run)
         if not isinstance(callback, CustomLogger):
             return prepared
         details, result = callback.logging_hook(
@@ -6265,9 +6436,9 @@ class Logging(LiteLLMLoggingBaseClass):
         before: Final = self.model_call_details
         with self._logging_guardrail_run(callback, before, prepared.result, "async_logging_hook") as run:
             run.details, run.result = await callback.async_logging_hook(  # pyright: ignore[reportUnknownMemberType]  # async_logging_hook accepts legacy kwargs
-                kwargs=before, result=prepared.result, call_type=self.call_type
+                kwargs=run.details, result=run.result, call_type=self.call_type
             )
-        return _LogHookRun(details=run.details, result=run.result)
+        return await self._async_logged_guardrail_run(run)
 
     async def _own_async_logging_hook_outcome(self, callback: CustomLogger, result: object) -> _OwnHookOutcome | None:
         """A logger that opted out of message logging runs its hook at its own delivery, after every shared hook and

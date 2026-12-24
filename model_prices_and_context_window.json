@@ -3717,12 +3717,8 @@
             "supports_per_turn_effort": null,
             "thinking_on_by_default": true
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "jp.anthropic.claude-opus-5-5": {
         "bedrock_converse_supports_strict_tools": false,
@@ -4604,64 +4600,49 @@
         }
     },
     "jp.anthropic.claude-sonnet-5": {
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000044,"supports_adaptive_thinking":true,"supports_output_config":true,"supports_per_turn_effort":null,"thinking_on_by_default":true},
         "bedrock_converse_supports_strict_tools": false,
+        "bedrock_output_config_effort_ceiling": "xhigh",
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}},
         "cache_creation_input_token_cost": 2.75e-06,
-        "cache_creation_input_token_cost_batches": 1.375e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
+        "cache_creation_input_token_cost_batches": 1.375e-06,
         "cache_read_input_token_cost": 2.2e-07,
         "cache_read_input_token_cost_batches": 1.1e-07,
         "input_cost_per_token": 2.2e-06,
         "input_cost_per_token_batches": 1.1e-06,
         "litellm_provider": "bedrock_converse",
-        "supports_tool_search": true,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
         "output_cost_per_token": 1.1e-05,
         "output_cost_per_token_batches": 5.5e-06,
-        "search_context_cost_per_query": {
-            "search_context_size_high": 0.01,
-            "search_context_size_low": 0.01,
-            "search_context_size_medium": 0.01
-        },
+        "prompt_cache_min_tokens": 1024.0,
+        "search_context_cost_per_query": {"search_context_size_high":0.01,"search_context_size_low":0.01,"search_context_size_medium":0.01},
+        "source": "https://aws.amazon.com/bedrock/pricing/",
         "supports_adaptive_thinking": true,
-        "thinking_on_by_default": true,
-        "supports_mid_conversation_system": true,
         "supports_assistant_prefill": false,
+        "supports_bedrock_native_structured_output": true,
+        "supports_bedrock_native_structured_output_by_default": true,
         "supports_computer_use": true,
         "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_mid_conversation_system": true,
+        "supports_native_structured_output": false,
+        "supports_output_config": true,
+        "supports_parallel_tool_use_config": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
+        "supports_tool_schema_defs": true,
+        "supports_tool_search": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_native_structured_output": false,
-        "supports_bedrock_native_structured_output_by_default": true,
-        "supports_bedrock_native_structured_output": true,
-        "supports_max_reasoning_effort": true,
-        "supports_output_config": true,
-        "bedrock_output_config_effort_ceiling": "xhigh",
-        "supports_parallel_tool_use_config": true,
-        "prompt_cache_min_tokens": 1024,
-        "source": "https://aws.amazon.com/bedrock/pricing/",
-        "supports_tool_schema_defs": true,
-        "anthropic_chat_model_config": {
-            "cache_creation_input_token_cost_above_1hr": 4.4e-06,
-            "supports_adaptive_thinking": true,
-            "supports_output_config": true,
-            "supports_per_turn_effort": null,
-            "thinking_on_by_default": true
-        },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "thinking_on_by_default": true,
+        "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "anthropic.claude-sonnet-4-6": {
         "supports_adaptive_thinking": true,
@@ -17482,6 +17463,7 @@
         "output_cost_per_token_batches": 1.8e-06,
         "output_cost_per_token_flex": 1.8e-06,
         "output_cost_per_token_priority": 6.3e-06,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
@@ -17552,6 +17534,7 @@
         "output_cost_per_token_flex": 1.5e-06,
         "output_cost_per_token_priority": 5.25e-06,
         "source": "https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/bedrock/USD/current/bedrock.json",
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_system_messages": true,
@@ -17697,6 +17680,7 @@
         "output_cost_per_token_batches": 1.8e-06,
         "output_cost_per_token_flex": 1.8e-06,
         "output_cost_per_token_priority": 6.3e-06,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
@@ -17840,6 +17824,7 @@
         "output_cost_per_token_priority": 6.3e-06,
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-moonshot-ai-kimi-k2-5.html",
         "supports_audio_input": false,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_response_schema": true,
         "supports_system_messages": true,
@@ -17983,6 +17968,7 @@
         "output_cost_per_token_batches": 1.8e-06,
         "output_cost_per_token_flex": 1.8e-06,
         "output_cost_per_token_priority": 6.3e-06,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
@@ -18758,6 +18744,7 @@
         "output_cost_per_token_batches": 1.8e-06,
         "output_cost_per_token_flex": 1.8e-06,
         "output_cost_per_token_priority": 6.3e-06,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
@@ -19167,6 +19154,7 @@
         "output_cost_per_token_batches": 1.5e-06,
         "output_cost_per_token_flex": 1.5e-06,
         "output_cost_per_token_priority": 5.25e-06,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
@@ -19302,6 +19290,7 @@
         "output_cost_per_token_batches": 1.5e-06,
         "output_cost_per_token_flex": 1.5e-06,
         "output_cost_per_token_priority": 5.25e-06,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
@@ -20090,6 +20079,7 @@
         "output_cost_per_token_batches": 1.5e-06,
         "output_cost_per_token_flex": 1.5e-06,
         "output_cost_per_token_priority": 5.25e-06,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
@@ -30051,6 +30041,7 @@
         "supported_output_modalities": [
             "text"
         ],
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_logprobs": true,
         "supports_reasoning": true,
@@ -56311,6 +56302,7 @@
         "output_cost_per_token_batches": 1.5e-06,
         "output_cost_per_token_flex": 1.5e-06,
         "output_cost_per_token_priority": 5.25e-06,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
@@ -67790,6 +67782,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -67843,6 +67836,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -67896,6 +67890,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -68003,6 +67998,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -68056,6 +68052,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -68109,6 +68106,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -68265,6 +68263,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -68320,6 +68319,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -68372,6 +68372,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -68424,6 +68425,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -79313,7 +79315,8 @@
         "supports_forced_tool_use": false,
         "thinking_always_on": true,
         "prompt_cache_min_tokens": 512,
-        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json"
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
+        "token_count_model": {"model":"anthropic.claude-sonnet-5","litellm_provider":"bedrock_mantle","region":"us-east-1"}
     },
     "bedrock_mantle/claude-sonnet-latest": {
         "alias_of": "bedrock_mantle/anthropic.claude-sonnet-5-5"
@@ -82972,6 +82975,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_mid_conversation_system": true,
         "supports_assistant_prefill": false,
@@ -88800,6 +88804,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -89268,6 +89273,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -97492,12 +97498,8 @@
             "thinking_always_on": true,
             "thinking_on_by_default": null
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-sonnet-5","region":"ap-southeast-4"}},
+        "token_count_model": {"model":"anthropic.claude-sonnet-5","litellm_provider":"bedrock_mantle","region":"ap-southeast-4"}
     },
     "au.anthropic.claude-sonnet-5-5": {
         "supports_between_tools_thinking": true,
@@ -97930,12 +97932,8 @@
             "thinking_always_on": true,
             "thinking_on_by_default": null
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "perplexity/anthropic/claude-sonnet-5-5": {
         "cache_creation_input_token_cost": 2.5e-06,
@@ -99706,6 +99704,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -99761,6 +99760,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -99815,6 +99815,7 @@
         "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -99869,6 +99870,7 @@
         "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -101074,70 +101076,52 @@
         }
     },
     "apac.anthropic.claude-haiku-5-5": {
-        "input_cost_per_token_above_100k_tokens": 5.5e-07,
-        "output_cost_per_token_above_100k_tokens": 2.75e-06,
-        "cache_creation_input_token_cost_above_100k_tokens": 6.875e-07,
-        "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 1.1e-06,
-        "cache_read_input_token_cost_above_100k_tokens": 5.5e-08,
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_100k_tokens":6.875e-7,"cache_creation_input_token_cost_above_1hr":2.2e-7,"cache_creation_input_token_cost_above_1hr_above_100k_tokens":0.0000011,"cache_read_input_token_cost_above_100k_tokens":5.5e-8,"input_cost_per_token_above_100k_tokens":5.5e-7,"output_cost_per_token_above_100k_tokens":0.00000275,"supports_adaptive_thinking":true,"supports_forced_tool_use":true,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":false,"thinking_on_by_default":true},
         "bedrock_converse_supports_strict_tools": false,
+        "bedrock_output_config_effort_ceiling": "xhigh",
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"model":"anthropic.claude-opus-5-5","litellm_provider":"bedrock_mantle","region":"ap-southeast-4"}},
+        "cache_creation_input_token_cost": 1.375e-07,
+        "cache_creation_input_token_cost_above_100k_tokens": 6.875e-07,
+        "cache_creation_input_token_cost_above_1hr": 2.2e-07,
+        "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 1.1e-06,
+        "cache_read_input_token_cost": 1.1e-08,
+        "cache_read_input_token_cost_above_100k_tokens": 5.5e-08,
+        "default_reasoning_effort": "medium",
+        "input_cost_per_token": 1.1e-07,
+        "input_cost_per_token_above_100k_tokens": 5.5e-07,
         "litellm_provider": "bedrock_converse",
-        "supports_tool_search": true,
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
         "mode": "chat",
+        "output_cost_per_token": 5.5e-07,
+        "output_cost_per_token_above_100k_tokens": 2.75e-06,
+        "prompt_cache_min_tokens": 512.0,
+        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
         "supports_adaptive_thinking": true,
-        "thinking_on_by_default": true,
-        "supports_mid_conversation_system": true,
         "supports_assistant_prefill": false,
+        "supports_bedrock_native_structured_output": true,
+        "supports_bedrock_native_structured_output_by_default": true,
         "supports_computer_use": true,
+        "supports_forced_tool_use": true,
         "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
+        "supports_mid_conversation_system": true,
+        "supports_native_structured_output": false,
+        "supports_output_config": true,
+        "supports_parallel_tool_use_config": true,
         "supports_pdf_input": true,
         "supports_prompt_caching": true,
         "supports_reasoning": true,
-        "default_reasoning_effort": "medium",
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
+        "supports_tool_schema_defs": true,
+        "supports_tool_search": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "supports_native_structured_output": false,
-        "supports_bedrock_native_structured_output_by_default": true,
-        "supports_bedrock_native_structured_output": true,
-        "supports_max_reasoning_effort": true,
-        "supports_output_config": true,
-        "bedrock_output_config_effort_ceiling": "xhigh",
-        "supports_parallel_tool_use_config": true,
-        "supports_forced_tool_use": true,
         "thinking_always_on": false,
-        "prompt_cache_min_tokens": 512,
-        "cache_creation_input_token_cost_above_1hr": 2.2e-07,
-        "cache_creation_input_token_cost": 1.375e-07,
-        "input_cost_per_token": 1.1e-07,
-        "output_cost_per_token": 5.5e-07,
-        "cache_read_input_token_cost": 1.1e-08,
-        "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/current/index.json",
-        "supports_tool_schema_defs": true,
-        "anthropic_chat_model_config": {
-            "cache_creation_input_token_cost_above_100k_tokens": 6.875e-07,
-            "cache_creation_input_token_cost_above_1hr": 2.2e-07,
-            "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 1.1e-06,
-            "cache_read_input_token_cost_above_100k_tokens": 5.5e-08,
-            "input_cost_per_token_above_100k_tokens": 5.5e-07,
-            "output_cost_per_token_above_100k_tokens": 2.75e-06,
-            "supports_adaptive_thinking": true,
-            "supports_forced_tool_use": true,
-            "supports_output_config": true,
-            "supports_per_turn_effort": true,
-            "thinking_always_on": false,
-            "thinking_on_by_default": true
-        },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "thinking_on_by_default": true,
+        "token_count_model": {"model":"anthropic.claude-opus-5-5","litellm_provider":"bedrock_mantle","region":"ap-southeast-4"}
     },
     "au.anthropic.claude-haiku-5-5": {
         "token_count_model": {
@@ -101467,13 +101451,8 @@
             "thinking_always_on": false,
             "thinking_on_by_default": true
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-5","region":"eu-west-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-5","litellm_provider":"bedrock_mantle","region":"eu-west-1"}
     },
     "global.anthropic.claude-haiku-5-5": {
         "input_cost_per_token_above_100k_tokens": 5e-07,
@@ -101622,13 +101601,8 @@
             "thinking_always_on": false,
             "thinking_on_by_default": true
         },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_native_structured_output_by_default": true,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true
-        }
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_native_structured_output_by_default":true,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-4-8","region":"ap-northeast-1"}},
+        "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "perplexity/anthropic/claude-haiku-5-5": {
         "cache_creation_input_token_cost": 1.25e-07,
@@ -101828,6 +101802,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_on_by_default": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -101893,6 +101868,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_on_by_default": true,
         "supports_assistant_prefill": false,
         "supports_computer_use": true,
@@ -112300,6 +112276,7 @@
         "input_cost_per_token": 8e-06,
         "input_cost_per_token_batches": 4e-06,
         "litellm_provider": "bedrock_converse",
+        "supports_thinking_block_binding": true,
         "token_count_model": {
             "litellm_provider": "bedrock_mantle",
             "model": "anthropic.claude-fable-5",
@@ -112384,6 +112361,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -112437,6 +112415,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -112491,6 +112470,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -112521,6 +112501,7 @@
         "input_cost_per_token": 8e-06,
         "input_cost_per_token_batches": 4e-06,
         "litellm_provider": "bedrock_converse",
+        "supports_thinking_block_binding": true,
         "token_count_model": {
             "litellm_provider": "bedrock_mantle",
             "model": "global.anthropic.claude-fable-5",
@@ -112607,6 +112588,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -112659,6 +112641,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -112722,6 +112705,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -112752,6 +112736,7 @@
         "input_cost_per_token": 8.8e-06,
         "input_cost_per_token_batches": 4.4e-06,
         "litellm_provider": "bedrock_converse",
+        "supports_thinking_block_binding": true,
         "token_count_model": {
             "litellm_provider": "bedrock_mantle",
             "model": "anthropic.claude-fable-5",
@@ -112838,6 +112823,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -112890,6 +112876,7 @@
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_speed": true,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
@@ -112943,6 +112930,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
@@ -112993,6 +112981,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -113029,6 +113018,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -113061,6 +113051,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -113093,6 +113084,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -113132,6 +113124,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -113185,6 +113178,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -116425,8 +116419,12 @@
     },
     "fal_ai/fal-ai/gemini-3-pro-image-preview": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (1K default, 2K, 4K); the web search surcharge is not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.15,
+        "output_cost_per_image_1K": 0.15,
+        "output_cost_per_image_2K": 0.15,
+        "output_cost_per_image_4K": 0.3,
         "source": "https://fal.ai/models/fal-ai/gemini-3-pro-image-preview",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -116434,8 +116432,12 @@
     },
     "fal_ai/fal-ai/gemini-3-pro-image-preview/edit": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (1K default, 2K, 4K); the web search surcharge is not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.15,
+        "output_cost_per_image_1K": 0.15,
+        "output_cost_per_image_2K": 0.15,
+        "output_cost_per_image_4K": 0.3,
         "source": "https://fal.ai/models/fal-ai/gemini-3-pro-image-preview/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -116445,8 +116447,13 @@
     },
     "fal_ai/fal-ai/gemini-3.1-flash-image-preview": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (0.5K, 1K default, 2K, 4K); the web search and high thinking surcharges are not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.08,
+        "output_cost_per_image_0.5K": 0.06,
+        "output_cost_per_image_1K": 0.08,
+        "output_cost_per_image_2K": 0.12,
+        "output_cost_per_image_4K": 0.16,
         "source": "https://fal.ai/models/fal-ai/gemini-3.1-flash-image-preview",
         "supported_endpoints": [
             "/v1/images/generations"
@@ -116454,8 +116461,13 @@
     },
     "fal_ai/fal-ai/gemini-3.1-flash-image-preview/edit": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (0.5K, 1K default, 2K, 4K); the web search and high thinking surcharges are not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.08,
+        "output_cost_per_image_0.5K": 0.06,
+        "output_cost_per_image_1K": 0.08,
+        "output_cost_per_image_2K": 0.12,
+        "output_cost_per_image_4K": 0.16,
         "source": "https://fal.ai/models/fal-ai/gemini-3.1-flash-image-preview/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -118823,8 +118835,13 @@
     },
     "fal_ai/fal-ai/nano-banana-2/edit": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (0.5K, 1K default, 2K, 4K); the web search and high thinking surcharges are not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.08,
+        "output_cost_per_image_0.5K": 0.06,
+        "output_cost_per_image_1K": 0.08,
+        "output_cost_per_image_2K": 0.12,
+        "output_cost_per_image_4K": 0.16,
         "source": "https://fal.ai/models/fal-ai/nano-banana-2/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -118834,8 +118851,12 @@
     },
     "fal_ai/fal-ai/nano-banana-pro/edit": {
         "litellm_provider": "fal_ai",
+        "metadata": {"comment":"priced by the request's resolution field (1K default, 2K, 4K); the web search surcharge is not modeled"},
         "mode": "image_generation",
         "output_cost_per_image": 0.15,
+        "output_cost_per_image_1K": 0.15,
+        "output_cost_per_image_2K": 0.15,
+        "output_cost_per_image_4K": 0.3,
         "source": "https://fal.ai/models/fal-ai/nano-banana-pro/edit",
         "supported_endpoints": [
             "/v1/images/edits",
@@ -125431,6 +125452,7 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "thinking_always_on": true
@@ -125459,6 +125481,7 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "thinking_always_on": true
@@ -125668,11 +125691,11 @@
     },
     "fal_ai/luma/agent/ray/v3.2/text-to-video": {
         "litellm_provider": "fal_ai",
-        "metadata": {"comment":"per second derived from the 5s and 10s clip prices by resolution ($0.50/$1.00 at 540p, $1.00/$2.00 at 720p, $2.00/$4.00 at 1080p); output_cost_per_second is the default resolution 540p rate, which has no tier field"},
+        "metadata": {"comment":"per second derived from the 5s clip prices by resolution ($0.15 at 540p, $0.30 at 720p, $1.20 at 1080p); output_cost_per_second is the default resolution 540p rate, which has no tier field; HDR ($0.60 at 720p, $2.40 at 1080p per 5s) and HDR+EXR ($0.90, $3.60) are not modeled"},
         "mode": "video_generation",
-        "output_cost_per_second": 0.1,
-        "output_cost_per_second_1080p": 0.4,
-        "output_cost_per_second_720p": 0.2,
+        "output_cost_per_second": 0.03,
+        "output_cost_per_second_1080p": 0.24,
+        "output_cost_per_second_720p": 0.06,
         "source": "https://fal.ai/models/luma/agent/ray/v3.2/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -132749,6 +132772,7 @@
         "output_cost_per_token_priority": 5.4075e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/ap-southeast-2/index.json",
         "supports_audio_input": false,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -133984,6 +134008,7 @@
         "output_cost_per_token_priority": 6.3e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-central-1/index.json",
         "supports_audio_input": false,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -135250,6 +135275,7 @@
         "output_cost_per_token_priority": 6.3e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-south-1/index.json",
         "supports_audio_input": false,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -136590,6 +136616,7 @@
         "output_cost_per_token_priority": 6.3e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-west-1/index.json",
         "supports_audio_input": false,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -137393,6 +137420,7 @@
         "output_cost_per_token_priority": 8.1375e-06,
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261111013037/eu-west-2/index.json",
         "supports_audio_input": false,
+        "supports_pdf_input": false,
         "supports_function_calling": true,
         "supports_reasoning": true,
         "supports_response_schema": true,
@@ -139821,10 +139849,12 @@
         }
     },
     "in.anthropic.claude-opus-5": {
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.000011,"supports_adaptive_thinking":true,"supports_output_config":true,"supports_per_turn_effort":null,"thinking_on_by_default":true},
         "bedrock_converse_supports_strict_tools": false,
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
         "cache_creation_input_token_cost": 6.875e-06,
-        "cache_creation_input_token_cost_batches": 3.4375e-06,
         "cache_creation_input_token_cost_above_1hr": 1.1e-05,
+        "cache_creation_input_token_cost_batches": 3.4375e-06,
         "cache_read_input_token_cost": 5.5e-07,
         "cache_read_input_token_cost_batches": 2.75e-07,
         "input_cost_per_token": 5.5e-06,
@@ -139852,40 +139882,20 @@
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
+        "supports_tool_schema_defs": true,
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "thinking_on_by_default": true,
-        "token_count_model": {
-            "litellm_provider": "bedrock_mantle",
-            "model": "anthropic.claude-opus-5",
-            "region": "us-east-1"
-        },
-        "supports_tool_schema_defs": true,
-        "anthropic_chat_model_config": {
-            "cache_creation_input_token_cost_above_1hr": 1.1e-05,
-            "supports_adaptive_thinking": true,
-            "supports_output_config": true,
-            "supports_per_turn_effort": null,
-            "thinking_on_by_default": true
-        },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true,
-            "token_count_model": {
-                "litellm_provider": "bedrock_mantle",
-                "model": "anthropic.claude-opus-5",
-                "region": "us-east-1"
-            }
-        }
+        "thinking_on_by_default": true
     },
     "in.anthropic.claude-sonnet-5": {
+        "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.0000044,"supports_adaptive_thinking":true,"supports_output_config":true,"supports_per_turn_effort":null,"thinking_on_by_default":true},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
+        "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true},
         "cache_creation_input_token_cost": 2.75e-06,
-        "cache_creation_input_token_cost_batches": 1.375e-06,
         "cache_creation_input_token_cost_above_1hr": 4.4e-06,
+        "cache_creation_input_token_cost_batches": 1.375e-06,
         "cache_read_input_token_cost": 2.2e-07,
         "cache_read_input_token_cost_batches": 1.1e-07,
         "input_cost_per_token": 2.2e-06,
@@ -139914,34 +139924,11 @@
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_tool_choice": true,
+        "supports_tool_schema_defs": true,
         "supports_tool_search": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
-        "thinking_on_by_default": true,
-        "token_count_model": {
-            "litellm_provider": "bedrock_mantle",
-            "model": "anthropic.claude-sonnet-5",
-            "region": "us-east-1"
-        },
-        "supports_tool_schema_defs": true,
-        "anthropic_chat_model_config": {
-            "cache_creation_input_token_cost_above_1hr": 4.4e-06,
-            "supports_adaptive_thinking": true,
-            "supports_output_config": true,
-            "supports_per_turn_effort": null,
-            "thinking_on_by_default": true
-        },
-        "bedrock_provider_config": {
-            "converse_supports_strict_tools": false,
-            "output_config_effort_ceiling": "xhigh",
-            "supports_parallel_tool_use_config": true,
-            "supports_tool_schema_defs": true,
-            "token_count_model": {
-                "litellm_provider": "bedrock_mantle",
-                "model": "anthropic.claude-sonnet-5",
-                "region": "us-east-1"
-            }
-        }
+        "thinking_on_by_default": true
     },
     "in.openai.gpt-5.6-luna": {
         "bedrock_provider_config": {
@@ -151475,6 +151462,7 @@
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_speed": true,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
@@ -151483,6 +151471,7 @@
     },
     "anthropic_google_cloud/claude-fable-5-1": {
         "supports_low_reasoning_effort": true,
+        "supports_thinking_block_binding": true,
         "supports_web_search": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 1.25e-05,
@@ -151593,6 +151582,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_always_on": true,
         "supports_mid_conversation_system": true,
         "supports_assistant_prefill": false,
@@ -151743,6 +151733,7 @@
         "supports_response_schema": true,
         "supports_sampling_params": false,
         "supports_speed": true,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
@@ -151751,6 +151742,7 @@
     },
     "anthropic_google_cloud/claude-opus-5-5": {
         "supports_low_reasoning_effort": true,
+        "supports_thinking_block_binding": true,
         "supports_web_search": true,
         "supports_anthropic_compaction": true,
         "cache_creation_input_token_cost": 5e-06,
@@ -152053,6 +152045,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
@@ -152092,6 +152085,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -152221,6 +152215,7 @@
             "search_context_size_medium": 0.01
         },
         "supports_adaptive_thinking": true,
+        "supports_thinking_block_binding": true,
         "thinking_on_by_default": true,
         "supports_mid_conversation_system": true,
         "supports_assistant_prefill": false,
@@ -155649,6 +155644,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
@@ -155693,6 +155689,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
@@ -155733,6 +155730,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -155776,6 +155774,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -155819,6 +155818,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -155862,6 +155862,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -155905,6 +155906,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -155948,6 +155950,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -156007,6 +156010,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -156053,6 +156057,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -156111,6 +156116,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -156157,6 +156163,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -156199,6 +156206,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -156240,6 +156248,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -156283,6 +156292,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_tool_search": true,
@@ -156364,6 +156374,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_vision": true,
@@ -156409,6 +156420,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_tool_schema_defs": true,
         "supports_vision": true,
@@ -156443,6 +156455,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
@@ -156477,6 +156490,7 @@
         "supports_reasoning": true,
         "supports_response_schema": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_web_search": true,
@@ -156807,6 +156821,7 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -156842,6 +156857,7 @@
         "supports_prompt_caching": true,
         "supports_reasoning": true,
         "supports_sampling_params": false,
+        "supports_thinking_block_binding": true,
         "supports_tool_choice": true,
         "supports_vision": true,
         "supports_xhigh_reasoning_effort": true,
@@ -157064,5 +157080,24 @@
         "supports_xhigh_reasoning_effort": true,
         "vertex_ai_provider_config": {"regional_endpoint_uplift_multiplier":1.1,"supports_logprobs":false,"supports_search_tools_with_functions":true,"supports_url_context":true},
         "web_search_billing_unit": "per_query"
+    },
+    "fal_ai/kling/v4.5-preview/reference-to-video": {
+        "litellm_provider": "fal_ai",
+        "metadata": {"comment":"per second of generated video by resolution, $0.246 at 1080p and $0.066 at 480p Draft Mode; output_cost_per_second is the default resolution 1080p rate; converting a 480p draft to 1080p with kling/v4.5-preview/draft-to-video is billed separately"},
+        "mode": "video_generation",
+        "output_cost_per_second": 0.246,
+        "output_cost_per_second_1080p": 0.246,
+        "output_cost_per_second_480p": 0.066,
+        "source": "https://fal.ai/models/kling/v4.5-preview/reference-to-video",
+        "supported_endpoints": [
+            "/v1/videos"
+        ],
+        "supported_modalities": [
+            "text",
+            "image"
+        ],
+        "supported_output_modalities": [
+            "video"
+        ]
     }
 }
