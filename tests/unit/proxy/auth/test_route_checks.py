@@ -3262,6 +3262,29 @@ def test_route_in_additional_public_routes_keeps_models_list_off_unversioned_gem
         assert route_in_additonal_public_routes(route) is expected
 
 
+@pytest.mark.parametrize(
+    ("public_routes", "route"),
+    [
+        (["/v1/*", None], "/v1/models/gemini-text:generateContent"),
+        (["/v1/*", None], "/v1/chat/completions"),
+        (["/models*", 5], "/models"),
+        ("/models*", "/models"),
+        ("/models*", "/chat/completions"),
+        ("/models*", "/m"),
+    ],
+)
+def test_route_in_additional_public_routes_opens_nothing_for_a_malformed_list(
+    public_routes: list[str | int | None] | str, route: str
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": public_routes}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+    ):
+        assert route_in_additonal_public_routes(route) is False
+
+
 def test_route_in_additional_public_routes_exact_match():
     """
     Test that route_in_additonal_public_routes supports exact matches.

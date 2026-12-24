@@ -22,7 +22,7 @@ from typing import (
 )
 
 from fastapi import HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, PositiveInt, StrictStr, TypeAdapter, ValidationError
 
 import litellm
 from litellm import Router, constants, provider_list
@@ -89,6 +89,7 @@ from litellm.types.utils import (
 from litellm.types.videos.main import DecodedVideoId
 
 _PASS_THROUGH_AUTH_FLAG: Final = TypeAdapter(bool)
+_PUBLIC_ROUTES: Final = TypeAdapter(list[StrictStr])
 
 
 # interface-ok: registration and request checks must agree on explicit auth values
@@ -1564,7 +1565,9 @@ def route_in_additonal_public_routes(current_route: str):
         if general_settings is None:
             return False
 
-        return RouteChecks.public_routes_grant(current_route, general_settings.get("public_routes", []))
+        return RouteChecks.public_routes_grant(
+            current_route, _PUBLIC_ROUTES.validate_python(general_settings.get("public_routes", []))
+        )
     except Exception as e:
         verbose_proxy_logger.error("route_in_additonal_public_routes: %s", e)
         return False
