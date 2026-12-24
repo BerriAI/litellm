@@ -2360,9 +2360,10 @@ class ModelResponseStream(ModelResponseBase):
         provider_specific_fields: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
-        if choices is not None and isinstance(choices, list):
+        choice_list: Final = [choices] if isinstance(choices, (dict, BaseModel)) else choices
+        if isinstance(choice_list, list):
             new_choices: Final = []
-            for choice in choices:
+            for choice in choice_list:
                 _new_choice = None
                 if isinstance(choice, StreamingChoices):
                     _new_choice = choice
