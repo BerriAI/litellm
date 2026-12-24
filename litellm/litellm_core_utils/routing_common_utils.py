@@ -738,13 +738,20 @@ def _bedrock_prompt_cache_ttl_route(deployment: Deployment) -> _BedrockPromptCac
     )
 
 
+def _prices_one_hour_cache_write(deployment: Deployment) -> bool:
+    return (
+        deployment.model_info.get(_ONE_HOUR_CACHE_WRITE_PRICE) is not None
+        or deployment.litellm_params.cache_creation_input_token_cost_above_1hr is not None
+    )
+
+
 def warn_on_unpriced_bedrock_prompt_cache_ttl(deployment: Deployment) -> str | None:
     from litellm.llms.bedrock.common_utils import bedrock_one_hour_cache_write_priced
 
-    if deployment.model_info.get(_PROMPT_CACHE_TTL_FLAG) is not True:
+    if deployment.model_info.get(_PROMPT_CACHE_TTL_FLAG) is not True or _prices_one_hour_cache_write(deployment):
         return None
     route: Final = _bedrock_prompt_cache_ttl_route(deployment)
-    if route is None or bedrock_one_hour_cache_write_priced(route.priced_models, route.model_info):
+    if route is None or bedrock_one_hour_cache_write_priced(route.priced_models):
         return None
     warning: Final = (
         f"Deployment '{route.name}' sets bedrock_supports_prompt_cache_ttl but has no 1-hour cache write price, so "
@@ -761,7 +768,7 @@ def warn_on_unflagged_bedrock_prompt_cache_ttl_price(deployment: Deployment) -> 
         declared_bedrock_prompt_cache_ttl,
     )
 
-    if deployment.model_info.get(_ONE_HOUR_CACHE_WRITE_PRICE) is None:
+    if not _prices_one_hour_cache_write(deployment):
         return None
     route: Final = _bedrock_prompt_cache_ttl_route(deployment)
     if (

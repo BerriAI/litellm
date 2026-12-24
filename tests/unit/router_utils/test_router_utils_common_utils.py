@@ -1344,3 +1344,31 @@ def test_router_warns_about_each_bedrock_deployments_own_ttl_setup_whatever_its_
 
     assert [warning.split("'")[1] for warning in _unpriced_ttl_warnings(caplog)] == ["flag-without-price"]
     assert [warning.split("'")[1] for warning in _unflagged_ttl_price_warnings(caplog)] == ["price-without-flag"]
+
+
+def test_router_reads_a_bedrock_one_hour_cache_write_price_under_litellm_params_for_both_ttl_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router: Final = Router(model_list=[])
+    params_priced: Final = {"model": _bedrock_ttl_probe("params-priced"), **ONE_HOUR_CACHE_WRITE_PRICE}
+    deployments: Final = [
+        Deployment.model_validate(
+            {
+                "model_name": "flag-priced-in-params",
+                "litellm_params": params_priced,
+                "model_info": {"id": "flagged", **_TTL_FLAG_ON},
+            }
+        ),
+        Deployment.model_validate(
+            {
+                "model_name": "no-flag-priced-in-params",
+                "litellm_params": params_priced,
+                "model_info": {"id": "unflagged"},
+            }
+        ),
+    ]
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router.apply(ChangeSet(upsert=deployments))
+
+    assert _unpriced_ttl_warnings(caplog) == []
+    assert [warning.split("'")[1] for warning in _unflagged_ttl_price_warnings(caplog)] == ["no-flag-priced-in-params"]

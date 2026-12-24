@@ -577,6 +577,53 @@ def test_bedrock_cache_point_ttl_support_takes_the_deployment_verdict_then_the_f
     assert bedrock_cache_point_ttl_supported(f"us.{BEDROCK_TTL_PROBE}", deployment_model, model_info) is expected
 
 
+def test_with_bedrock_cache_controls_rewrites_copies_and_keeps_the_callers_request_and_its_non_block_entries() -> None:
+    from litellm.llms.bedrock.common_utils import with_bedrock_cache_controls
+
+    hour: Final = {"type": "ephemeral", "ttl": "1h"}
+    request: Final = {
+        "tools": [{"name": "lookup", "cache_control": dict(hour)}, {"name": "plain"}],
+        "system": ["You are terse.", {"type": "text", "text": "Be brief.", "cache_control": dict(hour)}],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": dict(hour)}],
+                    }
+                ],
+            }
+        ],
+        "max_tokens": 8,
+    }
+    as_sent: Final = json.loads(json.dumps(request))
+
+    rewritten: Final = with_bedrock_cache_controls(
+        request, lambda cache_control: {key: value for key, value in cache_control.items() if key != "ttl"}
+    )
+
+    assert rewritten == {
+        "tools": [{"name": "lookup", "cache_control": {"type": "ephemeral"}}, {"name": "plain"}],
+        "system": ["You are terse.", {"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [{"type": "text", "text": "Sunny", "cache_control": {"type": "ephemeral"}}],
+                    }
+                ],
+            }
+        ],
+        "max_tokens": 8,
+    }
+    assert request == as_sent
+
+
 def test_deprecated_is_claude_4_5_on_bedrock_warns_and_matches_new_name(monkeypatch):
     import litellm
     from litellm.llms.bedrock.common_utils import (

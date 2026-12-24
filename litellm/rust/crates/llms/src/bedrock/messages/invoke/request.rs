@@ -469,7 +469,7 @@ fn clear_thinking_edit_context(
     Ok(context.keeping_clear_thinking_edits())
 }
 
-/// Port of Python's `_remove_ttl_from_cache_control._sanitize_cache_control`.
+/// Port of Python's `_bedrock_cache_control`.
 fn sanitize_cache_control(cache_control: &mut Value, supports_ttl: bool) {
     let Value::Object(cache_control) = cache_control else {
         return;
@@ -485,7 +485,7 @@ fn sanitize_cache_control(cache_control: &mut Value, supports_ttl: bool) {
     }
 }
 
-/// Port of Python's `_remove_ttl_from_cache_control._process_content_list`.
+/// Port of Python's `with_bedrock_cache_controls` for one list of blocks.
 fn process_content_list(blocks: &mut [Value], supports_ttl: bool) {
     blocks
         .iter_mut()
@@ -494,7 +494,7 @@ fn process_content_list(blocks: &mut [Value], supports_ttl: bool) {
 }
 
 /// Port of Python's `_remove_ttl_from_cache_control`, which also sanitizes the blocks inside each
-/// `tool_result`'s `content`.
+/// `tool_result`'s `content`. It edits the body Rust built, never the caller's objects.
 fn remove_ttl_from_cache_control(body: &mut Body, supports_ttl: bool) {
     if let Some(Value::Array(tools)) = body.get_mut("tools") {
         process_content_list(tools, supports_ttl);
@@ -525,10 +525,10 @@ fn tool_result_content(block: &mut Value) -> Option<&mut Vec<Value>> {
 }
 
 /// The caller's params with their tools shaped as Python's Bedrock invoke transform shapes the
-/// caller's own tool dicts in place, which its logs then show.
+/// caller's own tool dicts in place, which its logs then show. Python drops the `cache_control`
+/// fields Bedrock refuses only on copies, so the logged tools keep them.
 pub(crate) fn with_logged_tools(
     params: MessagesOptionalParams,
-    context: &MessagesTransformContext,
 ) -> Result<MessagesOptionalParams, Error> {
     let Some(tools) = params.tools else {
         return Ok(params);
@@ -538,14 +538,6 @@ pub(crate) fn with_logged_tools(
         "tools".to_owned(),
         serde_json::to_value(tools).map_err(failed)?,
     )]);
-    remove_ttl_from_cache_control(
-        &mut body,
-        context
-            .thinking
-            .capabilities
-            .bedrock
-            .supports_prompt_cache_ttl,
-    );
     normalize_custom_field_on_tools(&mut body);
     normalize_tool_input_schema_types_for_bedrock_invoke(&mut body);
     ensure_bedrock_anthropic_messages_tool_names(&mut body);

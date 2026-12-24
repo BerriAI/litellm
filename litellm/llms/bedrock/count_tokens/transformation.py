@@ -117,9 +117,12 @@ def _shaped_for_bedrock_invoke(body: Mapping[str, JsonValue], model: str) -> Map
         AmazonAnthropicClaudeMessagesConfig,
     )
 
-    shaped: Final = copy.deepcopy(dict(body))
-    AmazonAnthropicClaudeMessagesConfig()._remove_ttl_from_cache_control(  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType]  # the invoke transform's own in-place step, shared as the Rust bridge shares it
-        anthropic_messages_request=shaped, model=model
+    shaped: Final = copy.deepcopy(
+        dict(
+            AmazonAnthropicClaudeMessagesConfig()._remove_ttl_from_cache_control(  # pyright: ignore[reportPrivateUsage]  # the invoke transform's own step
+                anthropic_messages_request=body, model=model
+            )
+        )
     )
     normalize_tool_input_schema_types_for_bedrock_invoke(shaped)
     ensure_bedrock_anthropic_messages_tool_names(shaped)

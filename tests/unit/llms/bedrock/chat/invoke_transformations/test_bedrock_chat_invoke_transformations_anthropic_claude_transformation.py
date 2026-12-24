@@ -2656,7 +2656,17 @@ def test_bedrock_claude_chat_drops_cache_ttls_only_where_the_deployment_opts_out
 ) -> None:
     messages: Final = [
         {"role": "system", "content": [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR_CACHE)}]},
-        {"role": "user", "content": [{"type": "text", "text": "Hello", "cache_control": dict(_FIVE_MINUTE_CACHE)}]},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello", "cache_control": dict(_FIVE_MINUTE_CACHE)},
+                {
+                    "type": "document",
+                    "source": {"type": "text", "media_type": "text/plain", "data": "Notes"},
+                    "cache_control": dict(_HOUR_CACHE),
+                },
+            ],
+        },
         {
             "role": "assistant",
             "content": None,
@@ -2695,11 +2705,14 @@ def test_bedrock_claude_chat_drops_cache_ttls_only_where_the_deployment_opts_out
         body["tools"][0]["cache_control"],
         body["system"][0]["cache_control"],
         body["messages"][0]["content"][0]["cache_control"],
+        body["messages"][0]["content"][1]["cache_control"],
         tool_result["cache_control"],
         tool_result["content"][0]["cache_control"],
     )
     assert sent_cache_controls == (
-        (_HOUR_CACHE, _HOUR_CACHE, _FIVE_MINUTE_CACHE, _HOUR_CACHE, _HOUR_CACHE) if ttls_kept else (_UNTIMED_CACHE,) * 5
+        (_HOUR_CACHE, _HOUR_CACHE, _FIVE_MINUTE_CACHE, _HOUR_CACHE, _HOUR_CACHE, _HOUR_CACHE)
+        if ttls_kept
+        else (_UNTIMED_CACHE,) * 6
     )
     assert (messages, tools) == as_sent
 

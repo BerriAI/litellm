@@ -291,6 +291,48 @@ async def test_bedrock_invoke_reads_the_regional_row_before_the_base_row(
     assert_served_natively(server)
 
 
+def _sent_tool_and_system_cache_controls(request: RecordedRequest) -> tuple[object, object]:
+    body: Final = _OBJECT.validate_python(request.body)
+    [tool] = _BLOCKS.validate_python(body["tools"])
+    [system] = _BLOCKS.validate_python(body["system"])
+    return _OBJECT.validate_python(tool)["cache_control"], _OBJECT.validate_python(system)["cache_control"]
+
+
+@pytest.mark.asyncio
+async def test_a_router_retry_on_a_bedrock_deployment_that_takes_ttls_sends_the_callers_ttls_after_one_that_drops_them(
+    server: RecordingServer, map_ttl_rows: Callable[[Mapping[str, Mapping[str, object]]], None]
+) -> None:
+    map_ttl_rows({_TTL_PROBE: {}, f"us.{_TTL_PROBE}": {}})
+    server.enqueue(ResponseSpec(body=RATE_LIMITED, status=429))
+    server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
+    deployment: Final = {"model": f"bedrock/invoke/us.{_TTL_PROBE}", "api_base": server.base_url, **AWS}
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-ttl", "litellm_params": {**deployment, "order": 1}, "model_info": {"id": "drops"}},
+            {
+                "model_name": "claude-ttl",
+                "litellm_params": {**deployment, "order": 2},
+                "model_info": {"id": "keeps", _TTL_FLAG: True},
+            },
+        ],
+        num_retries=0,
+    )
+    tools: Final = [{"name": "lookup", "input_schema": {"type": "object"}, "cache_control": dict(_HOUR)}]
+    system: Final = [{"type": "text", "text": "You are terse.", "cache_control": dict(_HOUR)}]
+    sent: Final = json.loads(json.dumps((tools, system)))
+
+    await router.aanthropic_messages(
+        model="claude-ttl", messages=list(MESSAGES), system=system, tools=tools, max_tokens=64
+    )
+
+    assert [_sent_tool_and_system_cache_controls(request) for request in server.requests] == [
+        (_UNTIMED, _UNTIMED),
+        (_HOUR, _HOUR),
+    ]
+    assert [tools, system] == sent
+    assert_served_natively(server, count=2)
+
+
 class _GuardrailBilling(CustomLogger):
     def __init__(self) -> None:
         super().__init__()  # pyright: ignore[reportUnknownMemberType]  # CustomLogger's untyped init

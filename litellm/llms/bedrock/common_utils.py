@@ -7,6 +7,7 @@ Common utilities used across bedrock chat/embedding/image generation
 import contextlib
 import functools
 import json
+import operator
 import os
 import re
 import warnings
@@ -2227,8 +2228,8 @@ def declared_bedrock_prompt_cache_ttl(model_info: Mapping[str, object] | None) -
     return declared if isinstance(declared, bool) else None
 
 
-def bedrock_one_hour_cache_write_priced(models: tuple[str, ...], model_info: Mapping[str, object] | None) -> bool:
-    entries: Final = chain((model_info,), _prompt_cache_ttl_map_entries(models))
+def bedrock_one_hour_cache_write_priced(models: tuple[str, ...]) -> bool:
+    entries: Final = _prompt_cache_ttl_map_entries(models)
     return any(entry is not None and entry.get(_ONE_HOUR_CACHE_WRITE_PRICE) is not None for entry in entries)
 
 
@@ -2251,24 +2252,59 @@ def _mantle_sent_model_id(model: str) -> str:
     return resolved.replace("mantle/", "", 1)
 
 
-def bedrock_cache_control_blocks(
-    request: Mapping[str, object],
-) -> Iterator[dict[str, object]]:  # mutable-ok: the Bedrock transforms edit these blocks' cache_control in place
-    """The request's tools, system blocks, message content blocks and the blocks inside each ``tool_result``'s
-    ``content`` that carry a ``cache_control``."""
-    messages: Final = filter(_is_str_keyed_dict, as_object_list(request.get("messages")) or ())
-    contents: Final = (as_object_list(message.get("content")) or () for message in messages)
-    message_blocks: Final = filter(_is_str_keyed_dict, chain.from_iterable(contents))
-    blocks: Final = chain(
-        as_object_list(request.get("tools")) or (),
-        as_object_list(request.get("system")) or (),
-        chain.from_iterable((block, *_tool_result_content(block)) for block in message_blocks),
+CacheControlRewrite: TypeAlias = Callable[[Mapping[str, object]], object]
+
+
+def with_bedrock_cache_controls(request: Mapping[str, object], rewrite: CacheControlRewrite) -> Mapping[str, object]:
+    """``request`` with ``rewrite`` applied to the ``cache_control`` of each tool, system block, message content block
+    and block inside a ``tool_result``'s ``content``. ``rewrite`` returns the control it was given to leave it as it
+    is. Only the lists and dicts on the way to a control it changes are copied, so the caller's own objects keep
+    their controls for a retry on another deployment."""
+    sections: Final = (
+        ("tools", _each_rebuilt(request.get("tools"), functools.partial(_with_cache_control, rewrite=rewrite))),
+        ("system", _each_rebuilt(request.get("system"), functools.partial(_with_cache_control, rewrite=rewrite))),
+        (
+            "messages",
+            _each_rebuilt(request.get("messages"), functools.partial(_message_with_cache_controls, rewrite=rewrite)),
+        ),
     )
-    return (block for block in filter(_is_str_keyed_dict, blocks) if "cache_control" in block)
+    changed: Final = {key: value for key, value in sections if value is not request.get(key)}
+    return {**request, **changed} if changed else request
 
 
-def _tool_result_content(block: Mapping[str, object]) -> Sequence[object]:
-    return (as_object_list(block.get("content")) or ()) if block.get("type") == "tool_result" else ()
+def _each_rebuilt(value: object, rebuild: Callable[[object], object]) -> object:
+    items: Final = as_object_list(value)
+    if items is None:
+        return value
+    rebuilt: Final = tuple(map(rebuild, items))
+    return value if all(map(operator.is_, rebuilt, items)) else list(rebuilt)
+
+
+def _with_cache_control(block: object, rewrite: CacheControlRewrite) -> object:
+    if not _is_str_keyed_dict(block):
+        return block
+    cache_control: Final = as_str_mapping(block.get("cache_control"))
+    if cache_control is None:
+        return block
+    rewritten: Final = rewrite(cache_control)
+    return block if rewritten is cache_control else {**block, "cache_control": rewritten}
+
+
+def _message_with_cache_controls(message: object, rewrite: CacheControlRewrite) -> object:
+    if not _is_str_keyed_dict(message):
+        return message
+    content: Final = message.get("content")
+    rebuilt: Final = _each_rebuilt(content, functools.partial(_content_block_with_cache_controls, rewrite=rewrite))
+    return message if rebuilt is content else {**message, "content": rebuilt}
+
+
+def _content_block_with_cache_controls(block: object, rewrite: CacheControlRewrite) -> object:
+    marked: Final = _with_cache_control(block, rewrite)
+    if not _is_str_keyed_dict(marked) or marked.get("type") != "tool_result":
+        return marked
+    content: Final = marked.get("content")
+    rebuilt: Final = _each_rebuilt(content, functools.partial(_with_cache_control, rewrite=rewrite))
+    return marked if rebuilt is content else {**marked, "content": rebuilt}
 
 
 _PROMPT_CACHE_TTL_FLAG: Final = "bedrock_supports_prompt_cache_ttl"

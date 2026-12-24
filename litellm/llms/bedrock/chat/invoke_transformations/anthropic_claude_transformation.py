@@ -33,7 +33,6 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_INVOKE_TRACE_FIELD,
     BedrockModelInfo,
     apply_bedrock_invoke_structured_output,
-    bedrock_cache_control_blocks,
     bedrock_capability_model,
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
@@ -50,6 +49,7 @@ from litellm.llms.bedrock.common_utils import (
     strip_bedrock_routing_prefix,
     strip_unsupported_bedrock_invoke_output_config_keys,
     tools_without_eager_input_streaming,
+    with_bedrock_cache_controls,
 )
 from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
@@ -445,12 +445,12 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         outbound_tools: Final = tools_without_eager_input_streaming(anthropic_request)
         if outbound_tools is not None:
             anthropic_request["tools"] = outbound_tools
-        if declared_bedrock_prompt_cache_ttl(model_info) is False:
-            for block in bedrock_cache_control_blocks(anthropic_request):
-                block["cache_control"] = _without_ttl(block["cache_control"])
-            if "cache_control" in anthropic_request:
-                anthropic_request["cache_control"] = _without_ttl(anthropic_request["cache_control"])
-        return anthropic_request
+        if declared_bedrock_prompt_cache_ttl(model_info) is not False:
+            return anthropic_request
+        without_ttls: Final = with_bedrock_cache_controls(anthropic_request, _without_ttl)
+        if "cache_control" not in without_ttls:
+            return dict(without_ttls)
+        return {**without_ttls, "cache_control": _without_ttl(without_ttls["cache_control"])}
 
     def _compute_bedrock_invoke_beta_headers(
         self,
