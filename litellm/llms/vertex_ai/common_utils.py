@@ -9,7 +9,7 @@ from enum import Enum
 from functools import lru_cache, partial
 from itertools import accumulate, chain, starmap, takewhile
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_type_hints
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_args, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -74,7 +74,7 @@ GEMINI_FILES_API_URI_PREFIXES: Final = (
 
 def _is_served_under_an_alias(row: Mapping[str, object], name: str, key: str) -> bool:
     return (
-        key.startswith("gemini_")
+        key in get_args(GeminiRowFlag)
         and isinstance(row, AliasedCostEntry)
         and bool(row.names)
         and name != row.names[0]
@@ -131,11 +131,11 @@ def gemini_media_capability(
 
 
 def gemini_takes_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
-    return _gemini_catalog_flag(model, "supports_media_resolution", custom_llm_provider) is not False
+    return _gemini_catalog_flag(model, "gemini_supports_media_resolution", custom_llm_provider) is not False
 
 
 def gemini_sizes_original_images(model: str, custom_llm_provider: str | None) -> bool:
-    flag: Final = _gemini_catalog_flag(model, "supports_media_resolution", custom_llm_provider)
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_media_resolution", custom_llm_provider)
     if flag is not None:
         return flag
     rows: Final = _gemini_catalog_rows(model, custom_llm_provider)
@@ -145,7 +145,7 @@ def gemini_sizes_original_images(model: str, custom_llm_provider: str | None) ->
 def gemini_supports_global_media_resolution(model: str, custom_llm_provider: str | None) -> bool:
     if not gemini_takes_media_resolution(model, custom_llm_provider):
         return False
-    flag: Final = _gemini_catalog_flag(model, "supports_global_media_resolution", custom_llm_provider)
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_global_media_resolution", custom_llm_provider)
     return "gemini-2" in model if flag is None else flag
 
 

@@ -1312,15 +1312,15 @@ def test_pdf_opt_out_on_one_deployment_does_not_block_its_sibling(respx_mock: re
 @pytest.mark.parametrize(
     ("backend_model", "sibling_model_info", "detail", "expected_part_levels", "expected_request_level"),
     (
-        ("gemini/gemini-3.1-flash-image-preview", {"supports_media_resolution": True}, "original", (), None),
+        ("gemini/gemini-3.1-flash-image-preview", {"gemini_supports_media_resolution": True}, "original", (), None),
         (
             "gemini/gemini-4-neon",
-            {"supports_media_resolution": False},
+            {"gemini_supports_media_resolution": False},
             "original",
             ("MEDIA_RESOLUTION_ULTRA_HIGH",),
             None,
         ),
-        ("gemini/gemini-2.5-flash", {"supports_global_media_resolution": False}, "high", (), "MEDIA_RESOLUTION_HIGH"),
+        ("gemini/gemini-2.5-flash", {"gemini_supports_global_media_resolution": False}, "high", (), "MEDIA_RESOLUTION_HIGH"),
     ),
     ids=("true-sibling-keeps-the-default", "false-sibling-keeps-ultra-high", "global-false-sibling-keeps-request-wide"),
 )

@@ -623,7 +623,7 @@ def test_cost_map_controls_request_wide_media_resolution(
         f"gemini/{model}",
         {
             "supports_part_media_resolution": False,
-            "supports_global_media_resolution": supports_global_resolution,
+            "gemini_supports_global_media_resolution": supports_global_resolution,
         },
     )
 
@@ -652,7 +652,7 @@ def test_cost_map_controls_request_wide_media_resolution(
 
 _NO_MEDIA_RESOLUTION_ROWS: Final = pytest.mark.parametrize(
     "cost_map_row",
-    [{"supports_part_media_resolution": False}, {"supports_media_resolution": False}],
+    [{"supports_part_media_resolution": False}, {"gemini_supports_media_resolution": False}],
     ids=["no_part_or_global_resolution", "no_media_resolution"],
 )
 
@@ -724,7 +724,7 @@ _ULTRA_HIGH_IMAGE: Final = _UNSIZED_IMAGE | {"media_resolution": {"level": "MEDI
     ("cost_map_row", "sent_image"),
     [
         ({"mode": "image_generation"}, _UNSIZED_IMAGE),
-        ({"mode": "image_generation", "supports_media_resolution": True}, _ULTRA_HIGH_IMAGE),
+        ({"mode": "image_generation", "gemini_supports_media_resolution": True}, _ULTRA_HIGH_IMAGE),
         ({"mode": "chat"}, _ULTRA_HIGH_IMAGE),
     ],
     ids=["image_model_missing_the_flag", "image_model_with_the_flag", "chat_model_missing_the_flag"],

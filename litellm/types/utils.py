@@ -234,8 +234,8 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_embedding_dimensions: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
-    supports_global_media_resolution: ReadOnly[bool | None]
-    supports_media_resolution: ReadOnly[bool | None]
+    gemini_supports_global_media_resolution: ReadOnly[bool | None]
+    gemini_supports_media_resolution: ReadOnly[bool | None]
     supports_part_media_resolution: ReadOnly[bool | None]
     supports_media_in_tool_response: ReadOnly[bool | None]
     supports_speech_metadata: ReadOnly[bool | None]
@@ -4486,8 +4486,8 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",
-        "supports_media_resolution",
-        "supports_global_media_resolution",
+        "gemini_supports_media_resolution",
+        "gemini_supports_global_media_resolution",
         "reasoning_modes",
         "reasoning_contexts",
         "supports_persistent_reasoning",
