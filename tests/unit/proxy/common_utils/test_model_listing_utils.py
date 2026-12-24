@@ -16,6 +16,9 @@ from litellm.proxy.common_utils.model_listing_utils import (
     claude_code_view_ids,
     configured_descriptions,
 )
+from litellm.router_api import ChangeSet
+from litellm.types.router import Deployment, LiteLLM_Params
+from litellm.types.router import ModelInfo as RouterModelInfo
 
 
 def _encoded(name):
@@ -310,6 +313,35 @@ def test_a_paused_deployments_description_is_not_shown_for_its_model_name() -> N
             },
         ]
     )
+
+    assert dict(configured_descriptions((("balanced", "balanced"),), router, team_id=None)) == {
+        "balanced": "Live text"
+    }
+
+
+def _db_deployment(model_id: str, model: str, description: str, blocked: bool) -> Deployment:
+    return Deployment(
+        model_name="balanced",
+        litellm_params=LiteLLM_Params(model=model),
+        model_info=RouterModelInfo(id=model_id, db_model=True, blocked=blocked, description=description),
+    )
+
+
+def test_a_deployment_paused_after_the_router_was_built_loses_its_description_while_listed_first() -> None:
+    paused: Final = ("paused-copy", "openai/gpt-5.4-mini", "Old paused text")
+    live: Final = ("live-copy", "openai/gpt-5.4-nano", "Live text")
+    router: Final = Router(
+        model_list=[
+            _db_deployment(*paused, blocked=False).to_json(exclude_none=True),
+            _db_deployment(*live, blocked=False).to_json(exclude_none=True),
+        ]
+    )
+    for change in (
+        _db_deployment(*paused, blocked=True),
+        _db_deployment(*live, blocked=True),
+        _db_deployment(*live, blocked=False),
+    ):
+        _ = router.apply(ChangeSet(upsert=[change]))
 
     assert dict(configured_descriptions((("balanced", "balanced"),), router, team_id=None)) == {
         "balanced": "Live text"
