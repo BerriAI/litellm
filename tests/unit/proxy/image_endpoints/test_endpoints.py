@@ -195,10 +195,6 @@ async def test_a_fallbacks_entrys_own_image_prompt_is_guarded_and_kept(monkeypat
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.user_model", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.version", "test-version")
-    monkeypatch.setattr(
-        "litellm.proxy.common_request_processing.ProxyBaseLLMRequestProcessing.get_custom_headers",
-        classmethod(lambda *args, **kwargs: {}),
-    )
     monkeypatch.setattr("litellm.proxy.image_endpoints.endpoints.route_request", capture_route_request)
     body: Final = meteorjson.dumps(
         {

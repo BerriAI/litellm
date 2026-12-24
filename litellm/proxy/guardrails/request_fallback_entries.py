@@ -2,19 +2,22 @@ import copy
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, TypeAlias, get_args
 
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 from litellm.constants import (
     OPENAI_CHAT_COMPLETION_PARAMS,
     OPENAI_EMBEDDING_PARAMS,
+    OPENAI_TRANSCRIPTION_PARAMS,
     SERVER_STREAMING_CLASSIFICATION_KEY,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, PRE_CALL_CONTENT_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, independent_snapshot
 from litellm.proxy.auth.auth_utils import REQUEST_FALLBACK_FIELDS, ROUTER_SETTINGS_OVERRIDE_FIELD
 from litellm.proxy.litellm_pre_call_utils import UNTRUSTED_ROOT_CONTROL_FIELDS
+from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams, ResponsesAPIOptionalRequestParams
 from litellm.types.router import LiteLLMParamsTypedDict
 
 EntryScanner: TypeAlias = Callable[[dict[str, object]], Awaitable[Mapping[str, object] | None]]
@@ -27,7 +30,12 @@ _NESTED_SOURCE_FIELDS: Final = (ROUTER_SETTINGS_OVERRIDE_FIELD, _USER_CONFIG_FIE
 _METADATA_FIELDS: Final = ("metadata", "litellm_metadata")
 _ROUTER_PARAM_KEYS: Final = frozenset(LiteLLMParamsTypedDict.__annotations__)
 _REQUEST_PARAM_KEYS: Final = (
-    frozenset(OPENAI_CHAT_COMPLETION_PARAMS) | frozenset(OPENAI_EMBEDDING_PARAMS) | _ROUTER_PARAM_KEYS
+    frozenset(OPENAI_CHAT_COMPLETION_PARAMS)
+    | frozenset(OPENAI_EMBEDDING_PARAMS)
+    | frozenset(OPENAI_TRANSCRIPTION_PARAMS)
+    | frozenset(get_args(OpenAIImageGenerationOptionalParams))
+    | frozenset(ResponsesAPIOptionalRequestParams.__annotations__)
+    | _ROUTER_PARAM_KEYS
 ) - PRE_CALL_CONTENT_KEYS
 _GUARDRAIL_SELECTION_FIELDS: Final = frozenset(
     {
@@ -42,6 +50,10 @@ _GUARDRAIL_SELECTION_FIELDS: Final = frozenset(
     }
 )
 _KEPT_FROM_ENTRY: Final = _GUARDRAIL_SELECTION_FIELDS | frozenset(REQUEST_FALLBACK_FIELDS)
+_SHARED_FIELDS: Final = ("proxy_server_request",)
+_LEFT_OUT_OF_EVERY_SCAN: Final = frozenset((*REQUEST_FALLBACK_FIELDS, *_NESTED_SOURCE_FIELDS, *_SHARED_FIELDS))
+MAX_SCANNED_FALLBACK_ENTRIES: Final = 25
+_SNAPSHOT: Final = TypeAdapter(dict[str, object])
 
 
 def _overlaid(key: str) -> bool:
@@ -177,6 +189,7 @@ def map_request_fallback_targets(
 @dataclass(frozen=True, slots=True)
 class _Scanned:
     scanned: Mapping[str, object]
+    rerouted: Mapping[str, object]
     request: dict[str, object]  # mutable-ok: the request carrying the metadata this scan's guardrails wrote
 
 
@@ -184,16 +197,26 @@ async def _scan_once(
     request: dict[str, object],  # mutable-ok: the checked request payload, only read
     overlay: Mapping[str, object],
     scanner: EntryScanner,
+    left_out: frozenset[str] = frozenset(),
 ) -> _Scanned:
     copied: Final = {key: copy.deepcopy(value) for key, value in overlay.items()}
-    base: Final[Mapping[str, object]] = independent_snapshot(
-        {key: value for key, value in request.items() if key not in copied}
+    shared: Final = {key: request[key] for key in _SHARED_FIELDS if key in request}
+    base: Final = _SNAPSHOT.validate_python(
+        independent_snapshot(
+            {
+                key: value
+                for key, value in request.items()
+                if key not in copied and key not in left_out and key not in _LEFT_OUT_OF_EVERY_SCAN
+            }
+        )
     )
-    scan_input: Final = {**base, **copied}
+    scan_input: Final = {**base, **shared, **copied}
+    sent_model: Final = scan_input.get("model")
     result: Final = await scanner(scan_input)
     scanned: Final = scan_input if result is None else result
     metadata: Final = {field: scanned[field] for field in _METADATA_FIELDS if isinstance(scanned.get(field), dict)}
-    return _Scanned(scanned=scanned, request={**request, **metadata})
+    rerouted: Final = {"model": scanned["model"]} if scanned.get("model", sent_model) != sent_model else {}
+    return _Scanned(scanned=scanned, rerouted=rerouted, request={**request, **metadata})
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,18 +237,34 @@ class _ScanState:
             return self.with_entry(target, target, self.request)
         overlay: Final = {key: value for key, value in target.items() if _overlaid(key)}
         result: Final = await _scan_once(self.request, overlay, scanner)
-        return self.with_entry(target, _entry_after_scan(target, result.scanned), result.request)
+        return self.with_entry(target, {**_entry_after_scan(target, result.scanned), **result.rerouted}, result.request)
 
     async def after_extra_body_content(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
         entry: Final = self.entries[id(target)]
         content: Final = _extra_body_content(entry)
         if not content:
             return self
-        result: Final = await _scan_once(self.request, content, scanner)
-        return self.with_entry(target, _with_extra_body_after_scan(entry, content, result.scanned), result.request)
+        settings: Final = {
+            key: value for key, value in entry.items() if _overlaid(key) and key not in PRE_CALL_CONTENT_KEYS
+        }
+        result: Final = await _scan_once(self.request, {**settings, **content}, scanner, PRE_CALL_CONTENT_KEYS)
+        rebuilt: Final = _with_extra_body_after_scan(entry, content, result.scanned)
+        return self.with_entry(target, {**rebuilt, **result.rerouted}, result.request)
 
     async def after(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
         return await (await self.after_own_content(target, scanner)).after_extra_body_content(target, scanner)
+
+
+def _too_many_entries(count: int) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={
+            "error": (
+                f"Rejected Request: at most {MAX_SCANNED_FALLBACK_ENTRIES} fallbacks entries can bring their own "
+                f"messages or other content while guardrails run, and this request has {count}."
+            )
+        },
+    )
 
 
 def _malformed_messages() -> HTTPException:
@@ -242,6 +281,8 @@ async def scan_request_fallback_entries(
     targets: Final = tuple(target for target in _request_fallback_targets(request) if _needs_scan(target))
     if not targets:
         return request
+    if len(targets) > MAX_SCANNED_FALLBACK_ENTRIES:
+        raise _too_many_entries(len(targets))
     if any("messages" in target and not isinstance(target["messages"], list) for target in targets):
         raise _malformed_messages()
     state: _ScanState = _ScanState(request, MappingProxyType({}))  # rebind-ok: each scan reads the last one's metadata

@@ -7,7 +7,7 @@ from typing import Final
 import pytest
 from fastapi import HTTPException
 
-from litellm.proxy.guardrails.request_fallback_entries import scan_request_fallback_entries
+from litellm.proxy.guardrails.request_fallback_entries import MAX_SCANNED_FALLBACK_ENTRIES, scan_request_fallback_entries
 
 BLOCKED_WORD: Final = "pineapple"
 MASK: Final = "[MASKED]"
@@ -77,20 +77,25 @@ async def test_a_masked_entry_lands_in_the_rebuilt_request_and_leaves_the_rest_a
 
 
 @pytest.mark.asyncio
-async def test_the_scan_sees_the_entry_laid_over_the_checked_request() -> None:
+async def test_the_scan_sees_the_entry_laid_over_the_checked_request_without_its_fallback_lists() -> None:
     scanner: Final = _RecordingScanner()
+    proxy_server_request: Final = {"url": "/v1/chat/completions", "body": {"model": "primary"}}
     request: Final = _request(
         user="caller-1",
         max_tokens=50,
+        proxy_server_request=proxy_server_request,
         fallbacks=[{"model": "backup", "messages": _messages(BLOCKED_MESSAGES), "max_tokens": 10}],
+        context_window_fallbacks=[{"primary": ["bigger"]}],
+        router_settings_override={"num_retries": 1},
     )
     await scan_request_fallback_entries(request, scanner)
     assert scanner.inputs == [
         {
-            **request,
             "model": "backup",
             "messages": list(BLOCKED_MESSAGES),
+            "user": "caller-1",
             "max_tokens": 10,
+            "proxy_server_request": proxy_server_request,
         }
     ]
 
@@ -335,3 +340,56 @@ async def test_a_text_field_litellm_does_not_know_counts_as_content() -> None:
     entry: Final = {"model": "backup", "contents": [{"parts": [{"text": f"tell me about {BLOCKED_WORD}"}]}]}
     await scan_request_fallback_entries(_request(fallbacks=[entry]), scanner)
     assert [scan_input["contents"] for scan_input in scanner.inputs] == [entry["contents"]]
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    (
+        (
+            {"model": "backup", "extra_body": {"messages": list(BLOCKED_MESSAGES)}},
+            {"model": "private-backup", "extra_body": {"messages": MASKED_MESSAGES}},
+        ),
+        (
+            {"messages": list(BLOCKED_MESSAGES)},
+            {"messages": MASKED_MESSAGES, "model": "private-backup"},
+        ),
+    ),
+    ids=("from-an-extra-body-scan", "onto-an-entry-without-a-model"),
+)
+@pytest.mark.asyncio
+async def test_a_guardrails_reroute_lands_in_the_entry(entry: dict[str, object], expected: dict[str, object]) -> None:
+    request: Final = _request(fallbacks=[copy.deepcopy(entry), {"model": "plain-backup"}])
+    rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner(reroute_to="private-backup"))
+    assert rebuilt["fallbacks"][0] == expected
+
+
+@pytest.mark.asyncio
+async def test_an_extra_body_scan_sees_that_extra_body_content_and_not_the_requests() -> None:
+    scanner: Final = _RecordingScanner()
+    entry: Final = {"model": "backup-image", "size": "1024x1024", "extra_body": {"prompt": "a red square"}}
+    request: Final = _request(prompt="a blue circle", fallbacks=[entry])
+    await scan_request_fallback_entries(request, scanner)
+    (scan_input,) = scanner.inputs
+    assert scan_input["prompt"] == "a red square"
+    assert "messages" not in scan_input
+    assert (scan_input["model"], scan_input["size"]) == ("backup-image", "1024x1024")
+
+
+@pytest.mark.asyncio
+async def test_more_content_entries_than_the_limit_are_refused_before_any_scan() -> None:
+    scanner: Final = _RecordingScanner()
+    entries: Final = [_entry(f"backup-{index}", CLEAN_MESSAGES) for index in range(MAX_SCANNED_FALLBACK_ENTRIES + 1)]
+    with pytest.raises(HTTPException) as refused:
+        await scan_request_fallback_entries(_request(fallbacks=[*entries, {"model": "plain-backup"}]), scanner)
+    assert refused.value.status_code == 400
+    assert f"at most {MAX_SCANNED_FALLBACK_ENTRIES}" in str(refused.value.detail)
+    assert scanner.inputs == []
+
+
+@pytest.mark.asyncio
+async def test_content_entries_up_to_the_limit_are_each_scanned() -> None:
+    scanner: Final = _RecordingScanner()
+    entries: Final = [_entry(f"backup-{index}", CLEAN_MESSAGES) for index in range(MAX_SCANNED_FALLBACK_ENTRIES)]
+    settings_only: Final = [{"model": f"settings-{index}", "temperature": 1} for index in range(10)]
+    await scan_request_fallback_entries(_request(fallbacks=[*entries, *settings_only]), scanner)
+    assert [scan_input["model"] for scan_input in scanner.inputs] == [entry["model"] for entry in entries]
