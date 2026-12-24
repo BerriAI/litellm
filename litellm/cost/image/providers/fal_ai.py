@@ -144,9 +144,21 @@ def _registered_fields(raw_entry: object) -> frozenset[str]:
 
 
 def _registers_another_output_price(raw_entry: object) -> bool:
-    """An operator's ``register_model`` price for a row replaces the catalog unit rate it did not name."""
+    """
+    An operator's ``register_model`` price replaces the catalog unit rate it did not name, unless the catalog
+    row has an output price of its own besides that rate: there the operator changed one estimate of a
+    row that still bills by the unit.
+    """
     registered: Final = _registered_fields(raw_entry)
-    return _UNIT_RATE_FIELD not in registered and any(name.startswith("output_cost_per_") for name in registered)
+    if _UNIT_RATE_FIELD in registered or not isinstance(raw_entry, Mapping):
+        return False
+    row: Final = _OBJECT_MAP.validate_python(raw_entry)
+    other_prices: Final = frozenset(
+        name
+        for name, value in row.items()
+        if name.startswith("output_cost_per_") and name != _UNIT_RATE_FIELD and value is not None
+    )
+    return bool(other_prices) and other_prices <= registered
 
 
 def _raw_entry(key: str) -> object:
