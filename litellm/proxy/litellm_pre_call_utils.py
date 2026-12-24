@@ -42,7 +42,9 @@ from litellm.constants import (
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    GOOGLE_DECISIONS_REQUEST_KWARG,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -74,6 +76,7 @@ from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
+    as_object_list,
     as_str_mapping,
     attribute_or_none,
     decoded_json_object,
@@ -105,6 +108,7 @@ from litellm.llms.anthropic.messages.utils import (
     prompt_cache_key_from_user_id,
 )
 from litellm.proxy._types import (
+    STORED_CALLBACK_ENTRY,
     AddTeamCallback,
     CommonProxyErrors,
     LitellmDataForBackendLLMCall,
@@ -143,7 +147,10 @@ from litellm.proxy.common_utils.customer_usage import (
     resolve_customer_usage,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
+    DecodedJson,
+    JsonNestedTooDeep,
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    decode_json_within_nesting_limit,
     detach_request_parsed_body,
     safe_get_request_headers,
 )
@@ -507,7 +514,7 @@ from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED_FIELD,
     STREAM_USAGE_INJECTED_FIELD,
 )
-from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
+from litellm.types.llms.anthropic import ANTHROPIC_ADVISOR_TOOL_TYPE, ANTHROPIC_API_HEADERS
 from litellm.types.router import (
     BaggageMappedTagsStamp,
     ForwardedClientHeaders,
@@ -668,6 +675,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
+    "user_api_key",
     "used_client_oauth_token",
     "claude_subscription_usage",
     "disable_global_guardrails",
@@ -836,9 +844,39 @@ def _normalized_metadata_object(field: str, value: object) -> Mapping[str, objec
     """
     if isinstance(value, dict):
         return value
-    if isinstance(value, str) and isinstance((parsed := _DECODED_JSON.validate_python(safe_json_loads(value))), dict):
-        return parsed
-    raise _invalid_metadata_type_error(field=field, value=value)
+    match decode_json_within_nesting_limit(value) if isinstance(value, str) else None:
+        case DecodedJson(value=parsed) if (metadata := as_str_mapping(parsed)) is not None:
+            return metadata
+        case JsonNestedTooDeep(reason=reason):
+            raise _nested_too_deep_error(field=field, reason=reason)
+        case _:
+            raise _invalid_metadata_type_error(field=field, value=value)
+
+
+_SPEND_LOGS_METADATA_HEADER: Final = "x-litellm-spend-logs-metadata"
+
+
+def _nested_too_deep_error(field: str, reason: str) -> ProxyException:
+    return ProxyException(
+        message=f"Invalid '{field}': {reason}", type=ProxyErrorTypes.bad_request_error, param=field, code=400
+    )
+
+
+def _metadata_json(text: str) -> object:
+    decoded: Final = decode_json_within_nesting_limit(text)
+    return decoded.value if isinstance(decoded, DecodedJson) else None
+
+
+def _caller_metadata_json(field: str, text: str) -> object:
+    decoded: Final = decode_json_within_nesting_limit(text)
+    if isinstance(decoded, JsonNestedTooDeep):
+        raise _nested_too_deep_error(field=field, reason=decoded.reason)
+    return decoded.value if isinstance(decoded, DecodedJson) else None
+
+
+def _caller_spend_logs_metadata(headers: Mapping[str, str]) -> object:
+    header: Final = headers.get(_SPEND_LOGS_METADATA_HEADER)
+    return None if header is None else _caller_metadata_json(_SPEND_LOGS_METADATA_HEADER, header)
 
 
 def _serves_through_db_outage() -> bool:
@@ -885,16 +923,16 @@ def normalized_metadata_slot(
     raw: Final = request_data.get(metadata_variable_name)
     if isinstance(raw, dict):
         return raw
-    parsed: Final = safe_json_loads(raw) if isinstance(raw, str) else None
+    parsed: Final = _metadata_json(raw) if isinstance(raw, str) else None
     normalized: Final[dict[str, object]] = parsed if isinstance(parsed, dict) else {}
     request_data[metadata_variable_name] = normalized
     return normalized
 
 
-def _holds_metadata_object(value: object) -> bool:
+def _holds_metadata_object(field: str, value: object) -> bool:
     if value is None or isinstance(value, dict):
         return True
-    return isinstance(value, str) and isinstance(_DECODED_JSON.validate_python(safe_json_loads(value)), dict)
+    return isinstance(value, str) and isinstance(_caller_metadata_json(field, value), dict)
 
 
 def _metadata_object_or_error(field: str, value: object) -> Mapping[str, object] | ProxyException:
@@ -946,7 +984,7 @@ def _strip_system_tags(fields: MutableMapping[str, object]) -> None:  # mutable-
 def strip_caller_system_tags(data: MutableMapping[str, object]) -> None:  # mutable-ok: sanitize the shared request
     _strip_system_tags(data)
     for slot in ("metadata", "litellm_metadata"):
-        if (raw := data.get(slot)) is not None and _holds_metadata_object(raw):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(slot, raw):
             _strip_system_tags(normalized_metadata_slot(data, slot))
 
 
@@ -990,6 +1028,22 @@ def _key_or_team_allows_client_mock_response(
         user_api_key_dict=user_api_key_dict,
         metadata_key=_ALLOW_CLIENT_MOCK_RESPONSE_METADATA_KEY,
     )
+
+
+def drop_client_set_user_api_key_fields(
+    fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
+) -> None:
+    user_api_key_fields: Final = tuple(key for key in fields if key.startswith("user_api_key_"))
+    for key in user_api_key_fields:
+        fields.pop(key)
+
+
+def drop_client_set_user_api_key_metadata_fields(
+    data: MutableMapping[str, object],  # mutable-ok: strips the metadata the request carries on
+) -> None:
+    for slot in ("metadata", "litellm_metadata"):
+        if (raw := data.get(slot)) is not None and _holds_metadata_object(slot, raw):
+            drop_client_set_user_api_key_fields(normalized_metadata_slot(data, slot))
 
 
 def _key_or_team_allows_client_message_redaction_opt_out(
@@ -1571,7 +1625,9 @@ def convert_key_logging_metadata_to_callback(
 
 def _is_valid_logging_callback_var(name: str, value: object) -> bool:
     try:
-        AddTeamCallback.model_validate({"callback_name": "", "callback_vars": {name: value}})
+        AddTeamCallback.model_validate(
+            {"callback_name": "", "callback_vars": {name: value}}, context={STORED_CALLBACK_ENTRY: True}
+        )
     except PydanticValidationError:
         return False
     return True
@@ -1606,7 +1662,7 @@ def get_validated_callback_metadata(item: object, *, source: str) -> AddTeamCall
         )
         return None
     try:
-        return AddTeamCallback.model_validate(_detached_logging_entry(entry))
+        return AddTeamCallback.model_validate(_detached_logging_entry(entry), context={STORED_CALLBACK_ENTRY: True})
     except PydanticValidationError as e:
         verbose_proxy_logger.warning(
             "Ignoring invalid %s callback metadata, invalid fields: %s",
@@ -2421,6 +2477,10 @@ class TenantLoggingMetadata(TypedDict):
     user_api_key_team_metadata: ReadOnly[Mapping[str, object] | None]
 
 
+def _signed_in_without_a_key(caller: UserAPIKeyAuth) -> bool:
+    return caller.jwt_claims is not None or caller.authenticated_by_custom_auth or caller.via_trusted_header
+
+
 class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_tenant_logging_metadata(user_api_key_dict: UserAPIKeyAuth) -> TenantLoggingMetadata:
@@ -2483,20 +2543,24 @@ class LiteLLMProxyRequestSetup:
         Workaround for client request from Vercel's AI SDK.
         """
         num_retries_header: Final = headers.get("x-litellm-num-retries", None)
-        if num_retries_header is not None:
+        if num_retries_header is None:
+            return None
+        try:
             return int(num_retries_header)
-        return None
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid x-litellm-num-retries header: {num_retries_header!r}. Expected an integer.",
+            ) from None
 
     @staticmethod
     def get_spend_logs_metadata_from_request_headers(headers: Mapping[str, str]) -> object:
         """
         Get the `spend_logs_metadata` from the request headers.
         """
-        from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
-
         spend_logs_metadata_header: Final = headers.get("x-litellm-spend-logs-metadata", None)
         if spend_logs_metadata_header is not None:
-            return _DECODED_JSON.validate_python(safe_json_loads(spend_logs_metadata_header))
+            return _metadata_json(spend_logs_metadata_header)
         return None
 
     @staticmethod
@@ -2547,7 +2611,7 @@ class LiteLLMProxyRequestSetup:
             return user_api_key_dict
         header_value: Final = LiteLLMProxyRequestSetup._get_case_insensitive_header(headers, header_name)
         if header_value:
-            user_api_key_dict.user_id = header_value
+            user_api_key_dict.apply_user_attribution(header_value)
             return user_api_key_dict
         return user_api_key_dict
 
@@ -2743,7 +2807,7 @@ class LiteLLMProxyRequestSetup:
 
         request_body: Final = cast(Mapping[str, object], data)  # cast-ok: request body is a str-keyed JSON object
         _drop_client_session_metadata(request_body)
-        spend_logs_metadata: Final = LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers)
+        spend_logs_metadata: Final = _caller_spend_logs_metadata(headers)
         metadata_from_headers: Final = (
             LitellmMetadataFromRequestHeaders(spend_logs_metadata=spend_logs_metadata)
             if spend_logs_metadata is not None
@@ -2853,10 +2917,17 @@ class LiteLLMProxyRequestSetup:
         return data
 
     @staticmethod
-    def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    def get_own_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
         if user_api_key_dict.is_session_token and user_api_key_dict.key_alias:
             return user_api_key_dict.key_alias
         return user_api_key_dict.api_key
+
+    @staticmethod
+    def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
+        own_api_key: Final = LiteLLMProxyRequestSetup.get_own_api_key(user_api_key_dict)
+        if own_api_key is None and user_api_key_dict.user_id and _signed_in_without_a_key(user_api_key_dict):
+            return f"{JWT_SESSION_KEY_PREFIX}-{user_api_key_dict.user_id}"
+        return own_api_key
 
     @staticmethod
     def get_sanitized_user_information_from_key(
@@ -3411,11 +3482,11 @@ class LiteLLMProxyRequestSetup:
             if metadata_variable_name is not None
             else get_metadata_variable_name_from_kwargs(request_data)
         )
-        if slot == "metadata" or not _holds_metadata_object(request_data.get(slot)):
+        if slot == "metadata" or not _holds_metadata_object(slot, request_data.get(slot)):
             return
         raw_caller_metadata: Final = request_data.get("metadata")
         caller_metadata: Final = (
-            _DECODED_JSON.validate_python(safe_json_loads(raw_caller_metadata))
+            _caller_metadata_json("metadata", raw_caller_metadata)
             if isinstance(raw_caller_metadata, str)
             else raw_caller_metadata
         )
@@ -3583,6 +3654,7 @@ def refresh_proxy_server_request_body_snapshot(
                 "proxy_server_request",
                 "litellm_logging_obj",
                 VECTOR_STORE_CALLER_METADATA_KWARG,
+                GOOGLE_DECISIONS_REQUEST_KWARG,
                 STREAM_USAGE_INJECTED_FIELD,
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
@@ -3700,12 +3772,14 @@ async def add_litellm_data_to_request(
     from litellm.proxy.proxy_server import llm_router, premium_user
     from litellm.types.proxy.litellm_pre_call_utils import RedactedDict, SecretFields
 
-    apply_best_effort_alias(cast("dict[str, object]", data))  # cast-ok: JSON request keys are strings
+    _body: Final = cast("dict[str, object]", data)  # cast-ok: JSON request keys are strings
+    apply_best_effort_alias(_body)
     # Strip internal-only keys from user input before the proxy sets its own.
     # These keys are injected by the proxy itself below — user-supplied values
     # must not be trusted.
     _allow_client_mock_response: Final = _key_or_team_allows_client_mock_response(user_api_key_dict)
     _allow_client_message_redaction_opt_out = _key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict)
+    drop_client_set_user_api_key_fields(_body)
     for _internal_key in _UNTRUSTED_ROOT_CONTROL_FIELDS:
         if _allow_client_mock_response and _internal_key in _CLIENT_MOCK_CONTROL_FIELDS:
             continue
@@ -4208,6 +4282,11 @@ async def add_litellm_data_to_request(
     # Team Model Aliases
     _update_model_if_team_alias_exists(
         data=data,
+        user_api_key_dict=user_api_key_dict,
+    )
+
+    _update_advisor_models_if_team_alias_exists(
+        data=cast(dict[str, object], data),  # cast-ok: request body is a str-keyed JSON object
         user_api_key_dict=user_api_key_dict,
     )
 
@@ -4731,6 +4810,29 @@ def _update_model_if_team_alias_exists(
         _warn_stale_team_alias_once(rewrite.warning.key, rewrite.warning.message, *rewrite.warning.args)
     if rewrite.target is not None:
         data["model"] = rewrite.target
+
+
+def _advisor_tool_with_team_alias(tool: object, user_api_key_dict: UserAPIKeyAuth, llm_router: Router | None) -> object:
+    fields: Final = as_str_mapping(tool)
+    if fields is None or fields.get("type") != ANTHROPIC_ADVISOR_TOOL_TYPE:
+        return tool
+    target: Final = team_alias_target(fields.get("model"), user_api_key_dict, llm_router)
+    return tool if target is None else {**fields, "model": target}
+
+
+def _update_advisor_models_if_team_alias_exists(
+    data: dict[str, object],  # mutable-ok: request preparation rewrites the body tools in place
+    user_api_key_dict: UserAPIKeyAuth,
+) -> None:
+    """Point each native advisor tool's model at the team's alias target, as is done for ``model``."""
+    tools: Final = as_object_list(data.get("tools"))
+    if not tools or not user_api_key_dict.team_model_aliases:
+        return
+    from litellm.proxy.proxy_server import llm_router
+
+    data["tools"] = [  # rebind-ok: data is an out-param
+        _advisor_tool_with_team_alias(tool, user_api_key_dict, llm_router) for tool in tools
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -5559,6 +5661,24 @@ def _policy_match_tags(request_data: Mapping[str, object], metadata_variable_nam
     return list(tags) if tags else None
 
 
+def policy_match_context(
+    data: Mapping[str, object], metadata_variable_name: str, user_api_key_dict: UserAPIKeyAuth
+) -> "PolicyMatchContext":
+    """The team, key, model and tags of a request that policy attachments are matched against."""
+    from litellm.types.proxy.policy_engine import PolicyMatchContext
+
+    _team_alias: Final = user_api_key_dict.team_alias
+    _key_alias: Final = user_api_key_dict.key_alias
+    return PolicyMatchContext.model_validate(
+        {
+            "team_alias": _team_alias if isinstance(_team_alias, str) else None,
+            "key_alias": _key_alias if isinstance(_key_alias, str) else None,
+            "model": data.get("model"),
+            "tags": _policy_match_tags(data, metadata_variable_name),
+        }
+    )
+
+
 async def add_guardrails_from_policy_engine(
     data: dict[str, object],  # mutable-ok: pops the request's policies and records the resolved guardrails in place
     metadata_variable_name: str,
@@ -5584,7 +5704,6 @@ async def add_guardrails_from_policy_engine(
     """
     from litellm._logging import verbose_proxy_logger
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
-    from litellm.types.proxy.policy_engine import PolicyMatchContext
 
     # Extract dynamic policies from request body (if present)
     request_body_policies_raw: Final = data.pop("policies", None)
@@ -5599,18 +5718,7 @@ async def add_guardrails_from_policy_engine(
         verbose_proxy_logger.debug("Policy engine not initialized, skipping policy matching")
         return
 
-    # Extract tags and build context
-    all_tags: Final = _policy_match_tags(data, metadata_variable_name)
-    _team_alias: Final = user_api_key_dict.team_alias
-    _key_alias: Final = user_api_key_dict.key_alias
-    context: Final = PolicyMatchContext.model_validate(
-        {
-            "team_alias": _team_alias if isinstance(_team_alias, str) else None,
-            "key_alias": _key_alias if isinstance(_key_alias, str) else None,
-            "model": data.get("model"),
-            "tags": all_tags,
-        }
-    )
+    context: Final = policy_match_context(data, metadata_variable_name, user_api_key_dict)
 
     verbose_proxy_logger.debug(
         "Policy engine: matching policies for context team_alias=%s, key_alias=%s, model=%s, tags=%s",

@@ -649,6 +649,45 @@ async def test_get_async_httpx_client_keeps_each_caller_on_its_own_shared_sessio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("setting", ["DISABLE_AIOHTTP_TRANSPORT", "LITELLM_HTTP2"])
+async def test_get_async_httpx_client_reuses_httpx_across_shared_sessions(
+    monkeypatch: pytest.MonkeyPatch, setting: str
+) -> None:
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    monkeypatch.setenv(setting, "True")
+    async with ClientSession() as first_session, ClientSession() as second_session:
+        first: Final = get_async_httpx_client(llm_provider=LlmProviders.MISTRAL, shared_session=first_session)
+        second: Final = get_async_httpx_client(llm_provider=LlmProviders.MISTRAL, shared_session=second_session)
+
+        assert second is first
+        assert get_async_httpx_client(llm_provider=LlmProviders.MISTRAL) is first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("aiohttp_off_first", [True, False])
+async def test_get_async_httpx_client_follows_a_runtime_aiohttp_switch(
+    monkeypatch: pytest.MonkeyPatch, aiohttp_off_first: bool
+) -> None:
+    from litellm.llms.custom_httpx.aiohttp_transport import LiteLLMAiohttpTransport
+    from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+    from litellm.types.utils import LlmProviders
+
+    monkeypatch.delenv("DISABLE_AIOHTTP_TRANSPORT", raising=False)
+    monkeypatch.delenv("LITELLM_HTTP2", raising=False)
+    async with ClientSession() as session:
+        for aiohttp_off in (aiohttp_off_first, not aiohttp_off_first):
+            monkeypatch.setattr(litellm, "disable_aiohttp_transport", aiohttp_off)
+            client: Final = get_async_httpx_client(
+                llm_provider=LlmProviders.MISTRAL,
+                shared_session=session if aiohttp_off else None,
+            )
+            uses_aiohttp: Final = isinstance(client.client._transport, LiteLLMAiohttpTransport)
+            assert uses_aiohttp is not aiohttp_off, "the client must use the transport that is set at lookup time"
+
+
+@pytest.mark.asyncio
 async def test_get_async_httpx_client_shares_one_client_across_sessions_it_cannot_use():
     from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT
     from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
@@ -1424,6 +1463,9 @@ async def test_finalizer_with_running_loop_schedules_close_and_holds_task_ref():
     assert not session.closed
     del transport
 
+    # Handlers earlier tests left as cyclic garbage are finalized by any collection on this loop and
+    # schedule their own closes, so collect them before the baseline to leave only this handler's.
+    gc.collect()
     baseline_tasks = set(AsyncHTTPHandler._finalizer_close_tasks)
     del handler
     gc.collect()
@@ -1546,6 +1588,9 @@ async def test_finalizer_on_live_loop_disposes_foreign_loop_session_without_sche
         session = pool.submit(_mint_session_on_dead_loop, handler).result()
     assert not session.closed
 
+    # Handlers earlier tests left as cyclic garbage are finalized by any collection on this loop and
+    # schedule their own closes, so collect them before the baseline to leave only this handler's.
+    gc.collect()
     baseline_tasks = set(AsyncHTTPHandler._finalizer_close_tasks)
     del handler
     gc.collect()

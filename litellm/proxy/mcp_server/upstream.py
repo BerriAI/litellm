@@ -235,7 +235,9 @@ async def _forwarded_token_refusal(server: MCPServer, credential: str | None) ->
     if not missing:
         return None
     verbose_proxy_logger.info("MCP server %s refused a forwarded token missing scopes %s", server.server_id, missing)
-    return MCPUpstreamAuthError(403, None, server.name, required_scope=" ".join(missing), server_id=server.server_id)
+    return MCPUpstreamAuthError(
+        403, None, server.name, required_scope=" ".join(missing), server_id=server.server_id, local_challenge=True
+    )
 
 
 async def check_forwarded_token(server: MCPServer, credential: str | None) -> None:

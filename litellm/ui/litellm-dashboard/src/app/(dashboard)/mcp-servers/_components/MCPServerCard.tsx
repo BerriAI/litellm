@@ -32,6 +32,7 @@ interface MCPServerCardProps {
   onByokConnect?: () => void;
   onOpenFillFields?: () => void;
   onDelete?: () => void;
+  onAddOAuthClient?: () => void;
   stdioEnabled?: boolean;
 }
 
@@ -56,6 +57,7 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
   onByokConnect,
   onOpenFillFields,
   onDelete,
+  onAddOAuthClient,
   stdioEnabled = true,
 }) => {
   const { t } = useTranslation();
@@ -283,8 +285,9 @@ const MCPServerCard: FC<MCPServerCardProps> = ({
           )}
         </div>
 
-        {(server.is_byok || hasUserFields || needsAttention) && (
+        {(server.is_byok || hasUserFields || needsAttention || server.needs_oauth_client) && (
           <div className="mt-auto flex flex-col gap-2">
+            {server.needs_oauth_client && <OAuthClientRow isConfig={!!server.is_config} onAdd={onAddOAuthClient} />}
             {server.is_byok && <ByokRow connected={!!server.has_user_credential} onConnect={onByokConnect} />}
             {hasUserFields && !needsAttention && <UserFieldsRow onUpdate={onOpenFillFields} />}
             {needsAttention && (
@@ -398,6 +401,30 @@ const HealthChip: FC<HealthChipProps> = ({
         {onRecheck && <div className="mt-1 text-xs">{t("mcpServers.serverCard.healthChip.clickToRecheck")}</div>}
       </TooltipContent>
     </Tooltip>
+  );
+};
+
+const OAuthClientRow: FC<{ isConfig: boolean; onAdd?: () => void }> = ({ isConfig, onAdd }) => {
+  const { t } = useTranslation();
+  return (
+    <div className="flex items-center justify-between gap-2 text-xs">
+      <span className="inline-flex items-center gap-1 font-semibold text-warning">
+        <CircleAlert className="size-3.5 shrink-0" />
+        {isConfig ? t("mcpServers.serverCard.oauthClient.configHint") : t("mcpServers.serverCard.oauthClient.missing")}
+      </span>
+      {onAdd && !isConfig && (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={(e) => {
+            stop(e);
+            onAdd();
+          }}
+        >
+          {t("mcpServers.serverCard.oauthClient.add")}
+        </Button>
+      )}
+    </div>
   );
 };
 

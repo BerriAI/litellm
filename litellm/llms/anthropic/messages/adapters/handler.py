@@ -31,6 +31,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
 from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
+    drop_policy,
     drops_mcp_servers,
     tools_without_mcp_servers,
 )
@@ -63,6 +64,7 @@ from litellm.llms.anthropic.messages.utils import (
     REASONING_EFFORT_OFF,
     RESPONSES_API_PROVIDERS,
     ProxySubCallLoggingKwargs,
+    anthropic_tool_choice_to_send,
     current_messages_key_hash_stamp,
     drops_off_switch,
     is_reasoning_auto_summary_enabled,
@@ -943,8 +945,18 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             request_data["temperature"] = temperature
         if thinking:
             request_data["thinking"] = thinking
-        if tool_choice and (request_tools or not tools):
-            request_data["tool_choice"] = tool_choice
+        sent_tool_choice: Final = (
+            anthropic_tool_choice_to_send(
+                tool_choice,
+                dropped="tool_choice" in drop_policy(provider_kwargs).additional_drop_params,
+                model=model,
+                llm_provider=target_provider,
+            )
+            if request_tools or not tools
+            else None
+        )
+        if sent_tool_choice:
+            request_data["tool_choice"] = sent_tool_choice
         if request_tools:
             request_data["tools"] = request_tools
         if top_k is not None:
@@ -963,6 +975,8 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         extra_kwargs = extra_kwargs if extra_kwargs is not None else {}
         if "output_config" in extra_kwargs:
             request_data["output_config"] = extra_kwargs["output_config"]
+        if extra_kwargs.get("service_tier") is not None:
+            request_data["service_tier"] = extra_kwargs["service_tier"]
 
         deployment_model_info: Final = model_info_with_request_base_model(provider_kwargs)
         deployment_effort: Final = reasoning_effort_level(extra_kwargs.get("reasoning_effort"))
@@ -1040,9 +1054,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 else set()
             )
         )
-        # NOTE: extra_kwargs was already coerced from None to {} at the top of
-        # this method (line ~220). It is guaranteed to be a dict here.
-        for key, value in extra_kwargs.items():
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            without_dropped_background_for_chat,
+        )
+
+        forwarded_kwargs: Final = without_dropped_background_for_chat(extra_kwargs)
+        for key, value in forwarded_kwargs.items():
             if key == "litellm_logging_obj" and value is not None and isinstance(value, LiteLLMLoggingObject):
                 from litellm.types.utils import CallTypes
 
@@ -1150,7 +1167,9 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if not isinstance(model, str):
             return None
         thinking: Final = as_str_mapping(request_options.get("thinking"))
-        tool_choice: Final = as_str_mapping(request_options.get("tool_choice"))
+        tool_choice: Final = anthropic_tool_choice_to_send(
+            as_str_mapping(request_options.get("tool_choice")), dropped=True, model=model, llm_provider=None
+        )
         requested_output_format: Final = as_str_mapping(output_format)
         output_config: Final = request_options.get("output_config")
         try:
@@ -1195,8 +1214,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         litellm_router: Final[Router | None] = _router_or_proxy_fallback(kwargs.pop("litellm_router", None))
 
         proxy_litellm_metadata, user_api_key_auth = _extract_proxy_litellm_metadata(kwargs)
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            reject_background_on_messages,
+        )
+
         request_kwargs: Final = _REQUEST_KWARGS.validate_python(kwargs)
         reject_malformed_text(messages, model, request_kwargs)
+        reject_background_on_messages(model, request_kwargs)
         drop_invalid_edits: Final = drops_unsupported_params(request_kwargs.get("drop_params"))
         sub_call_logging_kwargs: Final = proxy_sub_call_logging_kwargs(request_kwargs)
         sub_call_trace_id: Final = proxy_sub_call_trace_id(request_kwargs)
@@ -1320,8 +1344,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 **kwargs,
             )
 
+        from litellm.completion_extras.litellm_responses_transformation.transformation import (
+            reject_background_on_messages,
+        )
+
         sync_request_kwargs: Final = _REQUEST_KWARGS.validate_python(kwargs)
         reject_malformed_text(messages, model, sync_request_kwargs)
+        reject_background_on_messages(model, sync_request_kwargs)
 
         # Run the context_management polyfill on the sync path too so that
         # ``litellm.messages.create()`` callers don't silently lose edits like
