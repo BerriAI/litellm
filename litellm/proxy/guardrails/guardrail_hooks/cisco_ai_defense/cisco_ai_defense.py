@@ -123,6 +123,7 @@ class _ScanContext:
     call_type: str | None = None
     message_order: tuple[int, ...] = ()
     keep_stricter_verdict: bool = False
+    event_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,6 +426,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 request_data=data,
                 user_api_key_dict=user_api_key_dict,
                 call_type=call_type,
+                event_type="during_call",
             )
 
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
@@ -879,9 +881,10 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         direction: str = "input",
         response_obj: object = None,
         call_type: str | None = None,
+        event_type: str | None = None,
     ) -> object:
         scan: Final = await self._send_chat_inspection(messages, request_data, user_api_key_dict, direction)
-        return self._apply_chat_scan(scan, request_data, direction, response_obj, call_type=call_type)
+        return self._apply_chat_scan(scan, request_data, direction, response_obj, call_type=call_type, event_type=event_type)
 
     async def _send_chat_inspection(
         self,
@@ -919,6 +922,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         response_obj: object,
         keep_stricter_verdict: bool = False,
         call_type: str | None = None,
+        event_type: str | None = None,
     ) -> object:
         if isinstance(scan.outcome, HTTPException):
             raise scan.outcome
@@ -940,6 +944,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 call_type=call_type,
                 message_order=scan.message_order,
                 keep_stricter_verdict=keep_stricter_verdict,
+                event_type=event_type,
             ),
             start_time=scan.start_time,
             response_obj=response_obj,
@@ -1208,8 +1213,13 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 GuardrailEventHooks.post_call if context.direction == "output" else GuardrailEventHooks.pre_call
             )
 
-        redacted: Final = action == _ACTION_REDACT and self._apply_redaction(
-            request_data, response_obj, context, verdict
+        # A during-call scan happens after the model has already consumed the
+        # original request. Rewriting request_data here cannot undo that
+        # exposure, so a Redact verdict must block instead of returning 200.
+        redacted: Final = (
+            action == _ACTION_REDACT
+            and context.event_type != "during_call"
+            and self._apply_redaction(request_data, response_obj, context, verdict)
         )
         applied_action: Final = self._applied_action(action, redacted)
 
