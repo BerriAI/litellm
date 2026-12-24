@@ -4950,6 +4950,12 @@ class InitPassThroughEndpointHelpers:
         return frozenset(chain.from_iterable(map(InitPassThroughEndpointHelpers._llm_api_routes_of_route, route_infos)))
 
     @staticmethod
+    def auth_enforced_paths() -> frozenset[str | None]:
+        return frozenset(
+            route_info["path"] for route_info in _registered_pass_through_routes.values() if route_info["auth"] is True
+        )
+
+    @staticmethod
     def drop_llm_api_routes(routes: frozenset[str]) -> None:
         openai_routes: Final = LiteLLMRoutes.openai_routes.value
         for route in routes.intersection(openai_routes):

@@ -1086,6 +1086,7 @@ from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
     router as openai_passthrough_router,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    InitPassThroughEndpointHelpers,
     PassThroughRouteFailure,
     initialize_pass_through_endpoints,
 )
@@ -6233,6 +6234,15 @@ def _with_config_file_pass_through_endpoints(
     )
 
 
+def _requiring_auth_on(
+    endpoints: Sequence[SettingsJsonValue], paths: frozenset[str | None]
+) -> tuple[SettingsJsonValue, ...]:
+    return tuple(
+        {**endpoint, "auth": True} if isinstance(endpoint, dict) and endpoint.get("path") in paths else endpoint
+        for endpoint in endpoints
+    )
+
+
 def _reload_settings_store(
     section: Section,
     store: SettingsStore,
@@ -9195,10 +9205,18 @@ class ProxyConfig:
         )
 
     async def serve_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> None:
-        self._publish_pass_through_endpoints(db_endpoints)
-        _log_pass_through_route_failures(
-            await initialize_pass_through_endpoints(
-                pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
+        # A route still serving its last working version keeps requiring auth, whatever the save that failed says
+        self._publish_pass_through_endpoints(
+            _requiring_auth_on(db_endpoints, InitPassThroughEndpointHelpers.auth_enforced_paths())
+        )
+        failures: Final = await initialize_pass_through_endpoints(
+            pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
+        )
+        _log_pass_through_route_failures(failures)
+        self._publish_pass_through_endpoints(
+            _requiring_auth_on(
+                db_endpoints,
+                InitPassThroughEndpointHelpers.auth_enforced_paths().intersection(failure.path for failure in failures),
             )
         )
 
