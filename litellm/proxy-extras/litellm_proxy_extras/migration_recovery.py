@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import re
 import subprocess
 import time
@@ -12,7 +13,7 @@ from uuid import uuid4
 from litellm_proxy_extras import prisma_toolchain
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras._redaction import _redact_credentials
-from litellm_proxy_extras.migration_lock import MigrationCoordinator
+from litellm_proxy_extras.migration_lock import MIGRATION_SESSION_PREFIX, MigrationCoordinator
 
 if TYPE_CHECKING:
     import psycopg
@@ -191,6 +192,61 @@ def is_inert_migration(script: str) -> bool:
     return all(not part.strip() or _NO_OP_STATEMENT_RE.match(part) for part in stripped.split(";"))
 
 
+_SQL_TOKEN_RE: Final = re.compile(
+    r"(?P<comment>--[^\n]*|/\*(?:(?!/\*).)*?\*/)|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[;,()]|[^'\";,()/-]+|[/-]",
+    re.DOTALL,
+)
+_UNSCANNED_CHARACTERS: Final = frozenset("$\\\0")
+_SEPARATOR: Final = "\0"
+_NAME: Final = r'(?:"(?:[^"]|"")*"|\w+)'
+_ADD_COLUMN_IF_NOT_EXISTS: Final = r"ADD\s+(?:COLUMN\s+)?IF\s+NOT\s+EXISTS\b.*"
+_ADD_COLUMN_RE: Final = re.compile(_ADD_COLUMN_IF_NOT_EXISTS, re.IGNORECASE)
+_ADD_COLUMNS_RE: Final = re.compile(
+    rf"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{_NAME}(?:\.{_NAME})?\s+{_ADD_COLUMN_IF_NOT_EXISTS}",
+    re.IGNORECASE,
+)
+_ADDITIVE_STATEMENT_RE: Final = re.compile(
+    r"SET\s+LOCAL\b.*|SELECT\s+1|CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b.*|CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\b.*",
+    re.IGNORECASE,
+)
+
+
+def _statements(script: str) -> tuple[tuple[str, ...], ...] | None:
+    """Each statement as its top-level comma-separated clauses, comments dropped and whitespace collapsed.
+    None when the script has dollar quotes, backslash escapes or text outside the tokens read here, so a
+    statement Postgres would run is never hidden inside what looks like a string or a comment."""
+    if not _UNSCANNED_CHARACTERS.isdisjoint(script):
+        return None
+    tokens: Final = tuple(_SQL_TOKEN_RE.finditer(script))
+    if sum(len(token.group(0)) for token in tokens) != len(script):
+        return None
+    texts: Final = tuple(" " if token.lastgroup == "comment" else token.group(0) for token in tokens)
+    depths: Final = tuple(itertools.accumulate(int(text == "(") - int(text == ")") for text in texts))
+    marked: Final = "".join(
+        _SEPARATOR + text if text in (";", ",") and depth == 0 else text
+        for text, depth in zip(texts, depths, strict=True)
+    )
+    statements: Final = tuple(
+        tuple(" ".join(clause.split()) for clause in statement.split(_SEPARATOR + ","))
+        for statement in marked.split(_SEPARATOR + ";")
+    )
+    return tuple(statement for statement in statements if statement != ("",))
+
+
+def _is_additive(clauses: tuple[str, ...]) -> bool:
+    if _ADD_COLUMNS_RE.fullmatch(clauses[0]):
+        return all(_ADD_COLUMN_RE.fullmatch(clause) for clause in clauses[1:])
+    return len(clauses) == 1 and _ADDITIVE_STATEMENT_RE.fullmatch(clauses[0]) is not None
+
+
+def is_additive_migration(script: str) -> bool:
+    """Whether every statement only creates a table, index or column that is not there yet, or sets a value for
+    its own transaction, so running the file after a run that committed changes nothing, and after a run that
+    rolled back applies all of it."""
+    statements: Final = _statements(script)
+    return statements is not None and all(_is_additive(statement) for statement in statements)
+
+
 def roll_back_replayable_failed_migration(coordinator: MigrationCoordinator, schema: str, migration: Path) -> bool:
     """Roll back the failed ledger row of a migration this build can safely replay, so
     `migrate deploy` applies the current file on its next pass. Either the file is now
@@ -250,17 +306,14 @@ def roll_back_killed_migration(
     unchanged: Final = "Its migration history row was left unchanged."
     try:
         with psycopg.connect(database_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as connection:
-            deadline: Final = time.monotonic() + KILLED_SESSION_WAIT_SECONDS
-            while _terminate_sessions(connection, application_name):
-                if time.monotonic() >= deadline:
-                    logger.warning(
-                        "The database session of the prisma migrate deploy that was stopped at its time limit "
-                        "is still running after %ss. %s",
-                        KILLED_SESSION_WAIT_SECONDS,
-                        unchanged,
-                    )
-                    return ()
-                time.sleep(0.2)
+            if not _sessions_ended(connection, application_name):
+                logger.warning(
+                    "The database session of the prisma migrate deploy that was stopped at its time limit "
+                    "is still running after %ss. %s",
+                    KILLED_SESSION_WAIT_SECONDS,
+                    unchanged,
+                )
+                return ()
             rolled_back: Final = connection.execute(
                 sql.SQL(
                     "UPDATE {} SET rolled_back_at = current_timestamp "
@@ -289,10 +342,79 @@ def roll_back_killed_migration(
     return names
 
 
+def roll_back_interrupted_additive_migration(
+    coordinator: MigrationCoordinator, database_url: str, schema: str, migration: Path
+) -> bool:
+    """Roll back the history row of an additive migration whose `prisma migrate deploy` died before it recorded
+    any outcome, so the next pass applies the file again.
+
+    A proxy killed while migrating (a probe, a rollout, the OOM killer) leaves a row with no finish, no logs and
+    no applied step, and whether its SQL committed is unknown. Running an additive file again is right either
+    way. The killed command's database session can outlive it and commit later, so every migration session is
+    ended first: the caller holds Prisma's migration lock, so no live deploy owns one. The caller commits this
+    checkpoint before the next Prisma command.
+    """
+    import psycopg
+    from psycopg import sql
+
+    script: Final = migration.read_bytes()
+    if not is_additive_migration(script.decode("utf-8")):
+        return False
+    coordinator.acquire_prisma_lock()
+    records: Final = _migration_records(coordinator.connection, schema, migration)
+    unfinished: Final = tuple(record for record in records if not record.finished)
+    if (
+        len(unfinished) != 1
+        or unfinished[0].applied_steps_count != 0
+        or unfinished[0].logs
+        or unfinished[0].checksum != hashlib.sha256(script).hexdigest()
+    ):
+        return False
+    try:
+        with psycopg.connect(database_url, connect_timeout=10, autocommit=True, client_encoding="utf8") as connection:
+            ended: Final = _sessions_ended(connection, f"{MIGRATION_SESSION_PREFIX}%")
+    except psycopg.Error as exc:
+        logger.warning(
+            "Could not end the database sessions a killed prisma migrate deploy may have left behind (%s).",
+            _redact_credentials(str(exc)).strip(),
+        )
+        return False
+    if not ended:
+        return False
+    result: Final = coordinator.connection.execute(
+        sql.SQL(
+            "UPDATE {} SET rolled_back_at = current_timestamp WHERE id = %s AND finished_at IS NULL "
+            "AND rolled_back_at IS NULL AND applied_steps_count = 0 AND coalesce(logs, '') = ''"
+        ).format(sql.Identifier(schema, "_prisma_migrations")),
+        (unfinished[0].id,),
+    )
+    if result.rowcount != 1:
+        raise RuntimeError("Could not roll back the interrupted migration history row; retry startup.")
+    logger.warning(
+        "Migration %s stopped before Prisma recorded whether it succeeded, as when its process is killed. It only "
+        "adds tables, indexes and columns that do not exist yet, so its history row was marked rolled back and it "
+        "is applied again.",
+        migration.parent.name,
+    )
+    return True
+
+
+def _sessions_ended(connection: "psycopg.Connection[tuple[object, ...]]", application_name: str) -> bool:
+    """End every other session whose name matches the `application_name` LIKE pattern, and say whether all of
+    them were gone within KILLED_SESSION_WAIT_SECONDS."""
+    deadline: Final = time.monotonic() + KILLED_SESSION_WAIT_SECONDS
+    while _terminate_sessions(connection, application_name):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
 def _terminate_sessions(connection: "psycopg.Connection[tuple[object, ...]]", application_name: str) -> bool:
-    """Signal every other session named `application_name` to end, and say whether any was still there."""
+    """Signal every other session whose name matches the `application_name` LIKE pattern to end, and say whether
+    any was still there."""
     return connection.execute(
         "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
-        "WHERE datname = current_database() AND application_name = %s AND pid <> pg_backend_pid()",
+        "WHERE datname = current_database() AND application_name LIKE %s AND pid <> pg_backend_pid()",
         (application_name,),
     ).fetchone() != (0,)

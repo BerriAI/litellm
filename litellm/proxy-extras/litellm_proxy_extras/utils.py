@@ -1042,6 +1042,7 @@ class ProxyExtrasDBManager:
         from litellm_proxy_extras.migration_recovery import (
             baseline_current_schema,
             recover_completed_migration,
+            roll_back_interrupted_additive_migration,
             roll_back_killed_migration,
             roll_back_replayable_failed_migration,
         )
@@ -1059,9 +1060,11 @@ class ProxyExtrasDBManager:
             if not migration.is_file():
                 return False
             with migration_lock(lock_url) as coordinator:
-                return recover_completed_migration(
-                    coordinator, schema, migration
-                ) or roll_back_replayable_failed_migration(coordinator, schema, migration)
+                return (
+                    recover_completed_migration(coordinator, schema, migration)
+                    or roll_back_replayable_failed_migration(coordinator, schema, migration)
+                    or roll_back_interrupted_additive_migration(coordinator, lock_url, schema, migration)
+                )
 
         def baseline_existing(migrations_dir: str) -> None:
             with migration_lock(lock_url) as coordinator:
@@ -1203,9 +1206,9 @@ class ProxyExtrasDBManager:
         deploy_lock: Callable[[], AbstractContextManager[None]],
         roll_back_killed: Callable[[str, float], None],
     ) -> "subprocess.CompletedProcess[str]":
-        from litellm_proxy_extras.migration_lock import tagged_environment
+        from litellm_proxy_extras.migration_lock import MIGRATION_SESSION_PREFIX, tagged_environment
 
-        session_name: Final = f"litellm-migrate-{secrets.token_hex(8)}"
+        session_name: Final = f"{MIGRATION_SESSION_PREFIX}{secrets.token_hex(8)}"
         started: Final = time.monotonic()
         with deploy_lock():
             try:
@@ -1498,7 +1501,10 @@ class ProxyExtrasDBManager:
         False fails the database setup, since without the triggers a recreated
         owner with the same ID can read the deleted owner's notes."""
         migration: Final = (
-            Path(ProxyExtrasDBManager._get_prisma_dir()) / "migrations" / MEMORY_OWNER_DELETION_MIGRATION / "migration.sql"
+            Path(ProxyExtrasDBManager._get_prisma_dir())
+            / "migrations"
+            / MEMORY_OWNER_DELETION_MIGRATION
+            / "migration.sql"
         )
         if not migration.is_file():
             logger.error(

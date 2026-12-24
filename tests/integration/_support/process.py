@@ -415,6 +415,13 @@ def stop_process_group(process: subprocess.Popen[bytes] | subprocess.Popen[str],
         process.wait(timeout=grace_seconds)
 
 
+def kill_process_group(process: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    members: Final = group_members(process.pid)
+    signal_group(process.pid, signal.SIGKILL)
+    process.wait(timeout=STRICT_HEALTHCHECK_SECONDS)
+    psutil.wait_procs(members, timeout=STRICT_HEALTHCHECK_SECONDS)
+
+
 def kill_stray_process(pid: int) -> None:
     with suppress(psutil.NoSuchProcess):
         stray: Final = psutil.Process(pid)

@@ -5,7 +5,7 @@ from typing import Final, NoReturn
 
 import psycopg
 import pytest
-from litellm_proxy_extras.migration_recovery import is_inert_migration
+from litellm_proxy_extras.migration_recovery import is_additive_migration, is_inert_migration
 from litellm_proxy_extras.request_log_indexes import (
     REQUEST_LOG_INDEXES,
     RequestLogIndex,
@@ -90,6 +90,61 @@ class TestIsInertMigration:
     )
     def test_any_statement_is_not_inert(self, script: str):
         assert is_inert_migration(script) is False
+
+
+class TestIsAdditiveMigration:
+    @pytest.mark.parametrize(
+        "name",
+        ("20261218120000_roles", "20261209000000_add_chat_ui_conversations", "20261208193000_add_virtual_key_allowed_ips"),
+    )
+    def test_shipped_migrations_that_only_add_missing_objects_are_additive(self, name: str):
+        assert is_additive_migration((PACKAGE / "migrations" / name / "migration.sql").read_text()) is True
+
+    @pytest.mark.parametrize(
+        "name",
+        ("20261221010000_memory_owner_deletion", "20261203000000_drop_ai_tool_spend", "20261209000000_fleet_key_alias_index"),
+    )
+    def test_shipped_migrations_that_drop_run_code_or_build_concurrently_are_not_additive(self, name: str):
+        assert is_additive_migration((PACKAGE / "migrations" / name / "migration.sql").read_text()) is False
+
+    @pytest.mark.parametrize(
+        "script",
+        (
+            "SET LOCAL lock_timeout = '10s';\n-- why\nCREATE UNIQUE INDEX IF NOT EXISTS \"ix\" ON \"t\"(\"a\");",
+            "CREATE TABLE IF NOT EXISTS \"t\" (\"a\" TEXT DEFAULT 'x;y', \"b\" INT REFERENCES \"u\"(\"id\"));",
+            'ALTER TABLE "t" ADD COLUMN IF NOT EXISTS "a" TEXT, ADD COLUMN IF NOT EXISTS "b" NUMERIC(10,2);',
+            "/* only comments */ -- and SELECT 1\nSELECT 1;",
+        ),
+        ids=("index-after-set-local", "semicolon-in-string", "several-added-columns", "inert"),
+    )
+    def test_statements_that_only_create_what_is_missing_are_additive(self, script: str):
+        assert is_additive_migration(script) is True
+
+    @pytest.mark.parametrize(
+        "script",
+        (
+            "CREATE TABLE IF NOT EXISTS \"t\" (\"a\" TEXT DEFAULT '--'); DELETE FROM \"u\";",
+            "CREATE TABLE IF NOT EXISTS \"t\" (\"a\" TEXT DEFAULT E'\\''); DROP TABLE \"u\"; -- '",
+            'ALTER TABLE "t" ADD COLUMN IF NOT EXISTS "a" TEXT, DROP COLUMN "b";',
+            'ALTER TABLE "t" ADD COLUMN "a" TEXT;',
+            'CREATE TABLE "t" ("a" INT);',
+            'CREATE INDEX CONCURRENTLY IF NOT EXISTS "ix" ON "t" ("a");',
+            'DO $$ BEGIN CREATE TABLE IF NOT EXISTS "t" ("a" INT); END $$;',
+            'CREATE TABLE IF NOT EXISTS "t" ("a" INT); INSERT INTO "t" VALUES (1);',
+        ),
+        ids=(
+            "delete-after-dashes-in-a-string",
+            "drop-after-an-escaped-quote",
+            "drop-beside-an-added-column",
+            "column-without-if-not-exists",
+            "table-without-if-not-exists",
+            "concurrent-index",
+            "dollar-quoted-body",
+            "insert-after-a-table",
+        ),
+    )
+    def test_any_statement_that_can_change_existing_state_is_not_additive(self, script: str):
+        assert is_additive_migration(script) is False
 
 
 class TestPartitionIndexName:
