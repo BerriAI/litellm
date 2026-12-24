@@ -23,7 +23,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     convert_to_streaming_response_async,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ModelResponseStream
+from litellm.types.utils import ChatCompletionTokenLogprob, ModelResponseStream
 
 
 def _async_payload(content="Hello world! How are you?"):
@@ -389,6 +389,26 @@ async def test_a_replayed_streams_logprobs_never_spell_text_the_stream_has_not_s
     assert all(text.startswith(spelled) for text, spelled in zip(sent_text, sent_tokens))
     assert sent_tokens[-1] == "".join(tokens)
     assert len([chunk for chunk in chunks if _tokens_sent_with(chunk.choices[0])]) > 1
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_copies_each_tokens_logprobs_once_not_once_per_chunk(replay, monkeypatch):
+    tokens: Final = tuple(f" word{index}" for index in range(40))
+    cached: Final = _payload_with_logprobs("".join(tokens), {"content": _token_logprobs(tokens)})
+    copied: Final[list[str]] = []
+    copy_entry: Final = ChatCompletionTokenLogprob.__deepcopy__
+
+    def counting_copy(entry: ChatCompletionTokenLogprob, memo: dict[int, object] | None = None) -> object:
+        copied.append(entry.token)
+        return copy_entry(entry, memo)
+
+    monkeypatch.setattr(ChatCompletionTokenLogprob, "__deepcopy__", counting_copy)
+
+    chunks: Final = await _collect_async(cached) if replay == "async" else list(convert_to_streaming_response(cached))
+
+    assert len(chunks) > len(tokens) / 2
+    assert len(copied) <= len(tokens), f"{len(copied)} copies of {len(tokens)} tokens over {len(chunks)} chunks"
 
 
 @pytest.mark.parametrize(
