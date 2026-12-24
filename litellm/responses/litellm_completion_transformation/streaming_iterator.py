@@ -1,5 +1,6 @@
 import time
 import uuid
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from itertools import filterfalse
 from types import MappingProxyType
@@ -288,11 +289,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._accumulated_reasoning_content_parts: list[str] = []
         self._open_message_text_parts: list[str] = []  # mutable-ok: text streamed into the open message item
         self._closed_message_text_length: int = 0
-        self._closed_message_text_lengths: tuple[int, ...] = ()
+        self._closed_message_text_lengths: list[int] = []  # mutable-ok: grows once per closed message item
         self._reasoning_first_chunk: int = 0
-        self._closed_message_ids: tuple[str, ...] = ()
-        self._closed_reasoning_ids: tuple[str, ...] = ()
-        self._closed_item_output_indexes: Mapping[str, int] = MappingProxyType({})
+        self._closed_message_ids: list[str] = []  # mutable-ok: grows once per closed message item
+        self._closed_reasoning_ids: list[str] = []  # mutable-ok: grows once per closed reasoning item
+        self._closed_item_output_indexes: dict[str, int] = {}  # mutable-ok: grows once per closed item
         self._accumulated_provider_specific_fields: dict[str, object] = {}
         request_tools: Final = self.responses_api_request.get("tools")
         self._custom_tool_names: set[str] = extract_custom_tool_names(request_tools)
@@ -1230,13 +1231,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             and self._reasoning_output_index is not None
             else {}
         )
-        self._closed_item_output_indexes = MappingProxyType(
-            {**self._closed_item_output_indexes, **closed_reasoning, item_id: output_index}
-        )
-        self._closed_message_ids = (*self._closed_message_ids, item_id)
-        self._closed_reasoning_ids = (*self._closed_reasoning_ids, *closed_reasoning)
+        self._closed_item_output_indexes.update({**closed_reasoning, item_id: output_index})
+        self._closed_message_ids.append(item_id)
+        self._closed_reasoning_ids.extend(closed_reasoning)
         self._closed_message_text_length += len(text)
-        self._closed_message_text_lengths = (*self._closed_message_text_lengths, self._closed_message_text_length)
+        self._closed_message_text_lengths.append(self._closed_message_text_length)
         self._open_message_text_parts = []
         self._cached_item_id = None
         self._message_output_index = None
@@ -1262,12 +1261,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         if not isinstance(choice, Choices) or not any("text_offset" in block for block in blocks):
             return response
+        cuts: Final = (0, *self._closed_message_text_lengths)
         streamed: Final = tuple(
-            max(
-                (cut for cut in self._closed_message_text_lengths if cut <= _int_or_zero(block.get("text_offset"))),
-                default=0,
-            )
-            for block in blocks
+            cuts[max(bisect_right(cuts, _int_or_zero(block.get("text_offset"))) - 1, 0)] for block in blocks
         )
         message: Final = choice.message.model_copy(
             update={
@@ -1368,9 +1364,18 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         thinking_blocks: Final = (ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ()) if chunks else ()
         return encode_thinking_blocks(
-            [{key: value for key, value in block.items() if key != "text_offset"} for block in thinking_blocks],
+            [
+                {
+                    **{key: value for key, value in block.items() if key != "text_offset"},
+                    **({"text_offset": 0} if self._follows_a_closed_message(block) else {}),
+                }
+                for block in thinking_blocks
+            ],
             self._late_hosted_tool_results(),
         )
+
+    def _follows_a_closed_message(self, block: Mapping[str, object]) -> bool:
+        return any(0 < cut <= _int_or_zero(block.get("text_offset")) for cut in self._closed_message_text_lengths)
 
     def _late_hosted_tool_results(self) -> tuple[Mapping[str, object], ...]:
         return hosted_tool_results_of(self._accumulated_provider_specific_fields, self._late_web_search_call_ids)

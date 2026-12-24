@@ -23,6 +23,7 @@ import subprocess
 import time
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Final
 
 import pytest
@@ -43,15 +44,7 @@ def _docker(*args: str, check: bool = True) -> "subprocess.CompletedProcess[str]
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
 
 
-@pytest.fixture()
-def ui_container() -> Iterator[tuple[str, str]]:
-    """The UI container as an arbitrary uid in GID 0 on a network with no egress.
-
-    ``--read-only`` with a tmpfs on ``/tmp`` mirrors the strictest supported
-    deployment: ``readOnlyRootFilesystem: true`` with an emptyDir on ``/tmp``.
-    A config that writes anywhere else fails here exactly like it does on
-    OpenShift.
-    """
+def _run_ui_container(*run_args: str) -> Iterator[tuple[str, str]]:
     run_id = f"uiserve-{uuid.uuid4().hex[:8]}"
     network = f"{run_id}-net"
     container = f"{run_id}-ui"
@@ -64,6 +57,7 @@ def ui_container() -> Iterator[tuple[str, str]]:
             "run", "-d", "--name", container, "--network", network,
             "--user", ARBITRARY_UID,
             "--read-only", "--tmpfs", "/tmp",
+            *run_args,
             IMAGE, "ui",
         )
         yield network, container
@@ -71,6 +65,39 @@ def ui_container() -> Iterator[tuple[str, str]]:
         _docker("logs", container, check=False)
         _docker("rm", "-f", container, check=False)
         _docker("network", "rm", network, check=False)
+
+
+@pytest.fixture()
+def ui_container() -> Iterator[tuple[str, str]]:
+    """The UI container as an arbitrary uid in GID 0 on a network with no egress.
+
+    ``--read-only`` with a tmpfs on ``/tmp`` mirrors the strictest supported
+    deployment: ``readOnlyRootFilesystem: true`` with an emptyDir on ``/tmp``.
+    A config that writes anywhere else fails here exactly like it does on
+    OpenShift.
+    """
+    yield from _run_ui_container()
+
+
+@pytest.fixture(params=["\nhttp {\n", "    server_name _;\n"], ids=["http-block", "server-block"])
+def ui_container_with_operator_server_tokens(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> Iterator[tuple[str, str]]:
+    """The UI container with the shipped config patched the way a derived image patches it.
+
+    Operators hid the nginx version before the image did by adding their own
+    ``server_tokens off;`` to the ``http`` or ``server`` block of the shipped config.
+    """
+    assert IMAGE is not None
+    anchor: Final[str] = request.param
+    shipped: Final = _docker(
+        "run", "--rm", "--entrypoint", "cat", IMAGE, "/etc/nginx/nginx.conf"
+    ).stdout
+    assert anchor in shipped, f"the shipped nginx.conf has no {anchor!r} to patch after:\n{shipped[:500]}"
+    patched: Final = tmp_path / "nginx.conf"
+    patched.write_text(shipped.replace(anchor, f"{anchor}  server_tokens off;\n", 1))
+    patched.chmod(0o644)
+    yield from _run_ui_container("--volume", f"{patched}:/etc/nginx/nginx.conf:ro")
 
 
 def _container_logs(container: str) -> str:
@@ -154,10 +181,7 @@ def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> 
         assert missing.stdout.strip() == "404", f"GET {path} must not fall back to HTML, got {missing.stdout!r}"
 
 
-def test_ui_responses_do_not_disclose_nginx_version(ui_container: tuple[str, str]) -> None:
-    network, container = ui_container
-    _wait_for_healthz(network, container)
-
+def _assert_nginx_version_hidden(network: str, container: str) -> None:
     version_output: Final = _docker("exec", container, "nginx", "-v")
     nginx_version: Final = (version_output.stdout + version_output.stderr).strip().rsplit("/", 1)[-1]
     assert nginx_version[:1].isdigit(), f"could not read the nginx version from {version_output!r}"
@@ -170,3 +194,17 @@ def test_ui_responses_do_not_disclose_nginx_version(ui_container: tuple[str, str
         ).stdout
         assert "server: nginx" in response.lower(), f"GET {path} was not answered by nginx.\n{response[:500]}"
         assert nginx_version not in response, f"GET {path} discloses nginx {nginx_version}.\n{response[:500]}"
+
+
+def test_ui_responses_do_not_disclose_nginx_version(ui_container: tuple[str, str]) -> None:
+    network, container = ui_container
+    _wait_for_healthz(network, container)
+    _assert_nginx_version_hidden(network, container)
+
+
+def test_ui_boots_when_the_operator_already_set_server_tokens(
+    ui_container_with_operator_server_tokens: tuple[str, str],
+) -> None:
+    network, container = ui_container_with_operator_server_tokens
+    _wait_for_healthz(network, container)
+    _assert_nginx_version_hidden(network, container)

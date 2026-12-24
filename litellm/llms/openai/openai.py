@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
+from litellm.llms.openai.embedding_response import embedding_response_dict
 from litellm.types.utils import (
     EmbeddingResponse,
     ImageResponse,
@@ -1663,7 +1664,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             )
             headers: Final = dict(raw_response.headers)
             logging_obj.model_call_details["response_headers"] = headers
-            stringified_response: Final = raw_response.parse().model_dump()
+            stringified_response: Final = embedding_response_dict(raw_response.content)
             ## LOGGING
             logging_obj.post_call(
                 input=input,
@@ -1770,7 +1771,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 logging_obj=logging_obj,
             )
             headers: Final = dict(raw_response.headers)
-            sync_embedding_response: Final = raw_response.parse()
+            sync_embedding_response: Final = embedding_response_dict(raw_response.content)
 
             ## LOGGING
             logging_obj.model_call_details["response_headers"] = headers
@@ -1781,7 +1782,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 original_response=sync_embedding_response,
             )
             response: Final[EmbeddingResponse] = convert_to_model_response_object(
-                response_object=sync_embedding_response.model_dump(),
+                response_object=sync_embedding_response,
                 model_response_object=model_response,
                 _response_headers=headers,
                 response_type="embedding",

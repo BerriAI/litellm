@@ -10,16 +10,22 @@ Covers the three defects from the ticket:
   handling live only on the native path).
 """
 
+import base64
 import cProfile
+import hashlib
 import json
 import re
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from types import ModuleType
 from typing import Final
 
 import pytest
+from detect_secrets.core.plugins import util as detect_secrets_plugin_util
+from detect_secrets.core.plugins.util import get_mapping_from_secret_type_to_class
 from litellm_enterprise.enterprise_callbacks import secret_detection
 from litellm_enterprise.enterprise_callbacks.secret_detection import (
     _default_detect_secrets_config,
@@ -754,6 +760,895 @@ def test_credential_keyword_detector_honours_keyword_exclude():
     content = "fixture_password=aB3dE6gH9jK2mN5p\npassword=Kp7Nq2Wz9Bt4Xr6Vm1Ls"
 
     assert guardrail.redact_text(content) == "fixture_password=aB3dE6gH9jK2mN5p\npassword=[REDACTED]"
+
+
+OPAQUE_ID: Final = base64.b64encode(hashlib.sha256(b"opaque-id").digest() * 2).decode().rstrip("=")
+PASSWORDS: Final = tuple(
+    "".join(parts) for parts in (("aB3dE6gH", "9jK2mN5p"), ("Zq8wX2vB", "7nM4kL1r"), ("Tq3yU8iO", "5pA2sD7f"))
+)
+
+
+@pytest.mark.parametrize(
+    "detect_secrets_config,opaque_id_kept",
+    [
+        (None, False),
+        ({"plugins_removed": [{"name": "Base64HighEntropyString"}]}, True),
+        ({"plugin_removed": [{"name": "Base64HighEntropyString"}]}, False),
+        ({"plugins_used": [{"name": "AWSKeyDetector"}]}, True),
+        (
+            {
+                "plugins_used": [{"name": "AWSKeyDetector"}, {"name": "Base64HighEntropyString", "limit": 4.5}],
+                "plugins_removed": [{"name": "Base64HighEntropyString"}],
+            },
+            True,
+        ),
+    ],
+    ids=["defaults", "plugins-removed", "unrecognized-key-keeps-defaults", "plugins-used-replaces", "both"],
+)
+def test_plugins_removed_drops_detectors_from_the_plugin_list(
+    detect_secrets_config: Mapping[str, object] | None, opaque_id_kept: bool
+) -> None:
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config=detect_secrets_config,
+    )
+
+    redacted: Final = guardrail.redact_text(f'AWS_ACCESS_KEY_ID={AWS_KEY}\n{{"ref": "{OPAQUE_ID}"}}')
+
+    assert AWS_KEY not in redacted
+    assert (OPAQUE_ID in redacted) is opaque_id_kept
+
+
+def test_plugins_removed_warns_on_a_name_that_matches_no_detector(monkeypatch: pytest.MonkeyPatch) -> None:
+    warnings: Final[list[str]] = []
+
+    def warning(message: str, *args: object) -> None:
+        warnings.append(message % args)
+
+    monkeypatch.setattr(secret_detection.verbose_proxy_logger, "warning", warning)
+
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "Base64HighEntropyStrings"}]},
+    )
+
+    assert warnings == [
+        "hide-secrets detect_secrets_config.plugins_removed names no detector in plugins_used: "
+        "['Base64HighEntropyStrings']"
+    ]
+    assert OPAQUE_ID not in guardrail.redact_text(f'{{"ref": "{OPAQUE_ID}"}}')
+
+
+@pytest.mark.parametrize("plugins_removed", [["AWSKeyDetector"], "AWSKeyDetector", None])
+def test_malformed_plugins_removed_is_ignored_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, plugins_removed: Sequence[str] | str | None
+) -> None:
+    warnings: Final[list[str]] = []
+
+    def warning(message: str, *args: object) -> None:
+        warnings.append(message % args)
+
+    monkeypatch.setattr(secret_detection.verbose_proxy_logger, "warning", warning)
+
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="hide-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "AWSKeyDetector"}], "plugins_removed": plugins_removed},
+    )
+
+    assert warnings == [
+        "hide-secrets detect_secrets_config.plugins_removed is not a list of {name: <detector>} entries, so it is ignored"
+    ]
+    assert guardrail.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+
+@pytest.mark.parametrize(
+    "first_config",
+    [
+        {"plugins_removed": [{"name": "CredentialKeywordDetector"}]},
+        {"plugins_used": [{"name": "AWSKeyDetector"}]},
+    ],
+    ids=["plugins-removed", "plugins-used"],
+)
+def test_default_guardrail_scans_after_a_guardrail_without_a_file_plugin(first_config: Mapping[str, object]) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    first: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="trimmed",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config=first_config,
+    )
+
+    assert first.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    assert _guardrail().redact_text(f"password={PASSWORDS[0]}") == "password=[REDACTED]"
+    assert first.redact_text(f"password={PASSWORDS[0]}") == f"password={PASSWORDS[0]}"
+
+
+@pytest.mark.parametrize(
+    "removed",
+    [plugin["name"] for plugin in _default_detect_secrets_config["plugins_used"] if "path" in plugin],
+)
+def test_removing_any_bundled_file_plugin_keeps_every_guardrail_scanning(removed: str) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    trimmed: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="trimmed",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": removed}]},
+    )
+
+    assert trimmed.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    assert _guardrail().redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+
+def test_guardrails_removing_different_file_plugins_share_one_plugin_lookup() -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    without_credential_keyword: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="no-credential-keyword",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "CredentialKeywordDetector"}]},
+    )
+    without_adafruit: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="no-adafruit",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_removed": [{"name": "AdafruitKeyDetector"}]},
+    )
+    lookup: Final = get_mapping_from_secret_type_to_class()
+
+    for password in PASSWORDS:
+        assert without_credential_keyword.redact_text(f"password={password}") == f"password={password}"
+        assert without_adafruit.redact_text(f"password={password}") == "password=[REDACTED]"
+
+    assert get_mapping_from_secret_type_to_class() is lookup
+
+
+@pytest.mark.parametrize(
+    "base_import,text,redacted",
+    [
+        (
+            "from detect_secrets.plugins.aws import AWSKeyDetector as Base",
+            f"AWS_ACCESS_KEY_ID={AWS_KEY}",
+            "AWS_ACCESS_KEY_ID=[REDACTED]",
+        ),
+        (
+            "from litellm_enterprise.enterprise_callbacks.secrets_plugins.credential_keyword"
+            " import CredentialKeywordDetector as Base",
+            f"password={PASSWORDS[0]}",
+            "password=[REDACTED]",
+        ),
+    ],
+    ids=["builtin-detection-type", "bundled-file-detection-type"],
+)
+def test_guardrails_whose_plugins_share_a_detection_type_keep_scanning(
+    tmp_path: Path, base_import: str, text: str, redacted: str
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "custom_plugin.py"
+    plugin_file.write_text(f"{base_import}\n\n\nclass CustomDetector(Base):\n    pass\n")
+    trimmed: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="trimmed",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "AWSKeyDetector"}]},
+    )
+    custom: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="custom",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "CustomDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    assert trimmed.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    for _ in range(2):
+        assert custom.redact_text(text) == redacted
+        assert _guardrail().redact_text(text) == redacted
+
+
+def test_alternating_guardrails_whose_plugins_share_a_detection_type_reload_no_plugin_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "custom_plugin.py"
+    plugin_file.write_text(
+        "from detect_secrets.plugins.aws import AWSKeyDetector as Base\n\n\nclass CustomDetector(Base):\n    pass\n"
+    )
+    custom: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="custom",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "CustomDetector", "path": f"file://{plugin_file}"}]},
+    )
+    default: Final = _guardrail()
+    text: Final = f"AWS_ACCESS_KEY_ID={AWS_KEY}"
+    for guardrail in (default, custom, default):
+        assert guardrail.redact_text(text) == "AWS_ACCESS_KEY_ID=[REDACTED]"
+    imported: Final[list[str]] = []
+    import_file_as_module: Final = detect_secrets_plugin_util.import_file_as_module
+
+    def counting_import(filename: str, name: str | None = None) -> ModuleType:
+        imported.append(filename)
+        return import_file_as_module(filename, name)
+
+    monkeypatch.setattr(detect_secrets_plugin_util, "import_file_as_module", counting_import)
+
+    for guardrail in (custom, default, custom, default):
+        assert guardrail.redact_text(text) == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+    assert imported == []
+
+
+def test_guardrails_listing_the_same_plugin_files_in_another_order_get_their_own_plugin_classes(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    custom_aws: Final = tmp_path / "custom_aws.py"
+    custom_aws.write_text(
+        "from detect_secrets.plugins.aws import AWSKeyDetector\n\n\nclass CustomAWSDetector(AWSKeyDetector):\n    pass\n"
+    )
+    reexports_aws: Final = tmp_path / "reexports_aws.py"
+    reexports_aws.write_text(
+        "from detect_secrets.plugins import slack\n"
+        "from detect_secrets.plugins.aws import AWSKeyDetector\n\n\n"
+        "class CustomSlackDetector(slack.SlackDetector):\n    pass\n"
+    )
+    plugins: Final = {
+        "CustomAWSDetector": {"name": "CustomAWSDetector", "path": f"file://{custom_aws}"},
+        "CustomSlackDetector": {"name": "CustomSlackDetector", "path": f"file://{reexports_aws}"},
+    }
+    aws_shadowed_by_reexport: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="aws-shadowed",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [plugins["CustomAWSDetector"], plugins["CustomSlackDetector"]]},
+    )
+    aws_last: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="aws-last",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [plugins["CustomSlackDetector"], plugins["CustomAWSDetector"]]},
+    )
+
+    with pytest.raises(TypeError):
+        aws_shadowed_by_reexport.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}")
+    assert aws_last.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}") == "AWS_ACCESS_KEY_ID=[REDACTED]"
+
+
+SLACK_TOKEN: Final = "-".join(("xoxp", "1234", "5678", "abcdef"))
+
+
+def _custom_plugin_guardrail(
+    name: str, plugin_file: Path, base: str, secret_type: str | None = None
+) -> _ENTERPRISE_SecretDetection:
+    body: Final = f'    secret_type = "{secret_type}"' if secret_type else "    pass"
+    plugin_file.write_text(f"from detect_secrets.plugins import aws, slack\n\n\nclass {name}({base}):\n{body}\n")
+    return _ENTERPRISE_SecretDetection(
+        guardrail_name=plugin_file.stem,
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": name, "path": f"file://{plugin_file}"}]},
+    )
+
+
+@pytest.mark.parametrize("plugins_removed", [None, [{"name": "AWSKeyDetector"}]])
+def test_guardrail_naming_a_bundled_file_detector_without_its_path_scans_with_it_in_any_order(
+    plugins_removed: Sequence[Mapping[str, str]] | None,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    token: Final = "_".join(("ghp", "a1" * 18))
+    config: Final = {"plugins_used": [{"name": "AWSKeyDetector"}, {"name": "GitHubTokenCustomDetector"}]}
+    named: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="named",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={**config, "plugins_removed": plugins_removed} if plugins_removed else config,
+    )
+    text: Final = f"token {token} here"
+
+    assert token not in named.redact_text(text)
+    assert token not in _guardrail().redact_text(text)
+    assert token not in named.redact_text(text)
+
+
+def _own_plugin_file(tmp_path: Path, name: str, secret_type: str) -> str:
+    plugin_file: Final = tmp_path / "own_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class OwnDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own'\n"
+        "    denylist = [re.compile(r'own_[0-9]{8}')]\n\n\n"
+        f"class {name}(RegexBasedDetector):\n"
+        f"    secret_type = '{secret_type}'\n"
+        "    denylist = [re.compile(r'oaix_[0-9]{8}')]\n"
+    )
+    return f"file://{plugin_file}"
+
+
+@pytest.mark.parametrize("layout", ["own_file_last", "own_file_first", "same_name_with_own_file"])
+@pytest.mark.parametrize(
+    ("bundled_name", "secret_type"),
+    [("GitHubTokenCustomDetector", "Own GitHub"), ("CredentialKeywordDetector", "Credential Keyword")],
+)
+def test_guardrail_naming_a_bundled_detector_its_own_plugin_file_also_defines_scans_with_its_own(
+    tmp_path: Path, layout: str, bundled_name: str, secret_type: str
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    path: Final = _own_plugin_file(tmp_path, bundled_name, secret_type)
+    own_entry: Final = {"name": bundled_name if layout == "same_name_with_own_file" else "OwnDetector", "path": path}
+    plugins_used: Final = (
+        [own_entry, {"name": bundled_name}] if layout == "own_file_first" else [{"name": bundled_name}, own_entry]
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="own",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": plugins_used},
+    )
+
+    assert guardrail.redact_text("key oaix_12345678 here") == "key [REDACTED] here"
+
+
+def test_guardrail_whose_last_entry_for_a_bundled_name_has_no_path_scans_with_the_bundled_detector(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    token: Final = "_".join(("ghp", "a1" * 18))
+    path: Final = _own_plugin_file(tmp_path, "GitHubTokenCustomDetector", "Own GitHub")
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="last-entry",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": path}, {"name": "GitHubTokenCustomDetector"}]
+        },
+    )
+
+    assert token not in guardrail.redact_text(f"token {token} here")
+
+
+def test_guardrail_removing_its_own_plugin_file_scans_with_the_bundled_detectors_it_names(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    token: Final = "_".join(("ghp", "a1" * 18))
+    path: Final = _own_plugin_file(tmp_path, "GitHubTokenCustomDetector", "Own GitHub")
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="removed-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "OwnDetector", "path": path}, {"name": "GitHubTokenCustomDetector"}],
+            "plugins_removed": [{"name": "OwnDetector"}],
+        },
+    )
+
+    assert token not in guardrail.redact_text(f"token {token} here")
+
+
+def test_guardrail_giving_a_bundled_plugin_file_by_another_spelling_still_gets_bundled_paths() -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    token: Final = "_".join(("ghp", "a1" * 18))
+    openai_path: Final = secret_detection._BUNDLED_PLUGIN_PATHS["OpenAIApiKeyDetector"]
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="other-spelling",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [
+                {
+                    "name": "OpenAIApiKeyDetector",
+                    "path": openai_path.replace("/secrets_plugins/", "/secrets_plugins/./"),
+                },
+                {"name": "GitHubTokenCustomDetector"},
+            ]
+        },
+    )
+
+    assert token not in guardrail.redact_text(f"token {token} here")
+
+
+def test_guardrail_with_its_own_plugin_file_still_gets_bundled_paths_for_the_names_it_does_not_define(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    token: Final = "_".join(("ghp", "a1" * 18))
+    path: Final = _own_plugin_file(tmp_path, "OpenAIApiKeyDetector", "Own OpenAI")
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="own-file-and-bundled-name",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector"}, {"name": "OpenAIApiKeyDetector", "path": path}]
+        },
+    )
+
+    assert guardrail.redact_text(f"{token} oaix_12345678") == "[REDACTED] [REDACTED]"
+
+
+@pytest.mark.parametrize("path_kind", ["missing_file", "file_without_that_class"])
+def test_guardrail_whose_plugin_file_does_not_load_the_bundled_name_it_gives_scans_with_the_bundled_detector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_kind: str
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    warnings: Final[list[str]] = []
+
+    def warning(message: str, *args: object) -> None:
+        warnings.append(message % args)
+
+    monkeypatch.setattr(secret_detection.verbose_proxy_logger, "warning", warning)
+    token: Final = "_".join(("ghp", "a1" * 18))
+    path: Final = (
+        f"file://{tmp_path / 'gone.py'}"
+        if path_kind == "missing_file"
+        else _own_plugin_file(tmp_path, "OpenAIApiKeyDetector", "Own OpenAI")
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="bundled-name-own-path",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "GitHubTokenCustomDetector", "path": path}]},
+    )
+
+    assert warnings == [
+        f"hide-secrets plugin GitHubTokenCustomDetector: {path} does not load a class of that name, so the bundled detector is used"
+    ]
+    assert guardrail.redact_text(token) == "[REDACTED]"
+
+
+def test_guardrail_whose_mislabeled_plugin_file_defines_another_named_detector_keeps_loading_it(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    token: Final = "_".join(("ghp", "a1" * 18))
+    path: Final = _own_plugin_file(tmp_path, "OpenAIApiKeyDetector", "Own OpenAI")
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="mislabeled-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": path}, {"name": "OpenAIApiKeyDetector"}]
+        },
+    )
+
+    assert guardrail.redact_text(f"{token} oaix_12345678") == "[REDACTED] [REDACTED]"
+
+
+def test_guardrail_entry_giving_the_bundled_path_keeps_the_bundled_detector_its_own_file_also_defines(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="bundled-path-and-own-copy",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [
+                {
+                    "name": "OpenAIApiKeyDetector",
+                    "path": secret_detection._BUNDLED_PLUGIN_PATHS["OpenAIApiKeyDetector"],
+                },
+                {"name": "OwnDetector", "path": _own_plugin_file(tmp_path, "OpenAIApiKeyDetector", "Own OpenAI")},
+            ]
+        },
+    )
+
+    assert guardrail.redact_text(f"api_key: {OPENAI_KEY}") == "api_key: [REDACTED]"
+
+
+def test_guardrail_keeps_its_own_plugin_file_that_defines_the_named_class_inside_a_block(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "guarded_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n"
+        "if True:\n\n"
+        "    class GitHubTokenCustomDetector(RegexBasedDetector):\n"
+        "        secret_type = 'Own GitHub'\n"
+        "        denylist = [re.compile(r'oaix_[0-9]{8}')]\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="own-class-in-a-block",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
+        },
+    )
+
+    assert guardrail.redact_text("oaix_12345678") == "[REDACTED]"
+
+
+def test_guardrail_naming_a_class_its_plugin_file_imports_under_another_name_scans_with_the_bundled_detector(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "aliased_plugins.py"
+    plugin_file.write_text("from detect_secrets.plugins.aws import AWSKeyDetector as OpenAIApiKeyDetector\n")
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="aliased-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "OpenAIApiKeyDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    assert guardrail.redact_text(f"api_key: {OPENAI_KEY}") == "api_key: [REDACTED]"
+
+
+def test_guardrail_whose_plugin_file_defines_the_bundled_name_in_a_function_scans_with_the_bundled_detector(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "nested_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "def make_detector():\n"
+        "    class OpenAIApiKeyDetector(RegexBasedDetector):\n"
+        "        secret_type = 'Nested'\n"
+        "        denylist = [re.compile(r'nst_[0-9]{8}')]\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="nested-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "OpenAIApiKeyDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    assert guardrail.redact_text(f"api_key: {OPENAI_KEY}") == "api_key: [REDACTED]"
+
+
+def test_guardrail_whose_plugin_file_nests_expressions_past_the_recursion_limit_keeps_its_own_class(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "deep_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n"
+        f"TOTAL = {' + '.join(['1'] * 3000)}\n\n\n"
+        "class GitHubTokenCustomDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own GitHub'\n"
+        "    denylist = [re.compile(r'oaix_[0-9]{8}')]\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="deep-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
+        },
+    )
+
+    assert guardrail.redact_text("oaix_12345678") == "[REDACTED]"
+
+
+def test_guardrail_keeps_its_own_plugin_file_whose_detector_class_is_built_by_a_function(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "factory_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "def make_detector():\n"
+        "    class GitHubTokenCustomDetector(RegexBasedDetector):\n"
+        "        secret_type = 'Own GitHub'\n"
+        "        denylist = [re.compile(r'oaix_[0-9]{8}')]\n\n"
+        "    return GitHubTokenCustomDetector\n\n\n"
+        "GitHubTokenCustomDetector = make_detector()\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="factory-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
+        },
+    )
+
+    assert guardrail.redact_text("oaix_12345678") == "[REDACTED]"
+
+
+@pytest.mark.parametrize(
+    ("name", "raise_statement", "error"),
+    [
+        (
+            "GitHubTokenCustomDetector",
+            "raise RuntimeError('plugin settings are not set')\n",
+            "plugin settings are not set",
+        ),
+        ("AWSKeyDetector", "next(iter(()))\n", "StopIteration"),
+    ],
+    ids=["runtime_error", "stop_iteration_under_a_builtin_name"],
+)
+def test_guardrail_whose_plugin_file_for_a_bundled_name_raises_on_import_fails_its_scan(
+    tmp_path: Path, name: str, raise_statement: str, error: str
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "raising_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        f"class {name}(RegexBasedDetector):\n"
+        "    secret_type = 'Own'\n"
+        "    denylist = [re.compile(r'oaix_[0-9]{8}')]\n\n\n" + raise_statement
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="raising-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": name, "path": f"file://{plugin_file}"}]},
+    )
+
+    with pytest.raises(RuntimeError, match=error):
+        guardrail.redact_text("oaix_12345678")
+
+
+@pytest.mark.parametrize(
+    "exit_statement",
+    [
+        "import sys\n\nsys.exit('plugin settings are not set')\n",
+        "raise KeyboardInterrupt\n",
+        "class PluginAbort(BaseException):\n    pass\n\n\nraise PluginAbort('plugin settings are not set')\n",
+    ],
+    ids=["sys_exit", "keyboard_interrupt", "base_exception"],
+)
+def test_guardrail_whose_plugin_file_exits_on_import_builds_and_fails_its_scan(
+    tmp_path: Path, exit_statement: str
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "exiting_plugins.py"
+    plugin_file.write_text(exit_statement)
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="exiting-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{plugin_file}"}]
+        },
+    )
+
+    with pytest.raises(ImportError, match="exited on import"):
+        guardrail.redact_text("nothing sensitive here")
+
+
+def test_guardrail_whose_plugin_file_lists_a_class_it_cannot_load_builds_and_fails_its_scan(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "lazy_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class OwnDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own'\n"
+        "    denylist = [re.compile(r'own_[0-9]{8}')]\n\n\n"
+        "def __dir__():\n    return ['OwnDetector', 'LazyDetector']\n\n\n"
+        "def __getattr__(name):\n"
+        "    if name == 'LazyDetector':\n"
+        "        from hide_secrets_missing_vendor_package import LazyDetector\n\n"
+        "        return LazyDetector\n"
+        "    raise AttributeError(name)\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="lazy-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "OwnDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    with pytest.raises(ModuleNotFoundError, match="hide_secrets_missing_vendor_package"):
+        guardrail.redact_text("own_12345678")
+
+
+@pytest.mark.parametrize(
+    "exit_statement",
+    [
+        "        import sys\n\n        sys.exit('plugin settings are not set')\n",
+        "        raise KeyboardInterrupt\n",
+        "        class PluginAbort(BaseException):\n            pass\n\n        raise PluginAbort('plugin settings are not set')\n",
+    ],
+    ids=["sys_exit", "keyboard_interrupt", "base_exception"],
+)
+def test_guardrail_whose_plugin_file_exits_while_its_classes_are_listed_builds_and_fails_its_scan(
+    tmp_path: Path, exit_statement: str
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "exiting_lazy_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class OwnDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own'\n"
+        "    denylist = [re.compile(r'own_[0-9]{8}')]\n\n\n"
+        "def __dir__():\n    return ['OwnDetector', 'LazyDetector']\n\n\n"
+        "def __getattr__(name):\n"
+        "    if name == 'LazyDetector':\n" + exit_statement + "    raise AttributeError(name)\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="exiting-lazy-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "OwnDetector", "path": f"file://{plugin_file}"}]},
+    )
+
+    with pytest.raises(ImportError, match="exited while its classes were listed"):
+        guardrail.redact_text("own_12345678")
+
+
+def test_guardrail_whose_plugin_path_holds_a_nul_character_builds_and_fails_its_scan(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="nul-plugin-path",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "GitHubTokenCustomDetector", "path": f"file://{tmp_path}/plugins\x00.py"}]
+        },
+    )
+
+    with pytest.raises(ValueError, match="null"):
+        guardrail.redact_text("nothing sensitive here")
+
+
+@pytest.mark.parametrize("with_own_plugin_file", [False, True], ids=["defaults", "own_plugin_file"])
+def test_guardrail_builds_without_detect_secrets_installed_and_fails_its_scan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_own_plugin_file: bool
+) -> None:
+    detect_secrets_config: Final = (
+        {"plugins_used": [{"name": "OwnDetector", "path": _own_plugin_file(tmp_path, "MyDetector", "Mine")}]}
+        if with_own_plugin_file
+        else None
+    )
+    for module in ["detect_secrets", *(name for name in sys.modules if name.startswith("detect_secrets."))]:
+        monkeypatch.setitem(sys.modules, module, None)
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="without-detect-secrets",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config=detect_secrets_config,
+    )
+
+    with pytest.raises(ModuleNotFoundError, match="detect_secrets"):
+        guardrail.redact_text("own_12345678")
+
+
+def _linked_plugin_file(tmp_path: Path, layout: str) -> Path:
+    plugin: Final = (
+        "import re\nfrom pathlib import Path\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class LinkedDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Linked'\n"
+        "    denylist = [re.compile((Path(__file__).parent / 'pattern.txt').read_text().strip())]\n"
+    )
+    store: Final = tmp_path / "store"
+    store.mkdir()
+    plugins: Final = tmp_path / "plugins"
+    plugins.mkdir()
+    (plugins / "pattern.txt").write_text("lnk_[0-9]{8}")
+    target: Final = store / ("linked_plugins.py" if layout == "data_beside_the_link" else "sha256-0123abcd")
+    target.write_text(plugin)
+    (store / "pattern.txt").write_text("unused_[0-9]{8}")
+    link: Final = plugins / "linked_plugins.py"
+    link.symlink_to(target)
+    return link
+
+
+@pytest.mark.parametrize("layout", ["data_beside_the_link", "target_without_py_suffix"])
+def test_guardrail_imports_a_linked_plugin_file_from_the_path_it_gives(tmp_path: Path, layout: str) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="linked-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [{"name": "LinkedDetector", "path": f"file://{_linked_plugin_file(tmp_path, layout)}"}]
+        },
+    )
+
+    assert guardrail.redact_text("lnk_12345678") == "[REDACTED]"
+
+
+def test_guardrail_scans_as_in_a_fresh_worker_after_one_listing_its_plugin_files_in_reverse_order(
+    tmp_path: Path,
+) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    plugin_file: Final = tmp_path / "own_openai_plugins.py"
+    plugin_file.write_text(
+        "import re\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n\n"
+        "class OpenAIApiKeyDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Own OpenAI'\n"
+        "    denylist = [re.compile(r'owntok_[0-9]{6}')]\n\n\n"
+        "class MyDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Mine'\n"
+        "    denylist = [re.compile(r'mine_[0-9]{6}')]\n"
+    )
+    bundled: Final = {
+        "name": "OpenAIApiKeyDetector",
+        "path": secret_detection._BUNDLED_PLUGIN_PATHS["OpenAIApiKeyDetector"],
+    }
+    own: Final = {"name": "MyDetector", "path": f"file://{plugin_file}"}
+    forward: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="bundled-then-own",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [bundled, own]},
+    )
+    reverse: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="own-then-bundled",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [own, bundled]},
+    )
+
+    assert OPENAI_KEY not in forward.redact_text(OPENAI_KEY)
+    assert reverse.redact_text("owntok_123456") == "[REDACTED]"
+    assert OPENAI_KEY not in forward.redact_text(OPENAI_KEY)
+
+
+def test_guardrail_imports_its_own_plugin_file_once(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    imports: Final = tmp_path / "imports.log"
+    plugin_file: Final = tmp_path / "counted_plugins.py"
+    plugin_file.write_text(
+        "import re\nfrom pathlib import Path\n\nfrom detect_secrets.plugins.base import RegexBasedDetector\n\n"
+        f"with Path({str(imports)!r}).open('a') as log:\n    log.write('imported\\n')\n\n\n"
+        "class CountedDetector(RegexBasedDetector):\n"
+        "    secret_type = 'Counted'\n"
+        "    denylist = [re.compile(r'cnt_[0-9]{8}')]\n"
+    )
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="counted-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": [{"name": "CountedDetector", "path": f"file://{plugin_file}"}]},
+    )
+    github_first: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="github-then-counted-own-file",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={
+            "plugins_used": [
+                {"name": "GitHubTokenCustomDetector"},
+                {"name": "CountedDetector", "path": f"file://{tmp_path}/./{plugin_file.name}"},
+            ]
+        },
+    )
+
+    assert guardrail.redact_text("cnt_12345678") == "[REDACTED]"
+    assert github_first.redact_text("cnt_87654321") == "[REDACTED]"
+    assert guardrail.redact_text("cnt_11223344") == "[REDACTED]"
+    assert imports.read_text().splitlines() == ["imported"]
+
+
+def test_guardrail_whose_plugins_used_is_not_plugin_entries_loads_and_fails_every_scan() -> None:
+    guardrail: Final = _ENTERPRISE_SecretDetection(
+        guardrail_name="plain-names",
+        event_hook="pre_call",
+        default_on=True,
+        detect_secrets_config={"plugins_used": ["AWSKeyDetector"], "plugins_removed": [{"name": "AWSKeyDetector"}]},
+    )
+
+    with pytest.raises(TypeError, match="not a mapping"):
+        guardrail.redact_text(f"AWS_ACCESS_KEY_ID={AWS_KEY}")
+
+
+def test_default_guardrail_keeps_its_slack_detector_after_a_custom_slack_plugin_scans(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    custom: Final = _custom_plugin_guardrail("CustomSlackDetector", tmp_path / "custom_slack.py", "slack.SlackDetector")
+    text: Final = f"see {SLACK_TOKEN} here"
+
+    assert SLACK_TOKEN not in _guardrail().redact_text(text)
+    assert SLACK_TOKEN not in custom.redact_text(text)
+    assert SLACK_TOKEN not in _guardrail().redact_text(text)
+
+
+def test_guardrails_whose_plugin_files_define_the_same_class_name_each_scan_with_their_own(tmp_path: Path) -> None:
+    get_mapping_from_secret_type_to_class.cache_clear()
+    aws_team: Final = _custom_plugin_guardrail(
+        "CustomDetector", tmp_path / "aws_team.py", "aws.AWSKeyDetector", secret_type="AWS team key"
+    )
+    slack_team: Final = _custom_plugin_guardrail(
+        "CustomDetector", tmp_path / "slack_team.py", "slack.SlackDetector", secret_type="Slack team token"
+    )
+    aws_text: Final = f"AWS_ACCESS_KEY_ID={AWS_KEY}"
+    slack_text: Final = f"see {SLACK_TOKEN} here"
+
+    for _ in range(2):
+        assert SLACK_TOKEN not in slack_team.redact_text(slack_text)
+        assert aws_team.redact_text(aws_text) == "AWS_ACCESS_KEY_ID=[REDACTED]"
 
 
 @pytest.mark.parametrize("minimum_length", ["12", 0, -1, 1.5], ids=["string", "zero", "negative", "float"])

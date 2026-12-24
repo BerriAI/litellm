@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from itertools import groupby
 from types import MappingProxyType
@@ -148,6 +148,13 @@ def _mapping_field(deployment: Mapping[str, object], key: str) -> Mapping[str, o
     return value if value is not None else _NO_MODEL_METADATA
 
 
+def _billed_under_the_model_id(regional: _ResolvedDeprecation | None) -> _ResolvedDeprecation | None:
+    """Spend rows record a Bedrock call without its region, so usage is looked up by the model id alone"""
+    if regional is None or regional.litellm_model is None:
+        return regional
+    return replace(regional, litellm_model=regional.litellm_model.rsplit("/", 1)[-1])
+
+
 def _resolve_deployment_deprecation(
     deployment: Mapping[str, object], catalog: Mapping[str, object]
 ) -> _ResolvedDeprecation | None:
@@ -165,7 +172,7 @@ def _resolve_deployment_deprecation(
         if key is not None
     )
     candidates: Final = (
-        tuple(_cost_map_lookup(key, catalog) for key in regional_keys)
+        tuple(_billed_under_the_model_id(_cost_map_lookup(key, catalog)) for key in regional_keys)
         if regional_keys
         else (
             _first_own_row(_schedule_keys(provider, base_model), catalog),

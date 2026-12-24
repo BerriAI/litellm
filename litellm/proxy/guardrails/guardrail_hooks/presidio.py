@@ -95,12 +95,13 @@ from litellm.types.guardrails import (
     PiiEntityType,
     PresidioPerRequestConfig,
 )
-from litellm.types.llms.openai import ChatCompletionToolCallChunk
+from litellm.types.llms.openai import ChatCompletionToolCallChunk, ResponsesTerminalEvent
 from litellm.types.proxy.guardrails.guardrail_hooks.presidio import (
     PresidioAnalyzeRequest,
     PresidioAnalyzeResponseItem,
 )
 from litellm.types.utils import (
+    CallTypes,
     ChatCompletionMessageToolCall,
     Delta,
     GuardrailStatus,
@@ -1705,6 +1706,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     request_data=kwargs,
                     mode="mask",
                 )
+            elif isinstance(result, ResponsesTerminalEvent):
+                return kwargs, await self._masked_copy_of_logged_response(kwargs, result, CallTypes.aresponses.value)
         else:
             return kwargs, await self._masked_copy_of_logged_response(kwargs, result, call_type)
 
@@ -1714,7 +1717,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self, kwargs: Mapping[str, object], result: object, call_type: str
     ) -> object:
         from litellm.llms import get_guardrail_translation_mapping
-        from litellm.types.utils import CallTypes
 
         if isinstance(result, ModelResponse):
             return await self._process_response_for_pii(response=result, request_data={**kwargs}, mode="mask")

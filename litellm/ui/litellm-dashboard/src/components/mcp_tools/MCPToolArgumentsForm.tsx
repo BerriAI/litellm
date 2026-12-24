@@ -118,7 +118,8 @@ const isPlainObject = (value: unknown): value is Record<string, any> =>
 function buildArrayItems(items?: InputSchemaProperty | InputSchemaProperty[]): any[] {
   if (!items) return [];
   if (Array.isArray(items)) {
-    return items.map((item) => buildDefaultValue(item)).filter((value) => value !== undefined);
+    const seeded = items.map((item) => buildDefaultValue(item));
+    return seeded.includes(undefined) ? [] : seeded;
   }
   const itemDefault = buildDefaultValue(items);
   return itemDefault !== undefined ? [itemDefault] : [];
@@ -132,7 +133,8 @@ function buildDefaultValue(prop?: InputSchemaProperty, overrideDefault?: any): a
     const base = isPlainObject(effectiveDefault) ? { ...effectiveDefault } : {};
     if (prop.properties) {
       Object.entries(prop.properties).forEach(([childKey, childProp]) => {
-        base[childKey] = buildDefaultValue(childProp, base[childKey]);
+        const childDefault = buildDefaultValue(childProp, base[childKey]);
+        if (childDefault !== undefined) base[childKey] = childDefault;
       });
     }
     return base;
@@ -159,20 +161,15 @@ function buildDefaultValue(prop?: InputSchemaProperty, overrideDefault?: any): a
   }
 
   if (effectiveDefault !== undefined) return effectiveDefault;
-  switch (prop.type) {
-    case "integer":
-    case "number":
-      return 0;
-    case "boolean":
-      return false;
-    case "string":
-    default:
-      return "";
-  }
+  return prop.type === "integer" || prop.type === "number" || prop.type === "boolean" ? undefined : "";
 }
 
 const getInitialValueForField = (prop: InputSchemaProperty): any => {
   if (prop.type === "string" && prop.enum && prop.default === undefined) return null;
+  if (prop.default === undefined) {
+    if (prop.type === "boolean") return null;
+    if (prop.type === "integer" || prop.type === "number") return "";
+  }
   const defaultValue = buildDefaultValue(prop);
   if (prop.type === "object" || prop.type === "array") {
     const fallback = prop.type === "array" ? [] : {};

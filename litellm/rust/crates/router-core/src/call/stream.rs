@@ -381,6 +381,16 @@ impl<H: RouterHost> Call<'_, H> {
             provider_refused_window: provider_refused_window
                 || origin.provider_refused_window
                 || window_refused,
+            may_have_cleared: (!window_refused)
+                .then(|| {
+                    origin
+                        .target
+                        .routed
+                        .as_ref()
+                        .unwrap_or(&origin.target.group)
+                })
+                .filter(|failed| **failed != request.model)
+                .map(|failed| FallbackTarget::Name(failed.clone())),
             ..FallbackChain::default()
         };
         let requested = Tried::Target(FallbackTarget::Name(request.model.clone()));

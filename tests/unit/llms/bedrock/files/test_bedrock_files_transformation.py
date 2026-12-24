@@ -2256,8 +2256,8 @@ class TestBedrockBatchAnthropicRowParams:
 
     @pytest.mark.parametrize(
         ("model", "native_over_the_limit"),
-        [(MODEL, True), ("bedrock/us.anthropic.claude-opus-5-5", False)],
-        ids=["already_native_model", "native_by_default_model"],
+        [(MODEL, True), ("bedrock/us.anthropic.claude-opus-5-5", False), ("bedrock/anthropic.claude-mythos-5-2", True)],
+        ids=["already_native_model", "native_by_default_model", "already_native_model_with_a_chat_only_default"],
     )
     @pytest.mark.parametrize("over_the_limit", [False, True], ids=["at_the_limit", "over_the_limit"])
     def test_only_native_by_default_models_send_json_schemas_wider_than_the_limit_through_the_json_tool(
@@ -2278,6 +2278,30 @@ class TestBedrockBatchAnthropicRowParams:
             {
                 "messages": [{"role": "user", "content": "Describe a ceramic coffee mug"}],
                 "response_format": {"type": "json_schema", "json_schema": {"name": "wide", "schema": wide_schema}},
+            },
+            model=model,
+        )
+        tool_names: Final = frozenset(tool["name"] for tool in model_input.get("tools", []))
+
+        assert ("format" in model_input.get("output_config", {})) is native_output
+        assert (tool_names == {"json_tool_call"}) is not native_output
+
+    @pytest.mark.parametrize(
+        ("model", "native_output"),
+        [("bedrock/us.anthropic.claude-opus-5", True), ("bedrock/anthropic.claude-opus-5", False)],
+        ids=["profile_native_on_main", "bare_row_native_only_on_chat"],
+    )
+    def test_json_schema_rows_take_native_output_only_where_batch_already_did(
+        self, local_model_cost_map, model, native_output
+    ):
+        model_input: Final = self._transform(
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "weather", "schema": self.PARAMETERS},
+                },
             },
             model=model,
         )

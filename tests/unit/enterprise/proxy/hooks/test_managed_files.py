@@ -6,7 +6,8 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from types import SimpleNamespace
+from datetime import datetime
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,10 +29,13 @@ from litellm_enterprise.proxy.hooks.managed_files import (
 from litellm import Router
 from litellm.caching import DualCache
 from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import get_format_from_file_id
-from litellm.proxy._types import CallTypes, LiteLLM_ManagedFileTable, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import CallTypes, LiteLLM_ManagedFileTable, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import (
     BATCH_CREATE_HIDDEN_PARAM,
+    BATCH_CREATE_MODEL_HIDDEN_PARAM,
+    BATCH_CREATE_PROVIDER_HIDDEN_PARAM,
     TeamProviderDeployment,
     convert_b64_uid_to_unified_uid,
     encode_file_id_with_model,
@@ -5974,6 +5978,660 @@ async def test_post_call_batch_create_stores_ownership_row(batch_id):
     assert create_data["created_by"] == "user_a"
     assert create_data["team_id"] == "team_a"
     prisma_client.db.litellm_managedobjecttable.update_many.assert_not_awaited()
+
+
+_OTHER_API_BASE: Final = "https://other-provider.example.com/v1"
+_BATCH_DEPLOYMENT_ID: Final = "batch-deployment-123"
+_UNSAVED_BATCH_DB_ERROR: Final = "simulated DB write failure on LiteLLM_ManagedObjectTable"
+
+
+_ENV_OPENAI_KEY: Final = "env-openai-key-placeholder"
+_REQUEST_OPENAI_KEY: Final = "request-openai-key-placeholder"
+_STORED_OPENAI_KEY: Final = "stored-openai-key-placeholder"
+_TEAM_OPENAI_KEY: Final = "team-openai-key-placeholder"
+_TEAM_B_OPENAI_KEY: Final = "team-b-openai-key-placeholder"
+_DEPLOYMENT_OPENAI_KEY: Final = "deployment-openai-key-placeholder"
+_OTHER_DEPLOYMENT_OPENAI_KEY: Final = "other-deployment-openai-key-placeholder"
+
+
+def _two_deployment_batch_router():
+    from litellm import Router
+
+    return Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o-team-alias",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": _DEPLOYMENT_OPENAI_KEY, "api_base": _OPENAI_API_BASE},
+                "model_info": {"id": _BATCH_DEPLOYMENT_ID},
+            },
+            {
+                "model_name": "other-batch-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": _OTHER_DEPLOYMENT_OPENAI_KEY, "api_base": _OTHER_API_BASE},
+                "model_info": {"id": "other-deployment-456"},
+            },
+        ],
+    )
+
+
+def _batch_write_error(message: str = _UNSAVED_BATCH_DB_ERROR) -> Exception:
+    from prisma.errors import DataError
+
+    return DataError(data={"user_facing_error": {"message": message}})
+
+
+def _managed_files_whose_batch_writes_fail(
+    db_error: Exception | None = None, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+) -> PROXY_LiteLLMManagedFiles:
+    prisma_client: Final = AsyncMock()
+    write_error: Final = db_error or _batch_write_error()
+    prisma_client.db.litellm_managedobjecttable.upsert.side_effect = write_error
+    prisma_client.db.litellm_managedobjecttable.update_many.side_effect = write_error
+    return PROXY_LiteLLMManagedFiles(DualCache(), prisma_client=prisma_client, sleep=sleep)
+
+
+def _created_batch(batch_id: str, hidden_params: Mapping[str, object]) -> "LiteLLMBatch":
+    batch: Final = _batch_response(batch_id, is_create=True)
+    batch._hidden_params.update(hidden_params)
+    return batch
+
+
+_CANCEL_ERRORS: Final = MappingProxyType(
+    {
+        409: "Batch state changed while cancelling, please retry",
+        400: "Batch cannot be cancelled",
+        504: "Gateway timeout",
+    }
+)
+
+
+def _cancel_answer(status_code: int) -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        json=(
+            {
+                "id": RAW_PROVIDER_BATCH_ID,
+                "object": "batch",
+                "endpoint": "/v1/chat/completions",
+                "input_file_id": "file-input789",
+                "completion_window": "24h",
+                "status": "cancelling",
+                "created_at": 1700000000,
+            }
+            if status_code == 200
+            else {"error": {"message": _CANCEL_ERRORS[status_code], "type": "invalid_request_error"}}
+        ),
+    )
+
+
+def _provider_batch_cancel_route(
+    status_code: int, batch_id: str = RAW_PROVIDER_BATCH_ID, api_base: str = _OPENAI_API_BASE
+) -> respx.Route:
+    return respx.post(f"{api_base}/batches/{batch_id}/cancel").mock(side_effect=lambda _: _cancel_answer(status_code))
+
+
+_BATCH_CREATE_REQUEST: Final = MappingProxyType(
+    {"input_file_id": "file-input789", "endpoint": "/v1/chat/completions", "completion_window": "24h"}
+)
+
+
+async def _create_batch_through_hook(
+    llm_router: object,
+    batch_id: str,
+    hidden_params: Mapping[str, object],
+    request: Mapping[str, object] = _BATCH_CREATE_REQUEST,
+    managed_files: PROXY_LiteLLMManagedFiles | None = None,
+) -> object:
+    import litellm.proxy.proxy_server as proxy_server_module
+
+    with patch.object(proxy_server_module, "llm_router", llm_router):
+        return await (managed_files or _managed_files_whose_batch_writes_fail()).async_post_call_success_hook(
+            data=dict(request),
+            user_api_key_dict=UserAPIKeyAuth(user_id="user_a", team_id="team_a"),
+            response=_created_batch(batch_id, hidden_params),
+        )
+
+
+async def _client_error_of_unsaved_batch_create(
+    llm_router: object,
+    batch_id: str,
+    hidden_params: Mapping[str, object],
+    request: Mapping[str, object] = _BATCH_CREATE_REQUEST,
+    managed_files: PROXY_LiteLLMManagedFiles | None = None,
+) -> ProxyException:
+    from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_file_or_batch_create_may_exist
+    from litellm.proxy.utils import handle_exception_on_proxy
+
+    with pytest.raises(Exception, match="LiteLLM could not save the batch") as raised:
+        await _create_batch_through_hook(llm_router, batch_id, hidden_params, request, managed_files)
+    return with_notice_when_the_file_or_batch_create_may_exist(
+        handle_exception_on_proxy(raised.value), raised.value, "batch", object(), UserAPIKeyAuth(user_id="user_a")
+    )
+
+
+_NOT_CANCELLED_FOR_A_USER: Final = (
+    "LiteLLM could not save the batch and could not cancel it at the provider, so it may still run and bill.\n\n"
+    "The provider may already have created this batch, but LiteLLM has no record of it, "
+    "so it will not show in your batch list and you cannot cancel it here. "
+    "Ask your LiteLLM admin to look for it at the provider before you send it again, "
+    "since a second send may run it twice"
+)
+
+_MANAGED_INPUT_FILE_BATCH: Final = MappingProxyType(
+    {"unified_file_id": "managed-input-file", "model_id": _BATCH_DEPLOYMENT_ID}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@pytest.mark.parametrize(
+    ("batch_id", "hidden_params"),
+    [
+        (RAW_PROVIDER_BATCH_ID, {"unified_file_id": "managed-input-file", "model_id": _BATCH_DEPLOYMENT_ID}),
+        (MODEL_ENCODED_BATCH_ID, {BATCH_CREATE_MODEL_HIDDEN_PARAM: "gpt-4o-team-alias"}),
+    ],
+    ids=["managed-input-file", "model-encoded-id"],
+)
+@respx.mock
+async def test_post_call_batch_create_cancels_the_provider_batch_when_its_row_cannot_be_saved(
+    batch_id: str, hidden_params: Mapping[str, object]
+):
+    cancel_route: Final = _provider_batch_cancel_route(200)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(_two_deployment_batch_router(), batch_id, hidden_params)
+
+    assert cancel_route.call_count == 1
+    assert (client_error.code, client_error.message, client_error.headers.get("x-should-retry")) == (
+        "500",
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+        None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@pytest.mark.parametrize(
+    ("cancel_answers", "expected_message"),
+    [
+        (
+            (409, 200),
+            "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+        ),
+        (
+            (504, 200),
+            "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+        ),
+        ((409, 409), _NOT_CANCELLED_FOR_A_USER),
+    ],
+    ids=["conflict-then-cancelled", "gateway-timeout-then-cancelled", "conflict-twice"],
+)
+@respx.mock
+async def test_post_call_batch_create_sends_the_cancel_once_more_when_the_provider_answers_a_transient_error(
+    cancel_answers: tuple[int, int], expected_message: str
+):
+    pauses: Final[list[float]] = []  # mutable-ok: records the injected sleep calls
+    cancel_route: Final = respx.post(f"{_OPENAI_API_BASE}/batches/{RAW_PROVIDER_BATCH_ID}/cancel").mock(
+        side_effect=[_cancel_answer(status) for status in cancel_answers]
+    )
+
+    async def _record_pause(seconds: float) -> None:
+        pauses.append(seconds)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(),
+        RAW_PROVIDER_BATCH_ID,
+        _MANAGED_INPUT_FILE_BATCH,
+        managed_files=_managed_files_whose_batch_writes_fail(sleep=_record_pause),
+    )
+
+    assert (cancel_route.call_count, len(pauses), client_error.message) == (2, 1, expected_message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_cancels_a_batch_on_the_creating_teams_own_deployment():
+    cancel_route: Final = _provider_batch_cancel_route(200, api_base=_OTHER_API_BASE)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _team_openai_router(),
+        RAW_PROVIDER_BATCH_ID,
+        {"unified_file_id": "managed-input-file", "model_id": "team-a-openai-deployment"},
+    )
+
+    assert (cancel_route.call_count, client_error.message) == (
+        1,
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_sends_a_failing_provider_cancel_exactly_twice(monkeypatch: pytest.MonkeyPatch):
+    async def _no_pause(_: float) -> None:
+        return None
+
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    cancel_route: Final = _provider_batch_cancel_route(504)
+
+    await _client_error_of_unsaved_batch_create(
+        None,
+        RAW_PROVIDER_BATCH_ID,
+        {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai"},
+        managed_files=_managed_files_whose_batch_writes_fail(sleep=_no_pause),
+    )
+
+    assert cancel_route.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_cancels_a_provider_only_batch_with_the_stored_credential_it_named(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import litellm
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    cancel_route: Final = _provider_batch_cancel_route(200)
+    stored: Final = CredentialItem(
+        credential_name="stored-openai", credential_info={}, credential_values={"api_key": _STORED_OPENAI_KEY}
+    )
+
+    with patch.object(litellm, "credential_list", [stored]):
+        client_error: Final = await _client_error_of_unsaved_batch_create(
+            None,
+            RAW_PROVIDER_BATCH_ID,
+            {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai"},
+            {**_BATCH_CREATE_REQUEST, "litellm_credential_name": "stored-openai"},
+        )
+
+    assert client_error.message == (
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
+    )
+    assert [call.request.headers["authorization"] for call in cancel_route.calls] == [f"Bearer {_STORED_OPENAI_KEY}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_sends_the_cancel_once_more_after_a_dropped_connection(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def _no_pause(_: float) -> None:
+        return None
+
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    cancel_route: Final = respx.post(f"{_OPENAI_API_BASE}/batches/{RAW_PROVIDER_BATCH_ID}/cancel").mock(
+        side_effect=[httpx.ConnectError("connection dropped"), _cancel_answer(200)]
+    )
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        None,
+        RAW_PROVIDER_BATCH_ID,
+        {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai"},
+        managed_files=_managed_files_whose_batch_writes_fail(sleep=_no_pause),
+    )
+
+    assert (cancel_route.call_count, client_error.message) == (
+        2,
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_does_not_ask_for_a_retry_when_the_batch_finished_before_the_cancel():
+    finished: Final = {**_cancel_answer(200).json(), "status": "completed"}
+    cancel_route: Final = respx.post(f"{_OPENAI_API_BASE}/batches/{RAW_PROVIDER_BATCH_ID}/cancel").respond(200, json=finished)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(), RAW_PROVIDER_BATCH_ID, _MANAGED_INPUT_FILE_BATCH
+    )
+
+    assert cancel_route.call_count == 1
+    assert (client_error.message, client_error.headers.get("x-should-retry")) == (_NOT_CANCELLED_FOR_A_USER, "false")
+
+
+class _RouterWhoseCancelAnswers:
+    def __init__(self, *answers: Exception | None) -> None:
+        self._answers: Final = iter(answers)
+        self.cancel_calls: int = 0
+
+    async def acancel_batch(self, **_: object) -> None:
+        self.cancel_calls += 1
+        answer: Final = next(self._answers)
+        if answer is not None:
+            raise answer
+
+
+def _bedrock_conflict() -> Exception:
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {
+            "Error": {"Code": "ConflictException", "Message": "The job is not in a state that can be stopped"},
+            "ResponseMetadata": {"HTTPStatusCode": 400},
+        },
+        "StopModelInvocationJob",
+    )
+
+
+@pytest.mark.asyncio
+async def test_post_call_batch_create_sends_the_cancel_once_more_when_bedrock_answers_a_conflict():
+    async def _no_pause(_: float) -> None:
+        return None
+
+    router: Final = _RouterWhoseCancelAnswers(_bedrock_conflict(), None)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        router,
+        RAW_PROVIDER_BATCH_ID,
+        _MANAGED_INPUT_FILE_BATCH,
+        managed_files=_managed_files_whose_batch_writes_fail(sleep=_no_pause),
+    )
+
+    assert (router.cancel_calls, client_error.message) == (
+        2,
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_cancelled_after_a_dropped_db_connection_does_not_warn_of_a_double_run():
+    cancel_route: Final = _provider_batch_cancel_route(200)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(),
+        RAW_PROVIDER_BATCH_ID,
+        _MANAGED_INPUT_FILE_BATCH,
+        managed_files=_managed_files_whose_batch_writes_fail(httpx.ReadTimeout("db connection dropped")),
+    )
+
+    assert (cancel_route.call_count, client_error.message, client_error.headers.get("x-should-retry")) == (
+        1,
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request.",
+        None,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_on_a_read_only_database_recreates_the_db_writer():
+    _provider_batch_cancel_route(200)
+    managed_files: Final = _managed_files_whose_batch_writes_fail(
+        _batch_write_error('PostgresError { code: "25006", message: "cannot execute INSERT in a read-only transaction" }')
+    )
+
+    await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(), RAW_PROVIDER_BATCH_ID, _MANAGED_INPUT_FILE_BATCH, managed_files=managed_files
+    )
+    await asyncio.sleep(0)
+
+    cast(AsyncMock, managed_files.prisma_client.recreate_read_only_writer).assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@pytest.mark.parametrize(
+    "encoded_model",
+    ["model-only-the-downstream-proxy-knows", "other-batch-model"],
+    ids=["model-unknown-here", "model-of-another-deployment"],
+)
+@respx.mock
+async def test_post_call_batch_create_cancels_an_encoded_provider_batch_id_on_the_deployment_that_created_it(
+    encoded_model: str,
+):
+    provider_batch_id: Final = encode_file_id_with_model(RAW_PROVIDER_BATCH_ID, encoded_model, id_type="batch")
+    cancel_route: Final = _provider_batch_cancel_route(200, batch_id=provider_batch_id)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(),
+        provider_batch_id,
+        {"unified_file_id": "managed-input-file", "model_id": _BATCH_DEPLOYMENT_ID},
+        )
+
+    assert cancel_route.call_count == 1
+    assert cancel_route.calls.last.request.headers["authorization"] == f"Bearer {_DEPLOYMENT_OPENAI_KEY}"
+    assert client_error.message == (
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
+    )
+
+
+def _team_openai_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "team-a-openai",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": _TEAM_OPENAI_KEY, "api_base": _OTHER_API_BASE},
+                "model_info": {"id": "team-a-openai-deployment", "team_id": "team_a"},
+            },
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@pytest.mark.parametrize(
+    ("llm_router", "request_credentials", "api_base", "authorization"),
+    [
+        (None, {"api_key": _REQUEST_OPENAI_KEY, "api_base": _OPENAI_API_BASE}, _OPENAI_API_BASE, f"Bearer {_REQUEST_OPENAI_KEY}"),
+        (_team_openai_router(), {}, _OTHER_API_BASE, f"Bearer {_TEAM_OPENAI_KEY}"),
+        (None, {"api_base": _OTHER_API_BASE}, _OTHER_API_BASE, f"Bearer {_ENV_OPENAI_KEY}"),
+    ],
+    ids=["request-credentials", "team-deployment-credentials", "request-api-base-with-env-key"],
+)
+@respx.mock
+async def test_post_call_batch_create_cancels_a_provider_only_batch_with_the_credentials_it_was_created_with(
+    llm_router: Router | None,
+    request_credentials: Mapping[str, str],
+    api_base: str,
+    authorization: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    cancel_route: Final = _provider_batch_cancel_route(200, api_base=api_base)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        llm_router,
+        RAW_PROVIDER_BATCH_ID,
+        {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai"},
+        {**_BATCH_CREATE_REQUEST, **request_credentials},
+        )
+
+    assert cancel_route.call_count == 1
+    assert cancel_route.calls.last.request.headers["authorization"] == authorization
+    assert client_error.message == (
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
+    )
+
+
+def _router_with_another_teams_openai_deployment() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "team-b-openai",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": _TEAM_B_OPENAI_KEY, "api_base": _OTHER_API_BASE},
+                "model_info": {"id": "team-b-openai-deployment", "team_id": "team_b"},
+            },
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_cancels_a_provider_only_batch_at_its_provider_whatever_model_id_the_request_set():
+    provider_cancel: Final = _provider_batch_cancel_route(200)
+    deployment_cancel: Final = _provider_batch_cancel_route(200, api_base=_OTHER_API_BASE)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _router_with_another_teams_openai_deployment(),
+        RAW_PROVIDER_BATCH_ID,
+        {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai", "model_id": "team-b-openai-deployment"},
+        {**_BATCH_CREATE_REQUEST, "api_key": _REQUEST_OPENAI_KEY, "api_base": _OPENAI_API_BASE},
+        )
+
+    assert (provider_cancel.call_count, deployment_cancel.call_count) == (1, 0)
+    assert provider_cancel.calls.last.request.headers["authorization"] == f"Bearer {_REQUEST_OPENAI_KEY}"
+    assert client_error.message == (
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@pytest.mark.parametrize(
+    ("has_router", "hidden_params", "expected_cancel_calls"),
+    [
+        (True, {"unified_file_id": "managed-input-file", "model_id": _BATCH_DEPLOYMENT_ID}, 1),
+        (True, {}, 0),
+        (True, {BATCH_CREATE_MODEL_HIDDEN_PARAM: "model-not-on-this-proxy"}, 0),
+        (False, {"unified_file_id": "managed-input-file", "model_id": _BATCH_DEPLOYMENT_ID}, 0),
+    ],
+    ids=["provider-rejects-cancel", "no-deployment-for-batch", "no-deployment-for-model", "no-router"],
+)
+@respx.mock
+async def test_post_call_batch_create_says_the_batch_may_still_run_when_it_cannot_be_cancelled(
+    has_router: bool, hidden_params: Mapping[str, object], expected_cancel_calls: int
+):
+    cancel_route: Final = _provider_batch_cancel_route(400)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router() if has_router else None, RAW_PROVIDER_BATCH_ID, hidden_params
+        )
+
+    assert cancel_route.call_count == expected_cancel_calls
+    assert (client_error.code, client_error.message, client_error.headers.get("x-should-retry")) == (
+        "500",
+        _NOT_CANCELLED_FOR_A_USER,
+        "false",
+    )
+
+
+_REQUEST_OPENAI_SETTINGS: Final = MappingProxyType(
+    {"organization": "org-request", "extra_headers": {"OpenAI-Project": "proj_request"}}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@pytest.mark.parametrize(
+    ("batch_id", "hidden_params"),
+    [
+        (RAW_PROVIDER_BATCH_ID, {"unified_file_id": "managed-input-file", "model_id": _BATCH_DEPLOYMENT_ID}),
+        (MODEL_ENCODED_BATCH_ID, {BATCH_CREATE_MODEL_HIDDEN_PARAM: "gpt-4o-team-alias"}),
+        (RAW_PROVIDER_BATCH_ID, {BATCH_CREATE_PROVIDER_HIDDEN_PARAM: "openai"}),
+    ],
+    ids=["managed-input-file", "model-encoded-id", "provider-fallback"],
+)
+@respx.mock
+async def test_post_call_batch_create_cancels_in_the_organization_and_project_the_create_used(
+    batch_id: str, hidden_params: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    cancel_route: Final = _provider_batch_cancel_route(200)
+
+    client_error: Final = await _client_error_of_unsaved_batch_create(
+        _two_deployment_batch_router(), batch_id, hidden_params, {**_BATCH_CREATE_REQUEST, **_REQUEST_OPENAI_SETTINGS}
+    )
+
+    cancel_headers: Final = cancel_route.calls.last.request.headers
+    assert (cancel_headers["openai-organization"], cancel_headers["openai-project"]) == ("org-request", "proj_request")
+    assert client_error.message == (
+        "LiteLLM could not save the batch, so it cancelled it at the provider. Retry the request."
+    )
+
+
+class _FailureEventCounter(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failure_events: int = 0
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.failure_events += 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_create_save_failure_logs_no_failed_call_and_alerts_with_the_batch_and_db_error():
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy._types import AlertType
+    from litellm.proxy.utils import ProxyLogging
+
+    _provider_batch_cancel_route(400)
+    with pytest.raises(Exception, match="LiteLLM could not save the batch") as raised:
+        await _create_batch_through_hook(
+            _two_deployment_batch_router(),
+            RAW_PROVIDER_BATCH_ID,
+            {"unified_file_id": "managed-input-file", "model_id": _BATCH_DEPLOYMENT_ID},
+        )
+    failure_events: Final = _FailureEventCounter()
+    logging_obj: Final = Logging(
+        model="",
+        messages=[],
+        stream=False,
+        call_type="acreate_batch",
+        start_time=datetime.now(),
+        litellm_call_id="batch-create-call",
+        function_id="batch-create",
+        dynamic_async_failure_callbacks=[failure_events],
+    )
+    logging_obj.update_environment_variables(model="", user="", optional_params={}, litellm_params={"metadata": {}})
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging.alert_types = [AlertType.llm_exceptions]
+    alerting_handler: Final = AsyncMock()
+
+    with (
+        patch.object(proxy_logging, "update_request_status", new=AsyncMock()),
+        patch.object(proxy_logging, "alerting_handler", new=alerting_handler),
+    ):
+        await proxy_logging.post_call_failure_hook(
+            request_data={
+                **_BATCH_CREATE_REQUEST,
+                "litellm_logging_obj": logging_obj,
+                "litellm_call_id": "batch-create-call",
+            },
+            original_exception=raised.value,
+            user_api_key_dict=UserAPIKeyAuth(request_route="/v1/batches", api_key=_DEPLOYMENT_OPENAI_KEY),
+        )
+        await asyncio.sleep(0)
+
+    alert: Final = alerting_handler.call_args.kwargs["message"]
+    assert failure_events.failure_events == 0
+    assert (RAW_PROVIDER_BATCH_ID in alert, _UNSAVED_BATCH_DB_ERROR in alert) == (True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_respx_sees_provider_calls")
+@respx.mock
+async def test_post_call_batch_retrieve_write_failure_propagates_without_cancelling():
+    import litellm.proxy.proxy_server as proxy_server_module
+    from prisma.errors import DataError
+
+    cancel_route: Final = _provider_batch_cancel_route(200)
+    retrieved_batch: Final = _batch_response(RAW_PROVIDER_BATCH_ID)
+    retrieved_batch._hidden_params.update({"unified_batch_id": "managed-batch", "model_id": _BATCH_DEPLOYMENT_ID})
+
+    with (
+        patch.object(proxy_server_module, "llm_router", _two_deployment_batch_router()),
+        pytest.raises(DataError, match=_UNSAVED_BATCH_DB_ERROR),
+    ):
+        await _managed_files_whose_batch_writes_fail().async_post_call_success_hook(
+            data={"batch_id": "managed-batch"},
+            user_api_key_dict=UserAPIKeyAuth(user_id="user_a", team_id="team_a"),
+            response=retrieved_batch,
+        )
+
+    assert cancel_route.call_count == 0
 
 
 @pytest.mark.asyncio

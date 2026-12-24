@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
     model_group_from_metadata,
@@ -2110,7 +2111,11 @@ class WebSearchInterceptionLogger(CustomLogger):
                 if rich_objective and "objective" not in configured_search_kwargs:
                     configured_search_kwargs["objective"] = rich_objective
             search_kwargs: Final = MappingProxyType(
-                {**configured_search_kwargs, **parent_correlation.as_search_kwargs()}
+                {
+                    **configured_search_kwargs,
+                    **parent_correlation.as_search_kwargs(),
+                    **sent_session_kwargs(kwargs, (kwargs or {}).get("litellm_params")),
+                }
             )
             requested_domains: Final = None if kwargs is None else kwargs.get(WEBSEARCH_DOMAIN_FILTER_KEY)
             domains: Final = requested_domains if isinstance(requested_domains, WebSearchDomainFilter) else None

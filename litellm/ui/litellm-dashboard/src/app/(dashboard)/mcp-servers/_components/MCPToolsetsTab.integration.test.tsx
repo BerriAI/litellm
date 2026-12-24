@@ -1,7 +1,7 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NuqsTestingAdapter, type OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { MCPToolsetsTab } from "./MCPToolsetsTab";
@@ -23,6 +23,8 @@ vi.mock("@/components/networking", () => ({
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPToolsets", () => ({ useMCPToolsets: vi.fn() }));
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPServers", () => ({ useMCPServers: vi.fn() }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => ({ accessToken: "sk-test" }) }));
+const held = vi.hoisted(() => ({ permissions: [] as string[] }));
+vi.mock("@/app/(dashboard)/hooks/roles/useMyPermissions", () => ({ useMyPermissions: () => held }));
 
 const setup = () => userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
 
@@ -489,5 +491,32 @@ describe("MCPToolsetsTab table URL state", () => {
     expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.get("toolset_page")).toBe("2");
     expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.has("page")).toBe(false);
     expect(shownToolsetNames()).toEqual(["ts-05", "ts-04", "ts-03", "ts-02", "ts-01"]);
+  });
+});
+
+describe("MCPToolsetsTab with roles", () => {
+  afterEach(() => {
+    held.permissions = [];
+  });
+
+  it.each([
+    { permissions: [], offered: false },
+    { permissions: ["mcp.toolset.write"], offered: true },
+  ])("offers an internal user holding $permissions a new toolset: $offered", ({ permissions, offered }) => {
+    held.permissions = permissions;
+    vi.mocked(useMCPToolsets).mockReturnValue({ data: [], isLoading: false } as unknown as ReturnType<
+      typeof useMCPToolsets
+    >);
+    vi.mocked(useMCPServers).mockReturnValue({ data: [] } as unknown as ReturnType<typeof useMCPServers>);
+
+    render(
+      <NuqsTestingAdapter hasMemory>
+        <QueryClientProvider client={newQueryClient()}>
+          <MCPToolsetsTab accessToken="sk-test" userRole="Internal User" />
+        </QueryClientProvider>
+      </NuqsTestingAdapter>,
+    );
+
+    expect(screen.queryByRole("button", { name: /new toolset/i }) !== null).toBe(offered);
   });
 });

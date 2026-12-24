@@ -136,6 +136,20 @@ def resolve_configured_oauth2_flow(
     return None
 
 
+def resolve_test_oauth2_flow(
+    *,
+    oauth2_flow: Literal["client_credentials", "authorization_code"] | None,
+    token_url: str | None,
+    client_id: str | None,
+    client_secret: str | None,
+) -> Literal["client_credentials", "authorization_code"] | None:
+    """The grant a test of an unsaved server signs in with."""
+    flow: Final = oauth2_flow or ("client_credentials" if client_id and client_secret and token_url else None)
+    # client_credentials requires token_url to fetch a token; without it the
+    # incoming auth header would be dropped with nothing to replace it.
+    return None if flow == "client_credentials" and not token_url else flow
+
+
 class MCPOAuthIdentityBinding(LiteLLMBaseModel):
     """Per-server policy binding stored per-user OAuth credentials to the authenticated LiteLLM caller.
 

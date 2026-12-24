@@ -1208,22 +1208,29 @@ def test_should_not_pollute_shared_key_with_custom_nonzero_pricing():
 
 
 @pytest.mark.parametrize(
-    "flag",
+    ("flag", "reported_flag"),
     [
-        "supports_regex_lookaround",
-        "supports_assistant_prefill",
-        "supports_sampling_params",
-        "supports_continuation",
-        "supports_bedrock_native_structured_output_by_default",
+        ("supports_regex_lookaround", "supports_regex_lookaround"),
+        ("supports_assistant_prefill", "supports_assistant_prefill"),
+        ("supports_sampling_params", "supports_sampling_params"),
+        ("supports_continuation", "supports_continuation"),
+        (
+            "supports_bedrock_native_structured_output_by_default",
+            "supports_bedrock_native_structured_output_by_default",
+        ),
+        (
+            "bedrock_supports_native_structured_output_by_default_v2",
+            "supports_bedrock_native_structured_output_by_default",
+        ),
     ],
 )
-def test_capability_flag_stays_on_the_deployment_that_set_it(flag: str) -> None:
+def test_capability_flag_stays_on_the_deployment_that_set_it(flag: str, reported_flag: str) -> None:
     """A deployment's capability override must not land on the shared
     ``{provider}/{model}`` key, or every sibling deployment of that model would inherit it."""
     backend_model = "bedrock/us.xai.grok-4.6"
     deploy_id = "grok-deploy-keep-regex"
 
-    builtin_flag = litellm.get_model_info(model=backend_model).get(flag)
+    builtin_flag = litellm.get_model_info(model=backend_model).get(reported_flag)
     model_keys = {
         deploy_id: litellm.model_cost.get(deploy_id),
         backend_model: copy.deepcopy(litellm.model_cost.get(backend_model)),
@@ -1240,7 +1247,7 @@ def test_capability_flag_stays_on_the_deployment_that_set_it(flag: str) -> None:
         )
 
         assert litellm.model_cost[deploy_id][flag] is (not builtin_flag)
-        assert litellm.get_model_info(model=backend_model).get(flag) is builtin_flag
+        assert litellm.get_model_info(model=backend_model).get(reported_flag) is builtin_flag
     finally:
         _restore_model_cost_entries(model_keys)
 
@@ -1343,6 +1350,52 @@ def test_a_sibling_box_questions_flag_reaches_the_shared_key_only_as_true(
         _restore_model_cost_entries(model_keys)
 
 
+@pytest.mark.parametrize(
+    ("catalog_flag", "sibling_flag", "shared_flag"),
+    ((True, False, True), (None, True, True)),
+    ids=("false-keeps-catalog-true", "true-reaches-shared"),
+)
+def test_a_sibling_thinking_binding_flag_reaches_the_shared_key_only_as_true(
+    catalog_flag: bool | None, sibling_flag: bool, shared_flag: bool
+) -> None:
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    backend_model: Final = "anthropic/binding-isolation-check"
+    catalog_row: Final = {
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        **({} if catalog_flag is None else {"supports_thinking_block_binding": catalog_flag}),
+    }
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("unflagged-id", "sibling-id", backend_model)
+    }
+    litellm.model_cost[backend_model] = catalog_row
+    publish(litellm.model_cost)
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "binding-isolation",
+                    "litellm_params": {"model": backend_model},
+                    "model_info": {"id": "unflagged-id"},
+                },
+                {
+                    "model_name": "binding-isolation",
+                    "litellm_params": {"model": backend_model},
+                    "model_info": {"id": "sibling-id", "supports_thinking_block_binding": sibling_flag},
+                },
+            ],
+        )
+
+        assert (
+            AnthropicModelInfo.supports_model_capability(backend_model, "supports_thinking_block_binding", "anthropic")
+            is shared_flag
+        )
+        assert litellm.model_cost["sibling-id"]["supports_thinking_block_binding"] is sibling_flag
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
 def _box_flag_deployment(
     backend_model: str, model_id: str, flag: bool | None, custom_llm_provider: str | None = None
 ) -> DeploymentTypedDict:
@@ -1365,6 +1418,136 @@ def _live_box_router(backend_model: str, deployments: tuple[tuple[str, bool | No
         yield router
     finally:
         router.retire()
+
+
+@pytest.mark.parametrize("opted_out_prefix", ["bedrock/", ""], ids=["prefixed", "unprefixed-model-name"])
+def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output(opted_out_prefix: str) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
+
+    bare_model: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
+    backend_model: Final = f"bedrock/{bare_model}"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("opted-out-id", "sibling-id", bare_model, backend_model)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "native-opt-out",
+                    "litellm_params": {"model": f"{opted_out_prefix}{bare_model}", "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "opted-out-id", "supports_native_structured_output": False},
+                },
+                {
+                    "model_name": "native-default",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "sibling-id"},
+                },
+            ],
+        )
+
+        assert bedrock_chat_uses_native_structured_output(bare_model, "bedrock", {"id": "sibling-id"}) is True
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
+@pytest.mark.parametrize(
+    ("model", "opted_in_prefix"),
+    [
+        ("arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/sibling-opt-in", "bedrock/"),
+        ("us.amazon.nova-lite-v1:0", "bedrock/"),
+        ("us.amazon.nova-lite-v1:0", ""),
+    ],
+    ids=["profile-arn-without-base-model", "named-model", "unprefixed-model-name"],
+)
+def test_a_bedrock_native_output_opt_in_stays_on_its_own_deployment(model: str, opted_in_prefix: str) -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
+
+    backend_model: Final = f"bedrock/{model}"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("opted-in-id", "plain-id", model, backend_model)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "native-opt-in",
+                    "litellm_params": {"model": f"{opted_in_prefix}{model}", "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "opted-in-id", "supports_native_structured_output": True},
+                },
+                {
+                    "model_name": "plain",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "plain-id"},
+                },
+            ],
+        )
+
+        assert bedrock_chat_uses_native_structured_output(model, "bedrock", {"id": "plain-id"}) is False
+        assert (
+            bedrock_chat_uses_native_structured_output(
+                model, "bedrock", {"id": "opted-in-id", "supports_native_structured_output": True}
+            )
+            is True
+        )
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
+def test_a_bedrock_deployment_leaves_the_batch_native_output_choice_of_its_model_as_the_map_set_it() -> None:
+    from litellm.llms.bedrock.common_utils import bedrock_batch_record_takes_native_output
+
+    profile: Final = "us.anthropic.claude-batch-isolation-check"
+    backend_model: Final = f"bedrock/{profile}"
+    response_format: Final = {"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object"}}}
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("batch-isolation-id", profile, backend_model)
+    }
+    litellm.model_cost[profile] = {
+        "litellm_provider": "bedrock",
+        "mode": "chat",
+        "supports_native_structured_output": False,
+        "bedrock_supports_native_structured_output_by_default_v2": True,
+    }
+    publish(litellm.model_cost)
+    try:
+        before_router: Final = bedrock_batch_record_takes_native_output(f"invoke/{profile}", response_format)
+        Router(
+            model_list=[
+                {
+                    "model_name": "batch-isolation",
+                    "litellm_params": {"model": backend_model, "aws_region_name": "us-east-1"},
+                    "model_info": {"id": "batch-isolation-id"},
+                },
+            ],
+        )
+
+        assert bedrock_batch_record_takes_native_output(f"invoke/{profile}", response_format) is before_router
+    finally:
+        _restore_model_cost_entries(model_keys)
+
+
+def test_an_anthropic_native_output_opt_out_still_reaches_its_own_calls() -> None:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    bare_model: Final = "claude-sonnet-4-5-20250929"
+    backend_model: Final = f"anthropic/{bare_model}"
+    model_keys: Final = {
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("anthropic-opted-out-id", bare_model, backend_model)
+    }
+    try:
+        Router(
+            model_list=[
+                {
+                    "model_name": "anthropic-opt-out",
+                    "litellm_params": {"model": backend_model, "api_key": "fake-key"},
+                    "model_info": {"id": "anthropic-opted-out-id", "supports_native_structured_output": False},
+                },
+            ],
+        )
+
+        assert AnthropicConfig().uses_native_structured_output(bare_model) is False
+    finally:
+        _restore_model_cost_entries(model_keys)
 
 
 @pytest.mark.parametrize(

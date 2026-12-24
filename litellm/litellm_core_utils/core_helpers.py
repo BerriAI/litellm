@@ -658,6 +658,13 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
 }
 
 
+_GEMINI_PROMPT_ONLY_BLOCK_REASONS: Final = frozenset({"JAILBREAK", "MODEL_ARMOR"})
+
+CONTENT_FILTER_REASONS: Final = _GEMINI_PROMPT_ONLY_BLOCK_REASONS | frozenset(
+    native for native, mapped in _FINISH_REASON_MAP.items() if mapped == "content_filter"
+)
+
+
 def finish_reason_cuts_generation_short(finish_reason: object) -> bool:
     return (
         not isinstance(finish_reason, str)

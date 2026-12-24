@@ -245,6 +245,38 @@ async def test_cost_map_seconds_suffix_flag_sends_suffixed_duration_and_bills_it
     assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "luma/agent/ray/v3.2/text-to-video",
+        "luma/agent/ray/v3.2/image-to-video",
+        "luma/agent/ray/v3.2/video-to-video",
+        "luma/agent/ray/v3.2/reframe",
+    ],
+)
+@pytest.mark.parametrize(("seconds", "billed_seconds"), [("5s", 5), ("5", 5), (10, 10)])
+async def test_luma_ray_seconds_reach_fal_with_the_suffix_its_duration_enum_needs(
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+    model: str,
+    seconds: str | int,
+    billed_seconds: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        upstream: Final = respx.post(f"https://queue.fal.run/{model}").respond(200, json={"request_id": "luma"})
+        video: Final = await litellm.avideo_generation(
+            model=f"fal_ai/{model}",
+            api_key="synthetic-fal-key",
+            prompt="clip",
+            seconds=seconds,
+        )
+    assert json.loads(upstream.calls.last.request.content) == {"prompt": "clip", "duration": f"{billed_seconds}s"}
+    assert video.seconds == str(billed_seconds)
+    assert video.usage["duration_seconds"] == float(billed_seconds)
+
+
 @pytest.mark.parametrize(
     ("entry", "expected"),
     [

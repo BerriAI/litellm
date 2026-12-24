@@ -1,4 +1,4 @@
-"""What `mcp.server.limits.update` and `mcp.server.metadata.update` may change on a saved MCP server."""
+"""What the permissions to edit an MCP server may change on a saved one."""
 
 import os
 import uuid
@@ -21,6 +21,7 @@ ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 LIMITS: Final = "mcp.server.limits.update"
 METADATA: Final = "mcp.server.metadata.update"
 READ: Final = "mcp.server.read"
+CONNECTION: Final = "mcp.server.connection.update"
 ADMIN_ONLY: Final = {"detail": {"error": "Only a proxy admin can do this. No role includes it."}}
 CHANGED_MEANWHILE: Final = {
     "detail": {"error": "This server changed while you were editing it. Reload it and try again."}
@@ -136,7 +137,6 @@ def test_each_permission_saves_its_own_fields_and_nothing_else(
         ((METADATA,), {"rpm": 7, "description": "new"}, f"Missing: {LIMITS}"),
         ((LIMITS,), {"mcp_info": {"description": "new"}}, f"Missing: {METADATA}"),
         ((LIMITS,), {"mcp_info": {**INFO, "description": "new"}}, None),
-        ((LIMITS, METADATA), {"url": "https://elsewhere.example.com/mcp", "transport": "http"}, None),
         ((METADATA,), {"mcp_info": {**INFO, "mcp_server_cost_info": {"default_cost_per_query": 9}}}, None),
         ((METADATA,), {"mcp_info": INFO}, None),
     ],
@@ -160,6 +160,47 @@ def test_a_refused_edit_names_what_is_missing_and_writes_nothing(
     )
     assert (response.status_code, response.json()) == (403, expected)
     assert _row(server_id) == before
+
+
+@pytest.mark.parametrize(
+    "sent, named",
+    [
+        ({"url": "https://elsewhere.example.com/mcp", "transport": "http"}, "transport, url"),
+        ({"static_headers": {"X-Token": "new"}}, "static_headers"),
+        ({"credentials": {"audience": "new"}}, "credentials"),
+    ],
+    ids=str,
+)
+def test_what_only_an_admin_changes_is_refused_by_name(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...], sent: dict[str, object], named: str
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario)
+    key: Final = _holder(scenario, LIMITS, METADATA, CONNECTION)
+    before: Final = _row(server_id)
+
+    response: Final = second.request("PUT", "/v1/mcp/server", {"server_id": server_id, **sent}, key=key)
+
+    refusal: Final = f"Only a proxy admin can change {named}. No role includes it."
+    assert (response.status_code, response.json()) == (403, {"detail": {"error": refusal}})
+    assert _row(server_id) == before
+
+
+def test_the_connection_permission_changes_only_the_tools_and_settings_sent(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...]
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario)
+    before: Final = _row(server_id)
+    sent: Final = {"allowed_tools": ["search"], "instructions": "new", "timeout": 9}
+
+    response: Final = second.request(
+        "PUT", "/v1/mcp/server", {"server_id": server_id, **sent}, key=_holder(scenario, CONNECTION)
+    )
+
+    assert response.status_code == 202, response.text
+    assert "zq-" not in response.text
+    assert _changed(before, _row(server_id)) == set(sent)
 
 
 def test_the_edit_permissions_open_no_other_write(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
@@ -371,3 +412,41 @@ def test_the_same_persons_ordinary_key_gets_nothing_from_the_role(
     assert response.status_code == 403, response.text
     assert "User is not a proxy admin" in response.text, response.text
     assert _row(server_id) == before
+
+
+def test_with_roles_off_a_role_holder_edits_nothing(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
+    first, _ = two_proxies
+    server_id: Final = _server(first, scenario)
+    gateway: Final = scenario.gateway
+    people: Final = (
+        _person(scenario, LIMITS, METADATA, CONNECTION),
+        scenario.user(user_role="internal_user"),
+    )
+    keys: Final = tuple(signed_in(gateway, scenario, person) for person in people)
+    before: Final = _row(server_id)
+    sent: Final = {"server_id": server_id, "rpm": 7}
+
+    held, plain = (gateway.request("PUT", "/v1/mcp/server", sent, key=key) for key in keys)
+
+    assert (held.status_code, held.json()) == (plain.status_code, plain.json())
+    assert held.status_code == 403, held.text
+    assert _row(server_id) == before
+
+
+@pytest.mark.parametrize("sent", [{"allowed_tools": []}, {"timeout": 9}, {"instructions": "new"}], ids=str)
+def test_only_an_admin_changes_the_tools_or_settings_of_a_server_with_the_gateways_power(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...], sent: dict[str, object]
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario)
+    write_rows("UPDATE \"LiteLLM_MCPServerTable\" SET auth_type = 'aws_sigv4' WHERE server_id = %s", (server_id,))
+    key: Final = _holder(scenario, CONNECTION, LIMITS)
+    before: Final = _row(server_id)
+
+    refused: Final = second.request("PUT", "/v1/mcp/server", {"server_id": server_id, **sent}, key=key)
+    unchanged: Final = _row(server_id)
+    limited: Final = second.request("PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 7}, key=key)
+
+    assert (refused.status_code, refused.json()) == (403, ADMIN_ONLY), refused.text
+    assert unchanged == before
+    assert limited.status_code == 202, limited.text

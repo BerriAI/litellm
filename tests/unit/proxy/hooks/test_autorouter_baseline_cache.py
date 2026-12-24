@@ -177,6 +177,7 @@ async def _call(
     trusted: bool = True,
     messages: str = _MESSAGES_JSON,
     explicit_logging: bool = True,
+    request: Mapping[str, JsonValue] = MappingProxyType({}),
 ) -> None:
     invoke: Final = target.anthropic_messages if target else litellm.anthropic_messages  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # legacy native call signatures
     options: Final = _NativeOptions() if target else _NativeOptions(api_key="test-selected", num_retries=0)
@@ -185,6 +186,7 @@ async def _call(
         max_tokens=16,
         stream=_stream(logging_obj),
         messages=_MESSAGES.validate_json(messages),
+        **request,
         **options,
         **_kwargs(logging_obj, trusted, explicit_logging=explicit_logging),
     )
@@ -278,6 +280,27 @@ async def test_native_logging_captures_usage_without_publishing_hypothetical_sav
     assert captured.observation.outcome == "complete"
     assert captured.observation.baseline_equivalent == baseline
     assert captured.observation.usage is not None and captured.observation.usage.completion_tokens == 10
+    assert captured.observation.plan is not None and captured.observation.plan.total_tokens == 6000
+
+
+@pytest.mark.parametrize(
+    "request_fields",
+    (
+        pytest.param({"resumption": {"type": "enabled"}}, id="resumption"),
+        pytest.param({"server_timeout_minutes": 30}, id="server-timeout"),
+    ),
+)
+async def test_baseline_is_still_counted_when_the_request_asks_for_resumption(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, JsonValue]
+) -> None:
+    rig: Final = _Rig(monkeypatch)
+    with _transport(_upstream) as upstream:
+        await _call(rig.router, rig.logging(), request=request_fields)
+        captured: Final = _observation(await rig.capture.payload())
+    sent: Final = upstream.calls.last.request
+    assert sent.headers["anthropic-beta"] == "resumption-2026-10-08"
+    assert {key: value for key, value in json.loads(sent.content).items() if key in request_fields} == request_fields
+    assert captured.observation.reason is None, captured.observation.reason
     assert captured.observation.plan is not None and captured.observation.plan.total_tokens == 6000
 
 

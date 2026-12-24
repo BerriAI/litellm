@@ -105,6 +105,7 @@ describe("ProposalEditor", () => {
     };
     const earlier: ChangeDetail = {
       id: "p1",
+      resource_type: "agent",
       resource_id: "agent-1",
       team_id: "team-1",
       kind: "proposal_edit",
@@ -115,6 +116,7 @@ describe("ProposalEditor", () => {
       created_by: "sam",
       created_at: "2026-09-01T12:00:00Z",
       decided_by: "ada",
+      decided_at: "2026-09-02T12:00:00Z",
       note: null,
       config: null,
       diff: null,

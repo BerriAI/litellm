@@ -14,6 +14,8 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS
@@ -201,11 +203,13 @@ def _get_models_from_access_groups(
     model_access_groups: dict[str, list[str]],
     all_models: list[str],
     include_model_access_groups: bool | None = False,
-    proxy_model_list: Sequence[str] | None = None,
+    proxy_model_list: Collection[str] | None = None,
 ) -> list[str]:
     # a grant naming both a deployed model and an access group means both at runtime
     # (_check_model_access_helper unions them), so listings must keep the literal too
-    deployed_model_names: Final = frozenset(proxy_model_list or ())
+    deployed_model_names: Final = (
+        proxy_model_list if isinstance(proxy_model_list, AbstractSet) else frozenset(proxy_model_list or ())
+    )
     kept_models: Final = [
         model
         for model in all_models
@@ -289,15 +293,77 @@ def get_key_models(
     return all_models
 
 
-def _team_uses_configured_name(registry: RouterRegistry, team_id: str | None, name: str, group: str) -> bool:
-    if team_id is None:
-        return False
-    return any(
-        _deployment_team_id(deployment) == team_id
-        and not _model_info_field(deployment, "team_public_model_name")
-        and isinstance(groups := _model_info_field(deployment, "access_groups"), list)
-        and group in groups
-        for deployment in registry.deployments(name, source="named") or ()
+_ACCESS_GROUPS: Final = TypeAdapter(list[object])
+_DEPLOYMENTS_SCANNED_PER_NAMED_LOOKUP: Final = 16
+
+
+def _deployments_named_any_of(registry: RouterRegistry, names: frozenset[str]) -> Iterable[object]:
+    deployments: Final = registry.all()
+    if len(names) * _DEPLOYMENTS_SCANNED_PER_NAMED_LOOKUP >= len(deployments):
+        return deployments
+    return itertools.chain.from_iterable(registry.deployments(name, source="named") or () for name in names)
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnNameGroup:
+    name: str
+    group: str
+    has_public_name: bool
+
+
+def _own_name_groups(deployment: object, team_id: str, team_only_names: frozenset[str]) -> tuple[_OwnNameGroup, ...]:
+    if not is_str_keyed_mapping(deployment):
+        return ()
+    name: Final = deployment.get("model_name")
+    if not isinstance(name, str) or name not in team_only_names or _deployment_team_id(deployment) != team_id:
+        return ()
+    groups: Final = _model_info_field(deployment, "access_groups")
+    if not isinstance(groups, list):
+        return ()
+    has_public_name: Final = bool(_model_info_field(deployment, "team_public_model_name"))
+    return tuple(
+        _OwnNameGroup(name, group, has_public_name)
+        for group in _ACCESS_GROUPS.validate_python(groups)
+        if isinstance(group, str)
+    )
+
+
+def _team_own_name_groups(
+    deployments: Iterable[object], team_id: str | None, team_only_names: frozenset[str]
+) -> frozenset[_OwnNameGroup]:
+    if team_id is None or not team_only_names:
+        return frozenset()
+    return frozenset(
+        itertools.chain.from_iterable(
+            _own_name_groups(deployment, team_id, team_only_names) for deployment in deployments
+        )
+    )
+
+
+def _alias_targets(registry: RouterRegistry, names: frozenset[str]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            alias: target
+            for alias in registry.aliases()
+            if alias in names and (target := registry.resolve(alias, kind="alias")) is not None and "*" not in target
+        }
+    )
+
+
+def _is_listed_alias(item: object) -> bool:
+    return isinstance(item, str) or (is_str_keyed_mapping(item) and item.get("hidden") is not True)
+
+
+def _public_name_alias_targets(registry: RouterRegistry, public_names: AbstractSet[str]) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            alias: target
+            for alias, item in registry.aliases().items()
+            if _is_listed_alias(item)
+            and (target := registry.resolve(alias, kind="alias")) is not None
+            and "*" not in target
+            and target in public_names
+        }
     )
 
 
@@ -312,6 +378,15 @@ def team_visible_model_access_groups(
     shared_names: Final = frozenset(registry.names())
     own_team_names: Final = sorted(registry.names(kind="team_public", team_id=team_id)) if team_id is not None else []
     own_team_groups: Final = {name: registry.access_groups(model_name=name, team_id=team_id) for name in own_team_names}
+    access_groups: Final = registry.access_groups()
+    team_only_names: Final = frozenset(itertools.chain.from_iterable(access_groups.values())) - shared_names
+    own_name_groups: Final = _team_own_name_groups(
+        _deployments_named_any_of(registry, team_only_names), team_id, team_only_names
+    )
+    own_configured_names: Final = frozenset((own.name, own.group) for own in own_name_groups if not own.has_public_name)
+    own_alias_target_groups: Final = frozenset((own.name, own.group) for own in own_name_groups)
+    own_alias_targets: Final = _alias_targets(registry, team_only_names)
+    own_public_name_aliases: Final = _public_name_alias_targets(registry, own_team_groups.keys())
     return {
         group: list(
             dict.fromkeys(
@@ -319,13 +394,16 @@ def team_visible_model_access_groups(
                     *(
                         member
                         for member in members
-                        if member in shared_names or _team_uses_configured_name(registry, team_id, member, group)
+                        if member in shared_names
+                        or (member, group) in own_configured_names
+                        or (own_alias_targets.get(member), group) in own_alias_target_groups
                     ),
                     *(name for name in own_team_names if group in own_team_groups[name]),
+                    *(alias for alias, target in own_public_name_aliases.items() if group in own_team_groups[target]),
                 )
             )
         )
-        for group, members in registry.access_groups().items()
+        for group, members in access_groups.items()
     }
 
 
@@ -334,12 +412,16 @@ def get_team_models(
     proxy_model_list: list[str],
     model_access_groups: dict[str, list[str]],
     include_model_access_groups: bool | None = False,
+    deployed_model_names: AbstractSet[str] | None = None,
 ) -> list[str]:
     """
     Returns:
     - List of model name strings
     - Empty list if no models set
     - If model_access_groups is provided, only return models that are in the access groups
+
+    A caller resolving many teams against one ``proxy_model_list`` passes it as a set in
+    ``deployed_model_names`` too, so each team does not rebuild it.
     """
     expands_to_proxy_models: Final = (
         SpecialModelNames.all_team_models.value in team_models
@@ -355,7 +437,7 @@ def get_team_models(
         model_access_groups=model_access_groups,
         all_models=list(dict.fromkeys((*named_models, *expansion))),
         include_model_access_groups=include_model_access_groups,
-        proxy_model_list=proxy_model_list,
+        proxy_model_list=deployed_model_names if deployed_model_names is not None else proxy_model_list,
     )
 
     verbose_proxy_logger.debug("ALL TEAM MODELS - %s", len(all_models))
@@ -516,7 +598,7 @@ def _intersect_key_and_team_models(
     effective_team_models: Final = tuple(
         model for model in team_models if model != SpecialModelNames.no_default_models.value
     )
-    if not effective_key_models or not effective_team_models:
+    if not effective_key_models or not (effective_team_models or team_model_aliases):
         return ModelListing(())
 
     if not _GRANTS_EVERY_MODEL.isdisjoint(effective_key_models):
