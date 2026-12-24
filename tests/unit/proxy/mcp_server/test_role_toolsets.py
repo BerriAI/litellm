@@ -64,10 +64,15 @@ class _Table:
         return self.rows
 
 
+async def _no_accounts(query: str, *args: object) -> list[object]:
+    return []
+
+
 def _database(*toolset: MCPToolsetTool, servers: Sequence[object] = SAVED) -> SimpleNamespace:
     """A Prisma client that only has a writer, holding these servers and one toolset with these tools."""
     return SimpleNamespace(
         writer_db=SimpleNamespace(
+            query_raw=_no_accounts,
             litellm_mcpservertable=_Table(servers),
             litellm_mcptoolsettable=_Table((SimpleNamespace(model_dump=_toolset(toolset).model_dump),)),
         )
