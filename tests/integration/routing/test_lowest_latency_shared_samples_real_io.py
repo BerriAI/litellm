@@ -144,6 +144,31 @@ async def test_a_redis_that_refuses_scripts_still_gets_the_workers_map(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal",
+    ["ERR unknown command 'EVALSHA'", "ERR command eval not supported for normal user"],
+    ids=["unknown-command", "not-supported"],
+)
+async def test_a_redis_whose_reply_refuses_the_script_still_gets_the_workers_map(
+    redis_server: OwnedRedis, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    worker: Final = _worker(redis_server)
+    redis_cache: Final = worker.router_cache.redis_cache
+    assert redis_cache is not None
+
+    def refused(script: str) -> Callable[[Sequence[str], Sequence[str | int]], Awaitable[object]]:
+        async def merged(keys: Sequence[str], args: Sequence[str | int]) -> object:
+            raise ResponseError(refusal)
+
+        return merged
+
+    monkeypatch.setattr(redis_cache, "async_register_script", refused)
+    await _succeed(worker, "ours", 2.0)
+
+    assert await _shared_samples(redis_server, "latency_normalized") == {"ours": [2.0]}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
 async def test_samples_saved_by_an_older_version_survive_the_first_merge(
     redis_server: OwnedRedis, sync_mode: bool

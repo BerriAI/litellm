@@ -178,6 +178,7 @@ _SHARED_LATENCY_MAP: Final = TypeAdapter(Mapping[str, Mapping[str, object]])
 _MERGE_REPLY: Final = TypeAdapter(tuple[str | bytes, int, int])
 _SAMPLES: Final = TypeAdapter(Sequence[float])
 _UNREADABLE_SHARED_MAP: Final = "unreadable latency map"
+_SCRIPT_REFUSALS: Final = ("unknown command", "not supported")
 
 
 def _script_readable(latency_map: Mapping[str, Mapping[str, object]]) -> Mapping[str, Mapping[str, object]]:
@@ -209,7 +210,7 @@ def _refused_the_script(error: Exception) -> bool:
     )
 
     return isinstance(error, (NotImplementedError, NoPermissionError)) or (
-        isinstance(error, ResponseError) and "unknown command" in f"{error}".lower()
+        isinstance(error, ResponseError) and any(refusal in f"{error}".lower() for refusal in _SCRIPT_REFUSALS)
     )
 
 
