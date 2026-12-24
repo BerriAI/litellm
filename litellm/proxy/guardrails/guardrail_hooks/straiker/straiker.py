@@ -1204,26 +1204,13 @@ class StraikerGuardrail(CustomGuardrail):
         # Blocked conversations by session, so a resend or a conversation grown past a blocked
         # turn is blocked again here: Straiker de-duplicates turns it has already scored per
         # session and answers a replay `allow`, whatever the original verdict was (measured
-        # 2026-09-20). Shared in this process by the copies of one guardrail on one Straiker agent,
-        # since a pooled copy that did not see the block would otherwise get that `allow`; another
-        # process asks Straiker.
+        # 2026-09-20). Shared in this process by every copy of one guardrail in one mode, since every
+        # copy used to run on each request, so any copy's block held for the whole pool, and a pooled
+        # copy that did not see the block would otherwise get that `allow`; another process asks Straiker.
         self._v3_blocked_turns = (
             blocked_turns
             if blocked_turns is not None
-            else _v3_blocked_turns_of(
-                hashlib.sha256(
-                    json.dumps(
-                        [
-                            self.guardrail_name,
-                            self.api_base,
-                            api_key,
-                            self.agent_ref,
-                            self.client,
-                            sorted(self.custom_headers.items()),
-                        ]
-                    ).encode()
-                ).hexdigest()
-            )
+            else _v3_blocked_turns_of(json.dumps([self.guardrail_name, _configured_modes(self.event_hook)]))
         )
 
         self.configured_modes = _configured_modes(self.event_hook)
