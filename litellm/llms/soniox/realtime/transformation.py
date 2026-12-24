@@ -75,8 +75,9 @@ _FINALIZED_TOKEN: Final = "<fin>"
 _STARTED_STREAM_CHANGE: Final = "Soniox realtime can't change the session once the stream has started"
 _SONIOX_CONTEXT: Final = TypeAdapter(SonioxContext)
 # Soniox caps context at 8,000 tokens (https://soniox.com/docs/stt/concepts/context). Measured against its API, it
-# counts at most one token per UTF-8 byte of a character, about four and a half per emoji, one more per separate
-# string such as each term, and a few for the request itself, so this estimate stays at or above Soniox's count
+# counts at most one token per UTF-8 byte of a character, about four and a half per emoji, about one more per term,
+# about three more per general or translation entry, and a few for the request, so adding two per string and one per
+# entry keeps this estimate above Soniox's count
 _MAX_CONTEXT_TOKENS: Final = 8_000
 _CONTEXT_REQUEST_TOKENS: Final = 32
 _CONTEXT_DROPPED: Final = (
@@ -250,14 +251,14 @@ def _merged_context(
 
 
 def _string_tokens(text: str) -> int:
-    return 1 + len(text.encode()) + sum(1 for character in text if ord(character) > 0xFFFF)
+    return 2 + len(text.encode()) + sum(1 for character in text if ord(character) > 0xFFFF)
 
 
 def _item_tokens(item: JsonValue) -> int:
     if isinstance(item, str):
         return _string_tokens(item)
     if isinstance(item, dict):
-        return sum(_string_tokens(value) for value in item.values() if isinstance(value, str))
+        return 1 + sum(_string_tokens(value) for value in item.values() if isinstance(value, str))
     return 0
 
 
@@ -318,10 +319,18 @@ def _updated_session(started: SonioxSessionOptions, later: SonioxSessionOptions)
     )
 
 
+def _within_context_limit(context: Mapping[str, JsonValue]) -> bool:
+    return _estimated_context_tokens(context) <= _MAX_CONTEXT_TOKENS
+
+
 def _session_overrides(session: SonioxSessionOptions, configured: SonioxRealtimeOptions) -> _SessionOverrides:
     session_context: Final = _merged_context(session.prompt, session.context)
-    merged: Final = _merged_context(configured.context, session_context) if session_context else None
-    fits: Final = merged is None or _estimated_context_tokens(merged) <= _MAX_CONTEXT_TOKENS
+    merged: Final = (
+        _merged_context(configured.context, session_context)
+        if session_context and _within_context_limit(session_context)
+        else None
+    )
+    fits: Final = not session_context or (merged is not None and _within_context_limit(merged))
     return _SessionOverrides(
         context=merged if fits else None,
         enable_speaker_diarization=session.enable_speaker_diarization,

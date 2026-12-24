@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+import time
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -346,8 +347,13 @@ def test_a_session_context_within_soniox_limit_is_sent_however_long_its_json(con
     [
         {"terms": [f"t{index:03d}" for index in range(1_600)]},
         {"general": [{"key": f"k{index % 10}", "value": f"v{index:04d}"} for index in range(1_000)]},
+        {"general": [{"key": "k", "value": ""} for _ in range(2_600)]},
+        {
+            "general": [{"key": "k", "value": "v"} for _ in range(1_008)],
+            "terms": [str(index) for index in range(1_009)],
+        },
     ],
-    ids=["1600_short_terms", "1000_short_general_entries"],
+    ids=["1600_short_terms", "1000_short_general_entries", "2600_empty_general_values", "general_and_terms_mix"],
 )
 def test_a_session_context_of_many_short_items_counts_a_token_per_item(context: dict[str, object]):
     config: Final = SonioxRealtimeConfig()
@@ -358,6 +364,19 @@ def test_a_session_context_of_many_short_items_counts_a_token_per_item(context: 
 
     assert "context" not in start
     assert _types(tuple(_started_events(config))) == ["session.created", "error"]
+
+
+def test_an_oversized_session_context_is_left_out_before_it_is_merged_with_a_large_deployment_list():
+    deployment_context: Final = {"terms": [f"deployment{index:05d}" for index in range(10_000)]}
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
+    session_terms: Final = [f"t{index}" for index in range(400_000)]
+    update: Final = _session_update({"transcription": {"context": {"terms": session_terms}}})
+
+    started_at: Final = time.perf_counter()
+    start: Final = _start_request(config.transform_realtime_request(update, MODEL))
+
+    assert time.perf_counter() - started_at < 10
+    assert start["context"] == deployment_context
 
 
 def test_a_deployment_context_past_the_limit_is_still_sent_when_the_session_adds_none():
