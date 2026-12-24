@@ -18,6 +18,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
+    float_of,
     get_parent_otel_span_from_kwargs,
     require_get,
     safe_divide_seconds,
@@ -95,6 +96,19 @@ def _shared_minute(now: datetime) -> str:
 def _shared_usage_key(model_group: str, deployment_id: str, minute: str, kind: Literal["tpm", "rpm"]) -> str:
     """Length-prefixing the group keeps keys unambiguous when a group or deployment id contains ``:``."""
     return f"{_SHARED_USAGE_KEY_PREFIX}:{len(model_group)}:{model_group}:{deployment_id}:{minute}:{kind}"
+
+
+def _deployment_limits(deployment: Mapping[str, object]) -> tuple[float, float]:
+    params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
+    info: Final = as_str_mapping(deployment.get("model_info")) or {}
+
+    def limit(key: Literal["rpm", "tpm"]) -> float:
+        for section in (deployment, params, info):
+            if (value := section.get(key)) is not None:
+                return float_of(value)
+        return float("inf")
+
+    return limit("tpm"), limit("rpm")
 
 
 def _limited_deployment_id(deployment: Mapping[str, object]) -> str | None:
@@ -586,7 +600,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
     def _get_available_deployments(
         self,
         model_group: str,
-        healthy_deployments: list,
+        healthy_deployments: list[Mapping[str, object]],
         input_tokens: Callable[[object], int],
         request_kwargs: dict | None = None,
         request_count_dict: dict | None = None,
@@ -612,8 +626,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
         all_deployments = request_count_dict
         for d in healthy_deployments:
             ## if healthy deployment not yet used
-            if d["model_info"]["id"] not in all_deployments:
-                all_deployments[d["model_info"]["id"]] = {
+            if (deployment_id := subscript(d["model_info"], "id")) not in all_deployments:
+                all_deployments[deployment_id] = {
                     "latency_normalized": [0],
                     precise_minute: {"tpm": 0, "rpm": 0},
                 }
@@ -630,25 +644,13 @@ class LowestLatencyLoggingHandler(CustomLogger):
             ## get the item from model list
             _deployment = None
             for m in healthy_deployments:
-                if item == m["model_info"]["id"]:
+                if item == subscript(m["model_info"], "id"):
                     _deployment = m
 
             if _deployment is None:
                 continue  # skip to next one
 
-            _deployment_tpm = (
-                _deployment.get("tpm", None)
-                or _deployment.get("litellm_params", {}).get("tpm", None)
-                or _deployment.get("model_info", {}).get("tpm", None)
-                or float("inf")
-            )
-
-            _deployment_rpm = (
-                _deployment.get("rpm", None)
-                or _deployment.get("litellm_params", {}).get("rpm", None)
-                or _deployment.get("model_info", {}).get("rpm", None)
-                or float("inf")
-            )
+            _deployment_tpm, _deployment_rpm = _deployment_limits(_deployment)
             item_latency = item_map.get("latency_normalized", [])
             item_ttft_latency = item_map.get("time_to_first_token_seconds", [])
             item_rpm = item_map.get(precise_minute, {}).get("rpm", 0)
@@ -673,13 +675,15 @@ class LowestLatencyLoggingHandler(CustomLogger):
             # -------------- #
             # We use _latency_per_deployment to log to langfuse, slack - this is not used to make a decision on routing
             # this helps a user to debug why the router picked a specfic deployment      #
-            _deployment_api_base = _deployment.get("litellm_params", {}).get("api_base", "")
+            _deployment_api_base = require_get(_deployment.get("litellm_params", {})).get("api_base", "")
             if _deployment_api_base is not None:
                 _latency_per_deployment[_deployment_api_base] = selected_latency
             # -------------- #
             # End of Debugging Logic
             # -------------- #
 
+            if _deployment_tpm == 0 or _deployment_rpm == 0:
+                continue
             if shared is not None and (
                 shared[0] + input_tokens(_deployment) > _deployment_tpm or shared[1] + 1 > _deployment_rpm
             ):
