@@ -198,13 +198,6 @@ def _target_repr(value: object) -> str:
 _DEFAULT_REDIS_PORT: Final[str] = "6379"
 
 
-def _effective_default_redis_port() -> str:
-    env_port: Final = _redis_kwargs_from_environment().get("port")
-    if env_port not in (None, ""):
-        return _target_repr(env_port)
-    return _DEFAULT_REDIS_PORT
-
-
 def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str, object]) -> bool:
     """Whether a stored credential may be restored for this request.
 
@@ -217,26 +210,32 @@ def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str
     target, and have the proxy send the stored secret to a Redis of their choosing.
 
     Non-secret target fields (host/port/nodes/service) must be supplied and match
-    in normalized form, so equivalent representations (port "6379" vs 6379, or
-    an omitted saved port matching the effective default from REDIS_PORT / 6379)
-    are not seen as a change while an omitted, added, or different value is. ``url``
-    is the exception: it is itself the secret and the form never re-prefills it,
-    so a redacted or omitted url means "keep the stored url" (same target) and
-    only a different supplied url blocks reuse.
+    in normalized form, so equivalent representations (port "6379" vs 6379, or an
+    omitted saved field echoed back from the REDIS_* environment overlay / default
+    port 6379) are not seen as a change while an omitted, added, or different value
+    is. ``url`` is the exception: it is itself the secret and the form never
+    re-prefills it, so a redacted or omitted url means "keep the stored url" (same
+    target) and only a different supplied url blocks reuse.
     """
+    effective_saved: Final = _resolve_cache_url_precedence(_overlay_environment(saved))
     for field in _CONNECTION_TARGET_FIELDS:
         saved_value = saved.get(field)
         incoming_value = incoming.get(field)
         if saved_value in (None, "", [], {}):
+            if not _has_connection_target(incoming_value):
+                continue
+            effective_value = effective_saved.get(field)
+            if effective_value not in (None, "", [], {}):
+                if _target_repr(incoming_value) == _target_repr(effective_value):
+                    continue
+                return False
             if (
                 field == "port"
-                and _has_connection_target(saved.get("host"))
-                and _target_repr(incoming_value) == _effective_default_redis_port()
+                and _has_connection_target(effective_saved.get("host"))
+                and _target_repr(incoming_value) == _DEFAULT_REDIS_PORT
             ):
                 continue
-            if _has_connection_target(incoming_value):
-                return False
-            continue
+            return False
         if field == "url":
             if incoming_value in (None, "", _REDACTED_VALUE):
                 continue  # url kept as-is (same target)

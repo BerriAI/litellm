@@ -1472,6 +1472,35 @@ def test_merge_over_saved_preserves_secret_for_default_redis_port_when_saved_omi
         assert "password" not in merged
 
 
+def test_merge_over_saved_preserves_secret_when_echoing_env_overlaid_host_and_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE
+
+    monkeypatch.setenv("REDIS_HOST", "env-redis")
+    monkeypatch.setenv("REDIS_PORT", "6380")
+
+    saved: Final[dict[str, object]] = {
+        "type": "redis",
+        "redis_startup_nodes": [{"host": "cluster-node-1", "port": "6379"}],
+        "password": "cluster-secret",
+    }
+    incoming_noop: Final[dict[str, object]] = {
+        "type": "redis",
+        "redis_startup_nodes": [{"host": "cluster-node-1", "port": "6379"}],
+        "host": "env-redis",
+        "port": "6380",
+        "password": _REDACTED_VALUE,
+    }
+    assert _merge_over_saved(incoming_noop, saved)["password"] == "cluster-secret"
+
+    incoming_different_host: Final[dict[str, object]] = {
+        **incoming_noop,
+        "host": "other-redis",
+    }
+    assert "password" not in _merge_over_saved(incoming_different_host, saved)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("yaml_litellm_settings", "expected_key"),
