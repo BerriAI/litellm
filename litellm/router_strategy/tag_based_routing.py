@@ -448,6 +448,18 @@ def _inherited_constraint_sets(
     return frozenset(inherited_required), frozenset(inherited_excluded)
 
 
+def _policy_inherited_tags(
+    request_kwargs: _RequestKwargsLike, metadata_variable_name: Literal["metadata", "litellm_metadata"]
+) -> object:
+    # A LiteLLM-run batch row sends its own litellm_metadata beside the metadata the proxy
+    # stamped with the key's policy, so a bucket the proxy never stamped takes it from there.
+    buckets: Final = (
+        as_str_mapping(request_kwargs.get(metadata_variable_name)),
+        as_str_mapping(request_kwargs.get("metadata")),
+    )
+    return next((bucket["inherited_tags"] for bucket in buckets if bucket and "inherited_tags" in bucket), None)
+
+
 def _tags_that_route(request_tags: Sequence[str], metadata: object, routing_prefix: str) -> tuple[str, ...]:
     if not routing_prefix:
         return tuple(request_tags)
@@ -625,11 +637,11 @@ async def get_deployments_for_tag(
             _tags_that_route(request_tags or (), metadata, routing_prefix)
         )
         inherited_required_set, inherited_excluded_set = _inherited_constraint_sets(
-            metadata.get("inherited_tags"), routing_prefix
+            _policy_inherited_tags(request_kwargs, metadata_variable_name), routing_prefix
         )
 
-        excluded_set: Final = frozenset(excluded_patterns)
-        required_set: Final = frozenset(required_tags)
+        excluded_set: Final = frozenset(excluded_patterns) | (inherited_excluded_set or frozenset[str]())
+        required_set: Final = frozenset(required_tags) | (inherited_required_set or frozenset[str]())
         allowed_deployments: Final = _exclude_deployments(healthy_deployments, excluded_set)
         candidates: Final = _require_all_tags(allowed_deployments, required_set)
 

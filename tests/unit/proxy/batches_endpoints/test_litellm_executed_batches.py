@@ -759,6 +759,33 @@ async def test_create_dispatches_each_row_with_the_key_team_and_project_tags_as_
     assert inherited == [("key-tag", "shared", "&region:eu", "project-tag")] * 2
 
 
+def tagged_deployment(answer: str, tags: list[str]) -> dict[str, object]:
+    return {
+        "model_name": BATCH_MODEL,
+        "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-test", "mock_response": answer, "tags": tags},
+    }
+
+
+@pytest.mark.parametrize("key_tags", [["&gpu"], ["!cpu"]])
+async def test_rows_that_set_their_own_tags_stay_on_the_deployments_the_key_tags_allow(key_tags: list[str]) -> None:
+    tagged_router: Final = Router(
+        model_list=[tagged_deployment("gpu", ["gpu", "fast"]), tagged_deployment("cpu", ["cpu", "fast"])],
+        enable_tag_filtering=True,
+    )
+    rows: Final = tuple(chat_row(f"row-{i}", f"hi {i}", litellm_metadata={"tags": ["fast"]}) for i in range(16))
+    harness: Final = make_runner(
+        content=jsonl(*rows), user=UserAPIKeyAuth(api_key="sk-batch-key", metadata={"tags": key_tags})
+    )
+    harness.router.acompletion.side_effect = tagged_router.acompletion
+    await harness.create_and_finish()
+
+    served: Final = {
+        line["response"]["body"]["choices"][0]["message"]["content"]
+        for line in harness.uploads.calls[0].lines().values()
+    }
+    assert served == {"gpu"}
+
+
 @pytest.mark.parametrize(
     ("key_metadata", "team_metadata", "stored"),
     [

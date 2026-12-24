@@ -3647,3 +3647,62 @@ def test_litellm_provisioned_tags_are_not_routing_tags() -> None:
     }
 
     assert tuple(get_routing_tags_from_request_kwargs(request_kwargs)) == ("region-b",)
+
+
+async def _pool_for_request(router: litellm.Router, request_kwargs: dict[str, object]) -> frozenset[str]:
+    from litellm.router_strategy.tag_based_routing import get_tag_metadata_variable_name_from_kwargs
+
+    request_deployments: Final = router.registry().deployments("chat")
+    deployments: Final = await get_deployments_for_tag(
+        ctx=router._core_ctx,
+        model="chat",
+        healthy_deployments=request_deployments,
+        request_deployments=request_deployments,
+        request_kwargs=request_kwargs,
+        metadata_variable_name=get_tag_metadata_variable_name_from_kwargs(request_kwargs),
+    )
+    return frozenset(deployment["model_info"]["id"] for deployment in deployments)
+
+
+def _batch_row_request(policy_tags: list[str], row_tags: list[str], shape: str) -> dict[str, object]:
+    proxy_metadata: Final = {"tags": list(policy_tags), "inherited_tags": tuple(policy_tags)}
+    if shape == "row_litellm_metadata":
+        return {"metadata": proxy_metadata, "litellm_metadata": {"tags": row_tags}}
+    return {"litellm_metadata": {**proxy_metadata, "_routing_request_tags": row_tags}}
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("shape", ["row_litellm_metadata", "routing_request_tags"])
+@pytest.mark.parametrize("policy_tags", [["&gpu"], ["!cpu"]])
+async def test_key_required_and_excluded_tags_constrain_a_request_routed_by_its_own_tags(
+    policy_tags: list[str], shape: str
+) -> None:
+    router: Final = _tag_router(
+        [_deployment("gpu", ["gpu", "fast"]), _deployment("cpu", ["cpu", "fast"])], tag_routing_prefix=""
+    )
+
+    assert await _pool_for_request(router, _batch_row_request(policy_tags, ["fast"], shape)) == {"gpu"}
+
+
+@pytest.mark.asyncio()
+@pytest.mark.parametrize("shape", ["row_litellm_metadata", "routing_request_tags"])
+async def test_key_required_tag_no_deployment_carries_refuses_a_request_routed_by_its_own_tags(shape: str) -> None:
+    router: Final = _tag_router(
+        [_deployment("gpu", ["gpu", "fast"]), _deployment("cpu", ["cpu", "fast"])], tag_routing_prefix=""
+    )
+
+    with pytest.raises(ValueError, match=RouterErrors.no_deployments_with_tag_routing.value):
+        await _pool_for_request(router, _batch_row_request(["&tpu"], ["fast"], shape))
+
+
+@pytest.mark.asyncio()
+async def test_provider_metadata_inherited_tags_never_override_the_stamped_policy_bucket() -> None:
+    router: Final = _tag_router(
+        [_deployment("gpu", ["gpu", "fast"]), _deployment("cpu", ["cpu", "fast"])], tag_routing_prefix=""
+    )
+    request_kwargs: Final = {
+        "metadata": {"tags": ["&cpu"], "inherited_tags": ["&cpu"]},
+        "litellm_metadata": {"tags": ["fast"], "inherited_tags": []},
+    }
+
+    assert await _pool_for_request(router, request_kwargs) == {"gpu", "cpu"}
