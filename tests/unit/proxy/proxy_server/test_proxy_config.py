@@ -3334,16 +3334,21 @@ async def test_bucket_config_reload_reads_no_secret_while_the_file_is_unchanged(
     assert _model_names(router) == {"luna-fast"}
 
 
-class _RecordingSecretManager(_CountingSecretManager):
+class _RecordingSecretManager(CustomSecretManager):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(secret_manager_name="luna-vault")
         self.names: tuple[str, ...] = ()
 
     def sync_read_secret(
         self, secret_name: str, optional_params: object = None, timeout: object = None, **kwargs: object
-    ) -> str:
+    ) -> str | None:
         self.names = (*self.names, secret_name)
-        return super().sync_read_secret(secret_name)
+        return "luna-vault-key" if secret_name == "LUNA_VAULT_KEY" else None
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: object = None, timeout: object = None, **kwargs: object
+    ) -> str | None:
+        return self.sync_read_secret(secret_name)
 
 
 @pytest.mark.asyncio
