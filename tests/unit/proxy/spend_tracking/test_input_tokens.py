@@ -851,3 +851,25 @@ def test_a_decisions_input_holding_an_image_or_file_part_is_left_uncounted(part:
     }
 
     assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL, decisions=True) is None
+
+
+@pytest.mark.parametrize("media_type", ["image", "audio", "video", "document"])
+@pytest.mark.parametrize("as_list", [True, False])
+def test_a_google_format_decisions_input_holding_a_media_block_is_left_uncounted(
+    media_type: str, as_list: bool
+) -> None:
+    media: Final = {"type": media_type, "uri": "https://example.com/receipt"}
+    body: Final = {
+        **DECISIONS_BODY,
+        "input": [{"type": "text", "text": "is this a refund?"}, media] if as_list else media,
+    }
+
+    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL, decisions=True) is None
+
+
+def test_a_google_format_decisions_input_of_text_blocks_is_counted() -> None:
+    body: Final = {**DECISIONS_BODY, "input": [{"type": "text", "text": "is this a refund?"}]}
+
+    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL, decisions=True) == _sent_tokens(
+        body["input"]
+    ) + _sent_tokens(body["questions"])

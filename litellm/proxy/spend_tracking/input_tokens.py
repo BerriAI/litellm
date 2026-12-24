@@ -90,6 +90,7 @@ _INPUT_SIZE_FIELDS: Final = (
 _DECISIONS_TEXT_FIELDS: Final = ("input", "state", "questions")
 _DECISIONS_UNSIZED_MEDIA_FIELDS: Final = ("images", "assets", "audio", "videos", "documents")
 _DECISIONS_UNSIZED_PART_TYPES: Final = frozenset({"input_image", "input_file"})
+_DECISIONS_UNSIZED_BLOCK_TYPES: Final = frozenset({"image", "audio", "video", "document"})
 
 
 def _approximate_input_size(request_body: Mapping[str, object]) -> int:
@@ -398,10 +399,11 @@ _JSON_ARRAY: Final = TypeAdapter(Sequence[object])
 
 
 def _holds_unsized_part(decisions_input: object) -> bool:
-    parts: Final = chain.from_iterable(
-        _json_array(str_keyed(message).get("content")) for message in _json_array(decisions_input)
+    blocks: Final = tuple(str_keyed(block) for block in (_json_array(decisions_input) or (decisions_input,)))
+    parts: Final = chain.from_iterable(_json_array(block.get("content")) for block in blocks)
+    return any(block.get("type") in _DECISIONS_UNSIZED_BLOCK_TYPES for block in blocks) or any(
+        str_keyed(part).get("type") in _DECISIONS_UNSIZED_PART_TYPES for part in parts
     )
-    return any(str_keyed(part).get("type") in _DECISIONS_UNSIZED_PART_TYPES for part in parts)
 
 
 def _json_array(value: object) -> Sequence[object]:
