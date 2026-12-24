@@ -609,6 +609,14 @@
       "loading": "Chargement…",
       "emptyQueue": "Aucune modification ici.",
       "emptyHistory": "Cet agent n'a aucune version enregistrée.",
+      "emptyHint": "Les modifications proposées apparaissent ici.",
+      "emptyHistoryHint": "Les versions enregistrées de cet agent apparaissent ici.",
+      "columns": {
+        "change": "Modification",
+        "state": "État",
+        "by": "Par",
+        "date": "Date"
+      },
       "deletedAgent": "Agent supprimé",
       "version": "Version {{version}}",
       "author": "{{author}}, {{time}}",
@@ -14182,6 +14190,10 @@
     },
     "connectionStatus": {
       "title": "État de la connexion",
+      "signInAfterSave": {
+        "title": "Les outils ne peuvent pas être chargés avant l'enregistrement du serveur",
+        "description": "Enregistrez-le, demandez à un administrateur du proxy de vous y donner accès, puis ouvrez-le et sélectionnez Autoriser dans l'onglet Outils MCP."
+      },
       "incomplete": {
         "title": "Remplissez les champs obligatoires pour tester la connexion",
         "description": "Renseignez l'URL, le transport et l'authentification pour tester la connexion au serveur MCP"
@@ -14283,6 +14295,7 @@
         "oauthAuthorized": "Autorisation OAuth réussie ! Veuillez cliquer sur « Créer le serveur MCP » pour enregistrer la configuration.",
         "created": "Serveur MCP créé avec succès",
         "submittedForReview": "Serveur MCP soumis à la validation d'un administrateur",
+        "askProxyAdmin": "Essayez un autre nom ou demandez à un administrateur du proxy d'ajouter ce serveur.",
         "submittedForReviewDescription": "Une fois approuvé par un administrateur, le serveur apparaîtra dans votre liste de serveurs MCP.",
         "createFailed": "Erreur lors de la création du serveur MCP : {{reason}}",
         "submitFailed": "Erreur lors de la soumission du serveur MCP : {{reason}}"
@@ -14346,9 +14359,9 @@
       }
     },
     "serverEdit": {
+      "roleNotice": "Vos rôles vous permettent de modifier certains de ces paramètres. Les autres sont en lecture seule.",
       "toasts": {
         "conflict": "Quelqu'un a modifié un paramètre que vous avez édité. Rouvrez le serveur pour vérifier les derniers paramètres avant d'enregistrer.",
-        "hiddenValue": "La valeur de {{names}} est masquée, cette modification ne peut donc pas la conserver. Saisissez de nouveau la valeur avant d'enregistrer.",
         "noChanges": "Rien à enregistrer",
         "browserTokenHeld": "Token conservé pour cette session de navigateur. Les outils peuvent désormais être chargés et configurés ; le token n'est pas enregistré dans LiteLLM.",
         "oauthAuthorized": "Autorisation OAuth réussie ! Veuillez cliquer sur « Mettre à jour le serveur MCP » pour enregistrer les identifiants.",
@@ -22590,7 +22603,8 @@
       },
       "tabs": {
         "users": "Utilisateurs",
-        "defaultSettings": "Paramètres utilisateur par défaut"
+        "defaultSettings": "Paramètres utilisateur par défaut",
+        "roles": "Rôles"
       },
       "defaultSettingsLoading": "Chargement des paramètres utilisateur par défaut",
       "deleteModal": {
@@ -22769,6 +22783,16 @@
         "memberRole": "Rôle du membre",
         "submit": "Ajouter à l'équipe",
         "submitting": "Ajout…"
+      },
+      "roles": {
+        "title": "Rôles",
+        "none": "Aucun rôle attribué",
+        "add": "Ajouter un rôle",
+        "remove": "Retirer {{name}}",
+        "unknown": "Indisponible",
+        "licenseNeeded": "L'ajout d'un rôle nécessite une licence entreprise.",
+        "unsupportedId": "Les rôles ne peuvent pas être gérés pour cet identifiant utilisateur.",
+        "name": "Nom du rôle"
       }
     },
     "editView": {
@@ -22812,6 +22836,65 @@
       "actions": {
         "cancel": "Annuler",
         "save": "Enregistrer les modifications"
+      }
+    },
+    "roles": {
+      "gone": "Ce rôle n'existe plus.",
+      "intro": "Ensembles de permissions attribués depuis la page d'un utilisateur. Ils s'appliquent lorsqu'une personne est connectée, jamais via les clés API.",
+      "trusted": "De confiance",
+      "trustedHint": "Les permissions de confiance confèrent un pouvoir réel sur la passerelle ; accordez-les avec prudence.",
+      "loading": "Chargement des rôles",
+      "builtIn": "Intégré",
+      "delete": "Supprimer",
+      "columns": {
+        "role": "Rôle",
+        "type": "Type",
+        "permissions": "Permissions",
+        "actions": "Actions"
+      },
+      "deleteModal": {
+        "title": "Supprimer le rôle",
+        "message": "Un rôle encore attribué à des utilisateurs ne peut pas être supprimé.",
+        "information": "Informations sur le rôle"
+      },
+      "toasts": {
+        "notDeleted": "Rôle non supprimé",
+        "deleted": "{{name}} supprimé",
+        "saved": "{{name}} enregistré"
+      },
+      "create": "Créer un rôle",
+      "edit": "Modifier",
+      "licenseNeeded": "La création d'un rôle nécessite une licence entreprise.",
+      "editor": {
+        "createTitle": "Créer un rôle",
+        "editTitle": "Modifier le rôle",
+        "name": "Nom",
+        "description": "Description",
+        "permissions": "Permissions",
+        "nameRequired": "Saisissez un nom",
+        "changed": "Ce rôle a été modifié pendant votre édition. Le rechargement remplace votre saisie par la version enregistrée.",
+        "permissionsRequired": "Sélectionnez au moins une permission",
+        "reload": "Recharger le rôle",
+        "cancel": "Annuler",
+        "save": "Enregistrer",
+        "selected": "{{selected}} sur {{total}}"
+      },
+      "title": "Rôles",
+      "custom": "Personnalisé",
+      "actions": "Ouvrir les actions pour {{name}}",
+      "view": "Afficher",
+      "newer": "Ajouté par une version plus récente de LiteLLM",
+      "areas": {
+        "servers": "Serveurs MCP",
+        "toolsets": "Ensembles d'outils",
+        "submissions": "Soumissions",
+        "history": "Journaux et historique",
+        "guardrails": "Garde-fous",
+        "other": "Autre"
+      },
+      "empty": {
+        "title": "Aucun rôle pour le moment",
+        "body": "Les rôles que vous pouvez attribuer aux utilisateurs apparaissent ici."
       }
     }
   },
