@@ -386,9 +386,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             len(self.log_queue),
         )
 
+        batch: Final = tuple(self.log_queue)
         if not self.azure_storage_account_key:
             await self.set_valid_azure_ad_token()
-        batch: Final = tuple(self.log_queue)
         attempts: Final = tuple([await self._upload_or_keep(item) for item in batch])
         failed: Final = tuple(item for item in attempts if item is not None)
         if failed:

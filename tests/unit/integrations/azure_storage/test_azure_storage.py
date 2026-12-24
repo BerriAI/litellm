@@ -1140,6 +1140,28 @@ async def test_failed_entra_sign_in_is_asked_for_once_per_flush_and_keeps_every_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+async def test_log_queued_while_entra_signs_in_is_uploaded_once_by_the_flush_after(data_lake, monkeypatch):
+    for setting in ("AZURE_STORAGE_TENANT_ID", "AZURE_STORAGE_CLIENT_ID", "AZURE_STORAGE_CLIENT_SECRET"):
+        monkeypatch.delenv(setting)
+    arriving: Final = [_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-late")]
+
+    def sign_in() -> str:
+        logger.log_queue.extend(arriving)
+        arriving.clear()
+        return "entra-token"
+
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: sign_in)
+    for kwargs, payload in _chat_events("chatcmpl-1"):
+        await logger.async_log_success_event(kwargs, {"id": payload["id"]}, None, None)
+
+    await logger.flush_queue()
+    await logger.flush_queue()
+
+    assert _file_names(data_lake.created) == ["chatcmpl-1.json", "chatcmpl-late.json"]
+
+
+@pytest.mark.asyncio
 async def test_storage_outage_holds_only_the_newest_failed_logs_for_retry(data_lake):
     logger, store = _logger_holding_a_token(), data_lake
     payload_ids: Final = tuple(f"chatcmpl-{number}" for number in range(_MAX_LOGS_HELD_FOR_RETRY + 2))
