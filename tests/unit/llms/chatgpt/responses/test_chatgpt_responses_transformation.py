@@ -1057,6 +1057,57 @@ def test_json_object_compact_request_with_an_empty_string_input_reaches_the_code
 
 
 @pytest.mark.usefixtures("chatgpt_token_dir")
+def test_json_object_request_is_sent_in_the_bytes_httpx_encodes_for_every_other_request() -> None:
+    upstream: Final = _completed_codex_upstream('{"city": "東京", "country": "日本"}')
+    instructions: Final = "JSONで答えてください。キーは city と country です。"
+
+    litellm.responses(
+        model="chatgpt/gpt-6.1-sol",
+        instructions=instructions,
+        input=[{"role": "user", "content": "東京は日本の首都です。"}],
+        text={"format": {"type": "json_object"}},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+    )
+
+    sent: Final = upstream.call_args.args[0].content
+    assert _FORWARDED_REQUEST.validate_json(sent)["input"][0] == {"role": "developer", "content": instructions}
+    assert sent == httpx.Request("POST", "https://chatgpt.com", json=json.loads(sent)).content
+
+
+def _error_type_without_a_codex_call(text_format: dict[str, object], **unencodable: object) -> str:
+    upstream: Final = _completed_codex_upstream('{"city": "Paris", "country": "France"}')
+    try:
+        litellm.responses(
+            model="chatgpt/gpt-6.1-sol",
+            instructions=_JSON_INSTRUCTION,
+            text={"format": text_format},
+            client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+            **{"input": [{"role": "user", "content": _CITY_QUESTION}], **unencodable},
+        )
+    except Exception as failure:
+        assert not upstream.called
+        return type(failure).__name__
+    pytest.fail("a body httpx cannot encode was sent")
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
+@pytest.mark.parametrize(
+    "unencodable",
+    [{"max_output_tokens": float("nan")}, {"input": [{"role": "user", "content": "Paris \ud800"}]}],
+    ids=["nan", "lone_surrogate"],
+)
+def test_json_object_request_httpx_cannot_encode_fails_like_a_request_whose_instructions_stay(
+    unencodable: dict[str, object],
+) -> None:
+    moved: Final = _error_type_without_a_codex_call({"type": "json_object"}, **unencodable)
+    kept: Final = _error_type_without_a_codex_call(
+        {"type": "json_schema", "name": "city", "schema": _CITY_SCHEMA, "strict": True}, **unencodable
+    )
+
+    assert moved == kept
+
+
+@pytest.mark.usefixtures("chatgpt_token_dir")
 async def test_async_json_object_request_moves_the_instructions_and_the_reply_shows_them() -> None:
     upstream: Final = _completed_codex_upstream('{"city": "Paris", "country": "France"}')
 

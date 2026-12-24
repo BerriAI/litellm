@@ -108,6 +108,13 @@ def _codex_json_object_request(request: Mapping[str, object], base_instructions:
     }
 
 
+def _httpx_json_body(request: Mapping[str, object]) -> bytes | None:
+    try:
+        return json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except ValueError:
+        return None
+
+
 def _requested_instructions(logging_obj: "LiteLLMLoggingObj") -> str | None:
     additional_args: Final[object] = logging_obj.model_call_details.get("additional_args")
     match additional_args:
@@ -259,12 +266,13 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
         """
         The Codex backend looks for JSON mode's required "json" only in input messages, so a json_object request's
         instructions go out as a leading developer item. Only the sent bytes change, so logging, redaction and the
-        reply's instructions keep the request as the caller made it.
+        reply's instructions keep the request as the caller made it. A body httpx's own JSON encoding rejects goes out
+        unsigned, so httpx fails on it exactly as it does for every other request.
         """
         codex_request: Final = _codex_json_object_request(request_data, get_chatgpt_default_instructions())
         if codex_request is None:
             return headers, None
-        return headers, json.dumps(codex_request).encode()
+        return headers, _httpx_json_body(codex_request)
 
     def transform_response_api_response(
         self,
