@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_clientside_credential,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
+    without_credential_and_endpoint_params,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
@@ -718,6 +719,15 @@ def _without_forwarded_headers(
     }
     rest: Final = without(request, "headers")
     return {**rest, "headers": kept} if kept else rest
+
+
+def attempt_target_params(
+    target: Mapping[str, object] | None, deployment: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    team_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("team_id")
+    if target is None or not isinstance(team_id, str) or not team_id:
+        return target
+    return without_credential_and_endpoint_params(target)
 
 
 def attempt_inherited_request(

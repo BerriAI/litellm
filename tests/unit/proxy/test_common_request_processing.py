@@ -126,6 +126,7 @@ from litellm.router_rust.invoke.streaming import (
 from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 from litellm.types.utils import (
     CachingDetails,
+    CredentialItem,
     Delta,
     GenericStreamingChunk,
     ModelResponse,
@@ -12098,6 +12099,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         fallback_budget_check: RouterFallbackBudgetCheck | None = None,
         free_models: frozenset[str] = frozenset(),
         extra_models: frozenset[str] = frozenset(),
+        extra_deployments: tuple[Mapping[str, object], ...] = (),
     ) -> tuple[ProxyLogging, litellm.Router, ProxyConfig, list[str]]:
         """Real v3 limiter (the default ``parallel_request_limiter``) wired in through the
         ``proxy_logging_obj`` seam, so ``common_processing_pre_call_logic`` runs for real:
@@ -12154,7 +12156,8 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                 }
                 for chain in fallbacks
                 for group in (*chain.keys(), *(m for models in chain.values() for m in models), *sorted(extra_models))
-            ],
+            ]
+            + [dict(deployment) for deployment in extra_deployments],
             fallbacks=fallbacks,
             fallback_budget_check=fallback_budget_check,
         )
@@ -12399,6 +12402,92 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         assert data["model"] == fallback
         assert data["service_tier"] == "default"
         assert rig[3] == [primary, fallback]
+
+    @pytest.mark.parametrize(
+        ("team_id", "served_host", "key_owner"),
+        [("team-1", "team-host.local", "team"), (None, "admin-backup.local", "admin")],
+        ids=["team-caller-on-its-team-model", "caller-without-a-team-on-the-admin-deployment"],
+    )
+    @pytest.mark.asyncio
+    async def test_a_dict_fallbacks_credential_is_sent_only_to_a_deployment_outside_the_callers_team(
+        self,
+        team_id: str | None,
+        served_host: str,
+        key_owner: str,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ):
+        from litellm.proxy.route_llm_request import route_request
+
+        def stored_api_key(owner: str) -> str:
+            return "-".join((owner, "stored", "credential"))
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name=f"{owner}-credential",
+                    credential_values={"api_key": stored_api_key(owner)},
+                    credential_info={},
+                )
+                for owner in ("admin", "team")
+            ],
+        )
+        primary: Final = "chat-primary"
+        target: Final = {"model": "chat-backup", "litellm_credential_name": "admin-credential", "temperature": 0.3}
+        key: Final = self._otel_key().model_copy(
+            update={"team_id": team_id, "router_settings": {"fallbacks": [{primary: [target]}]}}
+        )
+        rig: Final = self._v3_limiter_rig(
+            monkeypatch,
+            key,
+            [{primary: []}],
+            untagged_rate_limited_models=frozenset({primary}),
+            extra_deployments=(
+                {
+                    "model_name": "chat-backup",
+                    "litellm_params": {"model": "openai/backup", "api_base": "https://admin-backup.local/v1"},
+                },
+                {
+                    "model_name": "team-1-chat-backup",
+                    "litellm_params": {
+                        "model": "openai/team-backup",
+                        "api_base": "https://team-host.local/v1",
+                        "litellm_credential_name": "team-credential",
+                    },
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup"},
+                },
+            ),
+        )
+        served: Final = respx_mock.post(host=served_host).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-walk",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "backup",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "served"}, "finish_reason": "stop"}
+                    ],
+                },
+            )
+        )
+
+        data, _ = await self._run(
+            ProxyBaseLLMRequestProcessing(data={"model": primary, "messages": [{"role": "user", "content": "hi"}]}),
+            key,
+            rig,
+        )
+        await (await route_request(data, rig[1], None, "acompletion", key))
+
+        sent: Final = served.calls[0].request
+        assert (sent.headers["authorization"], json.loads(sent.content)["temperature"]) == (
+            f"Bearer {stored_api_key(key_owner)}",
+            0.3,
+        ), sent.headers
 
     HARD_PER_MODEL_LIMITS: Final = MappingProxyType({"disable_fallbacks_on_per_model_rate_limits": True})
 

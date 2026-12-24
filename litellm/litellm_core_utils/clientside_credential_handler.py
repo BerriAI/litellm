@@ -12,6 +12,7 @@ Ensures cooldowns are applied correctly.
 """
 
 from collections.abc import Mapping, MutableMapping
+from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
 
 from litellm.exceptions import BadRequestError
@@ -83,6 +84,11 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
 
 _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_clear_on_base_override()
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
+CREDENTIAL_AND_ENDPOINT_PARAMS: Final = UPSTREAM_BOUND_PARAMS | frozenset(("headers", "litellm_credential_name"))
+
+
+def without_credential_and_endpoint_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in params.items() if key not in CREDENTIAL_AND_ENDPOINT_PARAMS})
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:

@@ -104,6 +104,7 @@ from litellm.litellm_core_utils.bug_report import (
     should_report_bug,
     strip_bug_report_notice,
 )
+from litellm.litellm_core_utils.clientside_credential_handler import without_credential_and_endpoint_params
 from litellm.litellm_core_utils.cloud_storage_security import (
     file_id_embeds_s3_uri_matching,
     is_managed_s3_uri,
@@ -1665,7 +1666,18 @@ def _local_rate_limit_fallback_target(
         )
     except ValueError:
         return None
-    return model, served_model, {**request_data, **overrides}
+    admitted: Final = (
+        without_credential_and_endpoint_params(overrides)
+        if _resolves_to_team_model(served_model, llm_router, user_api_key_dict.team_id)
+        else overrides
+    )
+    return model, served_model, {**request_data, **admitted}
+
+
+def _resolves_to_team_model(model: str, llm_router: Router | None, team_id: str | None) -> bool:
+    if llm_router is None or team_id is None:
+        return False
+    return llm_router.registry().resolve(model, kind="team_model", team_id=team_id) is not None
 
 
 def _request_model(data: Mapping[str, object]) -> str | list[str] | None:

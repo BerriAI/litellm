@@ -144,6 +144,7 @@ from litellm.router_rust.invoke.endpoints import (
 from litellm.router_rust.invoke.shaping import (
     Shaping,
     attempt_inherited_request,
+    attempt_target_params,
     client_header_forwarding_admits,
     deployment_provider,
     non_stream_timeout,
@@ -5554,7 +5555,10 @@ class _Driver:
                 **deployment,
                 "litellm_params": with_cache_lock(params, self._cache_lock),
             }
-        request: Final = self._attempt_request(step, self._inherited_request(step, deployment, shape, requested))
+        target_params: Final = attempt_target_params(as_str_mapping(step.get("params")), deployment)
+        request: Final = self._attempt_request(
+            target_params, self._inherited_request(target_params, deployment, shape, requested)
+        )
         call: Final = attempt_call(
             self._core._port,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             self._plan,
@@ -5995,11 +5999,10 @@ class _Driver:
         return None
 
     def _attempt_request(
-        self, step: Mapping[str, object], inherited: Mapping[str, object] | None = None
+        self, target: Mapping[str, object] | None, inherited: Mapping[str, object] | None = None
     ) -> Mapping[str, object]:
         """The request as the attempt sends it: with the params a fallback's dict target sets (``kwargs.update``)."""
         request: Final = self._request if inherited is None else inherited
-        target: Final = as_str_mapping(step.get("params"))
         if target is None:
             return request
         params: Final = canonical_drop_params(target)
@@ -6010,7 +6013,11 @@ class _Driver:
         return {**request, **params, "cache": cache}
 
     def _inherited_request(
-        self, step: Mapping[str, object], deployment: Mapping[str, object], shape: "AttemptShape", group: str
+        self,
+        target: Mapping[str, object] | None,
+        deployment: Mapping[str, object],
+        shape: "AttemptShape",
+        group: str,
     ) -> Mapping[str, object]:
         """The caller's request for this attempt, before a dict fallback target's params: an attempt off the
         requested group leaves behind the caller credentials and forwarded headers that belong to it."""
@@ -6019,7 +6026,7 @@ class _Driver:
             self._caller_key_origin = deployment_provider(params)
         return attempt_inherited_request(
             self._request,
-            target_params=as_str_mapping(step.get("params")) or {},
+            target_params=target or {},
             owner_provider=partial(self._caller_key_owner, deployment),
             deployment_params=params,
             router_defaults=self._core._port.shaping.default_litellm_params,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
