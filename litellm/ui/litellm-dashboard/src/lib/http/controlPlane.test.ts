@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { controlPlaneApi, discoverControlPlane } from "./controlPlane";
+import { controlPlaneApi, discoverControlPlane, fleetDriftRowKey } from "./controlPlane";
 
 describe("root-mounted control plane API", () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -36,5 +36,22 @@ describe("root-mounted control plane API", () => {
       ),
     );
     await expect(discoverControlPlane()).rejects.toThrow("not a same-origin path");
+  });
+});
+
+describe("fleetDriftRowKey", () => {
+  const item = (dataplane_id: string, regional_id: string) => ({
+    kind: "team" as const,
+    dataplane_id,
+    regional_id,
+    name: null,
+    fleet_id: null,
+    state: "unmanaged" as const,
+    fields: [],
+    error: null,
+  });
+
+  it("keeps objects apart when their ids contain colons", () => {
+    expect(fleetDriftRowKey(item("east:1", "team"))).not.toBe(fleetDriftRowKey(item("east", "1:team")));
   });
 });

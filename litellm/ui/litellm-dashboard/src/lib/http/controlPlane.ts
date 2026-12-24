@@ -159,3 +159,6 @@ export function controlPlaneApi(prefix: string, accessToken?: string, onSessionE
 }
 
 export type ControlPlaneApi = ReturnType<typeof controlPlaneApi>;
+
+export const fleetDriftRowKey = ({ kind, dataplane_id, regional_id }: Schema["FleetDriftItem"]) =>
+  JSON.stringify([kind, dataplane_id, regional_id]);

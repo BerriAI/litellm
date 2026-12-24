@@ -4,7 +4,7 @@ import { useState, type FormEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
-import type { ControlPlaneApi } from "@/lib/http/controlPlane";
+import { fleetDriftRowKey, type ControlPlaneApi } from "@/lib/http/controlPlane";
 import { Page, PageContent } from "@/components/shared/Page";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -119,7 +119,7 @@ function FleetDrift({ api }: { api: ControlPlaneApi }) {
               t("fleetDriftReport.fields"),
               t("fleetDriftReport.regionalId"),
             ]}
-            rowKeys={report.data.items.map((item) => `${item.kind}:${item.dataplane_id}:${item.regional_id}`)}
+            rowKeys={report.data.items.map(fleetDriftRowKey)}
             rows={report.data.items.map((item) => [
               t(`fleetDriftReport.kindName.${item.kind}`),
               item.name ?? item.regional_id,
