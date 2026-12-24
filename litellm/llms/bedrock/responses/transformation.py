@@ -12,9 +12,9 @@ OpenAIResponsesAPIConfig and overrides only the endpoint URL, authentication, th
 Codex history-item normalization the endpoint requires, and the tool filter below.
 
 Tools: bedrock-runtime hosts Web Search on the Responses API, so ``web_search``
-is forwarded from the source Regions that run it. Every other Region rejects the
-whole request with "The 'web_search' tool is not supported.", so the tool is
-dropped there. Other unsupported server-side tool types (such as ``file_search``
+is forwarded. Only some source Regions run it and every other Region rejects the
+whole request with "The 'web_search' tool is not supported.", so with
+``drop_params`` on the tool is dropped there. Other unsupported server-side tool types (such as ``file_search``
 and ``image_generation``) are still dropped the same way the Converse bridge
 dropped them. The supported set matches what bedrock-runtime accepts.
 
@@ -45,6 +45,7 @@ import httpx
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     convert_url_to_base64,
@@ -237,8 +238,8 @@ def _without_unsupported_tools(
     return {**without_tools, "tools": list(kept)}
 
 
-def _tool_types_supported_in(region: str) -> frozenset[str]:
-    if region in BEDROCK_RUNTIME_WEB_SEARCH_REGIONS:
+def _tool_types_to_send(region: str, drop_params: object) -> frozenset[str]:
+    if region in BEDROCK_RUNTIME_WEB_SEARCH_REGIONS or not drops_unsupported_params(drop_params):
         return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES
     return BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES - {"web_search"}
 
@@ -453,7 +454,8 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
             model=_without_chat_completions_route(model),
             input=normalized_input,
             response_api_optional_request_params=_without_unsupported_tools(
-                response_api_optional_request_params, _tool_types_supported_in(self._source_region(litellm_params))
+                response_api_optional_request_params,
+                _tool_types_to_send(self._source_region(litellm_params), litellm_params.drop_params),
             ),
             litellm_params=litellm_params,
             headers=headers,
