@@ -340,7 +340,7 @@ class SagemakerLLM(BaseAWSLLM):
                 raise e
         except Exception as e:
             verbose_logger.error("Sagemaker error %s", str(e))
-            raise client_error(e, "completion")
+            raise client_error(e, "completion", container_failure_status=httpx.codes.SERVICE_UNAVAILABLE)
 
         return sagemaker_config.transform_response(
             model=model,
@@ -554,7 +554,7 @@ class SagemakerLLM(BaseAWSLLM):
                 )
                 raise e
         except Exception as e:
-            raise client_error(e, "completion")
+            raise client_error(e, "completion", container_failure_status=httpx.codes.SERVICE_UNAVAILABLE)
         return sagemaker_config.transform_response(
             model=model,
             raw_response=response,

@@ -243,6 +243,7 @@ def _is_http_error(status_code: int) -> bool:
 
 
 _CONTAINER_CLIENT_STATUSES_KEPT: Final = frozenset((400, 413, 422, 429))
+_CONTAINER_FAILURE_STATUS: Final[int] = 424
 
 
 def _container_status(original_status_code: int | None) -> int:
@@ -250,7 +251,7 @@ def _container_status(original_status_code: int | None) -> int:
         case int() if original_status_code in _CONTAINER_CLIENT_STATUSES_KEPT:
             return original_status_code
         case _:
-            return httpx.codes.FAILED_DEPENDENCY
+            return _CONTAINER_FAILURE_STATUS
 
 
 _INFERENCE_COMPONENT_WITHOUT_CAPACITY: Final = "Inference Component has no capacity to process this request"
@@ -357,8 +358,13 @@ class SagemakerError(BaseLLMException):
         super().__init__(status_code=status_code, message=message, headers=headers, response=response)
 
 
-def client_error(error: Exception, call: Literal["completion", "embedding"]) -> SagemakerError:
-    status_code, message = client_error_details(error)
+def client_error(
+    error: Exception,
+    call: Literal["completion", "embedding"],
+    container_failure_status: int = _CONTAINER_FAILURE_STATUS,
+) -> SagemakerError:
+    error_status, message = client_error_details(error)
+    status_code: Final = container_failure_status if error_status == _CONTAINER_FAILURE_STATUS else error_status
     hinted_message: Final = with_inference_component_hint(message, call)
     if not isinstance(error, httpx.HTTPStatusError):
         return SagemakerError(status_code=status_code, message=hinted_message)

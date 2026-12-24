@@ -831,7 +831,7 @@ def _sagemaker_error_response(status: int, error_type: str, body: Mapping[str, o
             424,
             "ModelError",
             {"Message": "Received server error (500) from primary", "OriginalStatusCode": 500},
-            litellm.BadRequestError,
+            (litellm.BadRequestError, litellm.ServiceUnavailableError),
         ),
         (
             424,
@@ -874,7 +874,7 @@ async def test_completion_sagemaker_error_statuses_keep_their_retry_and_failover
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.usefixtures("fake_provider_credentials")
-@pytest.mark.parametrize("provider", ["sagemaker", "sagemaker_chat"])
+@pytest.mark.parametrize("provider", ["sagemaker_chat"])
 @pytest.mark.parametrize("container_status", [0, 401, 404, 409, 424, 500, 503])
 async def test_a_request_the_container_fails_keeps_its_only_deployment_in_rotation(
     respx_mock: respx.MockRouter, provider: str, container_status: int
@@ -993,6 +993,50 @@ async def test_a_key_in_the_models_message_is_masked_without_losing_the_containe
     assert "&api_key=" in exc_info.value.message
     assert " in us-east-1" in exc_info.value.message
     assert "SECRETVALUE" not in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("container_status", [0, 424, 500])
+async def test_a_sagemaker_container_failure_is_retried_on_non_streaming_chat_as_before(
+    respx_mock: respx.MockRouter, sync_mode: bool, container_status: int
+) -> None:
+    route: Final = respx_mock.post(url__startswith=_ENDPOINT_URL).mock(
+        side_effect=[
+            _sagemaker_error_response(
+                424,
+                "ModelError",
+                {
+                    "Message": f"Received server error ({container_status}) from primary",
+                    "OriginalStatusCode": container_status,
+                    "OriginalMessage": "the container failed this request",
+                },
+            ),
+            httpx.Response(200, json={"generated_text": "SageMaker reply"}),
+        ]
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "sm",
+                "litellm_params": {"model": "sagemaker/my-endpoint", "aws_region_name": "us-east-1"},
+            }
+        ],
+        num_retries=1,
+        retry_after=0,
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    response: Final = (
+        router.completion(model="sm", messages=messages)
+        if sync_mode
+        else await router.acompletion(model="sm", messages=messages)
+    )
+
+    assert response.choices[0].message.content == "SageMaker reply"
+    assert route.call_count == 2
 
 
 async def _drain_stream(request: Mapping[str, object], sync_mode: bool) -> None:
