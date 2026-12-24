@@ -1323,6 +1323,7 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
+    _reject_user_config_deployments_on_proxy_credentials(request_body)
     return True
 
 
@@ -1367,6 +1368,110 @@ def _user_config_litellm_params(request_body: Mapping[str, object]) -> tuple[Map
     )
     defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params"))
     return nested if defaults is None else (*nested, defaults)
+
+
+_CALLER_API_KEY: Final = ("api_key",)
+_CALLER_AWS_KEYS: Final = (("aws_access_key_id", "aws_secret_access_key", "aws_region_name"),)
+_CALLER_AZURE_CREDENTIALS: Final = (_CALLER_API_KEY, ("azure_ad_token",), ("tenant_id", "client_id", "client_secret"))
+_CALLER_VERTEX_CREDENTIALS: Final = (("vertex_credentials",),)
+_CALLER_CREDENTIALS_BY_PROVIDER: Final[Mapping[str, tuple[tuple[str, ...], ...]]] = MappingProxyType(
+    {
+        LlmProviders.BEDROCK.value: _CALLER_AWS_KEYS,
+        LlmProviders.SAGEMAKER.value: _CALLER_AWS_KEYS,
+        LlmProviders.SAGEMAKER_CHAT.value: _CALLER_AWS_KEYS,
+        LlmProviders.SAGEMAKER_NOVA.value: _CALLER_AWS_KEYS,
+        LlmProviders.AWS_POLLY.value: _CALLER_AWS_KEYS,
+        LlmProviders.VERTEX_AI.value: _CALLER_VERTEX_CREDENTIALS,
+        LlmProviders.VERTEX_AI_BETA.value: _CALLER_VERTEX_CREDENTIALS,
+        LlmProviders.AZURE.value: _CALLER_AZURE_CREDENTIALS,
+        LlmProviders.AZURE_TEXT.value: _CALLER_AZURE_CREDENTIALS,
+        LlmProviders.OCI.value: (("oci_user", "oci_fingerprint", "oci_tenancy", "oci_key"),),
+        LlmProviders.GITHUB_COPILOT.value: (),
+    }
+)
+_PROXY_HOST_CREDENTIAL_PARAMS: Final = ("aws_profile_name", "oci_key_file")
+
+
+@dataclass(frozen=True, slots=True)
+class _UserConfigDeployment:
+    name: object
+    provider: str | None
+    call_params: Mapping[str, object]
+
+
+def _reject_user_config_deployments_on_proxy_credentials(request_body: Mapping[str, object]) -> None:
+    refused: Final = next(
+        (
+            (deployment.name, refusal)
+            for deployment in _user_config_deployments(request_body)
+            if (refusal := _proxy_credential_refusal(deployment)) is not None
+        ),
+        None,
+    )
+    if refused is not None:
+        raise ValueError(f"Rejected Request: user_config deployment {refused[0]!r} {refused[1]}")
+
+
+def _proxy_credential_refusal(deployment: _UserConfigDeployment) -> str | None:
+    host_param: Final = next(
+        (param for param in _PROXY_HOST_CREDENTIAL_PARAMS if deployment.call_params.get(param) is not None), None
+    )
+    if host_param is not None:
+        return f"sets {host_param}, which names a credential on the proxy host. Send your own credential instead."
+    provider: Final = deployment.provider or "provider"
+    accepted: Final = _CALLER_CREDENTIALS_BY_PROVIDER.get(deployment.provider or "", (_CALLER_API_KEY,))
+    if not accepted:
+        return f"uses {provider}, which only runs on credentials the proxy holds."
+    if any(_carries(deployment.call_params, fields) for fields in accepted):
+        return None
+    return (
+        f"carries no {provider} credential of its own, so it would run on the proxy's. "
+        f"Set {', or '.join(' and '.join(fields) for fields in accepted)} in its litellm_params."
+    )
+
+
+def _user_config_deployments(request_body: Mapping[str, object]) -> tuple[_UserConfigDeployment, ...]:
+    user_config: Final = _coerce_metadata_to_dict(request_body.get("user_config"))
+    if user_config is None:
+        return ()
+    defaults: Final = _coerce_metadata_to_dict(user_config.get("default_litellm_params")) or {}
+    named_entries: Final = (
+        *((entry.get("model_name"), entry) for entry in _mappings_in(user_config.get("model_list"))),
+        *((entry.get("search_tool_name"), entry) for entry in _mappings_in(user_config.get("search_tools"))),
+    )
+    return tuple(
+        _user_config_deployment(
+            name, _coerce_metadata_to_dict(entry.get("litellm_params")) or {}, defaults, request_body
+        )
+        for name, entry in named_entries
+    )
+
+
+def _user_config_deployment(
+    name: object, params: Mapping[str, object], defaults: Mapping[str, object], request_body: Mapping[str, object]
+) -> _UserConfigDeployment:
+    call_params: Final = {**params, **defaults, **request_body, "model": params.get("model")}
+    return _UserConfigDeployment(name, _user_config_provider(call_params), call_params)
+
+
+def _user_config_provider(call_params: Mapping[str, object]) -> str | None:
+    match call_params:
+        case {"custom_llm_provider": str(declared)} | {"search_provider": str(declared)} if declared:
+            return declared
+        case {"model": str(model)}:
+            return inferred_provider(model)
+        case _:
+            return None
+
+
+def _carries(call_params: Mapping[str, object], fields: tuple[str, ...]) -> bool:
+    if fields == ("vertex_credentials",):
+        return _is_credential_document(call_params.get("vertex_credentials"))
+    return all(_is_non_blank_string(call_params.get(field)) for field in fields)
+
+
+def _is_non_blank_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _nested_configs(params: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
