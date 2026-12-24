@@ -4,6 +4,7 @@ Unit tests for cache settings management endpoints
 
 import asyncio
 import json
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,6 +13,7 @@ import pytest
 import litellm
 from litellm.proxy._types import LitellmTableNames, LitellmUserRoles
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth
+from litellm.proxy.config_resolvers.settings_rules import JsonValue
 from litellm.proxy.management_endpoints.cache_settings_endpoints import (
     _CACHE_SENSITIVE_FIELDS,
     _REDACTED_VALUE,
@@ -493,44 +495,48 @@ class TestCacheSettingsManager:
         ],
     )
     async def test_init_cache_settings_in_db_respects_config_ownership(
-        self, yaml_litellm_settings, expected_db_applied
-    ):
-        from litellm.proxy.config_resolvers.settings_store import SettingsStore
+        self,
+        yaml_litellm_settings: Mapping[str, JsonValue],
+        expected_db_applied: bool,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from litellm.proxy.proxy_server import ProxyConfig
 
         CacheSettingsManager._last_cache_params = None
 
-        mock_prisma_client = MagicMock()
-        mock_cache_config = MagicMock()
+        mock_prisma_client: Final = MagicMock()
+        mock_cache_config: Final = MagicMock()
         mock_cache_config.cache_settings = '{"type": "redis", "host": "db-redis", "port": "6379"}'
         mock_prisma_client.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=mock_cache_config)
 
-        store = SettingsStore("litellm_settings")
-        store.load_yaml(yaml_litellm_settings)
+        proxy_config: Final = ProxyConfig()
+        proxy_config.litellm_settings.load_yaml(yaml_litellm_settings)
 
-        mock_proxy_config = MagicMock()
-        mock_proxy_config.litellm_settings = store
-        mock_proxy_config._decrypt_db_variables = MagicMock(
-            return_value={"type": "redis", "host": "db-redis", "port": "6379"}
-        )
-        mock_proxy_config._init_cache = MagicMock()
-        mock_proxy_config.switch_on_llm_response_caching = MagicMock()
+        created_caches: Final[list[dict[str, object]]] = []
 
-        owned_by_config = CacheSettingsManager.cache_settings_owned_by_config(store)
+        def _fake_cache(**kwargs: object) -> MagicMock:
+            created_caches.append(dict(kwargs))
+            return MagicMock()
+
+        monkeypatch.setattr(litellm, "cache", None)
+        monkeypatch.setattr(litellm, "Cache", _fake_cache)
+
+        owned_by_config: Final = CacheSettingsManager.cache_settings_owned_by_config(proxy_config.litellm_settings)
         assert owned_by_config is (not expected_db_applied)
 
         await CacheSettingsManager.init_cache_settings_in_db(
             prisma_client=mock_prisma_client,
-            proxy_config=mock_proxy_config,
+            proxy_config=proxy_config,
             owned_by_config=owned_by_config,
         )
 
         if expected_db_applied:
-            mock_proxy_config._init_cache.assert_called_once()
-            mock_proxy_config.switch_on_llm_response_caching.assert_called_once()
+            mock_prisma_client.db.litellm_cacheconfig.find_unique.assert_awaited_once()
+            assert len(created_caches) == 1
+            assert created_caches[0]["host"] == "db-redis"
         else:
             mock_prisma_client.db.litellm_cacheconfig.find_unique.assert_not_awaited()
-            mock_proxy_config._init_cache.assert_not_called()
-            mock_proxy_config.switch_on_llm_response_caching.assert_not_called()
+            assert created_caches == []
 
 
 # ── Audit-log emission for /cache/settings ────────────────────────────────────
@@ -1268,41 +1274,54 @@ async def test_load_config_populates_redis_env_defaults_when_cache_params_only_s
 
 
 @pytest.mark.asyncio
-async def test_get_cache_settings_returns_config_yaml_values_over_db_row_when_owned_by_config() -> None:
-    from litellm.proxy.config_resolvers.settings_store import SettingsStore
-    from litellm.proxy.management_endpoints.cache_settings_endpoints import get_cache_settings
+async def test_get_cache_settings_returns_config_yaml_values_over_db_row_when_owned_by_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE, get_cache_settings
+    from litellm.proxy.proxy_server import ProxyConfig
 
-    store: Final = SettingsStore("litellm_settings")
-    store.load_yaml({"cache": True, "cache_params": {"type": "redis", "host": "yaml-cache-redis", "port": 6380}})
+    monkeypatch.setenv("TEST_YAML_CACHE_HOST", "yaml-cache-redis")
+    monkeypatch.setenv("TEST_YAML_CACHE_PASS", "yaml-secret-pw")
 
-    mock_prisma = MagicMock()
-    mock_row = MagicMock()
+    proxy_config: Final = ProxyConfig()
+    proxy_config.litellm_settings.load_yaml(
+        {
+            "cache": True,
+            "cache_params": {
+                "type": "redis",
+                "host": "os.environ/TEST_YAML_CACHE_HOST",
+                "port": 6380,
+                "password": "os.environ/TEST_YAML_CACHE_PASS",
+            },
+        }
+    )
+
+    mock_prisma: Final = MagicMock()
+    mock_row: Final = MagicMock()
     mock_row.cache_settings = '{"type": "redis", "host": "stale-db-redis", "port": "6379"}'
     mock_prisma.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=mock_row)
-
-    proxy_config = MagicMock()
-    proxy_config.litellm_settings = store
 
     with (
         patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
         patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
         patch("litellm.proxy.management_endpoints.cache_settings_endpoints._redis_kwargs_from_environment", return_value={}),
     ):
-        response = await get_cache_settings(user_api_key_dict=_admin_auth())
+        response: Final = await get_cache_settings(user_api_key_dict=_admin_auth())
 
     assert response.current_values["host"] == "yaml-cache-redis"
     assert response.current_values["port"] == 6380
+    assert response.current_values["password"] == _REDACTED_VALUE
     mock_prisma.db.litellm_cacheconfig.find_unique.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_get_cache_settings_omits_non_ui_config_yaml_keys_such_as_redis_url() -> None:
-    from litellm.proxy.config_resolvers.settings_store import SettingsStore
     from litellm.proxy.management_endpoints.cache_settings_endpoints import get_cache_settings
+    from litellm.proxy.proxy_server import ProxyConfig
 
     semantic_url: Final = "".join(("redis", "://:", "test-secret", "@yaml-semantic-redis:6379/0"))
-    store: Final = SettingsStore("litellm_settings")
-    store.load_yaml(
+    proxy_config: Final = ProxyConfig()
+    proxy_config.litellm_settings.load_yaml(
         {
             "cache": True,
             "cache_params": {
@@ -1314,19 +1333,78 @@ async def test_get_cache_settings_omits_non_ui_config_yaml_keys_such_as_redis_ur
         }
     )
 
-    proxy_config = MagicMock()
-    proxy_config.litellm_settings = store
-
     with (
         patch("litellm.proxy.proxy_server.prisma_client", None),
         patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
         patch("litellm.proxy.management_endpoints.cache_settings_endpoints._redis_kwargs_from_environment", return_value={}),
     ):
-        response = await get_cache_settings(user_api_key_dict=_admin_auth())
+        response: Final = await get_cache_settings(user_api_key_dict=_admin_auth())
 
     assert "redis_url" not in response.current_values
     assert response.current_values["host"] == "yaml-semantic-redis"
     assert response.current_values["port"] == 6379
+
+
+@pytest.mark.asyncio
+async def test_test_cache_connection_restores_config_yaml_password_when_owned_by_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import (
+        _REDACTED_VALUE,
+        CacheTestRequest,
+        test_cache_connection,
+    )
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.setenv("TEST_YAML_CACHE_CONN_PASS", "yaml-conn-secret")
+
+    proxy_config: Final = ProxyConfig()
+    proxy_config.litellm_settings.load_yaml(
+        {
+            "cache": True,
+            "cache_params": {
+                "type": "redis",
+                "host": "yaml-cache-redis",
+                "port": 6380,
+                "password": "os.environ/TEST_YAML_CACHE_CONN_PASS",
+            },
+        }
+    )
+
+    mock_prisma: Final = MagicMock()
+    mock_row: Final = MagicMock()
+    mock_row.cache_settings = '{"type": "redis", "host": "yaml-cache-redis", "port": "6380", "password": "stale-db-password"}'
+    mock_prisma.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=mock_row)
+
+    captured_kwargs: Final[list[dict[str, object]]] = []
+
+    class _FakeTempCache:
+        def __init__(self, **kwargs: object) -> None:
+            captured_kwargs.append(dict(kwargs))
+            self.cache: Final = MagicMock(test_connection=AsyncMock(return_value={"status": "success", "message": "ok"}))
+
+    monkeypatch.setattr(litellm, "Cache", _FakeTempCache)
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+    ):
+        result: Final = await test_cache_connection(
+            request=CacheTestRequest(
+                cache_settings={
+                    "type": "redis",
+                    "host": "yaml-cache-redis",
+                    "port": 6380,
+                    "password": _REDACTED_VALUE,
+                }
+            ),
+            user_api_key_dict=_admin_auth(),
+        )
+
+    assert result.status == "success"
+    assert len(captured_kwargs) == 1
+    assert captured_kwargs[0]["password"] == "yaml-conn-secret"
+    mock_prisma.db.litellm_cacheconfig.find_unique.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1338,7 +1416,7 @@ async def test_get_cache_settings_omits_non_ui_config_yaml_keys_such_as_redis_ur
     ],
 )
 async def test_update_cache_settings_rejects_write_when_config_yaml_owns_cache(
-    yaml_litellm_settings: dict[str, object],
+    yaml_litellm_settings: Mapping[str, JsonValue],
     expected_key: str,
 ) -> None:
     from fastapi import HTTPException
@@ -1346,9 +1424,9 @@ async def test_update_cache_settings_rejects_write_when_config_yaml_owns_cache(
     from litellm.proxy.proxy_server import ProxyConfig
 
     config: Final = ProxyConfig()
-    config.litellm_settings.load_yaml(yaml_litellm_settings)  # type: ignore[arg-type]
+    config.litellm_settings.load_yaml(yaml_litellm_settings)
 
-    mock_prisma = MagicMock()
+    mock_prisma: Final = MagicMock()
     mock_prisma.db.litellm_cacheconfig.upsert = AsyncMock()
 
     with (

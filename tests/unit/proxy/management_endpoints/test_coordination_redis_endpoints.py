@@ -4,6 +4,7 @@ Unit tests for coordination Redis settings management endpoints
 
 import asyncio
 import json
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -57,9 +58,9 @@ def _prisma_with_general_settings(general_settings: dict | None) -> MagicMock:
     return mock_prisma
 
 
-def _proxy_config(file_general_settings: dict | None = None) -> MagicMock:
-    general = file_general_settings or {}
-    proxy_config = MagicMock()
+def _proxy_config(file_general_settings: dict[str, object] | None = None) -> MagicMock:
+    general: Final = file_general_settings or {}
+    proxy_config: Final = MagicMock()
     proxy_config.get_config_state = MagicMock(
         return_value={"general_settings": general},
     )
@@ -137,7 +138,9 @@ async def test_get_source_reads_block_from_yaml_config_when_db_row_absent(monkey
 
 
 @pytest.mark.asyncio
-async def test_get_returns_config_yaml_block_over_db_row_when_owned_by_config(monkeypatch):
+async def test_get_returns_config_yaml_block_over_db_row_when_owned_by_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(litellm, "cache", None)
     monkeypatch.delenv("REDIS_HOST", raising=False)
 
@@ -151,7 +154,7 @@ async def test_get_returns_config_yaml_block_over_db_row_when_owned_by_config(mo
             _proxy_config({"coordination_redis": {"host": "yaml-redis", "port": 6380}}),
         ),
     ):
-        response = await get_coordination_redis_settings(user_api_key_dict=_admin_auth())
+        response: Final = await get_coordination_redis_settings(user_api_key_dict=_admin_auth())
 
     assert response.source == "coordination_redis"
     assert response.values["host"] == "yaml-redis"

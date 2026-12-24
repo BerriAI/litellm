@@ -19,7 +19,7 @@ from pydantic import Field, TypeAdapter
 from typing_extensions import TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm._redis import _redis_kwargs_from_environment
+from litellm._redis import _redis_kwargs_from_environment, resolve_secret_references
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.proxy._types import (
@@ -478,17 +478,27 @@ async def _read_effective_cache_settings(
         config_cache_params: Final = proxy_config.litellm_settings.config_value("cache_params")
         if not isinstance(config_cache_params, Mapping):
             return {}
-        return {
+        filtered: Final = {
             key: value
             for key, value in config_cache_params.items()
             if key == "type" or key in _CACHE_SETTINGS_FIELD_NAMES
         }
+        return resolve_secret_references(filtered, kept_references=frozenset())
     if prisma_client is None:
         return {}
     cache_config: Final = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
     if cache_config is None or not cache_config.cache_settings:
         return {}
     return proxy_config.decrypt_db_variables(variables_dict=_parse_stored_settings(cache_config.cache_settings))
+
+
+async def _read_saved_settings_for_test(
+    *, prisma_client: "PrismaClient | None", proxy_config: "ProxyConfig"
+) -> Mapping[str, object]:
+    try:
+        return await _read_effective_cache_settings(prisma_client=prisma_client, proxy_config=proxy_config)
+    except Exception:  # noqa: BLE001 - a saved-settings lookup failure must not block a connection test
+        return {}
 
 
 @router.get(
@@ -574,20 +584,12 @@ async def test_cache_connection(
 
     try:
         # A credential the form left untouched arrives redacted; resolve it back
-        # to the stored secret so the test connects with the real password. A
-        # lookup failure must not block the test, so fall back to no stored row.
-        saved_settings: dict[str, object] = {}
-        if prisma_client is not None:
-            try:
-                existing_row: Final = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
-                if existing_row is not None and existing_row.cache_settings:
-                    saved_settings = (  # rebind-ok: pre-existing rebinding on a rename-only line
-                        proxy_config.decrypt_db_variables(
-                            variables_dict=_parse_stored_settings(existing_row.cache_settings)
-                        )
-                    )
-            except Exception:  # noqa: BLE001 - a saved-settings lookup failure must not block a connection test
-                saved_settings = {}
+        # to the effective secret (config.yaml when file-owned, else DB) so the
+        # test connects with the real password. A lookup failure must not block
+        # the test, so fall back to no stored row.
+        saved_settings: Final = await _read_saved_settings_for_test(
+            prisma_client=prisma_client, proxy_config=proxy_config
+        )
         cache_settings: Final = _resolve_cache_url_precedence(_merge_over_saved(request.cache_settings, saved_settings))
         # cache_settings now carries the resolved plaintext credential; never log it raw
         verbose_proxy_logger.debug("Testing cache connection with settings: %s", _redact_credentials(cache_settings))
