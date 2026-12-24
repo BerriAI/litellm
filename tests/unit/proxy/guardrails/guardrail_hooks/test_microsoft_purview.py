@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from typing import Final
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -2706,3 +2707,30 @@ def test_responses_input_scan_includes_the_arguments_of_a_replayed_claude_tool_s
     assert scanned is not None
     assert "123-45-6789" in scanned
     assert "Paris" in scanned
+
+
+def test_get_prompt_text_for_dlp_includes_reasoning_content_and_thinking_blocks() -> None:
+    guardrail: Final = _make_guardrail()
+    scanned: Final = guardrail.get_prompt_text_for_dlp(
+        [
+            {"role": "user", "content": "Hello"},
+            {
+                "role": "assistant",
+                "content": "Checking.",
+                "reasoning_content": "secret-reasoning-111",
+                "thinking_blocks": [{"type": "thinking", "thinking": "secret-thinking-222"}],
+            },
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "secret-inline-333"}, {"type": "text", "text": "Done."}],
+            },
+        ]
+    )
+
+    assert scanned is not None
+    assert "secret-reasoning-111" in scanned
+    assert "secret-thinking-222" in scanned
+    assert "secret-inline-333" in scanned
+    assert PurviewGuardrailBase._extract_reasoning_text_from_message(
+        {"role": "assistant", "thinking_blocks": ({"type": "thinking", "thinking": "secret-tuple-444"},)}
+    ) == ("secret-tuple-444",)

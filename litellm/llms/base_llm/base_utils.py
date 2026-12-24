@@ -195,6 +195,10 @@ def as_json_object(value: object) -> Mapping[str, JsonValue] | None:
         return None
 
 
+def optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 @dataclass(frozen=True, slots=True)
 class SourceNumber:
     text: str
