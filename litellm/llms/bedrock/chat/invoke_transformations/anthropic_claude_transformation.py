@@ -143,7 +143,9 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         return inline_every_remote_url(media)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
-        return AnthropicConfig.get_supported_openai_params(self, model)
+        return [
+            param for param in AnthropicConfig.get_supported_openai_params(self, model) if param != "web_search_options"
+        ]
 
     def native_output_format_schema(self, json_schema: Mapping[str, object]) -> Mapping[str, object] | None:
         return AnthropicConfig.native_output_schema(json_schema)

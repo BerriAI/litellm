@@ -101,6 +101,17 @@ def test_get_supported_params_thinking():
     assert "thinking" in params
 
 
+@pytest.mark.parametrize(
+    "model", ["invoke/us.anthropic.claude-haiku-4-5-20251001-v1:0", "mantle/anthropic.claude-haiku-4-5"]
+)
+def test_bedrock_claude_drops_web_search_options_bedrock_rejects(model: str):
+    request: Final = {"model": model, "custom_llm_provider": "bedrock", "web_search_options": {}}
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="web_search_options"):
+        litellm.get_optional_params(**request)
+    assert "tools" not in litellm.get_optional_params(**request, drop_params=True)
+
+
 def test_aws_params_filtered_from_request_body():
     """
     Test that AWS authentication parameters are filtered out from the request body.
