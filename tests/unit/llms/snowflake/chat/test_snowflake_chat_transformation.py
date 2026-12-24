@@ -23,6 +23,7 @@ from litellm.llms.snowflake.chat.transformation import SnowflakeConfig, Snowflak
 from litellm.litellm_core_utils.core_helpers import loads_json_object
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
+from tests.thinking_after_text import FIRST, FORWARDED_TURN, SECOND, TURN, WRITTEN, assistant_turn_sent_upstream
 
 
 class TestSnowflakeToolTransformation:
@@ -1124,3 +1125,16 @@ async def test_snowflake_claude_async_completion_inlines_remote_images_off_the_e
     assert async_only_image_fetch.fetched == [image_url]
     assert image_url not in captured["body"]
     assert async_only_image_fetch.base64_png in captured["body"]
+
+
+def test_snowflake_llama_gets_replayed_thinking_blocks_without_text_offset() -> None:
+    sent: Final = assistant_turn_sent_upstream("snowflake/llama4-maverick", api_key="pat/x")
+
+    assert sent == {**TURN, "thinking_blocks": [FIRST, SECOND]}
+
+
+@pytest.mark.parametrize("turn", [TURN, FORWARDED_TURN], ids=["text_offset", "forwarded_by_a_proxy"])
+def test_snowflake_claude_gets_thinking_and_text_in_the_order_written(turn: dict[str, object]) -> None:
+    sent: Final = assistant_turn_sent_upstream("snowflake/claude-sonnet-5", turn, api_key="pat/x")
+
+    assert sent == {"role": "assistant", "content": WRITTEN}

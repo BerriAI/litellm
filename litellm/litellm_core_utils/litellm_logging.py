@@ -219,7 +219,9 @@ from litellm.litellm_core_utils.provider_error_fields import relayed_provider_sp
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     DEEPCOPY_REFUSALS,
+    call_details_for_callbacks,
     fully_redacted_response_obj_for_custom_logger,
+    keeps_mcp_tool_arguments,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
     opted_out_of_message_logging,
@@ -2807,10 +2809,11 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def _breadcrumb_details(self) -> dict[str, object]:  # mutable-ok: the breadcrumb pops message keys from it
+        details: Final = call_details_for_callbacks(self.model_call_details)
         try:
-            return logged_call_details(copy.deepcopy(self.model_call_details))
+            return logged_call_details(copy.deepcopy(details))
         except Exception:
-            return logged_call_details(self.model_call_details)
+            return logged_call_details(details)
 
     def _log_provider_request_sent(self, callback: object, _kwargs: object) -> None:
         try:
@@ -3010,7 +3013,7 @@ class Logging(LiteLLMLoggingBaseClass):
             _run_callbacks_sync(
                 Hook.provider_response_received,
                 self._input_callbacks(),
-                self.model_call_details,
+                call_details_for_callbacks(self.model_call_details),
                 self._log_provider_response_received,
             )
         except Exception as e:
@@ -3061,7 +3064,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             elif isinstance(callback, CustomLogger):  # custom logger class
                 callback.log_post_api_call(
-                    kwargs=self.model_call_details,
+                    kwargs=call_details_for_callbacks(self.model_call_details),
                     response_obj=None,
                     start_time=self.start_time,
                     end_time=None,
@@ -6367,6 +6370,7 @@ class Logging(LiteLLMLoggingBaseClass):
             ),
         )
         result = prepared.result  # rebind-ok: logging hooks may replace the result
+        self.model_call_details = call_details_for_callbacks(self.model_call_details)
 
         self.mark_logging_complete(event_type="async_success")
         self.release_held_sync_success()
@@ -6735,10 +6739,13 @@ class Logging(LiteLLMLoggingBaseClass):
             standard_built_in_tools_params=self.standard_built_in_tools_params,
         )
         self.model_call_details["standard_logging_object"] = (
-            redacted_standard_logging_payload(failure_payload)
+            redacted_standard_logging_payload(
+                failure_payload, keep_mcp_tool_call=keeps_mcp_tool_arguments(self.standard_callback_dynamic_params)
+            )
             if failure_payload is not None and should_redact_message_logging(self.model_call_details)
             else failure_payload
         )
+        self.model_call_details = call_details_for_callbacks(self.model_call_details)
         return start_time, end_time
 
     def _failure_details_for_custom_logger(
@@ -7026,10 +7033,10 @@ class Logging(LiteLLMLoggingBaseClass):
                     start_time=start_time,
                     end_time=end_time,
                     response_obj=result,
-                    # A failure that carries a response is redacted for this logger, as the async run does it
-                    kwargs=self.model_call_details
-                    if self.failed_call_response is None
-                    else self._failure_details_for_custom_logger(callback),
+                    # An MCP tool's arguments and response are redacted for this logger, as in the async run
+                    kwargs=self._failure_details_for_custom_logger(callback)
+                    if self.call_type == CallTypes.call_mcp_tool.value
+                    else self.model_call_details,
                 )
             if callback == "langfuse":
                 global langFuseLogger

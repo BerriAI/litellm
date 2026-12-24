@@ -1,10 +1,8 @@
-import { createParser, parseAsString, parseAsStringLiteral, useQueryStates } from "nuqs";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { validate as isUUID } from "uuid";
 import { getGlobalLitellmHeaderName, getProxyBaseUrl } from "@/components/networking";
 import { createApiClient } from "@/lib/http/client";
 import { refusal, type Refusal, type SyncResult } from "./discoveryRefusal";
-import type { Health, Inventory, SyncQueued } from "./discoveryTypes";
+import type { DiscoveredAgent, Health, Inventory, Source, SyncQueued } from "./discoveryTypes";
 
 export const client = createApiClient({
   getBaseUrl: () => getProxyBaseUrl(),
@@ -12,36 +10,49 @@ export const client = createApiClient({
 });
 export const base = "/v1/agents/discovery";
 
-export type InventoryPage = Inventory & { source: string; state: "listed" | "missing" };
+const POLL_MS = 10000;
+const BUSY_POLL_MS = 2000;
+/** Registrations can change without the inventory changing. */
+const REREAD_MS = 60000;
+const RESTARTS = 5;
 
-const filters = {
-  agentSource: createParser({
-    parse: (value) => (isUUID(value) ? value.toLowerCase() : null),
-    serialize: String,
-  }).withDefault(""),
-  agentState: parseAsStringLiteral(["listed", "missing"] as const).withDefault("listed"),
-  agentCursor: parseAsString.withDefault(""),
-};
+export type ListState = "listed" | "missing";
 
-// Inventory and coverage can change only when one of these does. Registrations are reread every minute.
-const version = ({ sources, stopped }: Health) =>
-  JSON.stringify([stopped, sources.map((s) => [s.source_id, s.state, s.inventory_revision, s.stale])]);
+type Lists = Partial<Record<ListState, readonly DiscoveredAgent[]>>;
 
-/** A sync confirmation stays until a read started after it shows the request left the queue. */
+interface Read {
+  version: string;
+  at: number;
+}
+
+// The inventory can change only when one of these does.
+const versionOf = ({ sources, stopped }: Health) =>
+  JSON.stringify([
+    stopped,
+    sources.map((s) => [s.source_id, s.state, s.inventory_revision, s.stale, s.successful_finish]),
+  ]);
+
+/** A sync stays requested until a read started after it shows that a check has started since the click. */
 function useSyncRequests(token: string, onAccessLost: () => void) {
   const reads = useRef(0);
   const [results, setResults] = useState<Readonly<Record<string, SyncResult>>>({});
-  const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState<ReadonlySet<string>>(new Set());
 
   /** Call before sending a read, then hand its answer to the returned function. */
   const beginRead = useCallback(() => {
     const read = ++reads.current;
-    return ({ sources, stopped }: Health) => {
-      const queued = new Set(sources.filter((s) => !stopped && s.sync_requested).map((s) => s.source_id));
+    return ({ sources }: Health) => {
+      const byId = new Map(sources.map((s) => [s.source_id, s]));
+      // A check asked for starts no earlier than `eligible`. A stopped or inactive source has none.
+      const queued = (id: string, eligible: string) => {
+        const source = byId.get(id);
+        if (!source?.eligible) return false;
+        return !source.attempted || Date.parse(source.attempted) < Date.parse(eligible);
+      };
       setResults((old) =>
         Object.fromEntries(
           Object.entries(old).filter(
-            ([id, result]) => read <= result.after || ("eligible" in result && queued.has(id)),
+            ([id, result]) => read <= result.after || ("eligible" in result && queued(id, result.eligible)),
           ),
         ),
       );
@@ -49,161 +60,182 @@ function useSyncRequests(token: string, onAccessLost: () => void) {
   }, []);
 
   async function sync(id: string) {
-    setBusy(true);
+    setSending((old) => new Set([...old, id]));
     const report = (result: { eligible: string } | { refused: Refusal }) => {
       const after = reads.current;
       setResults((old) => ({ ...old, [id]: { ...result, after } }));
+      return result;
     };
     try {
       const data = await client.post<SyncQueued>(base + "/sources/" + id + "/sync", { accessToken: token });
-      report({ eligible: data.eligible });
+      return report({ eligible: data.eligible });
     } catch (error) {
       const refused = refusal(error);
       if (refused === "access_lost") return onAccessLost();
-      report({ refused });
+      return report({ refused });
     } finally {
-      setBusy(false);
+      setSending((old) => new Set([...old].filter((other) => other !== id)));
     }
   }
 
   return {
     beginRead,
     sync,
-    syncResult: (id: string) => results[id],
-    syncPending: (id: string) => busy || (results[id] !== undefined && "eligible" in results[id]),
+    sending,
+    results,
   };
 }
 
-export function useDiscovery(token: string) {
-  const [{ agentSource: source, agentState: state, agentCursor: cursor }, setFilters] = useQueryStates(filters);
-  const [refresh, setRefresh] = useState(0);
-  const [page, setPage] = useState<InventoryPage>();
-  const [notice, setNotice] = useState<Refusal>();
-  const [advancing, setAdvancing] = useState(false);
-  const [conflict, setConflict] = useState<string>();
-  const [unknownSource, setUnknownSource] = useState<string>();
+/**
+ * The whole inventory of one token. A list appears only once its last page has arrived and stays until a newer whole one
+ * replaces it, a write wins over an older read, and a lost permission clears everything while polling goes on.
+ */
+export function useDiscovery(token: string, removed: boolean) {
+  const [health, setHealth] = useState<Health>();
+  const [lists, setLists] = useState<Lists>({});
+  const [failed, setFailed] = useState(false);
   const [revoked, setRevoked] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const [refresh, setRefresh] = useState(0);
   const refusals = useRef(0);
   const reading = useRef<AbortController>(undefined);
-  const selectionKey = JSON.stringify([source, state, cursor, refresh]);
-  const healthOnly = conflict === selectionKey;
+  const complete = useRef<Partial<Record<ListState, Read>>>({});
+  const hurry = useRef(false);
 
   const revoke = useCallback(() => {
     refusals.current += 1;
-    setPage(undefined);
-    setConflict(undefined);
+    complete.current = {};
+    setHealth(undefined);
+    setLists({});
     setRevoked(true);
   }, []);
   const { beginRead, ...syncRequests } = useSyncRequests(token, revoke);
 
   // Polls go on while access is refused, since a proxy that cannot reach its database answers that way too.
-  // A change of `revoked` restarts this effect, so the next read asks for the whole inventory.
   useEffect(() => {
     const controller = new AbortController();
     reading.current = controller;
     const { signal } = controller;
-    const query = { state, source_id: source || undefined, cursor: cursor || undefined };
+    const wanted: readonly ListState[] = removed ? ["listed", "missing"] : ["listed"];
     let loading = false;
-    let shown = "";
-    let readAt = 0;
-    async function refreshHealth(observe: (health: Health) => void) {
-      const health = await client.get<Health>(base + "/sources", { accessToken: token, signal });
-      if (signal.aborted) return true;
-      if (!healthOnly && version(health) !== shown) return false;
-      observe(health);
-      setPage((old) => old && { ...old, ...health });
-      setNotice(healthOnly ? "inventory_changed" : undefined);
-      return true;
+    let polledAt = 0;
+    // A read sent before access was refused must not undo the refusal.
+    let sent = refusals.current;
+    const outdated = () => signal.aborted || refusals.current !== sent;
+
+    function observed(data: Health, observe: (health: Health) => void) {
+      setHealth({ sources: data.sources, stopped: data.stopped });
+      setNow(Date.now());
+      setRevoked(false);
+      observe(data);
     }
-    async function load(poll = false) {
+
+    async function readAll(state: ListState) {
+      for (let attempt = 0; attempt < RESTARTS; attempt++) {
+        const rows: DiscoveredAgent[] = [];
+        let cursor: string | undefined;
+        try {
+          do {
+            const observe = beginRead();
+            const query = { state, cursor };
+            const data = await client.get<Inventory>(base + "/inventory", { accessToken: token, signal, query });
+            if (outdated()) return;
+            rows.push(...data.rows);
+            cursor = data.next ?? undefined;
+            observed(data, observe);
+            if (!cursor) {
+              setLists((old) => ({ ...old, [state]: rows }));
+              complete.current[state] = { version: versionOf(data), at: Date.now() };
+            }
+          } while (cursor);
+          return;
+        } catch (error) {
+          if (refusal(error) !== "inventory_changed" || attempt === RESTARTS - 1) throw error;
+        }
+      }
+    }
+
+    async function load(poll: boolean) {
       if (loading || signal.aborted) return;
       loading = true;
-      // A read sent before access was refused must not undo the refusal.
-      const sent = refusals.current;
-      const outdated = () => signal.aborted || refusals.current !== sent;
+      polledAt = Date.now();
+      sent = refusals.current;
       try {
-        const observe = beginRead();
-        const readRecently = shown && Date.now() - readAt < 60000;
-        const healthFirst = healthOnly || (poll && readRecently);
-        const inventoryCurrent = healthFirst && (await refreshHealth(observe));
-        if (inventoryCurrent) return;
-        const data = await client.get<Inventory>(base + "/inventory", { accessToken: token, signal, query });
-        if (!outdated()) {
-          shown = version(data);
-          readAt = Date.now();
-          setPage({ ...data, source, state });
-          setConflict(undefined);
-          setUnknownSource(undefined);
-          setNotice(undefined);
-          setRevoked(false);
-          observe(data);
+        let version: string | undefined;
+        if (poll) {
+          const observe = beginRead();
+          const data = await client.get<Health>(base + "/sources", { accessToken: token, signal });
+          if (outdated()) return;
+          observed(data, observe);
+          version = versionOf(data);
         }
+        for (const state of wanted) {
+          const last = complete.current[state];
+          const current = last && version === last.version && Date.now() - last.at < REREAD_MS;
+          if (!current) await readAll(state);
+        }
+        if (!outdated()) setFailed(false);
       } catch (error) {
         if (outdated()) return;
         const refused = refusal(error);
         if (refused === "access_lost") return revoke();
-        // Any other refusal the proxy names shows access is back, and the user needs Refresh to get past it.
-        if (refused !== "unavailable") setRevoked(false);
-        if (refused === "unknown_source" && source) setUnknownSource(source);
-        if (refused === "inventory_changed") setConflict(selectionKey);
-        setNotice(refused);
+        setRevoked(false);
+        setFailed(true);
       } finally {
         loading = false;
-        if (!signal.aborted) setAdvancing(false);
       }
     }
-    void load();
-    function refreshVisible() {
-      if (!document.hidden) void load(true);
+
+    void load(false);
+    function poll() {
+      if (!document.hidden && Date.now() - polledAt >= (hurry.current ? BUSY_POLL_MS : POLL_MS)) void load(true);
     }
-    const timer = setInterval(refreshVisible, 10000);
-    document.addEventListener("visibilitychange", refreshVisible);
+    const timer = setInterval(poll, BUSY_POLL_MS);
+    document.addEventListener("visibilitychange", poll);
     return () => {
-      document.removeEventListener("visibilitychange", refreshVisible);
+      document.removeEventListener("visibilitychange", poll);
       controller.abort();
       clearInterval(timer);
     };
-  }, [token, source, state, cursor, selectionKey, healthOnly, revoked, revoke, beginRead]);
+  }, [token, removed, refresh, revoke, beginRead]);
 
-  function startOver(filter?: { agentSource: string } | { agentState: "missing" | "listed" }) {
-    void setFilters({ ...(source === unknownSource ? { agentSource: null } : {}), ...filter, agentCursor: null });
-    setRefresh((value) => value + 1);
-  }
-
-  function nextPage() {
-    setAdvancing(true);
-    if (cursor === page?.next) {
-      setRefresh((value) => value + 1);
-    } else {
-      void setFilters({ agentCursor: page?.next ?? null });
-    }
-  }
+  /** A scan is running, or one was asked for and is due now. */
+  const isSyncing = (source: Source) => {
+    const result = syncRequests.results[source.source_id];
+    const due = result && "eligible" in result && Date.parse(result.eligible) - now < 30000;
+    return source.scanning || syncRequests.sending.has(source.source_id) || Boolean(due);
+  };
+  const scanning = health?.sources.some(isSyncing) ?? false;
+  useEffect(() => {
+    hurry.current = scanning;
+  }, [scanning]);
 
   function changed(change?: (old: Health) => Partial<Health>) {
     // A read sent before the change must not undo it.
     reading.current?.abort();
-    if (change) setPage((old) => old && { ...old, ...change(old) });
+    setFailed(false);
+    if (change) setHealth((old) => old && { ...old, ...change(old) });
+    // A write can change what the rows show without moving the inventory, so read it again.
+    complete.current = Object.fromEntries(
+      Object.entries(complete.current).map(([state, read]) => [state, { ...read, at: 0 }]),
+    );
     setRefresh((value) => value + 1);
   }
 
-  const previous = page && (page.source !== source || page.state !== state) ? page : undefined;
-
   return {
-    source,
-    state,
-    cursor,
-    page,
-    previous,
-    notice,
+    health,
+    listed: lists.listed,
+    missing: lists.missing,
+    now,
+    failed,
     revoked,
-    advancing,
-    // Cleared only when a new page arrives, so it covers every row read before the conflict.
-    conflicted: conflict !== undefined,
-    restartRequired: Boolean(previous || conflict || source === unknownSource),
-    startOver,
-    nextPage,
+    isSyncing,
+    scanning,
+    syncResult: (id: string) => syncRequests.results[id],
+    sync: syncRequests.sync,
     changed,
     accessLost: revoke,
-    ...syncRequests,
   };
 }
+
+export type Discovery = ReturnType<typeof useDiscovery>;

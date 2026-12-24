@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 import threading
 import time
 import weakref
@@ -322,11 +323,17 @@ class VersionCached(Generic[P, R]):
     """Decorates ``function`` with a ``maxsize`` ``lru_cache`` keyed on the ``litellm.model_cost`` version each call
     read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
     unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned, or until
-    an ``AnsweredLate`` lookup is answered."""
+    an ``AnsweredLate`` lookup is answered. ``rows_read`` fingerprints the table rows a result was built from, and a
+    cached result whose rows no longer match was edited in place, so this cache's results are rebuilt."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
-    def __init__(self, function: Callable[P, R | FailedLookup[R]], maxsize: int = DEFAULT_MAX_LRU_CACHE_SIZE) -> None:
+    def __init__(
+        self,
+        function: Callable[P, R | FailedLookup[R]],
+        maxsize: int = DEFAULT_MAX_LRU_CACHE_SIZE,
+        rows_read: Callable[[R], Hashable] | None = None,
+    ) -> None:
         clears: Final = _Writes()
 
         class Failed(Exception):
@@ -339,11 +346,11 @@ class VersionCached(Generic[P, R]):
             _version: ModelCostVersion,
             *args: P.args,
             **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
-        ) -> R:
+        ) -> tuple[R, Hashable]:
             result: Final = function(*args, **kwargs)
             if isinstance(result, FailedLookup):
                 raise Failed(result.value)
-            return result
+            return result, rows_read(result) if rows_read is not None else None
 
         lasting: Final = lru_cache(maxsize=maxsize)(at)
         failures: Final = OrderedDict[Hashable, _Failure[R]]()
@@ -361,7 +368,11 @@ class VersionCached(Generic[P, R]):
             ):
                 return recent.value
             try:
-                return lasting(generation, version, *args, **kwargs)
+                result, read = lasting(generation, version, *args, **kwargs)
+                if rows_read is None or rows_read(result) == read:
+                    return result
+                clears.record()
+                return lasting(clears.count, version, *args, **kwargs)[0]
             except Failed as failed:
                 failures.pop(key, None)
                 failures[key] = _Failure(failed.value, time.monotonic(), late_answers)
@@ -388,6 +399,15 @@ class Landing:
     key: str
     base: Mapping[str, object]
     matched_builtin: bool
+
+
+def row_fingerprint(key: str) -> int:
+    """Changes when the ``litellm.model_cost`` row at ``key`` is edited in place."""
+    row: Final = published().get(key)
+    try:
+        return hash(pickle.dumps(row, pickle.HIGHEST_PROTOCOL))
+    except (pickle.PicklingError, TypeError, AttributeError):
+        return hash(repr(row))
 
 
 def published() -> dict[str, object]:

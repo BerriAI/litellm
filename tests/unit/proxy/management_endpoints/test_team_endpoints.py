@@ -2641,6 +2641,7 @@ async def test_team_block_unblock_reach_warmed_auth_on_every_worker(
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints import team_endpoints
     from litellm.proxy.proxy_server import budget_windows_absent_cache_key
+    from litellm.proxy.utils import ProxyLogging
 
     team_id: Final = "team-kill-switch"
     columns: Final = {"team_id": team_id, "team_alias": "kill-switch", "blocked": not blocked}
@@ -2661,7 +2662,7 @@ async def test_team_block_unblock_reach_warmed_auth_on_every_worker(
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config.cache_invalidation", invalidation)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
-    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
 
     warmed: Final = await get_team_object(team_id=team_id, prisma_client=prisma_client, user_api_key_cache=cache)
     assert warmed.blocked is not blocked
@@ -6652,17 +6653,23 @@ async def test_new_team_max_budget_exceeds_user_max_budget():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("license_data", "expected_counts", "expected_code", "expected_message"),
+    ("license_data", "team_rows", "expected_counts", "expected_code", "expected_message"),
     [
-        (None, 0, "400", "already exists"),
-        ({}, 0, "400", "already exists"),
-        ({"max_users": 1}, 0, "400", "already exists"),
-        ({"max_teams": 10_000}, 1, "400", "already exists"),
-        ({"max_teams": 9_999}, 1, "403", "License is over limit"),
+        (None, 10_000, 0, "400", "already exists"),
+        ({}, 10_000, 0, "400", "already exists"),
+        ({"max_users": 1}, 10_000, 0, "400", "already exists"),
+        ({"max_teams": 10_000}, 10_000, 1, "400", "already exists"),
+        ({"max_teams": 9_999}, 10_000, 1, "403", "License is over limit"),
+        ({"max_teams": -1}, 0, 1, "400", "already exists"),
+        ({"max_teams": -1}, 1, 1, "403", "License is over limit"),
     ],
 )
 async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
-    license_data: dict[str, int] | None, expected_counts: int, expected_code: str, expected_message: str
+    license_data: dict[str, int] | None,
+    team_rows: int,
+    expected_counts: int,
+    expected_code: str,
+    expected_message: str,
 ) -> None:
     from litellm.proxy.auth.litellm_license import LicenseCheck
 
@@ -6672,7 +6679,7 @@ async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
         patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
         patch("litellm.proxy.proxy_server._license_check", license_check),
     ):
-        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=10_000)
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=team_rows)
         mock_prisma.get_data = AsyncMock(return_value=MagicMock())
 
         with pytest.raises(ProxyException) as rejected:

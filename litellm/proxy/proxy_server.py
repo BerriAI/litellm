@@ -142,7 +142,6 @@ from litellm.litellm_core_utils.token_counter import (
     offload_token_count,
     sends_function_tools,
 )
-from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     HUGGING_FACE_SOURCE,
     KimiK3Encodings,
@@ -1252,6 +1251,7 @@ from litellm.types.proxy.management_endpoints.model_management_endpoints import 
     ModelGroupInfoProxy,
 )
 from litellm.types.proxy.management_endpoints.ui_sso import (
+    AccessControl_UI_AccessMode,
     DefaultTeamSSOParams,
     LiteLLM_UpperboundKeyGenerateParams,
 )
@@ -5612,9 +5612,15 @@ _CONFIG_MODEL_LIST: Final = TypeAdapter(list[dict[str, object]])
 def config_model_deployment(model_id: str, model: Mapping[str, object], *, config_file_path: str | None) -> Deployment:
     served: Final = copy.deepcopy(dict(model))
     resolve_config_model_plugins(served, config_file_path=config_file_path)
+    litellm_params: Final = _str_keyed(served["litellm_params"]) or {}
+    limits_beside_litellm_params: Final = {
+        limit: served[limit]
+        for limit in ("rpm", "tpm")
+        if served.get(limit) is not None and litellm_params.get(limit) is None
+    }
     return Deployment(
         model_name=str(served["model_name"]),
-        litellm_params=LiteLLM_Params.model_validate(served["litellm_params"]),
+        litellm_params=LiteLLM_Params.model_validate({**litellm_params, **limits_beside_litellm_params}),
         model_info={**(_str_keyed(served.get("model_info")) or {}), "id": model_id},
         **{key: value for key, value in served.items() if key not in _CONFIG_MODEL_FIELDS},
     )
@@ -5741,7 +5747,25 @@ _INVALID_BUCKET_SETTINGS: Final = (
 _CONFIG_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 _ENVIRONMENT_SECTION: Final = TypeAdapter(Mapping[object, object])
 _RESOLVED_CONFIG: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_GENERAL_SETTINGS_ALSO_READ_AS_ONE_MAPPING: Final[Mapping[str, TypeAdapter[BaseModel]]] = MappingProxyType(
+    {
+        "user_header_mappings": TypeAdapter(UserHeaderMapping),
+        "ui_access_mode": TypeAdapter(AccessControl_UI_AccessMode),
+    }
+)
+
+
+def _is_the_single_mapping_form(key: str, value: object) -> bool:
+    """A setting the proxy also reads written as one mapping, which ConfigGeneralSettings does not describe."""
+    single_mapping: Final = _GENERAL_SETTINGS_ALSO_READ_AS_ONE_MAPPING.get(key)
+    if single_mapping is None or not isinstance(value, Mapping):
+        return False
+    _ = single_mapping.validate_python(value)
+    return True
+
+
 _SECRET_REFERENCE_PREFIX: Final = "os.environ/"
+_JWT_AUTH_SETTING: Final = "general_settings.enable_jwt_auth"
 
 
 def _serves_one_deployment_per_organization(model: Mapping[str, object]) -> bool:
@@ -5782,7 +5806,17 @@ def _upload_turns_jwt_auth_off(key: str, uploaded: object) -> bool:
 
     Without a master key the flag is all that keeps the proxy out of no-auth mode, so it stays as started.
     """
-    return key == "enable_jwt_auth" and not uploaded and master_key is not None
+    return key == "enable_jwt_auth" and not _turns_jwt_auth_on(uploaded) and master_key is not None
+
+
+def _turns_jwt_auth_on(value: object) -> bool:
+    if isinstance(value, str) and value.startswith(_SECRET_REFERENCE_PREFIX):
+        return get_secret(value) is True
+    return value is True
+
+
+def _jwt_auth_flag(general_settings: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in general_settings.items() if key == "enable_jwt_auth"}
 
 
 def _change_applies_live(section: str, key: str, previous: object, current: object, *, callbacks_synced: bool) -> bool:
@@ -5945,12 +5979,51 @@ def _deployments_served_before(router: Router, model_ids: Iterable[str]) -> Mapp
     return MappingProxyType({model_id: deployment for model_id, deployment in served if deployment is not None})
 
 
+def _auto_routers_replaced_by(
+    previous: Mapping[str, Mapping[str, object]],
+    upload: _BucketConfigUpload,
+    upsert_ids: tuple[str, ...],
+    delete_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    """
+    The dropped auto-routers whose model name an uploaded auto-router takes over.
+
+    The router holds one auto-router per model name and tags, so the edited one only installs once
+    the one it replaces is gone.
+    """
+    uploaded_names: Final = frozenset(
+        upload.models[model_id].get("model_name")
+        for model_id in upsert_ids
+        if _is_auto_router_model(upload.models[model_id])
+    )
+    return tuple(
+        model_id
+        for model_id in delete_ids
+        if _is_auto_router_model(previous[model_id]) and previous[model_id].get("model_name") in uploaded_names
+    )
+
+
+def _db_credential_names() -> frozenset[str]:
+    """
+    The live credentials the database stores, whether a sync loaded them or the API just created them.
+
+    A bucket upload naming one of them leaves it alone, as a restart does once the database is read.
+    """
+    return frozenset(credential.credential_name for credential in litellm.credential_list if credential.source == "db")
+
+
 def _router_refusal(
-    router: Router, upload: _BucketConfigUpload, upsert_ids: tuple[str, ...]
+    router: Router, upload: _BucketConfigUpload, upsert_ids: tuple[str, ...], replaced_ids: tuple[str, ...]
 ) -> tuple[tuple[str, ...], str] | None:
     try:
-        if upsert_ids:
-            router.apply(ChangeSet(upsert=[upload.deployments[model_id] for model_id in upsert_ids]))
+        with model_cost_registration_batch():
+            still_served: Final = tuple(
+                model_id for model_id in replaced_ids if router.registry().has_deployment(model_id)
+            )
+            if still_served:
+                router.apply(ChangeSet(delete=still_served))
+            if upsert_ids:
+                router.apply(ChangeSet(upsert=[upload.deployments[model_id] for model_id in upsert_ids]))
     except Exception as e:  # noqa: BLE001  # a router refusing the upload must keep the last good config
         return upsert_ids, str(e)
     refused: Final = tuple(
@@ -6541,11 +6614,14 @@ class ProxyConfig:
         self._config_models_file_path: str | None = None
         self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
+        self._bucket_credentials_accepted: tuple[CredentialItem, ...] = ()
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
+        self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
-        self._jwt_auth_off_until_restart: bool = False
+        self._jwt_auth_turned_off: bool = False
+        self._jwt_settings_at_start: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_unresolved: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
             {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
@@ -8321,6 +8397,7 @@ class ProxyConfig:
         ## CREDENTIALS
         credential_list_dict: Final = self.load_credential_list(config=config)
         litellm.credential_list = credential_list_dict
+        self._bucket_credentials_accepted = tuple(credential_list_dict)
 
         ## NON-LLM CONFIGS eg. MCP tools, vector stores, etc.
         await self._init_non_llm_configs(config=config, config_file_path=config_file_path)
@@ -8332,6 +8409,13 @@ class ProxyConfig:
         self._config_models_file_path = config_file_path
         self._bucket_config_accepted = self._bucket_config_read
         self._bucket_config_at_start = self._bucket_config_read
+        self._jwt_settings_at_start = MappingProxyType(
+            {
+                key: copy.deepcopy(self.settings[key])
+                for key in ("enable_jwt_auth", "litellm_jwtauth")
+                if key in self.settings
+            }
+        )
         return router, router.registry().deployments(), self.settings
 
     async def _init_non_llm_configs(self, config: dict, config_file_path: str | None = None):
@@ -9668,28 +9752,48 @@ class ProxyConfig:
             **{
                 key: value
                 for key, value in running.items()
-                if not _setting_reloads("general_settings", key)
-                and not self._jwt_auth_stays_off(key, uploaded.get(key))
+                if key != "enable_jwt_auth" and not _setting_reloads("general_settings", key)
             },
+            **self._jwt_auth_in_use(uploaded),
         }
         return {**content, "general_settings": in_use} if in_use or "general_settings" in content else content
 
-    def _jwt_auth_stays_off(self, key: str, uploaded: object) -> bool:
+    def _jwt_auth_in_use(self, uploaded: Mapping[str, object]) -> Mapping[str, object]:
         """
-        An upload that turned JWT auth off keeps it off until a restart.
+        An upload that turns JWT auth off applies as written, one that turns it on waits for a restart.
 
-        Turning it back on has to wait like any other upload that turns it on, or it would
-        return with the litellm_jwtauth restrictions the proxy started with.
+        Turning it back on needs no restart when the proxy started with it on and with the same
+        litellm_jwtauth restrictions. With other restrictions it stays off until a restart loads them.
         """
-        return key == "enable_jwt_auth" and (
-            self._jwt_auth_off_until_restart or _upload_turns_jwt_auth_off(key, uploaded)
+        if _upload_turns_jwt_auth_off("enable_jwt_auth", uploaded.get("enable_jwt_auth")):
+            return _jwt_auth_flag(uploaded)
+        if self._jwt_auth_turned_off and not self._restricts_jwt_auth_as_at_start(uploaded):
+            return _EMPTY_SETTINGS_MAPPING
+        return _jwt_auth_flag(self._jwt_settings_at_start)
+
+    def _restricts_jwt_auth_as_at_start(self, uploaded: Mapping[str, object]) -> bool:
+        restrictions: Final = self._resolved_config_value(
+            key="litellm_jwtauth",
+            value=uploaded.get("litellm_jwtauth"),
+            depth=0,
+            max_depth=DEFAULT_MAX_RECURSE_DEPTH,
         )
+        return restrictions == self._jwt_settings_at_start.get("litellm_jwtauth")
 
     def _warn_once_about_unreadable_bucket_config(self, location: str, reason: str) -> None:
         if reason == self._bucket_config_unreadable_reason:
             return
         self._bucket_config_unreadable_reason = reason
         verbose_proxy_logger.warning(_UNREADABLE_BUCKET_CONFIG, location, reason)
+
+    def _bucket_models_refused_from(self, content: Mapping[str, object]) -> frozenset[str]:
+        """
+        The models the router refused when this same file was last tried.
+
+        Retrying them first lets a file that is still refused cost one small router change per poll.
+        """
+        refused: Final = self._bucket_models_refused
+        return refused[1] if refused is not None and refused[0] == content else frozenset()
 
     def _log_refused_bucket_config_once(
         self, content: Mapping[str, object], level: int, message: str, *args: object
@@ -9825,15 +9929,19 @@ class ProxyConfig:
         self, content: Mapping[str, object], settings: Mapping[Section, Mapping[str, SettingsJsonValue]]
     ) -> None:
         _ = _background_response_settings(settings["litellm_settings"].get("responses", {}))
-        Router().apply(
-            ChangeSet(
-                settings={
-                    key: value
-                    for key, value in settings["router_settings"].items()
-                    if key not in ("routing_groups", "content_policy_fallbacks")
-                }
+        trial_router: Final = Router()
+        try:
+            trial_router.apply(
+                ChangeSet(
+                    settings={
+                        key: value
+                        for key, value in settings["router_settings"].items()
+                        if key not in ("routing_groups", "content_policy_fallbacks")
+                    }
+                )
             )
-        )
+        finally:
+            trial_router.retire()
         general: Final = settings["general_settings"]
         _ = _yaml_only_general_settings(_str_keyed(content.get("general_settings")) or {})
         changed_general: Final = (
@@ -9848,7 +9956,9 @@ class ProxyConfig:
                 {
                     key: general[key]
                     for key in changed_general
-                    if key in general and _setting_reloads("general_settings", key)
+                    if key in general
+                    and _setting_reloads("general_settings", key)
+                    and not _is_the_single_mapping_form(key, general[key])
                 }
             )
         )
@@ -9875,20 +9985,16 @@ class ProxyConfig:
             bucket_config_keys_needing_restart(self._bucket_config_accepted, content, callbacks_synced=callbacks_synced)
         )
         uploaded_jwt_auth: Final = (_str_keyed(content.get("general_settings")) or {}).get("enable_jwt_auth")
-        turned_off_earlier: Final = self._jwt_auth_off_until_restart
-        self._jwt_auth_off_until_restart = turned_off_earlier or (
-            bool(
-                (_str_keyed((self._bucket_config_at_start or {}).get("general_settings")) or {}).get("enable_jwt_auth")
-            )
-            and _upload_turns_jwt_auth_off("enable_jwt_auth", uploaded_jwt_auth)
+        jwt_auth_waits: Final = _turns_jwt_auth_on(uploaded_jwt_auth) != _turns_jwt_auth_on(
+            self.settings.get("enable_jwt_auth")
         )
-        needing_restart: Final = changed_since_accepted.intersection(
-            (
-                *bucket_config_keys_needing_restart(
-                    self._bucket_config_at_start or MappingProxyType({}), content, callbacks_synced=callbacks_synced
-                ),
-                *(("general_settings.enable_jwt_auth",) if turned_off_earlier and uploaded_jwt_auth else ()),
+        changed_since_start: Final = frozenset(
+            bucket_config_keys_needing_restart(
+                self._bucket_config_at_start or MappingProxyType({}), content, callbacks_synced=callbacks_synced
             )
+        )
+        needing_restart: Final = changed_since_accepted & (
+            changed_since_start | {_JWT_AUTH_SETTING} if jwt_auth_waits else changed_since_start - {_JWT_AUTH_SETTING}
         )
         if needing_restart:
             verbose_proxy_logger.warning(
@@ -9898,6 +10004,7 @@ class ProxyConfig:
             )
         self._bucket_config_accepted = MappingProxyType(copy.deepcopy(dict(content)))
         self._bucket_config_refusal_logged = None
+        self._bucket_models_refused = None
 
     async def _apply_bucket_config(self, upload: _BucketConfigUpload) -> bool:
         global llm_model_list  # noqa: PLW0603  # other modules import this global at call time to see the models
@@ -9920,10 +10027,12 @@ class ProxyConfig:
         live_credentials: Final = MappingProxyType(
             {credential.credential_name: credential for credential in credentials_before}
         )
+        stored_in_db: Final = _db_credential_names()
         changed_credentials: Final = tuple(
             credential
             for credential in upload.credentials
-            if live_credentials.get(credential.credential_name) != credential
+            if credential.credential_name not in stored_in_db
+            and live_credentials.get(credential.credential_name) != credential
         )
         if changed_credentials:
             CredentialAccessor.upsert_credentials(list(changed_credentials))
@@ -9957,11 +10066,21 @@ class ProxyConfig:
         served_before: Final = _deployments_served_before(
             llm_router, (model_id for model_id in upsert_ids if model_id not in previous)
         )
-        refusal: Final = _router_refusal(llm_router, upload, upsert_ids)
+        replaced_ids: Final = _auto_routers_replaced_by(previous, upload, upsert_ids, delete_ids)
+        refused_last_poll: Final = self._bucket_models_refused_from(upload.content)
+        retried_ids: Final = tuple(model_id for model_id in upsert_ids if model_id in refused_last_poll)
+        still_refused: Final = _router_refusal(llm_router, upload, retried_ids, replaced_ids) if retried_ids else None
+        refusal: Final = still_refused or _router_refusal(llm_router, upload, upsert_ids, replaced_ids)
         if refusal is not None:
+            self._bucket_models_refused = (upload.content, frozenset(refusal[0]))
             litellm.credential_list[:] = credentials_before
             rollback_failure: Final = self._roll_back_bucket_models(
-                llm_router, previous, upload, upsert_ids, served_before
+                llm_router,
+                previous,
+                upload,
+                upsert_ids if still_refused is None else retried_ids,
+                served_before,
+                replaced_ids,
             )
             refused_names: Final = sorted(_config_model_names(upload.models, refusal[0]))
             if rollback_failure is None:
@@ -9984,8 +10103,9 @@ class ProxyConfig:
                     *rollback_failure,
                 )
             return False
-        if delete_ids:
-            llm_router.apply(ChangeSet(delete=delete_ids))
+        dropped_ids: Final = tuple(model_id for model_id in delete_ids if model_id not in replaced_ids)
+        if dropped_ids:
+            llm_router.apply(ChangeSet(delete=dropped_ids))
         self._config_models_on_router = MappingProxyType(
             {
                 **{model_id: model for model_id, model in upload.models.items() if model_id not in restart_only_ids},
@@ -9998,6 +10118,7 @@ class ProxyConfig:
         self._remove_credentials_dropped_by(upload, llm_router)
         await self._reload_bucket_settings(upload, llm_router)
         self._accept_bucket_config(upload.content, location=upload.location)
+        self._bucket_credentials_accepted = upload.credentials
         self._bucket_config_unresolved = upload.unresolved
         if upsert_ids or delete_ids or credential_moved_ids:
             previous_names: Final = _config_model_names(previous, previous)
@@ -10020,8 +10141,9 @@ class ProxyConfig:
         upload: _BucketConfigUpload,
         upsert_ids: tuple[str, ...],
         served_before: Mapping[str, Deployment],
+        replaced_ids: tuple[str, ...],
     ) -> tuple[Sequence[str], str] | None:
-        restored: Final = tuple(model_id for model_id in upsert_ids if model_id in previous)
+        restored: Final = (*(model_id for model_id in upsert_ids if model_id in previous), *replaced_ids)
         added: Final = tuple(
             model_id
             for model_id in upsert_ids
@@ -10030,20 +10152,22 @@ class ProxyConfig:
         if not restored and not added and not served_before:
             return None
         try:
-            router.apply(
-                ChangeSet(
-                    upsert=(
-                        *(
-                            config_model_deployment(
-                                model_id, previous[model_id], config_file_path=self._config_models_file_path
-                            )
-                            for model_id in restored
-                        ),
-                        *served_before.values(),
-                    ),
-                    delete=added,
+            with model_cost_registration_batch():
+                if added:
+                    router.apply(ChangeSet(delete=added))
+                router.apply(
+                    ChangeSet(
+                        upsert=(
+                            *(
+                                config_model_deployment(
+                                    model_id, previous[model_id], config_file_path=self._config_models_file_path
+                                )
+                                for model_id in restored
+                            ),
+                            *served_before.values(),
+                        )
+                    )
                 )
-            )
         except Exception as e:  # noqa: BLE001  # a failed rollback must still restore the environment
             return sorted(
                 _config_model_names(previous, restored) | _config_model_names(upload.models, (*added, *served_before))
@@ -10052,8 +10176,10 @@ class ProxyConfig:
 
     def _remove_credentials_dropped_by(self, upload: _BucketConfigUpload, router: Router) -> None:
         dropped: Final = (
-            _credential_names_in(self._bucket_config_accepted) | self._bucket_credentials_kept_in_use
-        ) - frozenset(credential.credential_name for credential in upload.credentials)
+            (_credential_names_in(self._bucket_config_accepted) | self._bucket_credentials_kept_in_use)
+            - frozenset(credential.credential_name for credential in upload.credentials)
+            - _db_credential_names()
+        )
         still_used: Final = (dropped & _credential_names_used_by(router)) if dropped else frozenset[str]()
         self._bucket_credentials_kept_in_use = still_used
         if not dropped:
@@ -10140,6 +10266,9 @@ class ProxyConfig:
         cache_size_was_db: Final = self.settings.source("user_api_key_cache_max_size") == "db"
         previous_cleanup_schedule: Final = self._resolved_cleanup_schedule()
         previous, current = self._reload_bucket_section("general_settings", upload)
+        self._jwt_auth_turned_off = self._jwt_auth_turned_off or _upload_turns_jwt_auth_off(
+            "enable_jwt_auth", current.get("enable_jwt_auth")
+        )
         (
             self.claude_code_gateway,
             self.agentcore_caller_token_runtime_arns,
@@ -11240,9 +11369,10 @@ class ProxyConfig:
         Delete any from litellm.credential_list that are not in the all-up list
         """
         ## CONFIG credentials ##
+        reloads_from_bucket: Final = ProxyStartupEvent.bucket_config_reload_enabled()
         config: Final = (
             dict(self._bucket_config_accepted)
-            if ProxyStartupEvent.bucket_config_reload_enabled()
+            if reloads_from_bucket
             else await self.get_config(config_file_path=user_config_file_path)
         )
         credential_list: Final = self.load_credential_list(config=config)
@@ -11251,8 +11381,16 @@ class ProxyConfig:
             frozenset(cred.credential_name for cred in db_credentials + credential_list)
             | self._bucket_credentials_kept_in_use
         )
+        stored_names: Final = frozenset(cred.credential_name for cred in db_credentials)
+        from_config: Final = (
+            {cred.credential_name: cred for cred in self._bucket_credentials_accepted} if reloads_from_bucket else {}
+        )
         litellm.credential_list[:] = tuple(
-            cred for cred in litellm.credential_list if cred.credential_name in names_to_keep
+            from_config.get(cred.credential_name, cred)
+            if cred.source == "db" and cred.credential_name not in stored_names
+            else cred
+            for cred in litellm.credential_list
+            if cred.credential_name in names_to_keep
         )
 
     async def get_credentials(self, prisma_client: PrismaClient):
@@ -18129,7 +18267,7 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
-            falls_back_to_estimate=isinstance(provider_counter, BedrockTokenCounter)
+            falls_back_to_estimate=_count_model_counter(settings) is None
             and is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
@@ -18415,6 +18553,8 @@ def _check_if_model_is_team_model(models: list[DeploymentTypedDict], user_row: _
     Check if model is a team model
 
     Check if user is a member of the team that the model belongs to
+
+    Returns copies, since the listing enriches its rows in place and the registry's own rows must stay as stored
     """
 
     user_team_models: Final[list[dict]] = []
@@ -18423,7 +18563,7 @@ def _check_if_model_is_team_model(models: list[DeploymentTypedDict], user_row: _
 
         if model_team_id is not None:
             if model_team_id in user_row.teams:
-                user_team_models.append(cast(dict, model))
+                user_team_models.append(cast(dict, copy.deepcopy(model)))
 
     return user_team_models
 
@@ -18890,9 +19030,18 @@ def _enrich_model_info_with_litellm_data(
         "supports_bedrock_native_structured_output_by_default": litellm_model_info.get(
             "supports_bedrock_native_structured_output_by_default"
         ),
+        "bedrock_supports_native_structured_output_by_default_v2": None,
     }
+    deployment_native_output: Final = model_info.get("supports_bedrock_native_structured_output")
     capable_model_info: Final = (
-        {**merged_model_info, "supports_native_structured_output": native_structured_output_support(native_output_info)}
+        {
+            **merged_model_info,
+            "supports_native_structured_output": (
+                deployment_native_output
+                if isinstance(deployment_native_output, bool)
+                else native_structured_output_support(native_output_info)
+            ),
+        }
         if "supports_native_structured_output" in merged_model_info
         and "supports_native_structured_output" not in stamped_model_info
         else merged_model_info
