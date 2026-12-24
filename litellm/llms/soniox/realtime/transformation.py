@@ -770,11 +770,8 @@ class SonioxRealtimeConfig(BaseRealtimeConfig):
         start_request: Final = _start_request(model, update, self._options, self._drop_params, overrides)
         self._start_request = start_request
         self._started_session = parsed.options
-        notices: Final = (
-            *((parsed.settings_notice(),) if parsed.invalid else ()),
-            *((_CONTEXT_DROPPED,) if overrides.context_dropped else ()),
-        )
-        for notice in notices:
+        notices: Final = (parsed.settings_notice(),) if parsed.invalid else ()
+        for notice in (*notices, *((_CONTEXT_DROPPED,) if overrides.context_dropped else ())):
             verbose_logger.warning("Soniox realtime: %s", notice)
         self._start_notices = () if self._drop_params else notices
         self._started_at = self._clock()

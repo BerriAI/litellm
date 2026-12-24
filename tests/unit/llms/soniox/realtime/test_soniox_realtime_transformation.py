@@ -296,32 +296,22 @@ def _labelled_16k_update(prompt: str) -> str:
 
 
 @_TOO_LONG_FOR_SONIOX
-def test_a_session_context_too_long_for_soniox_is_left_out_the_rest_applies_and_the_client_is_told(
-    deployment_context: dict[str, object] | None, prompt: str
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_session_context_too_long_for_soniox_is_left_out_with_a_warning_and_no_error_event(
+    deployment_context: dict[str, object] | None, prompt: str, drop_params: bool, caplog: pytest.LogCaptureFixture
 ):
-    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
+    config: Final = SonioxRealtimeConfig(
+        options=SonioxRealtimeOptions(context=deployment_context), drop_params=drop_params
+    )
 
-    start: Final = _start_request(config.transform_realtime_request(_labelled_16k_update(prompt), MODEL))
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        start: Final = _start_request(config.transform_realtime_request(_labelled_16k_update(prompt), MODEL))
 
     assert start.get("context") == deployment_context
     assert start["enable_speaker_diarization"] is True
     assert start["sample_rate"] == 16_000
-    events: Final = _started_events(config)
-    assert _types(tuple(events)) == ["session.created", "error"]
-    assert events[1]["error"]["type"] == "invalid_request_error"
-
-
-@_TOO_LONG_FOR_SONIOX
-def test_drop_params_leaves_out_a_session_context_too_long_for_soniox_without_an_error(
-    deployment_context: dict[str, object] | None, prompt: str
-):
-    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context), drop_params=True)
-
-    start: Final = _start_request(config.transform_realtime_request(_labelled_16k_update(prompt), MODEL))
-
-    assert start.get("context") == deployment_context
-    assert start["enable_speaker_diarization"] is True
     assert _types(tuple(_started_events(config))) == ["session.created"]
+    assert "left out the session's prompt and context" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -363,7 +353,6 @@ def test_a_session_context_of_many_short_items_counts_a_token_per_item(context: 
     )
 
     assert "context" not in start
-    assert _types(tuple(_started_events(config))) == ["session.created", "error"]
 
 
 def test_session_terms_that_repeat_the_deployment_terms_are_merged_before_the_size_check():
