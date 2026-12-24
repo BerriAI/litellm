@@ -39,7 +39,7 @@ export function accountStatus(source: Source, syncing: boolean, now: number, t: 
       : status("idle", t("agents.discovery.status.paused"));
   }
   if (failure === "throttled") {
-    const retry = source.retry_after ?? source.eligible ?? source.due;
+    const retry = source.eligible ?? source.retry_after ?? source.due;
     const time = new Date(retry).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
     return status("warning", t("agents.discovery.status.throttled", { time }));
   }

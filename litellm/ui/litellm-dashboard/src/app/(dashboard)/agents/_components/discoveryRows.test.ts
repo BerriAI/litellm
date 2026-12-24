@@ -29,6 +29,7 @@ const finance: Source = {
 
 describe("account status", () => {
   const failed = (error: string) => ({ result: "failed", error, stale: "failed" });
+  const early = "2026-01-01T14:01:00Z";
   const retry = "2026-01-01T14:05:00Z";
   const at = new Date(retry).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 
@@ -47,6 +48,7 @@ describe("account status", () => {
     [{ ...failed("denied"), state: "paused" }, "Paused"],
     [failed("denied"), "Access denied"],
     [{ ...failed("throttled"), retry_after: retry }, `Rate limited, retrying at ${at}`],
+    [{ ...failed("throttled"), retry_after: early, eligible: retry }, `Rate limited, retrying at ${at}`],
     [failed("timeout"), "Sync timed out"],
     [failed("invalid"), "Unreadable reply from the cloud"],
     [failed("scope"), "Account or project not found"],

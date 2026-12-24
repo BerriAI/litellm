@@ -113,10 +113,11 @@ describe("Cloud accounts", () => {
 
   it("sends only one change for a double click", async () => {
     const server = await open();
-    server.write.mockImplementation(() => new Promise<Response>(() => undefined));
-    const pause = await button("Pause Finance");
-    fireEvent.click(pause, { detail: 1 });
-    fireEvent.click(pause, { detail: 2 });
+    server.write.mockImplementation(async () => Response.json({ ...finance, state: "paused", revision: 5 }));
+    fireEvent.click(await button("Pause Finance"), { detail: 1 });
+    const resume = await button("Resume Finance");
+    expect(resume).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(resume, { detail: 2 });
     expect(server.write).toHaveBeenCalledTimes(1);
   });
 
