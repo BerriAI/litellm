@@ -85,6 +85,7 @@ def rust_speech_cost(
     prompt_characters: int | None,
     service_tier: str | None,
     data_residency: str | None,
+    row: Mapping[str, object] | None = None,
 ) -> tuple[float, float] | None:
     if prompt_characters is None:
         return None
@@ -93,6 +94,7 @@ def rust_speech_cost(
             "speech",
             _header(model, custom_llm_provider, service_tier, data_residency),
             {"prompt_characters": prompt_characters, "usage": billed_usage(usage)},
+            row,
         )
     )
 
@@ -189,7 +191,7 @@ def rust_token_kind_cost(
     reported_cost: float | None = None,
     row: Mapping[str, object] | None = None,
 ) -> tuple[float, float] | None:
-    """A kind Rust prices from token usage: ``tokens``, ``decisions`` or ``batch_line``. ``reported_cost`` is the
+    """A kind Rust prices from token usage: ``tokens``, ``generic_tokens``, ``decisions`` or ``batch_line``. ``reported_cost`` is the
     cost the provider stated on the usage, for the providers that bill it, and ``row`` the row the caller resolved
     for this call."""
     header: Final = _header(model, custom_llm_provider, service_tier, data_residency, vertex_location)
@@ -197,7 +199,13 @@ def rust_token_kind_cost(
         price_query(
             kind,
             header if reported_cost is None else {**header, "reported": {"source": "usage.cost", "usd": reported_cost}},
-            {"usage": {**billed_usage(usage), **_provider_usage_facts(custom_llm_provider, usage)}},
+            {
+                "usage": {
+                    **billed_usage(usage),
+                    # the generic rule reads none of the fields one provider's rule adds
+                    **({} if kind == "generic_tokens" else _provider_usage_facts(custom_llm_provider, usage)),
+                }
+            },
             row,
         )
     )

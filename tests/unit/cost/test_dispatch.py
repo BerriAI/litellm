@@ -17816,8 +17816,9 @@ def test_anthropic_google_cloud_claude_opus_5_6_fast_mode_is_priced_like_opus_5_
     [
         ("openai", True, 1),
         ("openai", False, 0),
-        # Rust prices DashScope with its own rule, and an override row is priced with the generic one
-        ("dashscope", True, 0),
+        # Rust prices DashScope with its own rule, and an override row with the generic one
+        ("dashscope", True, 1),
+        ("dashscope", False, 0),
     ],
 )
 def test_override_row_token_cost_is_the_same_from_rust_and_python(

@@ -22,6 +22,9 @@ use crate::usage::{Characters, DurationMeter, Images, Search, Tokens, Usage, Web
 )]
 pub enum PriceQuery {
     Tokens(Box<TokensQuery>),
+    /// A token call on a row the caller passed as an override, which Python prices with `generic_cost_per_token`
+    /// whatever the provider
+    GenericTokens(Box<TokensQuery>),
     /// A decisions or systemone call, a token call priced off the row's `_decisions` prices
     Decisions(Box<TokensQuery>),
     Image(Box<crate::image::ImageQuery>),
@@ -318,7 +321,10 @@ pub struct WebSearchUse {
 impl PriceQuery {
     pub fn header(&self) -> &Header {
         match self {
-            Self::Tokens(query) | Self::Decisions(query) | Self::BatchLine(query) => &query.header,
+            Self::Tokens(query)
+            | Self::GenericTokens(query)
+            | Self::Decisions(query)
+            | Self::BatchLine(query) => &query.header,
             Self::Image(query) => &query.header,
             Self::Speech(query) => &query.header,
             Self::Transcription(query) => &query.header,
@@ -337,7 +343,7 @@ impl PriceQuery {
 
     pub fn kind(&self) -> Kind {
         match self {
-            Self::Tokens(_) => Kind::Tokens,
+            Self::Tokens(_) | Self::GenericTokens(_) => Kind::Tokens,
             Self::Decisions(_) => Kind::Decisions,
             Self::Image(_) => Kind::Image,
             Self::Speech(_) => Kind::Speech,

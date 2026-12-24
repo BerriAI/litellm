@@ -1,7 +1,7 @@
 //! The query engine: `price` hands each `PriceQuery` to its kind's handler, the way router-core runs one step per
 //! module. A kind without a handler answers `NotPorted`, so its caller keeps pricing it the old way until it moves
 
-use crate::query::PriceQuery;
+use crate::query::{Kind, PriceQuery};
 use crate::receipt::PriceOutcome;
 use crate::row::RowSource;
 use crate::{
@@ -12,6 +12,9 @@ use crate::{
 pub fn price(source: &impl RowSource, query: &PriceQuery) -> PriceOutcome {
     match query {
         PriceQuery::Tokens(tokens) => tokens::price(source, tokens),
+        PriceQuery::GenericTokens(tokens) => {
+            tokens::price_generic_usage(source, tokens, Kind::Tokens)
+        }
         PriceQuery::Decisions(tokens) => decisions::price(source, tokens),
         PriceQuery::Image(image) => image::price(source, image),
         PriceQuery::Speech(speech) => speech::price(source, speech),

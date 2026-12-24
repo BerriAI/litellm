@@ -136,8 +136,15 @@ fn attempt<S: RowSource>(
     let named = source
         .resolve(candidate)
         .and_then(|named| source.row(&named));
-    let tools = match named.map(|named| {
-        rule.web_search_fee(&quote_of(named, &call, usage.prompt_tokens), &query.usage)
+    let given = matches!(lookup, Lookup::Given { .. });
+    // `chat/providers/perplexity.py` reads its search fee off the row it was handed
+    let fee_row = if rule == Rule::Perplexity && given {
+        Some(row)
+    } else {
+        named
+    };
+    let tools = match fee_row.map(|priced| {
+        rule.web_search_fee(&quote_of(priced, &call, usage.prompt_tokens), &query.usage)
     }) {
         Some(Err(kind)) => return Some(Unpriced::NotPorted(kind).into()),
         Some(Ok(fee)) => fee,
@@ -148,6 +155,18 @@ fn attempt<S: RowSource>(
         (_, None) => (prompt, completion, tools),
         (Rule::Perplexity, Some(reported)) => (Usd::ZERO, Usd::new(reported.usd)?, Usd::ZERO),
         (Rule::Xai, Some(reported)) => {
+            // the ratio comes from the row the model names, whatever row the caller handed over
+            let (prompt, completion) = if given {
+                named.map_or((Usd::ZERO, Usd::ZERO), |named| {
+                    let prices = named.prices().for_prompt(usage.prompt_tokens);
+                    match calculate(prices, named.adjustments(), &usage, &call) {
+                        Outcome::Priced(priced) => (priced.prompt, priced.completion),
+                        Outcome::Unpriced { .. } => (Usd::ZERO, Usd::ZERO),
+                    }
+                })
+            } else {
+                (prompt, completion)
+            };
             let (prompt, completion) = split_reported(reported.usd, prompt, completion)?;
             (prompt, completion, Usd::ZERO)
         }
@@ -773,5 +792,57 @@ mod tests {
 
         assert_eq!(receipt.total, 30.0);
         assert_eq!(receipt.rates.map(|rates| rates.input), breakdown_input_rate);
+    }
+
+    #[rstest]
+    #[case::split_in_the_named_rows_ratio(true, (1.0, 3.0))]
+    #[case::no_named_row_bills_the_output(false, (0.0, 4.0))]
+    fn xai_splits_a_reported_total_on_a_given_row_by_the_named_row(
+        #[case] named_row: bool,
+        #[case] expected: (f64, f64),
+    ) {
+        let given = TestSource::with_row("override", text_row(3.0, 3.0));
+        let source = if named_row {
+            given.and_row("grok", text_row(1.0, 3.0))
+        } else {
+            given
+        };
+        let query = tokens_query(Provider::Other("xai".into()), "grok", usage(10, 10));
+        let query = TokensQuery {
+            header: crate::query::Header {
+                source: PriceSource::Row {
+                    row: row_ref("override"),
+                    breakdown_by_name: true,
+                },
+                reported: Some(crate::query::ReportedCost {
+                    source: "usage.cost".into(),
+                    usd: 4.0,
+                }),
+                ..query.header
+            },
+            ..query
+        };
+        let receipt = priced(price(&source, &query));
+
+        assert_eq!((receipt.prompt.get(), receipt.completion.get()), expected);
+    }
+
+    #[rstest]
+    fn the_generic_rule_prices_a_given_row_whatever_the_provider() {
+        let source = TestSource::with_row("override", text_row(3.0, 2.0));
+        let query = tokens_query(Provider::Other("dashscope".into()), "qwen", usage(10, 10));
+        let query = TokensQuery {
+            header: crate::query::Header {
+                source: PriceSource::Row {
+                    row: row_ref("override"),
+                    breakdown_by_name: true,
+                },
+                ..query.header
+            },
+            ..query
+        };
+        let receipt = priced(price_generic_usage(&source, &query, Kind::Tokens));
+
+        assert_eq!(receipt.total, 50.0);
     }
 }

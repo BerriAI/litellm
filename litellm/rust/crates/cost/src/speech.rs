@@ -6,7 +6,7 @@
 use crate::metered::{self, Billed, Charge};
 use crate::price::{InputUnit, Meter, OutputUnit};
 use crate::priced::Quantity;
-use crate::query::{Header, Kind, Provider, TokenUsage, TokensQuery};
+use crate::query::{Header, Kind, PriceSource, Provider, TokenUsage, TokensQuery};
 use crate::receipt::PriceOutcome;
 use crate::row::RowSource;
 use crate::tokens;
@@ -36,7 +36,10 @@ enum Metric {
 
 fn metric<S: RowSource>(source: &S, header: &Header) -> Option<Metric> {
     header.candidates.iter().find_map(|candidate| {
-        let row = source.row(&source.resolve(candidate)?)?;
+        let row = match &header.source {
+            PriceSource::Row { row: at, .. } => source.row(at)?,
+            _ => source.row(&source.resolve(candidate)?)?,
+        };
         let call = metered::call_of(&header.basis);
         let prices = crate::row::LoweredRow::prices(row).flat();
         let quote = prices.quote(&call, 0);

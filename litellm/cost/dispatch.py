@@ -379,7 +379,10 @@ def _override_row_cost(
         )
     character_price: Final = row.get("input_cost_per_character")
     if call_type in _SPEECH_CALL_TYPES and character_price is not None:
-        return (prompt_characters or 0) * character_price, 0.0
+        return _rust_override_row_speech_cost(row, model, custom_llm_provider, usage, prompt_characters) or (
+            (prompt_characters or 0) * character_price,
+            0.0,
+        )
     transcription_priced: Final = (
         deployment_row_transcription_cost(
             deployment_row,
@@ -444,6 +447,25 @@ def _override_row_cost(
     return prompt_cost, completion_cost
 
 
+def _rust_override_row_speech_cost(
+    row: ModelInfo, model: str, custom_llm_provider: str | None, usage: Usage, prompt_characters: int | None
+) -> tuple[float, float] | None:
+    """Rust's cost for a speech call on an override row that prices characters, which bills them at the row's
+    base rate whatever the tier. None leaves it to the Python product."""
+    if not custom_llm_provider:
+        return None
+    # the row's one character price, so a tier price or a flat price per output on the row never bills
+    return rust_speech_cost(
+        model,
+        custom_llm_provider,
+        usage,
+        prompt_characters or 0,
+        None,
+        None,
+        {"input_cost_per_character": row.get("input_cost_per_character")},
+    )
+
+
 _OWN_RULE_IN_RUST_PROVIDERS: Final = frozenset(
     {"dashscope", "lemonade", "perplexity", "qwen_ai_platform", "qwencloud", "xai"}
 )
@@ -461,10 +483,17 @@ def _rust_override_row_token_cost(
     completion_window: str | None,
 ) -> tuple[float, float] | None:
     """Rust's token cost on an override row. None leaves the call to the Python generic rule."""
-    if not custom_llm_provider or completion_window is not None or custom_llm_provider in _OWN_RULE_IN_RUST_PROVIDERS:
+    if not custom_llm_provider or completion_window is not None:
         return None
     return rust_token_kind_cost(
-        "tokens", model, custom_llm_provider, usage, service_tier, data_residency, vertex_location, row=dict(row)
+        "generic_tokens" if custom_llm_provider in _OWN_RULE_IN_RUST_PROVIDERS else "tokens",
+        model,
+        custom_llm_provider,
+        usage,
+        service_tier,
+        data_residency,
+        vertex_location,
+        row=dict(row),
     )
 
 
@@ -523,14 +552,23 @@ def _rust_deployment_row_token_cost(
         if custom_llm_provider == "perplexity"
         else xai_pricing.reported_cost(usage)
     )
-    # Rust reads a search fee off the cost map row the model names, where Python reads the deployment's row alone
-    searches: Final = getattr(usage.prompt_tokens_details, "web_search_requests", None)
-    if searches or row.get("search_queries_cost_per_query") is not None:
+    legacy_search_fee: Final[object] = row.get("search_queries_cost_per_query")
+    if legacy_search_fee is None or custom_llm_provider != "perplexity":
+        return rust_token_kind_cost("tokens", model, custom_llm_provider, usage, reported_cost=reported, row=dict(row))
+    if not isinstance(legacy_search_fee, int | float) or isinstance(legacy_search_fee, bool):
         return None
-    # xAI's Python rule splits a reported total by the ratio its token math gives, which Rust splits another way
-    if custom_llm_provider == "xai" and reported is not None:
-        return None
-    return rust_token_kind_cost("tokens", model, custom_llm_provider, usage, reported_cost=reported, row=dict(row))
+    # the fee's older key, which the Python rule reads ahead of the per-context-size prices
+    return rust_token_kind_cost(
+        "tokens",
+        model,
+        custom_llm_provider,
+        usage,
+        reported_cost=reported,
+        row={
+            **{key: value for key, value in row.items() if key != "search_queries_cost_per_query"},
+            "search_context_cost_per_query": {"search_context_size_low": legacy_search_fee},
+        },
+    )
 
 
 def _without_repeated_provider_prefix(model: str, provider_prefix: str) -> str:
