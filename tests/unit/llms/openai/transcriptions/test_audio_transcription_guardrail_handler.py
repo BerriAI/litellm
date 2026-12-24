@@ -5514,6 +5514,51 @@ class TestCopiesTheGuardrailReturnedNothingFor:
                 _RefusesAfterFirstScan("first"),
             )
 
+    @pytest.mark.parametrize(
+        ("text", "spoken", "first_reply", "own_reply", "words"),
+        [
+            pytest.param(
+                "Dana told secret code abcdef thanks",
+                "dana told secret code abcdef thanks",
+                "[PERSON] told secret code ***def thanks",
+                "dana told [HIDDEN] code abc*** thanks",
+                ["[PERSON]", "told", "[HIDDEN]", "code", "", "thanks"],
+                id="word_each_scan_hides_a_different_part_of_is_emptied",
+            ),
+            pytest.param(
+                "Dana Alice. Paris; 123456789 Alice 123456789 phone",
+                "dana Alice. Paris; 123456789 Alice 123456789 phone",
+                "Dana [PERSON]. Paris; 123456789 [PERSON] 123456789 phone",
+                "dana Alice Paris  Alice  phone",
+                ["dana", "", "", "", "[PERSON]", "", "phone"],
+                id="word_the_first_scan_hid_is_not_shown_where_the_own_scan_moved_it",
+            ),
+        ],
+    )
+    async def test_a_copy_whose_scans_disagree_shows_no_word_either_scan_hid(
+        self, text: str, spoken: str, first_reply: str, own_reply: str, words: list[str]
+    ):
+        class _Scripted(CustomGuardrail):
+            def __init__(self) -> None:
+                super().__init__(guardrail_name="scripted")
+                self.replies: Final = iter((first_reply, own_reply))
+
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [next(self.replies)]}
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            TestCopiesTheGuardrailReturnedNothingFor._response(text, None, None, spoken), _Scripted()
+        )
+
+        assert result.text == first_reply
+        assert [word["word"] for word in result.get("words") or ()] == words
+
     async def test_a_note_beside_the_reply_to_a_scan_of_one_copy_does_not_empty_that_copy(self):
         class _AddsNote(_PatternMask):
             async def apply_guardrail(

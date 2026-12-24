@@ -1657,6 +1657,16 @@ def _hides_all(sent: str, shown: str, other: str) -> bool:
     )
 
 
+def _hidden_by_either(word: str, kept: str, scanned: str, said: frozenset[str]) -> str:
+    """One word as its own scan shows it, as the only edit made to it, or empty when the edits differ or may show a word"""
+    edits: Final = {change for change in (kept, scanned) if _changed(word, change)}
+    if not edits:
+        return scanned
+    edit: Final = next(iter(edits))
+    plain: Final = len(edits) == 1 and len(_tokens(edit)) <= 1 and not said & frozenset(_normalized((edit,)))
+    return edit if plain else ""
+
+
 def _confirmed(sent: str, carried: str, own: str) -> str:
     """A copy in another form keeps what it carried unless its own scan hides more, and hides what either one hid"""
     if _hides_all(sent, carried, own):
@@ -1666,9 +1676,8 @@ def _confirmed(sent: str, carried: str, own: str) -> str:
     originals: Final = _tokens(sent)
     kept: Final = _aligned_texts(originals, _tokens(carried), keep_added=False)
     scanned: Final = _aligned_texts(originals, _tokens(own), keep_added=False)
-    return _with_tokens(
-        sent, (change if _changed(word, change) else mask for word, change, mask in zip(originals, kept, scanned))
-    )
+    hidden: Final = partial(_hidden_by_either, said=frozenset(_normalized(originals)))
+    return _with_tokens(sent, map(hidden, originals, kept, scanned))
 
 
 def _refuses(error: Exception) -> bool:
@@ -1691,7 +1700,7 @@ async def _scanned_alone(scan: Callable[[tuple[str, ...]], Awaitable[tuple[str, 
             error,
         )
         return None
-    return _applied_texts((text,), replies, 0, None)[0]
+    return (await asyncio.to_thread(_applied_texts, (text,), replies, 0, None))[0]
 
 
 def _carried_texts(
