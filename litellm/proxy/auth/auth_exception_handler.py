@@ -21,17 +21,21 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_checks import get_key_end_user_budget_id, resolve_and_validate_end_user_id
 from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module exports
     _get_request_ip_address,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
+    get_end_user_id_from_request_body,
     get_request_ip_address,
     is_invalid_virtual_key_error,
     is_unauthorized_error,
     mark_invalid_virtual_key_error,
     normalize_request_route,
 )
+from litellm.proxy.auth.jwt import is_jwt
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.common_utils.customer_budget_headers import customer_budget_headers
+from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_headers
 from litellm.proxy.common_utils.openai_error_payload import openai_error_param
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.rust_bridge._rust import auth_database_unavailable_caller
@@ -192,6 +196,47 @@ def _auth_failure_log_message(e: Exception) -> str:
     )
 
 
+async def _refused_request_end_user(
+    user_api_key_dict: UserAPIKeyAuth,
+    request: Request,
+    request_context: Mapping[str, object],
+    route: str,
+    parent_otel_span: Span | None,
+    api_key: str,
+) -> str | None:
+    """The end user a refused request names, for its failure log.
+
+    A check that refuses the request (a spent budget, a blocked team) raises before
+    user_api_key_auth() copies the request's end user onto the token, so the log would
+    otherwise name no customer. The id is validated as on success, so a customer auth
+    would drop stays out. A JWT's end-user claim outranks the request's and a refusal
+    does not carry it, so a JWT request names no end user rather than the wrong one.
+    A failed lookup leaves the end user unnamed, so the client still gets the original
+    refusal and the failure is still logged.
+    """
+    if is_jwt(api_key):
+        return None
+    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+    try:
+        return await resolve_and_validate_end_user_id(
+            raw_end_user_id=get_end_user_id_from_request_body(
+                request_context, safe_get_request_headers(request=request)
+            ),
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            parent_otel_span=parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+            route=route,
+            key_end_user_budget_id=get_key_end_user_budget_id(
+                user_api_key_dict.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # narrow the untyped field
+            ),
+        )
+    except Exception as e:  # noqa: BLE001  # the refusal must reach the client even if naming its end user fails
+        verbose_proxy_logger.warning("auth failure log: could not resolve the request's end user: %s", e)
+        return None
+
+
 class UserAPIKeyAuthExceptionHandler:
     @staticmethod
     async def handle_authentication_error(
@@ -285,6 +330,11 @@ class UserAPIKeyAuthExceptionHandler:
             user_api_key_dict.parent_otel_span = parent_otel_span
             user_api_key_dict.request_route = normalize_request_route(route)
             user_api_key_dict.api_key = user_api_key_dict.api_key or UserAPIKeyAuth(api_key=api_key).api_key
+            # Refusing checks raise before user_api_key_auth() copies the end user onto the token.
+            if user_api_key_dict.end_user_id is None:
+                user_api_key_dict.end_user_id = await _refused_request_end_user(
+                    user_api_key_dict, request, request_context, route, parent_otel_span, api_key
+                )
 
             # Stamp identity onto the request's server span now, before the request
             # is rejected; the OTEL failure hooks don't touch the server span, so

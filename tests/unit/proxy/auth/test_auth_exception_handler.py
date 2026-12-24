@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from fastapi import HTTPException, Request, status
-from prisma import errors as prisma_errors
 from prisma.engine.errors import (
     BinaryNotFoundError,
     EngineConnectionError,
@@ -47,12 +46,18 @@ from litellm.proxy.auth.auth_exception_handler import (
 )
 from litellm.proxy.auth.auth_utils import is_invalid_virtual_key_error
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.request_error_tracking import RequestErrorAccumulator
 from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.utils import PrismaClient, dequeue_spend_logs
 from litellm.responses.streaming_iterator import drain_logging_tasks
-from tests.unit.proxy.rust_auth_stores import native_database_failure
+from tests.unit.proxy.rust_auth_stores import (
+    FakeEndUserStore,
+    RustAuthStores,
+    install_rust_auth_stores,
+    native_database_failure,
+)
 
 
 class _EngineHttp500:
@@ -543,7 +548,7 @@ async def test_route_passed_to_post_call_failure_hook():
                     mock_span,
                     mock_api_key,
                 )
-            except Exception as e:
+            except Exception:
                 pass
             asyncio.sleep(1)
             # Verify post_call_failure_hook was called with the correct route
@@ -896,7 +901,7 @@ class _AuthFailureRecorder(CustomLogger):
 async def test_auth_error_preserves_classification_with_non_object_context(
     monkeypatch: pytest.MonkeyPatch, request_data: object, error_kind: str
 ) -> None:
-    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy import proxy_server
 
     monkeypatch.setattr(litellm, "budget_exceeded_status_code", 429)
     errors: Final = {
@@ -1316,6 +1321,23 @@ async def _reject_and_read_failure_row(
     request_data: dict[str, object],
     recorder: _AuthFailureRecorder | None = None,
 ) -> tuple[ProxyException, Mapping[str, object]]:
+    raised, row = await _reject_and_read_spend_row(monkeypatch, error, route, headers, request_data, recorder)
+    row_metadata: Final = json.loads(row["metadata"])
+    assert isinstance(row_metadata, dict)
+    return raised, row_metadata
+
+
+async def _reject_and_read_spend_row(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    route: str,
+    headers: dict[str, str],
+    request_data: dict[str, object],
+    recorder: _AuthFailureRecorder | None = None,
+    resolved_identity: UserAPIKeyAuth | None = None,
+    api_key: str = "<API_KEY>",
+) -> tuple[ProxyException, Mapping[str, object]]:
+    """Refuse a request through the real failure hook and read the spend row it queues for the DB."""
     from litellm.proxy import proxy_server
     from litellm.proxy.db import db_spend_update_writer as writer_module
 
@@ -1335,15 +1357,19 @@ async def _reject_and_read_failure_row(
     try:
         with pytest.raises(ProxyException) as exc_info:
             await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
-                error, _http_request(headers=headers), request_data, route, None, "sk-test"
+                error,
+                _http_request(headers=headers),
+                request_data,
+                route,
+                None,
+                api_key,
+                resolved_identity=resolved_identity,
             )
     finally:
         await drain_logging_tasks()
         rows: Final = await dequeue_spend_logs(database, len(database.spend_log_transactions))
     (row,) = rows
-    row_metadata: Final = json.loads(row["metadata"])
-    assert isinstance(row_metadata, dict)
-    return exc_info.value, row_metadata
+    return exc_info.value, row
 
 
 @pytest.mark.asyncio
@@ -1638,3 +1664,168 @@ def test_auth_failure_error_body_carries_a_json_null_param(auth_failure: Excepti
 
     assert body["error"]["type"] == ProxyErrorTypes.auth_error.value
     assert body["error"]["param"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers, request_data, expected_end_user",
+    [
+        pytest.param({"x-litellm-end-user-id": "office-a:alice"}, {"model": "gpt-4o"}, "office-a:alice", id="header"),
+        pytest.param({}, {"model": "gpt-4o", "user": "bob"}, "bob", id="body_user"),
+        pytest.param({}, {"model": "gpt-4o"}, None, id="no_end_user"),
+    ],
+)
+async def test_budget_refusal_spend_row_names_the_request_end_user(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: dict[str, str],
+    request_data: dict[str, object],
+    expected_end_user: str | None,
+) -> None:
+    """Regression: a request refused by a team budget check on a cached key reached the
+    spend log with no end user, because the check raises before user_api_key_auth()
+    copies the request's end user onto the token. The row then showed the team and key
+    but an empty customer, so nobody could tell which user hit the limit."""
+    resolved_identity: Final = UserAPIKeyAuth(token="hashed-token", team_id="team-123")
+
+    _, row = await _reject_and_read_spend_row(
+        monkeypatch,
+        BudgetExceededError(current_cost=2, max_budget=1),
+        "/v1/chat/completions",
+        headers,
+        request_data,
+        resolved_identity=resolved_identity,
+    )
+
+    assert row["end_user"] == (expected_end_user or "")
+    assert row["team_id"] == "team-123"
+    # The resolved identity can be the cached key object shared by concurrent requests,
+    # so the end user goes on the per-request copy only.
+    assert resolved_identity.end_user_id is None
+
+
+@pytest.mark.asyncio
+async def test_auth_failure_spend_row_keeps_an_end_user_the_token_already_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The request's end user only fills a gap. An end user auth already resolved wins."""
+    _, row = await _reject_and_read_spend_row(
+        monkeypatch,
+        BudgetExceededError(current_cost=2, max_budget=1),
+        "/v1/chat/completions",
+        {"x-litellm-end-user-id": "header-user"},
+        {"model": "gpt-4o"},
+        resolved_identity=UserAPIKeyAuth(token="hashed-token", team_id="team-123", end_user_id="resolved-user"),
+    )
+
+    assert row["end_user"] == "resolved-user"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "end_user_id, known_in_db, default_budget_id, key_metadata, expected_end_user",
+    [
+        pytest.param("unknown-customer", False, None, {}, "", id="unknown_without_default_budget_is_dropped"),
+        pytest.param(
+            "unknown-customer", False, "default-budget", {}, "unknown-customer", id="unknown_with_default_budget"
+        ),
+        pytest.param(
+            "unknown-customer",
+            False,
+            None,
+            {"end_user_budget_id": "key-budget"},
+            "unknown-customer",
+            id="unknown_with_the_keys_end_user_budget",
+        ),
+        pytest.param("known-customer", True, None, {}, "known-customer", id="known_customer"),
+    ],
+)
+async def test_budget_refusal_spend_row_validates_the_end_user_like_successful_requests(
+    monkeypatch: pytest.MonkeyPatch,
+    end_user_id: str,
+    known_in_db: bool,
+    default_budget_id: str | None,
+    key_metadata: dict[str, object],
+    expected_end_user: str,
+) -> None:
+    """With validate_end_user_id_in_db on, auth drops an end user it can't find unless a
+    default end-user budget applies, the proxy's or the key's. A refused request's row
+    follows the same rule, so it never names a customer that a successful request would not."""
+    from litellm.proxy import proxy_server
+
+    stores: Final = install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(
+            end_user=FakeEndUserStore(
+                rows={end_user_id: {"user_id": end_user_id, "blocked": False}} if known_in_db else {}
+            )
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    monkeypatch.setattr(litellm, "validate_end_user_id_in_db", True)
+    monkeypatch.setattr(litellm, "max_end_user_budget_id", default_budget_id)
+
+    _, row = await _reject_and_read_spend_row(
+        monkeypatch,
+        BudgetExceededError(current_cost=2, max_budget=1),
+        "/v1/chat/completions",
+        {"x-litellm-end-user-id": end_user_id},
+        {"model": "gpt-4o"},
+        resolved_identity=UserAPIKeyAuth(token="hashed-token", team_id="team-123", metadata=key_metadata),
+    )
+
+    assert row["end_user"] == expected_end_user
+    # The id was looked up in the database, which answered whether that customer exists.
+    assert end_user_id in stores.end_user.lookups
+
+
+@pytest.mark.asyncio
+async def test_jwt_refusal_spend_row_names_no_end_user_from_the_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A JWT's end-user claim outranks the request's on success, and a refusal does not carry
+    the claim. The row names no end user rather than the request's, which may be another customer."""
+    jwt_shaped: Final = ".".join(["header", "claims", "signature"])
+
+    _, row = await _reject_and_read_spend_row(
+        monkeypatch,
+        BudgetExceededError(current_cost=2, max_budget=1),
+        "/v1/chat/completions",
+        {"x-litellm-end-user-id": "request-customer"},
+        {"model": "gpt-4o"},
+        resolved_identity=UserAPIKeyAuth(token="hashed-token", team_id="team-123"),
+        api_key=jwt_shaped,
+    )
+
+    assert row["end_user"] == ""
+    assert row["team_id"] == "team-123"
+
+
+class _UnreadableAuthCache(UserApiKeyCache):
+    async def async_get_cache(self, *args: object, **kwargs: object) -> object:
+        raise RuntimeError("auth cache unavailable")
+
+
+@pytest.mark.asyncio
+async def test_refusal_whose_end_user_lookup_fails_keeps_the_original_error_and_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Naming the end user is best effort. If the lookup fails, the client still gets the
+    original refusal and the failure is still logged, just without an end user."""
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", _UnreadableAuthCache())
+    monkeypatch.setattr(litellm, "validate_end_user_id_in_db", True)
+    monkeypatch.setattr(litellm, "budget_exceeded_status_code", 429)
+    error: Final = BudgetExceededError(current_cost=2, max_budget=1)
+    expected: Final = _as_proxy_exception(error)
+
+    raised, row = await _reject_and_read_spend_row(
+        monkeypatch,
+        error,
+        "/v1/chat/completions",
+        {"x-litellm-end-user-id": "some-customer"},
+        {"model": "gpt-4o"},
+        resolved_identity=UserAPIKeyAuth(token="hashed-token", team_id="team-123"),
+    )
+
+    assert (raised.code, raised.type, raised.message) == (expected.code, expected.type, expected.message)
+    assert row["end_user"] == ""
+    assert row["team_id"] == "team-123"
