@@ -239,6 +239,14 @@ func getTeamRoster(client *Client, teamID string) (*teamRoster, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&roster); err != nil {
 		return nil, fmt.Errorf("error decoding team info response: %w", err)
 	}
+	for _, membership := range roster.TeamMemberships {
+		if len(membership.BudgetTable) == 0 {
+			continue
+		}
+		if err := json.Unmarshal(membership.BudgetTable, &teamMemberSettings{}); err != nil {
+			return nil, fmt.Errorf("error decoding team info response: %w", err)
+		}
+	}
 	return &roster, nil
 }
 

@@ -718,3 +718,14 @@ func TestTeamRosterReadGivesUpOnAProxyThatNeverAnswers(t *testing.T) {
 		t.Fatal("read is still waiting on a proxy that never answers")
 	}
 }
+
+func TestTeamMemberReadFailsOnAMalformedBudgetTable(t *testing.T) {
+	d, err := readTeamMember(t, http.StatusOK, `{"team_info":{"members_with_roles":[{"user_id":"user-1","user_email":"user@example.com","role":"user"}]},
+		"team_memberships":[{"user_id":"user-1","litellm_budget_table":{"max_budget":"not a number"}}]}`)
+	if err == nil {
+		t.Fatal("read should fail on a budget table it cannot decode, instead of storing zero settings as drift")
+	}
+	if got := d.Get("max_budget_in_team"); got != 25.0 {
+		t.Fatalf("max_budget_in_team = %v after a failed read, want 25 kept", got)
+	}
+}
