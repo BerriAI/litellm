@@ -507,6 +507,22 @@ async def test_a_group_reached_after_a_dict_fallbacks_stream_broke_keeps_the_par
     ]
 
 
+async def test_a_dict_fallbacks_chain_starts_over_after_its_last_groups_stream_broke(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    breaks: Final = chat_stream(error=server_error(), leading_role_chunk=True)
+    host.answer("openai/a", breaks, breaks, chat_stream("A"))
+    host.answer("openai/b", breaks)
+    core = build(make_core, fallbacks=[{"a": [{"model": "a", "max_tokens": 24}, "b"]}])
+    assert await collect_texts(await open_stream(core)) == "A"
+    assert [(call.kwargs["model"], call.kwargs.get("max_tokens")) for call in host.calls] == [
+        ("openai/a", None),
+        ("openai/a", 24),
+        ("openai/b", 24),
+        ("openai/a", 24),
+    ]
+
+
 async def test_a_mid_stream_context_window_error_after_content_is_raised(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
