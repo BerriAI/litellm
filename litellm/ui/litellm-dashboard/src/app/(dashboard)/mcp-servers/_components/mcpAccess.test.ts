@@ -3,12 +3,14 @@ import { describe, expect, it } from "vitest";
 import {
   canChooseAuthType,
   canDecideSubmission,
+  canDeleteServer,
   editableGroups,
   EVERY_GROUP,
   groupOfField,
   groupOfInfo,
   groupsForNewServer,
   mcpPageAccess,
+  roleMayApprove,
 } from "./mcpAccess";
 
 const NOTHING = {
@@ -71,14 +73,15 @@ describe("mcpPageAccess", () => {
 
 describe("editableGroups", () => {
   it.each([
-    [["mcp.server.limits.update"], ["limits"]],
-    [["mcp.server.metadata.update"], ["metadata"]],
+    [["mcp.server.limits.update"], []],
+    [["mcp.server.metadata.update"], []],
+    [["mcp.server.limits.update", "mcp.server.read"], ["limits"]],
+    [["mcp.server.metadata.update", "mcp.server.read"], ["metadata"]],
     [["mcp.server.connection.update"], []],
-    [["mcp.server.connection.update", "mcp.server.config.read"], []],
-    [["mcp.server.connection.update", "mcp.server.read", "mcp.server.config.read"], ["connection"]],
+    [["mcp.server.connection.update", "mcp.server.read"], ["connection"]],
     [["mcp.server.read", "mcp.server.config.read"], []],
   ])("turns %j into %j", (permissions, groups) => {
-    expect([...editableGroups(false, permissions)]).toEqual(groups);
+    expect([...editableGroups(false, permissions, {})]).toEqual(groups);
   });
 
   it.each([
@@ -94,6 +97,7 @@ describe("editableGroups", () => {
     ];
     const groups = editableGroups(false, every, server);
     expect(groups.has("connection")).toBe(expected);
+    expect(groups.has("at_creation")).toBe(false);
     expect(groups.has("limits")).toBe(true);
     expect(groups.has("metadata")).toBe(true);
     expect(editableGroups(true, [], server)).toBe(EVERY_GROUP);
@@ -101,8 +105,8 @@ describe("editableGroups", () => {
 
   it("keeps some settings for a proxy admin whatever a role holds", () => {
     const every = ["mcp.server.limits.update", "mcp.server.metadata.update", "mcp.server.connection.update"];
-    expect(editableGroups(false, every).has("proxy_admin")).toBe(false);
-    expect(editableGroups(true, [])).toBe(EVERY_GROUP);
+    expect(editableGroups(false, every, {}).has("proxy_admin")).toBe(false);
+    expect(editableGroups(true, [], {})).toBe(EVERY_GROUP);
   });
 });
 
@@ -159,8 +163,14 @@ describe("the group of a setting", () => {
   it.each([
     ["rpm", "limits"],
     ["description", "metadata"],
-    ["url", "connection"],
-    ["credentials.client_id", "connection"],
+    ["url", "at_creation"],
+    ["credentials.client_id", "at_creation"],
+    ["allow_all_keys", "proxy_admin"],
+    ["mcp_access_groups", "proxy_admin"],
+    ["extra_headers", "proxy_admin"],
+    ["oauth_passthrough", "proxy_admin"],
+    ["delegate_auth_to_upstream", "proxy_admin"],
+    ["tool_name_to_display_name", "proxy_admin"],
     ["command", "proxy_admin"],
     ["needs_oauth_client", "proxy_admin"],
     ["a_field_from_a_newer_release", "proxy_admin"],
@@ -178,5 +188,30 @@ describe("the group of a setting", () => {
     ["a_key_from_a_newer_release", "proxy_admin"],
   ])("puts %s inside mcp_info in %s", (key, group) => {
     expect(groupOfInfo(key)).toBe(group);
+  });
+});
+
+// As `GET /v1/mcp/server` sends them to a role: the list fills the token exchange defaults on every server.
+describe("a server as the list returns it", () => {
+  const defaults = {
+    token_exchange_endpoint: null,
+    token_exchange_profile: "rfc8693",
+    subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
+  };
+  const every = [
+    ...["mcp.server.limits.update", "mcp.server.metadata.update", "mcp.server.connection.update"],
+    ...["mcp.server.read", "mcp.server.config.read", "mcp.server.delete"],
+  ];
+
+  it.each([
+    ["a plain server", { auth_type: "bearer_token" }, true],
+    ["a server built from an OpenAPI spec", { spec_path: "https://example.com/openapi.json" }, false],
+    ["a server the gateway signs in to", { auth_type: "oauth2", oauth2_flow: "client_credentials" }, false],
+  ])("answers for %s what a role may do", (_, settings, expected) => {
+    const server = { ...defaults, transport: "http", ...settings };
+
+    expect(canDeleteServer(server, every)).toBe(expected);
+    expect(editableGroups(false, every, server).has("connection")).toBe(expected);
+    expect(roleMayApprove(server)).toBe(expected);
   });
 });
