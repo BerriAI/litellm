@@ -36,6 +36,8 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_tool_call_names,
     hoist_images_from_tool_messages,
     system_messages_first,
+    with_text_offsets_beside_thinking_blocks,
+    without_text_offsets,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
@@ -832,19 +834,30 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         request_params: Final = _OBJECT_MAPPING.validate_python(optional_params)
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
+        provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
+        can_be_litellm_proxy: Final = provider == "custom_openai" or (
+            provider == "openai"
+            and not self._targets_openai_hosted_endpoint(
+                provider, _litellm_params_str(request_litellm_params, "api_base")
+            )
+        )
+        place_text_offsets: Final = (
+            with_text_offsets_beside_thinking_blocks if can_be_litellm_proxy else without_text_offsets
+        )
+        openai_messages: Final = self._transform_messages(
+            messages=list(
+                self._prompt_cache_breakpoints_as_cache_control(
+                    model,
+                    self._prompt_cache_ordered_messages(messages, request_litellm_params),
+                    request_params,
+                    request_litellm_params,
+                )
+            ),
+            model=model,
+        )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
             model=model,
-            messages=self._transform_messages(
-                messages=list(
-                    self._prompt_cache_breakpoints_as_cache_control(
-                        model,
-                        self._prompt_cache_ordered_messages(messages, request_litellm_params),
-                        request_params,
-                        request_litellm_params,
-                    )
-                ),
-                model=model,
-            ),
+            messages=[place_text_offsets(message) for message in openai_messages],
             tools=optional_params.get("tools", []),
             prompt_cache_options=_prompt_cache_options(request_params),
             litellm_params=request_litellm_params,
