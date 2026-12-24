@@ -409,6 +409,107 @@ def test_collection_that_never_runs_is_reported_as_a_collection_error(
     assert any("pytest collection did not run" in error for error in errors)
 
 
+_DESELECTING_CONFTEST = (
+    "import pytest\n\n\n"
+    "def pytest_collection_modifyitems(config, items):\n"
+    "    dropped = [i for i in items if i.get_closest_marker('gated') is not None]\n"
+    "    config.hook.pytest_deselected(items=dropped)\n"
+    "    items[:] = [i for i in items if i.get_closest_marker('gated') is None]\n"
+)
+
+
+def test_import_time_marker_on_a_deselected_test_still_counts(tmp_path: Path) -> None:
+    """`batches/test_managed_files_enforcement_e2e.py` passes its ids as module
+    constants and is deselected unless an env var is set. The source scan cannot
+    read a name, so the collect-only pass has to see the test before the conftest
+    drops it."""
+    _write(tmp_path / "conftest.py", _DESELECTING_CONFTEST)
+    _write(
+        tmp_path / "test_gated_constant.py",
+        "import pytest\n\n"
+        "ROW = 'llm.gated.' + 'constant'\n\n\n"
+        "@pytest.mark.gated\n"
+        "@pytest.mark.covers(ROW)\n"
+        "def test_gated_constant() -> None:\n"
+        "    pass\n",
+    )
+
+    result = covered_ids(tmp_path, _absent(tmp_path))
+
+    assert result.ids == frozenset({"llm.gated.constant"})
+    assert result.collection_errors == ()
+
+
+def test_a_skipped_test_does_not_take_back_a_cell_a_deselected_test_claims(
+    tmp_path: Path,
+) -> None:
+    _write(tmp_path / "conftest.py", _DESELECTING_CONFTEST)
+    _write(
+        tmp_path / "test_gated_beside_skip.py",
+        "import pytest\n\n\n"
+        "@pytest.mark.gated\n"
+        "@pytest.mark.covers('llm.shared.gated')\n"
+        "def test_gated() -> None:\n"
+        "    pass\n\n\n"
+        "@pytest.mark.skip(reason='stage red')\n"
+        "@pytest.mark.covers('llm.shared.gated')\n"
+        "def test_skipped() -> None:\n"
+        "    pass\n",
+    )
+
+    result = covered_ids(tmp_path, _absent(tmp_path))
+
+    assert result.ids == frozenset({"llm.shared.gated"})
+    assert result.skipped_only == frozenset()
+
+
+def test_a_skipped_test_does_not_take_back_a_cell_an_unimportable_module_claims(
+    tmp_path: Path,
+) -> None:
+    """A module behind `pytest.importorskip` produces no test, so nobody can tell
+    whether its test would run. Its cell stays covered even when the only collected
+    test claiming the same cell is skipped."""
+    _write(
+        tmp_path / "test_optional_beside_skip.py",
+        "import pytest\n\n"
+        "pytest.importorskip('a_package_that_is_not_installed_anywhere')\n\n\n"
+        "@pytest.mark.covers('mcp.shared.optional')\n"
+        "def test_optional() -> None:\n"
+        "    pass\n",
+    )
+    _write(
+        tmp_path / "test_skip_beside_optional.py",
+        "import pytest\n\n\n"
+        "@pytest.mark.skip(reason='stage red')\n"
+        "@pytest.mark.covers('mcp.shared.optional')\n"
+        "def test_skipped() -> None:\n"
+        "    pass\n",
+    )
+
+    result = covered_ids(tmp_path, _absent(tmp_path))
+
+    assert result.ids == frozenset({"mcp.shared.optional"})
+    assert result.skipped_only == frozenset()
+
+
+def test_a_deselected_test_marked_skip_still_gives_its_cell_back(tmp_path: Path) -> None:
+    _write(tmp_path / "conftest.py", _DESELECTING_CONFTEST)
+    _write(
+        tmp_path / "test_gated_and_skipped.py",
+        "import pytest\n\n\n"
+        "@pytest.mark.gated\n"
+        "@pytest.mark.skip(reason='stage red')\n"
+        "@pytest.mark.covers('llm.gated.skipped')\n"
+        "def test_gated_and_skipped() -> None:\n"
+        "    pass\n",
+    )
+
+    result = covered_ids(tmp_path, _absent(tmp_path))
+
+    assert result.ids == frozenset()
+    assert result.skipped_only == frozenset({"llm.gated.skipped"})
+
+
 def test_markers_built_at_import_time_still_count(tmp_path: Path) -> None:
     """`batches/test_batches_e2e.py` computes its ids from a helper, so the source
     text alone cannot see them; the collect-only pytest pass has to stay."""

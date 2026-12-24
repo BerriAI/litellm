@@ -8,8 +8,11 @@ the number, so the markers are read straight off the source with `ast` rather
 than off whatever pytest happened to keep after collection. A collect-only pytest
 pass still runs alongside it, for three things the source text cannot give:
 markers built at import time (`pytest.mark.covers(*fn(...))` inside
-`pytest.param`), the nodeids that failed to import, whose cells are genuinely
-unknowable, and which tests carry a `skip` or a true `skipif`.
+`pytest.param`, or an id held in a constant), the nodeids that failed to import,
+whose cells are genuinely unknowable, and which tests carry a `skip` or a true
+`skipif`. That pass reads the tests before any conftest deselects them, so an
+import-time marker on a deselected test counts too. The one marker neither source
+can read is an import-time one in a module that never imports.
 
 The TypeScript Playwright suite under `tests/e2e/ui/` emits no pytest markers, so
 it declares the cells it covers in `tests/e2e/ui/coverage.yaml` instead. Each row
@@ -18,13 +21,14 @@ the tree, so deleting or renaming that Playwright test drops the cell out of the
 numerator and fails `--strict` the same way an unknown cell id does.
 
 A test marked `skip` or `skipif` asserts nothing, so its markers do not count: a
-cell that the collected tests claim only through skipped tests is taken back out
-of the numerator, even though the source scan saw it. Skip state is read with
+cell claimed only through skipped tests is taken back out of the numerator, even
+though the source scan saw it. Skip state is read with
 pytest's own evaluator, so `skip` and `skipif` are resolved exactly as the e2e
 run resolves them in this environment. The one skip the collector cannot see is
 `pytest.skip()` called from inside a test body, which does not exist until the
-test runs. Deselection and `pytest.importorskip` are not skip marks: the test
-never reaches the collected items, so its cell keeps the count the source gave it.
+test runs. Deselection and `pytest.importorskip` are not skip marks: a deselected
+test that is not itself marked to skip keeps its cell covered, and so does a
+module that never imports, whose skip marks nobody can read.
 
     cd tests/e2e && PYTHONPATH=. python -m coverage_registry.collector
 """
@@ -38,6 +42,7 @@ import json
 import re
 import sys
 from argparse import ArgumentParser
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -89,13 +94,19 @@ def _read_covers_ids(path: Path) -> frozenset[str] | None:
         return None
 
 
+def _scan_sources(e2e_dir: Path) -> tuple[tuple[Path, frozenset[str] | None], ...]:
+    """Every scannable source file with the cell ids it declares, None when the
+    file cannot be parsed."""
+    return tuple((path, _read_covers_ids(path)) for path in sorted(e2e_dir.rglob("*.py")) if _scannable(path))
+
+
 def scan_covers_markers(
     e2e_dir: Path = E2E_DIR,
 ) -> tuple[frozenset[str], tuple[str, ...]]:
     """Return (cell ids declared by a `covers` marker anywhere in the source tree,
     paths that could not be parsed). Independent of deselection, of env-gated
     opt-ins, and of optional dependencies, because nothing is imported."""
-    parsed = tuple((path, _read_covers_ids(path)) for path in sorted(e2e_dir.rglob("*.py")) if _scannable(path))
+    parsed = _scan_sources(e2e_dir)
     return (
         frozenset(cell_id for _, ids in parsed if ids is not None for cell_id in ids),
         tuple(str(path) for path, ids in parsed if ids is None),
@@ -227,11 +238,13 @@ def load_ui_declarations(path: Path = UI_DECLARATION_FILE) -> UiDeclarations:
 @dataclass(frozen=True, slots=True)
 class CollectedMarkers:
     """What a collect-only pass saw: cell ids declared by tests that would run,
-    cell ids only ever declared by skipped tests, and nodes that failed to import."""
+    cell ids only ever declared by skipped tests, nodes that failed to import, and
+    the files that produced at least one test."""
 
     covered: frozenset[str]
     skipped_only: frozenset[str]
     collection_errors: tuple[str, ...]
+    collected_paths: frozenset[Path] = frozenset()
 
 
 def _is_skipped(item: pytest.Item) -> bool:
@@ -248,24 +261,33 @@ def _is_skipped(item: pytest.Item) -> bool:
 
 
 class _CoversSink:
-    """Pytest plugin: after collection, capture every cell id declared via
-    @pytest.mark.covers(...) split by whether its test would run, plus any nodes
-    that failed to import."""
+    """Pytest plugin: capture every cell id declared via @pytest.mark.covers(...)
+    split by whether its test would run, plus any nodes that failed to import.
+
+    The items are read in a wrapper around `pytest_collection_modifyitems`, which
+    runs before any conftest hook can deselect them. A deselected test is therefore
+    still seen here, with its markers resolved by the import, so a marker whose id
+    is a name or an f-string counts whether or not the opt-in that selects its test
+    is set."""
 
     def __init__(self) -> None:
         self.covered_ids: frozenset[str] = frozenset()
         self.skipped_only_ids: frozenset[str] = frozenset()
+        self.collected_paths: frozenset[Path] = frozenset()
         self.collection_errors: tuple[str, ...] = ()
 
-    def pytest_collection_finish(self, session: pytest.Session) -> None:
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_collection_modifyitems(self, items: Sequence[pytest.Item]) -> Generator[None]:
         marker_args: tuple[tuple[bool, tuple[object, ...]], ...] = tuple(
             (skipped, marker.args)
-            for item, skipped in ((i, _is_skipped(i)) for i in session.items)
+            for item, skipped in ((i, _is_skipped(i)) for i in items)
             for marker in item.iter_markers(name="covers")
         )
         declared = tuple((skipped, arg) for skipped, args in marker_args for arg in args if isinstance(arg, str))
         self.covered_ids = frozenset(cell_id for skipped, cell_id in declared if not skipped)
         self.skipped_only_ids = frozenset(cell_id for skipped, cell_id in declared if skipped) - self.covered_ids
+        self.collected_paths = frozenset(item.path.resolve() for item in items)
+        return (yield)
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if report.failed:
@@ -293,6 +315,7 @@ def collect_markers(e2e_dir: Path = E2E_DIR) -> CollectedMarkers:
         covered=sink.covered_ids,
         skipped_only=sink.skipped_only_ids,
         collection_errors=(*sink.collection_errors, *_aborted(e2e_dir, outcome)),
+        collected_paths=sink.collected_paths,
     )
 
 
@@ -318,21 +341,34 @@ def covered_ids(
     ui_declaration: Path = UI_DECLARATION_FILE,
 ) -> CoveredIds:
     """The numerator and everything that undermines it: every cell id declared in
-    the source, plus the ones only a live import can resolve, minus the ones the
-    collected tests claim only through skipped tests, plus the TypeScript suite's
-    still-resolving declarations; the cells given back because only skipped tests
-    claim them; every node that failed to parse or to import; and every UI
-    declaration that no longer points at a real test.
+    the source, plus the ones only a live import can resolve, minus the ones claimed
+    only through skipped tests, plus the TypeScript suite's still-resolving
+    declarations; the cells given back because only skipped tests claim them; every
+    node that failed to parse or to import; and every UI declaration that no longer
+    points at a real test.
 
-    A UI declaration is a test of its own, so it keeps a cell covered even when
-    the only pytest test claiming the same cell is skipped."""
-    scanned, unparseable = scan_covers_markers(e2e_dir)
+    A skipped test takes a cell back only when nothing else claims it. A file that
+    produced no test (a module behind `pytest.importorskip`, or one that failed to
+    import) has skip state nobody can read, so the cells it declares stay covered,
+    and a UI declaration is a test of its own."""
+    parsed = _scan_sources(e2e_dir)
     markers = collect_markers(e2e_dir)
     ui = load_ui_declarations(ui_declaration)
+    scanned = frozenset(cell_id for _, ids in parsed if ids is not None for cell_id in ids)
+    uncollected = frozenset(
+        cell_id
+        for path, ids in parsed
+        if ids is not None and path.resolve() not in markers.collected_paths
+        for cell_id in ids
+    )
+    live = markers.covered | uncollected | ui.ids
     return CoveredIds(
-        ids=((scanned | markers.covered) - markers.skipped_only) | ui.ids,
-        skipped_only=markers.skipped_only - ui.ids,
-        collection_errors=(*unparseable, *markers.collection_errors),
+        ids=(scanned - markers.skipped_only) | live,
+        skipped_only=markers.skipped_only - live,
+        collection_errors=(
+            *(str(path) for path, ids in parsed if ids is None),
+            *markers.collection_errors,
+        ),
         stale_ui_declarations=ui.unresolved,
     )
 

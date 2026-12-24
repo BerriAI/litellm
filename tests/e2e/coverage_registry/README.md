@@ -41,9 +41,11 @@ The markers are read off the source with `ast`, which keeps deselected tests (th
 `weekly` load test, gated on `E2E_WEEKLY_ANOMALY`) and modules behind an optional
 dependency (`pytest.importorskip("mcp")`) counted on every machine. A collect-only
 pytest pass runs alongside it for the three things the source text cannot give: markers
-built at import time (`pytest.mark.covers(*fn(...))` inside a `pytest.param`), the
-nodeids that failed to import, whose cells are genuinely unknowable, and which tests
-carry a `skip` or a true `skipif` (see below). It runs no test
+built at import time (`pytest.mark.covers(*fn(...))` inside a `pytest.param`, or an id
+held in a constant), the nodeids that failed to import, whose cells are genuinely
+unknowable, and which tests carry a `skip` or a true `skipif` (see below). That pass
+reads the tests before any conftest deselects them, so an import-time marker on a
+deselected test counts too. It runs no test
 and needs no live proxy. Whether a covered cell currently passes or fails is a
 separate, live concern.
 
@@ -66,10 +68,11 @@ variables, backs no row at all, so the contributor has to give that test a
 matchable title instead of the check being waved through.
 
 A skipped test asserts nothing, so its markers do not count, even though the source scan
-sees them. A cell the collected tests claim only through tests marked `skip` or `skipif`
-is taken back out of the numerator; a cell claimed by both a live test and a skipped one
-stays covered, and so does one a UI declaration backs. Deselection and
-`pytest.importorskip` are not skip marks, so those tests keep counting. Skip state comes from pytest's own evaluator, so
+sees them. A cell claimed only through tests marked `skip` or `skipif` is taken back out
+of the numerator; a cell claimed by both a live test and a skipped one stays covered,
+and so does one a UI declaration backs. Deselection and `pytest.importorskip` are not
+skip marks: a deselected test that is not itself marked to skip keeps its cell, and so
+does a module that never imports, whose skip marks nobody can read. Skip state comes from pytest's own evaluator, so
 `skip` and `skipif` resolve exactly as they do in the e2e run, which also means a
 `skipif` on an absent credential makes that cell uncovered in the environments where the
 test cannot run. Cells left uncovered this way are listed under the headline (and counted
