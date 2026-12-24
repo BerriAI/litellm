@@ -150,11 +150,8 @@ def _shared_increments(
 
 
 _RECORD_SHARED_SAMPLES_LUA: Final = """
-local decoded, latency_map = pcall(cjson.decode, redis.call('GET', KEYS[1]) or '{}')
-if not decoded or type(latency_map) ~= 'table' then
-    if ARGV[6] == '' then return redis.error_reply('unreadable latency map') end
-    latency_map = cjson.decode(ARGV[6])
-end
+local decoded, latency_map = pcall(cjson.decode, ARGV[6] ~= '' and ARGV[6] or redis.call('GET', KEYS[1]) or '{}')
+if not decoded or type(latency_map) ~= 'table' then return redis.error_reply('unreadable latency map') end
 local deployment = latency_map[ARGV[1]]
 if type(deployment) ~= 'table' then deployment = {} end
 local function append(field, sample)
@@ -168,7 +165,8 @@ end
 append('latency_normalized', tonumber(ARGV[4]))
 append('time_to_first_token_seconds', tonumber(ARGV[5]))
 latency_map[ARGV[1]] = deployment
-local merged = cjson.encode(latency_map)
+local encoded, merged = pcall(cjson.encode, latency_map)
+if not encoded then return redis.error_reply('unreadable latency map') end
 redis.call('SET', KEYS[1], merged, 'PX', ARGV[3])
 local now = redis.call('TIME')
 return {merged, now[1], now[2]}
