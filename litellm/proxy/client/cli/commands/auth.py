@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.cli_token_utils import (
     save_cli_token,
 )
 from litellm.litellm_core_utils.object_access import as_object_list, joined, length_of, require_get, subscript
+from litellm.proxy.client.mcp_headers import MCP_API_KEY_HEADER, MCP_HEADERS_FLAG
 
 from ..presentation import interactive_terminal
 from .claude_settings import (
@@ -1212,10 +1213,6 @@ def _renewing_login_command(ctx_obj: CliContextObj | None) -> str:
     if ctx_obj is None or not ctx_obj.get("base_url_explicit"):
         return "lite login --pkce"
     return f"lite --base-url {ctx_obj['base_url'].rstrip('/')} login --pkce"
-
-
-MCP_HEADERS_FLAG: Final = "--mcp-headers"
-MCP_API_KEY_HEADER: Final = "x-litellm-api-key"
 
 
 @click.command(name="print-token")

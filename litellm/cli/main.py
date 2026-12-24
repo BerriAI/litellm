@@ -21,6 +21,7 @@ raises leaves the SDK uninitialized, so the next use runs it again and raises th
 
 import builtins
 import contextvars
+import errno
 import gc
 import importlib
 import importlib.util
@@ -236,7 +237,47 @@ def _entry_points() -> tuple[Callable[[], None], Callable[[], None]]:
     return lite, deprecated_litellm_proxy
 
 
+def _print_as_click_does(line: str) -> None:
+    out: Final = sys.stdout
+    if out is None:
+        return
+    try:
+        out.write(f"{line}\n")
+        out.flush()
+    except OSError as failed:
+        if failed.errno != errno.EPIPE:
+            raise
+        sys.stdout = None
+        sys.exit(1)
+
+
+def _gateway_of_the_mcp_headers_helper(argv: Sequence[str]) -> str | None:
+    match argv:
+        case ["--base-url", gateway, "auth", "print-token", "--mcp-headers"]:
+            return gateway
+        case _:
+            return None
+
+
+def _printed_fresh_login_mcp_headers(argv: Sequence[str]) -> bool:
+    gateway: Final = _gateway_of_the_mcp_headers_helper(argv)
+    if gateway is None:
+        return False
+    if SDK_PACKAGE not in sys.modules:
+        _install_sdk_until_first_use()
+
+    from litellm.proxy.client.mcp_headers import fresh_login_mcp_headers
+
+    headers: Final = fresh_login_mcp_headers(gateway)
+    if headers is None:
+        return False
+    _print_as_click_does(headers)
+    return True
+
+
 def cli() -> None:
+    if _printed_fresh_login_mcp_headers(sys.argv[1:]):
+        return
     lite, _ = _entry_points()
     lite()
 

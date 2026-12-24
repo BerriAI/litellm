@@ -246,11 +246,11 @@ served = getattr(client, name) is sys.modules[f"litellm.proxy.client.{name}"]
 print(json.dumps({"loaded_by_import": loaded_by_import, "listed": listed, "served": served}))
 """
 
-_PRINT_MCP_HEADERS_FOR_A_STORED_LOGIN: Final = """
+_PRINT_A_STORED_LOGIN: Final = """
 import contextlib, io, json, sys
 from litellm_cli.main import cli
-gateway, libraries = sys.argv[1], json.loads(sys.argv[2])
-sys.argv = ["lite", "--base-url", gateway, "auth", "print-token", "--mcp-headers"]
+argv, libraries = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+sys.argv = ["lite", *argv]
 output = io.StringIO()
 with contextlib.redirect_stdout(output):
     try:
@@ -262,18 +262,28 @@ with contextlib.redirect_stdout(output):
 print(json.dumps({"exit": code, "printed": output.getvalue(), "loaded": sorted(set(libraries) & set(sys.modules))}))
 """
 
+_RUN_LITE: Final = """
+import json, sys
+from litellm_cli.main import cli
+sys.argv = ["lite", *json.loads(sys.argv[1])]
+cli()
+"""
 
-def _run(source: str, argv: tuple[str, ...], home: Path) -> dict[str, object]:
+
+def _from_this_checkout(source: str) -> str:
     checkout: Final = str(_PYPROJECT.parent)
-    bootstrap: Final = (
+    return (
         "import pathlib,sys\n"
         f"sys.path.insert(0, {checkout!r})\n"
         f"sys.path.insert(0, str(pathlib.Path({checkout!r}) / '.github/packaging'))\n"
         "from cli_package import editable_support\n"
         f"exec(editable_support(pathlib.Path({checkout!r}) / 'litellm/cli')[0][1])\n"
-    )
+    ) + source
+
+
+def _run(source: str, argv: tuple[str, ...], home: Path) -> dict[str, object]:
     result: Final = subprocess.run(
-        [sys.executable, "-I", "-c", bootstrap + source, *argv],
+        [sys.executable, "-I", "-c", _from_this_checkout(source), *argv],
         capture_output=True,
         text=True,
         timeout=120,
@@ -368,21 +378,152 @@ def test_the_client_package_loads_no_submodule_on_import_and_still_serves_it_as_
     assert run == {"loaded_by_import": [], "listed": True, "served": True}
 
 
-def test_the_mcp_headers_helper_prints_a_stored_login_without_loading_an_llm_client_library(
+def _stored_login(home: Path, gateway: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    key: Final = "-".join(("sk", uuid.uuid4().hex))
+    monkeypatch.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
+    login: Final = home / ".litellm" / "token.json"
+    login.parent.mkdir()
+    login.write_text(json.dumps({"base_url": gateway, "key": key, "timestamp": time.time()}))
+    return key
+
+
+def test_the_mcp_headers_helper_prints_a_stored_login_without_loading_the_command_parser_or_an_llm_client_library(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     gateway: Final = "http://gateway.invalid"
-    key: Final = "-".join(("sk", uuid.uuid4().hex))
+    key: Final = _stored_login(tmp_path, gateway, monkeypatch)
+    helper: Final = ("--base-url", gateway, "auth", "print-token", "--mcp-headers")
+    not_needed: Final = ("openai", "httpx", "click", "requests", "rich", "prompt_toolkit")
+
+    run: Final = _run(_PRINT_A_STORED_LOGIN, (json.dumps(helper), json.dumps(not_needed)), tmp_path)
+
+    assert run == {"exit": 0, "printed": f'{{"x-litellm-api-key": "Bearer {key}"}}\n', "loaded": []}
+
+
+@pytest.mark.parametrize(
+    "login",
+    [
+        pytest.param(None, id="no login"),
+        pytest.param(
+            {"base_url": "http://gateway.invalid", "key": "stored-login-key", "expires_at": 1.0}, id="expired"
+        ),
+        pytest.param(
+            {"base_url": "http://other.invalid", "key": "stored-login-key", "expires_at": 4_102_444_800.0},
+            id="issued by another gateway",
+        ),
+    ],
+)
+def test_the_mcp_headers_helper_prints_nothing_and_fails_for_a_login_it_cannot_use(
+    login: Mapping[str, object] | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.setenv("LITELLM_CLI_DISABLE_KEYRING", "1")
-    login: Final = tmp_path / ".litellm" / "token.json"
-    login.parent.mkdir()
-    login.write_text(json.dumps({"base_url": gateway, "key": key, "timestamp": time.time()}))
+    if login is not None:
+        (tmp_path / ".litellm").mkdir()
+        (tmp_path / ".litellm" / "token.json").write_text(json.dumps(login))
+    helper: Final = ("--base-url", "http://gateway.invalid", "auth", "print-token", "--mcp-headers")
 
-    run: Final = _run(_PRINT_MCP_HEADERS_FOR_A_STORED_LOGIN, (gateway, json.dumps(("openai", "httpx"))), tmp_path)
+    run: Final = _run(_PRINT_A_STORED_LOGIN, (json.dumps(helper), json.dumps(())), tmp_path)
 
-    assert run["exit"] == 0
-    assert json.loads(str(run["printed"])) == {"x-litellm-api-key": f"Bearer {key}"}
-    assert run["loaded"] == []
+    assert (run["exit"], run["printed"]) == (1, "")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param(
+            ("--help", "--base-url", "http://gateway.invalid", "auth", "print-token", "--mcp-headers"),
+            id="an option before the gateway",
+        ),
+        pytest.param(
+            ("--base-url", "http://gateway.invalid", "auth", "print-token", "--mcp-headers", "--help"),
+            id="an option after the flag",
+        ),
+    ],
+)
+def test_the_mcp_headers_helper_command_with_anything_added_runs_the_full_command(
+    argv: tuple[str, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    key: Final = _stored_login(tmp_path, "http://gateway.invalid", monkeypatch)
+
+    run: Final = _run(_PRINT_A_STORED_LOGIN, (json.dumps(argv), json.dumps(("click",))), tmp_path)
+
+    assert (run["exit"], run["loaded"], key in str(run["printed"])) == (0, ["click"], False)
+
+
+POSIX_ONLY: Final = pytest.mark.skipif(sys.platform == "win32", reason="the child gets its stdout closed before exec")
+LINUX_ONLY: Final = pytest.mark.skipif(sys.platform != "linux", reason="/dev/full is a Linux device")
+
+
+def _helper_ending(home: Path, gateway: str, stdout: int | None) -> tuple[int, str]:
+    helper: Final = ("--base-url", gateway, "auth", "print-token", "--mcp-headers")
+    ended: Final = subprocess.run(
+        [sys.executable, "-I", "-c", _from_this_checkout(_RUN_LITE), json.dumps(helper)],
+        stdout=stdout,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=120,
+        env={**os.environ, "HOME": str(home)},
+        preexec_fn=(lambda: os.close(1)) if stdout is None else None,
+    )
+    return ended.returncode, ended.stderr
+
+
+@POSIX_ONLY
+def test_the_mcp_headers_helper_ends_quietly_as_the_full_command_does_when_its_stdout_is_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _stored_login(tmp_path, "http://gateway.invalid", monkeypatch)
+
+    assert _helper_ending(tmp_path, "http://gateway.invalid", None) == (0, "")
+
+
+@POSIX_ONLY
+def test_the_mcp_headers_helper_fails_quietly_as_the_full_command_does_when_its_reader_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _stored_login(tmp_path, "http://gateway.invalid", monkeypatch)
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        ending: Final = _helper_ending(tmp_path, "http://gateway.invalid", write_end)
+    finally:
+        os.close(write_end)
+
+    assert ending == (1, "")
+
+
+@LINUX_ONLY
+def test_the_mcp_headers_helper_reports_an_output_it_cannot_write_for_any_other_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _stored_login(tmp_path, "http://gateway.invalid", monkeypatch)
+    full_device: Final = os.open("/dev/full", os.O_WRONLY)
+    try:
+        exit_code, complaint = _helper_ending(tmp_path, "http://gateway.invalid", full_device)
+    finally:
+        os.close(full_device)
+
+    assert (exit_code != 0, complaint != "") == (True, True)
+
+
+@pytest.mark.parametrize(
+    ("options", "printed"),
+    [
+        pytest.param(("--otel-headers",), '{{"Authorization": "Bearer {key}"}}\n', id="otel headers"),
+        pytest.param((), "{key}\n", id="plain token"),
+        pytest.param(("--otel-headers", "--mcp-headers"), '{{"x-litellm-api-key": "Bearer {key}"}}\n', id="both"),
+    ],
+)
+def test_every_other_way_to_print_the_stored_login_still_prints_what_it_printed(
+    options: tuple[str, ...], printed: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gateway: Final = "http://gateway.invalid"
+    key: Final = _stored_login(tmp_path, gateway, monkeypatch)
+    argv: Final = ("--base-url", gateway, "auth", "print-token", *options)
+
+    run: Final = _run(_PRINT_A_STORED_LOGIN, (json.dumps(argv), json.dumps(())), tmp_path)
+
+    assert (run["exit"], run["printed"]) == (0, printed.format(key=key))
 
 
 @pytest.fixture(scope="module")
