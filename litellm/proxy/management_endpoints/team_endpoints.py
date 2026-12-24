@@ -2553,6 +2553,10 @@ async def _enforce_strict_org_membership_for_team_add(
     if organization_id is None or not strict_org_membership_enabled():
         return
 
+    for member in members:
+        if member.user_email is not None:
+            member.user_email = member.user_email.strip()
+
     addable: Final = tuple(
         {
             (member.user_id, member.user_email): member
@@ -4330,7 +4334,7 @@ async def team_member_add(
         existing_user_ids=existing_user_ids,
     )
 
-    current_member_ids: Final = frozenset(member.user_id for member in members_before_add)
+    current_member_ids: Final = frozenset(member.user_id for member in members_before_add if member.user_id is not None)
     await _enforce_strict_org_membership_for_team_add(
         organization_id=complete_team_data.organization_id,
         members=tuple(member for member in requested_members if member.user_id not in current_member_ids),

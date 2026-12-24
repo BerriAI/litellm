@@ -832,3 +832,48 @@ def test_strict_add_of_a_new_user_id_with_an_email_stores_the_same_user_row_as_w
 
         assert stored_email(strict_membership_gateway) == stored_email(gateway)
 
+
+@_STRICT_GROUP
+def test_strict_team_admin_cannot_add_a_new_email_to_a_team_whose_roster_has_an_entry_without_a_user_id(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        actors: Final = _seed_org_team_actors(scenario)
+        write_rows(
+            'UPDATE "LiteLLM_TeamTable" SET members_with_roles = members_with_roles || %s::jsonb WHERE team_id = %s',
+            ('[{"role": "user", "user_id": null, "user_email": "roster-only@example.com"}]', actors.team_in_org_a),
+        )
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        response: Final = strict_membership_gateway.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": actors.team_in_org_a, "member": {"role": "user", "user_email": email}},
+            key=actors.team_admin_key,
+        )
+        users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_email = %s', (email,))
+        for row in users:
+            scenario.cleanups.callback(scenario.delete_user, string_value(row["user_id"]))
+        assert response.status_code == 403, response.text
+        assert "not a member of the organization" in response.text
+        assert users == []
+
+
+@_STRICT_GROUP
+def test_strict_add_of_a_new_email_with_spaces_around_it_adds_one_user_to_both(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        response: Final = strict_membership_gateway.request(
+            "POST", "/team/member_add", {"team_id": team, "member": {"role": "user", "user_email": f" {email} "}}
+        )
+        users: Final = read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE trim(user_email) = %s', (email,))
+        for row in users:
+            scenario.cleanups.callback(scenario.delete_user, string_value(row["user_id"]))
+        assert response.status_code == 200, response.text
+        assert len(users) == 1, users
+        assert string_value(users[0]["user_id"]) in _org_member_ids(organization)
+        assert string_value(users[0]["user_id"]) in _team_membership_user_ids(team)
+
