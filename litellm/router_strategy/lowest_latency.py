@@ -15,6 +15,7 @@ import litellm
 from litellm import ModelResponse, verbose_logger
 from litellm._internal_context import with_service_target
 from litellm.caching.caching import DualCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
@@ -150,7 +151,10 @@ def _shared_increments(
 
 _RECORD_SHARED_SAMPLES_LUA: Final = """
 local decoded, latency_map = pcall(cjson.decode, redis.call('GET', KEYS[1]) or '{}')
-if not decoded or type(latency_map) ~= 'table' then return redis.error_reply('unreadable latency map') end
+if not decoded or type(latency_map) ~= 'table' then
+    if ARGV[6] == '' then return redis.error_reply('unreadable latency map') end
+    latency_map = cjson.decode(ARGV[6])
+end
 local deployment = latency_map[ARGV[1]]
 if type(deployment) ~= 'table' then deployment = {} end
 local function append(field, sample)
@@ -173,6 +177,7 @@ _SAMPLE_FIELDS: Final = ("latency_normalized", "time_to_first_token_seconds")
 _SHARED_LATENCY_MAP: Final = TypeAdapter(Mapping[str, Mapping[str, object]])
 _MERGE_REPLY: Final = TypeAdapter(tuple[str | bytes, int, int])
 _SAMPLES: Final = TypeAdapter(Sequence[float])
+_UNREADABLE_SHARED_MAP: Final = "unreadable latency map"
 
 
 def _script_readable(latency_map: Mapping[str, Mapping[str, object]]) -> Mapping[str, Mapping[str, object]]:
@@ -186,6 +191,36 @@ def _script_readable(latency_map: Mapping[str, Mapping[str, object]]) -> Mapping
         }
         for deployment_id, recorded in latency_map.items()
     }
+
+
+def _saved_by_an_older_version(shared: object) -> str:
+    """Older versions saved the map as a Python repr, which only the cache's own reader can decode."""
+    return json.dumps(_script_readable(_SHARED_LATENCY_MAP.validate_python(shared or {})))
+
+
+def _merged_sample(redis_cache: RedisCache, latency_key: str, sample: tuple[str | int, ...]) -> object:
+    try:
+        return redis_cache.run_sync_script(_RECORD_SHARED_SAMPLES_LUA, (latency_key,), (*sample, ""))
+    except Exception as e:
+        if _UNREADABLE_SHARED_MAP not in f"{e}":
+            raise
+    return redis_cache.run_sync_script(
+        _RECORD_SHARED_SAMPLES_LUA,
+        (latency_key,),
+        (*sample, _saved_by_an_older_version(redis_cache.get_cache(latency_key))),
+    )
+
+
+async def _async_merged_sample(redis_cache: RedisCache, latency_key: str, sample: tuple[str | int, ...]) -> object:
+    merge: Final = redis_cache.async_register_script(_RECORD_SHARED_SAMPLES_LUA)
+    try:
+        return await merge((latency_key,), (*sample, ""))
+    except Exception as e:
+        if _UNREADABLE_SHARED_MAP not in f"{e}":
+            raise
+    return await merge(
+        (latency_key,), (*sample, _saved_by_an_older_version(await redis_cache.async_get_cache(latency_key)))
+    )
 
 
 def _caller_hung_up_on_speech(response_obj: object, metadata: object) -> bool:
@@ -264,15 +299,6 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 {field: recorded[field] for field in _SAMPLE_FIELDS if isinstance(recorded.get(field), list)}
             )
 
-    @staticmethod
-    def _keep_unseen_deployments(
-        latency_map: dict[str, dict[str, object]],  # mutable-ok: see _adopt_shared_samples
-        shared: object,
-    ) -> Mapping[str, Mapping[str, object]]:
-        for deployment_id, recorded in _SHARED_LATENCY_MAP.validate_python(shared or {}).items():
-            latency_map.setdefault(deployment_id, dict(recorded))
-        return _script_readable(latency_map)
-
     def _record_samples(
         self,
         latency_key: str,
@@ -285,22 +311,13 @@ class LowestLatencyLoggingHandler(CustomLogger):
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is None:
             return
+        sample: Final = self._shared_sample_args(deployment_id, latency, time_to_first_token)
         try:
-            self._adopt_shared_samples(
-                latency_key,
-                latency_map,
-                redis_cache.run_sync_script(
-                    _RECORD_SHARED_SAMPLES_LUA,
-                    (latency_key,),
-                    self._shared_sample_args(deployment_id, latency, time_to_first_token),
-                ),
-            )
+            self._adopt_shared_samples(latency_key, latency_map, _merged_sample(redis_cache, latency_key, sample))
         except Exception as e:  # noqa: BLE001  # a Redis that cannot run the script still gets this worker's map
             verbose_logger.debug("lowest_latency: shared samples were not merged - %s", e)
             redis_cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # RedisCache.set_cache is untyped
-                latency_key,
-                json.dumps(self._keep_unseen_deployments(latency_map, redis_cache.get_cache(latency_key))),
-                ttl=self.routing_args.ttl,
+                latency_key, json.dumps(_script_readable(latency_map)), ttl=self.routing_args.ttl
             )
 
     async def _async_record_samples(
@@ -317,20 +334,15 @@ class LowestLatencyLoggingHandler(CustomLogger):
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is None:
             return
+        sample: Final = self._shared_sample_args(deployment_id, latency, time_to_first_token)
         try:
             self._adopt_shared_samples(
-                latency_key,
-                latency_map,
-                await redis_cache.async_register_script(_RECORD_SHARED_SAMPLES_LUA)(
-                    (latency_key,), self._shared_sample_args(deployment_id, latency, time_to_first_token)
-                ),
+                latency_key, latency_map, await _async_merged_sample(redis_cache, latency_key, sample)
             )
         except Exception as e:  # noqa: BLE001  # see _record_samples
             verbose_logger.debug("lowest_latency: shared samples were not merged - %s", e)
             await redis_cache.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped, as above
-                latency_key,
-                self._keep_unseen_deployments(latency_map, await redis_cache.async_get_cache(latency_key)),
-                ttl=self.routing_args.ttl,
+                latency_key, _script_readable(latency_map), ttl=self.routing_args.ttl
             )
 
     def _shared_usage(
