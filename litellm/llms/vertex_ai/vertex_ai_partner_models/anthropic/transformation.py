@@ -78,13 +78,18 @@ class VertexAIError(Exception):
         super().__init__(self.message)  # Call the base class constructor with the parameters it needs
 
 
-def _with_resumption_last(
+_FIELDS_VERTEX_CACHES_AFTER_THE_PREFIX: Final = ("messages", "resumption")
+
+
+def _with_messages_last(
     data: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: the base transform returns a dict
-    """Google-managed Vertex reads ``resumption`` after the prompt, or a resuming request misses the prompt cache."""
-    if "resumption" not in data:
-        return dict(data)
-    return {**{key: value for key, value in data.items() if key != "resumption"}, "resumption": data["resumption"]}
+    """Google-managed Vertex misses the prompt cache unless ``messages`` follows the other fields and ``resumption``
+    follows ``messages``."""
+    return {
+        **{key: value for key, value in data.items() if key not in _FIELDS_VERTEX_CACHES_AFTER_THE_PREFIX},
+        **{key: data[key] for key in _FIELDS_VERTEX_CACHES_AFTER_THE_PREFIX if key in data},
+    }
 
 
 class VertexAIAnthropicConfig(AnthropicConfig):
@@ -259,7 +264,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         if header_betas:
             headers["anthropic-beta"] = ",".join(sorted(header_betas))
 
-        return _with_resumption_last(data)  # pyright: ignore[reportUnknownArgumentType]  # data is the base transform's bare dict
+        return _with_messages_last(data)  # pyright: ignore[reportUnknownArgumentType]  # data is the base transform's bare dict
 
     def uses_native_structured_output(self, model: str) -> bool:
         from litellm.llms.anthropic.common_utils import AnthropicModelInfo

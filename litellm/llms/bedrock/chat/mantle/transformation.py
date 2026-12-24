@@ -10,8 +10,10 @@ at a different endpoint (bedrock-mantle.{region}.api.aws) with AWS SigV4 auth.
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import TYPE_CHECKING, Any, Final
 
+from litellm.anthropic_beta_headers_manager import is_beta_header_supported_by_bundled_config
 from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
+from litellm.llms.anthropic.common_utils import requests_resumption
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
@@ -19,8 +21,10 @@ from litellm.llms.bedrock.common_utils import (
     BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES,
     bedrock_takes_native_output,
     build_mantle_messages_url,
+    get_anthropic_beta_from_headers,
     schema_property_count,
 )
+from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -31,6 +35,18 @@ if TYPE_CHECKING:
     LiteLLMLoggingObj = _LiteLLMLoggingObj
 else:
     LiteLLMLoggingObj = Any
+
+
+def with_requested_resumption_beta(
+    headers: Mapping[str, object], request_data: Mapping[str, object]
+) -> dict[str, object]:  # mutable-ok: sign_request takes a dict
+    resumption: Final = ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value
+    if not requests_resumption(request_data) or not is_beta_header_supported_by_bundled_config(
+        resumption, "bedrock_mantle"
+    ):
+        return dict(headers)
+    betas: Final = dict.fromkeys((*get_anthropic_beta_from_headers(headers), resumption))
+    return {**headers, "anthropic-beta": ", ".join(beta for beta in betas if beta)}
 
 
 class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
@@ -157,6 +173,28 @@ class AmazonMantleConfig(AmazonAnthropicClaudeConfig):
     ) -> Mapping[str, object]:
         return AnthropicConfig.transform_extra_body(
             self, extra_body=extra_body, request=request, model=model, litellm_params=litellm_params
+        )
+
+    def sign_request(
+        self,
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        request_data: Mapping[str, object],
+        api_base: str,
+        api_key: str | None = None,
+        model: str | None = None,
+        stream: bool | None = None,
+        fake_stream: bool | None = None,
+    ) -> tuple[dict[str, object], bytes | None]:  # mutable-ok: the base sign_request returns a dict
+        return super().sign_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # declared with a bare dict
+            headers=with_requested_resumption_beta(headers, request_data),
+            optional_params=dict(optional_params),
+            request_data=dict(request_data),
+            api_base=api_base,
+            api_key=api_key,
+            model=model,
+            stream=stream,
+            fake_stream=fake_stream,
         )
 
     @staticmethod

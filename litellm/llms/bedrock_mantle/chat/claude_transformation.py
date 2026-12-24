@@ -2,7 +2,7 @@ from collections.abc import Mapping
 
 from litellm.llms.base_llm.chat.transformation import BaseConfig, ChatCallTarget
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
-from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
+from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig, with_requested_resumption_beta
 from litellm.llms.bedrock_mantle.chat.transformation import BedrockMantleChatConfig
 from litellm.llms.bedrock_mantle.common_utils import (
     BedrockMantleAuthMixin,
@@ -34,6 +34,28 @@ class BedrockMantleClaudeChatConfig(BedrockMantleAuthMixin, AmazonMantleConfig):
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         return mantle_chat_call_target(target, type(self).get_config())
+
+    def sign_request(
+        self,
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        request_data: Mapping[str, object],
+        api_base: str,
+        api_key: str | None = None,
+        model: str | None = None,
+        stream: bool | None = None,
+        fake_stream: bool | None = None,
+    ) -> tuple[dict[str, object], bytes | None]:  # mutable-ok: the base sign_request returns a dict
+        return super().sign_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # declared with a bare dict
+            headers=with_requested_resumption_beta(headers, request_data),
+            optional_params=dict(optional_params),
+            request_data=dict(request_data),
+            api_base=api_base,
+            api_key=api_key,
+            model=model,
+            stream=stream,
+            fake_stream=fake_stream,
+        )
 
 
 def bedrock_mantle_chat_config(model: str, model_info: Mapping[str, object] | None = None) -> BaseConfig:

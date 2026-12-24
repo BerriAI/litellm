@@ -526,20 +526,30 @@ def test_vertex_ai_anthropic_chat_sends_the_resumption_beta_as_a_header_only(
     }
 
 
-def test_vertex_ai_anthropic_chat_body_puts_resumption_after_the_prompt(local_beta_headers_config: None) -> None:
-    """Google-managed Vertex asks for `resumption` after `messages`, or a resuming request misses the prompt cache
-    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+@pytest.mark.parametrize(
+    "resumption_fields",
+    ({}, {"resumption": {"type": "enabled"}}),
+    ids=("plain_turn", "resuming_turn"),
+)
+def test_vertex_ai_anthropic_chat_body_sends_messages_after_the_cached_prefix(
+    local_beta_headers_config: None, resumption_fields: Mapping[str, object]
+) -> None:
+    """Google-managed Vertex misses the prompt cache when `messages` comes before `system`, and asks for `resumption`
+    after `messages` (live on Haiku 5.5: the same 3-turn conversation wrote the cached system prompt on every turn in
+    that order and read it from turn 2 with `system` first, 2026-12-24;
+    https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
     request_data: Final = VertexAIAnthropicConfig().transform_request(
         model="claude-haiku-5-5",
         messages=[{"role": "system", "content": "be brief"}, {"role": "user", "content": "Hello"}],
-        optional_params={"max_tokens": 100, "is_vertex_request": True, "resumption": {"type": "enabled"}},
+        optional_params={"max_tokens": 100, "is_vertex_request": True, **resumption_fields},
         litellm_params={},
         headers={},
     )
 
-    keys: Final = list(request_data)
-    assert keys[-1] == "resumption"
-    assert keys.index("messages") < keys.index("resumption")
+    keys: Final = tuple(request_data)
+    assert keys.index("system") < keys.index("messages")
+    assert keys[-1] == ("resumption" if resumption_fields else "messages")
+    assert tuple(key for key in keys if key != "resumption")[-1] == "messages"
 
 
 def test_vertex_ai_anthropic_extra_headers_beta_merged_with_auto_betas():

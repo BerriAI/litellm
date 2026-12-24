@@ -538,3 +538,40 @@ def test_mantle_claude_drop_params_drops_extra_body_messages_and_keeps_its_think
     sent: Final = json.loads(respond.call_args.args[0].content)
     assert sent["thinking"] == thinking
     assert "from extra_body" not in json.dumps(sent["messages"])
+
+
+@pytest.mark.parametrize("model", MANTLE_CLAUDE_ROUTES)
+@pytest.mark.parametrize(
+    ("resumption_fields", "sends_the_beta"),
+    (
+        ({}, False),
+        ({"resumption": {"type": "enabled"}}, True),
+        ({"extra_body": {"resumption": {"type": "enabled"}}}, True),
+        ({"extra_body": {"server_timeout_minutes": 15}}, True),
+    ),
+    ids=("no_fields", "top_level", "extra_body_resumption", "extra_body_server_timeout"),
+)
+def test_mantle_claude_completion_sends_the_resumption_beta_whenever_the_body_asks_for_resumption(
+    model: str, resumption_fields: dict[str, object], sends_the_beta: bool
+) -> None:
+    """Mantle answers 400 "resumption: Extra inputs are not permitted" to resumption fields sent without the
+    resumption-2026-10-08 beta header, including fields passed through the SDK's `extra_body` (live, 2026-12-24)."""
+    respond: Final = MagicMock(wraps=_text_message)
+
+    litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=2048,
+        aws_access_key_id="AKIAEXAMPLE",
+        aws_secret_access_key="fake-secret",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **resumption_fields,
+    )
+
+    sent: Final = respond.call_args.args[0]
+    sent_betas: Final = [beta.strip() for beta in sent.headers.get("anthropic-beta", "").split(",")]
+    assert ("resumption-2026-10-08" in sent_betas) is sends_the_beta
+    assert ("resumption" in json.loads(sent.content) or "server_timeout_minutes" in json.loads(sent.content)) is (
+        sends_the_beta
+    )
