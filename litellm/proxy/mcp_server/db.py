@@ -7,7 +7,7 @@ from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -2980,6 +2980,28 @@ UNION ALL
 SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE mcp_access_groups && $1::text[]
 LIMIT 1
 """
+
+
+class SavedServerNames(BaseModel):
+    """What a saved server can be addressed by."""
+
+    model_config = ConfigDict(frozen=True)
+
+    server_id: str
+    alias: str | None
+    server_name: str | None
+    mcp_access_groups: tuple[str, ...] | None
+
+
+_SAVED_NAMES: Final = TypeAdapter(tuple[SavedServerNames, ...])
+
+
+async def saved_server_names(prisma_client: PrismaClient, *, leaving_out: str) -> tuple[SavedServerNames, ...]:
+    """Every saved server's names but one's, whatever its approval status, as the primary has them now."""
+    query: Final = (
+        'SELECT server_id, alias, server_name, mcp_access_groups FROM "LiteLLM_MCPServerTable" WHERE server_id <> $1'
+    )
+    return _SAVED_NAMES.validate_python(await query_raw_rows(prisma_client.writer_db, query, leaving_out))
 
 
 async def mcp_identifier_is_granted(prisma_client: PrismaClient, identifiers: Sequence[str]) -> bool:
