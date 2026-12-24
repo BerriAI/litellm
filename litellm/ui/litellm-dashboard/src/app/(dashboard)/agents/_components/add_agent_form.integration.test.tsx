@@ -673,3 +673,64 @@ describe("AddAgentForm submit payload", () => {
     expect(networking.createAgentCall).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("AddAgentForm filled in by the caller", () => {
+  beforeEach(() => {
+    vi.mocked(networking.getAgentCreateMetadata).mockResolvedValue([a2aInfo, langgraphInfo]);
+    vi.mocked(networking.createAgentCall).mockReset().mockResolvedValue({ agent_id: "agent-1", agent_name: "Found" });
+    vi.mocked(networking.getAgentsList).mockReset().mockResolvedValue({ agents: [] });
+    vi.mocked(networking.keyListCall).mockReset().mockResolvedValue({ keys: [] });
+    vi.mocked(networking.modelAvailableCall).mockReset().mockResolvedValue({ data: [] });
+    vi.mocked(networking.keyCreateForAgentCall)
+      .mockReset()
+      .mockResolvedValue({ key: "created-key" } as never);
+  });
+
+  it("holds Next until the given type's fields load, then checks the required ones", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const metadata = Promise.withResolvers<AgentCreateInfo[]>();
+    vi.mocked(networking.getAgentCreateMetadata).mockReturnValue(metadata.promise);
+    render(
+      <AddAgentForm
+        visible={true}
+        onClose={vi.fn()}
+        accessToken="tok"
+        onSuccess={vi.fn()}
+        initial={{ agentType: "langgraph", values: { agent_name: "Found" } }}
+      />,
+    );
+    const next = await screen.findByRole("button", { name: /^Next/ });
+    expect(next).toBeDisabled();
+    metadata.resolve([a2aInfo, langgraphInfo]);
+    await waitFor(() => expect(next).toBeEnabled());
+    await user.click(next);
+    expect(await screen.findByText(/enter API Base/i)).toBeVisible();
+  });
+
+  it("starts on the given type with the given values, and sends them", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const values = { agent_name: "Found", api_base: "https://found.example", assistant_id: "asst-7" };
+    render(
+      <AddAgentForm
+        visible={true}
+        onClose={vi.fn()}
+        accessToken="tok"
+        onSuccess={vi.fn()}
+        initial={{ agentType: "langgraph", values }}
+      />,
+    );
+    expect(await screen.findByDisplayValue("asst-7")).toBeVisible();
+    expect(screen.getByDisplayValue("Found")).toBeVisible();
+    await goToLastStepAndCreate(user);
+    expect(createdPayload()).toMatchObject({
+      agent_name: "Found",
+      litellm_params: { api_base: "https://found.example", model: "langgraph/asst-7" },
+    });
+  });
+
+  it("starts empty on the A2A type when nothing is given", async () => {
+    renderForm();
+    expect(await screen.findByText("A2A Agent")).toBeVisible();
+    expect(screen.queryByDisplayValue("Found")).not.toBeInTheDocument();
+  });
+});

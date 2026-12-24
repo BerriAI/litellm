@@ -733,77 +733,91 @@
     "discovery": {
       "title": "Discovered",
       "registered": "Registered",
-      "source": "Source",
-      "all": "All sources",
-      "status": "Status",
-      "listed": "Listed",
-      "missing": "No longer listed",
-      "refresh": "Refresh",
+      "search": "Search agents or accounts",
+      "views": {
+        "all": "All",
+        "unmatched": "Unmatched",
+        "removed": "Removed"
+      },
+      "accounts": "Accounts",
+      "accountsFailed_one": "Accounts, {{count}} failed",
+      "accountsFailed_other": "Accounts, {{count}} failed",
       "sync": "Sync",
+      "syncAccount": "Sync {{name}}",
       "pause": "Pause",
       "resume": "Resume",
-      "stopScanning": "Stop scanning",
-      "resumeScanning": "Resume scanning",
-      "next": "Next",
-      "agent": "Agent",
-      "registration": "LiteLLM registration",
-      "revoked": "Access unavailable",
-      "loading": "Loading inventory",
-      "empty": "No agents in this view",
       "scanning": "Scanning",
-      "queued": "Eligible at {{time}}",
-      "lastSuccess": "Last success {{time}}",
-      "retry": "Provider retry after {{time}}",
-      "noFreshResults": "No fresh scan results yet.",
-      "unknown": "Unknown. Refresh inventory to check registration.",
-      "staleInventory": "No fresh sources. Showing the last known inventory.",
-      "previous": "Showing previous results for {{source}} ({{state}}).",
-      "missingCoverage_one": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
-      "missingCoverage_other": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
-      "coverage_one": "{{count}} agent in fresh results ({{covered}} of {{total}} sources)",
-      "coverage_other": "{{count}} agents in fresh results ({{covered}} of {{total}} sources)",
-      "seen": "Observed from {{start}} to {{end}}",
-      "since": "Missing since {{time}}",
-      "retiredSource": "{{name}} (retired)",
-      "registeredAs": "Registered as {{names}}",
+      "off": "Scanning is off",
+      "turnOn": "Turn on",
+      "columns": {
+        "agent": "Agent",
+        "account": "Account",
+        "litellmAgent": "LiteLLM agent",
+        "lastSeen": "Last seen",
+        "actions": "Actions"
+      },
+      "noneFound": "None found",
+      "possible": "Possible",
+      "unchecked": "Couldn't check",
       "versioned": "{{name}} (version {{version}})",
       "listSeparator": ", ",
-      "notRegistered": "No matching registration",
-      "reason": {
-        "lookup_unavailable": "Unknown. Registration lookup unavailable",
-        "unresolved_registration": "Unknown. Could not rule out: {{names}}",
-        "stale_source": "Unknown. Stale source"
+      "add": "Add",
+      "addAgent": "Add {{name}}",
+      "actionsFor": "Actions for {{name}}",
+      "copyId": "Copy ID",
+      "copied": "ID copied",
+      "openAgent": "Open agent",
+      "ago": {
+        "now": "just now",
+        "minutes": "{{count}} min ago",
+        "hours": "{{count}} h ago",
+        "days": "{{count}} d ago"
       },
-      "stale": {
-        "stopped": "Stopped",
+      "status": {
+        "synced": "Synced {{ago}}",
+        "syncing": "Syncing",
         "paused": "Paused",
-        "retired": "Retired",
-        "never_scanned": "Waiting for the first scan",
-        "failed": "Last scan failed",
-        "cancelled": "Last scan cancelled",
-        "overdue": "Scan overdue",
-        "awaiting_resume": "Waiting for a scan after Resume"
+        "neverSynced": "Not synced yet",
+        "cancelled": "Sync cancelled",
+        "throttled": "Rate limited, retrying at {{time}}",
+        "autoPaused": {
+          "limit": "Paused: too many agents",
+          "crash": "Paused: sync keeps crashing"
+        }
       },
       "failure": {
-        "denied": "The cloud denied access",
-        "throttled": "The cloud limited the request rate",
-        "timeout": "The scan timed out",
-        "invalid": "The cloud returned an invalid response",
-        "scope": "The configured account or project was not found or did not match",
-        "limit": "The scan exceeded a size limit",
-        "crash": "The scan stopped unexpectedly",
-        "internal": "The proxy could not complete the scan",
-        "transient": "The cloud was temporarily unavailable"
+        "denied": "Access denied",
+        "throttled": "Rate limited",
+        "timeout": "Sync timed out",
+        "invalid": "Unreadable reply from the cloud",
+        "scope": "Account or project not found",
+        "limit": "Too many agents",
+        "crash": "Sync crashed",
+        "internal": "Gateway error",
+        "transient": "Cloud unavailable"
       },
+      "queued": "Will sync at {{time}}",
       "errors": {
-        "invalid_input": "Invalid request. Refresh to start over.",
-        "scanning_stopped": "Scanning is stopped.",
-        "source_inactive": "This source is not active.",
-        "source_changed": "This source changed. Check its status before you continue.",
-        "credential": "The saved credential is missing or can't be used.",
-        "unknown_source": "Unknown source. Refresh to see all sources.",
-        "inventory_changed": "Inventory changed. Refresh to continue.",
-        "unavailable": "Discovery unavailable. Refresh to retry."
+        "invalid_input": "The gateway rejected the request",
+        "scanning_stopped": "Scanning is off",
+        "source_inactive": "This account is paused",
+        "source_changed": "The account changed. Try again.",
+        "credential": "The saved credential can't be used",
+        "unknown_source": "This account no longer exists",
+        "inventory_changed": "The list changed. Try again.",
+        "unavailable": "Can't reach the gateway"
+      },
+      "revoked": "You no longer have access",
+      "empty": {
+        "noAccounts": "No cloud accounts yet",
+        "noAccountsHint": "Connect one with the API.",
+        "docs": "Read the docs",
+        "noAgents": "No agents found",
+        "allMatched": "Every agent is matched",
+        "noRemoved": "No removed agents",
+        "noMatch": "No matching agents",
+        "scanning": "Scanning your accounts",
+        "scanFailed": "Couldn't scan your accounts"
       }
     },
     "killSwitchConfig": {
@@ -5374,11 +5388,15 @@
         "unattributed": "Per-router records differ from recorded savings by {{amount}}, for example history from before per-router tracking, so the baseline comparison is unavailable",
         "actualSpend": {
           "label": "Actual auto-router spend",
-          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
+          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is the spend on compared requests plus recorded savings."
         },
         "llmSpend": "LLM spend",
         "classificationCost": "Classification cost",
         "breakdownUnavailable": "Breakdown unavailable because some usage predates classification-cost tracking.",
+        "comparedSpend": {
+          "label": "Spend on compared requests",
+          "tooltip": "Requests with no savings estimate count toward actual spend but not toward the comparison. Baseline is this spend plus recorded savings."
+        },
         "baselineSpend": "Estimated baseline spend"
       },
       "caching": {
@@ -5404,7 +5422,7 @@
         "loading": "Loading auto-router usage...",
         "forbidden": "Auto-router usage is visible to proxy admin roles only",
         "unavailable": "Auto-router usage is unavailable right now",
-        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
+        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is the spend on compared requests plus recorded savings, so savings can be zero or negative.",
         "sessionNote": "Session metrics cover every session that overlaps the range, including its turns outside the range."
       },
       "metrics": {
@@ -14883,6 +14901,8 @@
       "card": {
         "transport": "Transport:",
         "submittedBy": "Submitted by:",
+        "addressHidden": "Address hidden",
+        "addressMayBeCut": "Part of the address may be hidden. Then only a proxy admin can approve.",
         "rejectionReason": "Rejection reason: {{reason}}"
       },
       "errors": {
@@ -14892,6 +14912,7 @@
         "rulesSaved": "Submission rules saved",
         "rulesSaveFailed": "Failed to save submission rules",
         "approved": "MCP server \"{{serverName}}\" approved",
+        "proxyAdminApproves": "A proxy admin has to approve this one. Its name may already be in use, or it has a setting or address your role can't approve.",
         "approveFailed": "Failed to approve MCP server",
         "rejected": "MCP server \"{{serverName}}\" rejected",
         "rejectFailed": "Failed to reject MCP server"

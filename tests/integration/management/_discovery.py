@@ -30,7 +30,7 @@ WEST: Final = AWS.model_copy(update={"name": "west", "region": "us-west-2"})
 OTHER: Final = AWS.model_copy(update={"name": "other", "account": "222222222222"})
 
 
-ROWS: Final = tuple(Agent(external_id=f"{i:03}", name="Billing") for i in range(51))
+ROWS: Final = tuple(Agent(external_id=f"{i:03}", name="Billing") for i in range(201))
 
 
 MIGRATION: Final = (

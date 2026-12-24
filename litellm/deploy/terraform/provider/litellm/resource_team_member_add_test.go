@@ -550,3 +550,47 @@ func TestTeamMemberAddPlansSettingsInSyncOnlyOnceRefreshHasSetIt(t *testing.T) {
 		})
 	}
 }
+
+func TestTeamMemberAddCreateSucceedsWhenTheReadBackFails(t *testing.T) {
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMTeamMemberAdd().Schema, map[string]interface{}{
+		"team_id":            "team-1",
+		"member":             []interface{}{map[string]interface{}{"user_id": "user-1", "role": "user"}},
+		"max_budget_in_team": 5.0,
+	})
+	if err := resourceLiteLLMTeamMemberAddCreate(d, NewClient(newTeamInfoDownServer(t).URL, "test-key", true)); err != nil {
+		t.Fatalf("create failed after the members were added, so Terraform taints it and the next apply deletes and re-adds them: %v", err)
+	}
+	if d.Id() != "team-1" {
+		t.Fatalf("resource ID = %q, want team-1", d.Id())
+	}
+	if got := d.Get("member").(*schema.Set).Len(); got != 1 {
+		t.Fatalf("members in state = %d, want the configured member kept", got)
+	}
+}
+
+func TestTeamMemberAddReadKeepsSettingsWhenTheProxyDoesNotReportThem(t *testing.T) {
+	member := `{"team_info":{"members_with_roles":[{"user_id":"user-1","user_email":null,"role":"admin"}]}`
+	for name, body := range map[string]string{
+		"no team_memberships":     member + `}`,
+		"no litellm_budget_table": member + `,"team_memberships":[{"user_id":"user-1"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := readTeamMemberAdd(t, http.StatusOK, body, []interface{}{
+				map[string]interface{}{"user_id": "user-1", "role": "user"},
+			}, map[string]interface{}{"max_budget_in_team": 25.0, "tpm_limit": 100, "budget_duration": "30d"})
+			if got := d.Get("max_budget_in_team"); got != 25.0 {
+				t.Errorf("max_budget_in_team after read = %v, want 25", got)
+			}
+			if got := d.Get("tpm_limit"); got != 100 {
+				t.Errorf("tpm_limit after read = %v, want 100", got)
+			}
+			if got := d.Get("budget_duration"); got != "30d" {
+				t.Errorf("budget_duration after read = %v, want 30d", got)
+			}
+			members := d.Get("member").(*schema.Set).List()
+			if len(members) != 1 || members[0].(map[string]interface{})["role"] != "admin" {
+				t.Errorf("members after read = %v, want the role still refreshed to admin", members)
+			}
+		})
+	}
+}

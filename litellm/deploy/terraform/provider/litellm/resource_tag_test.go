@@ -485,35 +485,107 @@ func TestResourceLiteLLMTagDelete(t *testing.T) {
 	}
 }
 
-func TestResourceLiteLLMTag_FirstBudgetFieldPlansUnknownBudgetID(t *testing.T) {
+// count and for_each can only depend on values known at plan time, so a new
+// tag must not plan budget_id or model_max_budget as known after apply.
+func TestResourceLiteLLMTag_CreatePlanKeepsBudgetAttributesKnown(t *testing.T) {
+	for _, config := range []map[string]interface{}{
+		{"name": "prod"},
+		{"name": "prod", "tpm_limit": 100},
+	} {
+		diff, err := resourceLiteLLMTag().Diff(context.Background(), nil, terraform.NewResourceConfigRaw(config), nil)
+		if err != nil {
+			t.Fatalf("diff failed: %v", err)
+		}
+		for _, key := range []string{"budget_id", "model_max_budget"} {
+			if attr := diff.Attributes[key]; attr != nil && attr.NewComputed {
+				t.Errorf("config %v: %s is planned as known after apply, so count or for_each on it fails at plan", config, key)
+			}
+		}
+	}
+}
+
+func TestResourceLiteLLMTag_LinkedBudgetPlan(t *testing.T) {
+	const perModel = `{"gpt-4":{"max_budget":10}}`
 	for _, tc := range []struct {
-		name          string
-		priorBudgetID string
-		config        map[string]interface{}
-		wantUnknown   bool
+		name      string
+		state     map[string]interface{}
+		config    map[string]interface{}
+		rawConfig map[string]string
+		wantDiff  []string
 	}{
-		{"first inline limit on a tag without a budget", "", map[string]interface{}{"name": "prod", "max_budget": 5.0}, true},
-		{"limit changed on a tag that has a budget", "proxy-created-budget", map[string]interface{}{"name": "prod", "max_budget": 5.0}, false},
-		{"no budget field configured", "", map[string]interface{}{"name": "prod", "description": "changed"}, false},
-		{"empty per-model budget on a tag without a budget", "", map[string]interface{}{"name": "prod", "model_max_budget": "{}"}, false},
-		{"first per-model budget on a tag without a budget", "", map[string]interface{}{"name": "prod", "model_max_budget": `{"gpt-4":{"max_budget":10}}`}, true},
+		{
+			"limits the linked budget lacks are not planned",
+			map[string]interface{}{"name": "prod", "budget_id": "shared"},
+			map[string]interface{}{"name": "prod", "budget_id": "shared", "tpm_limit": 100, "rpm_limit": 5, "max_budget": 5.0, "soft_budget": 4.0, "max_parallel_requests": 2, "budget_duration": "30d", "model_max_budget": perModel},
+			map[string]string{"budget_id": "shared", "model_max_budget": perModel},
+			nil,
+		},
+		{
+			"a limit the linked budget holds with another value is planned",
+			map[string]interface{}{"name": "prod", "budget_id": "shared", "tpm_limit": 50, "model_max_budget": `{"gpt-4":{"max_budget":77}}`},
+			map[string]interface{}{"name": "prod", "budget_id": "shared", "tpm_limit": 100, "model_max_budget": perModel},
+			map[string]string{"budget_id": "shared", "model_max_budget": perModel},
+			[]string{"tpm_limit", "model_max_budget"},
+		},
+		{
+			"a limit added to a budget the proxy created for the tag is planned",
+			map[string]interface{}{"name": "prod", "budget_id": "proxy-created", "tpm_limit": 50},
+			map[string]interface{}{"name": "prod", "tpm_limit": 50, "rpm_limit": 5, "model_max_budget": perModel},
+			map[string]string{"model_max_budget": perModel},
+			[]string{"rpm_limit", "model_max_budget"},
+		},
+		{
+			"the first inline limit on a tag without a budget is planned",
+			map[string]interface{}{"name": "prod"},
+			map[string]interface{}{"name": "prod", "tpm_limit": 100},
+			map[string]string{},
+			[]string{"tpm_limit"},
+		},
+		{
+			"the first inline limit with an empty budget_id is planned",
+			map[string]interface{}{"name": "prod"},
+			map[string]interface{}{"name": "prod", "budget_id": "", "tpm_limit": 100, "model_max_budget": perModel},
+			map[string]string{"budget_id": "", "model_max_budget": perModel},
+			[]string{"tpm_limit", "model_max_budget"},
+		},
+		{
+			"the literal string null on a tag without a per-model budget",
+			map[string]interface{}{"name": "prod"},
+			map[string]interface{}{"name": "prod", "model_max_budget": "null"},
+			map[string]string{"model_max_budget": "null"},
+			nil,
+		},
+		{
+			"the literal string null clears a per-model budget",
+			map[string]interface{}{"name": "prod", "budget_id": "proxy-created", "model_max_budget": perModel},
+			map[string]interface{}{"name": "prod", "model_max_budget": "null"},
+			map[string]string{"model_max_budget": "null"},
+			[]string{"model_max_budget"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := resourceLiteLLMTag()
-			priorAttrs := map[string]interface{}{"name": "prod"}
-			if tc.priorBudgetID != "" {
-				priorAttrs["budget_id"] = tc.priorBudgetID
-			}
-			prior := schema.TestResourceDataRaw(t, res.Schema, priorAttrs)
+			prior := schema.TestResourceDataRaw(t, res.Schema, tc.state)
 			prior.SetId("prod")
+			state := prior.State()
+			state.RawConfig = tagRawConfig(tc.rawConfig)
 
-			diff, err := res.Diff(context.Background(), prior.State(), terraform.NewResourceConfigRaw(tc.config), nil)
+			diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(tc.config), nil)
 			if err != nil {
 				t.Fatalf("diff failed: %v", err)
 			}
-			got := diff != nil && diff.Attributes["budget_id"] != nil && diff.Attributes["budget_id"].NewComputed
-			if got != tc.wantUnknown {
-				t.Errorf("budget_id known after apply = %v, want %v", got, tc.wantUnknown)
+			got := map[string]bool{}
+			if diff != nil {
+				for key := range diff.Attributes {
+					got[key] = true
+				}
+			}
+			want := map[string]bool{}
+			for _, key := range tc.wantDiff {
+				want[key] = true
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("planned attributes = %v, want %v", got, want)
 			}
 		})
 	}
