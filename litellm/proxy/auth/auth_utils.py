@@ -1758,6 +1758,7 @@ def normalize_request_route(route: str) -> str:
 
 
 _MAX_REQUEST_SIZE_MB_NUMBER: Final = TypeAdapter[int | float | None](int | Annotated[float, AllowInfNan(False)] | None)
+_ENV_REFERENCE_PREFIX: Final = "os.environ/"
 
 
 @lru_cache(maxsize=1)
@@ -1774,7 +1775,12 @@ def _max_request_size_mb_or_none(raw: float | str | None) -> int | float | None:
 
 
 def _max_request_size_mb_setting(raw: object) -> int | float | None:
-    return _max_request_size_mb_or_none(raw if raw is None or isinstance(raw, int | float | str) else repr(raw))
+    value: Final = (
+        os.environ.get(raw.removeprefix(_ENV_REFERENCE_PREFIX))
+        if isinstance(raw, str) and raw.startswith(_ENV_REFERENCE_PREFIX)
+        else raw
+    )
+    return _max_request_size_mb_or_none(value if value is None or isinstance(value, int | float | str) else repr(value))
 
 
 MAX_REQUEST_SIZE_MB_SETTING: Final = TypeAdapter[int | float | None](

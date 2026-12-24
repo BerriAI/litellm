@@ -7372,6 +7372,19 @@ async def test_a_non_numeric_max_request_size_mb_stored_again_after_a_fix_logs_a
     errors: Final = [record for record in caplog.records if "max_request_size_mb" in record.getMessage()]
     assert len(errors) == 2
 
+
+@pytest.mark.asyncio
+async def test_an_infinite_max_request_size_mb_logs_that_it_is_ignored(caplog: pytest.LogCaptureFixture):
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"),
+    ):
+        for stored_limit in ("1", "inf"):
+            with patch("litellm.proxy.proxy_server.general_settings", {"max_request_size_mb": stored_limit}):
+                await check_if_request_size_is_safe(request=_request_with_content_length(1024))
+    assert len([record for record in caplog.records if "max_request_size_mb" in record.getMessage()]) == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored_limit", ["0", "-1", 0, -1.5])
 async def test_a_zero_or_negative_max_request_size_mb_turns_the_limit_off(stored_limit: str | float):
