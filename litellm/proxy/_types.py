@@ -605,6 +605,7 @@ class LiteLLMRoutes(enum.Enum):
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
+        "/v1beta/decisions",
         # Google Interactions API
         "/interactions",
         "/v1beta/interactions",

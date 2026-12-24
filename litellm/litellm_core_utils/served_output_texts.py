@@ -218,6 +218,18 @@ def overlay_served_output_texts(
     }
 
 
+def with_served_output_texts(response: object, served_texts: object) -> object:
+    if served_texts is None or not isinstance(response, ModelResponse):
+        return response
+    logged: Final = _as_json_object(response)
+    served: Final = overlay_served_output_texts(logged, served_texts)
+    if not isinstance(served, dict) or served == logged:
+        return response
+    return response.model_copy(
+        update={"choices": ModelResponse(choices=_JSON_LIST.validate_python(served["choices"])).choices}
+    )
+
+
 def _without_token_data(holder: Mapping[str, object]) -> Mapping[str, object]:
     fields: Final = _as_json_object(holder.get("provider_specific_fields"))
     dropped: Final = {

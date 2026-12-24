@@ -1156,6 +1156,7 @@ from litellm.proxy.ui_crud_endpoints.user_banner_endpoints import (
     router as user_banner_endpoints_router,
 )
 from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
+    LateStreamChunkHookWatch,
     PrismaClient,
     ProxyLogging,
     ProxyUpdateSpend,
@@ -9173,7 +9174,7 @@ class ProxyConfig:
     async def _apply_alert_to_webhook_url_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "alert_to_webhook_url" in db_values and self.settings.source("alert_to_webhook_url") == "db":
             proxy_logging_obj.slack_alerting_instance.update_values(
-                alert_to_webhook_url=self.settings.get("alert_to_webhook_url"), llm_router=llm_router
+                alert_to_webhook_url=db_values["alert_to_webhook_url"], llm_router=llm_router
             )
 
     async def _apply_plugins_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
@@ -11775,11 +11776,13 @@ async def _apply_streaming_chunk_hooks(
         str_so_far=str_so_far if str_so_far else None,
     )
 
-    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
-        response_str: Final = litellm.get_response_string(response_obj=chunk)
-        str_so_far += response_str
+    return chunk, str_so_far + _model_chunk_text(chunk)
 
-    return chunk, str_so_far
+
+def _model_chunk_text(chunk: object) -> str:
+    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
+        return litellm.get_response_string(response_obj=chunk)
+    return ""
 
 
 def _format_streaming_sse_chunk(chunk: object) -> str | bytes:
@@ -12095,11 +12098,11 @@ async def async_data_generator(
         # ``async_post_call_streaming_iterator_hook`` or has
         # ``apply_guardrail``; the per-chunk hook (which builds ``str_so_far``
         # and calls ``async_post_call_streaming_hook``) is only needed when
-        # there is an active CustomGuardrail or a class that overrides the
-        # per-chunk hook. Coalescing them into a single flag forced wasted
+        # a class overrides the per-chunk hook. Coalescing them into a single flag forced wasted
         # ``get_response_string`` work per chunk on every deployment that
         # happened to ship a streaming-iterator override (the default).
-        needs_per_chunk_hook: Final = proxy_logging_obj.needs_per_chunk_streaming_hook()
+        needs_per_chunk_hook = proxy_logging_obj.needs_per_chunk_streaming_hook()  # rebind-ok: can turn on mid-stream
+        late_hook_watch: Final = LateStreamChunkHookWatch(hook_needed_at_start=needs_per_chunk_hook)
         stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
@@ -12138,6 +12141,11 @@ async def async_data_generator(
                 continue
             chunk = item
             chunk_received_at = time.perf_counter()
+            if not needs_per_chunk_hook:
+                text_before_hook = late_hook_watch.text_sent_before_hook_appeared(chunk, _model_chunk_text)
+                if text_before_hook is not None:
+                    needs_per_chunk_hook = True
+                    _str_so_far = text_before_hook
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
                 chunk, _str_so_far = await _apply_streaming_chunk_hooks(
@@ -23992,6 +24000,7 @@ async def get_config(
 
         # Check if slack alerting is on
         _alerting: Final = _general_settings.get("alerting", [])
+        _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.selected_alert_types()
         alerting_data: Final = []
         if "slack" in _alerting:
             _slack_values, _ = resolve_fields(
@@ -23999,10 +24008,9 @@ async def get_config(
             )
             _slack_env_vars: Final = _apply_alerting_env_role_gate(_slack_values, is_full_admin)
 
-            _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.selected_alert_types()
             _all_alert_types: Final = proxy_logging_obj.slack_alerting_instance._all_possible_alert_types()
             _alerts_to_webhook: Final = _apply_webhook_role_gate(
-                proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url, is_full_admin
+                proxy_logging_obj.slack_alerting_instance.saved_alert_to_webhook_url, is_full_admin
             )
             alerting_data.append(
                 {
@@ -24043,7 +24051,9 @@ async def get_config(
             "status": "success",
             "callbacks": _data_to_return,
             "alerts": alerting_data,
+            "alert_types": _alerting_types,
             "active_alerting_destinations": tuple(_alerting),
+            "alerting_set_in_config": proxy_config.settings.owned_by_config("alerting"),
             **({"agent_change_alerts": True} if change_requests_enabled() else {}),
             "router_settings": _router_settings,
             "available_callbacks": all_available_callbacks,
