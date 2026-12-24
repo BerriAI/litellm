@@ -2701,6 +2701,10 @@ async def _turn_model_refusal(
     return None
 
 
+def _router_aliases(llm_router: Router | None) -> Mapping[str, object]:
+    return llm_router.registry().aliases() if llm_router is not None else MappingProxyType({})
+
+
 def _socket_model_check(
     websocket: WebSocket,
     opened_as: str,
@@ -2709,23 +2713,20 @@ def _socket_model_check(
     caller_group_alias: Mapping[str, object],
     llm_router: Router | None,
 ) -> ResponsesWsModelCheck:
-    router_aliases: Final[Mapping[str, object]] = (
-        llm_router.registry().aliases() if llm_router is not None else MappingProxyType({})
-    )
+    opening_aliases: Final = _router_aliases(llm_router)
     group: Final = (
-        resolve_model_group_alias(router_aliases, routed_as) or routed_as
+        resolve_model_group_alias(opening_aliases, routed_as) or routed_as
         if isinstance(routed_as, str)
-        else _served_group(opened_as, user_api_key_dict, caller_group_alias, router_aliases, llm_router)
+        else _served_group(opened_as, user_api_key_dict, caller_group_alias, opening_aliases, llm_router)
     )
 
     async def is_socket_model(name: str, turn: Mapping[str, object]) -> bool | ProxyException:
         if (
             group is None
-            or _served_group(name, user_api_key_dict, caller_group_alias, router_aliases, llm_router) != group
+            or _served_group(name, user_api_key_dict, caller_group_alias, _router_aliases(llm_router), llm_router)
+            != group
         ):
             return False
-        if name == opened_as:
-            return True
         refusal: Final = await _turn_model_refusal(
             websocket, name, turn, user_api_key_dict, caller_group_alias, llm_router
         )

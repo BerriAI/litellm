@@ -3686,6 +3686,63 @@ class TestResponsesWSFirstFrameModelAuth:
         assert "'user' param not passed in" in without_user["error"]["message"]
         assert upstream_calls == 1
 
+    def test_managed_websocket_turns_naming_the_opening_alias_run_the_checks_http_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="ws-opening-alias-user-param-key", aliases={"fast": "managed-group"}),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+        monkeypatch.setattr(ps, "general_settings", {"enforce_user_param": True})
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses?model=fast") as websocket:
+                websocket.send_json({"type": "response.create", "model": "fast", "input": "one"})
+                without_user: Final = websocket.receive_json()
+                websocket.send_json({"type": "response.create", "model": "fast", "input": "two", "user": "end-user-1"})
+                with_user: Final = next(
+                    kind for kind in iter(lambda: websocket.receive_json()["type"], None) if kind in _TURN_ENDINGS
+                )
+            upstream_calls: Final = len(transport.calls)
+
+        assert without_user["type"] == "error"
+        assert without_user["status"] == 401
+        assert with_user == "response.completed"
+        assert upstream_calls == 1
+
+    def test_managed_websocket_router_alias_moved_to_another_group_mid_socket_stops_counting_as_the_sockets_own(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+        from litellm.router_api import ChangeSet
+
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="hashed-fixture-key"),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
+        )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses?model=managed-group") as websocket:
+                before_edit: Final = _turn_ending(websocket, "router-alias", "one")
+                ps.llm_router.apply(ChangeSet(settings={"model_group_alias": {"router-alias": "managed-backup"}}))
+                after_edit: Final = _turn_ending(websocket, "router-alias", "two")
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert before_edit == "response.completed"
+        assert after_edit == "error"
+        assert sent_models == ["claude-sonnet-5-6"]
+
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
         from litellm.proxy.response_api_endpoints.endpoints import (
