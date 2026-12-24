@@ -3620,6 +3620,15 @@ def test_stream_chunk_builder_still_fails_on_a_raw_frame_that_could_carry_output
         stream_chunk_builder(chunks=[_streamed_text("Hello"), _streamed_text(" world"), frame])
 
 
+def test_stream_chunk_builder_still_fails_on_a_raw_frame_beside_text_completion_chunks() -> None:
+    chunk: Final = TextCompletionResponse(
+        id="cmpl-raw-frames", model="gpt-3.5-turbo-instruct", choices=[TextChoices(index=0, text="Hello")]
+    )
+
+    with pytest.raises(litellm.APIError):
+        stream_chunk_builder(chunks=[chunk, b": keepalive\n\n", chunk])
+
+
 def test_stream_chunk_builder_keeps_a_rejected_payload_out_of_the_error_and_the_log(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

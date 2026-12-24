@@ -9056,6 +9056,21 @@ async def test_streaming_post_call_still_blocks_a_violating_response_that_carrie
 
 
 @pytest.mark.asyncio
+async def test_streaming_post_call_does_not_deliver_a_text_completion_that_carries_a_raw_frame():
+    text: Final = litellm.TextCompletionResponse(
+        id="tid", model="gpt-3.5-turbo-instruct", choices=[litellm.types.utils.TextChoices(index=0, text="SSN")]
+    )
+    delivered: Final = _post_call_guardrail().async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        response=_streamed([text, b": keepalive\n\n", text]),
+        request_data={"prompt": "hi"},
+    )
+
+    with pytest.raises(litellm.APIError):
+        await anext(delivered)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("call_type", [CallTypes.embedding.value, CallTypes.aembedding.value])
 async def test_during_call_hook_scans_embedding_input_without_adding_chat_messages(call_type: str) -> None:
     guardrail: Final = BedrockGuardrail(

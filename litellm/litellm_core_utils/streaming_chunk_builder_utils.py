@@ -2209,7 +2209,9 @@ def _assembled_stream_response(
         if not chunks:
             return None
 
-        processor: Final = ChunkProcessor(list(_without_raw_frames(chunks)), messages)
+        parsed: Final = _without_raw_frames(chunks)
+        had_raw_frames: Final = len(parsed) != len(chunks)
+        processor: Final = ChunkProcessor(list(parsed), messages)
         chunks = processor.chunks
 
         ### BASE-CASE ###
@@ -2225,6 +2227,9 @@ def _assembled_stream_response(
                 and "delta" not in first_chunk_with_choices["choices"][0]
             )
         ):
+            if had_raw_frames:
+                # Guardrails deliver an assembled text completion without a scan, so keep failing on this stream.
+                raise ValueError("a raw frame sits beside text completion chunks")
             return stream_chunk_builder_text_completion(chunks=chunks, messages=messages)
 
         model: Final = chunks[0]["model"]
