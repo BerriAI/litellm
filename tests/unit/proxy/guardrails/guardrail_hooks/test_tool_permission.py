@@ -2000,7 +2000,7 @@ class TestToolPermissionGuardrailContainerUploads:
     async def test_rejects_a_file_that_would_turn_on_denied_code_execution(
         self, tool_name: str, tools: tuple[dict[str, object], ...], model: str, call_type: CallTypes
     ) -> None:
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}])
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": tool_name, "decision": "deny"}])
 
         with pytest.raises(HTTPException) as excinfo:
             await self._deployment_call(guardrail, self._request(model=model, tools=tools), call_type)
@@ -2010,10 +2010,10 @@ class TestToolPermissionGuardrailContainerUploads:
 
     @pytest.mark.asyncio
     async def test_rejects_for_a_request_level_guardrail_on_a_deployment_with_its_own_guardrails(self) -> None:
-        guardrail = self._guardrail(
+        guardrail: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
         )
-        request = {**self._request(), "guardrails": ["deployment-content-filter"], "metadata": {}}
+        request: Final = {**self._request(), "guardrails": ["deployment-content-filter"], "metadata": {}}
         guardrail.mark_pre_call_hook_ran(request)
 
         with pytest.raises(HTTPException) as excinfo:
@@ -2064,20 +2064,20 @@ class TestToolPermissionGuardrailContainerUploads:
     async def test_follows_the_failure_action_of_the_pipeline_step_that_ran_this_guardrail(
         self, pipeline_mode: str, step: PipelineStep, outcome: str
     ) -> None:
-        guardrail = self._guardrail(
+        guardrail: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
         )
-        request = self._pipeline_request(pipeline_mode, step)
+        request: Final = self._pipeline_request(pipeline_mode, step)
         guardrail.mark_pre_call_hook_ran(request)
 
         assert await self._outcome(guardrail, request) == outcome
 
     @pytest.mark.asyncio
     async def test_a_step_that_moves_on_leaves_the_file_to_the_later_steps_guardrail(self) -> None:
-        moving_on = self._guardrail(
+        moving_on: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
         )
-        strict = ToolPermissionGuardrail(
+        strict: Final = ToolPermissionGuardrail(
             guardrail_name="strict-tools",
             rules=[{"id": "deny_strict", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
             default_action="allow",
@@ -2085,7 +2085,7 @@ class TestToolPermissionGuardrailContainerUploads:
             event_hook=GuardrailEventHooks.pre_call,
             default_on=False,
         )
-        request = self._pipeline_request(
+        request: Final = self._pipeline_request(
             "pre_call",
             PipelineStep(guardrail="container-uploads", on_fail="next"),
             PipelineStep(guardrail="strict-tools", on_fail="block"),
@@ -2105,10 +2105,10 @@ class TestToolPermissionGuardrailContainerUploads:
     async def test_a_later_step_judges_the_file_when_the_pipeline_stopped_before_it_and_no_policy_enables_it(
         self, event_hook: GuardrailEventHooks, outcome: str
     ) -> None:
-        moving_on = self._guardrail(
+        moving_on: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
         )
-        strict = ToolPermissionGuardrail(
+        strict: Final = ToolPermissionGuardrail(
             guardrail_name="strict-tools",
             rules=[{"id": "deny_strict", "tool_name": r"^bash_code_execution$", "decision": "deny"}],
             default_action="allow",
@@ -2116,7 +2116,7 @@ class TestToolPermissionGuardrailContainerUploads:
             event_hook=event_hook,
             default_on=False,
         )
-        request = self._pipeline_request(
+        request: Final = self._pipeline_request(
             "pre_call",
             PipelineStep(guardrail="container-uploads", on_fail="next"),
             PipelineStep(guardrail="strict-tools", on_fail="block"),
@@ -2128,10 +2128,10 @@ class TestToolPermissionGuardrailContainerUploads:
 
     @pytest.mark.asyncio
     async def test_replaces_the_reply_under_the_model_name_the_client_called(self) -> None:
-        guardrail = self._guardrail(
+        guardrail: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
         )
-        request = self._pipeline_request(
+        request: Final = self._pipeline_request(
             "pre_call", PipelineStep(guardrail="container-uploads", on_fail="modify_response")
         )
         guardrail.mark_pre_call_hook_ran(request)
@@ -2144,16 +2144,16 @@ class TestToolPermissionGuardrailContainerUploads:
 
     @pytest.mark.asyncio
     async def test_a_replaced_reply_hands_failure_hooks_the_request_without_the_deployment_settings(self) -> None:
-        guardrail = self._guardrail(
+        guardrail: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
         )
-        deployment_settings = {
+        deployment_settings: Final = {
             "api_key": "deployment-api-key",
             "api_base": "https://api.anthropic.com",
             "aws_secret_access_key": "deployment-aws-secret",
             "oauth_client_secret": "deployment-oauth-secret",
         }
-        request = {
+        request: Final = {
             **self._pipeline_request("pre_call", PipelineStep(guardrail="container-uploads", on_fail="modify_response")),
             **deployment_settings,
         }
@@ -2168,35 +2168,35 @@ class TestToolPermissionGuardrailContainerUploads:
 
     @pytest.mark.asyncio
     async def test_logs_a_file_a_pipeline_lets_through_as_an_intervention(self) -> None:
-        guardrail = self._guardrail(
+        guardrail: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
         )
-        request = self._pipeline_request("pre_call", PipelineStep(guardrail="container-uploads", on_fail="allow"))
+        request: Final = self._pipeline_request("pre_call", PipelineStep(guardrail="container-uploads", on_fail="allow"))
         guardrail.mark_pre_call_hook_ran(request)
 
         await self._deployment_call(guardrail, request)
 
-        logged = request["metadata"]["standard_logging_guardrail_information"]
+        logged: Final = request["metadata"]["standard_logging_guardrail_information"]
         assert [entry["guardrail_status"] for entry in logged] == ["guardrail_intervened"]
 
     @pytest.mark.asyncio
     async def test_rejects_a_file_on_a_bridged_call_that_lost_the_pipeline_run_marker(self) -> None:
-        guardrail = self._guardrail(
+        guardrail: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=True
         )
-        pipeline_request = self._pipeline_request(
+        pipeline_request: Final = self._pipeline_request(
             "pre_call", PipelineStep(guardrail="container-uploads", on_fail="block")
         )
-        request = {**self._request(), "litellm_metadata": pipeline_request["metadata"]}
+        request: Final = {**self._request(), "litellm_metadata": pipeline_request["metadata"]}
 
         assert await self._outcome(guardrail, request) == "rejected"
 
     @pytest.mark.asyncio
     async def test_rejects_a_file_when_any_policy_running_this_guardrail_blocks_it(self) -> None:
-        guardrail = self._guardrail(
+        guardrail: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
         )
-        request = {
+        request: Final = {
             **self._request(),
             "metadata": {
                 "_guardrail_pipelines": [
@@ -2222,9 +2222,9 @@ class TestToolPermissionGuardrailContainerUploads:
 
     @pytest.mark.asyncio
     async def test_keeps_a_rejected_file_out_of_the_deployment_health_metrics(self) -> None:
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
         litellm_params: dict[str, object] = {}
-        request = {
+        request: Final = {
             **self._request(),
             "litellm_logging_obj": SimpleNamespace(model_call_details={"litellm_params": litellm_params}),
         }
@@ -2238,8 +2238,8 @@ class TestToolPermissionGuardrailContainerUploads:
     async def test_judges_a_system_message_file_only_where_it_becomes_a_user_message(
         self, role: str, supports_system_message: bool | None, outcome: str
     ) -> None:
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
-        request = {
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request: Final = {
             "model": "anthropic/claude-opus-5-6",
             "messages": [
                 {"role": "user", "content": "Sum the units column."},
@@ -2265,18 +2265,18 @@ class TestToolPermissionGuardrailContainerUploads:
     async def test_judges_a_system_message_file_exactly_when_the_request_build_sends_it_as_a_user_message(
         self, roles: tuple[str, ...], sent_as_a_user_message: bool
     ) -> None:
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
         file_at: Final = next(index for index, role in enumerate(roles) if role in ("system", "developer"))
-        messages = [
+        messages: Final = [
             {"role": role, "content": [{"type": "text", "text": "Here is the sheet."}, _CSV_UPLOAD]}
             if index == file_at
             else {"role": role, "content": "Sum the units column."}
             for index, role in enumerate(roles)
         ]
-        sent = map_system_message_pt([dict(message) for message in map_developer_role_to_system_role(messages)])
-        request = {"model": "anthropic/claude-opus-5-6", "messages": messages, "supports_system_message": False}
+        sent: Final = map_system_message_pt([dict(message) for message in map_developer_role_to_system_role(messages)])
+        request: Final = {"model": "anthropic/claude-opus-5-6", "messages": messages, "supports_system_message": False}
 
-        user_contents = [message["content"] for message in sent if message["role"] == "user"]
+        user_contents: Final = [message["content"] for message in sent if message["role"] == "user"]
         assert any(isinstance(content, list) and _CSV_UPLOAD in content for content in user_contents) is (
             sent_as_a_user_message
         )
@@ -2284,7 +2284,7 @@ class TestToolPermissionGuardrailContainerUploads:
 
     @pytest.mark.asyncio
     async def test_marks_the_rejection_as_never_reaching_the_provider(self) -> None:
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
 
         with pytest.raises(HTTPException) as excinfo:
             await self._deployment_call(guardrail, self._request())
@@ -2293,13 +2293,13 @@ class TestToolPermissionGuardrailContainerUploads:
 
     @pytest.mark.asyncio
     async def test_records_the_rejection_for_guardrail_logs(self) -> None:
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
-        request = {**self._request(), "metadata": {}}
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request: Final = {**self._request(), "metadata": {}}
 
         with pytest.raises(HTTPException):
             await self._deployment_call(guardrail, request)
 
-        logged = request["metadata"]["standard_logging_guardrail_information"]
+        logged: Final = request["metadata"]["standard_logging_guardrail_information"]
         assert [(entry["guardrail_name"], entry["guardrail_status"]) for entry in logged] == [
             ("container-uploads", "guardrail_intervened")
         ]
@@ -2334,8 +2334,8 @@ class TestToolPermissionGuardrailContainerUploads:
         adds_code_execution: Final = any(
             str(tool.get("type", "")).startswith("code_execution") for tool in anthropic_request.get("tools", [])
         )
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
-        request = {"model": "anthropic/claude-opus-5-6", "messages": messages, "tools": [_WEATHER_TOOL]}
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request: Final = {"model": "anthropic/claude-opus-5-6", "messages": messages, "tools": [_WEATHER_TOOL]}
 
         assert await self._rejects(guardrail, request) == adds_code_execution
 
@@ -2371,14 +2371,14 @@ class TestToolPermissionGuardrailContainerUploads:
         adds_code_execution: Final = any(
             str(tool.get("type", "")).startswith("code_execution") for tool in anthropic_request.get("tools", [])
         )
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
-        request = {"model": "anthropic/claude-opus-5-6", "messages": conversations[role], "tools": [_WEATHER_TOOL]}
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request: Final = {"model": "anthropic/claude-opus-5-6", "messages": conversations[role], "tools": [_WEATHER_TOOL]}
 
         assert await self._rejects(guardrail, request) == adds_code_execution
 
     @pytest.mark.asyncio
     async def test_rejects_a_file_when_an_allowlist_leaves_out_code_execution(self) -> None:
-        guardrail = self._guardrail(
+        guardrail: Final = self._guardrail(
             [{"id": "allow_weather", "tool_name": r"^get_weather$", "decision": "allow"}], default_action="deny"
         )
 
@@ -2401,7 +2401,7 @@ class TestToolPermissionGuardrailContainerUploads:
     async def test_rejects_every_file_shape_sent_to_the_code_execution_container(
         self, part: dict[str, object]
     ) -> None:
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
 
         with pytest.raises(HTTPException):
             await self._deployment_call(guardrail, self._request(part=part))
@@ -2462,17 +2462,17 @@ class TestToolPermissionGuardrailContainerUploads:
     async def test_lets_through_a_request_whose_files_turn_on_no_code_execution(
         self, request_fields: dict[str, object], guardrail_fields: dict[str, object], call_type: CallTypes
     ) -> None:
-        guardrail = self._guardrail(
+        guardrail: Final = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], **guardrail_fields
         )
-        request = self._request(**request_fields)
+        request: Final = self._request(**request_fields)
 
         assert await self._deployment_call(guardrail, request, call_type) == request
 
     @pytest.mark.asyncio
     async def test_lets_through_a_request_with_no_model_to_route(self) -> None:
-        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
-        request = {key: value for key, value in self._request().items() if key != "model"}
+        guardrail: Final = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        request: Final = {key: value for key, value in self._request().items() if key != "model"}
 
         assert await self._deployment_call(guardrail, request) == request
 
@@ -2495,8 +2495,8 @@ class TestToolPermissionGuardrailContainerUploads:
     async def test_lets_through_a_file_when_the_policy_allows_its_code_execution(
         self, rules: list[dict[str, str]], tools: tuple[dict[str, object], ...]
     ) -> None:
-        guardrail = self._guardrail(rules, default_action="allow")
-        request = self._request(tools=tools)
+        guardrail: Final = self._guardrail(rules, default_action="allow")
+        request: Final = self._request(tools=tools)
 
         assert await self._deployment_call(guardrail, request) == request
 
