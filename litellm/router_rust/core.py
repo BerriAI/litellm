@@ -4958,6 +4958,7 @@ class _Driver:
         self._request: Final = request
         self._cut_deployment: Final = cut_deployment if isinstance(cut_deployment, str) else None
         self._last_response: object = None
+        self._last_stream: StreamAttempt | None = None
         self._pending_pod_stream: tuple[object, StreamAttempt] | None = None
         self._caller_key_origin: str | None = caller_key_origin
         self._last_error: BaseException | None = None
@@ -5788,6 +5789,7 @@ class _Driver:
         self, call: "AttemptCall", response: object, host_op: str, stream: "StreamAttempt | None" = None
     ) -> Mapping[str, object]:
         self._last_response = response
+        self._last_stream = stream
         _log_attempt(self._plan, call.model_name)
         if self._fallback_depth > 0:
             from litellm._logging import verbose_router_logger
@@ -5941,6 +5943,7 @@ class _Driver:
         except Exception as error:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
             return {**self._failed(step, {}, None, error), "recorded": True}
         self._last_response = answered
+        self._last_stream = None
         self._served = (name, self._request)
         return {"ok": True, "total_tokens": total_tokens(answered)}
 
@@ -6451,6 +6454,7 @@ class _Driver:
             asyncify.run_async_function(await_all, pending)  # pyright: ignore[reportUnknownMemberType]  # the untyped sync bridge
 
     def finish(self, step: Mapping[str, object]) -> object:
+        self.outcomes.hand_to_stream(self._last_stream)
         try:
             response: Final = self._finish_sync(step)
         except BaseException:
@@ -6507,6 +6511,7 @@ class _Driver:
             await close_unclaimed_attempt_stream(response, stream)
 
     async def finish_async(self, step: Mapping[str, object]) -> object:
+        self.outcomes.hand_to_stream(self._last_stream)
         try:
             response: Final = await self._finish_async(step)
         except BaseException:

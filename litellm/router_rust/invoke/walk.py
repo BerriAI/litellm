@@ -14,11 +14,12 @@ reads a failed request's walk off it), so a fresh call's root writes reach that 
 import contextlib
 import weakref
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, NamedTuple
+from functools import partial
+from typing import TYPE_CHECKING, Final, NamedTuple, TypeAlias
 
 from litellm.exceptions import logged_class_name
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.router_rust.invoke.streaming import provider_error
+from litellm.router_rust.invoke.streaming import StreamAttempt, provider_error
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span
@@ -440,6 +441,16 @@ async def _log_failed_fallbacks(ctx: "RoutingContext", detail: str, parent_otel_
     )
 
 
+_Logging: TypeAlias = Coroutine[object, object, None]
+
+
+def _log_hop(original: str, kwargs: Mapping[str, object], error: Exception, succeeded: bool) -> _Logging:
+    from litellm.router_utils import fallback_event_handlers as handlers
+
+    log: Final = handlers.log_success_fallback_event if succeeded else handlers.log_failure_fallback_event
+    return log(original_model_group=original, kwargs=dict(kwargs), original_exception=error)  # pyright: ignore[reportUnknownMemberType]  # takes the kwargs as an untyped dict
+
+
 class FallbackOutcomes:
     """What ``run_async_fallback`` does when a hop returns: it logs the hop to the process's
     custom loggers and, under ``include_fallback_errors``, lists the level's errors (its own
@@ -451,7 +462,7 @@ class FallbackOutcomes:
         self._include: Final = request.get("include_fallback_errors", False) is True
         self._failed: Final[dict[object, list[object]]] = {}  # mutable-ok: each level's failed hops, in order
         self._header_errors: Final[list[list[object]]] = []  # mutable-ok: each successful hop's errors, innermost first
-        self._pending: Final[list[Coroutine[object, object, None]]] = []  # mutable-ok: logger calls not yet awaited
+        self._pending: Final[list[_Logging | partial[_Logging]]] = []  # mutable-ok: logger calls not yet awaited
 
     def done(
         self,
@@ -461,7 +472,6 @@ class FallbackOutcomes:
         kwargs: Mapping[str, object],
     ) -> None:
         from litellm.litellm_core_utils.add_retry_fallback_headers import get_fallback_error_info
-        from litellm.router_utils import fallback_event_handlers as handlers
 
         if level_error is None or not isinstance(level_error, Exception):
             return
@@ -471,19 +481,11 @@ class FallbackOutcomes:
         if event.get("succeeded") is True:
             if self._include:
                 self._header_errors.append([get_fallback_error_info(level_error), *failed])
-            self._pending.append(
-                handlers.log_success_fallback_event(  # pyright: ignore[reportUnknownMemberType]  # takes the kwargs as an untyped dict
-                    original_model_group=original, kwargs=dict(kwargs), original_exception=level_error
-                )
-            )
+            self._pending.append(partial(_log_hop, original, dict(kwargs), level_error))
             return
         if isinstance(hop_error, Exception):
             failed.append(get_fallback_error_info(hop_error))
-        self._pending.append(
-            handlers.log_failure_fallback_event(  # pyright: ignore[reportUnknownMemberType]  # see above
-                original_model_group=original, kwargs=dict(kwargs), original_exception=level_error
-            )
-        )
+        self._pending.append(_log_hop(original, kwargs, level_error, False))
 
     def failed_fallbacks(self, ctx: "RoutingContext", detail: str, parent_otel_span: "Span | None") -> None:
         """The ``except`` around the regular fallbacks of ``async_function_with_fallbacks_common_utils``:
@@ -491,9 +493,17 @@ class FallbackOutcomes:
         self._pending.append(_log_failed_fallbacks(ctx, detail, parent_otel_span))
 
     def take_pending(self) -> tuple[Coroutine[object, object, None], ...]:
-        pending: Final = tuple(self._pending)
+        pending: Final = tuple(call(True) if isinstance(call, partial) else call for call in self._pending)
         self._pending.clear()
         return pending
+
+    def hand_to_stream(self, served: "StreamAttempt | None") -> None:
+        """A served stream that logs its own fallbacks takes the hops that led to it, to log each as
+        the stream turns out when it ends."""
+        if served is None or served.fallback_hops is None:
+            return
+        served.fallback_hops = (*served.fallback_hops, *(call for call in self._pending if isinstance(call, partial)))
+        self._pending[:] = [call for call in self._pending if not isinstance(call, partial)]
 
     def add_headers(self, response: object, attempted_fallbacks: int) -> object:
         """``add_fallback_headers_to_response`` for each successful hop, innermost first."""

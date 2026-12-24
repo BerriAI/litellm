@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import Final
@@ -9,6 +9,7 @@ import pytest
 
 import litellm
 from litellm.exceptions import MidStreamFallbackError, RateLimitError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.streaming_iterator import (
@@ -20,7 +21,14 @@ from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper,
 from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
 from litellm.types.utils import ModelResponseStream, Usage
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit, rust_core
-from tests.unit.test_router.core.streaming_helpers import Event, ScriptedResponsesStream
+from tests.unit.test_router.core.streaming_helpers import (
+    MESSAGES,
+    Event,
+    ScriptedResponsesStream,
+    chat_stream,
+    collect_texts,
+    collect_texts_sync,
+)
 
 
 def _incomplete_event(
@@ -464,3 +472,85 @@ async def test_a_cut_stream_that_fell_back_is_closed_so_both_deployments_keep_th
     drained: Final = await wrapper.settle_after_consumer_left(drain=True)
 
     assert (drained, source.settled_with_drain) == (False, (False,))
+
+
+class _FallbackEvents(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: Final[list[tuple[str, str]]] = []  # mutable-ok: the fallback events as they are logged
+
+    async def log_success_fallback_event(
+        self, original_model_group: str, kwargs: dict[str, object], original_exception: Exception
+    ) -> None:
+        self.events.append(("success", original_model_group))
+
+    async def log_failure_fallback_event(
+        self, original_model_group: str, kwargs: dict[str, object], original_exception: Exception
+    ) -> None:
+        self.events.append(("failure", original_model_group))
+
+
+async def _read_until_it_breaks(stream: object) -> None:
+    with pytest.raises(RateLimitError, match="stream cut"):
+        _ = await collect_texts(stream)
+
+
+async def _leave_after_the_first_chunk(stream: object) -> None:
+    _ = await anext(aiter(stream))  # pyright: ignore[reportArgumentType, reportUnknownVariableType]  # an async stream
+    await stream.aclose()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # see above
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fallback_stream", "read", "logged"),
+    (
+        (chat_stream("served"), collect_texts, "success"),
+        (chat_stream("hel", error=rate_limit(message="stream cut")), _read_until_it_breaks, "failure"),
+        (chat_stream("hel", "lo"), _leave_after_the_first_chunk, "success"),
+    ),
+)
+async def test_a_streamed_fallback_is_logged_once_its_stream_ends_as_the_stream_turned_out(
+    monkeypatch: pytest.MonkeyPatch,
+    fallback_stream: Callable[..., object],
+    read: Callable[[object], Awaitable[object]],
+    logged: str,
+) -> None:
+    events: Final = _FallbackEvents()
+    monkeypatch.setattr(litellm, "callbacks", [events])
+    host: Final = ScriptedHost()
+    host.answer("openai/a", rate_limit())
+    host.answer("openai/b", fallback_stream)
+
+    stream: Final = await _core_falling_back(host).acompletion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+    assert events.events == []
+    _ = await read(stream)
+    await stream.aclose()  # pyright: ignore[reportUnknownMemberType]  # an async stream
+
+    assert events.events == [(logged, "a")]
+
+
+@pytest.mark.parametrize(
+    ("fallback_stream", "logged"),
+    (
+        (chat_stream("served", sync=True), "success"),
+        (chat_stream("hel", error=rate_limit(message="stream cut"), sync=True), "failure"),
+    ),
+)
+def test_a_sync_streamed_fallback_is_logged_once_its_stream_ends_as_the_stream_turned_out(
+    monkeypatch: pytest.MonkeyPatch, fallback_stream: Callable[..., object], logged: str
+) -> None:
+    events: Final = _FallbackEvents()
+    monkeypatch.setattr(litellm, "callbacks", [events])
+    host: Final = ScriptedHost()
+    host.answer("openai/a", rate_limit())
+    host.answer("openai/b", fallback_stream)
+
+    stream: Final = _core_falling_back(host).completion(model="a", messages=MESSAGES, stream=True)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]  # endpoint method
+    assert events.events == []
+    if logged == "success":
+        assert collect_texts_sync(stream) == "served"
+    else:
+        with pytest.raises(RateLimitError, match="stream cut"):
+            _ = collect_texts_sync(stream)
+
+    assert events.events == [(logged, "a")]

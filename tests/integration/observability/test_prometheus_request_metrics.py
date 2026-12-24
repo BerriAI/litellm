@@ -17,7 +17,13 @@ from litellm.types.integrations.prometheus import LATENCY_BUCKETS
 
 from tests.integration._support.client import Gateway, eventually, gateway_from_environment, object_value
 from tests.integration._support.process import owned_proxy
-from tests.integration._support.prometheus_series import Sample, label_values, scrape
+from tests.integration._support.prometheus_series import (
+    FAILED_FALLBACKS,
+    SUCCESSFUL_FALLBACKS,
+    Sample,
+    label_values,
+    scrape,
+)
 from tests.integration._support.wire import Reply, Request, Wire, wire_server
 
 _GOOD: Final = "prometheus-good-endpoint"
@@ -26,6 +32,9 @@ _FAILING: Final = "prometheus-failing-endpoint"
 _LATENCY: Final = "prometheus-latency-endpoint"
 _DECODE: Final = "prometheus-decode-endpoint"
 _SINGLE_TOKEN: Final = "prometheus-single-token-endpoint"
+_CUT: Final = "prometheus-cut-stream-endpoint"
+_FINISHED: Final = "prometheus-finished-stream-endpoint"
+_ABANDONED: Final = "prometheus-abandoned-stream-endpoint"
 _END_USER: Final = f"prometheus-end-user-{uuid.uuid4().hex}"
 _STREAMED_TOKENS: Final = 5
 _PAUSE_SECONDS: Final = 0.3
@@ -69,13 +78,19 @@ def _streamed(completion_tokens: int) -> Reply:
 
 def _respond(request: Request) -> Reply:
     body: Final = json.loads(request.body)
-    if body.get("stream"):
-        return _streamed(1 if body["model"] == "single-token" else _STREAMED_TOKENS)
     if body["model"] == "429":
         return Reply(
             status=429,
             body=json.dumps({"error": {"message": "rate limited", "type": "rate_limit_error", "code": "429"}}).encode(),
         )
+    if body["model"] == "cut":
+        return Reply(
+            content_type="text/event-stream",
+            chunks=(_frame({"role": "assistant", "content": "token "}), b"data: never sent\n\n"),
+            abort_after=1,
+        )
+    if body.get("stream"):
+        return _streamed(1 if body["model"] == "single-token" else _STREAMED_TOKENS)
     return Reply(
         body=json.dumps(
             {
@@ -112,6 +127,9 @@ def _config(directory: Path, upstream: Wire) -> Path:
         {"model_name": _DECODE, "litellm_params": {"model": "openai/gpt-4o-mini", **params}},
         {"model_name": _SINGLE_TOKEN, "litellm_params": {"model": "openai/single-token", **params}},
         {"model_name": _LIMITED, "litellm_params": {"model": "openai/429", **params}},
+        {"model_name": _CUT, "litellm_params": {"model": "openai/cut", **params}},
+        {"model_name": _FINISHED, "litellm_params": {"model": "openai/gpt-4o-mini", **params}},
+        {"model_name": _ABANDONED, "litellm_params": {"model": "openai/gpt-4o-mini", **params}},
         {"model_name": _FAILING, "litellm_params": {"model": "openai/429", **params}},
     ]
     configuration["litellm_settings"]["callbacks"] = ["prometheus"]
@@ -265,6 +283,49 @@ def test_client_side_fallbacks_count_one_success_and_one_failure(rig: _Rig) -> N
     assert [sample.value for sample in succeeded] == [1.0]
     lost: Final = _until(rig, "litellm_deployment_failed_fallbacks_total", fallback_model=missing, **shared)
     assert [sample.value for sample in lost] == [1.0]
+
+
+def _stream_through_fallback(rig: _Rig, fallback: str, *, leave_after_first_chunk: bool = False) -> str:
+    body: Final = {
+        "model": _LIMITED,
+        "messages": [{"role": "user", "content": f"metrics {uuid.uuid4().hex}"}],
+        "stream": True,
+        "fallbacks": [fallback],
+    }
+    with rig.gateway.client.stream(
+        "POST", "/chat/completions", json=body, headers={"Authorization": f"Bearer {rig.gateway.key}"}
+    ) as response:
+        assert response.status_code == 200, response.read()
+        chunks: Final = response.iter_bytes()
+        text: Final = next(chunks).decode() if leave_after_first_chunk else b"".join(chunks).decode()
+    rig.upstream.drain()
+    return text
+
+
+def _fallbacks(rig: _Rig, fallback: str) -> dict[str, list[float]]:
+    samples: Final = scrape(rig.gateway)
+    return {
+        name: [sample.value for sample in _series(samples, name, fallback_model=fallback, requested_model=_LIMITED)]
+        for name in (SUCCESSFUL_FALLBACKS, FAILED_FALLBACKS)
+    }
+
+
+def test_a_streamed_fallback_counts_as_successful_only_once_its_stream_finishes(rig: _Rig) -> None:
+    assert _stream_through_fallback(rig, _FINISHED).rstrip().endswith("data: [DONE]")
+    counted: Final = eventually(lambda: _fallbacks(rig, _FINISHED), lambda seen: any(seen.values()), seconds=30)
+    assert counted == {SUCCESSFUL_FALLBACKS: [1.0], FAILED_FALLBACKS: []}
+
+
+def test_a_streamed_fallback_whose_stream_breaks_counts_as_failed(rig: _Rig) -> None:
+    assert 'data: {"error":' in _stream_through_fallback(rig, _CUT)
+    counted: Final = eventually(lambda: _fallbacks(rig, _CUT), lambda seen: any(seen.values()), seconds=30)
+    assert counted == {SUCCESSFUL_FALLBACKS: [], FAILED_FALLBACKS: [1.0]}
+
+
+def test_a_streamed_fallback_the_client_leaves_midway_counts_as_successful_once(rig: _Rig) -> None:
+    assert _stream_through_fallback(rig, _ABANDONED, leave_after_first_chunk=True)
+    counted: Final = eventually(lambda: _fallbacks(rig, _ABANDONED), lambda seen: any(seen.values()), seconds=30)
+    assert counted == {SUCCESSFUL_FALLBACKS: [1.0], FAILED_FALLBACKS: []}
 
 
 @dataclass(frozen=True, slots=True)
