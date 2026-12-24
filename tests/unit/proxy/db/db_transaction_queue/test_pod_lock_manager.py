@@ -442,25 +442,59 @@ async def test_release_lock_preserves_lock_held_by_other_pod():
     assert redis.store.get(lock_key) == json.dumps(holder.pod_id)
 
 
+class LockExpiringOnReadStore(FakeRedisLockStore):
+    """
+    A Redis whose scripts fail when registered while `scripting_allowed` is False, and whose
+    lock expires and is taken by `successor` right after the releasing pod reads it.
+    """
+
+    def __init__(self, successor: str) -> None:
+        super().__init__()
+        self.successor: Final = successor
+        self.scripting_allowed = False
+
+    async def async_get_cache(self, key, **kwargs):
+        owner: Final = await super().async_get_cache(key, **kwargs)
+        self.store[key] = json.dumps(self.successor)
+        return owner
+
+    def async_register_script(self, script):
+        if self.scripting_allowed:
+            return super().async_register_script(script)
+
+        async def _refuse(keys, args):
+            raise RuntimeError("NOPERM this user has no permissions to run the 'evalsha' command")
+
+        return _refuse
+
+
 @pytest.mark.asyncio
-async def test_release_lock_falls_back_to_get_del_when_lua_execution_fails(pod_lock_manager, mock_redis):
+async def test_release_lock_never_frees_a_successors_lock_when_lua_execution_fails():
     """
-    Test that release_lock falls back to GET+DEL when Lua script execution
-    raises (e.g. Redis restart cleared loaded scripts).
+    Regression: a failed Lua release fell back to GET then DEL, so a lock that expired and
+    was taken by another pod between the two calls was deleted under its new owner.
     """
-    script_callable = AsyncMock(side_effect=Exception("NOSCRIPT"))
-    mock_redis.async_register_script = MagicMock(return_value=script_callable)
-    mock_redis.async_get_cache.return_value = pod_lock_manager.pod_id
-    mock_redis.async_delete_cache.return_value = 1
+    redis: Final = LockExpiringOnReadStore(successor="pod-b")
+    pod: Final = PodLockManager(redis_cache=redis)
+    lock_key: Final = PodLockManager.get_redis_lock_key("db_spend_update_job")
 
-    await pod_lock_manager.release_lock(cronjob_id="test_job")
+    assert await pod.acquire_lock(cronjob_id="db_spend_update_job") is True
+    await pod.release_lock(cronjob_id="db_spend_update_job")
+    assert lock_key in redis.store
 
-    # Lua failed — should have fallen back to GET+DEL
-    lock_key = pod_lock_manager.get_redis_lock_key(cronjob_id="test_job")
-    mock_redis.async_get_cache.assert_called_once_with(lock_key)
-    mock_redis.async_delete_cache.assert_called_once_with(lock_key)
-    # Cached script handle should be reset so next call re-registers
-    assert pod_lock_manager._release_lock_script is None
+
+@pytest.mark.asyncio
+async def test_release_lock_succeeds_once_lua_execution_recovers():
+    """One failed Lua release must not stop the same pod from releasing the lock later."""
+    redis: Final = LockExpiringOnReadStore(successor="pod-b")
+    pod: Final = PodLockManager(redis_cache=redis)
+    lock_key: Final = PodLockManager.get_redis_lock_key("db_spend_update_job")
+
+    assert await pod.acquire_lock(cronjob_id="db_spend_update_job") is True
+    await pod.release_lock(cronjob_id="db_spend_update_job")
+    redis.scripting_allowed = True
+    await pod.release_lock(cronjob_id="db_spend_update_job")
+    assert lock_key not in redis.store
 
 
 @pytest.mark.asyncio
