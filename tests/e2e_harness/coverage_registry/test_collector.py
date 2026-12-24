@@ -754,6 +754,49 @@ def test_a_comment_does_not_swallow_the_titles_after_it(tmp_path: Path) -> None:
     assert load_ui_declarations(declaration).ids == frozenset({"mgmt.key.update.happy_path"})
 
 
+@pytest.mark.parametrize(
+    "literal",
+    [
+        """const snippet = 'test("Update key TPM and RPM limits", async () => {})';""",
+        """const snippet = "test('Update key TPM and RPM limits', async () => {})";""",
+        """const snippet = `test("Update key TPM and RPM limits", async () => {})`;""",
+        """const pattern = /test("Update key TPM and RPM limits", /;""",
+        """expect(source).toMatch(/test\\("Update key TPM and RPM limits", /);""",
+    ],
+    ids=["single-quoted", "double-quoted", "template", "regex", "regex-argument"],
+)
+def test_text_shaped_like_a_test_call_inside_a_literal_backs_no_declaration(tmp_path: Path, literal: str) -> None:
+    """Only a real call is a test. The same characters inside a string, a template
+    or a regex are data, so they must not keep a renamed test's cell counted."""
+    spec = (
+        'import { test } from "@playwright/test";\n\n'
+        f"{literal}\n\n"
+        'test("Update key rate limits", async ({ page }) => {});\n'
+    )
+    declaration = _ui_suite(tmp_path, spec=spec, title="Update key TPM and RPM limits")
+
+    declared = load_ui_declarations(declaration)
+
+    assert declared.ids == frozenset()
+    assert len(declared.unresolved) == 1
+
+
+def test_a_real_test_after_a_division_and_a_regex_still_validates(tmp_path: Path) -> None:
+    spec = (
+        'import { test } from "@playwright/test";\n\n'
+        "const half = total / 2;\n"
+        "const digits = /[0-9/]+/g;\n"
+        "const ratio = (a + b) / c / d;\n\n"
+        'test("Update key TPM and RPM limits", async ({ page }) => {});\n'
+    )
+    declaration = _ui_suite(tmp_path, spec=spec, title="Update key TPM and RPM limits")
+
+    declared = load_ui_declarations(declaration)
+
+    assert declared.ids == frozenset({"mgmt.key.update.happy_path"})
+    assert declared.unresolved == ()
+
+
 def test_a_title_assembled_from_variables_backs_no_declaration(
     tmp_path: Path,
 ) -> None:

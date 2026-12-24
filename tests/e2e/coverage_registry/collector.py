@@ -135,27 +135,48 @@ class UiDeclarations:
     unresolved: tuple[str, ...]
 
 
-_TITLED_CALL = re.compile(r"\btest(?:\.(?:describe|only|skip|fixme|serial|parallel|step))*\s*\(\s*")
-_TITLE_LITERAL = re.compile(r"(['\"`])((?:\\.|(?!\1).)*?)\1\s*[,)]", re.DOTALL)
+_TITLED_CALL = re.compile(r"\btest(?:\.(?:describe|only|skip|fixme|serial|parallel|step))*\s*\(")
+_TITLE_LITERAL = re.compile(r"\s*(['\"`])((?:\\.|(?!\1).)*?)\1\s*[,)]", re.DOTALL)
 _INTERPOLATION = re.compile(r"\$\{[^{}]*\}")
 
-_STRING_OR_COMMENT = re.compile(
+_SPEC_TOKEN = re.compile(
     r"""
       (?P<string> '(?:\\.|[^'\\\n])*'
                 | "(?:\\.|[^"\\\n])*"
                 | `(?:\\.|[^`\\])*` )
     | (?P<comment> //[^\n]* | /\*.*?\*/ )
+    | (?P<lead> [(,=:\[!&|?{};] \s* )
+      (?P<regex> /(?![/*]) (?: \\. | \[ (?:\\.|[^\]\\\n])* \] | [^/\\\n\[] )+ / [a-z]* )
     """,
     re.VERBOSE | re.DOTALL,
 )
+_NOT_NEWLINE = re.compile(r"[^\n]")
+
+
+def _blank(text: str) -> str:
+    """Same length and same line breaks, nothing else, so offsets keep their meaning."""
+    return _NOT_NEWLINE.sub(" ", text)
 
 
 def _without_comments(source: str) -> str:
     """The source with its comments blanked out, so a commented-out test cannot
     back a declaration. String literals are matched by the same pass and kept
     intact, so a `//` inside a title (a URL, say) is never mistaken for a comment
-    opener; a false negative there would be worse than the staleness this catches."""
-    return _STRING_OR_COMMENT.sub(lambda match: match.group("string") or " ", source)
+    opener; a false negative there would be worse than the staleness this catches.
+    Every offset is preserved."""
+    return _SPEC_TOKEN.sub(
+        lambda match: _blank(match.group(0)) if match.group("comment") is not None else match.group(0),
+        source,
+    )
+
+
+def _code_only(source: str) -> str:
+    """The source with comments and the insides of string, template and regex
+    literals blanked out, offsets preserved. What is left is code, so text that
+    merely looks like `test("title", ...)` inside a literal is not a call."""
+    return _SPEC_TOKEN.sub(
+        lambda match: (match.group("lead") or "") + _blank(match.group(0)[len(match.group("lead") or "") :]), source
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,11 +206,15 @@ def _spec_titles(spec_source: str) -> _SpecTitles:
     A first argument that is not a string literal contributes nothing: that covers
     `test.skip(condition, reason)`, which shares its name with the titled form, and
     a title assembled from variables, which cannot be matched by text at all. A
-    declaration naming one of those fails loudly rather than being waved through."""
+    declaration naming one of those fails loudly rather than being waved through.
+
+    Calls are located in the code alone and their titles then read from the same
+    offsets in the comment-free source, so `test("title", ...)` written inside a
+    string, a template or a regex backs nothing."""
     source = _without_comments(spec_source)
     titles = tuple(
         (literal.group(1), literal.group(2))
-        for call in _TITLED_CALL.finditer(source)
+        for call in _TITLED_CALL.finditer(_code_only(spec_source))
         if (literal := _TITLE_LITERAL.match(source, call.end())) is not None
     )
     return _SpecTitles(
