@@ -3289,7 +3289,7 @@ class BaseLLMHTTPHandler:
                 drop_paths,
                 dict(
                     anthropic_request_dropping_mismatched_thinking(
-                        anthropic_messages_optional_request_params, model, custom_llm_provider
+                        anthropic_messages_optional_request_params, model, custom_llm_provider, api_base
                     )
                 ),
             )

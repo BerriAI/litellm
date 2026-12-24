@@ -5621,6 +5621,13 @@ async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_m
         ("anthropic/claude-sonnet-5", "deepinfra", {"reasoning_effort": "high"}, None),
         ("anthropic/claude-fable-5", "deepinfra", {}, None),
         ("anthropic/claude-sonnet-5", "deepinfra", {"thinking": {"type": "adaptive"}}, {"type": "adaptive"}),
+        (
+            "databricks/databricks-claude-sonnet-5",
+            "databricks",
+            {"api_base": "https://adb-1.azuredatabricks.net/serving-endpoints"},
+            {"type": "adaptive", "block_binding": _DROP_BLOCK},
+        ),
+        ("databricks/databricks-claude-sonnet-5", "databricks", {"api_base": "https://gateway.example.com"}, None),
     ],
     ids=[
         "effort_on_model_thinking_by_default",
@@ -5630,6 +5637,8 @@ async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_m
         "effort_through_a_chat_adapter",
         "omitted_through_a_chat_adapter",
         "adaptive_through_a_chat_adapter",
+        "omitted_on_a_workspace_route",
+        "omitted_on_a_gateway_route",
     ],
 )
 async def test_send_dropping_mismatched_thinking_drops_on_the_thinking_the_call_sends(

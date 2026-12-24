@@ -3130,21 +3130,21 @@ def _thinking_the_call_sends(
     return _ADAPTIVE_THINKING if AnthropicModelInfo.thinks_by_default(model, custom_llm_provider) else None
 
 
-def _sent_on_native_messages(model: str, custom_llm_provider: str) -> bool:
+def _sent_on_native_messages(model: str, custom_llm_provider: str, api_base: str | None) -> bool:
     from litellm.llms.anthropic.messages.native.utils import provider_messages_config
 
-    config: Final = provider_messages_config(model, custom_llm_provider or inferred_provider(model), None)
+    config: Final = provider_messages_config(model, custom_llm_provider or inferred_provider(model), api_base)
     return config is not None and config.is_native_messages_route()
 
 
 def anthropic_request_dropping_mismatched_thinking(
-    request: Mapping[str, object], model: str, custom_llm_provider: str
+    request: Mapping[str, object], model: str, custom_llm_provider: str, api_base: str | None
 ) -> Mapping[str, object]:
     """The provider drops only the thinking blocks bound to another prefix, keeping a binding the caller set. Only
     adaptive thinking models check the prefix, and only a native Messages route sends the setting as written, since a
     chat adapter rejects or rewrites ``thinking``."""
     if not AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider) or not _sent_on_native_messages(
-        model, custom_llm_provider
+        model, custom_llm_provider, api_base
     ):
         return request
     thinking: Final = _thinking_the_call_sends(request, model, custom_llm_provider)
@@ -3174,9 +3174,13 @@ def _sent_to_deployment(request: Mapping[str, object], deployment: Mapping[str, 
     if not isinstance(model, str):
         return request
     provider: Final = params.get("custom_llm_provider")
+    api_base: Final = params.get("api_base")
     routed: Final = _as_routed_to(request, deployment)
     bound: Final = anthropic_request_dropping_mismatched_thinking(
-        routed, model, declared_provider(model, provider if isinstance(provider, str) else None) or ""
+        routed,
+        model,
+        declared_provider(model, provider if isinstance(provider, str) else None) or "",
+        api_base if isinstance(api_base, str) else None,
     )
     return request if bound == routed else bound
 
@@ -3188,12 +3192,14 @@ def _dropping_mismatched_thinking_on_every_deployment(
     return sent[0] if sent and all(each == sent[0] for each in sent) else request
 
 
-def _requested_model(request: Mapping[str, object]) -> tuple[str, str]:
+def _requested_route(request: Mapping[str, object]) -> tuple[str, str, str | None]:
     model: Final = request.get("model")
     custom_llm_provider: Final = request.get("custom_llm_provider")
+    api_base: Final = request.get("api_base")
     return (
         model if isinstance(model, str) else "",
         custom_llm_provider if isinstance(custom_llm_provider, str) else "",
+        api_base if isinstance(api_base, str) else None,
     )
 
 
@@ -3201,7 +3207,7 @@ def _bound_to_its_prefix(
     request: Mapping[str, object], deployments: Sequence[Mapping[str, object]] | None
 ) -> Mapping[str, object]:
     if deployments is None:
-        return anthropic_request_dropping_mismatched_thinking(request, *_requested_model(request))
+        return anthropic_request_dropping_mismatched_thinking(request, *_requested_route(request))
     return _dropping_mismatched_thinking_on_every_deployment(request, deployments)
 
 
