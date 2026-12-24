@@ -3084,6 +3084,17 @@ def test_partial_alias_over_a_pinned_catch_all_asks_the_provider_for_its_models_
     assert models_route.call_count == 1
 
 
+_ENV_OPENAI_KEY: Final = "env-openai-key"
+_ENV_ANTHROPIC_KEY: Final = "env-anthropic-key"
+_DEPLOYMENT_KEY: Final = "deployment-own-key"
+_PINNED_KEY: Final = "pinned-own-key"
+_HEADER_KEY: Final = "header-own-key"
+_AZURE_KEY: Final = "azure-own-key"
+_AWS_ACCESS_KEY_ID: Final = "aws-access-own"
+_AWS_SECRET: Final = "aws-secret-own"
+_VERTEX_CREDENTIALS: Final = "vertex-credentials-own"
+
+
 def _hosts_sent(secret: str) -> frozenset[str]:
     return frozenset(
         call.request.url.host
@@ -3112,8 +3123,8 @@ def _env_provider_listing_routes() -> tuple[respx.Route, respx.Route]:
         {"aws_region_name": "us-west-2"},
         {"api_version": "2024-10-21"},
         {"api_base": ""},
-        {"aws_access_key_id": "AKIA-own", "aws_secret_access_key": "aws-secret-own"},
-        {"vertex_credentials": "vertex-credentials-own"},
+        {"aws_access_key_id": _AWS_ACCESS_KEY_ID, "aws_secret_access_key": _AWS_SECRET},
+        {"vertex_credentials": _VERTEX_CREDENTIALS},
     ],
     ids=["nothing", "region", "api-version", "empty-api-base", "cloud-keys", "vertex-credentials"],
 )
@@ -3122,17 +3133,17 @@ def test_bare_catch_all_without_its_own_key_lists_each_env_provider_with_its_env
 ) -> None:
     from litellm.types.router import LiteLLM_Params
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _ENV_ANTHROPIC_KEY)
     openai_route, anthropic_route = _env_provider_listing_routes()
 
     listed: Final = get_known_models_from_wildcard(
         "openai/*", LiteLLM_Params(model="*", check_provider_endpoint=True, **settings)
     )
 
-    assert _hosts_sent("aws-secret-own") | _hosts_sent("vertex-credentials-own") == frozenset()
-    assert openai_route.calls.last.request.headers["authorization"] == "Bearer sk-env-openai"
-    assert anthropic_route.calls.last.request.headers["x-api-key"] == "sk-env-anthropic"
+    assert _hosts_sent(_AWS_SECRET) | _hosts_sent(_VERTEX_CREDENTIALS) == frozenset()
+    assert openai_route.calls.last.request.headers["authorization"] == f"Bearer {_ENV_OPENAI_KEY}"
+    assert anthropic_route.calls.last.request.headers["x-api-key"] == _ENV_ANTHROPIC_KEY
     assert "openai/gpt-listed" in listed
 
 
@@ -3143,8 +3154,8 @@ def test_bare_catch_all_without_its_own_key_keeps_its_other_headers_when_listing
 ) -> None:
     from litellm.types.router import LiteLLM_Params
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _ENV_ANTHROPIC_KEY)
     openai_route, anthropic_route = _env_provider_listing_routes()
 
     get_known_models_from_wildcard(
@@ -3153,8 +3164,8 @@ def test_bare_catch_all_without_its_own_key_keeps_its_other_headers_when_listing
     )
 
     assert openai_route.calls.last.request.headers["openai-project"] == "proj-own"
-    assert openai_route.calls.last.request.headers["authorization"] == "Bearer sk-env-openai"
-    assert anthropic_route.calls.last.request.headers["x-api-key"] == "sk-env-anthropic"
+    assert openai_route.calls.last.request.headers["authorization"] == f"Bearer {_ENV_OPENAI_KEY}"
+    assert anthropic_route.calls.last.request.headers["x-api-key"] == _ENV_ANTHROPIC_KEY
 
 
 @respx.mock
@@ -3164,19 +3175,19 @@ def test_bare_catch_all_with_only_an_auth_header_keeps_listing_every_env_provide
 ) -> None:
     from litellm.types.router import LiteLLM_Params
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _ENV_ANTHROPIC_KEY)
     _, anthropic_route = _env_provider_listing_routes()
 
     listed: Final = get_known_models_from_wildcard(
         "openai/*",
         LiteLLM_Params(
-            model="*", extra_headers={"Authorization": "Bearer sk-header-own"}, check_provider_endpoint=True
+            model="*", extra_headers={"Authorization": f"Bearer {_HEADER_KEY}"}, check_provider_endpoint=True
         ),
     )
 
-    assert anthropic_route.calls.last.request.headers["x-api-key"] == "sk-env-anthropic"
-    assert _hosts_sent("sk-header-own") <= {"api.openai.com"}
+    assert anthropic_route.calls.last.request.headers["x-api-key"] == _ENV_ANTHROPIC_KEY
+    assert _hosts_sent(_HEADER_KEY) <= {"api.openai.com"}
     assert "openai/anthropic/claude-listed" in listed
 
 
@@ -3187,7 +3198,7 @@ def test_bare_catch_all_with_only_an_auth_header_keeps_listing_every_env_provide
 )
 @pytest.mark.parametrize(
     "own_credentials",
-    [{"api_key": "sk-deployment-own"}, {"litellm_credential_name": "own-credential"}],
+    [{"api_key": _DEPLOYMENT_KEY}, {"litellm_credential_name": "own-credential"}],
     ids=["api_key", "credential_name"],
 )
 def test_bare_catch_all_with_its_own_key_lists_only_the_provider_its_name_names_with_that_key(
@@ -3196,8 +3207,8 @@ def test_bare_catch_all_with_its_own_key_lists_only_the_provider_its_name_names_
     from litellm.types.router import LiteLLM_Params
     from litellm.types.utils import CredentialItem
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _ENV_ANTHROPIC_KEY)
     monkeypatch.setattr(
         litellm,
         "credential_list",
@@ -3205,7 +3216,7 @@ def test_bare_catch_all_with_its_own_key_lists_only_the_provider_its_name_names_
             CredentialItem(
                 credential_name="own-credential",
                 credential_info={},
-                credential_values={"api_key": "sk-deployment-own"},
+                credential_values={"api_key": _DEPLOYMENT_KEY},
             )
         ],
     )
@@ -3216,8 +3227,8 @@ def test_bare_catch_all_with_its_own_key_lists_only_the_provider_its_name_names_
     )
 
     assert {call.request.url.host for call in respx.calls} == {"api.openai.com"}
-    assert openai_route.calls.last.request.headers["authorization"] == "Bearer sk-deployment-own"
-    assert _hosts_sent("sk-env-openai") | _hosts_sent("sk-env-anthropic") == frozenset()
+    assert openai_route.calls.last.request.headers["authorization"] == f"Bearer {_DEPLOYMENT_KEY}"
+    assert _hosts_sent(_ENV_OPENAI_KEY) | _hosts_sent(_ENV_ANTHROPIC_KEY) == frozenset()
     assert listed_id in listed
     assert not any("claude-listed" in listed_name for listed_name in listed)
 
@@ -3226,7 +3237,7 @@ def test_bare_catch_all_with_its_own_key_lists_only_the_provider_its_name_names_
 @pytest.mark.usefixtures("fresh_available_models_cache")
 @pytest.mark.parametrize(
     ("own_key", "sent_key"),
-    [("sk-deployment-own", "sk-deployment-own"), (None, "sk-env-openai")],
+    [(_DEPLOYMENT_KEY, _DEPLOYMENT_KEY), (None, _ENV_OPENAI_KEY)],
     ids=["own-key", "env-key"],
 )
 def test_bare_catch_all_with_its_own_api_base_lists_only_that_server(
@@ -3234,8 +3245,8 @@ def test_bare_catch_all_with_its_own_api_base_lists_only_that_server(
 ) -> None:
     from litellm.types.router import LiteLLM_Params
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _ENV_ANTHROPIC_KEY)
     server_route: Final = respx.get("http://deployment-own.test/v1/models").mock(
         return_value=httpx.Response(200, json={"data": [{"id": "served-by-own-base"}]})
     )
@@ -3260,12 +3271,12 @@ def test_bare_catch_all_with_its_own_key_under_a_name_naming_no_provider_lists_n
 ) -> None:
     from litellm.types.router import LiteLLM_Params
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _ENV_ANTHROPIC_KEY)
     _env_provider_listing_routes()
 
     listed: Final = get_known_models_from_wildcard(
-        "team-gateway/*", LiteLLM_Params(model="*", api_key="sk-deployment-own", check_provider_endpoint=True)
+        "team-gateway/*", LiteLLM_Params(model="*", api_key=_DEPLOYMENT_KEY, check_provider_endpoint=True)
     )
 
     assert listed == []
@@ -3277,7 +3288,7 @@ def test_bare_catch_all_without_a_deployment_lists_the_env_providers(monkeypatch
     from litellm.proxy.auth.model_checks import get_provider_models
     from litellm.utils import get_valid_models
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
 
     assert get_provider_models("*") == get_valid_models()
     assert get_valid_models(custom_llm_provider="openai")[0] in get_provider_models("*")
@@ -3290,11 +3301,11 @@ def test_bare_catch_all_with_its_own_key_keeps_the_env_listing_when_live_listing
 ) -> None:
     from litellm.types.router import LiteLLM_Params
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
 
     with_own_key: Final = get_known_models_from_wildcard(
         "azure-route/*",
-        LiteLLM_Params(model="*", api_base="https://pinned.openai.azure.test", api_key="sk-azure", **pin),
+        LiteLLM_Params(model="*", api_base="https://pinned.openai.azure.test", api_key=_AZURE_KEY, **pin),
     )
 
     assert with_own_key
@@ -3308,8 +3319,8 @@ def test_whole_name_alias_over_a_pinned_catch_all_asks_only_the_pinned_provider_
 ) -> None:
     from litellm.types.router import LiteLLM_Params
 
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-openai")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env-anthropic")
+    monkeypatch.setenv("OPENAI_API_KEY", _ENV_OPENAI_KEY)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _ENV_ANTHROPIC_KEY)
     pinned_route: Final = respx.get("http://pinned-whole-name.test/v1/models").mock(
         return_value=httpx.Response(200, json={"data": [{"id": "claude-pinned-whole-name"}], "has_more": False})
     )
@@ -3321,14 +3332,14 @@ def test_whole_name_alias_over_a_pinned_catch_all_asks_only_the_pinned_provider_
             model="*",
             custom_llm_provider="anthropic",
             api_base="http://pinned-whole-name.test",
-            api_key="sk-pinned-own",
+            api_key=_PINNED_KEY,
             check_provider_endpoint=True,
         ),
     )
 
     assert "team-pinned-route/anthropic/claude-pinned-whole-name" in listed
     assert [str(call.request.url) for call in respx.calls] == ["http://pinned-whole-name.test/v1/models"]
-    assert pinned_route.calls.last.request.headers["x-api-key"] == "sk-pinned-own"
+    assert pinned_route.calls.last.request.headers["x-api-key"] == _PINNED_KEY
 
 
 _SERVER_API_BASE: Final = "https://openai-compatible-listing.example/v1"
