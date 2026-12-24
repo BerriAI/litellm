@@ -1345,8 +1345,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             item=BaseLiteLLMOpenAIResponseObject(
                 **{
                     "id": self._cached_item_id,
-                    "status": LiteLLMCompletionResponsesConfig.responses_status_for_choice(
-                        litellm_complete_object.choices[0]
+                    "status": LiteLLMCompletionResponsesConfig.output_item_status(
+                        litellm_complete_object.choices[0], bool(message.tool_calls)
                     ),
                     "type": "message",
                     "role": "assistant",

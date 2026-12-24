@@ -2989,7 +2989,7 @@ _PLAN: Final = "I will check Linz first. "
 
 
 @pytest.mark.parametrize(
-    ("chunks_after_the_plan", "message_statuses"),
+    ("chunks_after_the_plan", "message_statuses", "reasoning_statuses"),
     [
         pytest.param(
             (
@@ -2997,11 +2997,13 @@ _PLAN: Final = "I will check Linz first. "
                 _chunk("Checking Linz", finish_reason="length"),
             ),
             ["completed", "incomplete"],
+            ["completed", "completed"],
             id="cut_on_the_text_after_the_thinking",
         ),
         pytest.param(
             (_thinking_chunk("Linz or Graz? Li", "sig-cut", len(_PLAN)), _chunk("", finish_reason="length")),
             ["completed"],
+            ["completed", "incomplete"],
             id="cut_on_the_thinking",
         ),
         pytest.param(
@@ -3011,13 +3013,14 @@ _PLAN: Final = "I will check Linz first. "
                 _chunk("", finish_reason="content_filter"),
             ),
             ["completed", "incomplete"],
+            ["completed", "completed"],
             id="refused_after_the_thinking",
         ),
     ],
 )
 @pytest.mark.asyncio
-async def test_a_cut_turn_that_wrote_thinking_after_text_marks_only_its_last_written_message_incomplete(
-    chunks_after_the_plan: tuple[ModelResponseStream, ...], message_statuses: list[str]
+async def test_a_cut_turn_that_wrote_thinking_after_text_marks_only_its_last_written_item_incomplete(
+    chunks_after_the_plan: tuple[ModelResponseStream, ...], message_statuses: list[str], reasoning_statuses: list[str]
 ) -> None:
     iterator: Final = _build_iterator(
         [_thinking_chunk("Which warehouse first?", "sig-over-nothing", None), _chunk(_PLAN), *chunks_after_the_plan]
@@ -3033,3 +3036,51 @@ async def test_a_cut_turn_that_wrote_thinking_after_text_marks_only_its_last_wri
     finished: Final = next(event.response.output for event in events if event.type == "response.incomplete")
     assert done_messages == [(item.id, item.status) for item in finished if item.type == "message"]
     assert [status for _, status in done_messages] == message_statuses
+    assert [item.status for item in finished if item.type == "reasoning"] == reasoning_statuses
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_message_written_before_a_cut_tool_call_says_completed_in_both_events(sync_mode: bool) -> None:
+    iterator: Final = _build_iterator([_chunk("I will run it. "), _tool_call_chunk(finish_reason="length")])
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    done_statuses: Final = [
+        event.item.status
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and _is_message_item(event)
+    ]
+    assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
+    assert done_statuses == ["completed"]
+    assert [item.status for item in events[-1].response.output if item.type == "message"] == ["completed"]
+
+
+@pytest.mark.parametrize(
+    ("chunks", "reasoning_statuses"),
+    [
+        pytest.param(
+            (_with_reasoning(_chunk("Hel"), "Say hello."), _chunk("lo", finish_reason="length")),
+            ["completed"],
+            id="cut_on_the_text_after_it",
+        ),
+        pytest.param(
+            (_with_reasoning(_chunk(""), "Run pwd."), _tool_call_chunk(finish_reason="length")),
+            ["completed"],
+            id="cut_on_the_tool_call_after_it",
+        ),
+        pytest.param(
+            (_with_reasoning(_chunk(""), "Say hel"), _chunk("", finish_reason="length")),
+            ["incomplete"],
+            id="cut_on_the_reasoning",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_streamed_reasoning_says_incomplete_only_when_the_cut_lands_on_it(
+    chunks: tuple[ModelResponseStream, ...], reasoning_statuses: list[str]
+) -> None:
+    events: Final = [event async for event in _build_iterator(chunks)]
+
+    assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
+    assert [item.status for item in events[-1].response.output if item.type == "reasoning"] == reasoning_statuses
