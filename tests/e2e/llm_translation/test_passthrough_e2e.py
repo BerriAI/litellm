@@ -294,7 +294,7 @@ class TestPassthroughModelAllowlist:
             "a key restricted to gemini-3.8-flash must be denied a claude passthrough call the way Anthropic "
             f"answers an unavailable model, got {result.status_code}: {result.body[:300]}"
         )
-        error = AnthropicErrorEvent.model_validate_json(result.body).error
+        error: Final = AnthropicErrorEvent.model_validate_json(result.body).error
         assert error.type == "not_found_error", result.body[:300]
         assert error.litellm_error_type == "key_model_access_denied", result.body[:300]
 
