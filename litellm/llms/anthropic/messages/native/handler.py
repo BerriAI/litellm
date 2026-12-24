@@ -375,6 +375,10 @@ def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
     return declared if "thinking_always_on" in declared else declared - {"supports_between_tools_thinking"}
 
 
+def _deployment_declines_safeguards(model_info: object) -> bool:
+    return (as_str_mapping(model_info) or {}).get("supports_safeguards") is False
+
+
 def _native_messages_config(
     model: str, custom_llm_provider: str | None, model_info: object, api_base: str | None
 ) -> BaseAnthropicMessagesConfig | None:
@@ -388,6 +392,7 @@ def _native_messages_config(
     return OpenAILikeAnthropicMessagesConfig(
         cache_control_ttl=_deployment_supports_cache_control_ttl(model_info),
         thinking_capabilities=_deployment_thinking_capabilities(model_info),
+        safeguards=not _deployment_declines_safeguards(model_info),
     )
 
 
