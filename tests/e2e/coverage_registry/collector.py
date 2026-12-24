@@ -2,19 +2,29 @@
 live tests (numerator) and report coverage per module.
 
 Coverage here is static: a cell is covered when a test declaring it exists in the
-source tree. Whether that test is deselected on this run, skipped for a missing
-optional dependency, or currently passing is a runtime concern and must not move
+source tree. Whether that test is deselected on this run, sits behind a missing
+optional dependency, or currently passes is a runtime concern and must not move
 the number, so the markers are read straight off the source with `ast` rather
 than off whatever pytest happened to keep after collection. A collect-only pytest
-pass still runs alongside it, for two things the source text cannot give: markers
-built at import time (`pytest.mark.covers(*fn(...))` inside `pytest.param`) and
-the nodeids that failed to import, whose cells are genuinely unknowable.
+pass still runs alongside it, for three things the source text cannot give:
+markers built at import time (`pytest.mark.covers(*fn(...))` inside
+`pytest.param`), the nodeids that failed to import, whose cells are genuinely
+unknowable, and which tests carry a `skip` or a true `skipif`.
 
 The TypeScript Playwright suite under `tests/e2e/ui/` emits no pytest markers, so
 it declares the cells it covers in `tests/e2e/ui/coverage.yaml` instead. Each row
 names the spec and the test title that prove it, and both are resolved against
 the tree, so deleting or renaming that Playwright test drops the cell out of the
 numerator and fails `--strict` the same way an unknown cell id does.
+
+A test marked `skip` or `skipif` asserts nothing, so its markers do not count: a
+cell that the collected tests claim only through skipped tests is taken back out
+of the numerator, even though the source scan saw it. Skip state is read with
+pytest's own evaluator, so `skip` and `skipif` are resolved exactly as the e2e
+run resolves them in this environment. The one skip the collector cannot see is
+`pytest.skip()` called from inside a test body, which does not exist until the
+test runs. Deselection and `pytest.importorskip` are not skip marks: the test
+never reaches the collected items, so its cell keeps the count the source gave it.
 
     cd tests/e2e && PYTHONPATH=. python -m coverage_registry.collector
 """
@@ -34,6 +44,7 @@ from typing import Literal
 
 import pytest
 import yaml
+from _pytest.skipping import evaluate_skip_marks
 from pydantic import BaseModel, ConfigDict
 
 from .registry import load_registry
@@ -42,9 +53,7 @@ from .schema import MODULE_ORDER, Cell, Tier, dashboard_module, loki_module_labe
 E2E_DIR = Path(__file__).resolve().parent.parent
 UI_DECLARATION_FILE = E2E_DIR / "ui" / "coverage.yaml"
 
-_UNSCANNED_DIRS: frozenset[str] = frozenset(
-    {"__pycache__", ".git", ".venv", "node_modules", "site-packages", "venv"}
-)
+_UNSCANNED_DIRS: frozenset[str] = frozenset({"__pycache__", ".git", ".venv", "node_modules", "site-packages", "venv"})
 
 
 def _is_covers_call(func: ast.expr) -> bool:
@@ -86,15 +95,9 @@ def scan_covers_markers(
     """Return (cell ids declared by a `covers` marker anywhere in the source tree,
     paths that could not be parsed). Independent of deselection, of env-gated
     opt-ins, and of optional dependencies, because nothing is imported."""
-    parsed = tuple(
-        (path, _read_covers_ids(path))
-        for path in sorted(e2e_dir.rglob("*.py"))
-        if _scannable(path)
-    )
+    parsed = tuple((path, _read_covers_ids(path)) for path in sorted(e2e_dir.rglob("*.py")) if _scannable(path))
     return (
-        frozenset(
-            cell_id for _, ids in parsed if ids is not None for cell_id in ids
-        ),
+        frozenset(cell_id for _, ids in parsed if ids is not None for cell_id in ids),
         tuple(str(path) for path, ids in parsed if ids is None),
     )
 
@@ -121,9 +124,7 @@ class UiDeclarations:
     unresolved: tuple[str, ...]
 
 
-_TITLED_CALL = re.compile(
-    r"\btest(?:\.(?:describe|only|skip|fixme|serial|parallel|step))*\s*\(\s*"
-)
+_TITLED_CALL = re.compile(r"\btest(?:\.(?:describe|only|skip|fixme|serial|parallel|step))*\s*\(\s*")
 _TITLE_LITERAL = re.compile(r"(['\"`])((?:\\.|(?!\1).)*?)\1\s*[,)]", re.DOTALL)
 _INTERPOLATION = re.compile(r"\$\{[^{}]*\}")
 
@@ -143,9 +144,7 @@ def _without_comments(source: str) -> str:
     back a declaration. String literals are matched by the same pass and kept
     intact, so a `//` inside a title (a URL, say) is never mistaken for a comment
     opener; a false negative there would be worse than the staleness this catches."""
-    return _STRING_OR_COMMENT.sub(
-        lambda match: match.group("string") or " ", source
-    )
+    return _STRING_OR_COMMENT.sub(lambda match: match.group("string") or " ", source)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,9 +156,7 @@ class _SpecTitles:
     patterns: tuple[re.Pattern[str], ...]
 
     def covers(self, title: str) -> bool:
-        return title in self.literal or any(
-            pattern.fullmatch(title) for pattern in self.patterns
-        )
+        return title in self.literal or any(pattern.fullmatch(title) for pattern in self.patterns)
 
 
 def _title_pattern(template: str) -> re.Pattern[str] | None:
@@ -185,9 +182,7 @@ def _spec_titles(spec_source: str) -> _SpecTitles:
         if (literal := _TITLE_LITERAL.match(source, call.end())) is not None
     )
     return _SpecTitles(
-        literal=frozenset(
-            text for quote, text in titles if not (quote == "`" and "${" in text)
-        ),
+        literal=frozenset(text for quote, text in titles if not (quote == "`" and "${" in text)),
         patterns=tuple(
             pattern
             for quote, text in titles
@@ -222,63 +217,98 @@ def load_ui_declarations(path: Path = UI_DECLARATION_FILE) -> UiDeclarations:
     if not path.is_file():
         return UiDeclarations(frozenset(), ())
     declaration = _UiDeclaration.model_validate(yaml.safe_load(path.read_text()) or {})
-    checked = tuple(
-        (cell, _unresolved_reason(cell, path.parent)) for cell in declaration.covers
-    )
+    checked = tuple((cell, _unresolved_reason(cell, path.parent)) for cell in declaration.covers)
     return UiDeclarations(
         ids=frozenset(cell.id for cell, reason in checked if reason is None),
-        unresolved=tuple(
-            reason for _, reason in checked if reason is not None
-        ),
+        unresolved=tuple(reason for _, reason in checked if reason is not None),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class CollectedMarkers:
+    """What a collect-only pass saw: cell ids declared by tests that would run,
+    cell ids only ever declared by skipped tests, and nodes that failed to import."""
+
+    covered: frozenset[str]
+    skipped_only: frozenset[str]
+    collection_errors: tuple[str, ...]
+
+
+def _is_skipped(item: pytest.Item) -> bool:
+    """True when pytest would skip this test instead of running it.
+
+    A marker pytest cannot evaluate (for example a bare boolean `skipif` with no
+    reason) turns into a setup failure at run time, so the test asserts nothing
+    either way and is treated the same as a skip.
+    """
+    try:
+        return evaluate_skip_marks(item) is not None
+    except (pytest.fail.Exception, TypeError):
+        return True
 
 
 class _CoversSink:
     """Pytest plugin: after collection, capture every cell id declared via
-    @pytest.mark.covers(...), plus any nodes that failed to import."""
+    @pytest.mark.covers(...) split by whether its test would run, plus any nodes
+    that failed to import."""
 
     def __init__(self) -> None:
         self.covered_ids: frozenset[str] = frozenset()
+        self.skipped_only_ids: frozenset[str] = frozenset()
         self.collection_errors: tuple[str, ...] = ()
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
-        marker_args: tuple[tuple[object, ...], ...] = tuple(
-            marker.args
-            for item in session.items
+        marker_args: tuple[tuple[bool, tuple[object, ...]], ...] = tuple(
+            (skipped, marker.args)
+            for item, skipped in ((i, _is_skipped(i)) for i in session.items)
             for marker in item.iter_markers(name="covers")
         )
-        self.covered_ids = frozenset(
-            arg for args in marker_args for arg in args if isinstance(arg, str)
-        )
+        declared = tuple((skipped, arg) for skipped, args in marker_args for arg in args if isinstance(arg, str))
+        self.covered_ids = frozenset(cell_id for skipped, cell_id in declared if not skipped)
+        self.skipped_only_ids = frozenset(cell_id for skipped, cell_id in declared if skipped) - self.covered_ids
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if report.failed:
             self.collection_errors = (*self.collection_errors, report.nodeid)
 
 
-def collect_covered_ids(
-    e2e_dir: Path = E2E_DIR,
-) -> tuple[frozenset[str], tuple[str, ...]]:
-    """Return (covered cell ids, nodeids that failed to import)."""
+def collect_markers(e2e_dir: Path = E2E_DIR) -> CollectedMarkers:
+    """Read every @pytest.mark.covers marker in `e2e_dir` via a collect-only pass."""
     sink = _CoversSink()
     with contextlib.redirect_stdout(io.StringIO()):
-        pytest.main(
+        outcome = pytest.main(
             [
                 "--collect-only",
                 "-qq",
                 "--continue-on-collection-errors",
                 "-p",
                 "no:cacheprovider",
+                "-p",
+                "no:pytest-retry",
                 str(e2e_dir),
             ],
             plugins=[sink],
         )
-    return sink.covered_ids, sink.collection_errors
+    return CollectedMarkers(
+        covered=sink.covered_ids,
+        skipped_only=sink.skipped_only_ids,
+        collection_errors=(*sink.collection_errors, *_aborted(e2e_dir, outcome)),
+    )
+
+
+def _aborted(e2e_dir: Path, outcome: int | pytest.ExitCode) -> tuple[str, ...]:
+    """A collection error when pytest gave up before collecting, for example on a
+    conftest that fails to import. No item is reported then, so no skip mark can be
+    read and the source scan would count every skipped test's cell unnoticed."""
+    if outcome in (pytest.ExitCode.INTERNAL_ERROR, pytest.ExitCode.USAGE_ERROR):
+        return (f"{e2e_dir}: pytest collection did not run (exit code {int(outcome)})",)
+    return ()
 
 
 @dataclass(frozen=True, slots=True)
 class CoveredIds:
     ids: frozenset[str]
+    skipped_only: frozenset[str]
     collection_errors: tuple[str, ...]
     stale_ui_declarations: tuple[str, ...]
 
@@ -288,15 +318,21 @@ def covered_ids(
     ui_declaration: Path = UI_DECLARATION_FILE,
 ) -> CoveredIds:
     """The numerator and everything that undermines it: every cell id declared in
-    the source, plus the ones only a live import can resolve, plus the TypeScript
-    suite's still-resolving declarations; every node that failed to parse or to
-    import; and every UI declaration that no longer points at a real test."""
+    the source, plus the ones only a live import can resolve, minus the ones the
+    collected tests claim only through skipped tests, plus the TypeScript suite's
+    still-resolving declarations; the cells given back because only skipped tests
+    claim them; every node that failed to parse or to import; and every UI
+    declaration that no longer points at a real test.
+
+    A UI declaration is a test of its own, so it keeps a cell covered even when
+    the only pytest test claiming the same cell is skipped."""
     scanned, unparseable = scan_covers_markers(e2e_dir)
-    collected, import_errors = collect_covered_ids(e2e_dir)
+    markers = collect_markers(e2e_dir)
     ui = load_ui_declarations(ui_declaration)
     return CoveredIds(
-        ids=scanned | collected | ui.ids,
-        collection_errors=(*unparseable, *import_errors),
+        ids=((scanned | markers.covered) - markers.skipped_only) | ui.ids,
+        skipped_only=markers.skipped_only - ui.ids,
+        collection_errors=(*unparseable, *markers.collection_errors),
         stale_ui_declarations=ui.unresolved,
     )
 
@@ -323,6 +359,7 @@ class CoverageReport:
     p0_covered: int
     p0_gaps: tuple[str, ...]
     orphan_markers: tuple[str, ...]
+    skipped_markers: tuple[str, ...]
     collection_errors: tuple[str, ...]
     stale_ui_declarations: tuple[str, ...] = ()
 
@@ -335,9 +372,7 @@ def _percent(covered: int, total: int) -> float:
     return (100.0 * covered / total) if total else 0.0
 
 
-def _module_coverage(
-    module: str, cells: tuple[Cell, ...], covered: frozenset[str]
-) -> ModuleCoverage:
+def _module_coverage(module: str, cells: tuple[Cell, ...], covered: frozenset[str]) -> ModuleCoverage:
     in_module = tuple(c for c in cells if dashboard_module(c) == module)
     p0 = tuple(c for c in in_module if c.tier is Tier.P0)
     return ModuleCoverage(
@@ -353,6 +388,7 @@ def compute_coverage(
     cells: tuple[Cell, ...],
     covered: frozenset[str],
     collection_errors: tuple[str, ...] = (),
+    skipped_only: frozenset[str] = frozenset(),
     stale_ui_declarations: tuple[str, ...] = (),
 ) -> CoverageReport:
     p0_cells = tuple(c for c in cells if c.tier is Tier.P0)
@@ -364,7 +400,8 @@ def compute_coverage(
         p0_total=len(p0_cells),
         p0_covered=sum(1 for c in p0_cells if c.id in covered),
         p0_gaps=tuple(sorted(c.id for c in p0_cells if c.id not in covered)),
-        orphan_markers=tuple(sorted(covered - registry_ids)),
+        orphan_markers=tuple(sorted((covered | skipped_only) - registry_ids)),
+        skipped_markers=tuple(sorted(skipped_only & registry_ids)),
         collection_errors=collection_errors,
         stale_ui_declarations=stale_ui_declarations,
     )
@@ -388,8 +425,7 @@ def render(report: CoverageReport) -> str:
     orphans = (
         (
             f"\n{len(report.orphan_markers)} marker(s) point at ids not in the registry "
-            f"(reconcile: fix the marker or add the cell):\n  "
-            + "\n  ".join(report.orphan_markers),
+            f"(reconcile: fix the marker or add the cell):\n  " + "\n  ".join(report.orphan_markers),
         )
         if report.orphan_markers
         else ()
@@ -403,16 +439,24 @@ def render(report: CoverageReport) -> str:
         if report.stale_ui_declarations
         else ()
     )
+    skipped = (
+        (
+            f"\n{len(report.skipped_markers)} cell(s) are claimed only by skipped tests, "
+            f"so they count as uncovered (unskip the test or drop the marker):\n  "
+            + "\n  ".join(report.skipped_markers),
+        )
+        if report.skipped_markers
+        else ()
+    )
     warning = (
         (
             f"\nWARNING: {len(report.collection_errors)} node(s) failed to parse or import, "
-            f"so coverage may undercount:\n  "
-            + "\n  ".join(report.collection_errors),
+            f"so coverage may undercount:\n  " + "\n  ".join(report.collection_errors),
         )
         if report.collection_errors
         else ()
     )
-    return "\n".join((*lines, *orphans, *stale, *warning))
+    return "\n".join((*lines, *orphans, *stale, *skipped, *warning))
 
 
 def _report_dict(report: CoverageReport) -> dict[str, object]:
@@ -432,6 +476,7 @@ def _report_dict(report: CoverageReport) -> dict[str, object]:
             for m in report.modules
         ],
         "orphan_markers": list(report.orphan_markers),
+        "skipped_markers": list(report.skipped_markers),
         "collection_errors": list(report.collection_errors),
         "stale_ui_declarations": list(report.stale_ui_declarations),
     }
@@ -452,12 +497,8 @@ def render_prometheus(report: CoverageReport) -> str:
     ]
     for module in report.modules:
         label = _label_value(module.module)
-        lines.append(
-            f'litellm_e2e_coverage_cells{{module="{label}",state="covered"}} {module.covered}'
-        )
-        lines.append(
-            f'litellm_e2e_coverage_cells{{module="{label}",state="total"}} {module.total}'
-        )
+        lines.append(f'litellm_e2e_coverage_cells{{module="{label}",state="covered"}} {module.covered}')
+        lines.append(f'litellm_e2e_coverage_cells{{module="{label}",state="total"}} {module.total}')
     lines.extend(
         [
             f'litellm_e2e_coverage_cells{{module="ALL",state="covered"}} {report.covered}',
@@ -468,15 +509,16 @@ def render_prometheus(report: CoverageReport) -> str:
     )
     for module in report.modules:
         label = _label_value(module.module)
-        lines.append(
-            f'litellm_e2e_coverage_percent{{module="{label}"}} {module.coverage_percent:.6f}'
-        )
+        lines.append(f'litellm_e2e_coverage_percent{{module="{label}"}} {module.coverage_percent:.6f}')
     lines.extend(
         [
             f'litellm_e2e_coverage_percent{{module="ALL"}} {report.coverage_percent:.6f}',
             "# HELP litellm_e2e_coverage_orphan_markers Coverage markers not found in the registry.",
             "# TYPE litellm_e2e_coverage_orphan_markers gauge",
             f"litellm_e2e_coverage_orphan_markers {len(report.orphan_markers)}",
+            "# HELP litellm_e2e_coverage_skipped_markers Registry cells claimed only by skipped tests.",
+            "# TYPE litellm_e2e_coverage_skipped_markers gauge",
+            f"litellm_e2e_coverage_skipped_markers {len(report.skipped_markers)}",
             "# HELP litellm_e2e_coverage_collection_errors Pytest nodes that failed during collection.",
             "# TYPE litellm_e2e_coverage_collection_errors gauge",
             f"litellm_e2e_coverage_collection_errors {len(report.collection_errors)}",
@@ -489,12 +531,7 @@ def render_prometheus(report: CoverageReport) -> str:
 
 
 def render_loki(report: CoverageReport) -> str:
-    lines = [
-        (
-            f"COVERAGE_TOTAL percent={report.coverage_percent:.1f} "
-            f"covered={report.covered} total={report.total}"
-        )
-    ]
+    lines = [(f"COVERAGE_TOTAL percent={report.coverage_percent:.1f} covered={report.covered} total={report.total}")]
     lines.extend(
         (
             f"COVERAGE_MODULE module={loki_module_label(module.module)} "
@@ -549,7 +586,11 @@ def main() -> int:
     cells = load_registry()
     covered = covered_ids()
     report = compute_coverage(
-        cells, covered.ids, covered.collection_errors, covered.stale_ui_declarations
+        cells,
+        covered.ids,
+        covered.collection_errors,
+        covered.skipped_only,
+        covered.stale_ui_declarations,
     )
     output = {
         "text": render,

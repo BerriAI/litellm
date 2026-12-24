@@ -3,7 +3,7 @@
 This directory is the **denominator** for e2e test coverage: the set of behaviors we
 want covered, one row per behavior, checked into the repo so coverage is a number we
 can track instead of a guess. It implements the plan in the "E2E Coverage Tracking"
-note; the naming grammar lives in `tests/e2e/CLAUDE.md`.
+note; the naming grammar lives in `tests/e2e/AGENTS.md`.
 
 ## The model
 
@@ -34,14 +34,16 @@ def test_openai_streaming_tool_calls(self) -> None:
 ## The number
 
 `collector.py` diffs the registry against those markers and reports coverage per module.
-It is static in the strong sense: a cell is covered when a test declaring it exists in
-the tree, so the number is a property of the source and does not move with the runner.
+It is static: a cell is covered when a test declaring it exists in the tree and is not
+marked to be skipped, so deselecting a test or missing an optional package cannot move
+the number.
 The markers are read off the source with `ast`, which keeps deselected tests (the
 `weekly` load test, gated on `E2E_WEEKLY_ANOMALY`) and modules behind an optional
 dependency (`pytest.importorskip("mcp")`) counted on every machine. A collect-only
-pytest pass runs alongside it for the two things the source text cannot give: markers
-built at import time (`pytest.mark.covers(*fn(...))` inside a `pytest.param`) and the
-nodeids that failed to import, whose cells are genuinely unknowable. It runs no test
+pytest pass runs alongside it for the three things the source text cannot give: markers
+built at import time (`pytest.mark.covers(*fn(...))` inside a `pytest.param`), the
+nodeids that failed to import, whose cells are genuinely unknowable, and which tests
+carry a `skip` or a true `skipif` (see below). It runs no test
 and needs no live proxy. Whether a covered cell currently passes or fails is a
 separate, live concern.
 
@@ -62,6 +64,18 @@ row rather than per file: a dynamic title elsewhere in the spec never exempts a 
 that names a literal one. A title with no literal text, or one assembled from
 variables, backs no row at all, so the contributor has to give that test a
 matchable title instead of the check being waved through.
+
+A skipped test asserts nothing, so its markers do not count, even though the source scan
+sees them. A cell the collected tests claim only through tests marked `skip` or `skipif`
+is taken back out of the numerator; a cell claimed by both a live test and a skipped one
+stays covered, and so does one a UI declaration backs. Deselection and
+`pytest.importorskip` are not skip marks, so those tests keep counting. Skip state comes from pytest's own evaluator, so
+`skip` and `skipif` resolve exactly as they do in the e2e run, which also means a
+`skipif` on an absent credential makes that cell uncovered in the environments where the
+test cannot run. Cells left uncovered this way are listed under the headline (and counted
+by `litellm_e2e_coverage_skipped_markers`) so an unskipped-pending gap is visible rather
+than inflating the number. The one skip the collector cannot see is `pytest.skip()`
+called from inside a test body, since it does not exist until the test runs.
 
 ```
 cd tests/e2e && PYTHONPATH=. python -m coverage_registry.collector
@@ -93,6 +107,24 @@ Strict mode exits non-zero on `@pytest.mark.covers(...)` ids that are not checke
 the registry, and on UI declarations whose spec or test title no longer exists. Both are
 the same failure: the registry claims something the tree does not support. Add
 `--fail-on-collection-errors` when the job should also fail on pytest collection errors.
+
+## Provider x feature matrix: customer-run Bedrock combinations
+
+The provider and feature combinations customers actually run get explicit cells, expanded
+here as incidents surface new ones. The current Bedrock set, seeded from a customer's
+production shape (regional `us.anthropic.*` inference-profile ids over both chat routes,
+provider response headers for AWS-side correlation, and the Test Connection probe for a
+responses-mode Bedrock Mantle deployment):
+
+| Cell | Feature | Covering test |
+|------|---------|---------------|
+| `llm.chat_completions.bedrock_converse.basic.nonstream.works` | regional `us.` id, Converse | `llm_translation/test_chat_completions_regression_e2e.py` |
+| `llm.chat_completions.bedrock_converse.basic.stream.works` | regional `us.` id, Converse stream | `llm_translation/test_chat_completions_regression_e2e.py` |
+| `llm.chat_completions.bedrock_invoke.basic.nonstream.works` | regional `us.` id, Invoke | `llm_translation/test_bedrock_provider_matrix_e2e.py` |
+| `llm.chat_completions.bedrock_invoke.basic.stream.works` | regional `us.` id, Invoke stream | `llm_translation/test_bedrock_provider_matrix_e2e.py` |
+| `llm.chat_completions.bedrock_converse.response_headers.nonstream.works` | `llm_provider-*` headers | `llm_translation/test_bedrock_provider_matrix_e2e.py` |
+| `llm.chat_completions.bedrock_converse.response_headers.stream.works` | `llm_provider-*` headers, stream | `llm_translation/test_bedrock_provider_matrix_e2e.py` |
+| `mgmt.model.test_connection.happy_path` | Test Connection, Bedrock Mantle | `management/test_model_test_connection_e2e.py` |
 
 ## Status: this is a draft for review
 
