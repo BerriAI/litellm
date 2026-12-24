@@ -438,7 +438,11 @@ def _as_mapping(value: object) -> Mapping[str, object]:
         return MappingProxyType({})
 
 
-def _probe_voice_tuning(info: Mapping[str, object]) -> Mapping[str, object]:
+def _probe_voice_tuning(
+    info: Mapping[str, object], child_info: Mapping[str, object], params: Mapping[str, object]
+) -> Mapping[str, object]:
+    if resolve_health_check_mode(child_info, params) != "audio_speech":
+        return {}
     params_voice: Final = _as_mapping(info.get("health_check_params")).get("voice")
     return {
         **({"health_check_voice": info["health_check_voice"]} if "health_check_voice" in info else {}),
@@ -453,15 +457,12 @@ def _wildcard_child(
     params: Final = {**_as_mapping(row.get("litellm_params")), **configured}
     info: Final = _as_mapping(row.get("model_info"))
     child_id: Final = uuid.uuid5(_WILDCARD_CHILD_ID_NAMESPACE, f"{wildcard_id}|{params.get('model')}")
+    child_info: Final = {k: v for k, v in info.items() if not _is_probe_tuning(k)}
     return {
         **row,
         "model_name": public_name,
         "litellm_params": dict(params),
-        "model_info": {
-            **{k: v for k, v in info.items() if not _is_probe_tuning(k)},
-            **_probe_voice_tuning(info),
-            "id": str(child_id),
-        },
+        "model_info": {**child_info, **_probe_voice_tuning(info, child_info, params), "id": str(child_id)},
     }
 
 

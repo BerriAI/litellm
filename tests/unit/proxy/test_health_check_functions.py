@@ -1317,6 +1317,22 @@ def test_public_wildcard_children_keep_the_wildcard_probe_voice(
     assert all(_probe_request(child)["model"] == "openai/tts-1" for child in children)
 
 
+def test_public_wildcard_chat_children_send_no_wildcard_probe_voice() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat/*",
+                "litellm_params": {"model": "openai/*"},
+                "model_info": {"id": "wildcard", "health_check_voice": "coral", "health_check_params": {"voice": "coral"}},
+            }
+        ]
+    )
+
+    children: Final = public_wildcard_children(["chat/gpt-4o-mini"], router, None)
+
+    assert [("voice" in _probe_request(child), "audio" in _probe_request(child)) for child in children] == [(False, False)]
+
+
 def test_public_wildcard_children_check_an_alias_target_only_a_wildcard_serves_under_the_alias():
     target: Final = "bedrock/us.anthropic.claude-haiku-4-5"
     router: Final = litellm.Router(
