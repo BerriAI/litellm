@@ -948,11 +948,16 @@ def get_or_create_request_stash() -> RequestRateLimiterStash:
 
 @asynccontextmanager
 async def borrowing_request_slot(lender: RequestRateLimiterStash | None) -> AsyncGenerator[None]:
-    """Run the calls made inside on the lender's parallel slot, which stays held until the last of them ends."""
+    """Run the calls made inside on the lender's parallel slot while the lender still holds it.
+
+    The slot stays held until the last of them ends, and calls that start after the lender let go take their own.
+    """
     lender_state: Final = None if lender is None else lender.native_state
     native: Final = None if lender is None else lender.native_limiter
     lent: Final = native is not None and lender_state is not None and native.lend_parallel_slot(lender_state)
-    token: Final = _request_stash.set(RequestRateLimiterStash(slot_lender=lender_state, keeps_own_limiter_state=True))
+    token: Final = _request_stash.set(
+        RequestRateLimiterStash(slot_lender=lender_state if lent else None, keeps_own_limiter_state=True)
+    )
     try:
         yield
     finally:

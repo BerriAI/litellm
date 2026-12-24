@@ -99,6 +99,8 @@ from .common_utils import (
     native_redacted_thinking_data,
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
+    with_forwarded_text_offsets,
+    without_text_offsets,
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
@@ -1236,7 +1238,7 @@ def _azure_message(message: AllMessageValues) -> AllMessageValues:
 def convert_to_azure_openai_messages(
     messages: list[AllMessageValues],
 ) -> list[AllMessageValues]:
-    return [_azure_message(message) for message in messages]
+    return [_azure_message(without_text_offsets(message)) for message in messages]
 
 
 # ------------------------------------------------------------------------------
@@ -3810,6 +3812,16 @@ def text_split_at_thinking_blocks(
     return (*zip(texts, blocks), (texts[-1], None))
 
 
+def assistant_content_in_written_order(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...] | None:
+    """The text and thinking blocks of an assistant message as the model wrote them, ``None`` when no thinking follows text."""
+    written: Final = _content_in_written_order(message, message.get("thinking_blocks"))
+    if written is None:
+        return None
+    return tuple(
+        {key: value for key, value in part.items() if key not in _STREAM_ONLY_THINKING_KEYS} for part in written
+    )
+
+
 _WrittenPart: TypeAlias = ChatCompletionTextObject | ChatCompletionThinkingBlock
 
 
@@ -3822,7 +3834,7 @@ def _text_then_block(
                 "ChatCompletionTextObject", {"type": "text", "text": text, **cache_control}
             ),
         )
-        if text
+        if text.strip()
         else ()
     )
     if block is None:
@@ -3836,10 +3848,14 @@ def _text_then_block(
 def _content_in_written_order(
     message: Mapping[str, object], thinking_blocks: object
 ) -> tuple[_WrittenPart, ...] | None:
-    written: Final = text_split_at_thinking_blocks(message.get("content"), thinking_blocks)
+    if message.get("content") == EMPTY_TEXT_PLACEHOLDER:
+        return None
+    written: Final = text_split_at_thinking_blocks(
+        message.get("content"), with_forwarded_text_offsets(message, thinking_blocks)
+    )
     if written is None:
         return None
-    last_text: Final = max(index for index, (text, _) in enumerate(written) if text)
+    last_text: Final = max((index for index, (text, _) in enumerate(written) if text.strip()), default=None)
     cache_control: Final = {"cache_control": message["cache_control"]} if "cache_control" in message else {}
     return tuple(
         itertools.chain.from_iterable(
@@ -3884,6 +3900,18 @@ def _converse_content_in_written_order(
     return cast(  # cast-ok: the message's own content parts and thinking blocks
         "list[_AssistantContentPart]", list(_with_missing_thinking_blocks(parts, missing))
     )
+
+
+def _has_thinking_after_text(written: Sequence[_AssistantContentPart] | None) -> bool:
+    """Content that opens with its thinking keeps the order Converse always got."""
+    if written is None:
+        return False
+    thinking_at: Final = tuple(_as_thinking_block(part) is not None for part in written)
+    first_text: Final = next(
+        (index for index, part in enumerate(written) if not thinking_at[index] and not _is_blank_text_block(part)),
+        len(written),
+    )
+    return any(thinking_at[first_text:])
 
 
 _STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index", "text_offset"})
@@ -6112,7 +6140,29 @@ def _sort_bedrock_assistant_content_blocks(
             return 2
         return 1
 
-    return sorted(blocks, key=_sort_key)
+    ordered: Final = sorted(blocks, key=_sort_key)
+    return _cache_points_ahead_of_reasoning(ordered) if thinking_in_written_order else ordered
+
+
+def _cache_points_ahead_of_reasoning(
+    blocks: Sequence[BedrockContentBlock],
+) -> list[BedrockContentBlock]:  # mutable-ok: the Converse message content is a list
+    """
+    Bedrock rejects a cache point placed right after a reasoning block, so a
+    cache point that lands there moves back to the text it was set on.
+    """
+    placed: Final[list[BedrockContentBlock]] = []  # mutable-ok: built in order below
+    for block in blocks:
+        if "cachePoint" in block and placed and "reasoningContent" in placed[-1]:
+            reasoning_start = next(
+                (index + 1 for index in range(len(placed) - 1, -1, -1) if "reasoningContent" not in placed[index]),
+                0,
+            )
+            if reasoning_start > 0:
+                placed.insert(reasoning_start, block)
+                continue
+        placed.append(block)
+    return placed
 
 
 def _is_blank_text_block(block: object) -> bool:
@@ -6716,7 +6766,7 @@ class BedrockConverseMessagesProcessor:
                 )
                 _thinking_in_written_order = (
                     _thinking_in_written_order
-                    or _written_content is not None
+                    or _has_thinking_after_text(_written_content)
                     or (
                         not drop_signed_thinking
                         and _thinking_follows_earlier_text(assistant_content, assistant_message_block)
@@ -7242,7 +7292,7 @@ def _bedrock_converse_messages_pt(
             )
             _thinking_in_written_order = (
                 _thinking_in_written_order
-                or _written_content is not None
+                or _has_thinking_after_text(_written_content)
                 or (
                     not drop_signed_thinking
                     and _thinking_follows_earlier_text(assistant_content, assistant_message_block)

@@ -139,6 +139,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     get_management_object_ttl,
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.guardrails.tool_name_extraction import (
@@ -3828,9 +3829,10 @@ async def _find_team(
     team_id: str, prisma_client: PrismaClient, *, use_writer: bool
 ) -> LiteLLM_TeamTableCachedObj | None:
     asked_at: Final = time.monotonic_ns()
-    stored: Final = await bounded_db_lookup(
-        _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
-    )
+    async with db_span("_get_team_db_check", "LiteLLM_TeamTable"):
+        stored: Final = await bounded_db_lookup(
+            _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
+        )
     if stored is not None:
         _remember_the_writer_has_team(team_id)
     elif use_writer:
@@ -4574,11 +4576,14 @@ async def load_key_object(
     ``DBLookupDeadlineExceeded`` instead of parking it. ``check_db_only`` reads the writer and leaves the cache
     as it is.
     """
-    found: Final = await bounded_db_lookup(
-        _fetch_key(hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()),
-        name="key",
-        deadline_seconds=deadline_seconds,
-    )
+    async with db_span("get_key_object", "LiteLLM_VerificationToken"):
+        found: Final = await bounded_db_lookup(
+            _fetch_key(
+                hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()
+            ),
+            name="key",
+            deadline_seconds=deadline_seconds,
+        )
     if found is None:
         return None
     key: Final = UserAPIKeyAuth.model_validate(
@@ -4682,10 +4687,11 @@ async def get_jwt_key_mapping_object(
 
     Returns the hashed token (str) if a matching active mapping is found, else None.
     """
-    return await bounded_db_lookup(
-        JWTKeyMappingRepository(prisma_client).mapped_token(jwt_claim_name, jwt_claim_value, jwt_issuer),
-        name="jwt_key_mapping",
-    )
+    async with db_span("get_jwt_key_mapping_object", "LiteLLM_JWTKeyMapping"):
+        return await bounded_db_lookup(
+            JWTKeyMappingRepository(prisma_client).mapped_token(jwt_claim_name, jwt_claim_value, jwt_issuer),
+            name="jwt_key_mapping",
+        )
 
 
 @log_db_metrics
