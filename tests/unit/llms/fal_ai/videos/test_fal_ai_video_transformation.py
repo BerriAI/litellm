@@ -492,7 +492,7 @@ class TestFalAIVideoTransformation:
             "aspect_ratio": "16:9",
         }
         mapped: Final = self.config.map_openai_params(
-            {"seconds": 5.5, "input_reference": url, "size": "1280x768"},
+            {"seconds": 5, "input_reference": url, "size": "1280x768"},
             H3_MAX_TURBO_IMAGE_MODEL,
             False,
         )
