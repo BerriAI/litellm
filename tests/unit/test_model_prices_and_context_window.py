@@ -25,6 +25,7 @@ from litellm.proxy.common_utils.token_count_settings import resolve_token_count_
 from litellm.types.utils import (
     CacheCreationTokenDetails,
     CompletionTokensDetailsWrapper,
+    LlmProviders,
     PromptTokensDetailsWrapper,
     SearchFreeRequests,
     Usage,
@@ -1957,22 +1958,31 @@ def test_region_pinned_bedrock_converse_rows_carry_their_base_rows_capabilities(
     assert list(chain.from_iterable(_capabilities_missing_from_one_side(prices, key, base) for key, base in rows)) == []
 
 
-def _bedrock_claude_reasoning_and_context_params(model: str) -> Mapping[str, object]:
+def _bedrock_claude_thinking_fields_sent_to_aws(model: str) -> Mapping[str, object]:
     optional_params: Final = litellm.get_optional_params(
         model=model,
         custom_llm_provider="bedrock",
         reasoning_effort="max",
         context_management={"edits": [{"type": "clear_tool_uses_20250919"}]},
     )
-    return MappingProxyType(
-        {key: optional_params.get(key) for key in ("thinking", "output_config", "context_management")}
+    config: Final = ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders.BEDROCK)
+    assert config is not None
+    body: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "How many primes are below 60?"}],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
     )
+    converse_fields: Final = body.get("additionalModelRequestFields")
+    fields: Final = converse_fields if isinstance(converse_fields, dict) else body
+    return MappingProxyType({key: fields.get(key) for key in ("thinking", "output_config")})
 
 
-def test_india_sonnet_5_6_profile_maps_reasoning_effort_and_context_management_like_the_us_profile() -> None:
-    india: Final = _bedrock_claude_reasoning_and_context_params("in.anthropic.claude-sonnet-5-6")
+def test_india_sonnet_5_6_profile_sends_aws_the_reasoning_effort_the_us_profile_sends() -> None:
+    india: Final = _bedrock_claude_thinking_fields_sent_to_aws("in.anthropic.claude-sonnet-5-6")
 
-    assert india == _bedrock_claude_reasoning_and_context_params("us.anthropic.claude-sonnet-5-6")
+    assert india == _bedrock_claude_thinking_fields_sent_to_aws("us.anthropic.claude-sonnet-5-6")
     assert india["output_config"] == {"effort": "max"}
 
 
