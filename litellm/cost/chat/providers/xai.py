@@ -38,7 +38,7 @@ def apply_server_side_tool_usage_details_to_usage(usage: Usage, details: Mapping
     usage.prompt_tokens_details = prompt_tokens_details  # rebind-ok: write details onto caller usage
 
 
-def _cost_reported_by_xai(usage: "Usage") -> float | None:
+def reported_cost(usage: "Usage") -> float | None:
     reported_cost: Final[object] = getattr(usage, "cost", None)
     if not isinstance(reported_cost, (int, float)) or isinstance(reported_cost, bool):
         return None
@@ -75,9 +75,9 @@ def cost_per_token(model: str, usage: Usage, row: "ModelInfo | None" = None) -> 
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
     """
-    reported_cost: Final = _cost_reported_by_xai(usage)
-    if reported_cost is not None:
-        return _split_reported_cost(model, usage, reported_cost)
+    reported: Final = reported_cost(usage)
+    if reported is not None:
+        return _split_reported_cost(model, usage, reported)
     return _token_math_cost_per_token(model, usage, row)
 
 
@@ -147,7 +147,7 @@ def cost_per_web_search_request(usage: "Usage", model_info: "ModelInfo") -> floa
     Per-call rate comes from model_info.search_context_cost_per_query when set,
     otherwise the default xAI tools rate ($5 / 1k calls).
     """
-    if _cost_reported_by_xai(usage) is not None:
+    if reported_cost(usage) is not None:
         return 0.0
 
     details: Final = getattr(usage, "server_side_tool_usage_details", None)

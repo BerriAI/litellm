@@ -4,6 +4,7 @@ Cost calculator for MCP tools.
 
 from typing import TYPE_CHECKING, Any, Final, cast
 
+from litellm.cost.shared.rust_routes import rust_mcp_cost
 from litellm.types.mcp import MCPServerCostInfo
 from litellm.types.utils import StandardLoggingMCPToolCall
 
@@ -18,6 +19,11 @@ else:
 def mcp_tool_cost_per_query(cost_info: MCPServerCostInfo | None, tool_name: str) -> float:
     resolved_cost_info: Final = cost_info or MCPServerCostInfo()
     tool_name_to_cost_per_query: Final = resolved_cost_info.get("tool_name_to_cost_per_query") or {}
+    rust_priced: Final = rust_mcp_cost(
+        tool_name, tool_name_to_cost_per_query, resolved_cost_info.get("default_cost_per_query")
+    )
+    if rust_priced is not None:
+        return rust_priced
     if tool_name in tool_name_to_cost_per_query:
         return tool_name_to_cost_per_query[tool_name]
     return resolved_cost_info.get("default_cost_per_query") or 0.0

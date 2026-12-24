@@ -73,6 +73,14 @@ const GENERIC_PROVIDERS: [&str; 5] = [
 
 const OVER_128K: Band = Band::OverPromptTokens(NonZeroU64::new(128_000).unwrap());
 
+/// Whether the provider that prices the call bills the cost it reported: Perplexity bills it whole as completion
+/// cost and xAI splits it by the token math
+pub(super) fn bills_reported_cost(header: &crate::query::Header) -> bool {
+    header.candidates.first().is_some_and(|candidate| {
+        matches!(&candidate.provider, Provider::Other(name) if matches!(name.as_str(), "perplexity" | "xai"))
+    })
+}
+
 impl Rule {
     /// `Err` names the kind the caller has to price the old way
     pub(super) fn new(
@@ -123,9 +131,7 @@ impl Rule {
                 Ok(Self::Generic)
             }
             Provider::Other(name) if name == "lemonade" => Ok(Self::Lemonade),
-            Provider::Other(name) if name == "perplexity" && query.header.reported.is_none() => {
-                Ok(Self::Perplexity)
-            }
+            Provider::Other(name) if name == "perplexity" => Ok(Self::Perplexity),
             Provider::Other(name)
                 if name == "azure"
                     && !web_search
@@ -146,11 +152,7 @@ impl Rule {
             {
                 Ok(Self::Dashscope)
             }
-            Provider::Other(name)
-                if name == "xai" && !web_search && query.header.reported.is_none() =>
-            {
-                Ok(Self::Xai)
-            }
+            Provider::Other(name) if name == "xai" && !web_search => Ok(Self::Xai),
             Provider::Other(_) => Err(Kind::Tokens),
         }
     }
@@ -199,7 +201,16 @@ impl Rule {
             }
             Self::Xai => TokenUsage {
                 output: Modalities {
-                    text: usage.completion_total(),
+                    // a usage whose total is not prompt plus completion reports reasoning beside the completion
+                    text: usage.completion_total()
+                        + match usage.total_tokens {
+                            Some(total)
+                                if total != usage.prompt_tokens + usage.completion_total() =>
+                            {
+                                usage.reasoning
+                            }
+                            Some(_) | None => 0,
+                        },
                     ..Modalities::default()
                 },
                 reasoning: 0,
@@ -255,8 +266,12 @@ impl Rule {
             | Self::Generic
             | Self::Dashscope
             | Self::Lemonade
-            | Self::Perplexity
             | Self::Xai => Some(base),
+            // `chat/providers/perplexity.py` quotes with no tier
+            Self::Perplexity => Some(CallContext {
+                tier: Default::default(),
+                ..base
+            }),
             Self::GenericWithResidency => Some(CallContext {
                 residency: basis.residency(),
                 fedramp_endpoint: basis.fedramp(),

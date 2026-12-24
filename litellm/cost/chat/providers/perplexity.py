@@ -12,6 +12,18 @@ from litellm.types.utils import ModelInfo, Usage
 from litellm.utils import get_model_info
 
 
+def reported_cost(usage: Usage) -> float | None:
+    """The cost Perplexity states in ``usage.cost``, request fees included. ``ResponseAPIUsage.parse_cost`` may have
+    flattened the dict to a float already, so both shapes are read."""
+    cost_info: Final = getattr(usage, "cost", None)
+    total_cost: float | None = None
+    if isinstance(cost_info, dict):
+        total_cost = cost_info.get("total_cost")
+    elif isinstance(cost_info, (int, float)) and not isinstance(cost_info, bool):
+        total_cost = float(cost_info)
+    return None if total_cost is None else finite_reported_cost(float(total_cost))
+
+
 def cost_per_token(
     model: str, usage: Usage, current_time: datetime | None = None, row: ModelInfo | None = None
 ) -> tuple[float, float]:
@@ -28,19 +40,9 @@ def cost_per_token(
     Returns:
         Tuple[float, float] - prompt_cost_in_usd, completion_cost_in_usd
     """
-    ## USE PRE-CALCULATED COST FROM PERPLEXITY IF AVAILABLE
-    ## Perplexity returns accurate cost in usage.cost.total_cost including request fees.
-    ## By the time it reaches here, ResponseAPIUsage.parse_cost has already flattened
-    ## that dict down to a float, so both shapes must be accepted.
-    cost_info: Final = getattr(usage, "cost", None)
-    total_cost: float | None = None
-    if isinstance(cost_info, dict):
-        total_cost = cost_info.get("total_cost")
-    elif isinstance(cost_info, (int, float)) and not isinstance(cost_info, bool):
-        total_cost = float(cost_info)
-    reported_cost: Final = None if total_cost is None else finite_reported_cost(float(total_cost))
-    if reported_cost is not None:
-        return (0.0, reported_cost)
+    reported: Final = reported_cost(usage)
+    if reported is not None:
+        return (0.0, reported)
 
     ## FALLBACK: Calculate cost manually if Perplexity doesn't provide it
     ## GET MODEL INFO

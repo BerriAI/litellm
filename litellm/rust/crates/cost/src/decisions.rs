@@ -4,7 +4,7 @@
 //! token call it otherwise is
 //!
 //! Python reads the provider off the row. This reads it off the candidate, which names the same provider for a
-//! catalog row. A row the caller resolved and a reported cost answer `NotPorted`
+//! catalog row. A row the caller resolved answers `NotPorted`
 
 use crate::calculate;
 use crate::call::CallContext;
@@ -21,7 +21,8 @@ const REQUEST_PRICED_PROVIDERS: [&str; 1] = ["parallel_ai"];
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {
     let header = &query.header;
-    if header.reported.is_some() || header.source != PriceSource::Catalog {
+    // a decisions price ignores the cost a provider reported, and a row with none is priced as the token call
+    if header.source != PriceSource::Catalog {
         return Unpriced::NotPorted(Kind::Decisions).into();
     }
     let found = header.candidates.iter().find_map(|candidate| {

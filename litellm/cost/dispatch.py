@@ -576,7 +576,8 @@ def _rust_call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
 
 
 def _rust_transcription_cost(call: _PricedCall) -> tuple[float, float] | None:
-    if transcription_addon_pricing_models_of(call.response):
+    if transcription_addon_pricing_models_of(call.response) or call.custom_llm_provider == "bedrock":
+        # a Bedrock row is named for its region, which the typed query does not carry yet
         return None
     pricing_provider: Final = transcription_pricing_provider(call.model_without_prefix, call.custom_llm_provider)
     return rust_transcription_cost(
@@ -595,6 +596,9 @@ def _rust_transcription_cost(call: _PricedCall) -> tuple[float, float] | None:
 def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
     """Price a call whose call type has its own calculator. None sends the call on to provider token pricing."""
     if is_decisions_call_type(call.call_type):
+        rust_decision_cost: Final = _rust_decisions_cost(call)
+        if rust_decision_cost is not None:
+            return rust_decision_cost
         decision_cost: Final = decisions_cost(
             call.model,
             call.custom_llm_provider,
@@ -676,29 +680,25 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
             return None
 
 
-_RUST_TOKEN_RULE_PROVIDERS: Final = frozenset(
+_PYTHON_TOKEN_RULE_PROVIDERS: Final = frozenset(
     {
-        "openai",
-        "azure",
-        "databricks",
-        "fireworks_ai",
-        "gemini",
-        "deepseek",
-        "tencent",
-        "lemonade",
-        "dashscope",
-        "qwencloud",
-        "qwen_ai_platform",
-        "groq",
-        "together_ai",
-        "amazon_nova",
+        *FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
+        "bedrock",
+        "bedrock_converse",
+        "bedrock_mantle",
+        "azure_ai",
     }
 )
+"""Providers whose Python token rule still reads facts the typed query does not carry."""
 
 
 def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
     """The token rule Rust ports for the call's provider. None leaves the call to the provider's Python rule."""
-    if call.custom_llm_provider not in _RUST_TOKEN_RULE_PROVIDERS or call.completion_window is not None:
+    if (
+        call.custom_llm_provider in _PYTHON_TOKEN_RULE_PROVIDERS
+        or call.completion_window is not None
+        or _reads_a_price_rust_has_no_meter_for(call)
+    ):
         return None
     return rust_token_kind_cost(
         "tokens",
@@ -708,7 +708,49 @@ def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
         call.service_tier,
         call.data_residency,
         call.vertex_location,
+        _reported_cost(call),
     )
+
+
+def _rust_decisions_cost(call: _PricedCall) -> tuple[float, float] | None:
+    """A decisions call on the row's decisions prices, or as the token call it otherwise is."""
+    if (
+        call.custom_llm_provider in _PYTHON_TOKEN_RULE_PROVIDERS
+        or call.completion_window is not None
+        or _reads_a_price_rust_has_no_meter_for(call)
+    ):
+        return None
+    return rust_token_kind_cost(
+        "decisions",
+        call.model,
+        call.custom_llm_provider,
+        call.usage,
+        call.service_tier,
+        call.data_residency,
+        call.vertex_location,
+        _reported_cost(call),
+    )
+
+
+def _reads_a_price_rust_has_no_meter_for(call: _PricedCall) -> bool:
+    """A Perplexity row that sets the legacy ``search_queries_cost_per_query``, which the Rust catalog does not lower."""
+    if call.custom_llm_provider != "perplexity":
+        return False
+    return any(
+        (litellm.model_cost.get(name) or {}).get("search_queries_cost_per_query") is not None  # pyright: ignore[reportUnknownMemberType]  # model cost map is dynamically loaded
+        for name in (call.model, f"perplexity/{call.model}")
+    )
+
+
+def _reported_cost(call: _PricedCall) -> float | None:
+    """The cost the provider stated on the usage, for the two providers whose rule bills it."""
+    match call.custom_llm_provider:
+        case "perplexity":
+            return perplexity_pricing.reported_cost(call.usage)
+        case "xai":
+            return xai_pricing.reported_cost(call.usage)
+        case _:
+            return None
 
 
 def _provider_cost(call: _PricedCall) -> tuple[float, float]:

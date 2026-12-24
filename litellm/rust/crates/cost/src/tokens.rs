@@ -22,7 +22,7 @@ use rule::{Lookup, Rule};
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {
     let header = &query.header;
-    if header.reported.is_some() {
+    if header.reported.is_some() && !rule::bills_reported_cost(header) {
         return Unpriced::NotPorted(Kind::Tokens).into();
     }
     let no_row = || {
@@ -128,9 +128,15 @@ fn attempt<S: RowSource>(
         Some(Ok(fee)) => fee,
         None => Usd::ZERO,
     };
-    let (completion, tools) = match rule {
-        Rule::Perplexity => (completion + tools, Usd::ZERO),
-        _ => (completion, tools),
+    let (prompt, completion, tools) = match (rule, &query.header.reported) {
+        (Rule::Perplexity, None) => (prompt, completion + tools, Usd::ZERO),
+        (_, None) => (prompt, completion, tools),
+        (Rule::Perplexity, Some(reported)) => (Usd::ZERO, Usd::new(reported.usd)?, Usd::ZERO),
+        (Rule::Xai, Some(reported)) => {
+            let (prompt, completion) = split_reported(reported.usd, prompt, completion)?;
+            (prompt, completion, Usd::ZERO)
+        }
+        (_, Some(_)) => return Some(Unpriced::NotPorted(Kind::Tokens).into()),
     };
     let breakdown_row = match lookup {
         Lookup::Given {
@@ -175,6 +181,17 @@ fn attempt<S: RowSource>(
         total: 0.0,
     };
     Some(apply_adjustments(source, query, candidate, receipt).into())
+}
+
+/// xAI reports one total, attributed to input and output in the ratio the token math gives
+/// (`chat/providers/xai.py` `_split_reported_cost`)
+fn split_reported(reported: f64, prompt: Usd, completion: Usd) -> Option<(Usd, Usd)> {
+    let priced = prompt.get() + completion.get();
+    if priced <= 0.0 {
+        return Some((Usd::ZERO, Usd::new(reported)?));
+    }
+    let input = reported * prompt.get() / priced;
+    Some((Usd::new(input)?, Usd::new(reported - input)?))
 }
 
 fn quote_of<'a>(row: &'a impl LoweredRow, call: &CallContext, prompt_tokens: u64) -> Quote<'a> {

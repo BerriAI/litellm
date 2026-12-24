@@ -263,6 +263,8 @@ pub struct TokenUsage {
     /// Completion tokens, reasoning excluded
     pub output: Modalities,
     pub reasoning: u64,
+    /// `usage.total_tokens`, which tells xAI whether the completion count already holds the reasoning tokens
+    pub total_tokens: Option<u64>,
     /// Perplexity citation tokens
     pub citation: u64,
     pub input_characters: u64,

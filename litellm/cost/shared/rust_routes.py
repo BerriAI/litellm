@@ -134,6 +134,25 @@ def rust_search_cost(
     )
 
 
+def _count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _provider_usage_facts(custom_llm_provider: str, usage: Usage) -> Mapping[str, object]:
+    """The usage fields only one provider's rule reads: xAI's total, Perplexity's citation tokens and searches."""
+    match custom_llm_provider:
+        case "xai":
+            return {"total_tokens": _count(usage.total_tokens)}
+        case "perplexity":
+            searches: Final = _count(getattr(usage.prompt_tokens_details, "web_search_requests", None))
+            return {
+                "citation": _count(getattr(usage, "citation_tokens", None)),
+                "web_search": {"requests": searches} if searches > 0 else None,
+            }
+        case _:
+            return {}
+
+
 def rust_token_kind_cost(
     kind: str,
     model: str,
@@ -142,13 +161,16 @@ def rust_token_kind_cost(
     service_tier: str | None = None,
     data_residency: str | None = None,
     vertex_location: str | None = None,
+    reported_cost: float | None = None,
 ) -> tuple[float, float] | None:
-    """A kind Rust prices from token usage: ``tokens``, ``decisions`` or ``batch_line``."""
+    """A kind Rust prices from token usage: ``tokens``, ``decisions`` or ``batch_line``. ``reported_cost`` is the
+    cost the provider stated on the usage, for the providers that bill it."""
+    header: Final = _header(model, custom_llm_provider, service_tier, data_residency, vertex_location)
     return _split(
         price_query(
             kind,
-            _header(model, custom_llm_provider, service_tier, data_residency, vertex_location),
-            {"usage": billed_usage(usage)},
+            header if reported_cost is None else {**header, "reported": {"source": "usage.cost", "usd": reported_cost}},
+            {"usage": {**billed_usage(usage), **_provider_usage_facts(custom_llm_provider, usage)}},
         )
     )
 
@@ -171,6 +193,51 @@ def rust_video_cost(
             "resolution": resolution,
             "video_count": video_count,
             "billable_input_images": billable_input_images,
+        },
+    )
+    return None if receipt is None else receipt.total
+
+
+def _rowless_header(reported_cost: float | None = None) -> Mapping[str, object]:
+    """The header of a kind priced from what the platform owner configured, with no cost map row."""
+    return {
+        "candidates": [],
+        "source": {"from": "catalog"},
+        "basis": {"at": billed_at(None)},
+        "adjustments": {"policy": "none"},
+        "reported": None if reported_cost is None else {"source": "response_cost", "usd": reported_cost},
+    }
+
+
+def rust_mcp_cost(
+    tool_name: str, tool_cost_per_query: Mapping[str, float], default_cost_per_query: float | None
+) -> float | None:
+    receipt: Final = price_query(
+        "mcp",
+        _rowless_header(),
+        {
+            "tool_name": tool_name,
+            "tool_cost_per_query": tool_cost_per_query,
+            "default_cost_per_query": default_cost_per_query,
+        },
+    )
+    return None if receipt is None else receipt.total
+
+
+def rust_a2a_cost(
+    cost_per_query: float | None,
+    input_cost_per_token: float | None,
+    output_cost_per_token: float | None,
+    tokens: tuple[int, int] | None,
+) -> float | None:
+    receipt: Final = price_query(
+        "a2a",
+        _rowless_header(),
+        {
+            "cost_per_query": cost_per_query,
+            "input_cost_per_token": input_cost_per_token,
+            "output_cost_per_token": output_cost_per_token,
+            "tokens": None if tokens is None else {"prompt": tokens[0], "completion": tokens[1]},
         },
     )
     return None if receipt is None else receipt.total
