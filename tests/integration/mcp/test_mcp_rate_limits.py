@@ -355,9 +355,44 @@ class SamplingAfterReturning:
         return "sampling started"
 
 
-def _detached_sampler() -> MCPServer:
+LATE_PROMPT: Final = "hold a late sampling"
+LATE_SAMPLINGS: Final = 3
+
+
+@dataclass(frozen=True, slots=True)
+class SamplingLateAfterReturning:
+    """Tool that returns with one sampling running, then asks for more once `go` is set."""
+
+    go: threading.Event
+    outcomes: queue.Queue[str]
+    started: queue.Queue["asyncio.Task[object]"]
+
+    async def __call__(self, ctx: Context) -> str:
+        self.started.put(asyncio.create_task(self._sample(ctx, DETACHED_PROMPT)))
+        self.started.put(asyncio.create_task(self._sample_late(ctx)))
+        return "sampling started"
+
+    async def _sample_late(self, ctx: Context) -> None:
+        await asyncio.to_thread(self.go.wait)
+        for outcome in await asyncio.gather(*(self._sample(ctx, LATE_PROMPT) for _ in range(LATE_SAMPLINGS))):
+            self.outcomes.put(outcome)
+
+    @staticmethod
+    async def _sample(ctx: Context, prompt: str) -> str:
+        try:
+            sampled: Final = await ctx.session.create_message(
+                messages=[SamplingMessage(role="user", content=TextContent(type="text", text=prompt))],
+                max_tokens=16,
+            )
+        except MCPError as error:
+            return f"refused:{error}"
+        return "sampled:" + (sampled.content.text if isinstance(sampled.content, TextContent) else "")
+
+
+def _detached_sampler(late: SamplingLateAfterReturning) -> MCPServer:
     service: Final = MCPServer("detached-sampler")
     service.add_tool(SamplingAfterReturning(queue.Queue()).__call__, name="sample_after_returning")
+    service.add_tool(late.__call__, name="sample_late_after_returning")
     return service
 
 
@@ -411,6 +446,7 @@ class SamplingRig:
     lister_id: str
     listing_outcomes: queue.Queue[str]
     detacher_id: str
+    late: SamplingLateAfterReturning
 
     def key(self, scenario: Scenario, **limits: int) -> str:
         return scenario.key(object_permission={"mcp_servers": [self.server_id]}, **limits)
@@ -468,13 +504,14 @@ def _sampling_rig(
     assert os.environ.get("DATABASE_URL"), "This integration case requires disposable-database access"
     provider: Final = SamplingProvider(threading.Event(), threading.Event(), threading.Event(), queue.Queue())
     listing_outcomes: Final[queue.Queue[str]] = queue.Queue()
+    late: Final = SamplingLateAfterReturning(threading.Event(), queue.Queue(), queue.Queue())
     with (
         pytest.MonkeyPatch.context() as patch,
         owned_redis(directory) as redis,
         scratch_database() as database_url,
         mcp_peer("sse", rich=True) as peer,
         mcp_peer("sse", hosting=_listing_sampler(listing_outcomes)) as listing_peer,
-        mcp_peer("sse", hosting=_detached_sampler()) as detached_peer,
+        mcp_peer("sse", hosting=_detached_sampler(late)) as detached_peer,
         wire_server(provider) as upstream,
         httpx.Client() as client,
     ):
@@ -531,6 +568,7 @@ def _sampling_rig(
                 servers["lister"],
                 listing_outcomes,
                 servers["detacher"],
+                late,
             )
 
 
@@ -641,6 +679,56 @@ def test_sampling_that_outlives_its_tool_calls_stays_within_the_keys_parallel_ca
     assert samplings_in_flight == 1
     assert overlapping.status_code == 429, overlapping.text
     assert "max_parallel_requests" in overlapping.text
+    eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
+
+
+def test_samplings_started_after_their_tool_call_returned_stay_within_the_keys_parallel_cap(
+    sampling_rig: SamplingRig, scenario: Scenario
+) -> None:
+    key: Final = scenario.key(object_permission={"mcp_servers": [sampling_rig.detacher_id]}, max_parallel_requests=1)
+    provider: Final = sampling_rig.provider
+    late: Final = sampling_rig.late
+    provider.release.clear()
+
+    def late_samplings_held() -> int:
+        return sum(LATE_PROMPT.encode() in body for body in tuple(provider.holding.queue))
+
+    async def late_samplings_on_one_session() -> tuple[int, tuple[str, ...]]:
+        async with (
+            httpx.AsyncClient(headers={"x-litellm-api-key": key}, timeout=30, trust_env=False) as client,
+            streamable_http_client(
+                f"{str(sampling_rig.gateway.client.base_url).rstrip('/')}/mcp/", http_client=client
+            ) as streams,
+            ClientSession(streams[0], streams[1]) as session,
+        ):
+            await session.initialize()
+            tool: Final = next(
+                listed.name
+                for listed in (await session.list_tools()).tools
+                if listed.name.endswith("sample_late_after_returning")
+            )
+            held_before: Final = _samplings_held(provider)
+            first: Final = await session.call_tool(tool, {})
+            assert not first.is_error, first
+            await asyncio.to_thread(
+                eventually, lambda: _samplings_held(provider), lambda held: held > held_before, seconds=30
+            )
+            late.go.set()
+            await asyncio.to_thread(
+                eventually,
+                lambda: late.outcomes.qsize() + late_samplings_held(),
+                lambda settled: settled >= LATE_SAMPLINGS,
+                seconds=30,
+            )
+            return late_samplings_held(), tuple(late.outcomes.get_nowait() for _ in range(late.outcomes.qsize()))
+
+    try:
+        late_in_flight, late_outcomes = asyncio.run(late_samplings_on_one_session())
+    finally:
+        provider.release.set()
+    assert late_in_flight == 0, late_outcomes
+    assert len(late_outcomes) == LATE_SAMPLINGS, late_outcomes
+    assert all(outcome.startswith("refused:") for outcome in late_outcomes), late_outcomes
     eventually(lambda: sampling_rig.chat(key).status_code, lambda status: status == 200, seconds=20)
 
 

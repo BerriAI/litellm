@@ -126,14 +126,14 @@ impl LimiterState {
         self.lending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts one more call running on this request's slot, when it holds one.
+    /// Counts one more call running on this request's slot, while the request itself still holds it.
     pub fn lend_slot(&self) -> bool {
         let mut lending = self.lending();
-        let held = self.stash().parallel_slot.is_some();
-        if held {
+        let lendable = !lending.release_deferred && self.stash().parallel_slot.is_some();
+        if lendable {
             lending.borrowers += 1;
         }
-        held
+        lendable
     }
 
     /// Whether the slot stays held because a borrower is still running on it.
@@ -214,6 +214,20 @@ mod tests {
         assert_eq!(
             (lent, due_on_return, state.defers_release_to_borrowers()),
             (true, false, false)
+        );
+    }
+
+    #[test]
+    fn a_slot_its_owner_let_go_of_takes_no_new_borrowers() {
+        let state = state_holding_a_slot();
+        let lent_while_owned = state.lend_slot();
+        let deferred = state.defers_release_to_borrowers();
+        let lent_after_owner_let_go = state.lend_slot();
+        let due_on_return = state.last_borrower_returns_released_slot();
+
+        assert_eq!(
+            (lent_while_owned, deferred, lent_after_owner_let_go, due_on_return),
+            (true, true, false, true)
         );
     }
 
