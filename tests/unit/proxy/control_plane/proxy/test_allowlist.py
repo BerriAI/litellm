@@ -362,3 +362,9 @@ def test_single_trailing_slash_is_removed_without_allowing_empty_segments() -> N
     assert isinstance(decide("GET", "//x"), Denied)
     assert isinstance(decide("GET", "/a//b"), Denied)
     assert isinstance(decide("GET", "/key/list//"), Denied)
+
+
+@pytest.mark.parametrize("path", ["/v1/change_requests", "/v1/change_requests/agents", "/v1/change_requests/change-id"])
+def test_head_is_denied_on_a_switched_route_since_a_pass_through_would_answer_it(path: str) -> None:
+    assert decide("HEAD", path) == Denied(path, NOT_SERVED)
+    assert decide("HEAD", "/key/list") == Allowed("/key/list")

@@ -176,7 +176,11 @@ def decide(method: str, raw_path: str, routes: tuple[_CompiledRoute, ...] = _DAT
     denied: Final = next((route.category for route in serving if route.category is not RouteCategory.MANAGEMENT), None)
     if denied is not None:
         return Denied(path, DENIAL_REASONS[denied])
-    return Allowed(path, frozenset(route.switch for route in serving if route.switch is not None))
+    switches: Final = frozenset(route.switch for route in serving if route.switch is not None)
+    # A dataplane does not answer HEAD on a switched route itself, so a pass-through on that path would.
+    if switches and not all(method in route.methods for route in serving):
+        return Denied(path, NOT_SERVED)
+    return Allowed(path, switches)
 
 
 def mounted_dataplane_routes() -> tuple["BaseRoute", ...]:
