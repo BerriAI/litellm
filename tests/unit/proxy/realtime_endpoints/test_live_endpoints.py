@@ -258,8 +258,12 @@ def test_create_answers_a_form_labelled_body_auth_already_read_with_a_415_naming
     assert started_sidebands == []
 
 
-@pytest.mark.parametrize("transport", [None, "sip", 7], ids=["missing", "string", "number"])
-def test_create_refuses_a_transport_that_is_not_an_object_without_calling_the_provider(
+@pytest.mark.parametrize(
+    "transport",
+    [None, "sip", 7, {"type": "websocket"}, {"sdp": "v=0 offer"}],
+    ids=["missing", "string", "number", "unknown-type", "untyped"],
+)
+def test_create_refuses_a_transport_other_than_webrtc_or_sip_without_calling_the_provider(
     live_client: TestClient, started_sidebands: list[_LiveSession], transport: object
 ) -> None:
     body: Final = {"session": {"model": "live-group"}, **({} if transport is None else {"transport": transport})}
@@ -268,7 +272,7 @@ def test_create_refuses_a_transport_that_is_not_an_object_without_calling_the_pr
         response: Final = live_client.post("/v1/live/sessions", json=body)
 
     assert response.status_code == 400, response.text
-    assert "transport must be an object" in response.text
+    assert "transport.type must be webrtc or sip" in response.text
     assert not create.called
     assert started_sidebands == []
 

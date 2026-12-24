@@ -18,7 +18,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
 )
 from litellm.llms.openai.live.handler import LiveAttach
-from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_live_websocket
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.realtime_endpoints.live_delegation import (
@@ -61,10 +61,13 @@ router: Final = APIRouter()
 attach_router: Final = APIRouter()
 
 _RAW_SESSION_ID: Final = re.compile(r"live_[A-Za-z0-9_-]+")
-_INBOUND_CONTROL_GRANTS: Final = frozenset({"/live/sessions/*", "/v1/live/sessions/*"})
 _UNKNOWN_SESSION_DETAIL: Final = "Session not found"
 _UNKNOWN_SESSION_REASON: Final = "Unknown session"
 _RAW_ID_NEEDS_MODEL: Final = "A raw session id needs the model query parameter"
+_INBOUND_CONTROL_GRANTS: Final = frozenset({"/live/sessions/*", "/v1/live/sessions/*"})
+_INBOUND_GRANT_NEEDED: Final = (
+    "Only a proxy admin or a key whose allowed_routes include /v1/live/sessions/* can accept or reject an inbound call"
+)
 _INBOUND_NEEDS_ONE_DEPLOYMENT: Final = "An inbound call needs a model group with exactly one OpenAI or Azure deployment"
 _INBOUND_MODEL_QUERY: Final = "The model group whose one deployment received the inbound call"
 LIVE_SESSION_ID_HEADER: Final = "x-litellm-live-session-id"
@@ -111,11 +114,20 @@ def _names_inbound_grant(allowed_routes: object) -> bool:
     )
 
 
-def _holds_inbound_grant(caller: UserAPIKeyAuth) -> bool:
-    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
-        return True
-    return _names_inbound_grant(
+def _require_inbound_grant(session_id: str, caller: UserAPIKeyAuth) -> None:
+    """Only a raw `live_...` id, from a proxy admin or a key granted inbound control by name. A broad route wildcard
+    such as `/v1/*` grants no inbound control, so a key gets the grant only when an admin names it."""
+    if _RAW_SESSION_ID.fullmatch(session_id) is None:
+        raise _unknown_session()
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN or _names_inbound_grant(
         caller.allowed_routes  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # bare list field
+    ):
+        return
+    raise ProxyException(
+        message=_INBOUND_GRANT_NEEDED,
+        type=ProxyErrorTypes.auth_error,
+        param=None,
+        code=http_status.HTTP_401_UNAUTHORIZED,
     )
 
 
@@ -145,14 +157,17 @@ async def _owned_target(
         return None
     if needs_model_access:
         await _authorize_session_model(owned.session.model, caller)
-    deployment: Final = await _resolved_deployment(_pinned_router_deployment(owned.session, caller))
+    deployment: Final = await _resolved_deployment(
+        _pinned_router_deployment(owned.session, caller) or _sole_deployment(owned.session.model, caller)
+    )
     if deployment is None:
         raise _unknown_session()
     return _ControlTarget(session=owned.session, deployment=deployment, stored=owned.retained_until is not None)
 
 
-def _inbound_deployment(model: str, caller: UserAPIKeyAuth) -> Mapping[str, object] | None:
-    """The one deployment an inbound call's raw id can belong to, since only its provider project knows the id."""
+def _sole_deployment(model: str, caller: UserAPIKeyAuth) -> Mapping[str, object] | None:
+    """The model group's only deployment. An inbound call's raw id needs one, since only its provider project knows
+    the id, and a token whose own deployment was edited away falls back to it."""
     from litellm.proxy.proxy_server import llm_router
 
     deployments: Final = (
@@ -162,15 +177,14 @@ def _inbound_deployment(model: str, caller: UserAPIKeyAuth) -> Mapping[str, obje
 
 
 async def _resolved_inbound_deployment(model: str, caller: UserAPIKeyAuth) -> _ResolvedDeployment:
-    resolved: Final = await _resolved_deployment(_inbound_deployment(model, caller))
+    resolved: Final = await _resolved_deployment(_sole_deployment(model, caller))
     if resolved is None:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=_INBOUND_NEEDS_ONE_DEPLOYMENT)
     return resolved
 
 
 async def _inbound_target(session_id: str, model: str | None, caller: UserAPIKeyAuth) -> _ControlTarget:
-    if _RAW_SESSION_ID.fullmatch(session_id) is None or not _holds_inbound_grant(caller):
-        raise _unknown_session()
+    _require_inbound_grant(session_id, caller)
     if not model:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=_RAW_ID_NEEDS_MODEL)
     await _authorize_session_model(model, caller)
@@ -317,9 +331,12 @@ async def stored_session_relay(
     session: Final = as_str_mapping(session_start.get("session"))
     if session is None or session.get("store") is not True:
         return None
-    routing: Final = await _routing_data(
-        Request(scope={**websocket.scope, "type": "http", "method": "GET"}), caller, model
-    )
+    try:
+        routing: Final = await _routing_data(
+            Request(scope={**websocket.scope, "type": "http", "method": "GET"}), caller, model
+        )
+    except Exception:  # noqa: BLE001  # the session route that follows refuses the same request and releases its holds
+        return None
     deployment_id: Final = await _serving_deployment_id(llm_router, model, routing)
     if deployment_id is None:
         return None
@@ -378,8 +395,7 @@ async def accept_live_session(
 ) -> Response:
     """Accept an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.
     The `x-litellm-live-session-id` response header carries the session token the call's other controls take."""
-    if _RAW_SESSION_ID.fullmatch(session_id) is None or not _holds_inbound_grant(user_api_key_dict):
-        raise _unknown_session()
+    _require_inbound_grant(session_id, user_api_key_dict)
     requested: Final = await _requested_session(request)
     if requested is None:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="session.model is required")
@@ -425,7 +441,8 @@ async def reject_live_session(
     model: Annotated[str | None, Query(description=_INBOUND_MODEL_QUERY)] = None,
 ) -> Response:
     """Reject an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control."""
-    return await _forward_call_control(request, await _inbound_target(session_id, model, user_api_key_dict), "reject")
+    target: Final = await _inbound_target(session_id, model, user_api_key_dict)
+    return await _forward_call_control(request, target, "reject")
 
 
 @router.post(
@@ -550,7 +567,14 @@ async def fork_live_session_socket(
 
     owned: Final = _usable_session(session_id, user_api_key_dict, retained=True)
     usable: Final = (
-        None if owned is None or _pinned_router_deployment(owned.session, user_api_key_dict) is None else owned
+        None
+        if owned is None
+        or (
+            _pinned_router_deployment(owned.session, user_api_key_dict)
+            or _sole_deployment(owned.session.model, user_api_key_dict)
+        )
+        is None
+        else owned
     )
     source: Final = usable.session if usable is not None else _UNKNOWN_SESSION_REASON
     if not await _accept_or_refuse(websocket, user_api_key_dict, source if isinstance(source, str) else None):

@@ -352,6 +352,27 @@ async def test_read_request_body_keeps_the_body_a_provider_pass_through_forwards
 
 
 @pytest.mark.asyncio
+async def test_read_request_body_keeps_the_body_a_configured_pass_through_forwards() -> None:
+    body: Final = json.dumps({"transport": {"trunk": {"auth": {"password": "trunk-secret"}}}}).encode()
+
+    async def _receive() -> Message:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "POST",
+            "path": "/openai-direct/v1/live/sessions",
+            "path_params": {"subpath": "v1/live/sessions"},
+            "headers": [(b"content-type", b"application/json")],
+        },
+        receive=_receive,
+    )
+
+    assert (await read_request_body(request))["transport"]["trunk"]["auth"]["password"] == "trunk-secret"
+
+
+@pytest.mark.asyncio
 async def test_read_request_body_marks_body_received_once_with_its_size(monkeypatch: pytest.MonkeyPatch):
     events: list[tuple[str, dict[str, str | int]]] = []  # mutable-ok: recorder for the injected phase_event double
 

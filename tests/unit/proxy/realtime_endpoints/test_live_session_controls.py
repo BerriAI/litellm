@@ -200,20 +200,42 @@ def test_a_bad_token_gets_the_same_404_on_every_control_and_never_reaches_the_pr
     assert not upstream.called
 
 
+@pytest.mark.parametrize(("deployments", "reached"), [(1, True), (2, False)], ids=["one-deployment", "two-deployments"])
 @pytest.mark.parametrize(("method", "action", "body"), _TOKEN_CONTROLS, ids=[control[1] for control in _TOKEN_CONTROLS])
-def test_a_token_whose_deployment_is_gone_is_a_404(
-    client_for: _ClientFor, method: str, action: str, body: object
+def test_a_token_whose_deployment_was_edited_away_reaches_only_a_sole_deployment(
+    client_for: _ClientFor,
+    monkeypatch: pytest.MonkeyPatch,
+    started_sidebands: list[_LiveSession],
+    method: str,
+    action: str,
+    body: object,
+    deployments: int,
+    reached: bool,
 ) -> None:
-    token: Final = _session_token(
-        _LiveSession(session_id="live_upstream", model="live-group", deployment_id="deployment-removed"), _OWNER
-    )
+    from litellm.proxy import proxy_server
+
+    edited: Final = [  # mutable-ok: Router takes a list of deployments
+        {
+            "model_name": "live-group",
+            "litellm_params": {"model": "openai/gpt-live-1", "api_key": f"sk-edited-{index}"},
+            "model_info": {"id": f"deployment-edited-{index}"},
+        }
+        for index in range(deployments)
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=edited))
+    monkeypatch.setattr(proxy_server, "llm_model_list", edited)
+    token: Final = _session_token(_SESSION, _OWNER, stored=True)
 
     with respx.mock(assert_all_called=False) as provider:
-        upstream: Final = provider.route(host="api.openai.com").mock(return_value=httpx.Response(200))
+        upstream: Final = provider.route(host="api.openai.com").mock(
+            return_value=httpx.Response(
+                201, json={"session": {"id": "live_forked"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
+            )
+        )
         response: Final = _call(client_for(_OWNER), method, token, action, body)
 
-    assert response.status_code == 404, response.text
-    assert not upstream.called
+    assert (response.status_code < 300) is reached, response.text
+    assert upstream.called is reached
 
 
 @pytest.mark.parametrize(
@@ -264,7 +286,11 @@ def test_a_key_without_the_inbound_grant_cannot_use_a_raw_id(
         upstream: Final = provider.route(host="api.openai.com").mock(return_value=httpx.Response(200))
         response: Final = _call(client_for(ordinary_key), method, "live_inbound", action, body, "?model=live-group")
 
-    assert response.status_code == 404, response.text
+    if action in {"accept", "reject"}:
+        assert response.status_code == 401, response.text
+        assert "allowed_routes include /v1/live/sessions/*" in response.text
+    else:
+        assert response.status_code == 404, response.text
     assert not upstream.called
 
 
@@ -768,3 +794,37 @@ def test_a_stored_websocket_sessions_token_names_the_deployment_its_tags_route_t
         return opened.session.deployment_id
 
     assert {_token_deployment() for _ in range(8)} == {"deployment-eu"}
+
+
+@pytest.mark.parametrize("allowed_routes", [["/v1/live/sessions/*"], ["/live/sessions/*"]], ids=["v1", "bare"])
+def test_a_key_granted_inbound_control_by_name_accepts_a_call(
+    client_for: _ClientFor,
+    started_sidebands: list[_LiveSession],
+    respx_mock: respx.MockRouter,
+    allowed_routes: list[str],
+) -> None:
+    accept: Final = respx_mock.post(f"{_UPSTREAM}/live_inbound/accept").mock(return_value=httpx.Response(200))
+
+    response: Final = client_for(UserAPIKeyAuth(token="operator-key-hash", allowed_routes=allowed_routes)).post(
+        "/v1/live/sessions/live_inbound/accept", json=_ACCEPT_BODY
+    )
+
+    assert response.status_code == 200, response.text
+    assert accept.call_count == 1
+
+
+def test_a_stored_websocket_session_whose_routing_lookup_fails_still_runs_without_a_token(
+    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _refused_lookup(*_args: object) -> dict[str, object]:
+        raise ValueError("an enforced param the session route refuses on its own")
+
+    monkeypatch.setattr(live_session_controls, "_routing_data", _refused_lookup)
+    connector: Final = _relay_through(monkeypatch, (_STARTED,))
+
+    with client_for(_OWNER).websocket_connect("/v1/live/sessions") as socket:
+        socket.send_json({"type": "session.start", "session": {"model": "live-group", "store": True}})
+        started: Final = socket.receive_json()
+
+    assert connector.urls == ["wss://api.openai.com/v1/live/sessions"]
+    assert started["session"] == json.loads(_STARTED)["session"]

@@ -39,6 +39,7 @@ _LIVE_SESSIONS_PATH: Final = "/v1/live/sessions"
 _HTTP_SCHEMES: Final[Mapping[str, str]] = {"wss": "https", "ws": "http"}
 _REDACTED_SECRET: Final = b"[REDACTED]"
 _DECODED_JSON: Final = TypeAdapter(object)
+_CREATE_TRANSPORTS: Final = frozenset({"webrtc", "sip"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,8 +431,8 @@ async def create_live_session(
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="session.model is required")
     body, session, model = requested
     transport: Final = as_str_mapping(body.get("transport"))
-    if transport is None:
-        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="transport must be an object")
+    if transport is None or transport.get("type") not in _CREATE_TRANSPORTS:
+        raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail="transport.type must be webrtc or sip")
     admitted: Final = await _admit_session(request, user_api_key_dict, session, model)
     deployment: Final = admitted.deployment
     upstream_response: Final = await _post_session(

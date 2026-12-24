@@ -806,11 +806,18 @@ def _check_json_repair_size(body: bytes, e: Exception) -> None:
         )
 
 
+_NATIVE_LIVE_SESSION_BODY_ROUTE: Final = re.compile(r"(?:/openai)?(?:/v1)?/live/sessions(?:/[^/]+/fork)?")
+
+
 def _without_live_trunk_password(
     request: Request, body: Mapping[str, object]
 ) -> dict[str, object] | None:  # mutable-ok: the parsed-body cache hands out a dict
-    path: Final = request.scope.get("path")
-    if not isinstance(path, str) or "/live/sessions" not in path or "endpoint" in request.path_params:
+    from litellm.proxy.auth.auth_utils import (
+        get_request_route,  # noqa: PLC0415  # auth_utils is in a proxy import cycle
+    )
+
+    native_live_route: Final = _NATIVE_LIVE_SESSION_BODY_ROUTE.fullmatch(get_request_route(request)) is not None
+    if not native_live_route or "endpoint" in request.path_params:
         return None
     transport: Final = as_str_mapping(body.get("transport"))
     trunk: Final = None if transport is None else as_str_mapping(transport.get("trunk"))
