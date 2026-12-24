@@ -141,10 +141,11 @@ async def _route_user_config_request(
     """Route a request using the user-provided router config."""
     sent_config: Final = data.pop("user_config")
     request: Final = JSON_OBJECT_ADAPTER.validate_python(data)
+    router_config: Final = _router_init_config(sent_config if checked_config is None else checked_config)
     filtered_config: Final = _keeping_unbalanceable_deployments(
-        _user_config_extra_body_checked(
-            _router_init_config(sent_config if checked_config is None else checked_config), request
-        )
+        _user_config_extra_body_checked(router_config, request)
+        if route_type in _CHAT_PARAM_ROUTE_TYPES
+        else router_config
     )
     logging_obj: Final = _request_logging_obj(request, route_type)
     cached_router: Final = user_config_routers.get(
@@ -154,6 +155,16 @@ async def _route_user_config_request(
     return await _named_endpoint(cached_router, route_type)(**{**data, "litellm_logging_obj": logging_obj})
 
 
+_CHAT_PARAM_ROUTE_TYPES: Final = frozenset(
+    {
+        "acompletion",
+        "atext_completion",
+        "aresponses",
+        "anthropic_messages",
+        "agenerate_content",
+        "agenerate_content_stream",
+    }
+)
 _ConfigPath: TypeAlias = tuple[str | int, ...]
 _ConfigNode: TypeAlias = tuple[_ConfigPath, object]
 
@@ -171,8 +182,9 @@ def _user_config_extra_body_checked(
 ) -> Mapping[str, object]:
     """``config`` without the request fields its extra_bodies set when drop_params applies, else a 400 naming them,
     since the caller wrote every extra_body in a user_config the same as a request's own."""
+    custom_groups: Final = _custom_api_groups(config)
     found: Final = tuple(
-        each for node in _config_nodes(config) if (each := _caller_extra_body(node, request)) is not None
+        each for node in _config_nodes(config) if (each := _caller_extra_body(node, request, custom_groups)) is not None
     )
     if not found:
         return config
@@ -196,22 +208,41 @@ def _user_config_extra_body_checked(
     return functools.reduce(_without_caller_fields, found, config)
 
 
-def _caller_extra_body(node: _ConfigNode, request: Mapping[str, object]) -> _CallerExtraBody | None:
+def _caller_extra_body(
+    node: _ConfigNode, request: Mapping[str, object], custom_groups: frozenset[str]
+) -> _CallerExtraBody | None:
     path, value = node
     params: Final = as_str_mapping(value)
     if params is None or "extra_body" not in params:
         return None
     model: Final = params.get("model")
-    custom_api: Final = (
-        params.get("custom_llm_provider") == "custom" or not isinstance(model, str) or model.startswith("custom/")
-    )
     fields: Final = extra_body_request_fields(
         params["extra_body"],
-        custom_api,
+        _reaches_custom_api(params, custom_groups),
         (*_strings(params.get("additional_drop_params")), *_strings(request.get("additional_drop_params"))),
     )
     drops: Final = normalize_drop_params(params.get("drop_params")) is True
     return _CallerExtraBody(path, model, fields, drops) if fields else None
+
+
+def _custom_api_groups(config: Mapping[str, object]) -> frozenset[str]:
+    deployments: Final = tuple(filter(None, map(as_str_mapping, as_object_list(config.get("model_list")) or ())))
+    return frozenset(
+        name
+        for deployment in deployments
+        if isinstance(name := deployment.get("model_name"), str)
+        and _names_custom_api(as_str_mapping(deployment.get("litellm_params")) or {})
+    )
+
+
+def _names_custom_api(params: Mapping[str, object]) -> bool:
+    model: Final = params.get("model")
+    return params.get("custom_llm_provider") == "custom" or (isinstance(model, str) and model.startswith("custom/"))
+
+
+def _reaches_custom_api(params: Mapping[str, object], custom_groups: frozenset[str]) -> bool:
+    model: Final = params.get("model")
+    return _names_custom_api(params) or (model in custom_groups if isinstance(model, str) else bool(custom_groups))
 
 
 def _strings(value: object) -> tuple[str, ...]:

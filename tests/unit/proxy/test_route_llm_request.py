@@ -1329,12 +1329,21 @@ def _user_config_deployment(**litellm_params: object) -> dict[str, object]:
     }
 
 
+_CUSTOM_API_DEPLOYMENT: Final = {
+    "model_name": "custom-api",
+    "litellm_params": {"model": "custom/echo-model", "api_base": f"{_USER_CONFIG_BASE}/custom"},
+}
+
+
 @pytest.mark.parametrize(
-    "user_config",
+    "user_config, refused_field",
     [
-        pytest.param({"model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY)]}, id="deployment"),
+        pytest.param(
+            {"model_list": [_user_config_deployment(extra_body=_PINEAPPLE_BODY)]}, "messages", id="deployment"
+        ),
         pytest.param(
             {"model_list": [_user_config_deployment()], "default_litellm_params": {"extra_body": _PINEAPPLE_BODY}},
+            "messages",
             id="default-litellm-params",
         ),
         pytest.param(
@@ -1342,13 +1351,24 @@ def _user_config_deployment(**litellm_params: object) -> dict[str, object]:
                 "model_list": [_user_config_deployment()],
                 "fallbacks": [{"gpt-3.5-turbo": [{"model": "gpt-3.5-turbo", "extra_body": _PINEAPPLE_BODY}]}],
             },
+            "messages",
             id="fallback-target",
+        ),
+        pytest.param(
+            {
+                "model_list": [_user_config_deployment(), _CUSTOM_API_DEPLOYMENT],
+                "fallbacks": [
+                    {"gpt-3.5-turbo": [{"model": "custom-api", "extra_body": {"params": {"prompt": ["pineapple"]}}}]}
+                ],
+            },
+            "params",
+            id="fallback-target-naming-a-custom-api-group",
         ),
     ],
 )
 @pytest.mark.asyncio
 async def test_route_request_refuses_user_config_extra_body_messages(
-    monkeypatch: pytest.MonkeyPatch, user_config: dict[str, object]
+    monkeypatch: pytest.MonkeyPatch, user_config: dict[str, object], refused_field: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     data: Final = {"model": "gpt-3.5-turbo", "messages": list(_HELLO_MESSAGES), "user_config": user_config}
@@ -1361,8 +1381,71 @@ async def test_route_request_refuses_user_config_extra_body_messages(
             await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
 
     assert refused.value.status_code == 400
-    assert "extra_body can't set messages" in refused.value.message
+    assert f"extra_body can't set {refused_field}" in refused.value.message
     assert upstream.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_route_request_forwards_user_config_default_extra_body_params_to_a_non_custom_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": list(_HELLO_MESSAGES),
+        "user_config": {
+            "model_list": [_user_config_deployment()],
+            "default_litellm_params": {"extra_body": {"params": {"tenant": "qa"}}},
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/chat/completions").mock(
+            return_value=_chat_completion_response("gpt-3.5-turbo")
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "acompletion"))
+
+    assert json.loads(upstream.calls.last.request.content)["params"] == {"tenant": "qa"}
+
+
+@pytest.mark.asyncio
+async def test_route_request_leaves_user_config_extra_body_model_alone_on_embeddings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    data: Final = {
+        "model": "embedder",
+        "input": "hello",
+        "user_config": {
+            "model_list": [
+                {
+                    "model_name": "embedder",
+                    "litellm_params": {
+                        "model": "openai/text-embedding-3-small",
+                        "api_key": "sk-user-config",
+                        "api_base": _USER_CONFIG_BASE,
+                        "extra_body": {"model": "text-embedding-3-large"},
+                    },
+                }
+            ]
+        },
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_USER_CONFIG_BASE}/embeddings").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                    "model": "text-embedding-3-small",
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+        )
+        await (await route_request(data, _proxy_router_with_two_model_groups(), None, "aembedding"))
+
+    assert upstream.call_count == 1
 
 
 @pytest.mark.asyncio
