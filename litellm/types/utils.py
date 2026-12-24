@@ -571,6 +571,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
     bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
+    bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
     supports_bedrock_invoke_prompt: ReadOnly[bool | None]
     supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
@@ -2360,9 +2361,10 @@ class ModelResponseStream(ModelResponseBase):
         provider_specific_fields: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
-        if choices is not None and isinstance(choices, list):
+        choice_list: Final = [choices] if isinstance(choices, (dict, BaseModel)) else choices
+        if isinstance(choice_list, list):
             new_choices: Final = []
-            for choice in choices:
+            for choice in choice_list:
                 _new_choice = None
                 if isinstance(choice, StreamingChoices):
                     _new_choice = choice

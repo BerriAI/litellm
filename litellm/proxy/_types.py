@@ -192,10 +192,17 @@ class SupportedDBObjectType(str, enum.Enum):
     GUARDRAILS = "guardrails"
     POLICIES = "policies"
     VECTOR_STORES = "vector_stores"
+    VECTOR_STORE_INDEXES = "vector_store_indexes"
+    AGENTS = "agents"
     PASS_THROUGH_ENDPOINTS = "pass_through_endpoints"
     PROMPTS = "prompts"
     MODEL_COST_MAP = "model_cost_map"
+    SEARCH_TOOLS = "search_tools"
     TOOLS = "tools"
+    ANTHROPIC_BETA_HEADERS = "anthropic_beta_headers"
+    SSO_SETTINGS = "sso_settings"
+    CACHE_SETTINGS = "cache_settings"
+    SEMANTIC_FILTER_SETTINGS = "semantic_filter_settings"
     CONFIG_OVERRIDES = "config_overrides"
     WEBSEARCH_INTERCEPTION_SETTINGS = "websearch_interception_settings"
 
@@ -3211,7 +3218,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     supported_db_objects: list[SupportedDBObjectType] | None = Field(
         None,
-        description="Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'vector_stores', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'tools', 'config_overrides'. If not set, all objects are loaded (default behavior).",
+        description=(
+            "Fine-grained control over which object types to load from the database when store_model_in_db is True. "
+            f"Available types: {', '.join(repr(object_type.value) for object_type in SupportedDBObjectType)}. "
+            "If not set, all objects are loaded (default behavior)."
+        ),
     )
     self_serve_budget_policy: Literal["disabled", "lower_only", "ceiling"] | None = Field(
         None,
