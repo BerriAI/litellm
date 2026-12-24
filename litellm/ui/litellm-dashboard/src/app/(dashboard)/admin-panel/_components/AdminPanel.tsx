@@ -141,7 +141,7 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
         await addAllowedIP(accessToken, values.ip);
         // Fetch the updated list of IPs
         const updatedIPs = await getAllowedIPs(accessToken);
-        setAllowedIPs(updatedIPs);
+        setAllowedIPs(updatedIPs && updatedIPs.length > 0 ? updatedIPs : [all_ip_address_allowed]);
         toast.success(t("adminPanel.page.toasts.addIpSuccess"));
       }
     } catch (error) {

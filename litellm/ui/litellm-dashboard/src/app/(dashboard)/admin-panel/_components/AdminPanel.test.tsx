@@ -440,4 +440,14 @@ describe("AdminPanel add allowed IP form", () => {
 
     expect(await screen.findByText("192.168.1.50")).toBeInTheDocument();
   });
+
+  it("shows every address as allowed when the list reload after an add returns no list", async () => {
+    const user = userEvent.setup();
+    mockGetAllowedIPs.mockResolvedValue(null);
+
+    fireEvent.change(ipField(), { target: { value: "192.168.1.50" } });
+    await submitAddIP(user);
+
+    expect(await screen.findByText("All IP Addresses Allowed")).toBeInTheDocument();
+  });
 });
