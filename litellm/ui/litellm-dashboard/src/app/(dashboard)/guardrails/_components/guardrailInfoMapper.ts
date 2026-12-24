@@ -262,13 +262,16 @@ export const buildGuardrailUpdatePayload = ({
     }
 
     const optionalFields = providerSpecificParams.optional_params?.fields ?? {};
+    const nestedFirstNames = nestedFirstProviderFields(guardrailData.litellm_params);
+    const providerValue = (paramName: string): unknown => {
+      const value = blankToNull(values[paramName]);
+      const isTypedNumber = typeof value === "string" && providerSpecificParams[paramName]?.type === "number";
+      return isTypedNumber && nestedFirstNames.includes(paramName) ? Number(value) : value;
+    };
     const formValue = (paramName: string): unknown =>
-      blankToNull(values[paramName]) ??
+      providerValue(paramName) ??
       (paramName in optionalFields ? readRecord(values.optional_params, paramName) : undefined);
-    const syncedNames = [
-      ...syncedOptionalNames(guardrailData, guardrailProviderSpecificParams),
-      ...nestedFirstProviderFields(guardrailData.litellm_params),
-    ];
+    const syncedNames = [...syncedOptionalNames(guardrailData, guardrailProviderSpecificParams), ...nestedFirstNames];
 
     allowedParams.forEach((paramName) => {
       if (SAVED_ELSEWHERE.has(paramName)) {

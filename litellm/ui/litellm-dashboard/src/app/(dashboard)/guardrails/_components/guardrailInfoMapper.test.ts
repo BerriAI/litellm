@@ -124,6 +124,15 @@ describe("a guardrail with optional_params", () => {
     });
   });
 
+  it("saves a number typed into a provider field as a number at both levels", () => {
+    const stored = storedTwice("openai_moderation", "streaming_sampling_rate", 2, 7);
+    const edits = { streaming_sampling_rate: "9" };
+    expect(saveForm(stored, "streaming_sampling_rate", edits, { tier: "provider" })).toMatchObject({
+      streaming_sampling_rate: 9,
+      optional_params: { streaming_sampling_rate: 9 },
+    });
+  });
+
   it("clears a provider field without falling back to the optional_params copy", () => {
     const stored = storedTwice("zscaler_ai_guard", "timeout", 30, 10);
     expect(saveForm(stored, "timeout", { timeout: "" }, { tier: "provider" })).toMatchObject({
