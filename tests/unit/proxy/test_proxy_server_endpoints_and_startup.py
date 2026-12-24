@@ -3079,6 +3079,38 @@ async def test_non_admin_all_models_returns_user_models_when_user_row_missing():
 
 
 @pytest.mark.asyncio
+async def test_non_admin_all_models_returns_copies_of_the_routers_team_rows():
+    """
+    The listing enriches the rows it gets in place. A team row handed out as the
+    router's own dict let that enrichment rewrite the registry's model_info, which
+    changed later pricing and reordered the registry on the next DB refresh.
+    """
+    from litellm.proxy.proxy_server import non_admin_all_models
+
+    team_row = {
+        "model_name": "team-model",
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "team-model-1", "team_id": "team-a"},
+    }
+    prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(teams=["team-a"]))
+
+    llm_router = route_entry_points_to_stubs(MagicMock())
+    llm_router.get_model_list.return_value = [team_row]
+
+    result = await non_admin_all_models(
+        all_models=[],
+        llm_router=llm_router,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", user_id="alice"),
+        prisma_client=prisma_client,
+    )
+
+    assert result == [team_row]
+    assert result[0] is not team_row
+    assert result[0]["model_info"] is not team_row["model_info"]
+
+
+@pytest.mark.asyncio
 async def test_apply_search_filter_matches_team_public_model_name():
     """
     Regression test: team BYOK models persist an internal model_name
