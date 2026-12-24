@@ -288,7 +288,7 @@ from litellm.responses.streaming_iterator import (
     spawn_logging_task,
 )
 from litellm.router import Router
-from litellm.router_api import RoutingContext, fallback_target_name
+from litellm.router_api import RouterRegistry, RoutingContext, fallback_target_name
 from litellm.router_strategy.auto_router.auto_router_model_naming import AUTO_ROUTER_MODEL_PREFIX
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.interactions import InteractionsAPIResponse
@@ -1668,16 +1668,17 @@ def _local_rate_limit_fallback_target(
         return None
     admitted: Final = (
         without_credential_and_endpoint_params(overrides)
-        if _resolves_to_team_model(served_model, llm_router, user_api_key_dict.team_id)
+        if llm_router is not None
+        and _routes_to_a_team_model(served_model, llm_router.registry(), user_api_key_dict.team_id)
         else overrides
     )
     return model, served_model, {**request_data, **admitted}
 
 
-def _resolves_to_team_model(model: str, llm_router: Router | None, team_id: str | None) -> bool:
-    if llm_router is None or team_id is None:
-        return False
-    return llm_router.registry().resolve(model, kind="team_model", team_id=team_id) is not None
+def _routes_to_a_team_model(model: str, registry: RouterRegistry, team_id: str | None) -> bool:
+    if team_id is not None and registry.resolve(model, kind="team_model", team_id=team_id) is not None:
+        return True
+    return model not in registry.names(kind="group_set") and model in registry.names(kind="team_public")
 
 
 def _request_model(data: Mapping[str, object]) -> str | list[str] | None:
