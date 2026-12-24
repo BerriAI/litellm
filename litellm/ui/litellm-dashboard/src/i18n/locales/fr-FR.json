@@ -44,7 +44,7 @@
   "lensCollection": {
     "messageContent": "Inclure les prompts et les réponses",
     "headline": "Comprenez où vont vos tokens",
-    "copy": "Découvrez ce que votre entreprise dépense pour des tâches comme la revue de code et le support client. Utilisez des requêtes réelles pour tester des modèles moins coûteux et créer des guardrails.",
+    "copy": "Découvrez ce que votre entreprise dépense pour des tâches comme la revue de code et le support client. Utilisez des requêtes réelles pour tester des modèles moins coûteux et créer des garde-fous.",
     "askAdmin": "Demandez à votre administrateur de passerelle de connecter Lens.",
     "check": "Vérifier la connexion",
     "unreachable": "Impossible de joindre Lens. Vérifiez le déploiement et réessayez.",
@@ -165,16 +165,16 @@
       "addOrganizationMember": "Ajouter un membre à l'organisation",
       "editOrganizationMember": "Modifier un membre de l'organisation",
       "removeOrganizationMember": "Retirer un membre de l'organisation",
-      "guardrailGarden": "Catalogue de guardrails",
-      "createCustomGuardrail": "Créer un guardrail de code personnalisé",
-      "guardrailPlayground": "Playground de guardrails",
-      "guardrailSubmissions": "Soumissions de guardrails",
-      "teamGuardrails": "Guardrails d'équipe",
-      "guardrailDetails": "Détails du guardrail",
-      "editGuardrailCode": "Modifier le code du guardrail",
-      "testGuardrail": "Tester le guardrail",
-      "approveGuardrail": "Approuver la soumission de guardrail",
-      "rejectGuardrail": "Rejeter la soumission de guardrail",
+      "guardrailGarden": "Catalogue de garde-fous",
+      "createCustomGuardrail": "Créer un garde-fou de code personnalisé",
+      "guardrailPlayground": "Playground de garde-fous",
+      "guardrailSubmissions": "Soumissions de garde-fous",
+      "teamGuardrails": "Garde-fous d'équipe",
+      "guardrailDetails": "Détails du garde-fou",
+      "editGuardrailCode": "Modifier le code du garde-fou",
+      "testGuardrail": "Tester le garde-fou",
+      "approveGuardrail": "Approuver la soumission de garde-fou",
+      "rejectGuardrail": "Rejeter la soumission de garde-fou",
       "importMcpServers": "Importer des serveurs MCP",
       "discoverMcpServers": "Découvrir des serveurs MCP",
       "mcpSubmissions": "Soumissions de serveurs MCP",
@@ -202,7 +202,7 @@
     "models": "Modèles",
     "budgets": "Budgets",
     "organizations": "Organisations",
-    "guardrails": "Guardrails",
+    "guardrails": "Garde-fous",
     "mcpServers": "Serveurs MCP",
     "fleetModels": "Modèles de la flotte",
     "fleetModelsDescription": "Consultez les modèles déployés sur les plans de données auxquels vous avez accès.",
@@ -1434,8 +1434,8 @@
           }
         },
         "guardrails": {
-          "title": "Guardrails",
-          "description": "Appliquez des guardrails à cet agent. Les guardrails sélectionnés s'exécuteront sur tous les appels effectués par cet agent."
+          "title": "Garde-fous",
+          "description": "Appliquez des garde-fous à cet agent. Les garde-fous sélectionnés s'exécuteront sur tous les appels effectués par cet agent."
         }
       },
       "configure": {
@@ -3338,9 +3338,9 @@
         "allIpsAllowed": "Toutes les IP autorisées",
         "allowedPassThroughRoutes": "Routes pass-through autorisées",
         "noPassThroughRoutes": "Aucune route pass-through spécifiée",
-        "disableGlobalGuardrails": "Désactiver les guardrails globaux",
-        "globalGuardrailsBypassed": "Activé - Guardrails globaux contournés",
-        "globalGuardrailsActive": "Désactivé - Guardrails globaux actifs",
+        "disableGlobalGuardrails": "Désactiver les garde-fous globaux",
+        "globalGuardrailsBypassed": "Activé - Garde-fous globaux contournés",
+        "globalGuardrailsActive": "Désactivé - Garde-fous globaux actifs",
         "models": "Modèles",
         "noModels": "Aucun modèle spécifié",
         "rateLimits": "Limites de débit",
@@ -3434,11 +3434,11 @@
         "estimatedOutputTokensPerModel": "Tokens de sortie estimés par modèle",
         "perTagRateLimits": "Limites de débit par tag",
         "perTagRateLimitsHint": "Associez les limites de débit à un tag de requête afin que chaque tag (ex. une cellule ou un groupe) dispose de son propre compteur RPM. Les requêtes sans tag correspondant utilisent la limite au niveau de la clé.",
-        "guardrails": "Guardrails",
-        "disableGlobalGuardrails": "Désactiver les guardrails globaux",
-        "disableGlobalGuardrailsHint": "Lorsque cette option est activée, cette clé contourne tous les guardrails configurés pour s'exécuter sur chaque requête (guardrails globaux)",
+        "guardrails": "Garde-fous",
+        "disableGlobalGuardrails": "Désactiver les garde-fous globaux",
+        "disableGlobalGuardrailsHint": "Lorsque cette option est activée, cette clé contourne tous les garde-fous configurés pour s'exécuter sur chaque requête (garde-fous globaux)",
         "policies": "Politiques",
-        "policiesHint": "Appliquez des politiques à cette clé pour contrôler les guardrails et d'autres paramètres",
+        "policiesHint": "Appliquez des politiques à cette clé pour contrôler les garde-fous et d'autres paramètres",
         "tags": "Tags",
         "tagsPlaceholder": "Sélectionner ou saisir des tags",
         "prompts": "Prompts",
@@ -3674,14 +3674,14 @@
         "serverNoTools": "{{name}}, aucun outil autorisé"
       },
       "guardrails": {
-        "title": "Guardrails",
+        "title": "Garde-fous",
         "onThisKey": "Sur cette clé",
         "fromPolicies": "Depuis les politiques",
         "adds": "ajoute",
-        "addsNone": "n'ajoute aucun guardrail",
-        "globalOff": "Guardrails globaux désactivés",
-        "globalOffNote": "Les guardrails à l'échelle du Proxy ignorent cette clé.",
-        "globalOn": "Les guardrails globaux s'exécutent également sur cette clé."
+        "addsNone": "n'ajoute aucun garde-fou",
+        "globalOff": "Garde-fous globaux désactivés",
+        "globalOffNote": "Les garde-fous à l'échelle du Proxy ignorent cette clé.",
+        "globalOn": "Les garde-fous globaux s'exécutent également sur cette clé."
       },
       "logging": {
         "title": "Journalisation",
@@ -3699,7 +3699,7 @@
           "vectorStores": "Magasins vectoriels",
           "agents": "Agents",
           "skills": "Compétences",
-          "guardrails": "Guardrails",
+          "guardrails": "Garde-fous",
           "policies": "Politiques",
           "logging": "Journalisation"
         }
@@ -4076,21 +4076,21 @@
       "tooltip": "Ajoute automatiquement des points de mise en cache de prompts (marqueurs cache_control) aux requêtes effectuées avec cette clé, réduisant le coût d'entrée sur les prompts répétés. S'applique aux modèles Anthropic et Bedrock Claude ; les requêtes qui définissent déjà leurs propres marqueurs cache_control ne sont pas modifiées."
     },
     "guardrails": {
-      "label": "Guardrails",
-      "tooltip": "Appliquez des guardrails de sécurité à cette clé pour filtrer le contenu ou appliquer des politiques",
-      "help": "Sélectionnez des guardrails existants ou saisissez-en de nouveaux",
-      "premium": "Fonctionnalité premium - Passez à une offre supérieure pour définir des guardrails par clé",
-      "placeholder": "Sélectionner ou saisir des guardrails"
+      "label": "Garde-fous",
+      "tooltip": "Appliquez des garde-fous de sécurité à cette clé pour filtrer le contenu ou appliquer des politiques",
+      "help": "Sélectionnez des garde-fous existants ou saisissez-en de nouveaux",
+      "premium": "Fonctionnalité premium - Passez à une offre supérieure pour définir des garde-fous par clé",
+      "placeholder": "Sélectionner ou saisir des garde-fous"
     },
     "disableGlobalGuardrails": {
-      "label": "Désactiver les guardrails globaux",
-      "tooltip": "Lorsque cette option est activée, cette clé contourne tous les guardrails configurés pour s'exécuter sur chaque requête (guardrails globaux)",
-      "help": "Contourner les guardrails globaux pour cette clé",
-      "premium": "Fonctionnalité premium - Passez à une offre supérieure pour désactiver les guardrails globaux par clé"
+      "label": "Désactiver les garde-fous globaux",
+      "tooltip": "Lorsque cette option est activée, cette clé contourne tous les garde-fous configurés pour s'exécuter sur chaque requête (garde-fous globaux)",
+      "help": "Contourner les garde-fous globaux pour cette clé",
+      "premium": "Fonctionnalité premium - Passez à une offre supérieure pour désactiver les garde-fous globaux par clé"
     },
     "policies": {
       "label": "Politiques",
-      "tooltip": "Appliquez des politiques à cette clé pour contrôler les guardrails et d'autres paramètres",
+      "tooltip": "Appliquez des politiques à cette clé pour contrôler les garde-fous et d'autres paramètres",
       "help": "Sélectionnez des politiques existantes ou saisissez-en de nouvelles",
       "premium": "Fonctionnalité premium - Passez à une offre supérieure pour définir des politiques par clé",
       "placeholder": "Sélectionner ou saisir des politiques"
@@ -4633,9 +4633,9 @@
       "advancedSettings": "Paramètres avancés",
       "blockProject": "Bloquer le projet",
       "blockedWarning": "Toutes les requêtes API utilisant des clés de ce projet seront rejetées.",
-      "guardrails": "Guardrails",
-      "guardrailsHint": "Sélectionnez des guardrails existants ou saisissez-en de nouveaux",
-      "guardrailsPlaceholder": "Sélectionner ou saisir des guardrails",
+      "guardrails": "Garde-fous",
+      "guardrailsHint": "Sélectionnez des garde-fous existants ou saisissez-en de nouveaux",
+      "guardrailsPlaceholder": "Sélectionner ou saisir des garde-fous",
       "modelLimits": {
         "title": "Limites spécifiques aux modèles",
         "model": "Modèle",
@@ -5253,7 +5253,7 @@
           "nameRequired": "Le nom est requis",
           "apiBaseRequired": "L'URL de base de l'API est requise"
         },
-        "title": "Ajouter un guardrail de compression Headroom",
+        "title": "Ajouter un garde-fou de compression Headroom",
         "name": "Nom",
         "apiBase": {
           "label": "URL de base de l'API Headroom",
@@ -5262,18 +5262,18 @@
         },
         "defaultOn": "Appliquer à toutes les requêtes",
         "enterpriseNotice": "L'application de la compression à toutes les requêtes est disponible pour tous les utilisateurs. L'activation sélective par clé ou par équipe est une fonctionnalité LiteLLM Enterprise. Obtenez une clé d'essai <pricing>ici</pricing>",
-        "submit": "Ajouter le guardrail"
+        "submit": "Ajouter le garde-fou"
       },
       "toasts": {
-        "loadFailed": "Échec du chargement des guardrails de compression",
-        "created": "Guardrail de compression créé",
-        "createFailed": "Échec de la création du guardrail de compression"
+        "loadFailed": "Échec du chargement des garde-fous de compression",
+        "created": "Garde-fou de compression créé",
+        "createFailed": "Échec de la création du garde-fou de compression"
       },
       "overview": {
         "title": "Compression de prompt Headroom",
-        "description": "Headroom est un guardrail natif LiteLLM qui compresse vos prompts avant qu'ils n'atteignent le modèle, afin que vous payiez moins de tokens en entrée. Les tokens supprimés sont valorisés et affichés dans l'onglet Utilisation en tant qu'économies de compression. <docs>Documentation de configuration Headroom</docs>",
+        "description": "Headroom est un garde-fou natif LiteLLM qui compresse vos prompts avant qu'ils n'atteignent le modèle, afin que vous payiez moins de tokens en entrée. Les tokens supprimés sont valorisés et affichés dans l'onglet Utilisation en tant qu'économies de compression. <docs>Documentation de configuration Headroom</docs>",
         "loading": "Chargement…",
-        "empty": "Aucun guardrail de compression de prompt configuré pour le moment. Ajoutez-en un ci-dessous pour commencer à économiser sur les tokens en entrée",
+        "empty": "Aucun garde-fou de compression de prompt configuré pour le moment. Ajoutez-en un ci-dessous pour commencer à économiser sur les tokens en entrée",
         "alwaysOn": "Toujours actif",
         "optIn": "Sur activation"
       }
@@ -5704,11 +5704,11 @@
       "dismissAlert": "Fermer {{title}}",
       "aboutPolicies": {
         "title": "À propos des politiques",
-        "description": "Utilisez les politiques pour regrouper des guardrails et contrôler lesquels s'exécutent pour des équipes, clés ou modèles spécifiques.",
+        "description": "Utilisez les politiques pour regrouper des garde-fous et contrôler lesquels s'exécutent pour des équipes, clés ou modèles spécifiques.",
         "whyTitle": "Pourquoi utiliser des politiques ?",
         "benefits": {
-          "toggle": "Activer/désactiver des guardrails spécifiques pour des équipes, clés ou modèles",
-          "group": "Regrouper des guardrails au sein d'une seule politique",
+          "toggle": "Activer/désactiver des garde-fous spécifiques pour des équipes, clés ou modèles",
+          "group": "Regrouper des garde-fous au sein d'une seule politique",
           "inherit": "Hériter de politiques existantes et surcharger ce dont vous avez besoin"
         },
         "learnMore": "En savoir plus dans la documentation ->"
@@ -5722,7 +5722,7 @@
           "teams": "<strong>Équipes</strong> - S'applique uniquement à des équipes spécifiques",
           "keys": "<strong>Clés</strong> - S'applique uniquement à des clés API spécifiques (prend en charge les jokers comme dev-*)",
           "models": "<strong>Modèles</strong> - S'applique uniquement lorsque des modèles spécifiques sont utilisés",
-          "tags": "<strong>Tags</strong> - Correspond aux tags définis dans <code>metadata.tags</code> de la clé ou de l'équipe, ou aux tags transmis dynamiquement dans le corps de la requête (<code>metadata.tags</code>). Utilisez cette option pour appliquer des politiques à des groupes, par ex. « toutes les clés taguées <code>healthcare</code> reçoivent les guardrails HIPAA ». Prend en charge les jokers (<code>prod-*</code>)."
+          "tags": "<strong>Tags</strong> - Correspond aux tags définis dans <code>metadata.tags</code> de la clé ou de l'équipe, ou aux tags transmis dynamiquement dans le corps de la requête (<code>metadata.tags</code>). Utilisez cette option pour appliquer des politiques à des groupes, par ex. « toutes les clés taguées <code>healthcare</code> reçoivent les garde-fous HIPAA ». Prend en charge les jokers (<code>prod-*</code>)."
         },
         "learnMore": "En savoir plus sur les attachements ->"
       },
@@ -5736,13 +5736,13 @@
         "fetchPoliciesFailed": "Échec de la récupération des politiques",
         "fetchAttachmentsFailed": "Échec de la récupération des attachements",
         "authRequired": "Authentification requise",
-        "loadGuardrailsFailed": "Échec du chargement des guardrails. Veuillez réessayer.",
+        "loadGuardrailsFailed": "Échec du chargement des garde-fous. Veuillez réessayer.",
         "configureTemplateFailed": "Échec de la configuration du modèle. Veuillez réessayer.",
-        "guardrailsCreated_one": "{{count}} guardrail créé ! Complétez le formulaire de politique pour enregistrer.",
-        "guardrailsCreated_other": "{{count}} guardrails créés ! Complétez le formulaire de politique pour enregistrer.",
+        "guardrailsCreated_one": "{{count}} garde-fou créé ! Complétez le formulaire de politique pour enregistrer.",
+        "guardrailsCreated_other": "{{count}} garde-fous créés ! Complétez le formulaire de politique pour enregistrer.",
         "templateReady": "Modèle prêt ! Complétez le formulaire de politique pour enregistrer.",
-        "guardrailsFailed": "Échec de la création de {{failed}} guardrail(s) : {{names}}. Vous devrez peut-être les créer manuellement.",
-        "createGuardrailsFailed": "Échec de la création des guardrails. Veuillez réessayer."
+        "guardrailsFailed": "Échec de la création de {{failed}} garde-fou(s) : {{names}}. Vous devrez peut-être les créer manuellement.",
+        "createGuardrailsFailed": "Échec de la création des garde-fous. Veuillez réessayer."
       }
     },
     "deletePolicy": {
@@ -5779,14 +5779,14 @@
       "loading": "Chargement des politiques…",
       "empty": {
         "title": "Aucune politique trouvée",
-        "description": "Créez une politique pour regrouper des guardrails et les appliquer aux équipes."
+        "description": "Créez une politique pour regrouper des garde-fous et les appliquer aux équipes."
       },
       "columns": {
         "name": "Nom",
         "description": "Description",
         "inherit": "Hérite de",
-        "guardrailsAdd": "Guardrails (Ajouter)",
-        "guardrailsRemove": "Guardrails (Retirer)",
+        "guardrailsAdd": "Garde-fous (Ajouter)",
+        "guardrailsRemove": "Garde-fous (Retirer)",
         "modelCondition": "Condition de modèle",
         "createdAt": "Créé le",
         "actions": "Actions"
@@ -5843,22 +5843,22 @@
         "inherit": "Hérite de",
         "createdAt": "Créé le",
         "updatedAt": "Mis à jour le",
-        "guardrailsAdd": "Guardrails à ajouter",
-        "guardrailsRemove": "Guardrails à retirer",
+        "guardrailsAdd": "Garde-fous à ajouter",
+        "guardrailsRemove": "Garde-fous à retirer",
         "modelCondition": "Condition de modèle"
       },
       "noDescription": "Aucune description",
       "none": "Aucun",
       "sections": {
         "pipeline": "Flux du pipeline",
-        "guardrails": "Configuration des guardrails",
+        "guardrails": "Configuration des garde-fous",
         "conditions": "Conditions"
       },
       "pipelineSummary_one": "Pipeline (mode {{mode}}, {{count}} étape)",
       "pipelineSummary_other": "Pipeline (mode {{mode}}, {{count}} étapes)",
       "resolved": {
-        "title": "Guardrails résolus",
-        "description": "Guardrails finaux qui seront appliqués (héritage inclus) :"
+        "title": "Garde-fous résolus",
+        "description": "Garde-fous finaux qui seront appliqués (héritage inclus) :"
       },
       "noModelCondition": "Aucune condition de modèle (s'applique à tous les modèles)"
     },
@@ -5870,7 +5870,7 @@
       "modes": {
         "simple": {
           "title": "Mode simple",
-          "description": "Choisissez des guardrails dans une liste. Tous s'exécutent en parallèle."
+          "description": "Choisissez des garde-fous dans une liste. Tous s'exécutent en parallèle."
         },
         "builder": {
           "title": "Éditeur de flux",
@@ -5900,14 +5900,14 @@
         "description": "Description",
         "descriptionPlaceholder": "Décrivez ce que fait cette politique…",
         "inherit": "Hériter de",
-        "inheritHint": "Héritez des guardrails d'une autre politique. La politique enfant inclura tous les guardrails du parent.",
+        "inheritHint": "Héritez des garde-fous d'une autre politique. La politique enfant inclura tous les garde-fous du parent.",
         "inheritPlaceholder": "Sélectionner une politique parente (facultatif)",
-        "guardrailsAdd": "Guardrails à ajouter",
-        "guardrailsAddHint": "Ces guardrails seront ajoutés aux requêtes correspondant à cette politique",
-        "guardrailsAddPlaceholder": "Sélectionner les guardrails à ajouter",
-        "guardrailsRemove": "Guardrails à retirer",
-        "guardrailsRemoveHint": "Ces guardrails seront retirés des guardrails hérités",
-        "guardrailsRemovePlaceholder": "Sélectionner les guardrails à retirer (parmi ceux hérités)",
+        "guardrailsAdd": "Garde-fous à ajouter",
+        "guardrailsAddHint": "Ces garde-fous seront ajoutés aux requêtes correspondant à cette politique",
+        "guardrailsAddPlaceholder": "Sélectionner les garde-fous à ajouter",
+        "guardrailsRemove": "Garde-fous à retirer",
+        "guardrailsRemoveHint": "Ces garde-fous seront retirés des garde-fous hérités",
+        "guardrailsRemovePlaceholder": "Sélectionner les garde-fous à retirer (parmi ceux hérités)",
         "conditionType": "Type de condition de modèle",
         "model": "Modèle (facultatif)",
         "modelHint": "Sélectionnez un modèle spécifique auquel appliquer cette politique. Laissez vide pour l'appliquer à tous les modèles.",
@@ -5922,12 +5922,12 @@
       },
       "sections": {
         "inheritance": "Héritage",
-        "guardrails": "Guardrails",
+        "guardrails": "Garde-fous",
         "conditions": "Conditions (facultatif)"
       },
       "resolved": {
-        "title": "Guardrails résolus",
-        "description": "Voici les guardrails finaux qui seront appliqués (héritage inclus) :"
+        "title": "Garde-fous résolus",
+        "description": "Voici les garde-fous finaux qui seront appliqués (héritage inclus) :"
       },
       "modelScope": {
         "title": "Portée des modèles",
@@ -5974,7 +5974,7 @@
         "priorityPlaceholder": "par ex. 10",
         "default": "Par défaut (fallback)",
         "defaultHint": "Un attachement par défaut n'est appliqué que lorsqu'aucun attachement non par défaut ne correspond à la requête.",
-        "defaultDescription": "Utilisez cette option pour le guardrail appliqué à tout le monde sauf choix explicite d'un autre attachement."
+        "defaultDescription": "Utilisez cette option pour le garde-fou appliqué à tout le monde sauf choix explicite d'un autre attachement."
       },
       "scopeTypes": {
         "specific": "Spécifique (équipes, clés, modèles ou tags)",
@@ -6026,7 +6026,7 @@
     },
     "testPanel": {
       "title": "Simulateur de politiques",
-      "description": "Simulez une requête pour voir quelles politiques et quels guardrails s'appliqueraient. Sélectionnez une équipe, une clé, un modèle ou des tags ci-dessous puis cliquez sur « Simuler » pour voir les résultats.",
+      "description": "Simulez une requête pour voir quelles politiques et quels garde-fous s'appliqueraient. Sélectionnez une équipe, une clé, un modèle ou des tags ci-dessous puis cliquez sur « Simuler » pour voir les résultats.",
       "fields": {
         "team": "Alias d'équipe",
         "teamPlaceholder": "Sélectionner ou saisir un alias d'équipe",
@@ -6042,16 +6042,16 @@
       "reset": "Réinitialiser",
       "empty": {
         "title": "Aucune simulation exécutée pour le moment",
-        "description": "Remplissez un ou plusieurs champs ci-dessus et cliquez sur « Simuler » pour voir quelles politiques et quels guardrails s'appliqueraient à cette requête."
+        "description": "Remplissez un ou plusieurs champs ci-dessus et cliquez sur « Simuler » pour voir quelles politiques et quels garde-fous s'appliqueraient à cette requête."
       },
       "noMatch": "Aucune politique ne correspond à ce contexte",
-      "effectiveGuardrails": "Guardrails effectifs",
+      "effectiveGuardrails": "Garde-fous effectifs",
       "none": "Aucun",
       "matchedPolicies": "Politiques correspondantes",
       "columns": {
         "policy": "Politique",
         "matchedVia": "Correspondance via",
-        "guardrailsAdded": "Guardrails ajoutés"
+        "guardrailsAdded": "Garde-fous ajoutés"
       },
       "error": {
         "title": "Erreur",
@@ -6061,11 +6061,11 @@
     "templates": {
       "complexity": "Complexité {{level}}",
       "inheritsFrom": "Hérite de : ",
-      "includedGuardrails": "Guardrails inclus",
+      "includedGuardrails": "Garde-fous inclus",
       "useTemplate": "Utiliser le modèle",
       "fetchFailed": "Échec de la récupération des modèles de politiques",
       "title": "Modèles de politiques",
-      "description": "Démarrez avec un modèle de politique préconfiguré pour mettre en place rapidement des guardrails pour votre organisation.",
+      "description": "Démarrez avec un modèle de politique préconfiguré pour mettre en place rapidement des garde-fous pour votre organisation.",
       "aiButton": "Utiliser l'IA pour trouver des modèles",
       "categories": "Catégories",
       "clearAll": "Tout effacer",
@@ -6075,8 +6075,8 @@
     },
     "guardrailSelection": {
       "progress": "Modèle {{current}} sur {{total}}",
-      "description": "Vérifiez et sélectionnez les guardrails à créer pour ce modèle",
-      "totalCount": "{{total}} guardrails au total",
+      "description": "Vérifiez et sélectionnez les garde-fous à créer pour ce modèle",
+      "totalCount": "{{total}} garde-fous au total",
       "newCount": "{{newCount}} nouveaux",
       "existingCount": "{{existing}} existent déjà",
       "selectAllNew": "Tout sélectionner (nouveaux)",
@@ -6088,18 +6088,18 @@
       "patterns": "{{patterns}} motif(s)",
       "categories": "{{categories}} catégorie(s)",
       "empty": {
-        "title": "Aucun guardrail défini pour ce modèle.",
-        "description": "Ce modèle utilisera les guardrails existants dans votre système."
+        "title": "Aucun garde-fou défini pour ce modèle.",
+        "description": "Ce modèle utilisera les garde-fous existants dans votre système."
       },
       "discoveredCompetitors": "Concurrents découverts par l'IA",
-      "competitorsNote": "Ces noms de concurrents seront automatiquement bloqués par le guardrail competitor-name-blocker.",
-      "willBeCreated_one": "<highlight>{{count}}</highlight> guardrail sera créé",
-      "willBeCreated_other": "<highlight>{{count}}</highlight> guardrails seront créés",
-      "allExist": "Tous les guardrails existent déjà. Vous pouvez poursuivre l'utilisation de ce modèle.",
-      "selectAtLeastOne": "Sélectionnez au moins un guardrail à créer, ou cliquez sur « Utiliser le modèle » pour continuer sans créer de nouveaux guardrails.",
+      "competitorsNote": "Ces noms de concurrents seront automatiquement bloqués par le garde-fou competitor-name-blocker.",
+      "willBeCreated_one": "<highlight>{{count}}</highlight> garde-fou sera créé",
+      "willBeCreated_other": "<highlight>{{count}}</highlight> garde-fous seront créés",
+      "allExist": "Tous les garde-fous existent déjà. Vous pouvez poursuivre l'utilisation de ce modèle.",
+      "selectAtLeastOne": "Sélectionnez au moins un garde-fou à créer, ou cliquez sur « Utiliser le modèle » pour continuer sans créer de nouveaux garde-fous.",
       "cancel": "Annuler",
-      "createAndUse_one": "Créer {{count}} guardrail et utiliser le modèle",
-      "createAndUse_other": "Créer {{count}} guardrails et utiliser le modèle",
+      "createAndUse_one": "Créer {{count}} garde-fou et utiliser le modèle",
+      "createAndUse_other": "Créer {{count}} garde-fous et utiliser le modèle",
       "useTemplate": "Utiliser le modèle"
     },
     "templateParameters": {
@@ -6119,13 +6119,13 @@
       "removeTag": "Retirer {{tag}}",
       "tagPlaceholder": "Saisissez un nom et appuyez sur Entrée pour ajouter",
       "tagHelp": "Saisissez un nom et appuyez sur Entrée pour ajouter. Cliquez sur ✕ pour retirer.",
-      "variations": "✓ {{variations}} orthographes alternatives et variantes générées automatiquement pour la correspondance du guardrail",
+      "variations": "✓ {{variations}} orthographes alternatives et variantes générées automatiquement pour la correspondance du garde-fou",
       "refineList": "Affiner la liste",
       "refinePlaceholder": "par ex. ajouter 10 de plus en Asie, porter le total à 50…",
       "send": "Envoyer",
       "refineHelp": "Donnez des instructions pour ajouter, retirer ou modifier des concurrents. Appuyez sur Entrée pour envoyer.",
       "cancel": "Annuler",
-      "creating": "Création des guardrails…",
+      "creating": "Création des garde-fous…",
       "continue": "Continuer"
     },
     "flowBuilder": {
@@ -6139,12 +6139,12 @@
         "insertStep": "Insérer une étape"
       },
       "stepCard": {
-        "typeLabel": "GUARDRAIL",
+        "typeLabel": "GARDE-FOU",
         "stepNumber": "Étape {{number}}",
         "deleteStep": "Supprimer l'étape",
-        "guardrailLabel": "Guardrail",
-        "guardrailPlaceholder": "Sélectionner un guardrail",
-        "noGuardrails": "Aucun guardrail trouvé",
+        "guardrailLabel": "Garde-fou",
+        "guardrailPlaceholder": "Sélectionner un garde-fou",
+        "noGuardrails": "Aucun garde-fou trouvé",
         "onPass": "EN CAS DE SUCCÈS",
         "onFail": "EN CAS D'ÉCHEC",
         "onApiFailure": "EN CAS D'ERREUR API",
@@ -6168,7 +6168,7 @@
       "infoDisplay": {
         "triggerLabel": "DÉCLENCHEUR",
         "triggerTitle": "Requête LLM entrante",
-        "typeLabel": "GUARDRAIL",
+        "typeLabel": "GARDE-FOU",
         "stepNumber": "Étape {{number}}",
         "passAction": "Succès → {{action}}",
         "failAction": "En cas d'échec → {{action}}",
@@ -6189,7 +6189,7 @@
         "frameworkDescription": "Exécute le pipeline sur {{promptCount}} prompts issus de « {{source}} ».",
         "runTest": "Lancer le test",
         "errors": {
-          "missingGuardrail": "Toutes les étapes doivent avoir un guardrail sélectionné"
+          "missingGuardrail": "Toutes les étapes doivent avoir un garde-fou sélectionné"
         },
         "stepResult": "Étape {{number}} : {{guardrail}}",
         "outcomes": {
@@ -6245,7 +6245,7 @@
           "promoteFailed": "Échec de la promotion en production : {{error}}",
           "nameRequired": "Veuillez saisir un nom de politique",
           "noAccessToken": "Aucun token d'accès disponible",
-          "guardrailRequired": "Veuillez sélectionner un guardrail pour toutes les étapes",
+          "guardrailRequired": "Veuillez sélectionner un garde-fou pour toutes les étapes",
           "policyUpdated": "Politique mise à jour avec succès",
           "policyCreated": "Politique créée avec succès",
           "saveFailed": "Échec de l'enregistrement de la politique : {{error}}"
@@ -6287,19 +6287,19 @@
         "explanationTitle": "Pourquoi ces modèles"
       },
       "testPanel": {
-        "title": "Tester les guardrails",
-        "summary_one": "{{guardrails}} guardrails dans {{count}} modèle",
-        "summary_other": "{{guardrails}} guardrails dans {{count}} modèles",
+        "title": "Tester les garde-fous",
+        "summary_one": "{{guardrails}} garde-fous dans {{count}} modèle",
+        "summary_other": "{{guardrails}} garde-fous dans {{count}} modèles",
         "inputLabel": "Texte d'entrée",
         "inputTooltip": "Appuyez sur Entrée pour envoyer. Utilisez Maj+Entrée pour un saut de ligne.",
         "characterCount": "Caractères : {{chars}}",
-        "inputPlaceholder": "Saisissez le texte à tester contre tous les guardrails des politiques sélectionnées…",
+        "inputPlaceholder": "Saisissez le texte à tester contre tous les garde-fous des politiques sélectionnées…",
         "submitHint": "Appuyez sur <kbd>Entrée</kbd> pour envoyer",
-        "testing": "Test de {{guardrails}} guardrails…",
-        "runTest": "Tester {{guardrails}} guardrails",
+        "testing": "Test de {{guardrails}} garde-fous…",
+        "runTest": "Tester {{guardrails}} garde-fous",
         "results": {
           "title": "Résultats",
-          "testedCount": "{{tested}} guardrails testés",
+          "testedCount": "{{tested}} garde-fous testés",
           "blocked": "Bloqué",
           "masked": "Masqué",
           "passed": "Passé",
@@ -6307,7 +6307,7 @@
           "outputText": "Texte de sortie",
           "details": "Détails",
           "passedUnchanged": "Passé sans modification.",
-          "empty": "Aucun guardrail testable dans les modèles sélectionnés."
+          "empty": "Aucun garde-fou testable dans les modèles sélectionnés."
         }
       },
       "enrich": {
@@ -9716,7 +9716,7 @@
         "artifacts": "Artefacts",
         "mcpServers": "Serveurs MCP",
         "skills": "Skills Hub",
-        "guardrails": "Guardrails",
+        "guardrails": "Garde-fous",
         "policies": "Politiques",
         "tools": "Outils",
         "searchTools": "Outils de recherche",
@@ -9726,7 +9726,7 @@
         "alerts": "Alertes",
         "costOptimization": "Optimisation des coûts",
         "logs": "Journaux",
-        "guardrailsMonitor": "Suivi des guardrails",
+        "guardrailsMonitor": "Suivi des garde-fous",
         "teams": "Équipes",
         "projects": "Projets",
         "internalUsers": "Utilisateurs internes",
@@ -9762,7 +9762,7 @@
       "mcpServers": "Configurez les serveurs Model Context Protocol",
       "memory": "Inspectez et gérez les entrées de mémoire d'agent stockées sous /v1/memory",
       "artifacts": "Parcourez et partagez les pages publiées par vos agents via la passerelle",
-      "guardrails": "Configurez la modération de contenu et les guardrails de sécurité",
+      "guardrails": "Configurez la modération de contenu et les garde-fous de sécurité",
       "policies": "Définissez des politiques de contrôle d'accès et d'utilisation",
       "searchTools": "Configurez les outils de recherche et de récupération RAG",
       "toolPolicies": "Configurez les politiques et permissions d'utilisation des outils",
@@ -9773,7 +9773,7 @@
       "logs": "Accédez aux journaux des requêtes et des réponses",
       "lens": "Examinez l'activité des agents et analysez les tendances avec des preuves à l'appui",
       "lensSettings": "Choisissez les requêtes affichées dans Lens et ce qu'elles incluent",
-      "guardrailsMonitor": "Surveillez les performances des guardrails et consultez les journaux",
+      "guardrailsMonitor": "Surveillez les performances des garde-fous et consultez les journaux",
       "users": "Gérez les comptes d'utilisateurs internes et leurs permissions",
       "teams": "Créez et gérez des équipes pour le contrôle d'accès",
       "organizations": "Gérez les organisations et leurs membres",
@@ -11239,7 +11239,7 @@
         "title": "Accès refusé",
         "description": "Votre rôle ne vous donne pas accès au Playground. Demandez à l'administrateur de votre proxy l'accès pour tester les modèles."
       },
-      "description": "Envoyez des requêtes de test via la passerelle avec n'importe quel modèle, clé, guardrail ou outil",
+      "description": "Envoyez des requêtes de test via la passerelle avec n'importe quel modèle, clé, garde-fou ou outil",
       "tabs": {
         "chat": "Chat",
         "compare": "Comparer",
@@ -11274,11 +11274,11 @@
           "notReported": "La passerelle n'a pas partagé les détails de routage avec cette page. Ouvrez le tableau de bord depuis le proxy pour les voir"
         },
         "guardrails": {
-          "title": "Guardrails et politiques",
-          "noGuardrailsRan": "Aucun guardrail n'a été exécuté sur cette requête",
-          "noneRan": "Aucun guardrail ni aucune politique n'a été exécuté sur cette requête",
-          "unsupported": "Cet endpoint ne signale pas quels guardrails ou politiques ont été exécutés",
-          "guardrail": "Guardrail",
+          "title": "Garde-fous et politiques",
+          "noGuardrailsRan": "Aucun garde-fou n'a été exécuté sur cette requête",
+          "noneRan": "Aucun garde-fou ni aucune politique n'a été exécuté sur cette requête",
+          "unsupported": "Cet endpoint ne signale pas quels garde-fous ou politiques ont été exécutés",
+          "guardrail": "Garde-fou",
           "policy": "Politique",
           "ran": "Exécuté",
           "policiesUnreported": "Les politiques ne sont signalées que lorsque le tableau de bord est ouvert depuis le proxy"
@@ -11296,7 +11296,7 @@
         },
         "empty": {
           "title": "Rien à inspecter pour le moment",
-          "description": "Chaque réponse s'affiche ici avec le déploiement qui l'a servie, les fallbacks, les guardrails, les temps et le coût"
+          "description": "Chaque réponse s'affiche ici avec le déploiement qui l'a servie, les fallbacks, les garde-fous, les temps et le coût"
         },
         "code": {
           "copyLabel": "code",
@@ -11355,8 +11355,8 @@
         "message": "Message",
         "vectorStores": "Vector Stores",
         "noVectorStores": "Aucun Vector Store pour le moment",
-        "guardrails": "Guardrails",
-        "noGuardrails": "Aucun guardrail pour le moment",
+        "guardrails": "Garde-fous",
+        "noGuardrails": "Aucun garde-fou pour le moment",
         "codeInterpreter": "Interpréteur de code"
       },
       "controls": {
@@ -11518,7 +11518,7 @@
           "failed": "Impossible de charger les outils de ce serveur",
           "empty": "Ce serveur n'a aucun outil"
         },
-        "guardrailsGroup": "Guardrails",
+        "guardrailsGroup": "Garde-fous",
         "policiesGroup": "Politiques",
         "vectorStoresGroup": "Vector Stores",
         "inspector": "Inspecteur",
@@ -11588,12 +11588,12 @@
         "allowedModelResponse": "Autorisé : réponse du modèle reçue.",
         "blockedBy": "Bloqué : {{reason}}",
         "contentFilter": "filtre de contenu",
-        "allowedClean": "Autorisé : aucune violation de politique ou de guardrail détectée.",
+        "allowedClean": "Autorisé : aucune violation de politique ou de garde-fou détectée.",
         "error": "Erreur : {{message}}",
         "test": "Tester",
         "testTargets": "Tester {{targets}}",
         "testingAgainst": "Test effectué avec :",
-        "noTargets": "Aucune politique ni aucun guardrail sélectionné. Sélectionnez-en ci-dessus pour tester des règles spécifiques.",
+        "noTargets": "Aucune politique ni aucun garde-fou sélectionné. Sélectionnez-en ci-dessus pour tester des règles spécifiques.",
         "empty": "Saisissez un prompt ci-dessous pour le tester rapidement.",
         "blocked": "Bloqué",
         "allowed": "Autorisé",
@@ -11604,17 +11604,17 @@
       "config": {
         "policyCount_one": "{{count}} politique",
         "policyCount_other": "{{count}} politiques",
-        "guardrailCount_one": "{{count}} guardrail",
-        "guardrailCount_other": "{{count}} guardrails",
+        "guardrailCount_one": "{{count}} garde-fou",
+        "guardrailCount_other": "{{count}} garde-fous",
         "title": "Configuration du test",
-        "descriptionWithPolicies": "Sélectionnez des politiques, des guardrails ou les deux pour effectuer le test.",
-        "descriptionGuardrailsOnly": "Sélectionnez des guardrails pour effectuer le test.",
+        "descriptionWithPolicies": "Sélectionnez des politiques, des garde-fous ou les deux pour effectuer le test.",
+        "descriptionGuardrailsOnly": "Sélectionnez des garde-fous pour effectuer le test.",
         "policies": "Politiques",
         "or": "ou",
-        "guardrails": "Guardrails",
+        "guardrails": "Garde-fous",
         "selectedCount": "{{selected}} sélectionné(s)",
         "noneSelected": "Aucun sélectionné",
-        "noGuardrails": "Aucun guardrail disponible. Créez des guardrails dans la page Guardrails.",
+        "noGuardrails": "Aucun garde-fou disponible. Créez des garde-fous dans la page Garde-fous.",
         "removeGuardrail": "Retirer",
         "stop": "Arrêter",
         "simulate": "Simuler ({{selected}})",
@@ -11696,7 +11696,7 @@
         "generalSettings": "Paramètres généraux",
         "tags": "Tags",
         "vectorStores": "Vector Stores",
-        "guardrails": "Guardrails",
+        "guardrails": "Garde-fous",
         "advancedSettings": "Paramètres avancés",
         "useAdvancedParams": "Utiliser les paramètres avancés",
         "temperature": "Température",
@@ -11988,8 +11988,8 @@
         "connect": "Connecter",
         "vectorStore": "Vector Store",
         "aboutVectorStores": "À propos des Vector Stores",
-        "guardrails": "Guardrails",
-        "aboutGuardrails": "À propos des guardrails",
+        "guardrails": "Garde-fous",
+        "aboutGuardrails": "À propos des garde-fous",
         "policies": "Politiques",
         "aboutPolicies": "À propos des politiques",
         "chatTitle": "Chat",
@@ -12022,8 +12022,8 @@
         "limitToolsFor": "Limiter les outils pour {{server}} :",
         "byokRequired": "{{server}} nécessite votre clé API",
         "vectorStoreHint": "Sélectionnez le(s) Vector Store(s) à utiliser pour cet appel API LLM. Vous pouvez configurer votre Vector Store <page>ici</page>.",
-        "guardrailsHint": "Sélectionnez le(s) guardrail(s) à utiliser pour cet appel API LLM. Vous pouvez configurer vos guardrails <page>ici</page>.",
-        "policiesHint": "Sélectionnez la ou les politiques à appliquer à cet appel API LLM. Les politiques définissent quels guardrails s'appliquent selon des conditions. Vous pouvez configurer vos politiques <page>ici</page>.",
+        "guardrailsHint": "Sélectionnez le(s) garde-fou(s) à utiliser pour cet appel API LLM. Vous pouvez configurer vos garde-fous <page>ici</page>.",
+        "policiesHint": "Sélectionnez la ou les politiques à appliquer à cet appel API LLM. Les politiques définissent quels garde-fous s'appliquent selon des conditions. Vous pouvez configurer vos politiques <page>ici</page>.",
         "uploadPreview": "Aperçu du téléversement {{number}}",
         "removeFile": "Retirer {{name}}",
         "audioSize": "({{size}} Mo)",
@@ -12600,15 +12600,15 @@
   },
   "guardrails": {
     "garden": {
-      "searchPlaceholder": "Rechercher des guardrails",
+      "searchPlaceholder": "Rechercher des garde-fous",
       "litellmHeading": "Filtre de contenu LiteLLM",
       "showLess": "Afficher moins",
       "showAll": "Tout afficher ({{total}})",
-      "litellmDescription": "Guardrails intégrés propulsés par LiteLLM. Latence nulle, aucune dépendance externe, aucun coût supplémentaire.",
+      "litellmDescription": "Garde-fous intégrés propulsés par LiteLLM. Latence nulle, aucune dépendance externe, aucun coût supplémentaire.",
       "decisionModelHeading": "Modèle de décision",
       "decisionModelDescription": "Posez des questions oui/non à un modèle de décision sur chaque requête ou réponse, et bloquez ou journalisez lorsqu'un score atteint son seuil.",
-      "partnerHeading": "Guardrails partenaires",
-      "partnerDescription": "Intégrations de guardrails tiers provenant des principaux fournisseurs de sécurité IA."
+      "partnerHeading": "Garde-fous partenaires",
+      "partnerDescription": "Intégrations de garde-fous tiers provenant des principaux fournisseurs de sécurité IA."
     },
     "gardenCard": {
       "f1Label": "F1 : ",
@@ -12625,7 +12625,7 @@
           "type": "Modèle de décision"
         },
         "partner": {
-          "provider": "Guardrail partenaire",
+          "provider": "Garde-fou partenaire",
           "type": "Partenaire"
         }
       },
@@ -12654,12 +12654,12 @@
         "overview": "Vue d'ensemble",
         "evalResults": "Résultats d'évaluation"
       },
-      "createGuardrail": "Créer un guardrail",
+      "createGuardrail": "Créer un garde-fou",
       "overviewHeading": "Vue d'ensemble",
-      "detailsHeading": "Détails du guardrail",
+      "detailsHeading": "Détails du garde-fou",
       "detailsSubtitle": "Les détails sont les suivants",
       "propertyColumn": "Propriété",
-      "guardrailIdLabel": "ID du guardrail",
+      "guardrailIdLabel": "ID du garde-fou",
       "typeLabel": "Type",
       "tagsLabel": "Tags",
       "evalResultsHeading": "Résultats d'évaluation",
@@ -12783,7 +12783,7 @@
           "description": "Microsoft Presidio pour la détection et l'anonymisation des PII. Prend en charge plus de 30 types d'entités avec des actions configurables."
         },
         "bedrock": {
-          "description": "AWS Bedrock Guardrails pour le filtrage de contenu, l'évitement de sujets et la détection d'informations sensibles."
+          "description": "AWS Bedrock Garde-fous pour le filtrage de contenu, l'évitement de sujets et la détection d'informations sensibles."
         },
         "lakera": {
           "description": "Plateforme de sécurité IA protégeant contre les injections de prompt, les fuites de données et les contenus nuisibles."
@@ -12810,34 +12810,34 @@
           "description": "Plateforme de sécurité IA pour détecter et prévenir les menaces et vulnérabilités spécifiques à l'IA."
         },
         "aporia": {
-          "description": "Guardrails IA en temps réel pour la détection d'hallucinations, le contrôle des sujets et l'application des politiques."
+          "description": "Garde-fous IA en temps réel pour la détection d'hallucinations, le contrôle des sujets et l'application des politiques."
         },
         "aim": {
-          "description": "Guardrails AIM Security pour la détection et l'atténuation complètes des menaces IA."
+          "description": "Garde-fous AIM Security pour la détection et l'atténuation complètes des menaces IA."
         },
         "catoNetworks": {
-          "description": "Guardrails Cato Networks pour la détection et l'atténuation complètes des menaces IA."
+          "description": "Garde-fous Cato Networks pour la détection et l'atténuation complètes des menaces IA."
         },
         "promptSecurity": {
           "description": "Protégez-vous contre les attaques par injection de prompt, les fuites de données et autres menaces de sécurité LLM."
         },
         "lasso": {
-          "description": "Modération de contenu et guardrails de sécurité pour des déploiements IA responsables."
+          "description": "Modération de contenu et garde-fous de sécurité pour des déploiements IA responsables."
         },
         "pangea": {
-          "description": "Guardrails IA de Pangea pour des applications IA sécurisées, conformes et fiables."
+          "description": "Garde-fous IA de Pangea pour des applications IA sécurisées, conformes et fiables."
         },
         "enkryptai": {
           "description": "Plateforme de sécurité et de gouvernance IA pour la sûreté et la conformité IA en entreprise."
         },
         "javelin": {
-          "description": "Passerelle IA avec guardrails intégrés pour des opérations IA sécurisées et conformes."
+          "description": "Passerelle IA avec garde-fous intégrés pour des opérations IA sécurisées et conformes."
         },
         "pillar": {
           "description": "Plateforme de sécurité IA pour surveiller, tester et sécuriser les systèmes IA."
         },
         "akto": {
-          "description": "Plateforme de sécurité IA d'Akto.io avec surveillance automatique et guardrails pour les applications IA/ML."
+          "description": "Plateforme de sécurité IA d'Akto.io avec surveillance automatique et garde-fous pour les applications IA/ML."
         },
         "promptguard": {
           "description": "Passerelle de sécurité IA avec détection d'injection de prompt, masquage des PII, filtrage de sujets, listes de blocage d'entités et détection d'hallucinations. Auto-hébergeable avec intégration proxy directe."
@@ -12846,16 +12846,16 @@
           "description": "Passerelle de sécurité IA CyCraft XecGuard. Analyse multipolitique (injection de prompt, contenu nuisible, PII, respect du prompt système) et ancrage du contexte RAG."
         },
         "deepkeep": {
-          "description": "Pare-feu IA DeepKeep pour une sécurité LLM complète : détection d'injection de prompt, protection des PII, modération de contenu et application des politiques avec des pipelines de guardrails configurables."
+          "description": "Pare-feu IA DeepKeep pour une sécurité LLM complète : détection d'injection de prompt, protection des PII, modération de contenu et application des politiques avec des pipelines de garde-fous configurables."
         },
         "repelloai": {
           "description": "RepelloAI Argus analyse les prompts et les réponses selon les politiques configurées par actif dans le tableau de bord Repello."
         },
         "straiker": {
-          "description": "Guardrails agentiques Defend AI : injection de prompt directe/indirecte, abus d'outils, MCP et compétences malveillants."
+          "description": "Garde-fous agentiques Defend AI : injection de prompt directe/indirecte, abus d'outils, MCP et compétences malveillants."
         },
         "alice": {
-          "description": "Guardrails basés sur des politiques pour les prompts et les réponses de modèles, évalués par application afin qu'un seul proxy puisse appliquer un ensemble de politiques différent par équipe ou produit."
+          "description": "Garde-fous basés sur des politiques pour les prompts et les réponses de modèles, évalués par application afin qu'un seul proxy puisse appliquer un ensemble de politiques différent par équipe ou produit."
         },
         "agent365": {
           "description": "Gouvernance des appels d'outils Microsoft Agent 365 : évaluation des menaces Defender et observabilité pour les appels d'outils MCP, agissant au nom de l'utilisateur connecté."
@@ -12870,7 +12870,7 @@
           "description": "Sécurité en temps réel Wingback pour LiteLLM : détection des PII, injection de prompt, contenu toxique et application des politiques via le service de connecteurs Wingback."
         },
         "airia": {
-          "description": "Plateforme de sécurité et de gouvernance IA Airia. Guardrails en temps réel contre l'injection de prompt, la fuite de données et pour une IA responsable, appliqués à chaque prompt et réponse."
+          "description": "Plateforme de sécurité et de gouvernance IA Airia. Garde-fous en temps réel contre l'injection de prompt, la fuite de données et pour une IA responsable, appliqués à chaque prompt et réponse."
         },
         "reco": {
           "description": "Sécurité des agents IA Reco. Vérifie chaque prompt selon vos politiques Reco avant l'appel au modèle, bloquant les injections de prompt et les fuites de données sensibles."
@@ -12932,25 +12932,25 @@
     },
     "panel": {
       "tabs": {
-        "garden": "Catalogue de guardrails",
-        "guardrails": "Guardrails",
+        "garden": "Catalogue de garde-fous",
+        "guardrails": "Garde-fous",
         "playground": "Playground de test",
-        "submitted": "Guardrails soumis"
+        "submitted": "Garde-fous soumis"
       },
       "addMenu": {
-        "trigger": "Ajouter un guardrail",
-        "provider": "Ajouter un guardrail fournisseur",
-        "customCode": "Créer un guardrail à code personnalisé"
+        "trigger": "Ajouter un garde-fou",
+        "provider": "Ajouter un garde-fou fournisseur",
+        "customCode": "Créer un garde-fou à code personnalisé"
       }
     },
     "table": {
-      "loading": "Chargement des guardrails…",
+      "loading": "Chargement des garde-fous…",
       "empty": {
-        "title": "Aucun guardrail pour le moment",
-        "description": "Ajoutez un guardrail pour commencer à filtrer les requêtes et les réponses."
+        "title": "Aucun garde-fou pour le moment",
+        "description": "Ajoutez un garde-fou pour commencer à filtrer les requêtes et les réponses."
       },
       "columns": {
-        "guardrailId": "ID du guardrail",
+        "guardrailId": "ID du garde-fou",
         "name": "Nom",
         "provider": "Fournisseur",
         "mode": "Mode",
@@ -12964,17 +12964,17 @@
         "off": "Désactivé par défaut"
       },
       "actions": {
-        "open": "Ouvrir les actions du guardrail",
+        "open": "Ouvrir les actions du garde-fou",
         "delete": "Supprimer"
       },
-      "configDeleteHint": "Les guardrails de configuration sont définis dans le fichier de configuration et ne peuvent pas être supprimés depuis le tableau de bord.",
-      "unnamed": "Guardrail sans nom"
+      "configDeleteHint": "Les garde-fous de configuration sont définis dans le fichier de configuration et ne peuvent pas être supprimés depuis le tableau de bord.",
+      "unnamed": "Garde-fou sans nom"
     },
     "deleteModal": {
-      "title": "Supprimer le guardrail",
-      "danglingReferenceWarning": "Les clés, équipes et politiques qui répertorient ce guardrail cesseront silencieusement de l'exécuter. Les étapes de pipeline de politique qui l'utilisent bloqueront chaque requête avec une erreur 400, sauf si on_error de l'étape vaut next ou allow (ou son on_fail, lorsque on_error n'est pas défini).",
-      "message": "Êtes-vous sûr de vouloir supprimer le guardrail : {{name}} ? Cette action est irréversible.",
-      "infoTitle": "Informations sur le guardrail",
+      "title": "Supprimer le garde-fou",
+      "danglingReferenceWarning": "Les clés, équipes et politiques qui répertorient ce garde-fou cesseront silencieusement de l'exécuter. Les étapes de pipeline de politique qui l'utilisent bloqueront chaque requête avec une erreur 400, sauf si on_error de l'étape vaut next ou allow (ou son on_fail, lorsque on_error n'est pas défini).",
+      "message": "Êtes-vous sûr de vouloir supprimer le garde-fou : {{name}} ? Cette action est irréversible.",
+      "infoTitle": "Informations sur le garde-fou",
       "info": {
         "name": "Nom",
         "id": "ID",
@@ -12985,8 +12985,8 @@
         "no": "Non"
       },
       "toast": {
-        "deleted": "Guardrail « {{name}} » supprimé avec succès",
-        "deleteFailed": "Échec de la suppression du guardrail"
+        "deleted": "Garde-fou « {{name}} » supprimé avec succès",
+        "deleteFailed": "Échec de la suppression du garde-fou"
       }
     },
     "settingsActions": {
@@ -12995,20 +12995,20 @@
       "delete": "Supprimer"
     },
     "testPanel": {
-      "title": "Tester les guardrails :",
-      "subtitle_zero": "Testez le <noun>guardrail</noun> et comparez les résultats",
-      "subtitle_one": "Testez le <noun>guardrail</noun> et comparez les résultats",
-      "subtitle_other": "Testez les <noun>guardrails</noun> et comparez les résultats",
+      "title": "Tester les garde-fous :",
+      "subtitle_zero": "Testez le <noun>garde-fou</noun> et comparez les résultats",
+      "subtitle_one": "Testez le <noun>garde-fou</noun> et comparez les résultats",
+      "subtitle_other": "Testez les <noun>garde-fous</noun> et comparez les résultats",
       "inputLabel": "Texte d'entrée",
       "inputTooltip": "Appuyez sur Entrée pour envoyer. Utilisez Maj+Entrée pour un saut de ligne.",
       "copyInput": "Copier l'entrée",
-      "inputPlaceholder": "Saisissez le texte à tester avec les guardrails...",
+      "inputPlaceholder": "Saisissez le texte à tester avec les garde-fous...",
       "keyboardHint": "Appuyez sur <kbd>Entrée</kbd> pour envoyer • <kbd>Maj+Entrée</kbd> pour un saut de ligne",
       "characters": "Caractères : <length/>",
       "metadataLabel": "Métadonnées (facultatif)",
-      "metadataTooltip": "Objet JSON transmis au guardrail en tant que request_data['metadata']. Les guardrails personnalisés peuvent y lire une configuration par requête.",
+      "metadataTooltip": "Objet JSON transmis au garde-fou en tant que request_data['metadata']. Les garde-fous personnalisés peuvent y lire une configuration par requête.",
       "imageLabel": "Image (facultatif)",
-      "imageTooltip": "Une image PNG ou JPEG, jusqu'à {{maxMb}} Mo. Un guardrail qui ne peut pas analyser d'images renvoie une erreur.",
+      "imageTooltip": "Une image PNG ou JPEG, jusqu'à {{maxMb}} Mo. Un garde-fou qui ne peut pas analyser d'images renvoie une erreur.",
       "attachImage": "Joindre une image",
       "removeImage": "Retirer l'image",
       "errors": {
@@ -13025,32 +13025,32 @@
         "copyFailed": "Échec de la copie de l'entrée"
       },
       "submit": {
-        "idle_zero": "Tester {{count}} guardrail",
-        "idle_one": "Tester {{count}} guardrail",
-        "idle_other": "Tester {{count}} guardrails",
-        "running_zero": "Test de {{count}} guardrail...",
-        "running_one": "Test de {{count}} guardrail...",
-        "running_other": "Test de {{count}} guardrails..."
+        "idle_zero": "Tester {{count}} garde-fou",
+        "idle_one": "Tester {{count}} garde-fou",
+        "idle_other": "Tester {{count}} garde-fous",
+        "running_zero": "Test de {{count}} garde-fou...",
+        "running_one": "Test de {{count}} garde-fou...",
+        "running_other": "Test de {{count}} garde-fous..."
       }
     },
     "testPlayground": {
-      "sidebarTitle": "Guardrails",
-      "searchPlaceholder": "Rechercher des guardrails...",
-      "noMatches": "Aucun guardrail ne correspond à votre recherche",
-      "noGuardrails": "Aucun guardrail disponible",
+      "sidebarTitle": "Garde-fous",
+      "searchPlaceholder": "Rechercher des garde-fous...",
+      "noMatches": "Aucun garde-fou ne correspond à votre recherche",
+      "noGuardrails": "Aucun garde-fou disponible",
       "typeLabel": "Type : ",
       "modeLabel": "Mode : ",
       "selectedCount": "<selected/> sur <total/> sélectionné(s)",
-      "title": "Playground de test des guardrails",
+      "title": "Playground de test des garde-fous",
       "emptyState": {
-        "title": "Sélectionnez des guardrails à tester",
-        "description": "Choisissez un ou plusieurs guardrails dans la barre latérale gauche pour commencer à tester et comparer les résultats."
+        "title": "Sélectionnez des garde-fous à tester",
+        "description": "Choisissez un ou plusieurs garde-fous dans la barre latérale gauche pour commencer à tester et comparer les résultats."
       },
       "toast": {
-        "applied_one": "{{count}} guardrail appliqué avec succès",
-        "applied_other": "{{count}} guardrails appliqués avec succès",
-        "failed_one": "{{count}} guardrail a échoué",
-        "failed_other": "{{count}} guardrails ont échoué"
+        "applied_one": "{{count}} garde-fou appliqué avec succès",
+        "applied_other": "{{count}} garde-fous appliqués avec succès",
+        "failed_one": "{{count}} garde-fou a échoué",
+        "failed_other": "{{count}} garde-fous ont échoué"
       }
     },
     "testResults": {
@@ -13060,7 +13060,7 @@
       "outputLabel": "Texte de sortie",
       "charactersLabel": "Caractères :",
       "errorTitle": "<name/> - Erreur",
-      "passedWithoutText": "Validé. Le guardrail n'a renvoyé aucun texte.",
+      "passedWithoutText": "Validé. Le garde-fou n'a renvoyé aucun texte.",
       "toast": {
         "copied": "Résultat copié dans le presse-papiers",
         "copyFailed": "Échec de la copie du résultat"
@@ -13074,7 +13074,7 @@
       },
       "validation": {
         "teamRequired": "Sélectionnez une équipe",
-        "nameRequired": "Saisissez un nom de guardrail",
+        "nameRequired": "Saisissez un nom de garde-fou",
         "modeRequired": "Sélectionnez un mode",
         "apiBaseRequired": "Saisissez l'URL de base de l'API",
         "apiBaseInvalid": "Doit être une URL valide",
@@ -13111,28 +13111,28 @@
         "endpoint": "Endpoint",
         "method": "Méthode",
         "forwardKeyTitle": "Transférer la clé API LiteLLM",
-        "forwardKeyDescription": "Lorsque cette option est activée, la clé API LiteLLM de l'appelant est transmise dans un en-tête <code>Authorization</code> à votre endpoint de guardrail. Cela permet à votre guardrail d'authentifier les appels de modèle avec les identifiants de l'appelant d'origine.",
+        "forwardKeyDescription": "Lorsque cette option est activée, la clé API LiteLLM de l'appelant est transmise dans un en-tête <code>Authorization</code> à votre endpoint de garde-fou. Cela permet à votre garde-fou d'authentifier les appels de modèle avec les identifiants de l'appelant d'origine.",
         "staticHeaders": "En-têtes statiques",
-        "staticHeadersHint": "Envoyés avec chaque requête vers le guardrail.",
+        "staticHeadersHint": "Envoyés avec chaque requête vers le garde-fou.",
         "noStaticHeaders": "Aucun en-tête statique configuré.",
         "removeHeader": "Retirer {{name}}",
         "headerNamePlaceholder": "Nom de l'en-tête (ex. X-API-Key)",
         "headerValuePlaceholder": "Valeur",
         "addStaticHeader": "Ajouter",
         "forwardClientHeaders": "Transférer les en-têtes client",
-        "forwardClientHeadersHint": "Noms d'en-têtes autorisés à être transmis de la requête client au guardrail (ex. x-request-id).",
+        "forwardClientHeadersHint": "Noms d'en-têtes autorisés à être transmis de la requête client au garde-fou (ex. x-request-id).",
         "noForwardClientHeaders": "Aucun en-tête client à transférer configuré.",
         "forwardHeaderPlaceholder": "ex. x-request-id",
         "addForwardHeader": "Ajouter",
         "equivalentConfig": "Configuration équivalente",
-        "separateInstanceNote": "Ce guardrail s'exécute sur une instance distincte. Il reçoit la requête utilisateur et transmet le résultat à l'étape suivante du pipeline. Consultez la <docs>documentation de l'API générique de guardrail LiteLLM</docs> pour les détails de configuration.",
+        "separateInstanceNote": "Ce garde-fou s'exécute sur une instance distincte. Il reçoit la requête utilisateur et transmet le résultat à l'étape suivante du pipeline. Consultez la <docs>documentation de l'API générique de garde-fou LiteLLM</docs> pour les détails de configuration.",
         "testEndpoint": "Tester l'endpoint",
         "approve": "Approuver",
         "reject": "Rejeter"
       },
       "confirm": {
-        "approveTitle": "Approuver le guardrail",
-        "rejectTitle": "Rejeter le guardrail",
+        "approveTitle": "Approuver le garde-fou",
+        "rejectTitle": "Rejeter le garde-fou",
         "approveMessage": "Êtes-vous sûr de vouloir approuver <name/> ? Cela le rendra actif et prêt à l'emploi.",
         "rejectMessage": "Êtes-vous sûr de vouloir rejeter <name/> ? Cela le marquera comme rejeté et en informera l'équipe.",
         "cancel": "Annuler",
@@ -13140,7 +13140,7 @@
         "reject": "Rejeter"
       },
       "toolbar": {
-        "searchPlaceholder": "Rechercher des guardrails...",
+        "searchPlaceholder": "Rechercher des garde-fous...",
         "statusFilterLabel": "Filtrer par statut",
         "statusFilter": {
           "all": "Tous les statuts",
@@ -13148,29 +13148,29 @@
           "active": "Actif",
           "rejected": "Rejeté"
         },
-        "addGuardrail": "Ajouter un guardrail"
+        "addGuardrail": "Ajouter un garde-fou"
       },
       "list": {
         "loading": "Chargement des soumissions…",
-        "empty": "Aucun guardrail ne correspond à vos filtres.",
+        "empty": "Aucun garde-fou ne correspond à vos filtres.",
         "loadFailed": "Échec du chargement des soumissions"
       },
       "submitModal": {
-        "title": "Soumettre un guardrail pour révision",
-        "notice": "Votre guardrail sera envoyé pour révision par un administrateur avant de devenir actif.",
+        "title": "Soumettre un garde-fou pour révision",
+        "notice": "Votre garde-fou sera envoyé pour révision par un administrateur avant de devenir actif.",
         "team": "Équipe",
-        "guardrailName": "Nom du guardrail",
+        "guardrailName": "Nom du garde-fou",
         "guardrailNamePlaceholder": "ex. pii-detection",
         "mode": "Mode",
         "apiBase": "URL de base de l'API",
         "extraParams": "litellm_params supplémentaires (facultatif)",
         "extraParamsHint": "Objet JSON fusionné dans litellm_params. ex. forward_api_key, headers, model, unreachable_fallback",
-        "guardrailInfo": "Informations du guardrail (facultatif)",
+        "guardrailInfo": "Informations du garde-fou (facultatif)",
         "cancel": "Annuler",
         "submit": "Soumettre pour révision"
       },
       "toast": {
-        "submitted": "Guardrail soumis pour révision",
+        "submitted": "Garde-fou soumis pour révision",
         "forwardKeyEnabled": "Transfert de la clé API activé",
         "forwardKeyDisabled": "Transfert de la clé API désactivé",
         "forwardKeyFailed": "Échec de la mise à jour du transfert de la clé API",
@@ -13178,19 +13178,19 @@
         "staticHeadersFailed": "Échec de la mise à jour des en-têtes statiques",
         "forwardHeadersUpdated": "En-têtes client transférés mis à jour",
         "forwardHeadersFailed": "Échec de la mise à jour des en-têtes client transférés",
-        "approved": "Guardrail approuvé",
-        "approveFailed": "Échec de l'approbation du guardrail",
-        "rejected": "Guardrail rejeté",
-        "rejectFailed": "Échec du rejet du guardrail"
+        "approved": "Garde-fou approuvé",
+        "approveFailed": "Échec de l'approbation du garde-fou",
+        "rejected": "Garde-fou rejeté",
+        "rejectFailed": "Échec du rejet du garde-fou"
       }
     },
     "customCode": {
       "title": {
-        "create": "Créer un guardrail personnalisé",
-        "edit": "Modifier le guardrail personnalisé"
+        "create": "Créer un garde-fou personnalisé",
+        "edit": "Modifier le garde-fou personnalisé"
       },
       "description": "Définissez une logique personnalisée avec une syntaxe de type Python",
-      "nameLabel": "Nom du guardrail",
+      "nameLabel": "Nom du garde-fou",
       "namePlaceholder": "ex. block-pii-custom",
       "modeLabel": {
         "tagScoped": "Mode (limité aux tags, lecture seule)",
@@ -13210,7 +13210,7 @@
         "label": "Portée de journalisation uniquement"
       },
       "test": {
-        "title": "Tester votre guardrail",
+        "title": "Tester votre garde-fou",
         "inputLabel": "Entrée de test (JSON)",
         "loadExample": "Charger un exemple :",
         "examples": {
@@ -13242,7 +13242,7 @@
         }
       },
       "contribute": {
-        "title": "Vous avez créé un guardrail utile ?",
+        "title": "Vous avez créé un garde-fou utile ?",
         "description": "Partagez-le avec la communauté et aidez d'autres utilisateurs à construire plus vite",
         "button": "Contribuer un modèle"
       },
@@ -13306,21 +13306,21 @@
       "footer": {
         "autosaveNote": "Les modifications sont enregistrées automatiquement dans le brouillon local",
         "cancel": "Annuler",
-        "save": "Enregistrer le guardrail",
-        "update": "Mettre à jour le guardrail"
+        "save": "Enregistrer le garde-fou",
+        "update": "Mettre à jour le garde-fou"
       },
       "toast": {
-        "nameRequired": "Veuillez saisir un nom de guardrail",
+        "nameRequired": "Veuillez saisir un nom de garde-fou",
         "codeRequired": "Veuillez saisir du code personnalisé",
         "noAccessToken": "Aucun token d'accès disponible",
-        "updated": "Guardrail à code personnalisé mis à jour avec succès",
-        "created": "Guardrail à code personnalisé créé avec succès",
-        "createFailed": "Échec de la création du guardrail : {{error}}",
-        "updateFailed": "Échec de la mise à jour du guardrail : {{error}}"
+        "updated": "Garde-fou à code personnalisé mis à jour avec succès",
+        "created": "Garde-fou à code personnalisé créé avec succès",
+        "createFailed": "Échec de la création du garde-fou : {{error}}",
+        "updateFailed": "Échec de la mise à jour du garde-fou : {{error}}"
       }
     },
     "addForm": {
-      "title": "Créer un guardrail",
+      "title": "Créer un garde-fou",
       "modeDescriptions": {
         "preCall": "Avant l'appel LLM - S'exécute avant l'appel LLM et vérifie l'entrée (Recommandé)",
         "duringCall": "Pendant l'appel LLM - S'exécute en parallèle de l'appel LLM, la réponse étant retenue jusqu'à la fin de la vérification",
@@ -13332,39 +13332,39 @@
       },
       "fields": {
         "name": {
-          "label": "Nom du guardrail",
-          "required": "Veuillez saisir un nom de guardrail",
-          "placeholder": "Saisissez un nom pour ce guardrail"
+          "label": "Nom du garde-fou",
+          "required": "Veuillez saisir un nom de garde-fou",
+          "placeholder": "Saisissez un nom pour ce garde-fou"
         },
         "provider": {
-          "label": "Fournisseur du guardrail",
+          "label": "Fournisseur du garde-fou",
           "required": "Veuillez sélectionner un fournisseur",
-          "placeholder": "Sélectionner un fournisseur de guardrail",
+          "placeholder": "Sélectionner un fournisseur de garde-fou",
           "empty": "Aucun fournisseur correspondant"
         },
         "mode": {
           "label": "Mode",
-          "hint": "Comment le guardrail doit être appliqué",
+          "hint": "Comment le garde-fou doit être appliqué",
           "required": "Veuillez sélectionner un mode"
         },
         "alwaysOn": {
           "label": "Toujours activé",
-          "hint": "Si cette option est activée, ce guardrail sera appliqué à toutes les requêtes par défaut.",
+          "hint": "Si cette option est activée, ce garde-fou sera appliqué à toutes les requêtes par défaut.",
           "placeholder": "Sélectionner une option",
           "yes": "Oui",
           "no": "Non"
         },
         "skipSystemMessages": {
-          "label": "Ignorer les messages système dans le guardrail",
-          "hint": "Guardrails unifiés uniquement : omet role: system de l'entrée d'évaluation du guardrail (chat OpenAI + messages Anthropic). Le modèle reçoit toujours les messages complets. Utiliser la valeur globale par défaut suit litellm_settings.skip_system_message_in_guardrail."
+          "label": "Ignorer les messages système dans le garde-fou",
+          "hint": "Garde-fous unifiés uniquement : omet role: system de l'entrée d'évaluation du garde-fou (chat OpenAI + messages Anthropic). Le modèle reçoit toujours les messages complets. Utiliser la valeur globale par défaut suit litellm_settings.skip_system_message_in_guardrail."
         },
         "skipToolMessages": {
-          "label": "Ignorer les messages d'outils dans le guardrail",
-          "hint": "Guardrails unifiés uniquement : omet role: tool de l'entrée d'évaluation du guardrail (chat OpenAI + messages Anthropic). Le modèle reçoit toujours les messages complets. Utiliser la valeur globale par défaut suit litellm_settings.skip_tool_message_in_guardrail."
+          "label": "Ignorer les messages d'outils dans le garde-fou",
+          "hint": "Garde-fous unifiés uniquement : omet role: tool de l'entrée d'évaluation du garde-fou (chat OpenAI + messages Anthropic). Le modèle reçoit toujours les messages complets. Utiliser la valeur globale par défaut suit litellm_settings.skip_tool_message_in_guardrail."
         }
       },
       "endpoint": {
-        "intro": "Configurez les paramètres pour un type d'appel spécifique. La plupart des guardrails n'en ont pas besoin : ignorez cette étape sauf si vous utilisez un endpoint spécifique comme <code>/v1/realtime</code>.",
+        "intro": "Configurez les paramètres pour un type d'appel spécifique. La plupart des garde-fous n'en ont pas besoin : ignorez cette étape sauf si vous utilisez un endpoint spécifique comme <code>/v1/realtime</code>.",
         "callType": {
           "label": "Type d'appel",
           "placeholder": "Sélectionner un type d'appel",
@@ -13374,7 +13374,7 @@
           "title": "Paramètres /v1/realtime",
           "endSessionAfter": {
             "label": "Mettre fin à la session après X violations",
-            "description": "Ferme automatiquement la session après ce nombre de violations de guardrail. Laissez vide pour ne jamais fermer automatiquement.",
+            "description": "Ferme automatiquement la session après ce nombre de violations de garde-fou. Laissez vide pour ne jamais fermer automatiquement.",
             "placeholder": "ex. 3"
           },
           "onViolation": {
@@ -13390,7 +13390,7 @@
           },
           "message": {
             "label": "Message entendu par l'utilisateur",
-            "description": "Ce que le bot dit à voix haute lorsque ce guardrail se déclenche. Revient au message de violation par défaut si vide.",
+            "description": "Ce que le bot dit à voix haute lorsque ce garde-fou se déclenche. Revient au message de violation par défaut si vide.",
             "placeholder": "ex. Je ne peux pas poursuivre cette conversation. Veuillez nous contacter au 1-800-774-2678."
           }
         }
@@ -13411,19 +13411,19 @@
         "cancel": "Annuler",
         "previous": "Précédent",
         "next": "Suivant",
-        "create": "Créer le guardrail"
+        "create": "Créer le garde-fou"
       },
       "toasts": {
-        "loadFailed": "Échec du chargement de la configuration du guardrail",
+        "loadFailed": "Échec du chargement de la configuration du garde-fou",
         "piiEntityRequired": "Veuillez sélectionner au moins une entité PII pour continuer",
-        "fixHighlightedFields": "Échec de la création du guardrail : veuillez corriger les champs mis en évidence",
+        "fixHighlightedFields": "Échec de la création du garde-fou : veuillez corriger les champs mis en évidence",
         "contentFilterRequired": "Veuillez configurer au moins un paramètre de filtre de contenu (catégorie, motif, mot-clé ou intention concurrentielle)",
         "invalidJson": "JSON invalide dans la configuration",
         "criterionRequired": "Ajoutez au moins un critère d'évaluation",
         "criterionWeights": "La somme des poids des critères doit être égale à 100 % (actuellement {{total}} %)",
         "toolRuleRequired": "Ajoutez au moins une règle d'autorisation d'outil",
-        "created": "Guardrail créé avec succès",
-        "createFailed": "Échec de la création du guardrail : {{message}}"
+        "created": "Garde-fou créé avec succès",
+        "createFailed": "Échec de la création du garde-fou : {{message}}"
       }
     },
     "providerFields": {
@@ -13444,7 +13444,7 @@
     },
     "optionalParams": {
       "title": "Paramètres facultatifs",
-      "defaultDescription": "Configurez des paramètres supplémentaires pour ce fournisseur de guardrail",
+      "defaultDescription": "Configurez des paramètres supplémentaires pour ce fournisseur de garde-fou",
       "boolean": {
         "true": "Vrai",
         "false": "Faux"
@@ -13465,13 +13465,13 @@
         "placeholder": "Sélectionner une option",
         "options": {
           "inherit": "Utiliser la valeur globale par défaut",
-          "yes": "Oui — exclure de l'analyse du guardrail",
+          "yes": "Oui — exclure de l'analyse du garde-fou",
           "no": "Non — toujours inclure dans l'analyse"
         }
       },
       "loggingOnlyScope": {
         "label": "Portée de journalisation uniquement",
-        "hint": "Direction observée par une analyse logging_only. Les analyses d'observation ne bloquent jamais ; pre_call et post_call sur ce guardrail continuent de bloquer.",
+        "hint": "Direction observée par une analyse logging_only. Les analyses d'observation ne bloquent jamais ; pre_call et post_call sur ce garde-fou continuent de bloquer.",
         "placeholder": "Sélectionner une option"
       },
       "continueOnInputFailure": {
@@ -13483,7 +13483,7 @@
       "appliesTo": "{{mode}} s'applique à",
       "placeholder": "Streaming et non-streaming",
       "requestShape": "Format de requête",
-      "requestShapeHint": "Exécutez ce guardrail sur les requêtes en streaming, non-streaming ou les deux, pour chaque mode sélectionné."
+      "requestShapeHint": "Exécutez ce garde-fou sur les requêtes en streaming, non-streaming ou les deux, pour chaque mode sélectionné."
     },
     "pii": {
       "configuration": {
@@ -13519,8 +13519,8 @@
       "noModels": {
         "ariaLabel": "Aucun modèle de décision",
         "title": "Aucun modèle de décision pour le moment",
-        "description": "Ajoutez un modèle de décision pour utiliser ce guardrail. Un modèle apparaît ici dès que son mode est défini sur decisions.",
-        "descriptionForProvider": "Ajoutez un modèle de décision du fournisseur {{provider}} pour utiliser ce guardrail. Un modèle apparaît ici dès que son mode est défini sur decisions.",
+        "description": "Ajoutez un modèle de décision pour utiliser ce garde-fou. Un modèle apparaît ici dès que son mode est défini sur decisions.",
+        "descriptionForProvider": "Ajoutez un modèle de décision du fournisseur {{provider}} pour utiliser ce garde-fou. Un modèle apparaît ici dès que son mode est défini sur decisions.",
         "addModel": "Ajouter un modèle"
       },
       "model": {
@@ -13592,7 +13592,7 @@
       },
       "threshold": {
         "label": "Score minimal pour réussir",
-        "hint": "De 0 à 100. Si la moyenne pondérée des scores de critères est inférieure à cette valeur, le guardrail se déclenche. 80 est une bonne valeur par défaut."
+        "hint": "De 0 à 100. Si la moyenne pondérée des scores de critères est inférieure à cette valeur, le garde-fou se déclenche. 80 est une bonne valeur par défaut."
       },
       "onFailure": {
         "label": "En cas d'échec",
@@ -13621,7 +13621,7 @@
       }
     },
     "toolPermission": {
-      "title": "Guardrail d'autorisation d'outils LiteLLM",
+      "title": "Garde-fou d'autorisation d'outils LiteLLM",
       "description": "Fournissez des motifs regex (ex. {{example}}) pour les noms ou types d'outils et contraignez éventuellement les champs de la charge utile.",
       "addRule": "Ajouter une règle",
       "empty": "Aucune règle d'outil ajoutée pour le moment",
@@ -13659,9 +13659,9 @@
     },
     "info": {
       "loading": "Chargement...",
-      "back": "Retour aux guardrails",
-      "notFound": "Guardrail introuvable",
-      "unnamed": "Guardrail sans nom",
+      "back": "Retour aux garde-fous",
+      "notFound": "Garde-fou introuvable",
+      "unnamed": "Garde-fou sans nom",
       "tabs": {
         "overview": "Vue d'ensemble",
         "settings": "Paramètres"
@@ -13680,42 +13680,42 @@
         "editCode": "Modifier le code"
       },
       "settings": {
-        "heading": "Paramètres du guardrail",
-        "configTooltip": "Le guardrail est défini dans le fichier de configuration et ne peut pas être modifié.",
-        "configDetailsLabel": "Détails du guardrail de configuration",
-        "nameLabel": "Nom du guardrail",
-        "nameRequired": "Veuillez saisir un nom de guardrail",
-        "namePlaceholder": "Saisissez le nom du guardrail",
+        "heading": "Paramètres du garde-fou",
+        "configTooltip": "Le garde-fou est défini dans le fichier de configuration et ne peut pas être modifié.",
+        "configDetailsLabel": "Détails du garde-fou de configuration",
+        "nameLabel": "Nom du garde-fou",
+        "nameRequired": "Veuillez saisir un nom de garde-fou",
+        "namePlaceholder": "Saisissez le nom du garde-fou",
         "defaultOnLabel": "Activé par défaut",
         "defaultOnPlaceholder": "Sélectionner une option",
         "defaultOnOptions": {
           "yes": "Oui",
           "no": "Non"
         },
-        "skipSystemMessagesLabel": "Ignorer les messages système dans le guardrail",
-        "skipSystemMessagesHint": "Guardrails unifiés : omet role: system de l'entrée du guardrail (le LLM reçoit toujours les messages complets). Utiliser la valeur globale par défaut suit litellm_settings.skip_system_message_in_guardrail.",
-        "skipToolMessagesLabel": "Ignorer les messages d'outils dans le guardrail",
-        "skipToolMessagesHint": "Guardrails unifiés : omet role: tool de l'entrée du guardrail (le LLM reçoit toujours les messages complets). Utiliser la valeur globale par défaut suit litellm_settings.skip_tool_message_in_guardrail.",
+        "skipSystemMessagesLabel": "Ignorer les messages système dans le garde-fou",
+        "skipSystemMessagesHint": "Garde-fous unifiés : omet role: system de l'entrée du garde-fou (le LLM reçoit toujours les messages complets). Utiliser la valeur globale par défaut suit litellm_settings.skip_system_message_in_guardrail.",
+        "skipToolMessagesLabel": "Ignorer les messages d'outils dans le garde-fou",
+        "skipToolMessagesHint": "Garde-fous unifiés : omet role: tool de l'entrée du garde-fou (le LLM reçoit toujours les messages complets). Utiliser la valeur globale par défaut suit litellm_settings.skip_tool_message_in_guardrail.",
         "sections": {
           "piiProtection": "Protection PII",
           "providerSettings": "Paramètres du fournisseur",
           "advancedSettings": "Paramètres avancés"
         },
-        "guardrailInfoLabel": "Informations sur le guardrail",
+        "guardrailInfoLabel": "Informations sur le garde-fou",
         "cancel": "Annuler",
         "save": "Enregistrer les modifications"
       },
       "toasts": {
-        "loadFailed": "Échec du chargement des informations du guardrail",
+        "loadFailed": "Échec du chargement des informations du garde-fou",
         "noChanges": "Aucune modification détectée",
-        "updated": "Guardrail mis à jour avec succès",
-        "updateFailed": "Échec de la mise à jour du guardrail"
+        "updated": "Garde-fou mis à jour avec succès",
+        "updateFailed": "Échec de la mise à jour du garde-fou"
       }
     },
     "readOnlyDetails": {
-      "guardrailId": "ID du guardrail",
-      "guardrailName": "Nom du guardrail",
-      "unnamed": "Guardrail sans nom",
+      "guardrailId": "ID du garde-fou",
+      "guardrailName": "Nom du garde-fou",
+      "unnamed": "Garde-fou sans nom",
       "provider": "Fournisseur",
       "defaultOn": "Activé par défaut",
       "yes": "Oui",
@@ -13834,7 +13834,7 @@
         "patternTypePlaceholder": "Choisir un type de motif",
         "noMatches": "Aucun motif correspondant",
         "actionLabel": "Action",
-        "actionDescription": "Choisissez l'action que le guardrail doit effectuer lorsque ce motif est détecté",
+        "actionDescription": "Choisissez l'action que le garde-fou doit effectuer lorsque ce motif est détecté",
         "cancel": "Annuler",
         "add": "Ajouter"
       },
@@ -13846,7 +13846,7 @@
         "regexPlaceholder": "ex. {{example}}",
         "regexHelp": "Saisissez une expression régulière valide pour détecter les données sensibles",
         "actionLabel": "Action",
-        "actionDescription": "Choisissez l'action que le guardrail doit effectuer lorsque ce motif est détecté",
+        "actionDescription": "Choisissez l'action que le garde-fou doit effectuer lorsque ce motif est détecté",
         "cancel": "Annuler",
         "add": "Ajouter"
       },
@@ -13855,7 +13855,7 @@
         "keywordLabel": "Mot-clé",
         "keywordPlaceholder": "Saisissez un mot-clé ou une expression sensible",
         "actionLabel": "Action",
-        "actionDescription": "Choisissez l'action que le guardrail doit effectuer lorsque ce mot-clé est détecté",
+        "actionDescription": "Choisissez l'action que le garde-fou doit effectuer lorsque ce mot-clé est détecté",
         "descriptionLabel": "Description (facultatif)",
         "descriptionPlaceholder": "Expliquez pourquoi ce mot-clé est sensible",
         "cancel": "Annuler",
@@ -13936,11 +13936,11 @@
   },
   "guardrailsMonitor": {
     "page": {
-      "title": "Suivi des guardrails"
+      "title": "Suivi des garde-fous"
     },
     "overview": {
-      "title": "Suivi des guardrails",
-      "description": "Surveillez les performances des guardrails sur l'ensemble des requêtes",
+      "title": "Suivi des garde-fous",
+      "description": "Surveillez les performances des garde-fous sur l'ensemble des requêtes",
       "export": {
         "label": "Exporter les données",
         "comingSoon": "Bientôt disponible"
@@ -13951,12 +13951,12 @@
         "passRate": "Taux de réussite",
         "avgLatency": "Latence moyenne ajoutée",
         "latencyValue": "{{value}} ms",
-        "guardrailCost": "Coût des guardrails",
-        "activeGuardrails": "Guardrails actifs"
+        "guardrailCost": "Coût des garde-fous",
+        "activeGuardrails": "Garde-fous actifs"
       },
       "columns": {
         "status": "Statut",
-        "guardrail": "Guardrail",
+        "guardrail": "Garde-fou",
         "provider": "Fournisseur",
         "requests": "Requêtes",
         "failRate": "Taux d'échec",
@@ -13969,22 +13969,22 @@
       "loadFailed": "Échec du chargement des données. Veuillez réessayer.",
       "empty": "Aucune donnée pour cette période",
       "table": {
-        "title": "Performance des guardrails",
-        "description": "Cliquez sur un guardrail pour afficher les détails, les journaux et la configuration",
+        "title": "Performance des garde-fous",
+        "description": "Cliquez sur un garde-fou pour afficher les détails, les journaux et la configuration",
         "evaluationSettings": "Paramètres d'évaluation"
       },
       "costMath": {
         "title": "Comment ce coût est calculé",
-        "formula": "guardrail + guardrail + … = coût des guardrails",
-        "explanation": "Le coût de chaque guardrail correspond à ses unités par compteur × le prix unitaire de ce compteur issu de la table des coûts. Ouvrez un guardrail pour voir le détail par compteur."
+        "formula": "garde-fou + garde-fou + … = coût des garde-fous",
+        "explanation": "Le coût de chaque garde-fou correspond à ses unités par compteur × le prix unitaire de ce compteur issu de la table des coûts. Ouvrez un garde-fou pour voir le détail par compteur."
       },
       "unpricedTooltip": "{{summary}} : ces unités n'ont pas de prix connu et sont exclues du coût",
-      "openGuardrailRowLabel": "Ouvrir le guardrail {{name}}"
+      "openGuardrailRowLabel": "Ouvrir le garde-fou {{name}}"
     },
     "detail": {
       "loading": "Chargement",
       "back": "Retour à la vue d'ensemble",
-      "loadFailed": "Échec du chargement des détails du guardrail.",
+      "loadFailed": "Échec du chargement des détails du garde-fou.",
       "evaluationSettings": "Paramètres d'évaluation",
       "tabs": {
         "overview": "Vue d'ensemble",
@@ -14003,7 +14003,7 @@
     "usageBreakdown": {
       "ariaLabel": "Utilisation et coût",
       "title": "Utilisation et coût",
-      "description": "Unités facturables déclarées par le fournisseur pour ce guardrail et tarification appliquée par LiteLLM",
+      "description": "Unités facturables déclarées par le fournisseur pour ce garde-fou et tarification appliquée par LiteLLM",
       "empty": "Aucune unité d'utilisation facturable n'a été enregistrée sur cette période.",
       "metrics": {
         "cost": "Coût",
@@ -14034,7 +14034,7 @@
       "unitsMath": {
         "title": "Comment les unités d'utilisation s'additionnent",
         "formula": "compteur + compteur + … = unités d'utilisation",
-        "explanation": "Les unités sont les compteurs facturables déclarés par le fournisseur pour ce guardrail, additionnés sur chaque appel."
+        "explanation": "Les unités sont les compteurs facturables déclarés par le fournisseur pour ce garde-fou, additionnés sur chaque appel."
       }
     },
     "evaluationSettings": {
@@ -14082,7 +14082,7 @@
       "titleWithName": "Journaux — {{name}}",
       "loading": "Chargement…",
       "summary": "Affichage de {{shown}} sur {{total}} entrées",
-      "empty": "Aucun journal pour cette période. Sélectionnez un guardrail et une plage de dates.",
+      "empty": "Aucun journal pour cette période. Sélectionnez un garde-fou et une plage de dates.",
       "sample": "Échantillon :",
       "noMatches": "Aucun journal à afficher. Ajustez les filtres ou la plage de dates."
     },
@@ -16162,7 +16162,7 @@
         "podCount": "{{count}} pods",
         "ipAddress": "Adresse IP",
         "credential": "Identifiant",
-        "guardrail": "Guardrail",
+        "guardrail": "Garde-fou",
         "loadingDetails": "Chargement des données de requête et de réponse…",
         "copied": "Copié !",
         "errorCode": "Code d'erreur :",
@@ -16214,12 +16214,12 @@
         "responseUnavailable": "Données de réponse non disponibles"
       },
       "guardrailJumpLink": {
-        "evaluated_one": "{{count}} guardrail évalué",
-        "evaluated_other": "{{count}} guardrails évalués",
+        "evaluated_one": "{{count}} garde-fou évalué",
+        "evaluated_other": "{{count}} garde-fous évalués",
         "notRun": ", {{count}} non exécutés"
       },
       "guardrailLabel": {
-        "count": "{{count}} guardrails"
+        "count": "{{count}} garde-fous"
       },
       "metadata": {
         "title": "Métadonnées",
@@ -16316,9 +16316,9 @@
         }
       },
       "guardrails": {
-        "title": "Guardrails et conformité aux politiques",
-        "evaluated_one": "{{count}} guardrail évalué",
-        "evaluated_other": "{{count}} guardrails évalués",
+        "title": "Garde-fous et conformité aux politiques",
+        "evaluated_one": "{{count}} garde-fou évalué",
+        "evaluated_other": "{{count}} garde-fous évalués",
         "passedCount": "{{count}} réussis",
         "flaggedCount": "{{count}} signalés",
         "notRunCount": "{{count}} non exécutés",
@@ -16326,7 +16326,7 @@
         "exportLog": "Exporter le journal de conformité",
         "evaluationDetails": "Détails de l'évaluation",
         "durationMs": "{{ms}} ms",
-        "rawResponse": "Réponse brute du guardrail",
+        "rawResponse": "Réponse brute du garde-fou",
         "outcome": {
           "passed": "RÉUSSI",
           "flagged": "SIGNALÉ",
@@ -16344,10 +16344,10 @@
         "lifecycle": {
           "title": "Cycle de vie de la requête",
           "requestReceived": "Requête reçue",
-          "preCall": "Guardrail pré-appel : {{name}}",
+          "preCall": "Garde-fou pré-appel : {{name}}",
           "llmCall": "Appel LLM",
-          "duringCall": "Guardrail en cours d'appel : {{name}}",
-          "postCall": "Guardrail post-appel : {{name}}",
+          "duringCall": "Garde-fou en cours d'appel : {{name}}",
+          "postCall": "Garde-fou post-appel : {{name}}",
           "responseReturned": "Réponse renvoyée",
           "offset": "T+{{ms}} ms"
         },
@@ -16359,8 +16359,8 @@
           "riskTooltip": "Score de risque : {{score}}/10",
           "textRecords_one": "{{value}} enregistrement texte",
           "textRecords_other": "{{value}} enregistrements texte",
-          "costEstimated": "Coût estimé du guardrail (à titre indicatif uniquement ; non comptabilisé dans les dépenses ou les budgets)",
-          "cost": "Coût du guardrail",
+          "costEstimated": "Coût estimé du garde-fou (à titre indicatif uniquement ; non comptabilisé dans les dépenses ou les budgets)",
+          "cost": "Coût du garde-fou",
           "maskedEntities": "Entités masquées"
         },
         "classification": {
@@ -16419,7 +16419,7 @@
         "textCoverage": "texte {{guarded}}/{{total}}",
         "imagesCoverage": "images {{guarded}}/{{total}}",
         "automatedReasoningFindings": "Résultats du raisonnement automatisé",
-        "rawResponse": "Réponse brute du guardrail Bedrock"
+        "rawResponse": "Réponse brute du garde-fou Bedrock"
       },
       "contentFilter": {
         "unknown": "inconnu",
@@ -16815,7 +16815,7 @@
         "organizations": "Organisations",
         "models": "Modèles",
         "agents": "Agents",
-        "guardrails": "Guardrails"
+        "guardrails": "Garde-fous"
       },
       "drawer": {
         "notAvailable": "N/D",
@@ -16991,8 +16991,8 @@
     "copy": "Copier {{label}}"
   },
   "guardrailSelector": {
-    "premiumOnly": "La configuration des guardrails est une fonctionnalité premium.",
-    "placeholder": "Sélectionner des guardrails"
+    "premiumOnly": "La configuration des garde-fous est une fonctionnalité premium.",
+    "placeholder": "Sélectionner des garde-fous"
   },
   "policySelector": {
     "premiumOnly": "La configuration des politiques est une fonctionnalité premium.",
@@ -18511,8 +18511,8 @@
         "serviceAccountKeys": "Clés de compte de service : ",
         "totalKeys": "Total : ",
         "policiesTitle": "Politiques",
-        "loadingGuardrails": "Chargement des guardrails…",
-        "resolvedGuardrails": "Guardrails résolus :",
+        "loadingGuardrails": "Chargement des garde-fous…",
+        "resolvedGuardrails": "Garde-fous résolus :",
         "noPolicies": "Aucune politique configurée"
       },
       "settings": {
@@ -18590,14 +18590,14 @@
         "estimatedOutputTokens": "Tokens de sortie estimés",
         "estimatedOutputTokensPerModel": "Tokens de sortie estimés par modèle",
         "routerSettings": "Paramètres du routeur",
-        "guardrails": "Guardrails",
-        "guardrailsHint": "Sélectionnez les guardrails qui s'appliquent à cette équipe. Les guardrails globaux sont activés par défaut, décochez pour les désactiver. Les autres guardrails sont sur inscription.",
-        "disableGlobalGuardrails": "Désactiver tous les guardrails globaux",
-        "disableGlobalGuardrailsHint": "Coupe-circuit : contourne tous les guardrails globaux pour cette équipe, y compris ceux ajoutés à l'avenir. Pour une désactivation par guardrail, utilisez plutôt la liste déroulante Guardrails ci-dessus.",
+        "guardrails": "Garde-fous",
+        "guardrailsHint": "Sélectionnez les garde-fous qui s'appliquent à cette équipe. Les garde-fous globaux sont activés par défaut, décochez pour les désactiver. Les autres garde-fous sont sur inscription.",
+        "disableGlobalGuardrails": "Désactiver tous les garde-fous globaux",
+        "disableGlobalGuardrailsHint": "Coupe-circuit : contourne tous les garde-fous globaux pour cette équipe, y compris ceux ajoutés à l'avenir. Pour une désactivation par garde-fou, utilisez plutôt la liste déroulante Garde-fous ci-dessus.",
         "requireTraceId": "Exiger un Trace ID",
         "requireTraceIdHint": "Rejette les requêtes LLM, MCP et d'agent de cette équipe qui n'envoient pas de Trace ID (en-tête x-litellm-trace-id, les requêtes LLM peuvent aussi utiliser traceparent ou metadata.trace_id)",
         "policies": "Politiques",
-        "policiesHint": "Appliquez des politiques à cette équipe pour contrôler les guardrails et d'autres paramètres",
+        "policiesHint": "Appliquez des politiques à cette équipe pour contrôler les garde-fous et d'autres paramètres",
         "policiesPlaceholder": "Sélectionner ou saisir des politiques",
         "accessGroups": "Groupes d'accès",
         "accessGroupsHint": "Attribuez des groupes d'accès à cette équipe. Les groupes d'accès contrôlent les modèles, serveurs MCP et agents que cette équipe peut utiliser",
@@ -19265,16 +19265,16 @@
             "upgradeDescription": "Fonctionnalité Premium - Mettez à niveau pour gérer les paramètres du gestionnaire de secrets."
           },
           "guardrails": {
-            "label": "Guardrails",
-            "hint": "Configurez votre premier guardrail",
-            "description": "Sélectionnez des guardrails existants ou saisissez-en de nouveaux",
-            "placeholder": "Sélectionner ou saisir des guardrails"
+            "label": "Garde-fous",
+            "hint": "Configurez votre premier garde-fou",
+            "description": "Sélectionnez des garde-fous existants ou saisissez-en de nouveaux",
+            "placeholder": "Sélectionner ou saisir des garde-fous"
           },
           "disableGlobalGuardrails": {
-            "label": "Désactiver les guardrails globaux",
-            "hint": "Lorsque cette option est activée, cette équipe contourne tous les guardrails configurés pour s'exécuter sur chaque requête (guardrails globaux)",
-            "premiumDescription": "Contourner les guardrails globaux pour cette équipe",
-            "upgradeDescription": "Fonctionnalité Premium - Mettez à niveau pour désactiver les guardrails globaux par équipe"
+            "label": "Désactiver les garde-fous globaux",
+            "hint": "Lorsque cette option est activée, cette équipe contourne tous les garde-fous configurés pour s'exécuter sur chaque requête (garde-fous globaux)",
+            "premiumDescription": "Contourner les garde-fous globaux pour cette équipe",
+            "upgradeDescription": "Fonctionnalité Premium - Mettez à niveau pour désactiver les garde-fous globaux par équipe"
           },
           "requireTraceId": {
             "label": "Exiger un Trace ID",
@@ -19282,7 +19282,7 @@
           },
           "policies": {
             "label": "Politiques",
-            "hint": "Appliquez des politiques à cette équipe pour contrôler les guardrails et d'autres paramètres",
+            "hint": "Appliquez des politiques à cette équipe pour contrôler les garde-fous et d'autres paramètres",
             "description": "Sélectionnez des politiques existantes ou saisissez-en de nouvelles",
             "placeholder": "Sélectionner ou saisir des politiques"
           },
@@ -19518,13 +19518,13 @@
       }
     },
     "guardrailsSelect": {
-      "placeholder": "Sélectionner des guardrails",
-      "empty": "Aucun guardrail trouvé",
+      "placeholder": "Sélectionner des garde-fous",
+      "empty": "Aucun garde-fou trouvé",
       "groups": {
         "global": "Globaux",
         "other": "Autres"
       },
-      "globalChip": "Guardrail global"
+      "globalChip": "Garde-fou global"
     },
     "modelAccess": {
       "groups_one": "le groupe d'accès {{names}}",
@@ -20149,10 +20149,10 @@
       "routing": {
         "title": "Décision de routage",
         "tooltip": "Compression appliquée à l'appel du classificateur qui choisit un niveau, séparément du modèle vers lequel la requête est routée.",
-        "placeholder": "Hériter des guardrails de compression de la requête",
+        "placeholder": "Hériter des garde-fous de compression de la requête",
         "ariaLabel": "Compression de la décision de routage"
       },
-      "empty": "Aucun guardrail de compression trouvé",
+      "empty": "Aucun garde-fou de compression trouvé",
       "model": {
         "title": "Appel du modèle",
         "sameAsRouting": "Identique à la décision de routage",
@@ -20730,11 +20730,11 @@
       "knowledgeBasesTooltip": "Magasins vectoriels à utiliser pour le RAG. Chaque requête vers ce modèle récupérera automatiquement du contexte depuis ces bases de connaissances.",
       "knowledgeBasesHelp": "Sélectionnez les magasins vectoriels à associer. Les requêtes vers ce modèle les utiliseront automatiquement pour le RAG. Configurez les magasins vectoriels dans Outils > Magasins vectoriels.",
       "knowledgeBasesPlaceholder": "Sélectionner des bases de connaissances (facultatif)",
-      "guardrails": "Guardrails",
-      "guardrailsTooltip": "Appliquer des guardrails de sécurité à cette clé pour filtrer le contenu ou faire respecter les politiques",
-      "guardrailsHelp": "Sélectionnez des guardrails existants. Rendez-vous dans l'onglet « Guardrails » pour en créer de nouveaux.",
-      "guardrailsPlaceholder": "Sélectionner ou saisir des guardrails",
-      "guardrailsEmpty": "Saisissez du texte pour ajouter un guardrail",
+      "guardrails": "Garde-fous",
+      "guardrailsTooltip": "Appliquer des garde-fous de sécurité à cette clé pour filtrer le contenu ou faire respecter les politiques",
+      "guardrailsHelp": "Sélectionnez des garde-fous existants. Rendez-vous dans l'onglet « Garde-fous » pour en créer de nouveaux.",
+      "guardrailsPlaceholder": "Sélectionner ou saisir des garde-fous",
+      "guardrailsEmpty": "Saisissez du texte pour ajouter un garde-fou",
       "tags": "Tags",
       "tagsPlaceholder": "Sélectionner ou saisir des tags",
       "tagsEmpty": "Saisissez du texte pour ajouter un tag",
@@ -21624,19 +21624,19 @@
     "addHeader": "Ajouter un en-tête"
   },
   "passThroughGuardrailsSection": {
-    "title": "Guardrails",
-    "description": "Configurez des guardrails pour appliquer des politiques aux requêtes et aux réponses. Les guardrails sont activés sur option pour les endpoints pass-through.",
+    "title": "Garde-fous",
+    "description": "Configurez des garde-fous pour appliquer des politiques aux requêtes et aux réponses. Les garde-fous sont activés sur option pour les endpoints pass-through.",
     "fieldTargeting": {
       "title": "Ciblage par champ",
       "learnMore": "(En savoir plus)",
-      "description": "Indiquez éventuellement quels champs vérifier. Si laissé vide, l'intégralité de la requête/réponse est envoyée au guardrail.",
+      "description": "Indiquez éventuellement quels champs vérifier. Si laissé vide, l'intégralité de la requête/réponse est envoyée au garde-fou.",
       "commonExamples": "Exemples courants :",
       "singleField": "Champ unique",
       "allDocumentText": "Tout le texte dans le tableau documents",
       "allMessageContents": "Tout le contenu des messages"
     },
-    "selectGuardrails": "Sélectionner des guardrails",
-    "selectGuardrailsHint": "Choisissez les guardrails à exécuter sur cet endpoint. Les guardrails au niveau organisation/équipe/clé seront également inclus.",
+    "selectGuardrails": "Sélectionner des garde-fous",
+    "selectGuardrailsHint": "Choisissez les garde-fous à exécuter sur cet endpoint. Les garde-fous au niveau organisation/équipe/clé seront également inclus.",
     "fieldTargetingOptional": "Ciblage par champ (optionnel)",
     "tip": "💡 Astuce : laissez vide pour vérifier l'intégralité de la charge utile",
     "examples": "Exemples :",
@@ -21684,8 +21684,8 @@
       "costPerRequest": "Coût par requête : ${{cost}}",
       "headers": "En-têtes",
       "headersConfigured": "{{headerCount}} en-têtes configurés",
-      "guardrails": "Guardrails",
-      "guardrailsConfigured": "{{guardrailCount}} guardrails configurés",
+      "guardrails": "Garde-fous",
+      "guardrailsConfigured": "{{guardrailCount}} garde-fous configurés",
       "requestFields": "Champs de requête : {{fields}}",
       "responseFields": "Champs de réponse : {{fields}}",
       "usesEntirePayload": "Utilise toute la charge utile"
@@ -21973,10 +21973,10 @@
         "empty": "Aucun groupe attribué"
       },
       "guardrails": {
-        "label": "Guardrails",
-        "hint": "Appliquez des guardrails de sécurité à ce modèle pour filtrer le contenu ou faire respecter des politiques",
-        "placeholder": "Sélectionnez des guardrails existants ou saisissez pour en créer de nouveaux",
-        "empty": "Aucun guardrail attribué"
+        "label": "Garde-fous",
+        "hint": "Appliquez des garde-fous de sécurité à ce modèle pour filtrer le contenu ou faire respecter des politiques",
+        "placeholder": "Sélectionnez des garde-fous existants ou saisissez pour en créer de nouveaux",
+        "empty": "Aucun garde-fou attribué"
       },
       "knowledgeBases": {
         "label": "Bases de connaissances associées (RAG)",
@@ -22297,14 +22297,14 @@
     }
   },
   "guardrailSettingsView": {
-    "empty": "Aucun guardrail configuré",
-    "globalAriaLabel": "Guardrail global",
+    "empty": "Aucun garde-fou configuré",
+    "globalAriaLabel": "Garde-fou global",
     "global": "Global",
     "bypassed": "Contourné pour cette équipe",
     "noneConfigured": "Aucun configuré",
     "teamSpecific": "Spécifique à l'équipe",
-    "title": "Paramètres des guardrails",
-    "description": "Guardrails globaux et spécifiques à l'équipe appliqués à cette équipe"
+    "title": "Paramètres des garde-fous",
+    "description": "Garde-fous globaux et spécifiques à l'équipe appliqués à cette équipe"
   },
   "searchToolSelector": {
     "placeholder": "Sélectionner des outils de recherche (optionnel)",
