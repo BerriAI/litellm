@@ -100518,6 +100518,10 @@
         "supports_vision": false
     },
     "global.zai.glm-5.3": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
+        "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true
+        },
         "cache_creation_input_token_cost": 2.1e-06,
         "cache_creation_input_token_cost_batches": 1.05e-06,
         "cache_creation_input_token_cost_flex": 1.05e-06,
@@ -100556,6 +100560,10 @@
         "alias_of": "global.zai.glm-5.4"
     },
     "us.zai.glm-5.3": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
+        "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true
+        },
         "cache_creation_input_token_cost": 2.31e-06,
         "cache_creation_input_token_cost_batches": 1.155e-06,
         "cache_creation_input_token_cost_flex": 1.155e-06,
@@ -152682,6 +152690,10 @@
         "source": "https://fal.ai/models/kandinsky/video-sr/v2"
     },
     "global.zai.glm-5.4": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
+        "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true
+        },
         "cache_creation_input_token_cost": 1.75e-06,
         "cache_creation_input_token_cost_batches": 8.75e-07,
         "cache_creation_input_token_cost_flex": 8.75e-07,
@@ -152715,6 +152727,10 @@
         "supports_vision": true
     },
     "us.zai.glm-5.4": {
+        "bedrock_supports_converse_cache_point_after_non_pdf_document": true,
+        "bedrock_provider_config": {
+            "supports_converse_cache_point_after_non_pdf_document": true
+        },
         "cache_creation_input_token_cost": 1.925e-06,
         "cache_creation_input_token_cost_batches": 9.625e-07,
         "cache_creation_input_token_cost_flex": 9.625e-07,

@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import reduce
+from functools import lru_cache, reduce
 from typing import Final
 
 from litellm._logging import verbose_logger
@@ -54,10 +54,15 @@ def _warn_when_the_model_is_unidentified(
         return
     if not any(map(_refuses_a_cache_point, messages)):
         return
+    _warn_once(model)
+
+
+@lru_cache(maxsize=256)
+def _warn_once(model: str) -> None:
     verbose_logger.warning(
-        "%s names no model and has no base_model, so a cachePoint right after a non-PDF document goes to Bedrock as "
-        "the caller placed it, which Claude answers with a 400. Set model_info.base_model to the profile's model, or "
-        "model_info.%s to false for a Claude profile and true for a Nova one.",
+        "%s names no model the cost map knows, so a cachePoint right after a non-PDF document goes to Bedrock as the "
+        "caller placed it, which Claude answers with a 400. Set model_info.%s to false for a Claude deployment or "
+        "true for a Nova one, or set model_info.base_model on an application inference profile.",
         model,
         BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG,
     )

@@ -250,10 +250,23 @@ def test_a_mapped_model_outside_claude_and_nova_moves_a_refused_cache_point(
     assert _block_kinds(body) == [["text", "document"]]
 
 
-def test_an_unidentified_profile_arn_warns_how_to_fix_a_refused_cache_point(
+def test_an_unidentified_profile_arn_warns_once_how_to_fix_a_refused_cache_point(
     respx_mock: respx.MockRouter, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
-        _routed_body(respx_mock, _PROFILE_ARN, {})
+    arn: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/warned-profile"
 
-    assert any("base_model" in record.getMessage() and _FLAG in record.getMessage() for record in caplog.records)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        _routed_body(respx_mock, arn, {})
+        _routed_body(respx_mock, arn, {})
+
+    warnings: Final = [message for message in map(logging.LogRecord.getMessage, caplog.records) if _FLAG in message]
+    assert len(warnings) == 1
+    assert arn in warnings[0] and "application inference profile" in warnings[0]
+
+
+def test_a_mapped_glm_model_keeps_its_cache_point_where_the_client_put_it(
+    respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    body: Final = _routed_body(respx_mock, "us.zai.glm-5.4", {})
+
+    assert _block_kinds(body) == [["text", "document", "cachePoint"]]
