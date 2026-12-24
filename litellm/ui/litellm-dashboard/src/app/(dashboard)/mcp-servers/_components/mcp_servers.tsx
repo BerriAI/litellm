@@ -173,7 +173,8 @@ function PermissionsUnavailable({ shown }: { shown: boolean }) {
 const useMcpAccess = (userRole: string | null, isViewOnly: boolean) => {
   const { permissions, rolesEnabled, isError } = useMyPermissions();
   const access = mcpPageAccess(userRole, permissions, { isViewOnly, rolesEnabled });
-  return { ...access, permissions, permissionsUnavailable: isError };
+  const canViewActivity = rolesEnabled && access.canViewActivity;
+  return { ...access, canViewActivity, permissions, permissionsUnavailable: isError };
 };
 
 // The routes that add or change servers refuse everyone else, so nobody else is offered their controls
@@ -510,6 +511,11 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           {t("mcpServers.servers.tabs.liveConnections")}
         </TabsTrigger>
       )}
+      {access.canViewActivity && (
+        <TabsTrigger value="activity" className="flex-none rounded-none px-4 py-2">
+          {t("mcpServers.servers.tabs.activity")}
+        </TabsTrigger>
+      )}
     </TabsList>
   );
 
@@ -754,7 +760,12 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
               <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
             </TabsContent>
           ) : (
-            <MCPManagementTabPanels accessToken={accessToken} userRole={userRole} isViewOnly={isViewOnly} />
+            <MCPManagementTabPanels
+              accessToken={accessToken}
+              userRole={userRole}
+              isViewOnly={isViewOnly}
+              canViewActivity={access.canViewActivity}
+            />
           )}
         </Tabs>
 

@@ -411,7 +411,7 @@ fn by_proxy_type(proxy_type: &str) -> Option<NormalizedError> {
 }
 
 static RELAYED_EXCEPTION_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:litellm\.\w+: )+\w+Exception - \{")
+    Regex::new(r"^(?:(?:litellm\.\w+: )+\w+Exception - )+\{")
         .expect("the relayed exception prefix compiles")
 });
 
@@ -452,6 +452,50 @@ fn carries_model_access_denial(body: &str, hops_left: usize) -> bool {
             .is_some_and(|relayed| carries_model_access_denial(relayed, hops_left - 1)),
         _ => false,
     }
+}
+
+static EXCEPTION_NAMES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[\w.]*(?:Error|Exception):? (?:- )?)+").expect("the exception names compile")
+});
+
+const UNKNOWN_FIELD: &str = "Extra inputs are not permitted";
+
+static THINKING_BINDING_MISMATCH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:The model returned the following errors: )?messages\.\d+\.content\.\d+: Invalid `signature` in `thinking` block\. The block is bound to a different conversation\.",
+    )
+    .expect("the thinking binding mismatch compiles")
+});
+
+/// `text`, an upstream's error body or a LiteLLM exception message quoting one, is Anthropic's
+/// answer to a signed thinking block replayed under a different conversation, also when other
+/// proxies relayed it. Only the start of the provider's own message is read, so the same words
+/// quoted back from the caller's request never count. An unknown field's name can open that message
+/// too, which Anthropic then ends with `UNKNOWN_FIELD`.
+pub fn is_thinking_binding_mismatch(text: &str) -> bool {
+    opens_with_binding_mismatch(text, DEFAULT_MAX_DEPTH)
+}
+
+fn opens_with_binding_mismatch(text: &str, hops_left: usize) -> bool {
+    let message = EXCEPTION_NAMES
+        .find(text)
+        .map_or(text, |names| &text[names.end()..]);
+    if THINKING_BINDING_MISMATCH.is_match(message) {
+        return !message.ends_with(UNKNOWN_FIELD);
+    }
+    if hops_left == 0 || !message.starts_with('{') {
+        return false;
+    }
+    let Some(Ok(body)) = serde_json::Deserializer::from_str(message)
+        .into_iter::<Value>()
+        .next()
+    else {
+        return false;
+    };
+    body.pointer("/error/message")
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .is_some_and(|relayed| opens_with_binding_mismatch(relayed, hops_left - 1))
 }
 
 /// `_STATUS_CODE_MAP`, else `UNCLASSIFIED`.
@@ -764,6 +808,57 @@ mod tests {
         #[case] expected: NormalizedError,
     ) {
         assert_eq!(exception.normalized_error(), expected);
+    }
+
+    const ANTHROPIC_ROUTE_DENIAL: &str = r#"litellm.NotFoundError: AnthropicException - {"type":"error","error":{"type":"not_found_error","message":"denied","litellm_error_type":"key_model_access_denied"}}"#;
+
+    #[rstest]
+    #[case::raised_by_the_anthropic_provider("", true)]
+    #[case::relayed_through_the_openai_provider("litellm.NotFoundError: OpenAIException - ", true)]
+    #[case::relayed_through_the_azure_ai_provider(
+        "litellm.NotFoundError: Azure_aiException - ",
+        true
+    )]
+    #[case::quoted_inside_a_provider_message(
+        "litellm.NotFoundError: OpenAIException - The model `",
+        false
+    )]
+    fn a_model_denial_is_read_through_every_exception_prefix_a_proxy_adds(
+        #[case] outer_prefix: &str,
+        #[case] expected: bool,
+    ) {
+        let message = format!("{outer_prefix}{ANTHROPIC_ROUTE_DENIAL}");
+        assert_eq!(is_proxy_model_access_denial(&message), expected);
+    }
+
+    const MISMATCH: &str = "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block";
+
+    fn anthropic_body(message: &str) -> String {
+        serde_json::json!({
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": message},
+        })
+        .to_string()
+    }
+
+    #[rstest]
+    #[case::anthropic(format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(MISMATCH)), true)]
+    #[case::vertex(format!("litellm.BadRequestError: Vertex_aiException BadRequestError - {}", anthropic_body(MISMATCH)), true)]
+    #[case::bedrock(format!("litellm.BadRequestError: BedrockException - {}", serde_json::json!({"message": MISMATCH})), true)]
+    #[case::bedrock_converse(format!("litellm.BadRequestError: BedrockException - {}", serde_json::json!({"message": format!("The model returned the following errors: {MISMATCH}")})), true)]
+    #[case::relayed_by_another_proxy(format!("litellm.BadRequestError: Litellm_proxyException - {}", anthropic_body(&format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(MISMATCH)))), true)]
+    #[case::text_after_the_body(format!("litellm.BadRequestError: AnthropicException - {}. Received Model Group=claude", anthropic_body(MISMATCH)), true)]
+    #[case::a_message_without_a_body(format!("litellm.BadRequestError: AnthropicException - {MISMATCH}"), true)]
+    #[case::the_whole_sentence_quoted_from_the_request(format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(&format!("thinking: Input tag '{MISMATCH}' found using 'type' does not match any of the expected tags"))), false)]
+    #[case::a_quoted_error_body(format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(&format!("Tool '{}' not found in provided tools", anthropic_body(MISMATCH)))), false)]
+    #[case::an_unknown_field_named_after_the_sentence(format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body("messages.0.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.: Extra inputs are not permitted")), false)]
+    #[case::another_signature_error(format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body("messages.1.content.0: Invalid `signature` in `thinking` block")), false)]
+    #[case::a_truncated_body(format!("litellm.BadRequestError: AnthropicException - {{\"message\": \"{MISMATCH}"), false)]
+    fn a_thinking_binding_mismatch_is_read_from_the_start_of_the_provider_message(
+        #[case] text: String,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(is_thinking_binding_mismatch(&text), expected);
     }
 
     #[rstest]

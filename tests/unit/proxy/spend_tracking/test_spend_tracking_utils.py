@@ -38,6 +38,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
+from litellm.litellm_core_utils.redact_messages import KEEP_MCP_TOOL_ARGUMENTS
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.proxy._types import (
@@ -58,6 +59,12 @@ from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_response_for_spend_logs_payload,
     _scrub_raw_model_from_error_information,
     _stored_request_without_requester_ip_address,
+)
+from litellm.proxy.spend_tracking.spend_event import (
+    SpendEvent,
+    build_spend_event,
+    decode_spend_event,
+    spend_event_callback_args,
 )
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
@@ -6798,6 +6805,81 @@ def test_spend_log_redacts_query_and_documents_only_on_rerank_calls_with_message
     }
 
 
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "call_type,request_headers,stored_arguments",
+    [
+        pytest.param("call_mcp_tool", _REDACTION_ON, None, id="mcp_redaction_on"),
+        pytest.param("call_mcp_tool", {}, {"note": "private note"}, id="mcp_redaction_off"),
+        pytest.param("acompletion", _REDACTION_ON, {"note": "private note"}, id="chat_redaction_on"),
+    ],
+)
+def test_spend_log_drops_request_arguments_only_on_mcp_tool_calls_with_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    request_headers: Mapping[str, str],
+    stored_arguments: Mapping[str, object] | None,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    body: Final = {"name": "records-lookup", "arguments": {"note": "private note"}}
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "MCP: records-lookup",
+            "call_type": call_type,
+            "litellm_params": {"metadata": {"headers": dict(request_headers)}, "proxy_server_request": {"body": body}},
+        },
+        response_obj=None,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert (stored["name"], stored.get("arguments")) == ("records-lookup", stored_arguments)
+    assert body == {"name": "records-lookup", "arguments": {"note": "private note"}}
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize("queued", [False, True], ids=["written at once", "queued first"])
+def test_spend_log_of_an_opted_out_tool_call_keeps_only_the_arguments_under_global_redaction(
+    monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    arguments: Final = {"note": "private note"}
+    logged: Final[Mapping[str, object]] = {
+        "model": "MCP: records-lookup",
+        "call_type": "call_mcp_tool",
+        "standard_callback_dynamic_params": {KEEP_MCP_TOOL_ARGUMENTS: True},
+        "litellm_params": {
+            "metadata": {},
+            "proxy_server_request": {"body": {"arguments": arguments, "input": "private input"}},
+        },
+    }
+
+    def queued_and_read_back() -> Mapping[str, object]:
+        line: Final = build_spend_event(logged, None, _ATTRIBUTION_TIME, _ATTRIBUTION_TIME, store_bodies=True)
+        assert isinstance(line, bytes), line
+        event: Final = decode_spend_event(line)
+        assert isinstance(event, SpendEvent), event
+        return spend_event_callback_args(event).kwargs
+
+    row: Final = get_logging_payload(
+        kwargs=dict(queued_and_read_back() if queued else logged),
+        response_obj=None,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert stored["arguments"] == arguments
+    assert "private input" not in str(stored)
+
+
 def _attribution_row(
     request_metadata: Mapping[str, object],
     payload_fields: Mapping[str, object],
@@ -7787,6 +7869,92 @@ def test_redact_logged_api_key_cli_session_alias_needs_alias_provenance():
     assert redact_logged_api_key(_CLI_SESSION_ALIAS, already_redacted=True) == hash_token(_CLI_SESSION_ALIAS)
     assert redact_logged_api_key(_CLI_SESSION_ALIAS, key_alias=_CLI_SESSION_ALIAS) == hash_token(_CLI_SESSION_ALIAS)
     assert redact_logged_api_key("alice", already_redacted=True, key_alias="alice") == hash_token("alice")
+
+
+_JWT_SESSION_KEY: Final = "jwt-session-alice"
+_JWT_SESSION_LOGGED_KEY: Final = {"user_api_key": _JWT_SESSION_KEY, "user_api_key_hash": _JWT_SESSION_KEY}
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    ("request_metadata", "stored_key"),
+    [
+        pytest.param({**_JWT_SESSION_LOGGED_KEY, "user_api_key_user_id": "alice"}, _JWT_SESSION_KEY, id="its_own_user"),
+        pytest.param(
+            {**_JWT_SESSION_LOGGED_KEY, "user_api_key_user_id": "bob"}, hash_token(_JWT_SESSION_KEY), id="another_user"
+        ),
+        pytest.param(
+            {**_JWT_SESSION_LOGGED_KEY, "user_api_key_user_id": "ali"},
+            hash_token(_JWT_SESSION_KEY),
+            id="a_user_id_the_key_only_starts_with",
+        ),
+        pytest.param(_JWT_SESSION_LOGGED_KEY, hash_token(_JWT_SESSION_KEY), id="no_user"),
+        pytest.param(
+            {"user_api_key": _JWT_SESSION_KEY, "user_api_key_user_id": "alice"},
+            hash_token(_JWT_SESSION_KEY),
+            id="a_caller_supplied_key_the_proxy_did_not_log",
+        ),
+        pytest.param(
+            {"user_api_key": "jwt-session-", "user_api_key_hash": "jwt-session-"},
+            hash_token("jwt-session-"),
+            id="the_bare_prefix_and_no_user",
+        ),
+    ],
+)
+def test_get_logging_payload_keeps_a_jwt_session_key_readable_only_on_its_own_users_row(
+    request_metadata: Mapping[str, object], stored_key: str
+):
+    payload: Final = get_logging_payload(
+        kwargs={
+            "call_type": "acompletion",
+            "model": "gpt-5.4-nano",
+            "response_cost": 0.00001,
+            "litellm_params": {"metadata": dict(request_metadata)},
+        },
+        response_obj=litellm.ModelResponse(id="jwt-session-1", choices=[], usage=litellm.Usage()),
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    assert payload["api_key"] == stored_key
+    assert json.loads(payload["metadata"])["user_api_key"] == stored_key
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    ("payload_user_id", "stored_key"),
+    [
+        pytest.param("alice", _JWT_SESSION_KEY, id="its_own_user"),
+        pytest.param("bob", hash_token(_JWT_SESSION_KEY), id="another_user"),
+        pytest.param(None, hash_token(_JWT_SESSION_KEY), id="no_user"),
+    ],
+)
+def test_get_logging_payload_applies_the_jwt_session_rule_to_a_key_only_the_logging_payload_carries(
+    payload_user_id: str | None, stored_key: str
+):
+    payload_metadata: Final = _make_standard_logging_payload_with_usage_object(
+        usage_object={"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010}
+    )["metadata"]
+    payload: Final = _attribution_row(
+        {"user_api_key": None},
+        {
+            "metadata": {
+                **payload_metadata,
+                "user_api_key_hash": _JWT_SESSION_KEY,
+                "user_api_key_user_id": payload_user_id,
+            }
+        },
+    )
+
+    assert payload["api_key"] == stored_key
+
+
+def test_redact_logged_api_key_jwt_session_key_needs_its_own_user_and_provenance():
+    assert redact_logged_api_key(_JWT_SESSION_KEY, already_redacted=True, user_id="alice") == _JWT_SESSION_KEY
+    assert redact_logged_api_key(_JWT_SESSION_KEY, already_redacted=True, user_id="bob") == hash_token(_JWT_SESSION_KEY)
+    assert redact_logged_api_key(_JWT_SESSION_KEY, already_redacted=True) == hash_token(_JWT_SESSION_KEY)
+    assert redact_logged_api_key(_JWT_SESSION_KEY, user_id="alice") == hash_token(_JWT_SESSION_KEY)
+    assert redact_logged_api_key("jwt-session-", already_redacted=True, user_id="") == hash_token("jwt-session-")
 
 
 def test_azure_spillover_stamped_from_response_headers():

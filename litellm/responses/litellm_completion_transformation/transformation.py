@@ -939,6 +939,79 @@ def _without_paused_turn_thinking(input_items: Sequence[Mapping[str, object]]) -
     )
 
 
+_REPLAYED_TOOL_CALL_ITEM_TYPES: Final = _TOOL_CALL_ITEM_TYPES | {"web_search_call", "tool_search_call"}
+
+
+def _is_unreplayed_tool_step(input_item: Mapping[str, object]) -> bool:
+    item_type: Final = input_item.get("type")
+    return (
+        isinstance(item_type, str)
+        and item_type.endswith("_call")
+        and item_type not in _REPLAYED_TOOL_CALL_ITEM_TYPES
+        and input_item.get("content") is None
+    )
+
+
+def _turns_with_an_unreplayed_tool_step(
+    turns: Sequence[int], input_items: Sequence[Mapping[str, object]]
+) -> frozenset[int]:
+    return frozenset(turn for turn, item in zip(turns, input_items, strict=True) if _is_unreplayed_tool_step(item))
+
+
+def _is_reasoning_only_message(message: object) -> bool:
+    fields: Final = as_str_mapping(message) or {}
+    return (
+        fields.get("role") == "assistant"
+        and fields.get("content") is None
+        and not fields.get("tool_calls")
+        and bool(fields.get("reasoning_content") or fields.get("thinking_blocks"))
+    )
+
+
+def _reasoning_run_as_one_message_with_its_newest_block(run: Sequence[object]) -> ChatCompletionResponseMessage:
+    reasoning: Final = tuple(filter(None, map(as_str_mapping, run)))
+    texts: Final = tuple(str(text) for text in (message.get("reasoning_content") for message in reasoning) if text)
+    blocks: Final = tuple(
+        chain.from_iterable(as_object_list(message.get("thinking_blocks")) or () for message in reasoning)
+    )
+    return cast(  # cast-ok: a reasoning-only assistant message built from the ones it replaces
+        ChatCompletionResponseMessage,
+        {
+            "role": "assistant",
+            "content": None,
+            **({"reasoning_content": "\n".join(texts)} if texts else {}),
+            **({"thinking_blocks": list(blocks[-1:])} if blocks else {}),
+        },
+    )
+
+
+def _with_only_the_newest_thinking_block_per_step(turn: Sequence[_MessageT]) -> Sequence[_MessageT]:
+    """
+    A turn can hold a tool step that is not replayed, such as code execution or
+    remote MCP. Claude wrote its thinking blocks on both sides of that step and
+    rejects them side by side, so each run of reasoning messages in that turn
+    becomes one message with only its newest block.
+    """
+    return tuple(
+        chain.from_iterable(
+            (
+                cast(  # cast-ok: a run of reasoning messages as one reasoning message
+                    _MessageT, _reasoning_run_as_one_message_with_its_newest_block(tuple(run))
+                ),
+            )
+            if is_reasoning
+            else run
+            for is_reasoning, run in groupby(turn, _is_reasoning_only_message)
+        )
+    )
+
+
+def _last_assistant_turn_start(messages: Sequence[object]) -> int:
+    return len(messages) - sum(
+        1 for _ in takewhile(lambda message: message_field(message, "role") == "assistant", reversed(messages))
+    )
+
+
 SessionMessage: TypeAlias = (
     AllMessageValues
     | GenericChatCompletionMessage
@@ -1965,6 +2038,7 @@ class LiteLLMCompletionResponsesConfig:
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
+        request_has_remote_mcp: bool | None = None,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2037,12 +2111,11 @@ class LiteLLMCompletionResponsesConfig:
         sent_input: Final = _without_item_keys(
             read_input, _dropped_item_keys(item_cache_control, tool_call_provider_fields)
         )
+        request_tools: Final = LiteLLMCompletionResponsesConfig.request_tools(responses_api_request)
         names: Final = (
             tool_names
             if tool_names is not None
-            else LiteLLMCompletionResponsesConfig.sent_tool_names(
-                LiteLLMCompletionResponsesConfig.request_tools(responses_api_request), member_name
-            )
+            else LiteLLMCompletionResponsesConfig.sent_tool_names(request_tools, member_name)
         )
         convert_input: Final = partial(
             LiteLLMCompletionResponsesConfig._transform_response_input_param_to_chat_completion_message,
@@ -2053,6 +2126,11 @@ class LiteLLMCompletionResponsesConfig:
             member_name=member_name,
             keep_tool_references=keep_tool_references,
             use_tool_call_cache=use_tool_call_cache,
+            request_has_remote_mcp=(
+                any(tool.get("type") == "mcp" for tool in request_tools or ())
+                if request_has_remote_mcp is None
+                else request_has_remote_mcp
+            ),
         )
         try:
             converted: Final = (
@@ -2292,6 +2370,7 @@ class LiteLLMCompletionResponsesConfig:
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
+        request_has_remote_mcp: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2300,6 +2379,11 @@ class LiteLLMCompletionResponsesConfig:
 
         See ``transform_responses_api_input_to_messages`` for what
         ``replay_reasoning`` means.
+
+        ``request_has_remote_mcp`` is on when the request offers a remote MCP
+        tool. Claude returns no item for a remote MCP step, so the thinking
+        blocks it wrote on both sides of that step arrive in one reasoning item
+        and every turn is read as one that may hold such a step.
         """
         messages: list[
             AllMessageValues
@@ -2313,9 +2397,18 @@ class LiteLLMCompletionResponsesConfig:
         elif isinstance(input, list):
             existing_tool_call_ids: Final[set[str]] = set()
             late_hosted_tool_results: Final = _late_hosted_tool_results_by_search_id(input)
-            for _input in _without_superseded_hosted_searches(
+            input_items: Final = _without_superseded_hosted_searches(
                 _without_paused_turn_thinking(input), late_hosted_tool_results
-            ):
+            )
+            turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
+            turns_with_an_unreplayed_tool_step: Final = (
+                frozenset[int]()
+                if not replay_reasoning
+                else frozenset(turns)
+                if request_has_remote_mcp
+                else _turns_with_an_unreplayed_tool_step(turns, input_items)
+            )
+            for turn, _input in zip(turns, input_items, strict=True):
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,
@@ -2329,6 +2422,14 @@ class LiteLLMCompletionResponsesConfig:
                         use_tool_call_cache=use_tool_call_cache,
                     )
                 )
+
+                if turn in turns_with_an_unreplayed_tool_step and (
+                    _input.get("type") == "reasoning" or _is_unreplayed_tool_step(_input)
+                ):
+                    messages[_last_assistant_turn_start(messages) :] = _with_only_the_newest_thinking_block_per_step(
+                        (*messages[_last_assistant_turn_start(messages) :], *chat_completion_messages)
+                    )
+                    continue
 
                 if LiteLLMCompletionResponsesConfig._is_input_item_function_call(input_item=_input):
                     call_id_raw = _input.get("call_id") or _input.get("id") or ""
@@ -2603,20 +2704,47 @@ class LiteLLMCompletionResponsesConfig:
             ]
         ] = []
 
+        def _run_ends_in_client_tool_calls(run_from_next_message_does: bool, index: int) -> bool:
+            if index + 1 < len(messages) and _role(messages[index + 1]) == "assistant":
+                return run_from_next_message_does
+            return _calls_only_client_tools(messages[index])
+
+        runs_end_in_client_tool_calls: Final[tuple[bool, ...]] = tuple(
+            accumulate(reversed(range(len(messages))), _run_ends_in_client_tool_calls, initial=False)
+        )[:0:-1]
+
         def _continues_into_client_tool_calls(index: int) -> bool:
             """
             Claude can write thinking after text in one turn, which reaches here as
             a text message, then reasoning, then the message with the tool calls.
             Every thinking block of such a turn is replayed, as the tool calls need.
             """
-            following: Final = messages[index + 1] if index + 1 < len(messages) else None
-            if _tool_calls(messages[index]) or _role(following) != "assistant" or _thinking_blocks(following) is None:
-                return False
-            turn_end: Final = next(
-                (later for later in range(index + 1, len(messages)) if _role(messages[later]) != "assistant"),
-                len(messages),
+            return (
+                _thinking_follows_in_turn(index)
+                and not _tool_calls(messages[index])
+                and runs_end_in_client_tool_calls[index]
             )
-            return _calls_only_client_tools(messages[turn_end - 1])
+
+        def _thinking_follows_in_turn(index: int) -> bool:
+            following: Final = messages[index + 1] if index + 1 < len(messages) else None
+            return _role(following) == "assistant" and _thinking_blocks(following) is not None
+
+        def _is_blank_text_between_thinking(index: int, msg: object) -> bool:
+            content: Final = _content(msg)
+            texts: Final = (
+                (content,)
+                if isinstance(content, str)
+                else tuple(
+                    message_field(part, "text") if message_field(part, "type") == "text" else None
+                    for part in parts_of(content)
+                )
+            )
+            return (
+                _thinking_follows_in_turn(index)
+                and _thinking_blocks(msg) is not None
+                and not _tool_calls(msg)
+                and all(isinstance(text, str) and not text.strip() for text in texts)
+            )
 
         for index, msg in enumerate(messages):
             if (
@@ -2631,6 +2759,13 @@ class LiteLLMCompletionResponsesConfig:
             if _role(msg) == "assistant":
                 _apply_pending(msg, pending, _continues_into_client_tool_calls(index))
                 pending = []
+                if _is_blank_text_between_thinking(index, msg):
+                    merged.append(
+                        LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
+                            _reasoning_text(msg), _thinking_blocks(msg) or ()
+                        )
+                    )
+                    continue
             elif pending:
                 # Not followed by an assistant message — keep the reasoning
                 # standalone instead of dropping it.
@@ -4539,7 +4674,10 @@ class LiteLLMCompletionResponsesConfig:
         thinking block is signed over what came before it. Such a turn becomes
         one reasoning item per run of thinking blocks and one message item per
         text, in the order written, so a client that sends the output back
-        returns every block to its place. ``None`` when no thinking follows text.
+        returns every block to its place. A block written after text keeps
+        ``text_offset`` as 0, since its text sits in the message items before it,
+        which tells the request builders it does not open the turn. ``None`` when
+        no thinking follows text.
         """
         match reasoning_items, message_items:
             case [reasoning], [
@@ -4555,12 +4693,20 @@ class LiteLLMCompletionResponsesConfig:
         if written is None:
             return None
         texts: Final = tuple(text for text, _ in written if text)
-        text_counts: Final = tuple(accumulate(bool(text) for text, _ in written))
+        text_counts: Final = tuple(accumulate(1 if text else 0 for text, _ in written))
+        blocks_by_text_count: Final = MappingProxyType(
+            {
+                texts_before: tuple(block for _, (_, block) in run if block is not None)
+                for texts_before, run in groupby(zip(text_counts, written), key=lambda counted: counted[0])
+            }
+        )
         runs: Final = tuple(
             tuple(
-                {key: value for key, value in block.items() if key != "text_offset"}
-                for count, (_, block) in zip(text_counts, written)
-                if count == texts_before and block is not None
+                {
+                    **{key: value for key, value in block.items() if key != "text_offset"},
+                    **({"text_offset": 0} if texts_before else {}),
+                }
+                for block in blocks_by_text_count.get(texts_before, ())
             )
             for texts_before in range(len(texts) + 1)
         )

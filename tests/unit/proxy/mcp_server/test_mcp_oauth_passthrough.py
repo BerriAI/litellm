@@ -10,9 +10,9 @@ Covers:
 import asyncio
 import gzip
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from itertools import count
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -1395,3 +1395,317 @@ async def test_delegate_dashboard_retries_default_metadata_at_first_cooldown(
             assert recovered.effective_token_url == origin + "/token"
             assert not recovered.needs_registration_discovery
             assert requests == ["/metadata", "/metadata", "/.well-known/oauth-authorization-server"]
+
+
+UPSTREAM_MCP_URL: Final = "https://upstream.example.com/mcp"
+UPSTREAM_CHALLENGE: Final = (
+    'Bearer resource_metadata="https://upstream.example.com/.well-known/oauth-protected-resource"'
+)
+
+
+def _api_key_or_oauth_upstream(request: httpx.Request) -> httpx.Response:
+    if request.headers.get("x-api-key") == "valid-upstream-key":
+        return httpx.Response(200, headers={"mcp-session-id": "probe-session"}, json={"result": {}})
+    if request.headers.get("x-api-key") == "key-without-access":
+        return httpx.Response(403)
+    return httpx.Response(401, headers={"www-authenticate": UPSTREAM_CHALLENGE})
+
+
+async def _connect_to_true_passthrough_server(
+    headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    server_fields: Mapping[str, object] = MappingProxyType({}),
+) -> httpx.Response:
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server as mcp_gateway
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+
+    upstream: Final = MCPServer(
+        server_id="tp-extra-headers",
+        name="tp_extra_headers",
+        server_name="tp_extra_headers",
+        alias="tp_extra_headers",
+        url=UPSTREAM_MCP_URL,
+        transport=MCPTransport.http,
+        auth_type=MCPAuth.true_passthrough,
+        extra_headers=["X-API-KEY", "X-Trace-Id"],
+        instructions="configured, so initialize needs no upstream session",
+    ).model_copy(update=dict(server_fields))
+    monkeypatch.setitem(global_mcp_server_manager.registry, upstream.server_id, upstream)
+    monkeypatch.setattr(mcp_gateway, "_SESSION_MANAGERS_INITIALIZED", False)
+    for name, stateless in (("session_manager_stateless", True), ("session_manager_stateful", False)):
+        monkeypatch.setattr(mcp_gateway, name, StreamableHTTPSessionManager(mcp_gateway.server, stateless=stateless))
+    initialize: Final = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "client", "version": "1"},
+        },
+    }
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=mcp_gateway.app), base_url="http://gateway"
+        ) as client:
+            return await client.post(
+                "/tp_extra_headers/mcp",
+                json=initialize,
+                headers=httpx.Headers({"Accept": "application/json, text/event-stream", **headers}, encoding="latin-1"),
+            )
+    finally:
+        await mcp_gateway.shutdown_session_managers()
+
+
+@pytest.mark.parametrize(
+    ("headers", "status", "challenge", "keys_tested"),
+    [
+        ({"X-API-KEY": "valid-upstream-key"}, 200, None, ["valid-upstream-key"]),
+        ({}, 401, UPSTREAM_CHALLENGE, [None]),
+        ({"X-API-KEY": "revoked-upstream-key"}, 401, UPSTREAM_CHALLENGE, ["revoked-upstream-key", None]),
+        ({"X-API-KEY": "key-without-access"}, 401, UPSTREAM_CHALLENGE, ["key-without-access", None]),
+        ({"X-Trace-Id": "trace-1"}, 401, UPSTREAM_CHALLENGE, [None, None]),
+        ({"X-Unlisted": "valid-upstream-key"}, 401, UPSTREAM_CHALLENGE, [None]),
+        ({"X-Trace-Id": "caf\xe9"}, 401, UPSTREAM_CHALLENGE, [None]),
+    ],
+    ids=[
+        "valid-key",
+        "no-credential",
+        "revoked-key",
+        "key-without-access",
+        "trace-id-only",
+        "unlisted-header",
+        "non-ascii-header",
+    ],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_true_passthrough_connects_a_caller_whose_credential_is_a_listed_extra_header(
+    headers: dict[str, str],
+    status: int,
+    challenge: str | None,
+    keys_tested: list[str | None],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    tested: Final = respx_mock.post(UPSTREAM_MCP_URL).mock(side_effect=_api_key_or_oauth_upstream)
+    respx_mock.delete(UPSTREAM_MCP_URL).respond(200)
+
+    response: Final = await _connect_to_true_passthrough_server(headers, monkeypatch)
+
+    assert (response.status_code, response.headers.get("www-authenticate")) == (status, challenge), response.text
+    assert [sent.request.headers.get("x-api-key") for sent in tested.calls] == keys_tested
+
+
+@pytest.mark.parametrize(
+    "server_fields",
+    [{}, {"extra_headers": ["X-Company-Token"]}],
+    ids=["listed", "any-listed-name"],
+)
+@pytest.mark.asyncio
+async def test_true_passthrough_sends_one_test_request_carrying_only_the_listed_headers(
+    server_fields: dict[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    name: Final = "x-company-token" if server_fields else "x-api-key"
+    sent: Final = respx_mock.post(UPSTREAM_MCP_URL).respond(200, json={"result": {}})
+
+    response: Final = await _connect_to_true_passthrough_server(
+        {name: "caller-value", "X-Unlisted": "kept-back"},
+        monkeypatch,
+        {"static_headers": {"X-Static": "admin-value"}, **server_fields},
+    )
+
+    assert response.status_code == 200, response.text
+    assert [
+        (
+            probe.request.headers.get(name),
+            probe.request.headers.get("x-unlisted"),
+            probe.request.headers.get("x-static"),
+        )
+        for probe in sent.calls
+    ] == [("caller-value", None, None)]
+    assert [sent.request.method for sent in respx_mock.calls] == ["POST"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(200, json={"result": {}}),
+        httpx.Response(401),
+        httpx.Response(403),
+        httpx.Response(429),
+        httpx.Response(503),
+        httpx.ReadTimeout,
+        httpx.ConnectError,
+    ],
+    ids=["200", "401-without-a-challenge", "403", "429", "503", "timeout", "connection-error"],
+)
+@pytest.mark.asyncio
+async def test_true_passthrough_connects_unless_the_upstream_challenges_the_test_request(
+    answer: httpx.Response | type[httpx.TransportError],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(UPSTREAM_MCP_URL).mock(
+        **({"return_value": answer} if isinstance(answer, httpx.Response) else {"side_effect": answer})
+    )
+
+    response: Final = await _connect_to_true_passthrough_server({"X-API-KEY": "valid-upstream-key"}, monkeypatch)
+
+    assert response.status_code == 200, response.text
+
+
+class _StreamHeldOpen(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        await asyncio.Event().wait()
+        yield b""
+
+
+@pytest.mark.asyncio
+async def test_true_passthrough_does_not_wait_for_a_reply_stream_held_open(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(UPSTREAM_MCP_URL).respond(
+        200, headers={"content-type": "text/event-stream"}, stream=_StreamHeldOpen()
+    )
+
+    response: Final = await asyncio.wait_for(
+        _connect_to_true_passthrough_server({"X-API-KEY": "valid-upstream-key"}, monkeypatch), 30
+    )
+
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    ("location", "url_checks", "keys_seen_after_redirect", "status"),
+    [
+        ("https://upstream.example.com/v2/mcp", True, ["valid-upstream-key"], 200),
+        ("https://upstream.example.com/v2/mcp", False, ["valid-upstream-key"], 200),
+        ("https://elsewhere.example.net/mcp", True, [], 200),
+        ("https://elsewhere.example.net/mcp", False, [None, None], 401),
+    ],
+    ids=["same-origin", "same-origin-checks-off", "other-origin-not-followed", "other-origin-checks-off-key-dropped"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_true_passthrough_probe_keeps_the_callers_key_on_the_server_origin(
+    location: str,
+    url_checks: bool,
+    keys_seen_after_redirect: list[str | None],
+    status: int,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setattr("litellm.user_url_validation", url_checks)
+    respx_mock.post(UPSTREAM_MCP_URL).respond(307, headers={"location": location})
+    target: Final = respx_mock.post(location).mock(side_effect=_api_key_or_oauth_upstream)
+    respx_mock.delete(location).respond(200)
+
+    response: Final = await _connect_to_true_passthrough_server({"X-API-KEY": "valid-upstream-key"}, monkeypatch)
+
+    assert [sent.request.headers.get("x-api-key") for sent in target.calls] == keys_seen_after_redirect
+    assert response.status_code == status, response.text
+
+
+@pytest.mark.parametrize(
+    "close_outcome",
+    [200, 307, 401, 405, httpx.ReadTimeout, ValueError("malformed session id")],
+    ids=["200", "307-elsewhere", "401", "405", "timeout", "value-error"],
+)
+@pytest.mark.asyncio
+async def test_true_passthrough_probe_closes_the_upstream_session_it_opened(
+    close_outcome: int | type[Exception] | Exception, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    moved_url: Final = "https://upstream.example.com/v2/mcp"
+    respx_mock.post(UPSTREAM_MCP_URL).respond(307, headers={"location": moved_url})
+    respx_mock.post(moved_url).mock(side_effect=_api_key_or_oauth_upstream)
+    closed: Final = respx_mock.delete(moved_url).mock(
+        **(
+            {"return_value": httpx.Response(close_outcome, headers={"location": "https://elsewhere.example.net/mcp"})}
+            if isinstance(close_outcome, int)
+            else {"side_effect": close_outcome}
+        )
+    )
+
+    response: Final = await _connect_to_true_passthrough_server({"X-API-KEY": "valid-upstream-key"}, monkeypatch)
+
+    assert response.status_code == 200, response.text
+    assert [(sent.request.headers["mcp-session-id"], sent.request.headers["x-api-key"]) for sent in closed.calls] == [
+        ("probe-session", "valid-upstream-key")
+    ]
+    assert closed.calls.last.request.extensions["timeout"]["read"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_true_passthrough_waits_at_most_a_second_for_the_session_to_close(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(UPSTREAM_MCP_URL).mock(side_effect=_api_key_or_oauth_upstream)
+    respx_mock.delete(UPSTREAM_MCP_URL).respond(200, stream=_StreamHeldOpen())
+
+    response: Final = await asyncio.wait_for(
+        _connect_to_true_passthrough_server({"X-API-KEY": "valid-upstream-key"}, monkeypatch), 30
+    )
+
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    "headers", [{}, {"X-API-KEY": "valid-upstream-key"}], ids=["no-caller-headers", "no-session-opened"]
+)
+@pytest.mark.asyncio
+async def test_true_passthrough_closes_no_session_it_has_no_reason_to(
+    headers: dict[str, str], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    session: Final = {} if headers else {"mcp-session-id": "probe-session"}
+    respx_mock.post(UPSTREAM_MCP_URL).respond(200, headers=session, json={"result": {}})
+
+    response: Final = await _connect_to_true_passthrough_server(headers, monkeypatch)
+
+    assert response.status_code == 200, response.text
+    assert [sent.request.method for sent in respx_mock.calls] == ["POST"]
+
+
+def _anonymous_or_api_key_upstream(request: httpx.Request) -> httpx.Response:
+    if request.headers.get("x-api-key") in (None, "valid-upstream-key"):
+        return httpx.Response(200, json={"result": {}})
+    return httpx.Response(401, headers={"www-authenticate": UPSTREAM_CHALLENGE})
+
+
+@pytest.mark.parametrize(
+    ("static_headers", "status", "keys_sent"),
+    [
+        ({"X-API-KEY": "admin-key"}, 200, [None]),
+        ({"x-api-key": "admin-key"}, 200, [None]),
+        ({"X-Tenant": "acme"}, 200, ["placeholder-key", None]),
+        (None, 200, ["placeholder-key", None]),
+    ],
+    ids=["static-header-replaces-it", "static-header-in-another-case", "other-static-header", "no-static-header"],
+)
+@pytest.mark.asyncio
+async def test_true_passthrough_connects_a_caller_the_server_accepts_without_its_headers(
+    static_headers: dict[str, str] | None,
+    status: int,
+    keys_sent: list[str | None],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    sent: Final = respx_mock.post(UPSTREAM_MCP_URL).mock(side_effect=_anonymous_or_api_key_upstream)
+
+    response: Final = await _connect_to_true_passthrough_server(
+        {"X-API-KEY": "placeholder-key"}, monkeypatch, {"static_headers": static_headers}
+    )
+
+    assert response.status_code == status, response.text
+    assert [probe.request.headers.get("x-api-key") for probe in sent.calls] == keys_sent

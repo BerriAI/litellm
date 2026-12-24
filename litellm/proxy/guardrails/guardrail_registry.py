@@ -320,13 +320,16 @@ def _team_guardrails_resolve_env_references() -> bool:
     return general_settings_view().get("team_guardrails_resolve_os_environ") is True
 
 
+def team_guardrails_apply_to_all_teams() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("team_guardrails_apply_to_all_teams") is True
+
+
 def _team_scope(team_id: object) -> str | None:
     if not team_id:
         return None
-    from litellm.proxy.proxy_server import general_settings_view
-
-    applies_to_all_teams: Final = general_settings_view().get("team_guardrails_apply_to_all_teams") is True
-    return None if applies_to_all_teams else str(team_id)
+    return None if team_guardrails_apply_to_all_teams() else str(team_id)
 
 
 def _apply_team_origin(callback: CustomGuardrail, team_id: object) -> None:

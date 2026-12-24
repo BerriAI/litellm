@@ -47,6 +47,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_budget_throttle_metadata_is_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
+from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.auth.password_policy import (
     validate_password_not_breached,
     validate_password_policy,
@@ -572,6 +573,13 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
     validate_semantic_cache_metadata(requested, stored)
 
 
+async def _license_blocks_new_user(license_check: LicenseCheck, prisma_client: "PrismaClient") -> bool:
+    if license_check.user_seat_limit() is None:
+        return False
+    billable_users: Final = await UserRepository(prisma_client).count_billable_users()
+    return billable_users > 0 and license_check.is_over_limit(total_users=billable_users)
+
+
 @router.post(
     "/user/new",
     tags=["Internal User management"],
@@ -665,8 +673,7 @@ async def new_user(
         await _check_duplicate_user_email(data.user_email, prisma_client)
 
         # Check if license is over limit
-        billable_users: Final = await UserRepository(prisma_client).count_billable_users()
-        if billable_users and _license_check.is_over_limit(total_users=billable_users):
+        if await _license_blocks_new_user(_license_check, prisma_client):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
@@ -2594,7 +2601,7 @@ async def get_user_key_counts(
     user_ids: list[str] | None = None,
 ) -> Mapping[str, int]:
     """
-    Helper function to get the count of keys for each user using Prisma's count method.
+    Helper function to get the count of keys for each user in one grouped query.
 
     Args:
         prisma_client: The Prisma client instance
@@ -2608,22 +2615,23 @@ async def get_user_key_counts(
     if not user_ids or len(user_ids) == 0:
         return {}
 
-    result: Final[dict[str, int]] = {}
-
-    # Get count for each user_id individually
-    for user_id in user_ids:
-        count = await _verification_token_table(prisma_client).count(
+    grouped: Final = cast(  # cast-ok: prisma group_by returns one row per `by` key with `count=` nested under "_count"
+        "Sequence[Mapping[str, Mapping[str, int]]]",
+        await _verification_token_table(prisma_client).group_by(
+            by=["user_id"],
             where={
-                "user_id": user_id,
+                # bounded-ok: the only caller passes one /user/list page, capped at 100 by the route
+                "user_id": {"in": user_ids},
                 "OR": [
                     {"team_id": None},
                     {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
                 ],
-            }
-        )
-        result[user_id] = count
-
-    return result
+            },
+            count={"user_id": True},
+        ),
+    )
+    counted: Final = {str(row["user_id"]): row.get("_count", {}).get("user_id", 0) for row in grouped}
+    return {user_id: counted.get(user_id, 0) for user_id in user_ids}
 
 
 def _validate_sort_params(

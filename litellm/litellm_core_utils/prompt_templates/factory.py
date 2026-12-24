@@ -65,6 +65,7 @@ from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
     ChatCompletionAssistantToolCall,
+    ChatCompletionAudioObject,
     ChatCompletionFileObject,
     ChatCompletionFileObjectFile,
     ChatCompletionFunctionMessage,
@@ -98,6 +99,8 @@ from .common_utils import (
     native_redacted_thinking_data,
     parse_tool_call_arguments,
     salvage_concatenated_tool_arguments,
+    with_forwarded_text_offsets,
+    without_text_offsets,
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
@@ -1235,7 +1238,7 @@ def _azure_message(message: AllMessageValues) -> AllMessageValues:
 def convert_to_azure_openai_messages(
     messages: list[AllMessageValues],
 ) -> list[AllMessageValues]:
-    return [_azure_message(message) for message in messages]
+    return [_azure_message(without_text_offsets(message)) for message in messages]
 
 
 # ------------------------------------------------------------------------------
@@ -2423,6 +2426,19 @@ def _block_id(block: Mapping[str, object]) -> object:
     return block.get("id")
 
 
+def _unrun_server_tool_uses_around_tool_uses(
+    unrun_server_tool_uses: Sequence[_AnthropicToolInvokeItem], tool_uses: Sequence[_AnthropicToolInvokeItem]
+) -> tuple[_AnthropicToolInvokeItem, ...]:
+    """Claude writes an unrun server call after the tool calls of its reply, except a code run
+    that made one of them. Signed thinking in later turns is bound to that order."""
+    calling_ids: Final = frozenset(
+        message_field(message_field(tool_use, "caller"), "tool_id") for tool_use in tool_uses
+    )
+    callers: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") in calling_ids)
+    others: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") not in calling_ids)
+    return (*callers, *tool_uses, *others)
+
+
 def _unrun_server_tool_use_ids(blocks: Sequence[Mapping[str, object]]) -> frozenset[object]:
     result_ids: Final = frozenset(block.get("tool_use_id") for block in blocks if _is_server_tool_result(block))
     return frozenset(
@@ -2674,15 +2690,6 @@ def _as_assistant_block(block: _AnthropicToolInvokeItem) -> AnthropicMessagesAss
     return cast(AnthropicMessagesAssistantMessageValues, block)
 
 
-def _newest_first_assistant_blocks(
-    messages: Sequence[AllAnthropicPassThroughMessageValues], pending_blocks: Sequence[object]
-) -> Iterator[object]:
-    yield from reversed(pending_blocks)
-    for message in reversed(messages):
-        if message["role"] == "assistant":
-            yield from reversed(parts_of(message["content"]))
-
-
 def _server_tool_mention(block: object) -> tuple[str, bool] | None:
     block_type: Final = message_field(block, "type")
     if block_type == "server_tool_use":
@@ -2694,15 +2701,20 @@ def _server_tool_mention(block: object) -> tuple[str, bool] | None:
     return (tool_use_id, True) if isinstance(tool_use_id, str) else None
 
 
-def _awaits_server_tool_result(tool_use_id: object, newest_first_blocks: Iterable[object]) -> bool:
-    mentions: Final = filter(None, map(_server_tool_mention, newest_first_blocks))
-    return next((not is_result for mentioned_id, is_result in mentions if mentioned_id == tool_use_id), False)
+def _awaits_server_tool_result(
+    tool_use_id: object, unanswered_in_earlier_messages: Container[object], pending_blocks: Sequence[object]
+) -> bool:
+    mentions: Final = filter(None, map(_server_tool_mention, reversed(pending_blocks)))
+    return next(
+        (not is_result for mentioned_id, is_result in mentions if mentioned_id == tool_use_id),
+        tool_use_id in unanswered_in_earlier_messages,
+    )
 
 
 def _carried_server_tool_results(
     tool_results: object,
     tool_calls: Sequence[ChatCompletionAssistantToolCall] | None,
-    earlier_messages: Sequence[AllAnthropicPassThroughMessageValues],
+    unanswered_in_earlier_messages: Container[object],
     pending_blocks: Sequence[object],
     own_blocks: Iterable[object],
 ) -> tuple[AnthropicMessagesAssistantMessageValues, ...]:
@@ -2719,7 +2731,7 @@ def _carried_server_tool_results(
         _as_assistant_block(result)
         for result in results
         if (tool_use_id := result.get("tool_use_id")) not in answered_in_own_blocks
-        and _awaits_server_tool_result(tool_use_id, _newest_first_assistant_blocks(earlier_messages, pending_blocks))
+        and _awaits_server_tool_result(tool_use_id, unanswered_in_earlier_messages, pending_blocks)
     )
 
 
@@ -3793,6 +3805,16 @@ def text_split_at_thinking_blocks(
     return (*zip(texts, blocks), (texts[-1], None))
 
 
+def assistant_content_in_written_order(message: Mapping[str, object]) -> tuple[Mapping[str, object], ...] | None:
+    """The text and thinking blocks of an assistant message as the model wrote them, ``None`` when no thinking follows text."""
+    written: Final = _content_in_written_order(message, message.get("thinking_blocks"))
+    if written is None:
+        return None
+    return tuple(
+        {key: value for key, value in part.items() if key not in _STREAM_ONLY_THINKING_KEYS} for part in written
+    )
+
+
 _WrittenPart: TypeAlias = ChatCompletionTextObject | ChatCompletionThinkingBlock
 
 
@@ -3805,7 +3827,7 @@ def _text_then_block(
                 "ChatCompletionTextObject", {"type": "text", "text": text, **cache_control}
             ),
         )
-        if text
+        if text.strip()
         else ()
     )
     if block is None:
@@ -3819,16 +3841,57 @@ def _text_then_block(
 def _content_in_written_order(
     message: Mapping[str, object], thinking_blocks: object
 ) -> tuple[_WrittenPart, ...] | None:
-    written: Final = text_split_at_thinking_blocks(message.get("content"), thinking_blocks)
+    if message.get("content") == EMPTY_TEXT_PLACEHOLDER:
+        return None
+    written: Final = text_split_at_thinking_blocks(
+        message.get("content"), with_forwarded_text_offsets(message, thinking_blocks)
+    )
     if written is None:
         return None
-    last_text: Final = max(index for index, (text, _) in enumerate(written) if text)
+    last_text: Final = max((index for index, (text, _) in enumerate(written) if text.strip()), default=None)
     cache_control: Final = {"cache_control": message["cache_control"]} if "cache_control" in message else {}
     return tuple(
         itertools.chain.from_iterable(
             _text_then_block(text, block, cache_control if index == last_text else {})
             for index, (text, block) in enumerate(written)
         )
+    )
+
+
+_AssistantContentPart: TypeAlias = (
+    ChatCompletionTextObject
+    | ChatCompletionThinkingBlock
+    | ChatCompletionRedactedThinkingBlock
+    | ChatCompletionImageObject
+    | ChatCompletionAudioObject
+    | ChatCompletionFileObject
+)
+
+
+def _converse_content_in_written_order(
+    message: Mapping[str, object],
+) -> list[_AssistantContentPart] | None:  # mutable-ok: the Converse builders only walk list content
+    """
+    The assistant content with each thinking block where the model wrote it,
+    or ``None`` when the message does not say where its thinking blocks go.
+    """
+    thinking_blocks: Final = message.get("thinking_blocks")
+    written: Final = _content_in_written_order(message, thinking_blocks)
+    if written is not None:
+        return list(written)
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return None
+    parts: Final = cast("list[object]", content)  # cast-ok: isinstance above
+    if not any(_as_thinking_block(item) is not None for item in parts):
+        return None
+    missing: Final = (
+        cast("Sequence[object]", thinking_blocks)  # cast-ok: isinstance on this line's condition
+        if isinstance(thinking_blocks, (list, tuple))
+        else ()
+    )
+    return cast(  # cast-ok: the message's own content parts and thinking blocks
+        "list[_AssistantContentPart]", list(_with_missing_thinking_blocks(parts, missing))
     )
 
 
@@ -4168,7 +4231,7 @@ def anthropic_messages_pt(
                 _carried_server_tool_results(
                     _provider_specific_fields.get("tool_results"),
                     assistant_tool_calls,
-                    new_messages,
+                    unanswered_server_tool_use_ids,
                     assistant_content,
                     parts_of(assistant_content_block.get("content")),
                 )
@@ -4266,7 +4329,7 @@ def anthropic_messages_pt(
                 if text_element is not None:
                     assistant_content.append(text_element)
 
-                for item in (*pending_server_tool_uses, *regular_tool_uses):
+                for item in _unrun_server_tool_uses_around_tool_uses(pending_server_tool_uses, regular_tool_uses):
                     item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
                     if item_id and item_id in unique_tool_ids:
                         continue
@@ -5997,8 +6060,30 @@ def _ensure_document_messages_have_text(
     return [_with_text_when_document_only(message) for message in contents]
 
 
+def _thinking_follows_earlier_text(
+    assistant_content: Sequence[BedrockContentBlock], message: Mapping[str, object]
+) -> bool:
+    """
+    The Responses API sends a turn that wrote thinking after text back as a text
+    message followed by the message with the thinking, whose blocks keep
+    ``text_offset`` to say they do not open the turn.
+    """
+    thinking_blocks: Final = message.get("thinking_blocks")
+    return (
+        isinstance(thinking_blocks, (list, tuple))
+        and any(
+            "text_offset" in block
+            for block in map(as_str_mapping, cast("Sequence[object]", thinking_blocks))  # cast-ok: isinstance above
+            if block is not None
+        )
+        and any("text" in block for block in assistant_content)
+    )
+
+
 def _sort_bedrock_assistant_content_blocks(
     blocks: list[BedrockContentBlock],
+    *,
+    thinking_in_written_order: bool = False,
 ) -> list[BedrockContentBlock]:
     """
     Sort assistant content blocks so that ``text`` blocks appear before
@@ -6015,11 +6100,16 @@ def _sort_bedrock_assistant_content_blocks(
       0 - reasoningContent
       1 - text / image / document / video / other non-tool blocks
       2 - toolUse
+
+    A thinking block is signed over the text written before it, so with
+    ``thinking_in_written_order`` a ``reasoningContent`` block keeps its place
+    among the text blocks. Only a target that takes signed thinking back
+    gets this order.
     """
 
     def _sort_key(block: BedrockContentBlock) -> int:
         if "reasoningContent" in block:
-            return 0
+            return 1 if thinking_in_written_order else 0
         if "toolUse" in block:
             return 2
         if "cachePoint" in block:
@@ -6616,17 +6706,33 @@ class BedrockConverseMessagesProcessor:
                 else:
                     contents.append(BedrockMessageBlock(role="user", content=tool_content))
             assistant_content: list[BedrockContentBlock] = []
+            _thinking_in_written_order = False
             ## MERGE CONSECUTIVE ASSISTANT CONTENT ##
             while msg_i < message_count and messages[msg_i]["role"] == "assistant":
                 assistant_message_block = get_assistant_message_block_or_continue_message(
                     message=messages[msg_i],
                     assistant_continue_message=assistant_continue_message,
                 )
-                _assistant_content = assistant_message_block.get("content", None)
+                _written_content = (
+                    None if drop_signed_thinking else _converse_content_in_written_order(assistant_message_block)
+                )
+                _thinking_in_written_order = (
+                    _thinking_in_written_order
+                    or _written_content is not None
+                    or (
+                        not drop_signed_thinking
+                        and _thinking_follows_earlier_text(assistant_content, assistant_message_block)
+                    )
+                )
+                _assistant_content = (
+                    assistant_message_block.get("content", None) if _written_content is None else _written_content
+                )
                 thinking_blocks = assistant_message_block.get("thinking_blocks")
                 converted_thinking_blocks = (
                     BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
-                        _thinking_in_replay_order(_assistant_content, thinking_blocks),
+                        ()
+                        if _written_content is not None
+                        else _thinking_in_replay_order(_assistant_content, thinking_blocks),
                         to_claude=to_claude,
                         drop_signed=drop_signed_thinking,
                     )
@@ -6640,7 +6746,19 @@ class BedrockConverseMessagesProcessor:
                     assistants_parts: list[BedrockContentBlock] = []
                     for element in _assistant_content:
                         if isinstance(element, dict):
-                            if element["type"] == "text":
+                            if (
+                                _written_content is not None
+                                and (_written_thinking := _as_thinking_block(element)) is not None
+                            ):
+                                assistants_parts = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
+                                    thinking_blocks=BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
+                                        (_written_thinking,),
+                                        to_claude=to_claude,
+                                        drop_signed=drop_signed_thinking,
+                                    ),
+                                    assistant_parts=assistants_parts,
+                                )
+                            elif element["type"] == "text":
                                 # Skip completely empty strings to avoid blank content blocks
                                 if element.get("text", "").strip():
                                     assistants_part = BedrockContentBlock(text=element["text"])
@@ -6710,7 +6828,9 @@ class BedrockConverseMessagesProcessor:
                     _deduplicate_bedrock_content_blocks(assistant_content, "toolUse"), _reasoning_identity
                 )
             )
-            assistant_content = _sort_bedrock_assistant_content_blocks(assistant_content)
+            assistant_content = _sort_bedrock_assistant_content_blocks(
+                assistant_content, thinking_in_written_order=_thinking_in_written_order
+            )
 
             if assistant_content:
                 contents.append(BedrockMessageBlock(role="assistant", content=assistant_content))
@@ -7108,17 +7228,33 @@ def _bedrock_converse_messages_pt(
             else:
                 contents.append(BedrockMessageBlock(role="user", content=tool_content))
         assistant_content: list[BedrockContentBlock] = []
+        _thinking_in_written_order = False
         ## MERGE CONSECUTIVE ASSISTANT CONTENT ##
         while msg_i < message_count and messages[msg_i]["role"] == "assistant":
             assistant_message_block = get_assistant_message_block_or_continue_message(
                 message=messages[msg_i],
                 assistant_continue_message=assistant_continue_message,
             )
-            _assistant_content = assistant_message_block.get("content", None)
+            _written_content = (
+                None if drop_signed_thinking else _converse_content_in_written_order(assistant_message_block)
+            )
+            _thinking_in_written_order = (
+                _thinking_in_written_order
+                or _written_content is not None
+                or (
+                    not drop_signed_thinking
+                    and _thinking_follows_earlier_text(assistant_content, assistant_message_block)
+                )
+            )
+            _assistant_content = (
+                assistant_message_block.get("content", None) if _written_content is None else _written_content
+            )
             thinking_blocks = assistant_message_block.get("thinking_blocks")
             converted_thinking_blocks = (
                 BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
-                    _thinking_in_replay_order(_assistant_content, thinking_blocks),
+                    ()
+                    if _written_content is not None
+                    else _thinking_in_replay_order(_assistant_content, thinking_blocks),
                     to_claude=to_claude,
                     drop_signed=drop_signed_thinking,
                 )
@@ -7132,7 +7268,19 @@ def _bedrock_converse_messages_pt(
                 assistants_parts: list[BedrockContentBlock] = []
                 for element in _assistant_content:
                     if isinstance(element, dict):
-                        if element["type"] == "text":
+                        if (
+                            _written_content is not None
+                            and (_written_thinking := _as_thinking_block(element)) is not None
+                        ):
+                            assistants_parts = BedrockConverseMessagesProcessor.add_thinking_blocks_to_assistant_content(
+                                thinking_blocks=BedrockConverseMessagesProcessor.translate_thinking_blocks_to_reasoning_content_blocks(
+                                    (_written_thinking,),
+                                    to_claude=to_claude,
+                                    drop_signed=drop_signed_thinking,
+                                ),
+                                assistant_parts=assistants_parts,
+                            )
+                        elif element["type"] == "text":
                             # AWS Bedrock doesn't allow empty or whitespace-only text content
                             # Skip completely empty strings to avoid blank content blocks
                             if element.get("text", "").strip():
@@ -7201,7 +7349,9 @@ def _bedrock_converse_messages_pt(
                 _deduplicate_bedrock_content_blocks(assistant_content, "toolUse"), _reasoning_identity
             )
         )
-        assistant_content = _sort_bedrock_assistant_content_blocks(assistant_content)
+        assistant_content = _sort_bedrock_assistant_content_blocks(
+            assistant_content, thinking_in_written_order=_thinking_in_written_order
+        )
 
         if assistant_content:
             contents.append(BedrockMessageBlock(role="assistant", content=assistant_content))

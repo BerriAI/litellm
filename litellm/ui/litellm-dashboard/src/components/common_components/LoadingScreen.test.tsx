@@ -11,4 +11,15 @@ describe("LoadingScreen", () => {
     expect(screen.queryByText(/🚅/)).not.toBeInTheDocument();
     expect(screen.getByText("Loading...")).toBeInTheDocument();
   });
+
+  it("should load the logos from the bundle, which is reachable before the server root path is known", () => {
+    render(<LoadingScreen />);
+    const sources = screen
+      .getAllByRole("img", { name: "LiteLLM" })
+      .map((logo) => decodeURIComponent(logo.getAttribute("src") ?? ""));
+    expect(sources).toEqual([
+      expect.stringContaining("/_next/static/media/litellm_logo.png"),
+      expect.stringContaining("/_next/static/media/litellm_logo_dark.png"),
+    ]);
+  });
 });

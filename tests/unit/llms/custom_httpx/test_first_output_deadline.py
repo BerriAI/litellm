@@ -88,6 +88,14 @@ def test_a_request_sent_before_its_first_output_deadline_waits_for_its_headers_n
     assert sent == {"connect": 5, "read": time_left, "write": time_left, "pool": time_left}
 
 
+@pytest.mark.parametrize("seconds", (1e10, 1e300))
+def test_a_request_under_a_first_output_deadline_too_long_for_a_socket_wait_keeps_the_callers_unbounded_waits(
+    seconds: float,
+) -> None:
+    sent, _ = _timeouts_in_effect(time.monotonic() + seconds)
+    assert sent == _CALLERS_TIMEOUTS.as_dict()
+
+
 def test_a_request_sent_before_its_first_output_deadline_reads_its_body_under_the_callers_own_timeouts() -> None:
     _, body_read = _timeouts_in_effect(time.monotonic() + _FAR_OFF)
     assert body_read == _CALLERS_TIMEOUTS.as_dict()
