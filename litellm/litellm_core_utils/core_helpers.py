@@ -144,6 +144,26 @@ def as_str_mapping(value: object) -> Mapping[str, object] | None:
     return value if isinstance(value, (dict, Mapping)) else None
 
 
+def json_type_description(value: object) -> str:
+    match value:
+        case None:
+            return "null"
+        case bool():
+            return "a boolean"
+        case int():
+            return "an integer"
+        case float():
+            return "a decimal"
+        case str():
+            return "a string"
+        case list():
+            return "an array"
+        case Mapping():
+            return "an object"
+        case _:
+            return type(value).__name__
+
+
 _DECODED_JSON: Final = TypeAdapter(object)
 
 

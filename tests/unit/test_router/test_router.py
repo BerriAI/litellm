@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 import threading
+import uuid
 import warnings
 import wave
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
@@ -2245,23 +2246,29 @@ def test_model_group_info_description_is_the_first_string_one(
     assert info.description == expected
 
 
-def test_model_group_info_warns_with_the_type_of_a_description_it_ignores(caplog: pytest.LogCaptureFixture) -> None:
+def test_model_group_info_warns_once_with_the_type_of_a_description_it_ignores(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model_group: Final = f"reviewer-{uuid.uuid4().hex}"
     router: Final = Router(
         model_list=[
             {
-                "model_name": "reviewer",
+                "model_name": model_group,
                 "litellm_params": {"model": "gpt-4", "api_base": "https://reviewer.example/v1"},
-                "model_info": {"description": 12345},
+                "model_info": {"description": {"text": "nested"}},
             }
         ]
     )
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
-        router.registry().group("reviewer")
+        router.registry().group(model_group)
+        router.registry().group(model_group)
 
     warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "reviewer" in warnings[0] and "int" in warnings[0] and "12345" not in warnings[0]
+    assert warnings == [
+        f"model_info.description of a deployment of {model_group} is an object, not a string, "
+        "so the model group ignores it"
+    ]
 
 
 @pytest.mark.parametrize("chat_deployment_first", [True, False])

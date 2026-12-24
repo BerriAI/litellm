@@ -25,7 +25,7 @@ import builtins
 import dataclasses
 import math
 from collections.abc import Callable, Mapping, Sequence
-from functools import partial
+from functools import lru_cache, partial
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
@@ -47,7 +47,7 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     prepare_response_for_header_attachment,
 )
 from litellm.litellm_core_utils.batch_utils import deployment_supported_endpoints
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit, without
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, coerce_token_limit, json_type_description, without
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_provider
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import resolve_vertex_location_for_cost
@@ -154,6 +154,15 @@ def _without_unpriced_bedrock_base_model(entry: object) -> object:
     if mapping is None or not isinstance(base_model, str) or not unpriced_bedrock_arn(base_model):
         return entry
     return without(mapping, "base_model")
+
+
+@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+def _warn_ignored_description(model_group: str, value_type: str) -> None:
+    verbose_router_logger.warning(
+        "model_info.description of a deployment of %s is %s, not a string, so the model group ignores it",
+        model_group,
+        value_type,
+    )
 
 
 def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, object]:
@@ -470,11 +479,7 @@ class HostModelInfo:
         configured_descriptions: Final = tuple(_configured_model_info(m).get("description") for m in model_list)
         description: Final[str | None] = next((d for d in configured_descriptions if isinstance(d, str)), None)
         for ignored in (d for d in configured_descriptions if d is not None and not isinstance(d, str)):
-            verbose_router_logger.warning(
-                "model_info.description of a deployment of %s has type %s, not str, so the model group ignores it",
-                model_group,
-                type(ignored).__name__,
-            )
+            _warn_ignored_description(model_group, json_type_description(ignored))
         # The wildcard check is asked only for a deployment that is not the group's by name.
         pattern_routes: Final = (
             not serves_team_deployments

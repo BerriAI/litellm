@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
     callable_of,
+    json_type_description,
     normalize_drop_params,
     require_attributes,
 )
@@ -465,32 +466,12 @@ BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = 
 )
 
 
-def _json_type_description(value: object) -> str:
-    match value:
-        case None:
-            return "null"
-        case bool():
-            return "a boolean"
-        case int():
-            return "an integer"
-        case float():
-            return "a decimal"
-        case str():
-            return "a string"
-        case list():
-            return "an array"
-        case Mapping():
-            return "an object"
-        case _:
-            return type(value).__name__
-
-
 class ProxyMistypedBodyParamError(ProxyException):
     def __init__(self, route: str, param: str, expected: str, received: object) -> None:
         super().__init__(
             message=(
                 f"{route}: Invalid type for '{param}': expected {expected}, "
-                f"but got {_json_type_description(received)} instead."
+                f"but got {json_type_description(received)} instead."
             ),
             type="invalid_request_error",
             param=param,
