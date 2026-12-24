@@ -18,6 +18,7 @@ import logging
 # this file is to test litellm/proxy
 
 import asyncio
+import functools
 
 load_dotenv()
 
@@ -1180,6 +1181,57 @@ async def test_audit_callbacks_do_not_count_toward_the_waiting_write_limit(
 
     assert export.await_count == 5
     assert [row["id"] for row in audit_log_store.rows] == [f"audit-{n}" for n in range(5)]
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_audit_writes_larger_than_the_waiting_limit_is_all_stored_when_the_database_is_healthy(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    writes: Final = tuple(
+        _audit_log(datetime.now(timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"}) for n in range(5)
+    )
+    with patch("litellm.proxy.management_helpers.audit_logs._MAX_PENDING_AUDIT_WRITES", 2):
+        await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+        await drain_audit_tasks()
+
+    assert sorted(row["id"] for row in audit_log_store.rows) == [f"audit-{n}" for n in range(5)]
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+async def test_audit_writes_that_waited_behind_an_insert_are_stored_together_in_the_next_one(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    writes: Final = tuple(
+        _audit_log(datetime.now(timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"}) for n in range(5)
+    )
+    audit_log_store.during_attempt = functools.partial(asyncio.sleep, 0)
+
+    await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+
+    assert audit_log_store.attempts == 2, "one insert for the first write, one for the four that waited behind it"
+    assert [row["id"] for row in audit_log_store.rows] == [f"audit-{n}" for n in range(5)]
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+async def test_a_row_the_database_rejects_does_not_lose_the_writes_stored_in_the_same_insert(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    audit_log_store.during_attempt = functools.partial(asyncio.sleep, 0)
+    audit_log_store.next_errors.extend((_database_failure(unavailable=True), _database_failure(unavailable=False)))
+    writes: Final = tuple(
+        _audit_log(datetime.now(timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"}) for n in range(3)
+    )
+
+    await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+    await _wait_for_audit_retries()
+
+    assert sorted(row["id"] for row in audit_log_store.rows) == [f"audit-{n}" for n in range(3)]
     assert audit_failure_metric.callback_names == []
 
 
