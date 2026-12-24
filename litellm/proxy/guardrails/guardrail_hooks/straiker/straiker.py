@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import random
@@ -110,9 +111,13 @@ V3_BLOCK_DECISIONS: Final = frozenset({"block", "deny"})
 V3_UNDECIDED: Final = frozenset({"ask"})
 V3_BLOCKED_TURN_MEMORY: Final = 10_000
 V3_BLOCKED_TURN_TTL_SECONDS: Final = 24 * 60 * 60
-_V3_BLOCKED_TURNS: Final = InMemoryCache(
-    max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS
-)
+
+
+@functools.cache
+def _v3_blocked_turns_of(pool: str) -> InMemoryCache:
+    return InMemoryCache(max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS)
+
+
 # An allowlist: the hook's request dict merges the client body with proxy state (`deployment`
 # carries the resolved credential), so only fields named here are relayed.
 _V3_PROVIDER_BODY_KEYS: Final = frozenset(
@@ -1162,14 +1167,6 @@ class StraikerGuardrail(CustomGuardrail):
         if format_hint is not None and format_hint not in ("anthropic.messages", "openai.chat"):
             raise ValueError(f"format_hint must be 'anthropic.messages' or 'openai.chat'; got {format_hint!r}")
         self.format_hint = format_hint
-        # Blocked conversations by session, so a resend or a conversation grown past a blocked
-        # turn is blocked again here: Straiker de-duplicates turns it has already scored per
-        # session and answers a replay `allow`, whatever the original verdict was (measured
-        # 2026-09-20). Shared by every copy on the same Straiker account in this process, since
-        # a pooled copy that did not see the block would otherwise get that `allow`; another
-        # process asks Straiker.
-        self._v3_blocked_turns = blocked_turns if blocked_turns is not None else _V3_BLOCKED_TURNS
-        self._v3_account = hashlib.sha256(f"{self.api_base}\0{api_key}".encode()).hexdigest()
         self.source = source
         self.max_retries = max(0, int(max_retries))
         self.initial_backoff = max(0.0, float(initial_backoff))
@@ -1204,6 +1201,21 @@ class StraikerGuardrail(CustomGuardrail):
         kwargs.setdefault("supported_event_hooks", list(self.get_supported_event_hooks()))
         super().__init__(**kwargs)  # pyright: ignore[reportArgumentType]  # kwargs splat carries object-typed values
         self.timeout = float(timeout)
+        # Blocked conversations by session, so a resend or a conversation grown past a blocked
+        # turn is blocked again here: Straiker de-duplicates turns it has already scored per
+        # session and answers a replay `allow`, whatever the original verdict was (measured
+        # 2026-09-20). Shared in this process by the copies of one guardrail on one Straiker agent,
+        # since a pooled copy that did not see the block would otherwise get that `allow`; another
+        # process asks Straiker.
+        self._v3_blocked_turns = (
+            blocked_turns
+            if blocked_turns is not None
+            else _v3_blocked_turns_of(
+                hashlib.sha256(
+                    f"{self.guardrail_name}\0{self.api_base}\0{api_key}\0{self.agent_ref}\0{self.client}".encode()
+                ).hexdigest()
+            )
+        )
 
         self.configured_modes = _configured_modes(self.event_hook)
 
@@ -1632,8 +1644,7 @@ class StraikerGuardrail(CustomGuardrail):
             # not remembered: the question that produced it may be harmless.
             if input_type == "request" and prefixes and parsed.blocked_by:
                 self._v3_blocked_turns.set_cache(
-                    f"{self._v3_account}\0{scope}\0{prefixes[-1]}",
-                    _RememberedBlock(message, parsed.blocked_by, parsed.turn_id),
+                    f"{scope}\0{prefixes[-1]}", _RememberedBlock(message, parsed.blocked_by, parsed.turn_id)
                 )
             self._block(
                 request_data=request_data,
@@ -1648,7 +1659,7 @@ class StraikerGuardrail(CustomGuardrail):
         """The block a conversation already earned, when this request repeats or extends a
         conversation this process blocked in the same scope (session or principal)."""
         for prefix in prefixes:
-            remembered: object = self._v3_blocked_turns.get_cache(f"{self._v3_account}\0{scope}\0{prefix}")
+            remembered: object = self._v3_blocked_turns.get_cache(f"{scope}\0{prefix}")
             if isinstance(remembered, _RememberedBlock):
                 if self.verbose:
                     verbose_proxy_logger.info(

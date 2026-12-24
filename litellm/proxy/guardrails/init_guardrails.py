@@ -134,10 +134,13 @@ def _with_weight(params: GuardrailLiteLLMParams, guardrail_name: str | None, wei
     return {**params, "weight": valid_weight}
 
 
+def _pool_type(guardrail: GuardrailTypedDict) -> str:
+    kind: Final = guardrail["litellm_params"]["guardrail"]
+    return "custom code" if "." in kind else kind
+
+
 def _pool_types(guardrails: Sequence[GuardrailTypedDict], name: str) -> frozenset[str]:
-    return frozenset(
-        guardrail["litellm_params"]["guardrail"] for guardrail in guardrails if guardrail["guardrail_name"] == name
-    )
+    return frozenset(_pool_type(guardrail) for guardrail in guardrails if guardrail["guardrail_name"] == name)
 
 
 def _mixed_type_pools(guardrails: Sequence[GuardrailTypedDict]) -> tuple[tuple[str, tuple[str, ...]], ...]:

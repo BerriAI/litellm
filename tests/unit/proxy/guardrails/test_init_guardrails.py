@@ -1132,7 +1132,7 @@ def _aporia_copy(name: str, project: str) -> dict[str, object]:
 
 
 def test_init_guardrails_v2_warns_when_one_guardrail_name_lists_different_guardrail_types(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
 ) -> None:
     import litellm
     from litellm.proxy import proxy_server
@@ -1151,14 +1151,26 @@ def test_init_guardrails_v2_warns_when_one_guardrail_name_lists_different_guardr
         },
     }
 
+    (tmp_path / "custom_callbacks.py").write_text(
+        "from litellm.integrations.custom_guardrail import CustomGuardrail\n\n\n"
+        "class PIIFilterA(CustomGuardrail):\n    pass\n\n\n"
+        "class PIIFilterB(CustomGuardrail):\n    pass\n"
+    )
+    custom_ab_test: Final = [
+        {"guardrail_name": "pii-filter", "litellm_params": {"guardrail": f"custom_callbacks.{name}", "mode": "pre_call"}}
+        for name in ("PIIFilterA", "PIIFilterB")
+    ]
+
     init_guardrails_v2(
         all_guardrails=[
             _aporia_copy("safety", "a"),
             presidio,
             _aporia_copy("aporia-pool", "east"),
             _aporia_copy("aporia-pool", "west"),
+            *custom_ab_test,
         ],
         llm_router=router,
+        config_file_path=str(tmp_path / "config.yaml"),
     )
 
     warnings: Final = [
