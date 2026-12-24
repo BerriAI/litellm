@@ -69,7 +69,7 @@ from litellm.cost.shared.model_resolution import (
     cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
 )
-from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES, is_batch_rate_key
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -484,46 +484,24 @@ def _halves_a_replaced_cache_price(
 
 
 def _is_batchable_cache_price(field: str) -> bool:
-    return (
-        field.startswith("cache_")
-        and _is_token_rate(field)
-        and not field.endswith("_batches")
-        and not field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES)
-    )
+    return field.startswith("cache_") and _is_token_rate(field) and is_batch_rate_key(f"{field}_batches")
 
 
-def _is_own_cache_price_without_batch_rate(
-    field: str, entry: Mapping[str, object], backend_entry: Mapping[str, object]
-) -> bool:
-    flat: Final = next((rate for rate in _FLAT_CACHE_RATES if field.startswith(rate)), field)
+def _batch_rate_ancestors(field: str) -> tuple[str, ...]:
+    tier: Final = _LONG_CONTEXT_TIER.search(field)
+    threshold: Final = "" if tier is None else tier.group(0)
+    window: Final = field.removesuffix(threshold)
+    flat: Final = next((rate for rate in _FLAT_CACHE_RATES if window.startswith(f"{rate}_above_")), None)
+    lineage: Final = (window, *(() if flat is None else (f"{flat}{threshold}", flat)))
+    return tuple(price for price in dict.fromkeys(lineage) if price != field)
+
+
+def _bills_half_of_itself_in_batches(field: str, rates: Mapping[str, object], entry: Mapping[str, object]) -> bool:
     return (
         _is_batchable_cache_price(field)
-        and entry.get(f"{field}_batches") is None
-        and entry.get(f"{flat}_batches") is None
-        and entry.get(field) != backend_entry.get(field)
+        and rates.get(f"{field}_batches") is None
+        and all(entry.get(f"{price}_batches") is None for price in _batch_rate_ancestors(field))
     )
-
-
-def _batch_rate_parent(field: str) -> str | None:
-    tier: Final = _LONG_CONTEXT_TIER.search(field)
-    if tier is not None:
-        return field[: tier.start()]
-    return next((rate for rate in _FLAT_CACHE_RATES if field.startswith(f"{rate}_above_")), None)
-
-
-def _batch_rate_fallbacks(field: str) -> tuple[str, ...]:
-    parent: Final = _batch_rate_parent(field)
-    grandparent: Final = None if parent is None else _batch_rate_parent(parent)
-    return tuple(price for price in (field, parent, grandparent) if price is not None)
-
-
-def _bills_a_batch_rate_derived_for_another_price(
-    field: str, rates: Mapping[str, object], derived_batch_rates: Mapping[str, float]
-) -> bool:
-    billed_from: Final = next(
-        (price for price in _batch_rate_fallbacks(field) if rates.get(f"{price}_batches") is not None), None
-    )
-    return billed_from is not None and billed_from != field and f"{billed_from}_batches" in derived_batch_rates
 
 
 def _with_own_cache_batch_rates(
@@ -533,37 +511,28 @@ def _with_own_cache_batch_rates(
     backend_model: str,
     provider: str | None,
 ) -> Mapping[str, object]:
-    """``prices``, the final rates of a token-priced ``entry`` that sets a flat input rate, with each cache price the
-    entry sets billing batches at half of it. A cost map cache batch rate stays only next to the cost map real-time
-    rate it discounts, so a cache rate the entry replaces bills batches at the batch rate of the rate standing in for
-    it. A cache price equal to the cost map's keeps the cost map's batch rate, and a batch rate the entry sets for a
-    cache price, or for the flat cache price it belongs to, stays the one in force. A cache price whose batch lookup
-    would land on the batch rate derived for another price, such as a cost map 1-hour or long-context write price
-    beside an entry's own write price, bills batches at half of itself."""
+    """``prices``, the final rates of a token-priced ``entry`` that sets a flat input rate, with every cache price
+    billing batches at a batch rate of its own. A cost map cache batch rate stays only next to the cost map real-time
+    rate it discounts, so a cache price equal to the cost map's keeps the cost map's batch rate. A batch rate the entry
+    sets for a cache price, or for the flat cache price it belongs to, stays the one in force. Every other cache price,
+    the entry's own or one it leaves to the cost map, bills batches at half of itself, so a batch never bills a
+    long-context, 1-hour, or 12-hour price at the batch rate of another price."""
     if entry.get("input_cost_per_token") is None or not _is_token_priced(entry):
         return prices
-    backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
-    if backend_entry is None:
-        return prices
-    own_batch_rates: Final = {
-        f"{field}_batches": value * BATCH_DISCOUNT
-        for field, value in entry.items()
-        if isinstance(value, (int, float)) and _is_own_cache_price_without_batch_rate(field, entry, backend_entry)
-    }
+    backend_entry: Final = _backend_cost_entry(host, backend_model, provider) or {}
     kept: Final = {
         field: value
         for field, value in prices.items()
         if entry.get(field) is not None or not _discounts_another_cache_price(field, prices, backend_entry)
     }
-    rates: Final = {**kept, **own_batch_rates}
-    variant_batch_rates: Final = {
-        f"{field}_batches": value * BATCH_DISCOUNT
-        for field, value in prices.items()
-        if isinstance(value, (int, float))
-        and _is_batchable_cache_price(field)
-        and _bills_a_batch_rate_derived_for_another_price(field, rates, own_batch_rates)
+    return {
+        **kept,
+        **{
+            f"{field}_batches": value * BATCH_DISCOUNT
+            for field, value in kept.items()
+            if isinstance(value, (int, float)) and _bills_half_of_itself_in_batches(field, kept, entry)
+        },
     }
-    return {**rates, **variant_batch_rates}
 
 
 def _inherited_unset_prices(
