@@ -69,7 +69,7 @@ from litellm.cost.shared.model_resolution import (
     cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
 )
-from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES, is_batch_rate_key
+from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES, is_batch_rate_key, rate_value
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -496,11 +496,20 @@ def _batch_rate_ancestors(field: str) -> tuple[str, ...]:
     return tuple(price for price in dict.fromkeys(lineage) if price != field)
 
 
+def _sets_a_family_batch_rate(field: str, entry: Mapping[str, object]) -> bool:
+    return any(entry.get(f"{price}_batches") is not None for price in _batch_rate_ancestors(field))
+
+
+def _yields_to_a_family_batch_rate(field: str, entry: Mapping[str, object]) -> bool:
+    price: Final = field.removesuffix("_batches")
+    return price != field and _is_batchable_cache_price(price) and _sets_a_family_batch_rate(price, entry)
+
+
 def _takes_its_own_batch_rate(field: str, rates: Mapping[str, object], entry: Mapping[str, object]) -> bool:
     return (
         _is_batchable_cache_price(field)
         and rates.get(f"{field}_batches") is None
-        and all(entry.get(f"{price}_batches") is None for price in _batch_rate_ancestors(field))
+        and not _sets_a_family_batch_rate(field, entry)
     )
 
 
@@ -535,7 +544,8 @@ def _with_own_cache_batch_rates(
     """``prices``, the final rates of a token-priced ``entry`` that sets a flat input rate, with each cache price the
     entry sets billing batches at half of it. A cost map cache batch rate stays only next to the cost map real-time
     rate it discounts, so a cache price equal to the cost map's keeps the cost map's batch rate, and a batch rate the
-    entry sets for a cache price, or for the flat cache price it belongs to, stays the one in force. A long-context,
+    entry sets for a cache price, or for the flat cache price it belongs to, stays the one in force over the cost map's
+    batch rates for that family. A long-context,
     1-hour, or 12-hour price the entry leaves to the cost map with no batch rate of its own bills batches at half of
     itself, since its batch lookup would otherwise land on the batch rate of another price. Beside a batch input rate
     the entry sets, a family whose flat price has no batch rate either keeps the standard cache rates the calculator
@@ -546,20 +556,25 @@ def _with_own_cache_batch_rates(
     kept: Final = {
         field: value
         for field, value in prices.items()
-        if entry.get(field) is not None or not _discounts_another_cache_price(field, prices, backend_entry)
+        if entry.get(field) is not None
+        or not (
+            _discounts_another_cache_price(field, prices, backend_entry) or _yields_to_a_family_batch_rate(field, entry)
+        )
     }
     own_batch_rates: Final = {
-        f"{field}_batches": value * BATCH_DISCOUNT
+        f"{field}_batches": rate * BATCH_DISCOUNT
         for field, value in kept.items()
-        if isinstance(value, (int, float)) and _is_own_cache_price_without_batch_rate(field, kept, entry, backend_entry)
+        if (rate := rate_value(value)) is not None
+        and _is_own_cache_price_without_batch_rate(field, kept, entry, backend_entry)
     }
     rates: Final = {**kept, **own_batch_rates}
     return {
         **rates,
         **{
-            f"{field}_batches": value * BATCH_DISCOUNT
+            f"{field}_batches": real_time_rate * BATCH_DISCOUNT
             for field, value in rates.items()
-            if isinstance(value, (int, float)) and _bills_the_batch_rate_of_another_price(field, rates, entry)
+            if (real_time_rate := rate_value(value)) is not None
+            and _bills_the_batch_rate_of_another_price(field, rates, entry)
         },
     }
 

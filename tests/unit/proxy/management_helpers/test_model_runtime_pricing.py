@@ -363,6 +363,26 @@ def test_a_batch_rate_the_row_sets_is_listed_as_set(catalog: None) -> None:
     assert batch["output_cost_per_token_batches"] == (0.001, "litellm_params")
 
 
+
+@pytest.mark.parametrize(
+    ("field", "price", "location"),
+    [
+        pytest.param("cache_read_input_token_cost", 0.0001, "litellm_params", id="cache-read-price"),
+        pytest.param("cache_creation_input_token_cost_above_1hr", 0.002, "litellm_params", id="1-hour-write-price"),
+        pytest.param("cache_read_input_token_cost", 0.0001, "model_info", id="cache-read-price-under-model-info"),
+    ],
+)
+def test_the_batch_rate_of_a_cache_price_the_row_sets_is_listed_as_coming_from_that_price(
+    catalog: None, field: str, price: float, location: str
+) -> None:
+    own_price: Final = {field: price}
+    row: Final = _listed(
+        {"input_cost_per_token": 0.001, **(own_price if location == "litellm_params" else {})},
+        {"id": f"rp-own-{field}-{location}", **(own_price if location == "model_info" else {})},
+    )
+
+    assert _batch_sources(row)[f"{field}_batches"] == (pytest.approx(price / 2), location)
+
 def test_a_deployment_with_its_own_price_is_custom_priced_even_when_that_price_resolves_no_billing_row(
     catalog: None,
 ) -> None:
