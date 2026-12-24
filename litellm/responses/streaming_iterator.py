@@ -1651,6 +1651,8 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         return event
 
     async def _next_event(self) -> ResponsesAPIStreamingResponse:
+        if self.finished:
+            raise StopAsyncIteration
         try:
             self._check_max_streaming_duration()
             while True:
@@ -1698,6 +1700,11 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.finished = True
             self._handle_failure(self._with_deployment_debug_info(e))
             raise e
+        finally:
+            if self.completed_response is not None or self.finished:
+                self.finished = True
+                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                    await self.aclose()
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in async context"""
@@ -1755,6 +1762,8 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             return self._next_chunk()
 
     def _next_chunk(self) -> ResponsesAPIStreamingResponse:
+        if self.finished:
+            raise StopIteration
         try:
             self._check_max_streaming_duration()
             while True:
@@ -1800,6 +1809,11 @@ class SyncResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.finished = True
             self._handle_failure(self._with_deployment_debug_info(e))
             raise e
+        finally:
+            if self.completed_response is not None or self.finished:
+                self.finished = True
+                with contextlib.suppress(Exception):
+                    self.close()
 
     def _handle_logging_completed_response(self):
         """Handle logging for completed responses in sync context"""

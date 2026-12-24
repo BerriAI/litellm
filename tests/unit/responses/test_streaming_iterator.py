@@ -11,7 +11,7 @@ import json
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -46,6 +46,7 @@ from litellm.responses.streaming_iterator import (
 from litellm.types.llms.openai import (
     ResponseAPIUsage,
     ResponseCompletedEvent,
+    ResponseCreatedEvent,
     ResponseIncompleteEvent,
     ResponsesAPIResponse,
     ResponsesAPIStreamEvents,
@@ -2526,6 +2527,97 @@ def _openai_stream_of(*events: Mapping[str, object]) -> httpx.Response:
         headers={"content-type": "text/event-stream"},
         content=b"".join(_sse_event(dict(event)) for event in events),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", (False, True))
+@pytest.mark.parametrize(
+    ("first", "following"),
+    (
+        ("completed", None),
+        ("incomplete", "completed"),
+        ("completed", "incomplete"),
+        ("failed", "completed"),
+        ("completed", "error"),
+        ("error", "completed"),
+        ("completed", "open"),
+    ),
+)
+async def test_stream_stops_at_first_terminal_event(is_async: bool, first: str, following: str | None) -> None:
+    def frame(status: str, tokens: int) -> bytes:
+        if status == "error":
+            return _sse_event({"error": {"type": "invalid_request_error", "message": "bad input"}})
+        return _sse_event(
+            {
+                "type": "response.created" if status == "in_progress" else f"response.{status}",
+                "response": {
+                    "id": f"resp_{tokens}",
+                    "object": "response",
+                    "created_at": 1,
+                    "model": "test-model",
+                    "status": status,
+                    "output": [],
+                    "usage": {"input_tokens": 1, "output_tokens": tokens, "total_tokens": tokens + 1},
+                    "error": {"code": "server_error", "message": "failed"} if status == "failed" else None,
+                },
+            }
+        )
+
+    read_past_end: Final = Mock()
+
+    def frames() -> Iterator[bytes]:
+        yield frame("in_progress", 16)
+        yield _sse_event(
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "hi",
+            }
+        )
+        yield frame(first, 16)
+        read_past_end()
+        if following == "open":
+            pytest.fail("The upstream has no more data and is still open")
+        if following:
+            yield frame(following, 15)
+            yield frame("error", 0)
+
+    async def async_frames() -> AsyncIterator[bytes]:
+        for chunk in frames():
+            yield chunk
+
+    response: Final = httpx.Response(200, content=async_frames() if is_async else frames())
+    iterator_type: Final = ResponsesAPIStreamingIterator if is_async else SyncResponsesAPIStreamingIterator
+    stream: Final = iterator_type(
+        response=response,
+        model="test-model",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_openai_logging_obj(),
+        custom_llm_provider="openai",
+    )
+
+    async def read() -> ResponsesAPIStreamingResponse | None:
+        return await anext(stream, None) if isinstance(stream, ResponsesAPIStreamingIterator) else next(stream, None)
+
+    created: Final = await read()
+    delta: Final = await read()
+    assert isinstance(created, ResponseCreatedEvent)
+    assert delta is not None and delta.type == "response.output_text.delta"
+    if first in ("failed", "error"):
+        with pytest.raises(MidStreamFallbackError if first == "failed" else litellm.BadRequestError):
+            await read()
+    else:
+        terminal: Final = await read()
+        assert isinstance(terminal, (ResponseCompletedEvent, ResponseIncompleteEvent))
+        assert terminal.type == f"response.{first}"
+        assert terminal.response.usage is not None and terminal.response.usage.output_tokens == 16
+        assert terminal.response.id == created.response.id
+    assert await read() is None
+    assert await read() is None
+    read_past_end.assert_not_called()
+    assert response.is_closed
 
 
 def _off_loop_stream(terminal_type: str, usage: Mapping[str, object] | None) -> httpx.Response:
