@@ -85,8 +85,16 @@ class TestIsInertMigration:
             '-- comment\nCREATE INDEX "ix" ON "t" ("a");',
             "/* c */ ALTER TABLE t ADD COLUMN a TEXT",
             'SELECT 1; DROP INDEX "ix";',
+            'SELECT 1; -- why\rDROP INDEX "ix";',
         ),
-        ids=("select-2", "select-from", "index-after-comment", "alter-after-block-comment", "drop-after-select-1"),
+        ids=(
+            "select-2",
+            "select-from",
+            "index-after-comment",
+            "alter-after-block-comment",
+            "drop-after-select-1",
+            "drop-after-a-carriage-return",
+        ),
     )
     def test_any_statement_is_not_inert(self, script: str):
         assert is_inert_migration(script) is False
@@ -131,6 +139,8 @@ class TestIsAdditiveMigration:
             'CREATE INDEX CONCURRENTLY IF NOT EXISTS "ix" ON "t" ("a");',
             'DO $$ BEGIN CREATE TABLE IF NOT EXISTS "t" ("a" INT); END $$;',
             'CREATE TABLE IF NOT EXISTS "t" ("a" INT); INSERT INTO "t" VALUES (1);',
+            'CREATE TABLE IF NOT EXISTS "t" ("a" INT) /* ( /* nested */ */; DELETE FROM "u";',
+            'CREATE TABLE IF NOT EXISTS "t" ("a" INT); -- why\rDELETE FROM "u";',
         ),
         ids=(
             "delete-after-dashes-in-a-string",
@@ -141,6 +151,8 @@ class TestIsAdditiveMigration:
             "concurrent-index",
             "dollar-quoted-body",
             "insert-after-a-table",
+            "delete-after-a-nested-comment",
+            "delete-after-a-carriage-return",
         ),
     )
     def test_any_statement_that_can_change_existing_state_is_not_additive(self, script: str):

@@ -180,7 +180,7 @@ def baseline_current_schema(
     )
 
 
-_LINE_COMMENT_RE: Final = re.compile(r"--[^\n]*")
+_LINE_COMMENT_RE: Final = re.compile(r"--[^\n\r]*")
 _BLOCK_COMMENT_RE: Final = re.compile(r"/\*.*?\*/", re.DOTALL)
 _NO_OP_STATEMENT_RE: Final = re.compile(r"^\s*SELECT\s+1\s*$", re.IGNORECASE)
 
@@ -193,10 +193,11 @@ def is_inert_migration(script: str) -> bool:
 
 
 _SQL_TOKEN_RE: Final = re.compile(
-    r"(?P<comment>--[^\n]*|/\*(?:(?!/\*).)*?\*/)|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[;,()]|[^'\";,()/-]+|[/-]",
+    r"(?P<comment>--[^\n\r]*|/\*(?:(?!/\*).)*?\*/)|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[;,()]|[^'\";,()/-]+|[/-]",
     re.DOTALL,
 )
 _UNSCANNED_CHARACTERS: Final = frozenset("$\\\0")
+_COMMENT_MARKER_RE: Final = re.compile(r"/\*|\*/")
 _SEPARATOR: Final = "\0"
 _NAME: Final = r'(?:"(?:[^"]|"")*"|\w+)'
 _ADD_COLUMN_IF_NOT_EXISTS: Final = r"ADD\s+(?:COLUMN\s+)?IF\s+NOT\s+EXISTS\b.*"
@@ -213,15 +214,20 @@ _ADDITIVE_STATEMENT_RE: Final = re.compile(
 
 def _statements(script: str) -> tuple[tuple[str, ...], ...] | None:
     """Each statement as its top-level comma-separated clauses, comments dropped and whitespace collapsed.
-    None when the script has dollar quotes, backslash escapes or text outside the tokens read here, so a
-    statement Postgres would run is never hidden inside what looks like a string or a comment."""
+    None when the script has dollar quotes, backslash escapes, a nested comment, unbalanced parentheses or text
+    outside the tokens read here, so a statement Postgres would run is never hidden inside what looks like a string,
+    a comment or a parenthesis."""
     if not _UNSCANNED_CHARACTERS.isdisjoint(script):
         return None
     tokens: Final = tuple(_SQL_TOKEN_RE.finditer(script))
     if sum(len(token.group(0)) for token in tokens) != len(script):
         return None
     texts: Final = tuple(" " if token.lastgroup == "comment" else token.group(0) for token in tokens)
+    if _COMMENT_MARKER_RE.search("".join(texts)):
+        return None
     depths: Final = tuple(itertools.accumulate(int(text == "(") - int(text == ")") for text in texts))
+    if any(depth < 0 or (text == ";" and depth != 0) for text, depth in zip(texts, depths, strict=True)):
+        return None
     marked: Final = "".join(
         _SEPARATOR + text if text in (";", ",") and depth == 0 else text
         for text, depth in zip(texts, depths, strict=True)
@@ -389,7 +395,7 @@ def roll_back_interrupted_additive_migration(
         (unfinished[0].id,),
     )
     if result.rowcount != 1:
-        raise RuntimeError("Could not roll back the interrupted migration history row; retry startup.")
+        return False
     logger.warning(
         "Migration %s stopped before Prisma recorded whether it succeeded, as when its process is killed. It only "
         "adds tables, indexes and columns that do not exist yet, so its history row was marked rolled back and it "
