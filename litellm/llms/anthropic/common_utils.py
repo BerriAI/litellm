@@ -2248,8 +2248,8 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     Anthropic runs the advisor itself, so it needs its own model id where the caller wrote a proxy model name.
     The name is looked up for the caller of ``request`` the way its ``model`` is, so a team's own deployments win
     and another team's are never used. A lookup whose matches Anthropic can't run is passed over for the next one,
-    down to the deployments every team shares, and a routing group is read before the wildcard routes its name
-    matches. Names the proxy router doesn't serve from an Anthropic deployment are returned as written, and so is
+    down to the deployments every team shares, and a routing group or a shared model of that exact name is read
+    before the wildcard routes its name matches. Names the proxy router doesn't serve from an Anthropic deployment are returned as written, and so is
     one of Anthropic's own model ids unless a model group has exactly that name: an alias or a wildcard route never
     replaces it.
     """
@@ -2271,6 +2271,7 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
         else (
             lambda: _deployments_for_request(registry, advisor_model, request),
             lambda: registry.deployments(advisor_model, source="routing_groups"),
+            lambda: _shared_deployments(registry, advisor_model, exact_name=True) if team_id is not None else (),
             lambda: registry.deployments(advisor_model, source="wildcard", team_id=team_id),
             lambda: registry.deployments(advisor_model, team_id=team_id) or (),
             lambda: _shared_deployments(registry, advisor_model) if team_id is not None else (),
