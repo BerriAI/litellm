@@ -21,6 +21,7 @@ from integration._support.auth_accounts import (
     joined_pod,
     key_hash,
     permission_of,
+    row_of,
     tickets_server,
     use_cluster_database,
 )
@@ -32,6 +33,9 @@ _LISTS: Final = 'SELECT vector_stores, models FROM "LiteLLM_ObjectPermissionTabl
 # A second list each kind's update takes. An agent's takes no vector_stores.
 _SECOND: Final[Mapping[HolderKind, str]] = MappingProxyType(
     {"key": "vector_stores", "team": "vector_stores", "agent": "models"}
+)
+_NAME: Final[Mapping[HolderKind, str]] = MappingProxyType(
+    {"key": "key_alias", "team": "team_alias", "agent": "agent_name"}
 )
 _QUEUED: Final = (
     "SELECT count(*) FROM pg_stat_activity "
@@ -85,15 +89,17 @@ class Unassigned:
     holder: Holder
     identifier: str  # what its update endpoint takes
 
-    def update(self, pod: Gateway, permission: Mapping[str, JsonValue]) -> tuple[int, str]:
-        sent: Final = dict(permission)
+    def update(
+        self, pod: Gateway, permission: Mapping[str, JsonValue], fields: Mapping[str, JsonValue] = MappingProxyType({})
+    ) -> tuple[int, str]:
+        body: Final[dict[str, JsonValue]] = {**fields, "object_permission": dict(permission)}
         match self.holder.kind:
             case "key":
-                response = pod.request("POST", "/key/update", {"key": self.identifier, "object_permission": sent})
+                response = pod.request("POST", "/key/update", {"key": self.identifier, **body})
             case "team":
-                response = pod.request("POST", "/team/update", {"team_id": self.identifier, "object_permission": sent})
+                response = pod.request("POST", "/team/update", {"team_id": self.identifier, **body})
             case _:
-                response = pod.request("PATCH", f"/v1/agents/{self.identifier}", {"object_permission": sent})
+                response = pod.request("PATCH", f"/v1/agents/{self.identifier}", body)
         return response.status_code, response.text
 
 
@@ -236,6 +242,53 @@ def test_edits_a_few_milliseconds_apart(
             two = pool.submit(made.update, second, then)
             assert (one.result(timeout=30)[0], two.result(timeout=30)[0]) == (200, 200)
             _assert_applied(made.holder, server, ())
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_an_account_edit_keeps_what_a_waiting_edit_changed(
+    pod: Gateway, second: Gateway, scenario: Scenario, tickets: Tickets, kind: HolderKind
+) -> None:
+    made: Final = _unassigned(scenario, kind)
+    server: Final = tickets.server
+    assert made.update(pod, {"mcp_servers": [server], _SECOND[kind]: ["old-value"]})[0] == 200
+
+    answers: Final = _while_the_holder_is_held(
+        made.holder,
+        (
+            lambda: made.update(pod, {_SECOND[kind]: ["kept-value"]}),
+            lambda: made.update(second, {"mcp_auth_profiles": {server: "other"}}),
+        ),
+    )
+
+    assert [status for status, _ in answers] == [200, 200], answers
+    _assert_applied(made.holder, server, ("another-list",))
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+def test_a_refusal_under_the_lock_saves_nothing(
+    pod: Gateway, second: Gateway, scenario: Scenario, tickets: Tickets, kind: HolderKind
+) -> None:
+    """The account edit passes its first check, then waits behind an edit that unlists its server."""
+    made: Final = _unassigned(scenario, kind)
+    server: Final = tickets.server
+    assert made.update(pod, {"mcp_servers": [server]})[0] == 200
+    account: Final[dict[str, JsonValue]] = {"mcp_auth_profiles": {server: "other"}}
+    renamed: Final = f"renamed-{uuid.uuid4().hex}"
+
+    answers: Final = _while_the_holder_is_held(
+        made.holder,
+        (
+            lambda: made.update(pod, {"mcp_servers": []}),
+            lambda: made.update(second, account, {_NAME[kind]: renamed}),
+        ),
+    )
+
+    assert [status for status, _ in answers] == [200, 400], answers
+    permission: Final = permission_of(made.holder)
+    assert permission is not None
+    assert (permission["mcp_servers"], permission["mcp_auth_profiles"]) == ([], None)
+    assert row_of(made.holder)[_NAME[kind]] != renamed
+    assert made.update(pod, account) == answers[1]
 
 
 @pytest.mark.parametrize("swapped", (False, True), ids=("map-first", "map-second"))
