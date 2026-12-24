@@ -29,7 +29,7 @@ import i18n from "@/i18n/i18n";
 import { cn } from "@/lib/cva.config";
 import { copyToClipboard } from "@/utils/dataUtils";
 
-import { matchOf, type Match } from "./discoveryMatch";
+import { isUnmatched, matchOf, type Match } from "./discoveryMatch";
 import { CLOUDS, relativeTime, scopeOf } from "./discoveryRows";
 import type { DiscoveredAgent, Source } from "./discoveryTypes";
 
@@ -130,16 +130,16 @@ function RowActions({ agent, source, agentId, onOpenAgent, onAdd }: AgentRow & O
   const match = matchOf(agent);
   const first = match === "matched" ? agent.registration.agents[0] : undefined;
   const openId = first && agentId(first.name);
-  const addable = match === "none" || match === "possible";
+  const target = source && isUnmatched(agent) ? { agent, source } : undefined;
   return (
     <div className="flex items-center justify-end gap-1">
-      {onAdd && source && addable && (
+      {onAdd && target && (
         <Button
           variant="outline"
           size="sm"
           className="h-7"
           aria-label={t("agents.discovery.addAgent", { name: agent.name })}
-          onClick={() => onAdd({ agent, source })}
+          onClick={() => onAdd(target)}
         >
           <Plus />
           {t("agents.discovery.add")}
