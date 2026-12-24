@@ -1921,16 +1921,32 @@ def test_scan_message_does_not_stop_openai_key_at_token_characters():
     assert guardrail.redact_text("key sk-proj-abcde12345/extra") == "key [REDACTED]/extra"
 
 
-def test_scan_message_stays_linear_on_repeated_sk_separators():
-    guardrail = _guardrail()
-    content = "-sk-" * 25_000
-
-    started = time.perf_counter()
-    assert guardrail.scan_message_for_secrets(content) == []
-    assert time.perf_counter() - started < 2.0
-
-
 _SCALE: Final = 4
+_MEASUREMENTS: Final = 3
+
+
+def _cpu_seconds_to_scan(content: str) -> float:
+    """Least CPU time over repeated scans, each on a fresh guardrail so no scan is answered from the clean-scan cache.
+
+    The cost is inside the `re` engine, which no Python call count sees, so the measurement is this process's own CPU
+    time: a busy runner that parks the worker adds wall time but none of this.
+    """
+    return min(_cpu_seconds_of_one_scan(_guardrail(), content) for _ in range(_MEASUREMENTS))
+
+
+def _cpu_seconds_of_one_scan(guardrail: _ENTERPRISE_SecretDetection, content: str) -> float:
+    started: Final = time.process_time()
+    assert guardrail.scan_message_for_secrets(content) == []
+    return time.process_time() - started
+
+
+def test_scan_message_stays_linear_on_repeated_sk_separators() -> None:
+    size: Final = 25_000
+
+    small: Final = _cpu_seconds_to_scan("-sk-" * (size // _SCALE))
+    large: Final = _cpu_seconds_to_scan("-sk-" * size)
+
+    assert large <= 2 * _SCALE * small, (small, large)
 
 
 def _value_run(n: int) -> str:
@@ -1951,9 +1967,6 @@ def _value_repeat(n: int) -> str:
 
 def _assignment_flood(n: int) -> str:
     return f"api_key: '{OPENAI_KEY}'\n" + "\n".join(f"password{i}=aB3dE6gH9jK2mN5p{i}" for i in range(n))
-
-
-_MEASUREMENTS: Final = 3
 
 
 def _profiled_calls(guardrail: _ENTERPRISE_SecretDetection, content: str) -> int:
