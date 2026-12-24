@@ -244,7 +244,12 @@ def _replace(api: KeyringApi, blob: str) -> SecretWrite:
     return stored
 
 
-def _renew(api: KeyringApi, blob: str) -> SecretWrite:
+def _renew(api: KeyringApi, blob: str, given_up: threading.Event) -> SecretWrite:
+    """Stage the renewal, then replace the live entry, never starting a keychain call once the caller gave up.
+
+    A call already blocked when the caller timed out can still land, but nothing after it starts, so a
+    logout that runs after the caller fell back to the token file cannot have its erase undone.
+    """
     try:
         live: Final = api.get_password(KEYRING_SERVICE, KEYRING_ACCOUNT)
         unfinished: Final = _parse_staged_write(api.get_password(KEYRING_SERVICE, KEYRING_STAGING_ACCOUNT))
@@ -253,17 +258,21 @@ def _renew(api: KeyringApi, blob: str) -> SecretWrite:
     newest: Final = _newest(live, unfinished)
     replaced: Final = newest.blob if isinstance(newest, SecretFound) else None
     if replaced is not None and replaced != live:
-        promoted: Final = _store(api, KEYRING_ACCOUNT, replaced)
+        promoted: Final = _unless_given_up(given_up, lambda: _store(api, KEYRING_ACCOUNT, replaced))
         if not isinstance(promoted, SecretStored):
             return promoted
     staging: Final = _StagedWrite(replaces=_fingerprint(replaced), secret=blob).model_dump_json()
-    staged: Final = _store(api, KEYRING_STAGING_ACCOUNT, staging)
+    staged: Final = _unless_given_up(given_up, lambda: _store(api, KEYRING_STAGING_ACCOUNT, staging))
     if not isinstance(staged, SecretStored):
         return staged
-    stored: Final = _store(api, KEYRING_ACCOUNT, blob)
+    stored: Final = _unless_given_up(given_up, lambda: _store(api, KEYRING_ACCOUNT, blob))
     if isinstance(stored, SecretStored):
         _retire_the_staged_copy(api)
     return stored
+
+
+def _unless_given_up(given_up: threading.Event, call: Callable[[], SecretWrite]) -> SecretWrite:
+    return KeyringUnreachable() if given_up.is_set() else call()
 
 
 def _within(timeout_seconds: float, call: Callable[[], SecretWrite]) -> SecretWrite | None:
@@ -351,8 +360,10 @@ class KeyringVault:
         return _replace(api, blob)
 
     def _renew_within_the_timeout(self, api: KeyringApi, blob: str) -> SecretWrite:
-        renewed: Final = _within(self.preflight_timeout_seconds, lambda: _renew(api, blob))
+        given_up: Final = threading.Event()
+        renewed: Final = _within(self.preflight_timeout_seconds, lambda: _renew(api, blob, given_up))
         if renewed is None:
+            given_up.set()
             self.stopped_answering.set()
             return KeyringUnreachable()
         return renewed

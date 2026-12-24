@@ -595,18 +595,20 @@ def _apply_vault_secret(
         )
     )
     if staged and secret.timestamp > record.timestamp:
-        _record_the_recovered_renewal(resolved)
+        _record_the_recovered_renewal(resolved, blob, vault)
     return resolved
 
 
-def _record_the_recovered_renewal(resolved: CliTokenRecord) -> None:
-    """Bring the token file up to a renewal the keychain recovered from its staged copy.
+def _record_the_recovered_renewal(resolved: CliTokenRecord, blob: str, vault: SecretVault) -> None:
+    """Finish a renewal the keychain recovered from its staged copy, in both stores.
 
-    A stopped renewal never rewrote the file, which still carries the stamp of the login it renewed, and a
-    logout that cannot reach the keychain turns the file into the note that pairs with the keychain entry by
-    that stamp, so the renewed refresh token would never be revoked. A file that refuses the update stays as
-    it was, which only leaves that pairing where it stood.
+    The secret goes back into the live entry, since a `lite logout` from a version before staging deletes
+    only that entry and would leave the staged copy behind. The token file takes the renewal's stamp, since
+    a stopped renewal never rewrote it, and a logout that cannot reach the keychain turns the file into the
+    note that pairs with the keychain entry by that stamp. A store that refuses its update stays as it was,
+    which only leaves the recovery where the stopped renewal left it.
     """
+    vault.write(blob, renewal=True)
     staged_file: Final = _stage_token_file(_without_secret(resolved))
     if isinstance(staged_file, CredentialNotSaved):
         return
