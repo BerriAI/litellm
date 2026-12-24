@@ -2259,6 +2259,7 @@ class LiteLLMCompletionResponsesConfig:
         route_fills_empty_user_turns: Final = partial(
             target_fills_empty_user_turns, model, provider, _routed_base_model(request_kwargs)
         )
+        builds_anthropic_request: Final = chat_config_builds_anthropic_request(_resolved_chat_config(model, provider))
         lookup: Final = session_lookup or partial(
             ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id,
             item_cache_control=keeps_item_marks,
@@ -2270,7 +2271,8 @@ class LiteLLMCompletionResponsesConfig:
                 if request_input is None or not target_refuses_blank_text(model, provider)
                 else empty_user_turn_replay_text(request_kwargs.get("user_continue_message"))
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(_resolved_chat_config(model, provider)),
+            keep_tool_references=builds_anthropic_request,
+            replay_code_execution=builds_anthropic_request,
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)
