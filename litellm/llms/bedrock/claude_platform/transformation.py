@@ -93,7 +93,6 @@ class BedrockClaudePlatformConfig(BedrockClaudePlatformMixin, AnthropicConfig):
             pdf_used=self.is_pdf_used(messages=messages),
             file_id_used=self.is_file_id_used(messages=messages),
             mcp_server_used=self.is_mcp_server_used(mcp_servers=optional_params.get("mcp_servers")),
-            web_search_tool_used=self.is_web_search_tool_used(tools=optional_params.get("tools")),
             tool_search_used=self.is_tool_search_used(tools=optional_params.get("tools")),
             programmatic_tool_calling_used=self.is_programmatic_tool_calling_used(tools=optional_params.get("tools")),
             input_examples_used=self.is_input_examples_used(tools=optional_params.get("tools")),

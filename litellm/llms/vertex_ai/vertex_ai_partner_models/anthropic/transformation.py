@@ -220,6 +220,11 @@ class VertexAIAnthropicConfig(AnthropicConfig):
             )
             else frozenset[str]()
         )
+        web_search_betas: Final = (
+            frozenset({ANTHROPIC_BETA_HEADER_VALUES.WEB_SEARCH_2025_03_05.value})
+            if self.is_web_search_tool_used(tools)
+            else frozenset[str]()
+        )
         drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
         extra_headers: Final = _NON_DEFAULT_PARAMS.validate_python(request_params.get("extra_headers") or {})
         data.pop("extra_headers", None)
@@ -240,6 +245,7 @@ class VertexAIAnthropicConfig(AnthropicConfig):
         header_betas: Final = (
             injected_betas
             | compaction_betas
+            | web_search_betas
             | (client_body_betas & header_only_betas)
             | _client_betas(
                 _NON_DEFAULT_PARAMS.validate_python(headers).get("anthropic-beta"),
