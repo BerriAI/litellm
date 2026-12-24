@@ -9875,6 +9875,24 @@ def test_vertex_generate_content_config_follows_model_route(
         assert config is None
 
 
+@pytest.mark.parametrize("provider", [litellm.LlmProviders.VERTEX_AI, litellm.LlmProviders.GEMINI])
+def test_google_genai_generate_content_config_is_reused_so_token_cache_survives(provider: litellm.LlmProviders):
+    first: Final = ProviderConfigManager.get_provider_google_genai_generate_content_config(
+        model="gemini-2.5-flash", provider=provider
+    )
+    assert first is not None
+    cache_key: Final = ("test-credentials", "test-project")
+    first._credentials_project_mapping[cache_key] = ("cached-credentials", "test-project")
+    try:
+        second: Final = ProviderConfigManager.get_provider_google_genai_generate_content_config(
+            model="gemini-2.5-flash", provider=provider
+        )
+        assert second is first
+        assert second._credentials_project_mapping[cache_key] == ("cached-credentials", "test-project")
+    finally:
+        first._credentials_project_mapping.pop(cache_key, None)
+
+
 @pytest.mark.parametrize(
     ("max_parallel_requests", "rpm", "tpm", "default_max_parallel_requests", "expected"),
     [
