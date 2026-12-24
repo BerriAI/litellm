@@ -10,7 +10,8 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from io import BytesIO
 from types import MappingProxyType
@@ -52,6 +53,7 @@ from litellm.llms.base_llm.auth.token_exchange import JwtBearerTokenExchangeEngi
 from litellm.llms.base_llm.auth.types import MintedToken
 from litellm.llms.custom_httpx.accept_encoding import ACCEPT_ENCODING_HEADER
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
+from litellm.llms.custom_httpx.first_output_deadline import first_output_deadline_hooks
 from litellm.llms.custom_httpx.http2_connection_spread import AsyncHTTP2ConnectionSpread
 from litellm.llms.custom_httpx.http2_graceful_goaway import drain_http2_connections_on_graceful_goaway
 from litellm.types.llms.custom_http import *
@@ -625,6 +627,8 @@ def get_ssl_verify(
 def get_ssl_configuration(
     ssl_verify: VerifyTypes | None = None,
     http2: bool = False,
+    *,
+    cached: bool = True,
 ) -> bool | str | ssl.SSLContext:
     """
     Unified SSL configuration function that handles ssl_context and ssl_verify logic.
@@ -649,6 +653,7 @@ def get_ssl_configuration(
             - str: Path to CA bundle file
         http2: Whether the context is for an HTTP/2 client. httpx sets ALPN on the context it is given,
             so HTTP/2 clients get their own cached context instead of sharing the HTTP/1.1 one
+        cached: False returns a new SSLContext the caller may modify without affecting other clients.
 
     Returns:
         Union[bool, str, ssl.SSLContext]: Appropriate SSL configuration
@@ -672,6 +677,13 @@ def get_ssl_configuration(
             cafile = ssl_cert_file
         else:
             cafile = certifi.where()
+
+    if ssl_verify is not False and not cached:
+        return _create_ssl_context(
+            cafile=cafile,
+            ssl_security_level=ssl_security_level,
+            ssl_ecdh_curve=ssl_ecdh_curve,
+        )
 
     if ssl_verify is not False:
         # Create cache key from configuration parameters
@@ -1016,6 +1028,30 @@ class AsyncHTTPHandler:
         self._client = client
         self._owns_client = False
 
+    @asynccontextmanager
+    async def isolated_transport(
+        self,
+        transport: httpx.AsyncBaseTransport,
+        *,
+        mounts: Mapping[str, httpx.AsyncBaseTransport | None] | None,
+        ssl_context: ssl.SSLContext,
+        http2: bool,
+        trust_env: bool,
+    ) -> AsyncGenerator["AsyncHTTPHandler", None]:
+        """Keep a request's validated destinations out of the shared connection pool."""
+        async with httpx.AsyncClient(
+            transport=transport,
+            mounts=mounts,
+            timeout=self.timeout,
+            verify=ssl_context,
+            headers=get_default_headers(),
+            cookies=blocked_cookie_jar(),
+            follow_redirects=False,
+            http2=http2,
+            trust_env=trust_env,
+        ) as client:
+            yield AsyncHTTPHandler(client=client, timeout=self.timeout)
+
     def create_client(
         self,
         timeout: float | httpx.Timeout | None,
@@ -1102,6 +1138,7 @@ class AsyncHTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
         stream: bool = False,
+        extensions: Mapping[str, object] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -1121,6 +1158,7 @@ class AsyncHTTPHandler:
                 max_bytes=max_response_bytes,
                 follow_redirects=self.client.follow_redirects if follow_redirects is None else follow_redirects,
                 timeout=self.client.timeout if timeout is None else httpx.Timeout(timeout),
+                extensions=extensions,
             )
 
         response: Final = await self.client.get(
@@ -1129,6 +1167,7 @@ class AsyncHTTPHandler:
             headers=request_headers,
             follow_redirects=_follow_redirects,
             timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            extensions=extensions,
         )
         return response
 
@@ -1169,6 +1208,7 @@ class AsyncHTTPHandler:
         timeout: httpx.Timeout,
         max_bytes: int,
         follow_redirects: bool,
+        extensions: Mapping[str, object] | None = None,
     ) -> httpx.Response:
         """Omit params to preserve the URL's query string, including order and encoding."""
         request: Final = self.client.build_request(
@@ -1177,6 +1217,7 @@ class AsyncHTTPHandler:
             headers=MappingProxyType({**headers, "accept-encoding": "identity"}),
             params=params,
             timeout=timeout,
+            extensions=extensions,
         )
         response: Final = await self.client.send(request, stream=True, follow_redirects=False)
         return await self._read_with_response_limit(response, max_bytes=max_bytes, follow_redirects=follow_redirects)
@@ -1227,8 +1268,10 @@ class AsyncHTTPHandler:
         logging_obj: LiteLLMLoggingObject | None = None,
         files: RequestFiles | None = None,
         content: _RequestContent | None = None,
+        follow_redirects: bool | None = None,
     ):
         start_time: Final = time.time()
+        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
         try:
             if timeout is None:
                 timeout = self.timeout
@@ -1248,7 +1291,7 @@ class AsyncHTTPHandler:
                 files=files,
                 content=request_content,
             )
-            response: Final = await self.client.send(req, stream=stream)
+            response: Final = await self.client.send(req, stream=stream, follow_redirects=_follow_redirects)
             if stream:
                 anchor_handler_to(response, self)
             response.raise_for_status()
@@ -1269,6 +1312,7 @@ class AsyncHTTPHandler:
                     headers=headers,
                     stream=stream,
                     content=content,
+                    follow_redirects=follow_redirects,
                 )
             except BaseException:
                 await _close_retry_client(new_client)
@@ -1476,12 +1520,14 @@ class AsyncHTTPHandler:
         headers: _OptionalRequestHeaders = None,
         stream: bool = False,
         content: _RequestContent | None = None,
+        follow_redirects: bool | None = None,
     ):
         """
         Making request for a single connection client.
 
         Used for retrying connection client errors.
         """
+        _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
         # Prepare data/content parameters to prevent httpx DeprecationWarning (memory leak fix)
         request_data, request_content = _prepare_request_data_and_content(data, content)
 
@@ -1495,7 +1541,7 @@ class AsyncHTTPHandler:
             headers=await _with_refreshed_bearer(headers, url, self.token_exchange_engine),
             content=request_content,
         )
-        response: Final = await client.send(req, stream=stream)
+        response: Final = await client.send(req, stream=stream, follow_redirects=_follow_redirects)
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
@@ -1908,6 +1954,7 @@ class HTTPHandler:
             cookies=blocked_cookie_jar(),
             follow_redirects=self.follow_redirects,
             http2=use_http2,
+            event_hooks=first_output_deadline_hooks(),
         )
 
     @property
@@ -1937,6 +1984,7 @@ class HTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         stream: bool = False,
         max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
     ):
         # Set follow_redirects to UseClientDefault if None
         _follow_redirects: Final = follow_redirects if follow_redirects is not None else USE_CLIENT_DEFAULT
@@ -1963,6 +2011,7 @@ class HTTPHandler:
             headers=headers,  # pyright: ignore[reportArgumentType]  # httpx raises its own TypeError on a non-str value
             follow_redirects=_follow_redirects,
             timeout=timeout if timeout is not None else USE_CLIENT_DEFAULT,
+            extensions=extensions,
         )
 
         return response
@@ -2357,7 +2406,22 @@ def get_async_httpx_client(
         if effective_keepalive_timeout != float(AIOHTTP_KEEPALIVE_TIMEOUT)
         else ""
     )
-    _cache_key_name: Final = "async_httpx_client" + _params_key_name + _keepalive_key_part + llm_provider
+    _session_in_use: Final = _select_matching_shared_session(
+        shared_session=shared_session,
+        expected_keepalive_timeout=effective_keepalive_timeout,
+    )
+    _transport_key_part: Final = "" if AsyncHTTPHandler.should_use_aiohttp_transport() else "aiohttp_transport_off"
+    _shared_session_key_part: Final = (
+        f"shared_session_{id(_session_in_use)}" if _session_in_use is not None and not _transport_key_part else ""
+    )
+    _cache_key_name: Final = (
+        "async_httpx_client"
+        + _params_key_name
+        + _keepalive_key_part
+        + _transport_key_part
+        + _shared_session_key_part
+        + llm_provider
+    )
 
     # Lazily initialize the global in-memory client cache to avoid relying on
     # litellm globals being fully populated during import time.

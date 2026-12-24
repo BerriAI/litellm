@@ -42,6 +42,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../..")))
 
 from litellm.proxy._types import SpecialHeaders  # noqa: E402  # sys.path must be patched before importing litellm
+from tests.unit.conftest import write_cost_map_field
 
 # Fake tokens for testing (not real secrets)
 FAKE_OAUTH_TOKEN = "sk-ant-oat01-fake-token-for-testing-123456789abcdef"
@@ -1529,6 +1530,13 @@ class TestAnthropicThinkingSignatureSelfHeal:
         raw = "messages.4.content.1.thinking.signature.str: Input should be a valid string"
         assert is_anthropic_invalid_thinking_block_error(raw) is True
 
+    def test_is_anthropic_invalid_thinking_block_error_positive_missing_signature(self):
+        from litellm.llms.anthropic.common_utils import (
+            is_anthropic_invalid_thinking_block_error,
+        )
+
+        assert is_anthropic_invalid_thinking_block_error("messages.1.content.0.thinking.signature: Field required")
+
     def test_is_anthropic_invalid_thinking_block_error_negative(self):
         from litellm.llms.anthropic.common_utils import (
             is_anthropic_invalid_thinking_block_error,
@@ -1739,6 +1747,100 @@ class TestAnthropicThinkingSignatureSelfHeal:
             "thinking": thinking,
             "context_management": context_management,
         }
+
+    @pytest.mark.parametrize(
+        ("error_text", "expected_messages"),
+        [
+            pytest.param(
+                "messages.3.content.0: Invalid `signature` in `thinking` block",
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "one"}]},
+                    {"role": "user", "content": "again"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "two"}]},
+                    {"role": "user", "content": "more"},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "later", "signature": "z"},
+                            {"type": "text", "text": "three"},
+                        ],
+                    },
+                ],
+                id="the-named-block-and-every-earlier-one-are-removed",
+            ),
+            pytest.param(
+                "Invalid `signature` in `thinking` block",
+                [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "one"}]},
+                    {"role": "user", "content": "again"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "two"}]},
+                    {"role": "user", "content": "more"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "three"}]},
+                ],
+                id="an-unnamed-rejection-removes-every-thinking-block",
+            ),
+        ],
+    )
+    def test_an_invalid_thinking_rejection_removes_the_named_block_and_every_earlier_one(
+        self, error_text: str, expected_messages: list[dict[str, object]]
+    ) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            messages_without_invalid_thinking_blocks,
+            strips_invalid_thinking_block_from_anthropic_messages_request,
+        )
+
+        messages: Final = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "earlier", "signature": "x"},
+                    {"type": "text", "text": "one"},
+                ],
+            },
+            {"role": "user", "content": "again"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "bad", "signature": "y"},
+                    {"type": "text", "text": "two"},
+                ],
+            },
+            {"role": "user", "content": "more"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "later", "signature": "z"},
+                    {"type": "text", "text": "three"},
+                ],
+            },
+        ]
+        assert strips_invalid_thinking_block_from_anthropic_messages_request({"messages": messages}, error_text) is True
+        assert list(messages_without_invalid_thinking_blocks(messages, error_text) or ()) == expected_messages
+
+    def test_a_rejection_naming_a_block_the_request_does_not_hold_changes_nothing(self) -> None:
+        from litellm.llms.anthropic.common_utils import (
+            messages_without_invalid_thinking_blocks,
+            strips_invalid_thinking_block_from_anthropic_messages_request,
+        )
+
+        messages: Final = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "good", "signature": "y"},
+                    {"type": "text", "text": "one"},
+                ],
+            },
+        ]
+        error_text: Final = "messages.3.content.3: Invalid `signature` in `thinking` block"
+        assert (
+            strips_invalid_thinking_block_from_anthropic_messages_request({"messages": messages}, error_text) is False
+        )
+        assert messages_without_invalid_thinking_blocks(messages, error_text) is None
 
     def test_strip_thinking_request_dict_drops_thinking_without_a_clear_thinking_edit(self) -> None:
         from litellm.llms.anthropic.common_utils import (
@@ -2248,7 +2350,7 @@ class TestAnthropicThinkingSignatureSelfHeal:
         req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
         err_text = (
             '{"type":"error","error":{"type":"invalid_request_error",'
-            '"message":"messages.3.content.3: Invalid `signature` in `thinking` block"},'
+            '"message":"messages.0.content.0: Invalid `signature` in `thinking` block"},'
             '"request_id":"req_011Ca2EtQDxp7x6RGUY2jVn9"}'
         )
         resp = httpx.Response(400, request=req, text=err_text)
@@ -2286,7 +2388,7 @@ class TestAnthropicThinkingSignatureSelfHeal:
             "thinking": {"type": "enabled", "budget_tokens": 1024},
         }
         config.transform_anthropic_messages_request_on_http_error(err, data)
-        assert "thinking" not in data
+        assert data["thinking"] == {"type": "enabled", "budget_tokens": 1024}
         assert data["messages"] == []
 
     @pytest.mark.parametrize(
@@ -2305,9 +2407,9 @@ class TestAnthropicThinkingSignatureSelfHeal:
             (
                 {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
                 _BOUND_THINKING_ERROR,
-                True,
+                False,
             ),
-            ({"type": "adaptive"}, _BOUND_THINKING_ERROR, True),
+            ({"type": "adaptive"}, _BOUND_THINKING_ERROR, False),
         ),
         ids=("error", "error_on_unrelated_bad_block", "drop_block", "unbound"),
     )
@@ -2326,8 +2428,19 @@ class TestAnthropicThinkingSignatureSelfHeal:
         )
         err: Final = httpx.HTTPStatusError("bad", request=req, response=resp)
 
+        replayed: Final = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": "sig"},
+                    {"type": "text", "text": "hello"},
+                ],
+            },
+        ]
+
         should_retry = AnthropicMessagesConfig().should_retry_anthropic_messages_on_http_error(
-            err, {}, request_body={"model": "claude-opus-5-5", "thinking": thinking}
+            err, {}, request_body={"model": "claude-opus-5-5", "thinking": thinking, "messages": replayed}
         )
 
         assert should_retry is expected
@@ -2540,7 +2653,7 @@ class TestCapabilityProbeUsesCallerProvider:
 
         assert AnthropicModelInfo.is_adaptive_thinking_model(self.BEDROCK_MODEL, "bedrock") is True
 
-        monkeypatch.setitem(litellm.model_cost[self.BEDROCK_MODEL], "supports_adaptive_thinking", False)
+        write_cost_map_field(monkeypatch, self.BEDROCK_MODEL, "supports_adaptive_thinking", False)
         litellm.get_model_info.cache_clear()
 
         assert AnthropicModelInfo.is_adaptive_thinking_model(self.BEDROCK_MODEL, "bedrock") is False

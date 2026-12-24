@@ -95,9 +95,8 @@ fn observed_retries(host: &RecordingCall<Messages>) -> Vec<RetriedRequest> {
     "messages.1.content.0.thinking.signature.str: Input should be a valid string"
 )]
 #[case::empty_thinking("messages.1.content.0.thinking: each thinking block must contain thinking")]
-#[case::unpinned_binding_mismatch(BOUND_ELSEWHERE)]
 #[tokio::test]
-async fn a_rejected_thinking_replay_is_sent_once_more_without_thinking(
+async fn a_rejected_thinking_block_is_sent_once_more_keeping_the_blocks_after_it(
     call: MessagesCall,
     #[case] message: &str,
     #[values(false, true)] stream: bool,
@@ -128,11 +127,11 @@ async fn a_rejected_thinking_replay_is_sent_once_more_without_thinking(
         json!([
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+            {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "opaque"}]},
             {"role": "user", "content": "again"}
         ])
     );
     let mut expected = first.json();
-    expected.as_object_mut().unwrap().shift_remove("thinking");
     expected["messages"] = second.json()["messages"].clone();
     assert_eq!(second.json(), expected);
     assert_eq!(first.header("x-hook"), second.header("x-hook"));
@@ -209,6 +208,7 @@ async fn a_second_rejection_is_the_error_the_caller_sees(
 #[case::not_a_400(429, INVALID_SIGNATURE, json!({"type": "adaptive"}))]
 #[case::unrelated_400(400, "max_tokens: 4096 > 64000", json!({"type": "adaptive"}))]
 #[case::signature_without_thinking(400, "Invalid `signature` in `tool_use` block", json!({"type": "adaptive"}))]
+#[case::unpinned_binding_mismatch(400, BOUND_ELSEWHERE, json!({"type": "adaptive"}))]
 #[case::caller_pinned_binding(
     400,
     BOUND_ELSEWHERE,
@@ -342,7 +342,53 @@ async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_mo
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_rejected_signed_block_that_opened_the_tool_turn_falls_back_to_thinking_off_when_thinking_must_lead(
+    call: MessagesCall,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    let signed = json!({"type": "thinking", "thinking": "Look up Paris.", "signature": "bad"});
+    let upstream = upstream([
+        rejection(
+            400,
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+        ),
+        rejection(400, MUST_START_WITH_THINKING),
+        message_response(),
+    ])
+    .await;
+    let host = RecordingCall::<Messages>::new(route(thinking_on(
+        call,
+        upstream.uri(),
+        weather_round(Some(signed.clone())),
+    )));
+
+    execute(&host).await.expect("the fallback succeeds");
+
+    let sent: Vec<(Value, Option<Value>)> = received(&upstream)
+        .await
+        .iter()
+        .map(|request| {
+            let body = request.json();
+            (body["messages"].clone(), body.get("thinking").cloned())
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (weather_round(Some(signed)), Some(enabled())),
+            (weather_round(None), Some(enabled())),
+            (weather_round(None), None),
+        ]
+    );
+}
+
+#[rstest]
 #[case::tool_turn_that_never_had_thinking(weather_round(None), weather_round(None))]
+#[case::tool_turn_that_opened_with_another_providers_reasoning(
+    weather_round(Some(json!({"type": "thinking", "thinking": "", "signature": "litellm_encrypted_reasoning:abc"}))),
+    weather_round(None)
+)]
 #[case::prefill(
     json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}]),
     json!([{"role": "user", "content": "What color is the sky?"}, {"role": "assistant", "content": "The color is"}])
@@ -551,9 +597,241 @@ async fn strict_tools_and_a_thinking_replay_are_each_recovered_once(call: Messag
         second.json()["tools"][0],
         json!({"name": "a", "input_schema": {"type": "object"}})
     );
-    assert_eq!(third.json().get("thinking"), None);
+    assert_eq!(third.json()["thinking"], enabled());
+    assert_eq!(
+        third.json()["messages"][1],
+        json!({"role": "assistant", "content": [{"type": "text", "text": "hello"}]})
+    );
     assert_eq!(third.json()["tools"], second.json()["tools"]);
     assert!(error.upstream_response().unwrap().1.contains("signature"));
+}
+
+fn signed_turns(signed: &[bool]) -> impl Iterator<Item = Value> + '_ {
+    signed.iter().enumerate().flat_map(|(turn, &signed)| {
+        let thinking = signed.then(|| {
+            json!({"type": "thinking", "thinking": format!("plan {turn}"), "signature": "bad"})
+        });
+        let answer = json!({"type": "text", "text": format!("answer {turn}")});
+        [
+            json!({"role": "user", "content": format!("question {turn}")}),
+            json!({"role": "assistant", "content": thinking.into_iter().chain([answer]).collect::<Vec<_>>()}),
+        ]
+    })
+}
+
+fn signed_history(signed: [bool; 4]) -> Value {
+    signed_turns(&signed)
+        .chain([json!({"role": "user", "content": "one more question"})])
+        .collect()
+}
+
+fn tool_turn_after_signed_turns(signed: [bool; 3], opener: Option<Value>) -> Value {
+    signed_turns(&signed)
+        .chain(weather_round(opener).as_array().unwrap().iter().cloned())
+        .collect()
+}
+
+#[rstest]
+#[case::a_middle_block(&[3], &[[true; 4], [false, false, true, true]])]
+#[case::a_second_rejection_removes_every_block(
+    &[1, 3],
+    &[[true; 4], [false, true, true, true], [false; 4]]
+)]
+#[tokio::test]
+async fn a_rejected_block_goes_with_the_blocks_before_it_and_a_second_rejection_clears_them_all(
+    call: MessagesCall,
+    #[case] rejected_messages: &[usize],
+    #[case] sent_histories: &[[bool; 4]],
+) {
+    let upstream = upstream(
+        rejected_messages
+            .iter()
+            .map(|index| {
+                rejection(
+                    400,
+                    &format!("messages.{index}.content.0: Invalid `signature` in `thinking` block"),
+                )
+            })
+            .chain([message_response()]),
+    )
+    .await;
+    let host = RecordingCall::<Messages>::new(MessagesCall {
+        api_key: Some("<API_KEY>".into()),
+        api_base: Some(upstream.uri()),
+        ..with_fields(
+            call,
+            json!({"max_tokens": 4096, "thinking": enabled(), "messages": signed_history([true; 4])}),
+        )
+    });
+
+    execute(&host).await.expect("the last retry succeeds");
+
+    let sent: Vec<(Value, Value)> = received(&upstream)
+        .await
+        .iter()
+        .map(|request| {
+            let body = request.json();
+            (body["messages"].clone(), body["thinking"].clone())
+        })
+        .collect();
+    let expected: Vec<(Value, Value)> = sent_histories
+        .iter()
+        .map(|&signed| (signed_history(signed), enabled()))
+        .collect();
+    assert_eq!(sent, expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_binding_mismatch_after_a_removed_block_removes_every_thinking_block_and_keeps_thinking(
+    call: MessagesCall,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    let upstream = upstream([
+        rejection(
+            400,
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+        ),
+        rejection(
+            400,
+            "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
+        ),
+        message_response(),
+    ])
+    .await;
+    let host = RecordingCall::<Messages>::new(route(thinking_on(
+        call,
+        upstream.uri(),
+        signed_history([true; 4]),
+    )));
+
+    execute(&host).await.expect("the retry succeeds");
+
+    let sent: Vec<(Value, Option<Value>)> = received(&upstream)
+        .await
+        .iter()
+        .map(|request| {
+            let body = request.json();
+            (body["messages"].clone(), body.get("thinking").cloned())
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (signed_history([true; 4]), Some(enabled())),
+            (signed_history([false, true, true, true]), Some(enabled())),
+            (signed_history([false; 4]), Some(enabled())),
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_tool_turn_that_loses_its_opening_thinking_to_a_second_rejection_falls_back_to_thinking_off(
+    call: MessagesCall,
+    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+) {
+    let opener = json!({"type": "thinking", "thinking": "Look up Paris.", "signature": "good"});
+    let upstream = upstream(
+        [1, 3]
+            .iter()
+            .map(|index| {
+                rejection(
+                    400,
+                    &format!("messages.{index}.content.0: Invalid `signature` in `thinking` block"),
+                )
+            })
+            .chain([rejection(400, MUST_START_WITH_THINKING), message_response()]),
+    )
+    .await;
+    let host = RecordingCall::<Messages>::new(route(thinking_on(
+        call,
+        upstream.uri(),
+        tool_turn_after_signed_turns([true; 3], Some(opener.clone())),
+    )));
+
+    execute(&host).await.expect("the last retry succeeds");
+
+    let sent: Vec<(Value, Option<Value>)> = received(&upstream)
+        .await
+        .iter()
+        .map(|request| {
+            let body = request.json();
+            (body["messages"].clone(), body.get("thinking").cloned())
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (
+                tool_turn_after_signed_turns([true; 3], Some(opener.clone())),
+                Some(enabled())
+            ),
+            (
+                tool_turn_after_signed_turns([false, true, true], Some(opener)),
+                Some(enabled())
+            ),
+            (
+                tool_turn_after_signed_turns([false; 3], None),
+                Some(enabled())
+            ),
+            (tool_turn_after_signed_turns([false; 3], None), None),
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn rejected_thinking_blocks_leave_the_strict_tools_retry_its_attempt(call: MessagesCall) {
+    let upstream = upstream([
+        rejection(
+            400,
+            "messages.1.content.0: Invalid `signature` in `thinking` block",
+        ),
+        rejection(
+            400,
+            "messages.3.content.0: Invalid `signature` in `thinking` block",
+        ),
+        rejection(400, STRICT_REJECTION),
+        message_response(),
+    ])
+    .await;
+    let strict_tool = json!({"name": "a", "input_schema": {"type": "object"}, "strict": true});
+    let host = RecordingCall::<Messages>::new(with_fields(
+        strict_tools(call, upstream.uri(), false, true),
+        json!({
+            "max_tokens": 4096,
+            "thinking": enabled(),
+            "messages": signed_history([true; 4]),
+            "tools": [strict_tool],
+        }),
+    ));
+
+    execute(&host)
+        .await
+        .expect("the strict tools retry still has its attempt");
+
+    let sent: Vec<(Value, Value)> = received(&upstream)
+        .await
+        .iter()
+        .map(|request| {
+            let body = request.json();
+            (body["messages"].clone(), body["tools"].clone())
+        })
+        .collect();
+    let without_strict = json!([{"name": "a", "input_schema": {"type": "object"}}]);
+    assert_eq!(
+        sent,
+        vec![
+            (signed_history([true; 4]), json!([strict_tool])),
+            (
+                signed_history([false, true, true, true]),
+                json!([strict_tool])
+            ),
+            (signed_history([false; 4]), json!([strict_tool])),
+            (signed_history([false; 4]), without_strict),
+        ]
+    );
 }
 
 #[rstest]

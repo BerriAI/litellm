@@ -217,3 +217,69 @@ def test_the_lint_plan_skips_the_ui_lint_only_when_no_dashboard_file_changed(
 
     assert outputs["mode"] == "core"
     assert json.loads(outputs["skipped"]) == skipped
+
+
+@pytest.mark.parametrize("missing", ["check_runtime_asserts.py", "test_check_runtime_asserts.py", "both"])
+def test_runtime_assert_gate_still_checks_older_pr_heads(tmp_path: Path, missing: str) -> None:
+    def git(cwd: Path, *args: str) -> str:
+        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    source: Final = tmp_path / "source"
+    scripts: Final = source / ".github/scripts"
+    scripts.mkdir(parents=True)
+    git(source, "init", "-q", "-b", "main")
+    git(source, "config", "user.email", "t@t")
+    git(source, "config", "user.name", "t")
+    helpers: Final = ("check_runtime_asserts.py", "test_check_runtime_asserts.py")
+    if missing != "both":
+        # A stale sibling must never be paired with the current checker.
+        sibling: Final = next(name for name in helpers if name != missing)
+        (scripts / sibling).write_text("raise SystemExit(7)\n")
+    git(source, "add", ".")
+    git(source, "commit", "-qm", "older checkout", "--allow-empty")
+    checkout: Final = tmp_path / "checkout"
+    git(tmp_path, "clone", "-q", "--depth=1", source.as_uri(), "checkout")
+    git(checkout, "config", "user.email", "t@t")
+    git(checkout, "config", "user.name", "t")
+    for script in helpers:
+        (scripts / script).write_bytes((_WORKFLOWS_DIR.parent / "scripts" / script).read_bytes())
+    git(source, "add", ".")
+    git(source, "commit", "-qm", "workflow revision")
+    base: Final = git(checkout, "rev-parse", "HEAD")
+    runtime: Final = checkout / "litellm/example.py"
+    runtime.parent.mkdir()
+    env_file: Final = tmp_path / "github_env"
+    env_file.touch()
+    env: Final = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "GITHUB_SHA": git(source, "rev-parse", "HEAD"),
+        "GITHUB_ENV": str(env_file),
+        "GATE_BASE_SHA": base,
+    }
+    steps: Final = [
+        step["run"] for step in _jobs(_TIERS[0])["python"]["steps"] if "check_runtime_asserts.py" in step.get("run", "")
+    ]
+    assert len(steps) == 2
+    for code, expected in (("x = 1", 0), ("assert x", 1)):
+        runtime.write_text(code + "\n")
+        git(checkout, "add", "litellm/example.py")
+        git(checkout, "commit", "-qm", code)
+        head: Final = git(checkout, "rev-parse", "HEAD")
+        env_file.write_text("")
+        results: Final = [
+            subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", step],
+                cwd=checkout,
+                env={**env, **dict(line.split("=", 1) for line in env_file.read_text().splitlines())},
+                capture_output=True,
+                text=True,
+            )
+            for step in steps
+        ]
+        assert all(result.returncode == 0 for result in results[:-1])
+        assert results[-1].returncode == expected, results[-1].stderr
+        if expected:
+            assert "litellm/example.py:1:" in results[-1].stdout
+        assert git(checkout, "rev-parse", "HEAD") == head

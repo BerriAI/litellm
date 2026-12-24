@@ -880,6 +880,43 @@ describe("testMCPToolsListRequest auth headers", () => {
   });
 });
 
+describe("installMCPServers", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([400, 401, 403, 422])("keeps every selected server retryable after HTTP %i", async (status) => {
+    const send = vi.fn().mockResolvedValue(Response.json({ detail: "Install rejected" }, { status }));
+    vi.stubGlobal("fetch", send);
+    const payload = { servers: ["notion", "linear"], access_groups: [], allow_all_keys: false };
+    await expect(Networking.installMCPServers("token", payload)).resolves.toEqual({
+      imported: [],
+      skipped: [],
+      errors: [
+        { name: "notion", error: "Install rejected" },
+        { name: "linear", error: "Install rejected" },
+      ],
+    });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each([408, 503])("keeps an uncertain HTTP %i outcome unconfirmed", async (status) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status })));
+    const payload = { servers: ["notion"], access_groups: [], allow_all_keys: false };
+    await expect(Networking.installMCPServers("token", payload)).resolves.toBeNull();
+  });
+
+  it("reports a lost response as unconfirmed without sending another install", async () => {
+    const send = vi.fn().mockRejectedValue(new TypeError("offline"));
+    vi.stubGlobal("fetch", send);
+    const payload = { servers: ["notion"], access_groups: [], allow_all_keys: false };
+    await expect(Networking.installMCPServers("token", payload)).resolves.toBeNull();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledWith(
+      expect.stringContaining("/v1/mcp/server/install"),
+      expect.objectContaining({ method: "POST", body: JSON.stringify(payload) }),
+    );
+  });
+});
+
 describe("fetchMCPServerHealth", () => {
   const originalFetch = global.fetch;
 
@@ -1446,5 +1483,41 @@ describe("team member add error messages", () => {
 
     rejectWith({});
     await expect(addMember()).rejects.toThrow(fallback);
+  });
+});
+
+describe("credential calls address a credential by its exact name", () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  const requestedPath = async (call: () => Promise<unknown>) => {
+    const mockFetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }));
+    global.fetch = mockFetch as unknown as typeof global.fetch;
+    await call();
+    const sent = mockFetch.mock.calls[0][0] as string | Request;
+    return new URL(typeof sent === "string" ? sent : sent.url, "http://example.com").pathname;
+  };
+
+  it.each([
+    ["credentialDeleteCall", () => Networking.credentialDeleteCall("token", "Openrouter 11/08 "), "/credentials/"],
+    [
+      "credentialUpdateCall",
+      () => Networking.credentialUpdateCall("token", "Openrouter 11/08 ", { credential_info: {} }),
+      "/credentials/",
+    ],
+    [
+      "credentialGetCall",
+      () => Networking.credentialGetCall("token", "Openrouter 11/08 ", null),
+      "/credentials/by_name/",
+    ],
+  ])("%s keeps the trailing space and the slash of a legacy name", async (_name, call, prefix) => {
+    expect(await requestedPath(call)).toBe(`${prefix}Openrouter%2011/08%20`);
+  });
+
+  it("escapes characters that would otherwise end the path", async () => {
+    expect(await requestedPath(() => Networking.credentialDeleteCall("token", "a?b#c"))).toBe("/credentials/a%3Fb%23c");
   });
 });

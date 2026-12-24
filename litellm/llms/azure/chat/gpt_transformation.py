@@ -33,6 +33,7 @@ from litellm.types.llms.azure import (
     API_VERSION_YEAR_SUPPORTED_RESPONSE_FORMAT,
 )
 from litellm.types.utils import ModelResponse
+from litellm.utils import supports_service_tier
 
 from ....exceptions import UnsupportedParamsError
 from ....types.llms.openai import AllMessageValues
@@ -161,6 +162,7 @@ class AzureOpenAIConfig(BaseConfig):
             "web_search_options",
             "prompt_cache_key",
             "store",
+            *(["service_tier"] if supports_service_tier(model=model, custom_llm_provider="azure") else []),
         ]
 
     @classmethod

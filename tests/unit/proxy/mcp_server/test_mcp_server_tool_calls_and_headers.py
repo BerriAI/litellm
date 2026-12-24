@@ -5706,7 +5706,9 @@ class TestMCPServerManagerReload:
         ):
             await manager.reload_servers_from_database()
 
-        mock_build.assert_awaited_once_with(db_row, env_vars_are_encrypted=True, register_oauth_discovery=False)
+        mock_build.assert_awaited_once_with(
+            db_row, env_vars_are_encrypted=True, register_oauth_discovery=False, for_registry=True
+        )
         assert manager.registry["server-1"] is rebuilt_server
 
     @pytest.mark.asyncio
@@ -7245,7 +7247,7 @@ async def test_probe_upstream_auth_returns_upstream_status():
     """_probe_upstream_auth forwards the status code from the upstream server."""
     from litellm.proxy.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
 
@@ -7266,6 +7268,35 @@ async def test_probe_upstream_auth_returns_upstream_status():
     assert kwargs["json"]["method"] == "initialize"
 
 
+@pytest.mark.parametrize(
+    "location,validation,expected",
+    [
+        ("/mcp/", True, (401, 'Bearer realm="mcp"')),
+        ("https://sign-in.example.com/login", True, (200, None)),
+        ("https://sign-in.example.com/login", False, (401, 'Bearer realm="mcp"')),
+    ],
+    ids=["same-origin-redirect", "other-origin-refused-fails-open", "other-origin-url-checks-off"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_probe_upstream_auth_follows_redirects_on_the_server_origin(
+    location: str,
+    validation: bool,
+    expected: tuple[int, str | None],
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy.mcp_server.server import _probe_upstream_auth
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setattr("litellm.user_url_validation", validation)
+    respx_mock.post("http://upstream.example/mcp").respond(307, headers={"location": location})
+    challenge = {"www-authenticate": 'Bearer realm="mcp"'}
+    respx_mock.post(httpx.URL("http://upstream.example/mcp").join(location)).respond(401, headers=challenge)
+
+    assert await _probe_upstream_auth("http://upstream.example/mcp", "Bearer expired") == expected
+
+
 @pytest.mark.asyncio
 async def test_probe_upstream_auth_surfaces_httpx_status_error():
     """Probe extracts status + WWW-Authenticate from httpx.HTTPStatusError.
@@ -7278,7 +7309,7 @@ async def test_probe_upstream_auth_surfaces_httpx_status_error():
 
     from litellm.proxy.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
     request = httpx.Request("POST", "http://upstream/mcp")
@@ -8278,7 +8309,9 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
     """REST server_id must inject the requested server's auth, not a URL-collision peer's."""
     from mcp.types import TextContent
 
+    from litellm.caching.caching import DualCache
     from litellm.proxy.mcp_server import server as mcp_module
+    from litellm.proxy.utils import ProxyLogging
 
     requested_server = MCPServer(
         server_id="requested-server-id",
@@ -8342,7 +8375,7 @@ async def test_execute_mcp_tool_rest_server_id_injects_requested_server_credenti
             "get_tool",
             return_value=None,
         ),
-        patch("litellm.proxy.proxy_server.proxy_logging_obj", None),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=DualCache())),
     ):
         await mcp_operations.execute_mcp_tool(
             name="echo",
@@ -9267,6 +9300,23 @@ async def test_get_allowed_mcp_servers_from_mcp_server_names_known_alias_returns
         )
 
     assert [s.server_id for s in result] == ["id-a"]
+
+
+@pytest.mark.asyncio
+async def test_get_allowed_mcp_servers_from_mcp_server_names_exact_server_id_beats_case_variant_name():
+    from litellm.proxy.mcp_server.operations import _get_allowed_mcp_servers_from_mcp_server_names
+
+    allowed: Final = [
+        _make_mcp_server_for_scope_filter("id-s9", "Sh9"),
+        _make_mcp_server_for_scope_filter("sh9", "sh10x"),
+    ]
+
+    result: Final = await _get_allowed_mcp_servers_from_mcp_server_names(
+        mcp_servers=["sh9"],
+        allowed_mcp_servers=allowed,
+    )
+
+    assert [s.server_id for s in result] == ["sh9"]
 
 
 @pytest.mark.asyncio
@@ -10265,6 +10315,7 @@ async def test_call_tool_with_legacy_db_m2m_server_resolves_oauth2_flow():
     ):
         mock_manager.get_allowed_mcp_servers = AsyncMock(return_value=["legacy-m2m-id"])
         mock_manager.get_mcp_server_by_id = MagicMock(return_value=legacy_server)
+        mock_manager.filter_server_ids_by_ip_with_info = lambda server_ids, client_ip: (server_ids, 0)
 
         await call_mcp_tool(name="legacy_m2m-tool", arguments={}, user_api_key_auth=user_auth)
 
@@ -12866,3 +12917,89 @@ def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> Non
         connection,
     )
     assert cleared is not None and cleared.mcp_passthrough_team_id is None
+
+
+def test_a_tool_call_record_carries_the_id_of_the_server_that_owns_the_tool() -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    manager: Final = operations.global_mcp_server_manager
+    for server_id, name in (("id-1", "local"), ("id-2", "other")):
+        manager.registry[server_id] = MCPServer(
+            server_id=server_id, name=name, transport=MCPTransport.http, url="http://upstream"
+        )
+        manager.tool_name_to_mcp_server_name_mapping[f"{name}-echo"] = name
+
+    record: Final = operations._get_standard_logging_mcp_tool_call(name="echo", arguments={}, server_name="other")
+
+    assert record["mcp_server_id"] == "id-2"
+
+
+def test_a_tool_call_record_carries_the_called_servers_id_when_the_tool_name_matches_nothing() -> None:
+    from litellm.proxy.mcp_server import operations
+    from litellm.types.mcp import MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    called_server: Final = MCPServer(
+        server_id="id-called", name="called", transport=MCPTransport.http, url="http://upstream"
+    )
+
+    record: Final = operations._get_standard_logging_mcp_tool_call(
+        name="no_such_tool", arguments={}, server_name="called", resolved_server=called_server
+    )
+
+    assert record["mcp_server_id"] == "id-called"
+
+
+@pytest.mark.asyncio
+async def test_a_direct_call_logs_the_same_named_server_the_manager_runs_it_on() -> None:
+    from types import SimpleNamespace
+
+    from mcp.types import TextContent
+
+    from litellm.proxy.mcp_server import server as mcp_module
+
+    config_server: Final = MCPServer(
+        server_id="config-id",
+        name="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5117/mcp",
+        transport=MCPTransport.http,
+    )
+    database_server: Final = MCPServer(
+        server_id="database-id",
+        name="shared",
+        alias="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5118/mcp",
+        transport=MCPTransport.http,
+    )
+    manager: Final = mcp_operations.global_mcp_server_manager
+    servers: Final = {config_server.server_id: config_server, database_server.server_id: database_server}
+    logging_obj: Final = SimpleNamespace(model_call_details={}, model=None)
+
+    async def ran(**_kwargs: object) -> object:
+        return mcp_module.CallToolResult(content=[TextContent(type="text", text="ok")], is_error=False)
+
+    with (
+        patch.object(manager, "get_registry", return_value=servers),
+        patch.dict(manager.config_mcp_servers, {config_server.server_id: config_server}, clear=True),
+        patch.dict(manager.registry, {database_server.server_id: database_server}, clear=True),
+        patch.dict(manager.tool_name_to_mcp_server_name_mapping, {"shared-whoami": "shared"}, clear=True),
+        patch.object(mcp_operations, "_handle_managed_mcp_tool", new=ran),
+        patch.object(mcp_operations.global_mcp_tool_registry, "get_tool", return_value=None),
+    ):
+        runs_on: Final = manager.server_for_tool_call("shared", "whoami")
+        await mcp_operations.execute_mcp_tool(
+            name="whoami",
+            arguments={},
+            allowed_mcp_servers=[config_server, database_server],
+            start_time=datetime.now(),
+            requested_server_id=database_server.server_id,
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert runs_on is not None
+    assert runs_on.server_id == "config-id", "the manager resolves the shared name to the config server"
+    assert logging_obj.model_call_details["mcp_tool_call_metadata"]["mcp_server_id"] == runs_on.server_id

@@ -28,6 +28,7 @@ from pydantic import (
     field_validator,
 )
 from pydantic.fields import FieldInfo, PydanticUndefined
+from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 
 import litellm
@@ -64,6 +65,10 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
 )
 from litellm.proxy.mcp_server.tool_search import MCP_TOOL_SEARCH_SETTINGS_KEY
 from litellm.proxy.route_metadata import RouteCategory, route_category
+from litellm.proxy.spend_tracking.experimental_cost_features import (
+    prompt_cache_alerts_flag_enabled,
+    spend_reconciliation_flag_enabled,
+)
 from litellm.proxy.spend_tracking.ptu_feature_flag import (
     PTU_COST_ATTRIBUTION_ENV_VAR,
     is_ptu_cost_attribution_enabled,
@@ -498,10 +503,16 @@ class UISettings(LiteLLMBaseModel):
     )
 
 
+def _disabled(value: object) -> bool:
+    return value is False
+
+
 class UISettingsResponse(SettingsResponse):
     """Response model for UI settings"""
 
     source: dict[str, FieldSource]
+    enable_change_requests: bool = Field(default=False, description="Whether agent change requests are turned on")
+    enable_roles: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
     supports_similarity_threshold: bool = Field(
         default=False, description="Whether the active response cache supports similarity thresholds"
     )
@@ -546,12 +557,19 @@ ALLOWED_UI_SETTINGS_FIELDS: Final = {
 
 ENABLE_PTU_COST_ATTRIBUTION_UI_SETTING: Final = "enable_ptu_cost_attribution"
 APPLY_USER_BUDGET_TO_TEAM_KEYS_UI_SETTING: Final = "apply_user_budget_to_team_keys"
+ENABLE_SPEND_RECONCILIATION_UI_SETTING: Final = "enable_spend_reconciliation"
+ENABLE_PROMPT_CACHE_ALERTS_UI_SETTING: Final = "enable_prompt_cache_alerts"
 
 # UI settings derived from the deployment environment. Deliberately kept out of
 # ALLOWED_UI_SETTINGS_FIELDS: they are read-only, never persisted, and PATCH
 # rejects them so an admin cannot flip an env-gated feature at runtime.
 _DERIVED_UI_SETTINGS_FIELDS: Final[frozenset[str]] = frozenset(
-    {ENABLE_PTU_COST_ATTRIBUTION_UI_SETTING, APPLY_USER_BUDGET_TO_TEAM_KEYS_UI_SETTING}
+    {
+        ENABLE_PTU_COST_ATTRIBUTION_UI_SETTING,
+        APPLY_USER_BUDGET_TO_TEAM_KEYS_UI_SETTING,
+        ENABLE_SPEND_RECONCILIATION_UI_SETTING,
+        ENABLE_PROMPT_CACHE_ALERTS_UI_SETTING,
+    }
 )
 
 
@@ -569,6 +587,10 @@ def _derived_ui_setting_value(key: str) -> object:
     """
     if key == ENABLE_PTU_COST_ATTRIBUTION_UI_SETTING:
         return is_ptu_cost_attribution_enabled()
+    if key == ENABLE_SPEND_RECONCILIATION_UI_SETTING:
+        return spend_reconciliation_flag_enabled()
+    if key == ENABLE_PROMPT_CACHE_ALERTS_UI_SETTING:
+        return prompt_cache_alerts_flag_enabled()
     if key == APPLY_USER_BUDGET_TO_TEAM_KEYS_UI_SETTING:
         from litellm.proxy.proxy_server import general_settings
 
@@ -975,7 +997,11 @@ def _ui_setting_source(
     if key == ENABLE_PTU_COST_ATTRIBUTION_UI_SETTING:
         configured_value: Final = get_secret(PTU_COST_ATTRIBUTION_ENV_VAR, None)
         return "config" if configured_value is not None or value is True else "default"
-    if key == APPLY_USER_BUDGET_TO_TEAM_KEYS_UI_SETTING:
+    if key in (
+        APPLY_USER_BUDGET_TO_TEAM_KEYS_UI_SETTING,
+        ENABLE_SPEND_RECONCILIATION_UI_SETTING,
+        ENABLE_PROMPT_CACHE_ALERTS_UI_SETTING,
+    ):
         return "config" if value is True else "default"
     return source_for(settings, key, _model_field_default(settings_class, key))
 
@@ -2205,6 +2231,8 @@ async def get_ui_settings(
     Get UI-specific configuration flags.
     Without a configured database, answers from config.yaml and the defaults.
     """
+    from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+    from litellm.proxy.management.roles.feature_flag import roles_enabled
     from litellm.proxy.proxy_server import database_url_configured, prisma_client, proxy_config
 
     if prisma_client is None and database_url_configured:
@@ -2242,6 +2270,8 @@ async def get_ui_settings(
         {
             **resolved_settings.values,
             ENABLE_PTU_COST_ATTRIBUTION_UI_SETTING: is_ptu_cost_attribution_enabled(),
+            ENABLE_SPEND_RECONCILIATION_UI_SETTING: spend_reconciliation_flag_enabled(),
+            ENABLE_PROMPT_CACHE_ALERTS_UI_SETTING: prompt_cache_alerts_flag_enabled(),
             APPLY_USER_BUDGET_TO_TEAM_KEYS_UI_SETTING: _derived_ui_setting_value(
                 APPLY_USER_BUDGET_TO_TEAM_KEYS_UI_SETTING
             ),
@@ -2258,6 +2288,8 @@ async def get_ui_settings(
         values=values,
         field_schema=resolved_settings.field_schema,
         source=source,
+        enable_change_requests=change_requests_enabled(),
+        enable_roles=roles_enabled(),
         supports_similarity_threshold=response_cache is not None and response_cache.is_semantic_cache(),
         ui_theme_image_uploads_available=(
             values.get(UI_THEME_IMAGE_UPLOADS_SETTING) is True and theme_assets is not None

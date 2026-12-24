@@ -37,6 +37,7 @@ from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.redact_messages import drop_token_ids
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.types.llms.openai import (
@@ -222,6 +223,45 @@ class _ThinkingBlockFragment(TypedDict, total=False):
     data: str | None
     thinking: str | None
     signature: str | None
+    text_offset: ReadOnly[int]
+
+
+def _closes_a_thinking_block(fragment: "_ThinkingBlockFragment") -> bool:
+    return bool(fragment.get("data") if fragment.get("type") == "redacted_thinking" else fragment.get("signature"))
+
+
+def _with_text_offsets(
+    thinking_blocks: Sequence[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]],
+    chunks: Sequence["_ThinkingChunk"],
+) -> Iterator[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]]:
+    """
+    A provider marks a thinking block written after text with the length of
+    that text as ``text_offset``, on the block's first fragment. The combined
+    block keeps it, so the turn can go back in the order it was written.
+    """
+    fragments: Final = tuple(chain.from_iterable(map(_thinking_fragments, chunks)))
+    ends: Final = tuple(index + 1 for index, fragment in enumerate(fragments) if _closes_a_thinking_block(fragment))
+    if len(ends) != len(thinking_blocks):
+        yield from thinking_blocks
+        return
+    for block, start, end in zip(thinking_blocks, (0, *ends), ends):
+        offset = next((f["text_offset"] for f in fragments[start:end] if "text_offset" in f), None)
+        if offset is None:
+            yield block
+        elif block["type"] == "thinking":
+            yield {**block, "text_offset": offset}
+        else:
+            yield {**block, "text_offset": offset}
+
+
+def _thinking_fragments(chunk: "_ThinkingChunk") -> tuple["_ThinkingBlockFragment", ...]:
+    return tuple(
+        chain.from_iterable(
+            thinking
+            for choice in chunk["choices"]
+            if isinstance(thinking := choice.get("delta", {}).get("thinking_blocks"), list)
+        )
+    )
 
 
 class _ThinkingDelta(TypedDict, total=False):
@@ -320,6 +360,7 @@ class _ToolCallAccumulator:
     id: str | None = None
     type: str | None = None
     provider_specific_fields: Mapping[str, object] | None = None
+    caller: Mapping[str, object] | None = None
 
 
 _NamePieces: TypeAlias = dict[tuple[_ToolCallKey, Literal["name", "custom_name"]], list[str]]
@@ -809,7 +850,7 @@ class ChunkProcessor:
                     if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
                         name_pieces.pop((index, "name"), None)
                         name_pieces.pop((index, "custom_name"), None)
-                        tool_call_map[index] = replace(tool_call_map[index], type=None)
+                        tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
 
@@ -823,6 +864,9 @@ class ChunkProcessor:
                             tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
+
+                    if (fragment_caller := _code_execution_caller(_field_of(tool_call, "caller"))) is not None:
+                        tool_call_map[index] = replace(tool_call_map[index], caller=fragment_caller)
 
                     # Preserve provider_specific_fields from streaming chunks
                     provider_fields: object = None
@@ -891,6 +935,7 @@ class ChunkProcessor:
                         if tool_call_data.provider_specific_fields
                         else {}
                     ),
+                    **({"caller": dict(tool_call_data.caller)} if tool_call_data.caller is not None else {}),
                 )
                 tool_calls_list.append(tool_call)
 
@@ -995,7 +1040,7 @@ class ChunkProcessor:
         _flush_thinking_block()
 
         if len(thinking_blocks) > 0:
-            return thinking_blocks
+            return list(_with_text_offsets(thinking_blocks, chunks))
         return None
 
     def get_combined_reasoning_content(self, chunks: Sequence["_ContentChunk"]) -> ChatCompletionAssistantContentValue:
@@ -1704,6 +1749,11 @@ def _field_of(value: object, name: str) -> object:
     return getattr(value, name, None)
 
 
+def _code_execution_caller(caller: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(caller)
+    return fields if fields is not None and isinstance(fields.get("tool_id"), str) else None
+
+
 def _first_streamed_value(chunks: Sequence[object], field: str) -> object:
     return next((value for chunk in chunks if (value := _field_of(chunk, field)) is not None), None)
 
@@ -1808,6 +1858,34 @@ def _chunk_reasoning_items(chunk: object) -> Sequence[object]:
 def _chunk_refusal(chunk: object) -> str:
     refusal: Final = _field_of(_chunk_first_delta(chunk), "refusal")
     return refusal if isinstance(refusal, str) else ""
+
+
+def _without_thought_signature(
+    call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall,
+) -> ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall:
+    call_id: Final = _field_of(call, "id")
+    if not isinstance(call_id, str) or THOUGHT_SIGNATURE_SEPARATOR not in call_id:
+        return call
+    return call.model_copy(update={"id": call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0]})
+
+
+def _locally_counted_output(response: ModelResponse) -> str:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls  # noqa: PLC0415  # import cycle
+
+    return "".join(
+        (choice.message.content or "")
+        + (choice.message.function_call.model_dump_json() if choice.message.function_call else "")
+        + "".join(
+            _without_thought_signature(call).model_dump_json(
+                exclude={
+                    "provider_specific_fields": {"thought_signature"},
+                    "function": {"provider_specific_fields": {"thought_signature"}},
+                }
+            )
+            for call in tool_calls_with_server_tool_calls(choice.message)
+        )
+        for choice in response.choices
+    )
 
 
 def _message_refusal(choice: object) -> str:
@@ -2172,7 +2250,7 @@ def _assembled_stream_response(
             for field, value in _assembled_message_fields(processor, choice_chunks):
                 choice.message[field] = value
 
-        completion_output = get_content_from_model_response(response) + "".join(map(_message_refusal, response.choices))
+        completion_output = _locally_counted_output(response) + "".join(map(_message_refusal, response.choices))
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 

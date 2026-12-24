@@ -92,6 +92,7 @@ def test_dashboard_management_reads_require_read_scope_and_forward(path: str) ->
         ("POST", "/v1/access_group"),
         ("PUT", "/v1/access_group/example"),
         ("DELETE", "/v1/access_group/example"),
+        ("POST", "/v1/mcp/server/install"),
     ),
 )
 def test_dashboard_management_writes_require_write_scope_and_forward(method: str, path: str) -> None:

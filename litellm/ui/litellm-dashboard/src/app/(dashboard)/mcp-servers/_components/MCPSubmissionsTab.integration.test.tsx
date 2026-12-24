@@ -1,7 +1,12 @@
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MCPServer, MCPSubmissionsSummary } from "@/components/mcp_tools/types";
-import { fetchMCPSubmissions, getGeneralSettingsCall, updateConfigFieldSetting } from "@/components/networking";
+import {
+  approveMCPServer,
+  fetchMCPSubmissions,
+  getGeneralSettingsCall,
+  updateConfigFieldSetting,
+} from "@/components/networking";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
 import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { act, fireEvent, renderWithProviders, screen, waitFor } from "@/../tests/test-utils";
@@ -17,6 +22,8 @@ vi.mock("@/components/networking", () => ({
 vi.mock("@/lib/toast", () => ({
   toast: { success: vi.fn(), fromError: vi.fn() },
 }));
+import { toast } from "@/lib/toast";
+import { ApiError } from "@/lib/http/client";
 
 const token = "token";
 
@@ -53,6 +60,17 @@ const configuredRules = [
   },
 ];
 
+const PROXY_ADMIN = { isAdmin: true, isFullAdmin: true, canDecideSubmissions: true };
+const REVIEWER = { isAdmin: false, isFullAdmin: false, canDecideSubmissions: true };
+
+// A view-only admin or an org admin: an admin, but not a proxy admin.
+const OTHER_ADMIN = { isAdmin: true, isFullAdmin: false, canDecideSubmissions: false };
+const DECIDING_ADMIN = { ...OTHER_ADMIN, canDecideSubmissions: true };
+const READER = { isAdmin: false, isFullAdmin: false, canDecideSubmissions: false };
+
+const renderTab = (access = PROXY_ADMIN) =>
+  renderWithProviders(<MCPSubmissionsTab accessToken={token} access={access} userId="reviewer" />);
+
 describe("MCPSubmissionsTab", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -62,7 +80,7 @@ describe("MCPSubmissionsTab", () => {
   });
 
   it("renders configured submission rules and card compliance checks", async () => {
-    renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
+    renderTab();
 
     expect(await screen.findByText("(3 required fields)")).toBeInTheDocument();
     expect(screen.queryByText("no rules set")).not.toBeInTheDocument();
@@ -72,7 +90,7 @@ describe("MCPSubmissionsTab", () => {
 
   it("preloads the rules editor and preserves them when adding a field", async () => {
     const user = userEvent.setup();
-    renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
+    renderTab();
 
     await user.click(await screen.findByText("Submission Rules"));
 
@@ -101,7 +119,7 @@ describe("MCPSubmissionsTab", () => {
       Promise.withResolvers<Awaited<ReturnType<typeof getGeneralSettingsCall>>>();
     vi.mocked(getGeneralSettingsCall).mockReturnValue(settingsPromise);
 
-    renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
+    renderTab();
     await user.click(screen.getByText("Submission Rules"));
 
     const descriptionCheckbox = screen.getByRole("checkbox", { name: /Description/ });
@@ -135,7 +153,7 @@ describe("MCPSubmissionsTab", () => {
   it("shows no rules when the general settings array is empty", async () => {
     vi.mocked(getGeneralSettingsCall).mockResolvedValue([]);
 
-    renderWithProviders(<MCPSubmissionsTab accessToken={token} />);
+    renderTab();
 
     expect(await screen.findByText("no rules set")).toBeInTheDocument();
   });
@@ -161,7 +179,10 @@ const shownSubmissions = () =>
     .filter((name) => name !== null && SUBMISSION_NAMES.includes(name));
 
 const renderAt = (searchParams: string, onUrlUpdate?: OnUrlUpdateFunction) =>
-  renderWithProviders(<MCPSubmissionsTab accessToken={token} />, { searchParams, onUrlUpdate });
+  renderWithProviders(<MCPSubmissionsTab accessToken={token} access={PROXY_ADMIN} userId="reviewer" />, {
+    searchParams,
+    onUrlUpdate,
+  });
 
 const filterSummary: MCPSubmissionsSummary = {
   total: 3,
@@ -229,4 +250,142 @@ describe("MCPSubmissionsTab filter URL state", () => {
     await waitFor(() => expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.has("sub_status")).toBe(false));
     expect(shownSubmissions()).toEqual(["github-pending", "linear-pending"]);
   });
+});
+
+describe("MCPSubmissionsTab with roles", () => {
+  const submittedBy = (submitted_by: string) => ({
+    ...submissionSummary,
+    items: [{ ...pendingSubmission, submitted_by }],
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(fetchMCPSubmissions).mockResolvedValue(submittedBy("author"));
+    vi.mocked(getGeneralSettingsCall).mockResolvedValue(configuredRules);
+  });
+
+  const approve = async () => {
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Approve" }));
+    await user.click(screen.getAllByRole("button", { name: "Approve" }).at(-1)!);
+  };
+
+  it("names the submission a reviewer read when they decide it, and leaves the rules to admins", async () => {
+    renderTab(REVIEWER);
+    await approve();
+
+    await waitFor(() =>
+      expect(approveMCPServer).toHaveBeenCalledWith(token, "submission-1", pendingSubmission.updated_at),
+    );
+    expect(screen.queryByText("Submission Rules")).not.toBeInTheDocument();
+    expect(getGeneralSettingsCall).not.toHaveBeenCalled();
+  });
+
+  it("tells a refused reviewer who can approve and reads the submissions again", async () => {
+    const refusal = "Only a proxy admin can do this. No role includes it.";
+    vi.mocked(approveMCPServer).mockRejectedValue(new ApiError(refusal, 403, { detail: { error: refusal } }));
+
+    renderTab(REVIEWER);
+    await approve();
+
+    await waitFor(() => expect(fetchMCPSubmissions).toHaveBeenCalledTimes(2));
+    expect(toast.fromError).toHaveBeenCalledWith(expect.stringContaining("Its name may already be in use"));
+  });
+
+  it.each([
+    { submitted: { transport: "stdio" }, approvable: false },
+    { submitted: { auth_type: "true_passthrough" }, approvable: false },
+    { submitted: { auth_type: "oauth_delegate" }, approvable: false },
+    { submitted: { auth_type: "aws_sigv4" }, approvable: false },
+    { submitted: { auth_type: "oauth2_token_exchange" }, approvable: false },
+    { submitted: { auth_type: "oauth2_id_jag" }, approvable: false },
+    { submitted: { auth_type: "oauth2", oauth2_flow: "client_credentials" }, approvable: false },
+    { submitted: { transport: "openapi" }, approvable: false },
+    { submitted: { auth_type: "bearer_token" }, approvable: true },
+  ])("offers a reviewer Approve on $submitted: $approvable", async ({ submitted, approvable }) => {
+    vi.mocked(fetchMCPSubmissions).mockResolvedValue({
+      ...submittedBy("author"),
+      items: [{ ...pendingSubmission, submitted_by: "author", ...submitted }],
+    });
+
+    renderTab(REVIEWER);
+
+    expect(await screen.findByRole("button", { name: "Reject" })).toBeInTheDocument();
+    expect(screen.queryAllByRole("button", { name: "Approve" })).toHaveLength(Number(approvable));
+  });
+
+  it.each([
+    { url: "https://tools.example", access: REVIEWER, shown: "https://tools.example", warned: true },
+    { url: "[hidden]", access: REVIEWER, shown: "Address hidden", warned: true },
+    { url: "https://tools.example/mcp", access: REVIEWER, shown: "https://tools.example/mcp", warned: false },
+    { url: "https://tools.example", access: PROXY_ADMIN, shown: "https://tools.example", warned: false },
+  ])("says an address may be cut: $url, $warned", async ({ url, access, shown, warned }) => {
+    vi.mocked(fetchMCPSubmissions).mockResolvedValue({
+      ...submittedBy("author"),
+      items: [{ ...pendingSubmission, submitted_by: "author", url }],
+    });
+
+    renderTab(access);
+
+    expect(await screen.findByText(shown)).toBeInTheDocument();
+    expect(screen.queryAllByText(/Part of the address may be hidden/)).toHaveLength(Number(warned));
+  });
+
+  it("lets a proxy admin decide without naming what they read", async () => {
+    renderTab();
+    await approve();
+
+    await waitFor(() => expect(approveMCPServer).toHaveBeenCalledWith(token, "submission-1", undefined));
+  });
+
+  it("offers a reviewer no decision on their own submission", async () => {
+    vi.mocked(fetchMCPSubmissions).mockResolvedValue(submittedBy("reviewer"));
+
+    renderTab(REVIEWER);
+
+    expect(await screen.findByText("Submission server")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Approve|Reject/ })).not.toBeInTheDocument();
+  });
+
+  const listing = (server: Partial<MCPServer>) =>
+    vi.mocked(fetchMCPSubmissions).mockResolvedValue({
+      ...submissionSummary,
+      items: [{ ...pendingSubmission, submitted_by: "author", ...server }],
+    });
+  const decisions = () => screen.queryAllByRole("button", { name: /approve|reject/i });
+
+  it.each([
+    { name: "their own", server: { submitted_by: "reviewer" }, offered: false },
+    { name: "a decided", server: { approval_status: "rejected" as const }, offered: false },
+    { name: "someone else's", server: {}, offered: true },
+  ])("holds a view-only admin who decides through a role to the role's limits on $name", async (row) => {
+    listing(row.server);
+
+    renderTab(DECIDING_ADMIN);
+
+    expect(await screen.findByText("Submission server")).toBeInTheDocument();
+    expect(decisions().length > 0).toBe(row.offered);
+  });
+
+  it("tells a role that only reads submissions that the address may be cut", async () => {
+    listing({ url: "https://tools.example" });
+
+    renderTab(READER);
+
+    expect(await screen.findByText(/Part of the address may be hidden/)).toBeInTheDocument();
+    expect(decisions()).toHaveLength(0);
+  });
+
+  it.each([{ submitted_by: "reviewer" }, { approval_status: "rejected" as const }, { transport: "stdio" }])(
+    "shows an admin without a role the decisions they had before, on %o",
+    async (server) => {
+      listing({ url: "https://tools.example", ...server });
+
+      renderTab(OTHER_ADMIN);
+
+      expect(await screen.findByText("Submission server")).toBeInTheDocument();
+      expect(decisions().length).toBeGreaterThan(0);
+      expect(screen.queryByText(/Part of the address may be hidden/)).not.toBeInTheDocument();
+    },
+  );
 });

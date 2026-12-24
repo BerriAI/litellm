@@ -1,8 +1,76 @@
-from typing import Final, Literal
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from itertools import chain
+from typing import Final, Literal, Protocol
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from typing_extensions import Self
+
+POSIX_WEEKDAY_NAMES: Final[tuple[str, ...]] = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+POSIX_WEEKDAY_NUMBERS: Final[Mapping[str, int]] = {name: index for index, name in enumerate(POSIX_WEEKDAY_NAMES)}
+
+
+class CronScheduleTrigger(Protocol):
+    def get_next_fire_time(self, previous_fire_time: datetime | None, now: datetime) -> datetime | None: ...
+
+
+def _parse_posix_weekday(token: str, *, allow_sunday_seven: bool) -> int:
+    lower: Final = token.lower()
+    if lower in POSIX_WEEKDAY_NUMBERS:
+        return 7 if allow_sunday_seven and lower == "sun" else POSIX_WEEKDAY_NUMBERS[lower]
+    if token.isdigit():
+        number: Final = int(token)
+        if 0 <= number <= 7:
+            return number
+    raise ValueError(f"Invalid day_of_week value: {token!r}")
+
+
+def _parse_posix_weekday_numbers(base: str, *, step: int, has_step: bool) -> tuple[int, ...] | range:
+    if base == "*":
+        return range(0, 7, step)
+    if "-" in base:
+        bounds: Final = base.split("-")
+        if len(bounds) != 2:
+            raise ValueError(f"Invalid day_of_week range: {base!r}")
+        start: Final = _parse_posix_weekday(bounds[0], allow_sunday_seven=False)
+        end: Final = _parse_posix_weekday(bounds[1], allow_sunday_seven=start != 0)
+        if start > end:
+            raise ValueError(f"Invalid day_of_week range: {base!r}")
+        return range(start, end + 1, step)
+    single: Final = _parse_posix_weekday(base, allow_sunday_seven=False)
+    return range(single, max(7, single + 1), step) if has_step else (single % 7,)
+
+
+def _parse_posix_weekday_part(part: str) -> tuple[str, ...]:
+    pieces: Final = part.split("/")
+    if len(pieces) > 2:
+        raise ValueError(f"Invalid day_of_week expression: {part!r}")
+    has_step: Final = len(pieces) == 2
+    if has_step and (not pieces[1].isdigit() or int(pieces[1]) <= 0):
+        raise ValueError(f"Invalid day_of_week step: {part!r}")
+    step: Final = int(pieces[1]) if has_step else 1
+    days: Final = _parse_posix_weekday_numbers(pieces[0], step=step, has_step=has_step)
+    return tuple(POSIX_WEEKDAY_NAMES[day % 7] for day in days)
+
+
+def _posix_day_of_week_to_apscheduler(field: str) -> str:
+    if field == "*":
+        return "*"
+    names: Final = chain.from_iterable(_parse_posix_weekday_part(part) for part in field.split(","))
+    return ",".join(dict.fromkeys(names))
+
+
+def ldap_cron_trigger(expression: str) -> CronScheduleTrigger:
+    from apscheduler.triggers import (
+        cron,  # pyright: ignore[reportMissingTypeStubs, reportUnknownVariableType]  # apscheduler ships no type stubs
+    )
+
+    fields: Final = expression.split()
+    if len(fields) != 5:
+        raise ValueError(f"Wrong number of fields; got {len(fields)}, expected 5")
+    normalized: Final = " ".join((*fields[:4], _posix_day_of_week_to_apscheduler(fields[4])))
+    return cron.CronTrigger.from_crontab(normalized, timezone=timezone.utc)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # apscheduler is untyped
 
 
 class LDAPSyncSettings(BaseModel):
@@ -19,8 +87,8 @@ class LDAPSyncSettings(BaseModel):
     member_lookup_attribute: str = "uid"
     user_match_attribute: str = "mail"
     litellm_match_field: Literal["user_email", "user_id", "sso_user_id"] = "user_email"
-    # At least 5 minutes so the job lock (interval - 1s) outlasts the time budget plus one roster transaction.
-    interval_minutes: float = Field(default=30, ge=5, allow_inf_nan=False)
+    schedule: str = "*/30 * * * *"
+    max_run_seconds: int = Field(default=600, ge=1, le=86400)
     dry_run: bool = False
     allow_empty_groups: bool = False
     bind_dn: str | None = None
@@ -28,6 +96,17 @@ class LDAPSyncSettings(BaseModel):
     ca_cert_path: str | None = None
     start_tls: bool = False
     timeout_seconds: int = Field(default=30, ge=1, le=120)
+
+    @field_validator("schedule")
+    @classmethod
+    def validate_schedule(cls, value: str) -> str:
+        try:
+            trigger: Final = ldap_cron_trigger(value)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"schedule must be a valid 5-field UTC crontab expression: {exc}") from exc
+        if trigger.get_next_fire_time(None, datetime(2026, 1, 1, tzinfo=timezone.utc)) is None:
+            raise ValueError("schedule never fires")
+        return value
 
     @field_validator("server_url")
     @classmethod

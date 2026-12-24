@@ -1,6 +1,8 @@
 import json
+import os
 import time
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -46,7 +48,9 @@ from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
+from litellm.llms.ollama.common_utils import with_bearer_authorization
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.ollama import (
     OllamaChatCompletionMessage,
     OllamaToolCall,
@@ -556,6 +560,18 @@ class OllamaChatConfig(BaseConfig):
             streaming_response=streaming_response,
             sync_stream=sync_stream,
             json_mode=json_mode,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_key: Final = target.api_key or litellm.ollama_key or os.environ.get("OLLAMA_API_KEY") or litellm.api_key
+        return replace(
+            target,
+            api_base=litellm.api_base
+            or target.api_base
+            or get_secret_str("OLLAMA_API_BASE")
+            or "http://localhost:11434",
+            api_key=api_key,
+            headers=with_bearer_authorization(target.headers, api_key),
         )
 
 

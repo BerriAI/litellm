@@ -640,6 +640,7 @@ class ChatCompletionThinkingBlock(TypedDict, total=False):
     signature: str | None
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
@@ -647,6 +648,7 @@ class ChatCompletionRedactedThinkingBlock(TypedDict, total=False):
     data: str
     cache_control: dict | ChatCompletionCachedContent | None
     index: ReadOnly[int]
+    text_offset: ReadOnly[int]
 
 
 class ChatCompletionReasoningSummaryTextBlock(TypedDict, total=False):
@@ -1325,6 +1327,10 @@ class ResponsesAPIBackgroundOptions(TypedDict, total=False):
     continuation_id: ReadOnly[str]
 
 
+class ResponsesAPIStorageRouting(TypedDict, total=False):
+    routing_key: ReadOnly[str | None]
+
+
 class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     """TypedDict for Optional parameters supported by the responses API."""
 
@@ -1336,6 +1342,7 @@ class ResponsesAPIOptionalRequestParams(TypedDict, total=False):
     previous_response_id: str | None
     reasoning: Reasoning | None
     store: bool | None
+    storage_routing: ReadOnly[ResponsesAPIStorageRouting | None]
     background: bool | None
     background_options: ReadOnly[ResponsesAPIBackgroundOptions | None]
     stream: bool | None
@@ -1531,6 +1538,17 @@ def replayable_responses_input(value: object, *, drops_set_created_by: bool = Fa
     ]
 
 
+class ResponsesAPIAllowedToolsToolChoice(TypedDict):
+    type: Literal["allowed_tools"]  # writable-ok: pydantic warns on ReadOnly in a response model
+    mode: Literal["auto", "required"]  # writable-ok: pydantic warns on ReadOnly in a response model
+    tools: Sequence[builtins.object]  # writable-ok: pydantic warns on ReadOnly in a response model
+
+
+ResponsesAPIResponseToolChoice: TypeAlias = Annotated[
+    ResponsesAPIAllowedToolsToolChoice | ToolChoice, Field(union_mode="left_to_right")
+]
+
+
 class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
     id: str
     created_at: int
@@ -1557,7 +1575,7 @@ class ResponsesAPIResponse(BaseLiteLLMOpenAIResponseObject):
     )
     parallel_tool_calls: bool | None = None
     temperature: float | None = None
-    tool_choice: ToolChoice | None = None
+    tool_choice: ResponsesAPIResponseToolChoice | None = None
     tools: list[Tool] | list[ResponseFunctionToolCall] | list[dict[str, builtins.object]] | None = None
     top_p: float | None = None
     max_output_tokens: int | None = None
@@ -2426,9 +2444,10 @@ class OpenAIRealtimeResponseDoneObject(TypedDict, total=False):
     modalities: list
     object: Literal["realtime.response"]
     output: list[OpenAIRealtimeStreamResponseOutputItem]
+    output_modalities: ReadOnly[Sequence[str]]
     output_audio_format: str
     status: Literal["completed", "cancelled", "failed", "incomplete"]
-    status_details: dict
+    status_details: ReadOnly[Mapping[str, builtins.object] | None]
     temperature: float
     usage: dict  # ResponseAPIUsage
     voice: str
@@ -2482,6 +2501,7 @@ class OpenAIRealtimeInputAudioBufferCleared(TypedDict):
 class OpenAIRealtimeErrorDetail(TypedDict):
     type: ReadOnly[str]
     message: ReadOnly[str]
+    code: NotRequired[ReadOnly[str]]
 
 
 class OpenAIRealtimeErrorEvent(TypedDict):

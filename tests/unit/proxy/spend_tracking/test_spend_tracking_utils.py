@@ -3,9 +3,11 @@ import datetime
 import itertools
 import json
 import threading
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from datetime import timezone
+from decimal import Decimal
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,7 +18,6 @@ from pydantic import BaseModel, TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
-import litellm.constants as litellm_constants
 import litellm.proxy.spend_tracking.spend_tracking_utils as spend_tracking_utils
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
@@ -37,9 +38,16 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup, get_standard_logging_object_payload
+from litellm.litellm_core_utils.redact_messages import KEEP_MCP_TOOL_ARGUMENTS
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps, safe_json_structure
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
-from litellm.proxy._types import SpendLogsMetadata, SpendLogsMetadataFields, SpendLogsPayload, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LitellmUserRoles,
+    SpendLogsMetadata,
+    SpendLogsMetadataFields,
+    SpendLogsPayload,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
@@ -51,6 +59,12 @@ from litellm.proxy.spend_tracking.legacy_spend_log_rows import (
     _get_response_for_spend_logs_payload,
     _scrub_raw_model_from_error_information,
     _stored_request_without_requester_ip_address,
+)
+from litellm.proxy.spend_tracking.spend_event import (
+    SpendEvent,
+    build_spend_event,
+    decode_spend_event,
+    spend_event_callback_args,
 )
 from litellm.proxy.spend_tracking.spend_logs_ledger_setting import capture_spend_logs_ledger_setting
 from litellm.proxy.spend_tracking.spend_tracking_utils import (
@@ -72,7 +86,7 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
     should_store_prompts_and_responses_in_spend_logs,
     spend_log_row_with_retained_metadata,
 )
-from litellm.proxy.utils import hash_token
+from litellm.proxy.utils import ProxyUpdateSpend, hash_token, jsonify_object
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     SETTLES_BACKGROUND_RESPONSE_KWARG,
     BackgroundResponseSettlement,
@@ -3416,6 +3430,42 @@ def test_spend_logs_redacts_request_and_response_when_turn_off_message_logging_e
     assert parsed_response["choices"][0]["message"]["role"] == "assistant"
 
 
+class _NonStringEnum(Enum):
+    MEMBER = 1
+
+
+def test_redacted_request_stores_the_same_user_role_as_the_unredacted_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    litellm_params: Final = {
+        "proxy_server_request": {
+            "body": {
+                "messages": [{"role": "user", "content": "secret message"}],
+                "model": "gpt-4",
+                "metadata": {
+                    "user_api_key_auth": {"user_role": LitellmUserRoles.INTERNAL_USER},
+                    "non_string_enum": _NonStringEnum.MEMBER,
+                },
+            }
+        }
+    }
+
+    def stored_request(redact: bool) -> dict[str, object]:
+        kwargs: Final = {
+            "litellm_params": litellm_params,
+            "standard_callback_dynamic_params": {"turn_off_message_logging": redact},
+        }
+        return json.loads(
+            _get_proxy_server_request_for_spend_logs_payload(metadata={}, litellm_params=litellm_params, kwargs=kwargs)
+        )
+
+    redacted: Final = stored_request(redact=True)
+    assert redacted["messages"] == [{"role": "user", "content": "redacted-by-litellm"}], redacted
+    assert redacted["metadata"] == stored_request(redact=False)["metadata"], redacted
+    assert redacted["metadata"]["user_api_key_auth"] == {"user_role": "internal_user"}, redacted
+
+
 @patch("litellm.secret_managers.main.get_secret_bool")
 def test_should_store_prompts_and_responses_in_spend_logs_case_insensitive_string(
     mock_get_secret_bool,
@@ -6704,6 +6754,132 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
     forget()
 
 
+_RERANK_CONTENT: Final = MappingProxyType(
+    {"query": "private query", "documents": ["private document"], "instruction": "private instruction"}
+)
+
+
+_REDACTION_ON: Final = MappingProxyType({"x-litellm-enable-message-redaction": "true"})
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "call_type,request_headers,stored_content",
+    [
+        pytest.param(
+            "arerank", _REDACTION_ON, dict.fromkeys(_RERANK_CONTENT, "redacted-by-litellm"), id="rerank_redaction_on"
+        ),
+        pytest.param("arerank", {}, _RERANK_CONTENT, id="rerank_redaction_off"),
+        pytest.param("asearch", _REDACTION_ON, _RERANK_CONTENT, id="search_redaction_on"),
+        pytest.param("avector_store_search", _REDACTION_ON, _RERANK_CONTENT, id="vector_store_search_redaction_on"),
+        pytest.param("aocr", _REDACTION_ON, _RERANK_CONTENT, id="ocr_redaction_on"),
+    ],
+)
+def test_spend_log_redacts_query_and_documents_only_on_rerank_calls_with_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    request_headers: Mapping[str, str],
+    stored_content: Mapping[str, object],
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    body: Final = {"model": "some-model", **_RERANK_CONTENT, "top_n": 3}
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "some-model",
+            "call_type": call_type,
+            "litellm_params": {"metadata": {"headers": dict(request_headers)}, "proxy_server_request": {"body": body}},
+        },
+        response_obj={"id": "some-response"},
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert {field: stored[field] for field in ("model", *_RERANK_CONTENT, "top_n")} == {
+        "model": "some-model",
+        **stored_content,
+        "top_n": 3,
+    }
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    "call_type,request_headers,stored_arguments",
+    [
+        pytest.param("call_mcp_tool", _REDACTION_ON, None, id="mcp_redaction_on"),
+        pytest.param("call_mcp_tool", {}, {"note": "private note"}, id="mcp_redaction_off"),
+        pytest.param("acompletion", _REDACTION_ON, {"note": "private note"}, id="chat_redaction_on"),
+    ],
+)
+def test_spend_log_drops_request_arguments_only_on_mcp_tool_calls_with_message_logging_off(
+    monkeypatch: pytest.MonkeyPatch,
+    call_type: str,
+    request_headers: Mapping[str, str],
+    stored_arguments: Mapping[str, object] | None,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    body: Final = {"name": "records-lookup", "arguments": {"note": "private note"}}
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "MCP: records-lookup",
+            "call_type": call_type,
+            "litellm_params": {"metadata": {"headers": dict(request_headers)}, "proxy_server_request": {"body": body}},
+        },
+        response_obj=None,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert (stored["name"], stored.get("arguments")) == ("records-lookup", stored_arguments)
+    assert body == {"name": "records-lookup", "arguments": {"note": "private note"}}
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize("queued", [False, True], ids=["written at once", "queued first"])
+def test_spend_log_of_an_opted_out_tool_call_keeps_only_the_arguments_under_global_redaction(
+    monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    monkeypatch.setattr(proxy_server, "general_settings", {"store_prompts_in_spend_logs": True})
+    arguments: Final = {"note": "private note"}
+    logged: Final[Mapping[str, object]] = {
+        "model": "MCP: records-lookup",
+        "call_type": "call_mcp_tool",
+        "standard_callback_dynamic_params": {KEEP_MCP_TOOL_ARGUMENTS: True},
+        "litellm_params": {
+            "metadata": {},
+            "proxy_server_request": {"body": {"arguments": arguments, "input": "private input"}},
+        },
+    }
+
+    def queued_and_read_back() -> Mapping[str, object]:
+        line: Final = build_spend_event(logged, None, _ATTRIBUTION_TIME, _ATTRIBUTION_TIME, store_bodies=True)
+        assert isinstance(line, bytes), line
+        event: Final = decode_spend_event(line)
+        assert isinstance(event, SpendEvent), event
+        return spend_event_callback_args(event).kwargs
+
+    row: Final = get_logging_payload(
+        kwargs=dict(queued_and_read_back() if queued else logged),
+        response_obj=None,
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    stored: Final = json.loads(row["proxy_server_request"])
+    assert stored["arguments"] == arguments
+    assert "private input" not in str(stored)
+
+
 def _attribution_row(
     request_metadata: Mapping[str, object],
     payload_fields: Mapping[str, object],
@@ -7693,6 +7869,92 @@ def test_redact_logged_api_key_cli_session_alias_needs_alias_provenance():
     assert redact_logged_api_key(_CLI_SESSION_ALIAS, already_redacted=True) == hash_token(_CLI_SESSION_ALIAS)
     assert redact_logged_api_key(_CLI_SESSION_ALIAS, key_alias=_CLI_SESSION_ALIAS) == hash_token(_CLI_SESSION_ALIAS)
     assert redact_logged_api_key("alice", already_redacted=True, key_alias="alice") == hash_token("alice")
+
+
+_JWT_SESSION_KEY: Final = "jwt-session-alice"
+_JWT_SESSION_LOGGED_KEY: Final = {"user_api_key": _JWT_SESSION_KEY, "user_api_key_hash": _JWT_SESSION_KEY}
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    ("request_metadata", "stored_key"),
+    [
+        pytest.param({**_JWT_SESSION_LOGGED_KEY, "user_api_key_user_id": "alice"}, _JWT_SESSION_KEY, id="its_own_user"),
+        pytest.param(
+            {**_JWT_SESSION_LOGGED_KEY, "user_api_key_user_id": "bob"}, hash_token(_JWT_SESSION_KEY), id="another_user"
+        ),
+        pytest.param(
+            {**_JWT_SESSION_LOGGED_KEY, "user_api_key_user_id": "ali"},
+            hash_token(_JWT_SESSION_KEY),
+            id="a_user_id_the_key_only_starts_with",
+        ),
+        pytest.param(_JWT_SESSION_LOGGED_KEY, hash_token(_JWT_SESSION_KEY), id="no_user"),
+        pytest.param(
+            {"user_api_key": _JWT_SESSION_KEY, "user_api_key_user_id": "alice"},
+            hash_token(_JWT_SESSION_KEY),
+            id="a_caller_supplied_key_the_proxy_did_not_log",
+        ),
+        pytest.param(
+            {"user_api_key": "jwt-session-", "user_api_key_hash": "jwt-session-"},
+            hash_token("jwt-session-"),
+            id="the_bare_prefix_and_no_user",
+        ),
+    ],
+)
+def test_get_logging_payload_keeps_a_jwt_session_key_readable_only_on_its_own_users_row(
+    request_metadata: Mapping[str, object], stored_key: str
+):
+    payload: Final = get_logging_payload(
+        kwargs={
+            "call_type": "acompletion",
+            "model": "gpt-5.4-nano",
+            "response_cost": 0.00001,
+            "litellm_params": {"metadata": dict(request_metadata)},
+        },
+        response_obj=litellm.ModelResponse(id="jwt-session-1", choices=[], usage=litellm.Usage()),
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    assert payload["api_key"] == stored_key
+    assert json.loads(payload["metadata"])["user_api_key"] == stored_key
+
+
+@pytest.mark.usefixtures("spend_log_writer")
+@pytest.mark.parametrize(
+    ("payload_user_id", "stored_key"),
+    [
+        pytest.param("alice", _JWT_SESSION_KEY, id="its_own_user"),
+        pytest.param("bob", hash_token(_JWT_SESSION_KEY), id="another_user"),
+        pytest.param(None, hash_token(_JWT_SESSION_KEY), id="no_user"),
+    ],
+)
+def test_get_logging_payload_applies_the_jwt_session_rule_to_a_key_only_the_logging_payload_carries(
+    payload_user_id: str | None, stored_key: str
+):
+    payload_metadata: Final = _make_standard_logging_payload_with_usage_object(
+        usage_object={"prompt_tokens": 1000, "completion_tokens": 10, "total_tokens": 1010}
+    )["metadata"]
+    payload: Final = _attribution_row(
+        {"user_api_key": None},
+        {
+            "metadata": {
+                **payload_metadata,
+                "user_api_key_hash": _JWT_SESSION_KEY,
+                "user_api_key_user_id": payload_user_id,
+            }
+        },
+    )
+
+    assert payload["api_key"] == stored_key
+
+
+def test_redact_logged_api_key_jwt_session_key_needs_its_own_user_and_provenance():
+    assert redact_logged_api_key(_JWT_SESSION_KEY, already_redacted=True, user_id="alice") == _JWT_SESSION_KEY
+    assert redact_logged_api_key(_JWT_SESSION_KEY, already_redacted=True, user_id="bob") == hash_token(_JWT_SESSION_KEY)
+    assert redact_logged_api_key(_JWT_SESSION_KEY, already_redacted=True) == hash_token(_JWT_SESSION_KEY)
+    assert redact_logged_api_key(_JWT_SESSION_KEY, user_id="alice") == hash_token(_JWT_SESSION_KEY)
+    assert redact_logged_api_key("jwt-session-", already_redacted=True, user_id="") == hash_token("jwt-session-")
 
 
 def test_azure_spillover_stamped_from_response_headers():
@@ -9717,7 +9979,7 @@ def test_failure_spend_request_strips_forged_actor_chain_and_stamps_verified_cha
         "model": 123,
         "metadata": {"agent_actor_chain": "forged-actor", "caller_key": "kept"},
     }
-    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions")
+    failure_request: Final = _failure_spend_request(request_data, metadata, "/v1/chat/completions", ())
     params: Final = failure_request["litellm_params"]
     assert isinstance(params, dict)
     logged_metadata: Final = params["metadata"]
@@ -9926,7 +10188,7 @@ def test_failure_spend_request_takes_proxy_only_agent_fields_from_the_key(
     auth: Final = UserAPIKeyAuth(api_key="hashed-key", agent_id=agent)
     request_data: Final = {"model": 123, "metadata": dict(_PROXY_ONLY_AGENT_FIELDS_FROM_THE_BODY)}
     failure_request: Final = _failure_spend_request(
-        request_data, _failure_metadata(auth, ValueError("model must be a string"), None), "/v1/responses"
+        request_data, _failure_metadata(auth, ValueError("model must be a string"), None), "/v1/responses", ()
     )
     params: Final = failure_request["litellm_params"]
     assert isinstance(params, dict)
@@ -9975,3 +10237,195 @@ def test_sanitize_error_information_preserves_and_scrubs_provider_specific_field
     assert innererror["content_filter_result"] == {"jailbreak": {"filtered": True, "detected": True}}
     assert "203.0.113.42" not in str(innererror["origin"])
     assert provider_fields["input"] == "REDACTED_BY_LITELM"
+
+
+_FIELD_TEST_STARTED: Final = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+_FIELD_TEST_FINISHED: Final = datetime.datetime(2026, 1, 2, 3, 4, 6, tzinfo=timezone.utc)
+
+
+_LIST_OF_DICTS: Final = [{"k": "v"}]
+
+
+def _kwargs_carrying_field(where: str, field: str, value: object) -> Mapping[str, object]:
+    metadata: Final = {"user_api_key": "sk-test", **({field: value} if where == "metadata" else {})}
+    litellm_params: Final = {"metadata": metadata, **({field: value} if where == "litellm_params" else {})}
+    return {"model": "gpt-4o", "litellm_params": litellm_params, **({field: value} if where == "kwargs" else {})}
+
+
+def _logged_field_payload(kwargs: Mapping[str, object], response_obj: object = None) -> SpendLogsPayload:
+    return get_logging_payload(
+        kwargs=dict(kwargs),
+        response_obj={"id": "r"} if response_obj is None else response_obj,
+        start_time=_FIELD_TEST_STARTED,
+        end_time=_FIELD_TEST_FINISHED,
+    )
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@patch("litellm.proxy.proxy_server.general_settings", {})
+@pytest.mark.parametrize(
+    "where, field, column",
+    [
+        ("kwargs", "agent_id", "agent_id"),
+        ("metadata", "agent_id", "agent_id"),
+        ("kwargs", "custom_llm_provider", "custom_llm_provider"),
+        ("litellm_params", "api_base", "api_base"),
+        ("metadata", "billing_agent_id", "billing_agent_id"),
+        ("metadata", "user_api_key_team_id", "team_id"),
+        ("metadata", "user_api_key_org_id", "organization_id"),
+        ("metadata", "user_api_key_user_id", "user"),
+        ("metadata", "requester_ip_address", "requester_ip_address"),
+    ],
+)
+def test_a_list_in_a_request_field_is_written_as_an_empty_optional_column(where: str, field: str, column: str) -> None:
+    payload: Final = _logged_field_payload(_kwargs_carrying_field(where, field, _LIST_OF_DICTS))
+
+    assert payload[column] is None
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@patch("litellm.proxy.proxy_server.general_settings", {})
+@pytest.mark.usefixtures("spend_log_writer")
+def test_a_list_agent_id_beside_a_string_metadata_agent_id_is_written_as_null() -> None:
+    kwargs: Final = {**_kwargs_carrying_field("metadata", "agent_id", "a1"), "agent_id": _LIST_OF_DICTS}
+
+    payload: Final = _logged_field_payload(kwargs)
+
+    assert payload["agent_id"] is None
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@patch("litellm.proxy.proxy_server.general_settings", {})
+def test_a_list_in_each_required_number_column_is_written_as_zero() -> None:
+    usage: Final = {"total_tokens": [1], "prompt_tokens": ("x",), "completion_tokens": {1}}
+    kwargs: Final = {**_kwargs_carrying_field("kwargs", "x", None), "response_cost": [0.5]}
+
+    payload: Final = _logged_field_payload(kwargs, response_obj={"id": "r", "usage": usage})
+
+    assert (payload["total_tokens"], payload["prompt_tokens"], payload["completion_tokens"], payload["spend"]) == (
+        0,
+        0,
+        0,
+        0,
+    )
+
+
+@patch("litellm.proxy.proxy_server.master_key", None)
+@patch("litellm.proxy.proxy_server.general_settings", {})
+def test_legitimate_values_in_scalar_columns_are_written_unchanged() -> None:
+    usage: Final = {"total_tokens": 12.0, "prompt_tokens": True, "completion_tokens": 3}
+    kwargs: Final = {
+        **_kwargs_carrying_field("kwargs", "agent_id", "agent-1"),
+        "response_cost": Decimal("0.0042"),
+        "custom_llm_provider": "openai",
+    }
+
+    payload: Final = _logged_field_payload(kwargs, response_obj={"id": "r", "usage": usage})
+
+    assert payload["total_tokens"] == 12.0 and isinstance(payload["total_tokens"], float)
+    assert payload["prompt_tokens"] is True
+    assert payload["completion_tokens"] == 3
+    assert payload["spend"] == Decimal("0.0042") and isinstance(payload["spend"], Decimal)
+    assert payload["agent_id"] == "agent-1"
+    assert payload["custom_llm_provider"] == "openai"
+    assert payload["startTime"] == _FIELD_TEST_STARTED
+    assert payload["completionStartTime"] == _FIELD_TEST_FINISHED
+    assert payload["request_duration_ms"] == 1000
+
+
+class _SpendLogsTable:
+    def __init__(self) -> None:
+        self.written_rows: Final[list[Mapping[str, object]]] = []  # mutable-ok: records what the fake receives
+
+    async def create_many(self, data: Sequence[Mapping[str, object]], skip_duplicates: bool) -> int:
+        self.written_rows.extend(dict(row) for row in data)
+        return len(data)
+
+
+class _Db:
+    def __init__(self) -> None:
+        self.litellm_spendlogs: Final = _SpendLogsTable()
+
+
+class _SpendLogsClient:
+    def __init__(self) -> None:
+        self.db: Final = _Db()
+        self.spend_log_transactions: Final[list[Mapping[str, object]]] = []  # mutable-ok: stands in for the queue
+        self._spend_log_transactions_lock: Final = asyncio.Lock()
+
+    def jsonify_object(self, data: Mapping[str, object]) -> Mapping[str, object]:
+        return jsonify_object(dict(data))
+
+
+class _Response:
+    status_code: Final = 200
+
+
+class _ReceivingWriter:
+    def __init__(self) -> None:
+        self.posted: Final[list[str]] = []  # mutable-ok: records what the fake receives
+
+    async def post(self, url: str, data: str, headers: Mapping[str, str]) -> _Response:
+        self.posted.append(data)
+        return _Response()
+
+
+def _queued_spend_row(agent_id: object) -> Mapping[str, object]:
+    kwargs: Final = {**_kwargs_carrying_field("kwargs", "agent_id", agent_id), "litellm_call_id": "call-1"}
+    with patch("litellm.proxy.proxy_server.master_key", None), patch("litellm.proxy.proxy_server.general_settings", {}):
+        payload: Final = _logged_field_payload(kwargs)
+    return {
+        **payload,
+        "startTime": _FIELD_TEST_STARTED.isoformat(),
+        "endTime": _FIELD_TEST_FINISHED.isoformat(),
+        "completionStartTime": _FIELD_TEST_FINISHED.isoformat(),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent_id, written_agent_id",
+    [
+        (_LIST_OF_DICTS, None),
+        (("agent-1",), None),
+        ({"agent-1"}, None),
+        ({"nested": "agent-1"}, None),
+        (MappingProxyType({"nested": "agent-1"}), None),
+        ("agent-1", "agent-1"),
+        (None, None),
+    ],
+)
+async def test_a_flushed_spend_row_is_written_with_its_agent_id_column_held_to_a_string_or_null(
+    agent_id: object, written_agent_id: object
+) -> None:
+    client: Final = _SpendLogsClient()
+
+    await ProxyUpdateSpend.update_spend_logs(
+        n_retry_times=0,
+        prisma_client=client,  # pyright: ignore[reportArgumentType]  # stands in for the DB client
+        db_writer_client=None,
+        proxy_logging_obj=MagicMock(),
+        logs_to_process=[_queued_spend_row(agent_id)],
+    )
+
+    (row,) = client.db.litellm_spendlogs.written_rows
+    assert row["agent_id"] == written_agent_id
+
+
+@pytest.mark.asyncio
+async def test_the_row_posted_to_spend_logs_url_has_its_agent_id_column_held_to_a_string_or_null(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPEND_LOGS_URL", "http://writer.invalid")
+    writer: Final = _ReceivingWriter()
+
+    await ProxyUpdateSpend.update_spend_logs(
+        n_retry_times=0,
+        prisma_client=_SpendLogsClient(),  # pyright: ignore[reportArgumentType]  # stands in for the DB client
+        db_writer_client=writer,  # pyright: ignore[reportArgumentType]  # stands in for the HTTP client
+        proxy_logging_obj=MagicMock(),
+        logs_to_process=[_queued_spend_row(_LIST_OF_DICTS), _queued_spend_row("agent-1")],
+    )
+
+    (posted,) = writer.posted
+    assert [row["agent_id"] for row in json.loads(posted)] == [None, "agent-1"]

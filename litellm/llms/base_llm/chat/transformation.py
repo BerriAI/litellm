@@ -4,7 +4,8 @@ Common base config for all LLM providers
 
 import types
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Union
 
 import httpx
@@ -107,9 +108,44 @@ def with_attribution_headers(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class ChatCallTarget:
+    model: str
+    api_key: str | None
+    api_base: str | None
+    headers: dict[str, object] | None  # mutable-ok: the http handler adds the provider's auth headers to it
+    optional_params: dict[str, object]  # mutable-ok: the http handler pops extra_body and stream options off it
+    litellm_params: dict[str, object]  # mutable-ok: the http handler forwards it to logging as is
+    stream: bool | None
+    extra_headers: Mapping[str, object] | None
+
+
+def with_class_defaults(
+    optional_params: dict[str, object],  # mutable-ok: logging holds this dict, so the defaults are added in place
+    class_defaults: Mapping[str, object],
+    merged_keys: frozenset[str] = frozenset(),
+) -> dict[str, object]:  # mutable-ok: the http handler pops extra_body off the returned dict
+    """Adds a config class's defaults to the call's params. The caller's own value for a param wins."""
+    for name, default in class_defaults.items():
+        current = optional_params.get(name)
+        if name in merged_keys and isinstance(current, dict) and isinstance(default, Mapping):
+            current.update(default)
+        elif name not in optional_params:
+            optional_params[name] = default  # rebind-ok: logging holds this dict, so the defaults are added in place
+    return optional_params
+
+
 class BaseConfig(ABC):
     def __init__(self):
         pass
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        """Where completion() sends the call: the provider's own key, base, and header fallbacks."""
+        return target
+
+    def openai_params_unsupported_at_api_base(self, api_base: str | None) -> Collection[str]:
+        """The supported OpenAI params that the endpoint at `api_base` rejects, for providers with more than one API."""
+        return ()
 
     @classmethod
     def get_config(cls):
@@ -338,6 +374,15 @@ class BaseConfig(ABC):
         api_base: str | None = None,
     ) -> dict:
         pass
+
+    def validate_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        headers: Mapping[str, object],
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+    ) -> None:
+        return None
 
     def transform_extra_body(
         self,

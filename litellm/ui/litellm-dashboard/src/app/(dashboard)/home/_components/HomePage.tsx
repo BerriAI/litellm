@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { PageHeader, PageHeaderControls, PageHeaderTitle } from "@/components/shared/PageHeader";
-import { WrappedHomeCard } from "@/components/Wrapped/Wrapped";
 import { cn } from "@/lib/cva.config";
 import { uiHref } from "@/utils/uiHref";
 import { Leaderboard, useBreakdown } from "@/app/(dashboard)/usage/_components/components/overview/BreakdownChart";
@@ -48,8 +47,6 @@ export default function HomePage() {
           </PageHeaderControls>
         )}
       </PageHeader>
-
-      <WrappedHomeCard />
 
       <section aria-label={t("home.page.usageAria", { days: HOME_USAGE_DAYS })}>
         {usage.failed ? (

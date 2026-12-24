@@ -12,10 +12,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from mcp.types import CallToolRequest, CallToolRequestParams
 from starlette.datastructures import Headers
 
 from litellm.caching.caching import DualCache
 from litellm.constants import MCP_ALL_TOOLS_WILDCARD
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.proxy._types import (
     UI_TEAM_ID,
@@ -125,7 +127,7 @@ async def test_catalog_entitlement_transient_failure_recovers_for_next_caller(
         failed: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
         recovered: Final = await MCPRequestHandler.get_allowed_tools_for_server("server-a", auth)
 
-    assert failed is None
+    assert failed == []
     assert recovered == ["allowed"]
     assert read.await_count == 2
 
@@ -7668,6 +7670,40 @@ class TestMCPDcrBridgeDelegateAdmission:
             "bridge_delegate_server": {"Authorization": "Bearer inner-upstream-access-token"}
         }
 
+    async def test_user_subject_envelope_carries_the_users_parallel_request_cap(self):
+        envelope = self._mint_bridge_envelope(user_id="sso-user-7")
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp/bridge_delegate_server",
+            "headers": [(b"authorization", f"Bearer {envelope}".encode("latin-1"))],
+        }
+        with (
+            patch(
+                "litellm.proxy.mcp_server.auth.user_api_key_auth_mcp.user_api_key_auth",
+                new_callable=AsyncMock,
+            ),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager") as mock_mgr,
+            patch("litellm.proxy.proxy_server.master_key", self._MASTER_KEY),
+            self._patch_user_reload(
+                return_value=MagicMock(
+                    user_id="sso-user-7",
+                    organization_id=None,
+                    metadata={"scim_active": True},
+                    user_role=None,
+                    object_permission=None,
+                    object_permission_id=None,
+                    tpm_limit=None,
+                    rpm_limit=None,
+                    max_parallel_requests=3,
+                )
+            ),
+        ):
+            mock_mgr.get_mcp_server_by_name.return_value = self._bridge_delegate_server()
+            (auth_result, _h, _s, _headers, _o, _r) = await MCPRequestHandler.process_mcp_request(scope)
+
+        assert auth_result.user_max_parallel_requests == 3
+
     async def test_user_subject_envelope_carries_the_users_mcp_object_permission(self):
         """The admitted user's own MCP object permission rides on the returned auth so the shared
         get_allowed_mcp_servers grants the user their litellm-granted servers, rather than admitting a
@@ -12672,6 +12708,7 @@ async def test_token_minted_credential_lists_tools_for_every_scope_shape(
         transport=MCPTransport.http,
     )
     database = _session_credential_storage(rust_auth_stores, user)
+    rust_auth_stores.team.rows["team-eng"] = LiteLLM_TeamTable(team_id="team-eng").model_dump()
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     tool = Tool(name="eng_server-list_repos", description="list repos", inputSchema={"type": "object"})
@@ -12988,6 +13025,81 @@ async def test_personal_key_display_name_billing_uses_allowed_servers(
     )
 
     assert billed.team_id == "team-a"
+
+
+class _BilledTeams(CustomLogger):
+    """Records the team each MCP tool run is charged to, then refuses it before it leaves the gateway."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: Final[list[str | None]] = []
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> None:
+        if "messages" in data:
+            self.seen.append(user_api_key_dict.team_id)
+            raise HTTPException(status_code=400, detail="recorded")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("personal_key_owner_teams", [("team-a", "team-b")], indirect=True)
+@pytest.mark.parametrize(
+    "params,mcp_servers",
+    [
+        (CallToolRequestParams(name="Add Numbers", arguments={}), ("srv-a", "srv-b")),
+        (CallToolRequestParams(name="add", arguments={}), ("math-group",)),
+        (CallToolRequestParams(name="mcp_tool_call", arguments={"tool_name": "Add Numbers"}), ("srv-a", "srv-b")),
+    ],
+)
+async def test_tools_call_bills_the_team_whose_server_the_caller_can_reach_from_its_ip(
+    monkeypatch: pytest.MonkeyPatch,
+    personal_key_owner_teams: UserAPIKeyAuth,
+    params: CallToolRequestParams,
+    mcp_servers: tuple[str, ...],
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import operations
+    from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
+    from litellm.proxy.utils import ProxyLogging
+
+    billed: Final = _BilledTeams()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=UserApiKeyCache())
+    monkeypatch.setattr(litellm, "callbacks", [billed])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(proxy_server, "general_settings", {"mcp_internal_ip_ranges": ["10.0.0.0/8"]})
+    for server_id, public in (("srv-a", False), ("srv-b", True)):
+        monkeypatch.setitem(
+            global_mcp_server_manager.config_mcp_servers,
+            server_id,
+            global_mcp_server_manager.registry.pop(server_id).model_copy(
+                update={
+                    "available_on_public_internet": public,
+                    "access_groups": ["math-group"],
+                    "tool_name_to_display_name": {"add": "Add Numbers"},
+                }
+            ),
+        )
+        monkeypatch.setitem(
+            global_mcp_server_manager.tool_name_to_mcp_server_name_mapping, f"{server_id}-add", server_id
+        )
+
+    caller: Final = personal_key_owner_teams.model_copy(
+        update={
+            "object_permission": LiteLLM_ObjectPermissionTable(
+                object_permission_id="perm-key", mcp_tool_search_enabled=True
+            )
+        }
+    )
+    async with global_mcp_server_manager.catalog.operation():
+        with contextlib.suppress(HTTPException):
+            await operations.GatewayOperations().execute(
+                CallToolRequest(params=params),
+                operations.prepare_context(user_api_key_auth=caller, mcp_servers=mcp_servers, client_ip="203.0.113.7"),
+            )
+
+    assert billed.seen == ["team-b"]
 
 
 @pytest.mark.asyncio
