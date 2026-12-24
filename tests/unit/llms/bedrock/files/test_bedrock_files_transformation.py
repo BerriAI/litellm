@@ -3,6 +3,7 @@ Test bedrock files transformation functionality
 """
 
 import json
+import logging
 import os
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, closing
@@ -1116,7 +1117,6 @@ class TestBedrockFilesTransformation:
         assert "model" not in record["modelInput"]
 
 
-
 class TestBedrockBatchApplicationInferenceProfileRecords:
     """An application inference profile ARN names no model, so the record shape comes from the model behind it."""
 
@@ -1212,21 +1212,77 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
         assert record["modelInput"]["inferenceConfig"] == {"maxTokens": 16}
         assert "anthropic_version" not in record["modelInput"]
 
-    def test_profile_lookup_that_is_denied_still_uploads_the_file_in_the_openai_record_shape(self):
-        with respx.mock(assert_all_called=False) as aws:
-            aws.get(self.PROFILE_URL).mock(
+    @pytest.mark.parametrize(
+        ("deployment", "lookups"),
+        [({}, 1), ({"aws_bedrock_runtime_endpoint": f"https://bedrock-runtime.{REGION}.amazonaws.com"}, 0)],
+        ids=["lookup-denied", "own-runtime-endpoint"],
+    )
+    def test_profile_with_no_model_found_uploads_the_openai_record_shape_and_says_how_to_fix_it(
+        self, deployment: Mapping[str, object], lookups: int, caplog: pytest.LogCaptureFixture
+    ):
+        with respx.mock(assert_all_called=False) as aws, caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            lookup: Final = aws.get(self.PROFILE_URL).mock(
                 return_value=httpx.Response(
                     403,
                     headers={"x-amzn-errortype": "AccessDeniedException:"},
                     json={"message": "not authorized to perform: bedrock:GetInferenceProfile"},
                 )
             )
-            record: Final = self._uploaded_record({"model": f"bedrock/{self.PROFILE_ARN}"})
+            record: Final = self._uploaded_record({"model": f"bedrock/{self.PROFILE_ARN}", **deployment})
 
+        assert lookup.call_count == lookups
         assert record["modelInput"] == {
             "messages": [{"role": "user", "content": "Reply with only the number 1."}],
             "max_tokens": 16,
         }
+        assert any(
+            self.PROFILE_ARN in message and "model_info.base_model" in message and "OpenAI record shape" in message
+            for message in caplog.messages
+        )
+
+    def test_base_model_that_names_no_bedrock_model_falls_back_to_the_lookup(self):
+        with respx.mock(assert_all_called=False) as aws:
+            lookup: Final = aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
+            record: Final = self._uploaded_record(
+                {"model": f"bedrock/{self.PROFILE_ARN}", "model_info": {"base_model": "claude-opus-5"}}
+            )
+
+        assert lookup.call_count == 1
+        assert record["modelInput"]["anthropic_version"] == "bedrock-2023-05-31"
+
+    @pytest.mark.parametrize("route", ["", "bedrock/"])
+    def test_sdk_upload_naming_the_profile_only_in_its_lines_uploads_the_record_shape_its_lookup_finds(
+        self, route: str
+    ):
+        rows: Final = "\n".join(
+            json.dumps(
+                {
+                    "custom_id": f"req-{n}",
+                    "method": "POST",
+                    "url": "/v1/chat/completions",
+                    "body": {
+                        "model": f"{route}{self.PROFILE_ARN}",
+                        "messages": [{"role": "user", "content": "Reply with only the number 1."}],
+                        "max_tokens": 16,
+                    },
+                }
+            )
+            for n in (1, 2)
+        )
+        with respx.mock(assert_all_called=False) as aws:
+            lookup: Final = aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
+            request: Final = BedrockFilesConfig().transform_create_file_request(
+                model="",
+                create_file_data={"file": ("batch.jsonl", rows.encode(), "application/jsonl"), "purpose": "batch"},
+                optional_params={},
+                litellm_params={**self.AWS_KEYS, "s3_bucket_name": "litellm-batch-bucket"},
+            )
+
+        assert isinstance(request, dict)
+        uploaded: Final = [json.loads(line) for line in request["data"].splitlines()]
+        assert lookup.call_count == 1
+        assert [row["modelInput"]["anthropic_version"] for row in uploaded] == ["bedrock-2023-05-31"] * 2
+
 
 class TestBedrockFilesEmbeddingTransformation:
     """
