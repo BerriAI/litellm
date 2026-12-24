@@ -12,7 +12,6 @@ from litellm.types.integrations.arize_phoenix import ArizePhoenixConfig
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SpanProcessor
     from opentelemetry.trace import Span as _Span
     from opentelemetry.trace import SpanKind, Tracer
 
@@ -34,7 +33,6 @@ else:
     Tracer = Any
     TracerProvider = Any
     SpanKind = Any
-    SpanProcessor = Any
     try:
         from litellm.integrations.opentelemetry import (
             LITELLM_TRACER_NAME,

@@ -4405,10 +4405,6 @@ def anthropic_messages_pt(
     return [_with_known_tool_callers(message, server_tool_use_ids) for message in new_messages]
 
 
-def _stripped(values: Iterable[str]) -> Iterator[str]:
-    return (value.strip() for value in values)
-
-
 def parse_xml_params(xml_content: str | bytes, json_schema: dict | None = None):
     """
     Compare the xml output to the json schema

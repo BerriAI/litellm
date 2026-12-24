@@ -1,12 +1,11 @@
 """
 Unit tests for GigaChat file handler.
 
-Tests _get_url_hash, _parse_data_url, _download_image_sync, _download_image_async,
-upload_file_sync, and upload_file_async covering caching, base64 data URL decoding,
+Tests _get_url_hash, _parse_data_url, _download_image_sync, and upload_file_sync covering caching, base64 data URL decoding,
 network errors, and the full upload flow.
 """
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -176,48 +175,6 @@ class TestDownloadImageSync:
         _, _, ext = file_handler._download_image_sync("https://example.com/img.png")
 
         assert ext == "png"
-
-
-# ---------------------------------------------------------------------------
-# _download_image_async
-# ---------------------------------------------------------------------------
-
-
-class TestDownloadImageAsync:
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    async def test_downloads_image_successfully(self, mock_get_client):
-        mock_client = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = b"fake-image-bytes"
-        mock_response.headers = {"content-type": "image/webp"}
-        mock_client.get = AsyncMock(return_value=mock_response)
-        mock_get_client.return_value = mock_client
-
-        content_bytes, content_type, ext = await file_handler._download_image_async(
-            "https://example.com/img.webp"
-        )
-
-        assert content_bytes == b"fake-image-bytes"
-        assert content_type == "image/webp"
-        assert ext == "webp"
-        mock_client.get.assert_called_once_with("https://example.com/img.webp")
-
-    @pytest.mark.asyncio
-    @patch(f"{FILE_MODULE}.get_async_httpx_client")
-    async def test_raises_on_http_error(self, mock_get_client):
-        mock_client = MagicMock()
-        mock_client.get = AsyncMock(
-            side_effect=httpx.HTTPStatusError(
-                "Forbidden",
-                request=httpx.Request("GET", "https://example.com/403"),
-                response=httpx.Response(status_code=403, request=httpx.Request("GET", "https://example.com/403")),
-            )
-        )
-        mock_get_client.return_value = mock_client
-
-        with pytest.raises(httpx.HTTPStatusError):
-            await file_handler._download_image_async("https://example.com/403")
 
 
 # ---------------------------------------------------------------------------

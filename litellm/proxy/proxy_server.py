@@ -39,7 +39,7 @@ from collections.abc import (
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import chain
-from types import MappingProxyType, TracebackType, UnionType
+from types import MappingProxyType, TracebackType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -56,7 +56,6 @@ from typing import (
     Union,
     cast,
     get_args,
-    get_origin,
     get_type_hints,
     overload,
 )

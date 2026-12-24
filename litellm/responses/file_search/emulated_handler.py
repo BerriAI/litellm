@@ -15,7 +15,7 @@ import json
 import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
+from typing import Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
 
 from pydantic import TypeAdapter
 
@@ -24,9 +24,6 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.types.llms.openai import ResponseOutputItem, ResponsesAPIResponse
 from litellm.types.vector_stores import VectorStoreSearchResult
-
-if TYPE_CHECKING:
-    pass
 
 # Keep ToolParam broad so we stay compatible with both dict and Pydantic forms
 ToolParam: TypeAlias = object

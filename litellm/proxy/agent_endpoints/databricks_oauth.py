@@ -299,13 +299,6 @@ class DatabricksAppOAuthTokenCache(InMemoryCache):
 databricks_app_oauth_token_cache: Final = DatabricksAppOAuthTokenCache()
 
 
-async def _resolve_token(litellm_params: Mapping[str, object] | None) -> str | None:
-    config: Final = parse_databricks_oauth_config(litellm_params)
-    if config is None:
-        return None
-    return await databricks_app_oauth_token_cache.async_get_token(config)
-
-
 @dataclass(frozen=True, slots=True)
 class AgentBackendAuth:
     litellm_params: dict[str, object]  # mutable-ok: asend_message takes litellm_params as a dict

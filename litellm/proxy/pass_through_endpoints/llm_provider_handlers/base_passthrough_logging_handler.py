@@ -1,6 +1,7 @@
 import json
+from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import Final
 
 import httpx
 
@@ -16,16 +17,6 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
 from litellm.types.utils import LlmProviders, ModelResponse, TextCompletionResponse
-
-if TYPE_CHECKING:
-    from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
-
-    from ..success_handler import PassThroughEndpointLogging
-else:
-    PassThroughEndpointLogging = Any
-    EndpointType = Any
-
-from abc import ABC, abstractmethod
 
 
 class BasePassthroughLoggingHandler(ABC):
