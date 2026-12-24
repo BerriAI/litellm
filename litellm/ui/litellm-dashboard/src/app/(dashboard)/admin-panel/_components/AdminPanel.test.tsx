@@ -275,7 +275,8 @@ describe("AdminPanel", () => {
 
     it("should show every address as allowed after the last allowed IP is deleted", async () => {
       const user = userEvent.setup();
-      mockGetAllowedIPs.mockResolvedValueOnce(["192.168.1.1"]).mockResolvedValue(null);
+      mockGetAllowedIPs.mockResolvedValue(["192.168.1.1"]);
+      mockDeleteAllowedIP.mockResolvedValue({ allowed_ips: null });
       await user.click(screen.getByRole("button", { name: /allowed ips/i }));
       await user.click(await screen.findByRole("button", { name: /delete/i }));
       expect(await screen.findByText(/deleting it lets every ip address reach the proxy/i)).toBeInTheDocument();
@@ -441,18 +442,16 @@ describe("AdminPanel add allowed IP form", () => {
     expect(await screen.findByText("192.168.1.50")).toBeInTheDocument();
   });
 
-  it.each([
-    ["returns no list", null],
-    ["returns a list without the new address", ["10.0.0.1"]],
-  ])("keeps the added address listed when the list reload after an add %s", async (_case, reloadedIPs) => {
+  it("shows the list the add saved when a reload would still return an older list", async () => {
     const user = userEvent.setup();
-    mockGetAllowedIPs.mockResolvedValue(reloadedIPs);
+    mockAddAllowedIP.mockResolvedValue({ allowed_ips: ["10.0.0.1", "172.16.0.2", "192.168.1.50"] });
+    mockGetAllowedIPs.mockResolvedValue(["10.0.0.1"]);
 
     fireEvent.change(ipField(), { target: { value: "192.168.1.50" } });
     await submitAddIP(user);
 
     expect(await screen.findByText("192.168.1.50")).toBeInTheDocument();
+    expect(screen.getByText("172.16.0.2")).toBeInTheDocument();
     expect(screen.getByText("10.0.0.1")).toBeInTheDocument();
-    expect(screen.queryByText("All IP Addresses Allowed")).not.toBeInTheDocument();
   });
 });

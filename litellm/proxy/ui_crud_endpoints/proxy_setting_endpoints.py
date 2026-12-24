@@ -896,6 +896,7 @@ async def add_allowed_ip(
     return {
         "message": f"IP {ip_address.ip} address added successfully",
         "status": "success",
+        "allowed_ips": _ALLOWED_IPS.validate_python(config["general_settings"]["allowed_ips"]),
     }
 
 
@@ -960,7 +961,11 @@ async def delete_allowed_ip(
             )
         )
 
-    return {"message": f"IP {ip_address.ip} deleted successfully", "status": "success"}
+    return {
+        "message": f"IP {ip_address.ip} deleted successfully",
+        "status": "success",
+        "allowed_ips": removal.row.get("allowed_ips"),
+    }
 
 
 def _resolve_non_null_variant(field_info: JsonSchemaNode) -> JsonSchemaNode:

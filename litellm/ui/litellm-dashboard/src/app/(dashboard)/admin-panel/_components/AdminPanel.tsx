@@ -135,17 +135,16 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
     }
   };
 
+  const savedAllowedIPs = async (token: string, saved: string[] | null | undefined) => {
+    const ips = saved === undefined ? await getAllowedIPs(token) : saved;
+    return ips && ips.length > 0 ? ips : [all_ip_address_allowed];
+  };
+
   const handleAddIP = async (values: { ip: string }) => {
     try {
       if (accessToken) {
-        await addAllowedIP(accessToken, values.ip);
-        // Fetch the updated list of IPs
-        const updatedIPs = await getAllowedIPs(accessToken);
-        setAllowedIPs((current) =>
-          updatedIPs?.includes(values.ip)
-            ? updatedIPs
-            : [...current.filter((ip) => ip !== all_ip_address_allowed), values.ip],
-        );
+        const { allowed_ips } = await addAllowedIP(accessToken, values.ip);
+        setAllowedIPs(await savedAllowedIPs(accessToken, allowed_ips));
         toast.success(t("adminPanel.page.toasts.addIpSuccess"));
       }
     } catch (error) {
@@ -164,10 +163,8 @@ const AdminPanel: React.FC<AdminPanelProps> = ({ proxySettings }) => {
   const confirmDeleteIP = async () => {
     if (ipToDelete && accessToken) {
       try {
-        await deleteAllowedIP(accessToken, ipToDelete);
-        // Fetch the updated list of IPs
-        const updatedIPs = await getAllowedIPs(accessToken);
-        setAllowedIPs(updatedIPs && updatedIPs.length > 0 ? updatedIPs : [all_ip_address_allowed]);
+        const { allowed_ips } = await deleteAllowedIP(accessToken, ipToDelete);
+        setAllowedIPs(await savedAllowedIPs(accessToken, allowed_ips));
         toast.success(t("adminPanel.page.toasts.deleteIpSuccess"));
       } catch (error) {
         console.error("Error deleting IP:", error);

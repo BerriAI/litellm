@@ -3329,6 +3329,50 @@ def test_add_allowed_ip_hands_save_config_only_the_changed_general_setting(monke
         app.dependency_overrides.pop(user_api_key_auth, None)
 
 
+def test_add_allowed_ip_answers_with_the_saved_list_when_this_worker_has_not_seen_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Final
+    from unittest.mock import AsyncMock, MagicMock
+
+    import litellm.proxy.proxy_server as proxy_server_module
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+    from litellm.proxy.config_resolvers.settings_store import SettingsStore
+
+    store: Final = SettingsStore("general_settings")
+    store.load_yaml({})
+    fake_prisma: Final = MagicMock()
+    fake_prisma.db.litellm_auditlog.create = AsyncMock()
+    save_config: Final = AsyncMock()
+
+    async def _get_config():
+        return {"general_settings": {"allowed_ips": ["198.51.100.1"]}}
+
+    monkeypatch.setattr(proxy_server_module, "prisma_client", fake_prisma)
+    monkeypatch.setattr(proxy_server_module, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server_module, "premium_user", True)
+    monkeypatch.setattr(proxy_server_module, "general_settings", store)
+    monkeypatch.setattr(proxy_server_module.proxy_config, "get_config", _get_config)
+    monkeypatch.setattr(proxy_server_module.proxy_config, "save_config", save_config)
+
+    async def _admin_auth():
+        return UserAPIKeyAuth(
+            user_id="config-admin",
+            api_key="hashed-admin-key",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+
+    app.dependency_overrides[user_api_key_auth] = _admin_auth
+    try:
+        resp: Final = client.post("/add/allowed_ip", json={"ip": "203.0.113.77"})
+        assert resp.status_code == 200, resp.text
+        saved: Final = save_config.await_args.kwargs["new_config"]["general_settings"]["allowed_ips"]
+        assert resp.json()["allowed_ips"] == saved == ["198.51.100.1", "203.0.113.77"]
+    finally:
+        app.dependency_overrides.pop(user_api_key_auth, None)
+
+
 class _StoredConfigRows:
     """The LiteLLM_Config table as the delete route's transaction sees it."""
 
@@ -3490,6 +3534,7 @@ def test_delete_allowed_ip_removes_the_setting_once_no_address_is_left(
 
         resp = client.post("/delete/allowed_ip", json={"ip": deleted})
         assert resp.status_code == 200, resp.text
+        assert resp.json()["allowed_ips"] == remaining
 
         assert store.get("allowed_ips") == remaining
         assert ("allowed_ips" in store) is (remaining is not None)
