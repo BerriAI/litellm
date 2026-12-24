@@ -1,7 +1,7 @@
 import time
 import uuid
 from bisect import bisect_right
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from itertools import filterfalse
 from types import MappingProxyType
 from typing import Final, Protocol, cast
@@ -37,7 +37,6 @@ from litellm.responses.litellm_completion_transformation.code_execution_steps im
     blocks_in_written_order,
     code_execution_positions,
     code_execution_steps,
-    thinking_not_requested,
 )
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
@@ -235,10 +234,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         tool_call_provider_fields: bool = False,
         compaction_summary: CompactionSummaryStream | None = None,
         earlier_searches: Sequence[Mapping[str, object]] = (),
-        request_thinks: Callable[[], bool] = thinking_not_requested,
     ):
         self.model: str = model
-        self._request_thinks: Final = request_thinks
         self.earlier_searches: Final = earlier_searches
         self.async_stream_cleanup = AsyncStreamCleanup()  # pyright: ignore[reportGeneralTypeIssues]  # the parent __init__ that sets it never runs
         self.litellm_custom_stream_wrapper: litellm.CustomStreamWrapper = litellm_custom_stream_wrapper
@@ -306,7 +303,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._closed_item_output_indexes: dict[str, int] = {}  # mutable-ok: grows once per closed item
         self._code_steps_seen: int = 0
         self._unplaced_code_steps: tuple[str, ...] = ()
-        self._unplaced_code_steps_follow_text: bool = False
         self._open_reasoning_code_steps: tuple[str, ...] = ()
         self._streamed_code_step_cuts: Mapping[str, int] = MappingProxyType({})
         self._accumulated_provider_specific_fields: dict[str, object] = {}
@@ -1271,27 +1267,25 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _place_arrived_code_steps(self) -> None:
         """
         Claude signs a thinking block over the code execution steps written
-        before it, so a step goes in the reasoning item it was written in. A step
-        written after text, once the turn has thinking, closes the message, and
-        the step waits for the thinking or text written after it. A step written
-        where neither fits stays out of the output, as before.
+        before it, and reads a turn without a step it ran as one that never ran
+        it, so every step goes back once at its place. A step joins the reasoning
+        item open where it was written, or closes the open message and waits for
+        what Claude writes next: thinking it joins, or anything else, before which
+        it goes out as a reasoning item of its own.
         """
         positions: Final = code_execution_positions(self._accumulated_provider_specific_fields)
         arrived: Final = positions[self._code_steps_seen :]
         self._code_steps_seen = len(positions)
         for position in arrived:
-            self._place_code_step(position["id"], position["thinking_offset"])
+            self._place_code_step(position["id"])
 
-    def _place_code_step(self, step_id: str, thinking_offset: int) -> None:
+    def _place_code_step(self, step_id: str) -> None:
         if self._reasoning_active and not self._reasoning_done_emitted:
             self._open_reasoning_code_steps = (*self._open_reasoning_code_steps, step_id)
             self._record_streamed_code_steps((step_id,))
             return
-        if self.sent_content_part_added_event and (thinking_offset > 0 or self._request_thinks()):
+        if self.sent_content_part_added_event:
             self._close_open_message()
-            self._unplaced_code_steps = (step_id,)
-            self._unplaced_code_steps_follow_text = True
-            return
         self._unplaced_code_steps = (*self._unplaced_code_steps, step_id)
 
     def _record_streamed_code_steps(self, step_ids: Sequence[str]) -> None:
@@ -1302,7 +1296,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _take_unplaced_code_steps(self) -> tuple[str, ...]:
         steps: Final = self._unplaced_code_steps
         self._unplaced_code_steps = ()
-        self._unplaced_code_steps_follow_text = False
         return steps
 
     def _move_code_steps_into_opening_reasoning(self, chunk: ModelResponseStream) -> None:
@@ -1317,18 +1310,18 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._open_reasoning_code_steps = self._take_unplaced_code_steps()
         self._record_streamed_code_steps(self._open_reasoning_code_steps)
 
-    def _queue_code_steps_written_before_text(self, chunk: ModelResponseStream) -> None:
-        """
-        Code steps written between two texts, once the turn has thinking, get a
-        reasoning item of their own between the two message items.
-        """
+    def _queue_code_steps_before_the_next_item(self, chunk: ModelResponseStream) -> None:
         delta: Final = _first_delta(chunk)
-        if not self._unplaced_code_steps or delta is None or not delta.content:
+        opens_an_item: Final = delta is not None and bool(
+            delta.content or delta.tool_calls or openai_chat_refusal_text(delta) is not None
+        )
+        if opens_an_item:
+            self._queue_code_steps_of_their_own()
+
+    def _queue_code_steps_of_their_own(self) -> None:
+        if not self._unplaced_code_steps:
             return
-        follow_text: Final = self._unplaced_code_steps_follow_text
         step_ids: Final = self._take_unplaced_code_steps()
-        if not follow_text:
-            return
         self._record_streamed_code_steps(step_ids)
         item_id: Final = mint_reasoning_item_id()
         output_index: Final = self._allocate_output_index()
@@ -1685,6 +1678,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if not self.litellm_model_response or isinstance(self.litellm_model_response, TextCompletionResponse):
             self.litellm_model_response = self._with_compaction_summary(self.create_litellm_model_response())
         if self.litellm_model_response:
+            self._queue_code_steps_of_their_own()
             self._queue_compaction_item_added()
             self._queue_compaction_item_done()
             self._queue_held_annotations()
@@ -1863,7 +1857,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         self._place_arrived_code_steps()
                         self._queue_reasoning_written_after_text(chunk)
                         self._move_code_steps_into_opening_reasoning(chunk)
-                        self._queue_code_steps_written_before_text(chunk)
+                        self._queue_code_steps_before_the_next_item(chunk)
                         self._ensure_output_item_for_chunk(chunk)
                         # Proceed to transformation
                         self.collected_chat_completion_chunks.append(
@@ -1933,7 +1927,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     self._place_arrived_code_steps()
                     self._queue_reasoning_written_after_text(chunk)
                     self._move_code_steps_into_opening_reasoning(chunk)
-                    self._queue_code_steps_written_before_text(chunk)
+                    self._queue_code_steps_before_the_next_item(chunk)
                     self._ensure_output_item_for_chunk(chunk)
                     # Always snapshot before returning any pending events so that
                     # finish_reason (e.g. content_filter) is captured even when
@@ -2179,7 +2173,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 ),
                 responses_api_request=self.responses_api_request,
                 earlier_searches=self.earlier_searches,
-                request_thinks=self._request_thinks,
             )
         )
         partial: Final = self._with_encoded_response_id(
@@ -2205,7 +2198,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     chat_completion_response=self._split_where_the_stream_split(litellm_model_response),
                     responses_api_request=self.responses_api_request,
                     earlier_searches=self.earlier_searches,
-                    request_thinks=self._request_thinks,
                 )
             )
 

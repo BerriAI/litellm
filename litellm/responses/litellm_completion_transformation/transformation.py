@@ -189,7 +189,7 @@ from litellm.types.utils import (
 )
 
 from .client_tool_search import client_tool_search_chat_tool
-from .code_execution_steps import WrittenPiece, code_execution_steps, thinking_not_requested, turn_in_written_order
+from .code_execution_steps import WrittenPiece, code_execution_steps, turn_in_written_order
 from .compaction_items import (
     carries_only_compaction,
     compaction_output_item,
@@ -4458,7 +4458,6 @@ class LiteLLMCompletionResponsesConfig:
         responses_api_request: ResponsesAPIOptionalRequestParams,
         chat_completion_response: ModelResponse | dict,
         earlier_searches: Sequence[Mapping[str, object]] = (),
-        request_thinks: Callable[[], bool] = thinking_not_requested,
     ) -> ResponsesAPIResponse:
         """
         Transform a Chat Completion response into a Responses API response
@@ -4497,7 +4496,6 @@ class LiteLLMCompletionResponsesConfig:
                 responses_api_request=responses_api_request,
                 request_input=request_input,
                 earlier_searches=earlier_searches,
-                request_thinks=request_thinks,
             ),
             parallel_tool_calls=echoed.get("parallel_tool_calls", False),
             temperature=echoed.get("temperature"),
@@ -4543,7 +4541,6 @@ class LiteLLMCompletionResponsesConfig:
         responses_api_request: ResponsesAPIOptionalRequestParams | None = None,
         request_input: str | ResponseInputParam | None = None,
         earlier_searches: Sequence[Mapping[str, object]] = (),
-        request_thinks: Callable[[], bool] = thinking_not_requested,
     ) -> list[
         GenericResponseOutputItem
         | OutputCodeInterpreterCall
@@ -4577,7 +4574,7 @@ class LiteLLMCompletionResponsesConfig:
             chat_completion_response, choices
         )
         written_order: Final = LiteLLMCompletionResponsesConfig._reasoning_and_text_in_written_order(
-            choices, reasoning_items, message_items, request_thinks
+            choices, reasoning_items, message_items
         )
         leading_reasoning: Final = sum(1 for item in (written_order or ())[:1] if item.type == "reasoning")
         responses_output.extend(reasoning_items if written_order is None else written_order[:leading_reasoning])
@@ -4729,13 +4726,13 @@ class LiteLLMCompletionResponsesConfig:
         return []
 
     @staticmethod
-    def _written_pieces(message: Message, request_thinks: Callable[[], bool]) -> tuple[WrittenPiece, ...] | None:
+    def _written_pieces(message: Message) -> tuple[WrittenPiece, ...] | None:
         content: Final = message.content
         thinking_blocks: Final = tuple(
             filter(None, map(as_str_mapping, as_object_list(getattr(message, "thinking_blocks", None)) or ()))
         )
         with_code_steps: Final = turn_in_written_order(
-            content or "", thinking_blocks, code_execution_steps(message.provider_specific_fields), request_thinks
+            content or "", thinking_blocks, code_execution_steps(message.provider_specific_fields)
         )
         if with_code_steps is not None:
             return with_code_steps
@@ -4745,11 +4742,20 @@ class LiteLLMCompletionResponsesConfig:
         return tuple(WrittenPiece(text=text, blocks=() if block is None else (block,)) for text, block in written)
 
     @staticmethod
+    def _reasoning_item_for_code_steps(choice: Choices) -> GenericResponseOutputItem:
+        return GenericResponseOutputItem(
+            type="reasoning",
+            id=mint_reasoning_item_id(),
+            status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice),
+            role="assistant",
+            content=[],
+        )
+
+    @staticmethod
     def _reasoning_and_text_in_written_order(
         choices: Sequence[Choices],
         reasoning_items: Sequence[GenericResponseOutputItem],
         message_items: Sequence[GenericResponseOutputItem | OutputImageGenerationCall],
-        request_thinks: Callable[[], bool] = thinking_not_requested,
     ) -> tuple[GenericResponseOutputItem, ...] | None:
         """
         A model can write thinking, text, thinking, text in one turn, and each
@@ -4757,14 +4763,13 @@ class LiteLLMCompletionResponsesConfig:
         steps included. Such a turn becomes one reasoning item per run of thinking
         blocks and code steps and one message item per text, in the order written,
         so a client that sends the output back returns every block to its place.
-        A thinking block written after text keeps ``text_offset`` as 0, since its
-        text sits in the message items before it, which tells the request builders
-        it does not open the turn. ``None`` when no thinking follows text and no
-        code step joins the reasoning.
+        A turn that ran code without thinking gets reasoning items that hold only
+        its code steps. A thinking block written after text keeps ``text_offset``
+        as 0, since its text sits in the message items before it, which tells the
+        request builders it does not open the turn. ``None`` when no thinking
+        follows text and the turn ran no code step.
         """
-        written: Final = (
-            LiteLLMCompletionResponsesConfig._written_pieces(choices[0].message, request_thinks) if choices else None
-        )
+        written: Final = LiteLLMCompletionResponsesConfig._written_pieces(choices[0].message) if choices else None
         if written is None:
             return None
         match reasoning_items, message_items:
@@ -4781,16 +4786,14 @@ class LiteLLMCompletionResponsesConfig:
             ):
                 return LiteLLMCompletionResponsesConfig._items_in_written_order(
                     written,
-                    GenericResponseOutputItem(
-                        type="reasoning",
-                        id=mint_reasoning_item_id(),
-                        status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choices[0]),
-                        role="assistant",
-                        content=[],
-                    ),
+                    LiteLLMCompletionResponsesConfig._reasoning_item_for_code_steps(choices[0]),
                     message,
                     output_text.annotations or (),
                     other_parts,
+                )
+            case [], [] if _holds_code_steps(written) and not any(piece.text for piece in written):
+                return LiteLLMCompletionResponsesConfig._items_in_written_order(
+                    written, LiteLLMCompletionResponsesConfig._reasoning_item_for_code_steps(choices[0]), None, (), ()
                 )
             case _:
                 return None

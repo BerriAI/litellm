@@ -13,8 +13,9 @@ spend tracking stores, so a follow-up previous_response_id still finds the conve
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from itertools import accumulate, chain, islice, product
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -3011,6 +3012,11 @@ def _script_created(step: str) -> tuple[dict[str, object], dict[str, object]]:
     )
 
 
+_STREAMED_RUN_BEFORE_THE_LOOKUP: Final = (
+    _written_text("Let me compute it. "),
+    _bash_run("calc", "echo $((37 * 91 + 12))"),
+    _bash_run_result("calc", "3379\n"),
+)
 _STREAMED_INVENTORY_LOOKUP: Final = {
     "type": "tool_use",
     "id": "toolu_inventory",
@@ -3283,6 +3289,30 @@ def _reasoning_and_messages(output: Iterable[object]) -> list[tuple[str, object]
             ),
             id="code-step-between-texts-with-no-thinking-after",
         ),
+        pytest.param(
+            (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+            id="code-step-then-the-call-without-thinking",
+        ),
+        pytest.param(
+            (
+                *_STREAMED_RUN_BEFORE_THE_LOOKUP,
+                _written_text("Checking it. "),
+                _bash_run("verify", "echo $((3379 - 12))"),
+                _bash_run_result("verify", "3367\n"),
+                _written_text("Both runs agree."),
+                _STREAMED_INVENTORY_LOOKUP,
+            ),
+            id="two-code-runs-without-thinking",
+        ),
+        pytest.param(
+            (_bash_run("calc", "echo 3379"), _bash_run_result("calc", "3379\n"), _written_text("It is 3379.")),
+            id="code-step-before-any-text-without-thinking",
+        ),
+        pytest.param(
+            (_bash_run("calc", "echo 3379"), _bash_run_result("calc", "3379\n"), _STREAMED_INVENTORY_LOOKUP),
+            id="code-step-and-the-call-only",
+        ),
+        pytest.param(_STREAMED_RUN_BEFORE_THE_LOOKUP, id="text-then-code-step-at-the-end"),
     ],
 )
 @pytest.mark.asyncio
@@ -3368,15 +3398,16 @@ async def test_a_cached_claude_turn_replayed_as_one_chunk_completes_with_the_ite
 
 
 class _ScriptedClaudeStream:
-    def __init__(self, written: tuple[dict[str, object], ...]) -> None:
-        self._written: Final = written
+    def __init__(self, *turns: tuple[dict[str, object], ...]) -> None:
+        self._turns: Final = turns
         self.request_bodies: tuple[dict[str, object], ...] = ()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         body: Final = json.loads(request.content)
+        streamed_before: Final = sum(1 for earlier in self.request_bodies if earlier.get("stream"))
         self.request_bodies = (*self.request_bodies, body)
         if body.get("stream"):
-            events: Final = _claude_stream_events(self._written)
+            events: Final = _claude_stream_events(self._turns[min(streamed_before, len(self._turns) - 1)])
             return httpx.Response(
                 200,
                 content="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode(),
@@ -3400,7 +3431,10 @@ class _ScriptedClaudeStream:
 
 
 async def _streamed_claude_turn(
-    server: _ScriptedClaudeStream, model: str, reasoning: dict[str, object] | None
+    server: _ScriptedClaudeStream,
+    model: str,
+    reasoning: dict[str, object] | None,
+    request_fields: Mapping[str, object] = MappingProxyType({}),
 ) -> tuple[list[BaseLiteLLMOpenAIResponseObject], dict[str, object]]:
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
@@ -3411,6 +3445,7 @@ async def _streamed_claude_turn(
         **({} if reasoning is None else {"reasoning": reasoning}),
         "store": False,
         "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+        **request_fields,
     }
     stream: Final = await litellm.aresponses(
         input=[{"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."}],
@@ -3432,62 +3467,139 @@ _SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING: Final = (
 )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("model", "reasoning", "written"),
-    [
-        pytest.param(
-            "anthropic/claude-opus-5-6",
-            {"effort": "high"},
-            _SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING,
-            id="reasoning-effort-set",
+_STREAMED_EVERY_CODE_STEP_CELLS: Final = (
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        {"effort": "high"},
+        MappingProxyType({}),
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+        id="adaptive-thinking-skipped",
+    ),
+    pytest.param(
+        "anthropic/claude-sonnet-4-6",
+        None,
+        MappingProxyType({}),
+        (
+            *_STREAMED_RUN_BEFORE_THE_LOOKUP,
+            _written_text("Checking it. "),
+            _bash_run("verify", "echo $((3379 - 12))"),
+            _bash_run_result("verify", "3367\n"),
+            _written_text("Both runs agree."),
+            _STREAMED_INVENTORY_LOOKUP,
         ),
-        pytest.param(
-            "anthropic/claude-fable-5-2",
-            None,
-            _SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING,
-            id="model-thinks-by-default",
+        id="two-code-runs-without-thinking",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        {"effort": "high"},
+        MappingProxyType({}),
+        (
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            _bash_run_result("calc", "3379\n"),
+            _signed_thinking("sig-check"),
+            _written_text("It is 3379. "),
+            _bash_run("verify", "echo $((3379 - 12))"),
+            _bash_run_result("verify", "3367\n"),
+            _STREAMED_INVENTORY_LOOKUP,
         ),
-        pytest.param(
-            "anthropic/claude-sonnet-4-6",
-            {"effort": "high"},
-            (
-                _written_text("Let me compute it. "),
-                _bash_run("calc", "echo $((37 * 91 + 12))"),
-                _bash_run_result("calc", "3379\n"),
-                _written_text("It is 3379."),
-                _STREAMED_INVENTORY_LOOKUP,
-            ),
-            id="reasoning-effort-set-and-no-thinking-written",
+        id="two-code-runs-the-second-after-the-last-text",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        None,
+        MappingProxyType(
+            {
+                "tools": [
+                    {"type": "code_execution_20260521", "name": "code_execution"},
+                    _CODE_EXECUTION_REQUEST["tools"][1],
+                ]
+            }
         ),
-    ],
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+        id="code-execution-20260521-without-effort",
+    ),
+    pytest.param(
+        "bedrock/claude_platform/claude-opus-5-6",
+        None,
+        MappingProxyType(
+            {"api_key": "platform-test-key", "workspace_id": "wrkspc_test", "aws_region_name": "us-west-2"}
+        ),
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+        id="claude-platform-on-aws",
+    ),
+    pytest.param(
+        "anthropic/claude-sonnet-4-6",
+        None,
+        MappingProxyType({}),
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _written_text("It is 3379."), _STREAMED_INVENTORY_LOOKUP),
+        id="sonnet-with-thinking-off",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        None,
+        MappingProxyType({}),
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+        id="opus-without-thinking",
+    ),
+    pytest.param(
+        "anthropic/claude-sonnet-4-6",
+        None,
+        MappingProxyType({}),
+        (
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            _bash_run_result("calc", "3379\n"),
+            _written_text("It is 3379."),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="code-step-before-any-text",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        {"effort": "high"},
+        MappingProxyType({}),
+        _SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING,
+        id="code-steps-between-texts-before-thinking",
+    ),
 )
-async def test_a_streamed_code_step_between_texts_of_a_turn_asked_to_think_goes_back_where_claude_wrote_it(
-    model: str, reasoning: dict[str, object] | None, written: tuple[dict[str, object], ...]
-) -> None:
-    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 
-    assert reasoning is not None or AnthropicModelInfo.will_think(model.removeprefix("anthropic/"), "anthropic", {}), (
-        f"the cost map no longer marks {model} as thinking by default"
-    )
-    server: Final = _ScriptedClaudeStream(written)
 
-    events, request = await _streamed_claude_turn(server, model, reasoning)
-
+def _streamed_and_completed(
+    events: Sequence[BaseLiteLLMOpenAIResponseObject],
+) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]], list[object]]:
     done_items: Final = sorted(
         ((event.output_index, event.item) for event in events if event.type == "response.output_item.done"),
         key=lambda done: done[0],
     )
     completed: Final = next(event.response.output for event in events if event.type == "response.completed")
-    assert [(item.id, item.type, getattr(item, "encrypted_content", None)) for _, item in done_items] == [
-        (item.id, item.type, getattr(item, "encrypted_content", None))
-        for item in completed
-        if item.type != "code_interpreter_call"
-    ]
+    return (
+        [(item.id, item.type, getattr(item, "encrypted_content", None)) for _, item in done_items],
+        [
+            (item.id, item.type, getattr(item, "encrypted_content", None))
+            for item in completed
+            if item.type != "code_interpreter_call"
+        ],
+        list(completed),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "reasoning", "request_fields", "written"), _STREAMED_EVERY_CODE_STEP_CELLS)
+async def test_every_streamed_code_step_of_a_claude_turn_goes_back_once_where_claude_wrote_it(
+    model: str,
+    reasoning: dict[str, object] | None,
+    request_fields: Mapping[str, object],
+    written: tuple[dict[str, object], ...],
+) -> None:
+    server: Final = _ScriptedClaudeStream(written)
+
+    events, request = await _streamed_claude_turn(server, model, reasoning, request_fields)
+
+    streamed, completed, output = _streamed_and_completed(events)
+    assert streamed == completed
     await litellm.aresponses(
         input=[
             {"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."},
-            *(item.model_dump(exclude_none=True) for item in completed),
+            *(item.model_dump(exclude_none=True) for item in output),
             {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
         ],
         **request,
@@ -3496,20 +3608,72 @@ async def test_a_streamed_code_step_between_texts_of_a_turn_asked_to_think_goes_
 
 
 @pytest.mark.asyncio
-async def test_a_streamed_code_execution_turn_of_a_request_that_does_not_think_keeps_one_message() -> None:
-    server: Final = _ScriptedClaudeStream(
-        (
-            _written_text("Let me compute it. "),
-            _bash_run("calc", "echo $((37 * 91 + 12))"),
-            _bash_run_result("calc", "3379\n"),
-            _written_text("It is 3379."),
-        )
-    )
+async def test_a_streamed_code_execution_turn_without_thinking_streams_its_texts_and_the_step_between_them() -> None:
+    server: Final = _ScriptedClaudeStream((*_STREAMED_RUN_BEFORE_THE_LOOKUP, _written_text("It is 3379.")))
 
     events, _ = await _streamed_claude_turn(server, "anthropic/claude-sonnet-4-6", None)
 
-    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    streamed, completed, output = _streamed_and_completed(events)
+    assert streamed == completed
     assert [
-        (item.type, [part.text for part in item.content] if item.type == "message" else item.id) for item in completed
-    ] == [("message", ["Let me compute it. It is 3379."]), ("code_interpreter_call", "srvtoolu_calc")]
-    assert [event.item.type for event in events if event.type == "response.output_item.done"] == ["message"]
+        (
+            item.type,
+            [part.text for part in item.content] if item.type == "message" else [],
+            json.loads(getattr(item, "encrypted_content", None) or "null"),
+        )
+        for item in output
+    ] == [
+        ("message", ["Let me compute it. "], None),
+        ("reasoning", [], [_bash_run("calc", "echo $((37 * 91 + 12))"), _bash_run_result("calc", "3379\n")]),
+        ("message", ["It is 3379."], None),
+        ("code_interpreter_call", [], None),
+    ]
+
+
+_STREAMED_CODE_ONLY_CHAT: Final = (
+    (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _written_text("It is 3379.")),
+    (
+        _written_text("Doubling it. "),
+        _bash_run("double", "echo $((3379 * 2))"),
+        _bash_run_result("double", "6758\n"),
+        _written_text("It is 6758."),
+    ),
+    (_written_text("Glad to help."),),
+)
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_three_turn_chat_with_only_the_code_tool_resends_each_turn_as_claude_wrote_it() -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    server: Final = _ScriptedClaudeStream(*_STREAMED_CODE_ONLY_CHAT)
+    request: Final = {
+        "model": "anthropic/claude-sonnet-4-6",
+        "api_key": "anthropic-test-key",
+        "tools": _CODE_EXECUTION_REQUEST["tools"][:1],
+        "store": False,
+        "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    }
+    questions: Final = (
+        {"role": "user", "content": "Compute 37 * 91 + 12 with code."},
+        {"role": "user", "content": "Now double it with code."},
+        {"role": "user", "content": "Thanks."},
+    )
+
+    async def streamed_turn(turn_input: list[object]) -> list[object]:
+        events: Final = [event async for event in await litellm.aresponses(input=turn_input, stream=True, **request)]
+        streamed, completed, output = _streamed_and_completed(events)
+        assert streamed == completed
+        return [item.model_dump(exclude_none=True) for item in output]
+
+    first: Final = await streamed_turn([questions[0]])
+    second: Final = await streamed_turn([questions[0], *first, questions[1]])
+    await streamed_turn([questions[0], *first, questions[1], *second, questions[2]])
+
+    resent: Final = server.request_bodies[2]["messages"]
+    assert isinstance(resent, list)
+    assert [message["role"] for message in resent] == ["user", "assistant", "user", "assistant", "user"]
+    assert [message["content"] for message in resent if message["role"] == "assistant"] == [
+        list(_STREAMED_CODE_ONLY_CHAT[0]),
+        list(_STREAMED_CODE_ONLY_CHAT[1]),
+    ]

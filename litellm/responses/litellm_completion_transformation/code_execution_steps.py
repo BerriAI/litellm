@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import accumulate, chain
 from operator import itemgetter
@@ -112,22 +112,6 @@ def blocks_in_written_order(
     return tuple(chain.from_iterable(blocks for _, blocks in sorted(keyed, key=itemgetter(0))))
 
 
-def thinking_not_requested() -> bool:
-    return False
-
-
-def _between_texts(step: CodeExecutionStep, text_length: int) -> bool:
-    return 0 < min(step.text_offset, text_length) < text_length
-
-
-def _joins_a_segment(
-    step: CodeExecutionStep, thinking_at: frozenset[int], text_length: int, request_thinks: bool
-) -> bool:
-    return min(step.text_offset, text_length) in thinking_at or (
-        (step.thinking_offset > 0 or request_thinks) and _between_texts(step, text_length)
-    )
-
-
 def _piece_at(
     cut: int,
     text: str,
@@ -145,31 +129,23 @@ def _piece_at(
 
 
 def turn_in_written_order(
-    content: str,
-    thinking_blocks: Sequence[Mapping[str, object]],
-    steps: Sequence[CodeExecutionStep],
-    request_thinks: Callable[[], bool] = thinking_not_requested,
+    content: str, thinking_blocks: Sequence[Mapping[str, object]], steps: Sequence[CodeExecutionStep]
 ) -> tuple[WrittenPiece, ...] | None:
     """
     Claude signs each thinking block over every block written before it, its
-    code execution steps included. Splits the turn into the text written between
-    segments, where a segment is the thinking blocks and code steps written with
-    no text between them. A code step joins the thinking written at its place,
-    and once the turn has thinking, or the request makes Claude think, a code
-    step with text on both sides is a segment of its own. Other code steps stay
-    out. ``None`` when every code step stays out.
+    code execution steps included, and reads a turn without a step it ran as one
+    that never ran it. Splits the turn into the text written between segments,
+    where a segment is the thinking blocks and code steps written with no text
+    between them, so every step goes back once at its place: with the thinking
+    written there, or on its own. ``None`` when the turn ran no code step.
     """
+    if not steps:
+        return None
     text_length: Final = len(content)
     thinking_at: Final = tuple(accumulate((min(text_offset_of(block), text_length) for block in thinking_blocks), max))
-    thinks: Final = any(step.thinking_offset == 0 and _between_texts(step, text_length) for step in steps) and (
-        request_thinks()
-    )
-    placed: Final = tuple(step for step in steps if _joins_a_segment(step, frozenset(thinking_at), text_length, thinks))
-    if not placed:
-        return None
-    cuts: Final = tuple(sorted(frozenset((*thinking_at, *(min(step.text_offset, text_length) for step in placed)))))
+    cuts: Final = tuple(sorted(frozenset((*thinking_at, *(min(step.text_offset, text_length) for step in steps)))))
     thinking: Final = tuple((index, at, block) for index, (at, block) in enumerate(zip(thinking_at, thinking_blocks)))
     return (
-        *(_piece_at(cut, content[start:cut], thinking, placed, text_length) for start, cut in zip((0, *cuts), cuts)),
+        *(_piece_at(cut, content[start:cut], thinking, steps, text_length) for start, cut in zip((0, *cuts), cuts)),
         WrittenPiece(text=content[cuts[-1] :], blocks=()),
     )
