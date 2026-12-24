@@ -15,11 +15,12 @@ from litellm.proxy.management_helpers.object_permission_utils import (
 from litellm.repositories.prisma_protocols import DatabaseClient, TransactionDatabase
 
 if TYPE_CHECKING:
-    from litellm.proxy.db.prisma_client import PrismaTransaction
+    from prisma.client import TransactionManager
 
-# A permission save waits inside its transaction for the holder's row, so the wait has to fit in the transaction.
-# The same 30 s a team save already gets to wait for its organization; Prisma's default is 5 s.
-PERMISSION_SAVE_TX_TIMEOUT: Final = timedelta(seconds=30)
+    from litellm.proxy.db.prisma_client import PrismaTransaction
+    from litellm.proxy.utils import PrismaClient
+
+_PERMISSION_SAVE_WAIT: Final = timedelta(seconds=60)
 
 _LOCK: Final[Mapping[Literal["key"], LiteralString]] = MappingProxyType(
     {"key": 'SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token = $1 FOR UPDATE'}
@@ -27,6 +28,15 @@ _LOCK: Final[Mapping[Literal["key"], LiteralString]] = MappingProxyType(
 _LINK: Final[Mapping[Literal["key"], LiteralString]] = MappingProxyType(
     {"key": 'UPDATE "LiteLLM_VerificationToken" SET object_permission_id = $1 WHERE token = $2'}
 )
+
+
+def permission_save_tx(client: "PrismaClient") -> "TransactionManager":
+    """The transaction a permission save runs in.
+
+    A save queues for a connection and then for the holder's row. Without a transaction both waits matched the
+    pool's 60 s, so both keep that here.
+    """
+    return client.tx(max_wait=_PERMISSION_SAVE_WAIT, timeout=_PERMISSION_SAVE_WAIT)
 
 
 @dataclass(frozen=True, slots=True)

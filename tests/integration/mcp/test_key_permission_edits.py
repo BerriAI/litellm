@@ -99,3 +99,27 @@ def test_an_edit_waits_for_a_key_held_longer_than_a_default_transaction(gateway:
 
         assert answer.status_code == 200 and not answer.json().get("failed_updates"), answer.text
         assert _permission(key)["vector_stores"] == ["new"]
+
+
+def test_a_burst_of_edits_waits_for_a_connection(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        keys: Final = tuple(scenario.key(object_permission={"vector_stores": ["old"]}) for _ in range(20))
+        with ThreadPoolExecutor(max_workers=len(keys)) as pool, psycopg.connect(os.environ["DATABASE_URL"]) as lock:
+            for key in keys:
+                assert lock.execute(_HELD, (key_hash(key),)).fetchone() is not None
+            sent: Final = tuple(
+                pool.submit(
+                    gateway.request,
+                    "POST",
+                    "/key/update",
+                    {"key": key, "object_permission": {"vector_stores": ["new"]}},
+                )
+                for key in keys
+            )
+            eventually(_queued, lambda found: found >= 2, seconds=10)  # the proxy's two connections are taken
+            lock.execute("SELECT pg_sleep(4)")  # past the 2 s a transaction waits for a connection by default
+            lock.commit()
+            answers: Final = tuple(one.result(timeout=30) for one in sent)
+
+        assert [answer.status_code for answer in answers] == [200] * len(keys), [a.text for a in answers][:3]
+        assert [_permission(key)["vector_stores"] for key in keys] == [["new"]] * len(keys)
