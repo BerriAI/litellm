@@ -1922,7 +1922,7 @@ def test_scan_message_does_not_stop_openai_key_at_token_characters():
     assert guardrail.redact_text("key sk-proj-abcde12345/extra") == "key [REDACTED]/extra"
 
 
-def test_openai_key_pattern_takes_a_digitless_sk_run_in_one_match() -> None:
+def test_scan_message_stays_linear_on_repeated_sk_separators() -> None:
     """A digit lookahead inside the pattern fails at every `sk` of a digitless run and rescans the rest of it each
     time, which is quadratic. Without it the whole run is one match, so no position inside it is tried again."""
     content: Final = "-sk-" * 25_000
