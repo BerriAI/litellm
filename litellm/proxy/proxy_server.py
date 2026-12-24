@@ -18554,6 +18554,8 @@ def _check_if_model_is_team_model(models: list[DeploymentTypedDict], user_row: _
     Check if model is a team model
 
     Check if user is a member of the team that the model belongs to
+
+    Returns copies, since the listing enriches its rows in place and the registry's own rows must stay as stored
     """
 
     user_team_models: Final[list[dict]] = []
@@ -18562,7 +18564,7 @@ def _check_if_model_is_team_model(models: list[DeploymentTypedDict], user_row: _
 
         if model_team_id is not None:
             if model_team_id in user_row.teams:
-                user_team_models.append(cast(dict, model))
+                user_team_models.append(cast(dict, copy.deepcopy(model)))
 
     return user_team_models
 
