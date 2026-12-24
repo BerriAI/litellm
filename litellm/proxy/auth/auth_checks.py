@@ -139,6 +139,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     get_management_object_ttl,
 )
 from litellm.proxy.db.db_lookup_gate import bounded_db_lookup, db_lookup_gate
+from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.guardrails.tool_name_extraction import (
@@ -420,6 +421,28 @@ def _route_requires_customer_headers(route: str, request: Request | None) -> boo
     ) and not RouteChecks.is_info_route(route)
 
 
+async def required_customer_header_names(
+    authenticated: UserAPIKeyAuth, prisma_client: PrismaClient | None, user_api_key_cache: UserApiKeyCache
+) -> tuple[str, ...]:
+    """The customer headers the proxy, the caller's team and the caller's key require on an inference request."""
+    from litellm.proxy import proxy_server
+
+    team: Final = (
+        await get_team_object(
+            team_id=authenticated.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+        )
+        if authenticated.team_id is not None and authenticated.team_id != UI_TEAM_ID
+        else None
+    )
+    return _required_customer_headers(
+        (
+            getattr(proxy_server, "general_settings", None),
+            _scope_metadata(team),
+            _scope_metadata(authenticated),
+        )
+    )
+
+
 async def missing_required_customer_header(
     request: Request | None,
     route: str,
@@ -428,26 +451,11 @@ async def missing_required_customer_header(
     user_api_key_cache: UserApiKeyCache,
 ) -> str | None:
     """The first header this route's required-customer-header policy needs that the request lacks, or None."""
-    from litellm.proxy import proxy_server
-
     if not _route_requires_customer_headers(route, request):
         return None
-    team: Final = (
-        await get_team_object(
-            team_id=authenticated.team_id, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
-        )
-        if authenticated.team_id is not None and authenticated.team_id != UI_TEAM_ID
-        else None
-    )
     return _missing_customer_header(
         _REQUEST_HEADERS_ADAPTER.validate_python(safe_get_request_headers(request=request)),
-        _required_customer_headers(
-            (
-                getattr(proxy_server, "general_settings", None),
-                _scope_metadata(team),
-                _scope_metadata(authenticated),
-            )
-        ),
+        await required_customer_header_names(authenticated, prisma_client, user_api_key_cache),
     )
 
 
@@ -3821,9 +3829,10 @@ async def _find_team(
     team_id: str, prisma_client: PrismaClient, *, use_writer: bool
 ) -> LiteLLM_TeamTableCachedObj | None:
     asked_at: Final = time.monotonic_ns()
-    stored: Final = await bounded_db_lookup(
-        _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
-    )
+    async with db_span("_get_team_db_check", "LiteLLM_TeamTable"):
+        stored: Final = await bounded_db_lookup(
+            _find_team_retrying_a_lost_connection(team_id, prisma_client, use_writer=use_writer), name="team"
+        )
     if stored is not None:
         _remember_the_writer_has_team(team_id)
     elif use_writer:
@@ -4567,11 +4576,14 @@ async def load_key_object(
     ``DBLookupDeadlineExceeded`` instead of parking it. ``check_db_only`` reads the writer and leaves the cache
     as it is.
     """
-    found: Final = await bounded_db_lookup(
-        _fetch_key(hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()),
-        name="key",
-        deadline_seconds=deadline_seconds,
-    )
+    async with db_span("get_key_object", "LiteLLM_VerificationToken"):
+        found: Final = await bounded_db_lookup(
+            _fetch_key(
+                hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()
+            ),
+            name="key",
+            deadline_seconds=deadline_seconds,
+        )
     if found is None:
         return None
     key: Final = UserAPIKeyAuth.model_validate(
@@ -4675,10 +4687,11 @@ async def get_jwt_key_mapping_object(
 
     Returns the hashed token (str) if a matching active mapping is found, else None.
     """
-    return await bounded_db_lookup(
-        JWTKeyMappingRepository(prisma_client).mapped_token(jwt_claim_name, jwt_claim_value, jwt_issuer),
-        name="jwt_key_mapping",
-    )
+    async with db_span("get_jwt_key_mapping_object", "LiteLLM_JWTKeyMapping"):
+        return await bounded_db_lookup(
+            JWTKeyMappingRepository(prisma_client).mapped_token(jwt_claim_name, jwt_claim_value, jwt_issuer),
+            name="jwt_key_mapping",
+        )
 
 
 @log_db_metrics
