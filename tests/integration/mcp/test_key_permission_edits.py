@@ -81,3 +81,21 @@ def test_two_overlapping_edits_keep_both(gateway: Gateway, stored: tuple[str, ..
         assert [answer.status_code for answer in answers] == [200, 200], answers
         permission: Final = _permission(key)
         assert [permission[name] for name in _EDITED] == [["new"], ["new"]]
+
+
+@pytest.mark.parametrize("route", ("update", "bulk_update"))
+def test_an_edit_waits_for_a_key_held_longer_than_a_default_transaction(gateway: Gateway, route: str) -> None:
+    with gateway.scenario() as scenario:
+        key: Final = scenario.key(object_permission={"vector_stores": ["old"]})
+        change: Final[dict[str, JsonValue]] = {"key": key, "object_permission": {"vector_stores": ["new"]}}
+        body: Final[dict[str, JsonValue]] = {"keys": [change]} if route == "bulk_update" else change
+        with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(os.environ["DATABASE_URL"]) as lock:
+            assert lock.execute(_HELD, (key_hash(key),)).fetchone() is not None
+            sent: Final = pool.submit(gateway.request, "POST", f"/key/{route}", body)
+            eventually(_queued, lambda found: found >= 1, seconds=10)
+            lock.execute("SELECT pg_sleep(7)")  # past the 5 s a transaction gets by default
+            lock.commit()
+            answer: Final = sent.result(timeout=30)
+
+        assert answer.status_code == 200 and not answer.json().get("failed_updates"), answer.text
+        assert _permission(key)["vector_stores"] == ["new"]

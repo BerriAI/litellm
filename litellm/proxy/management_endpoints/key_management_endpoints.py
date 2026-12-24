@@ -195,6 +195,7 @@ from litellm.proxy.management_helpers.access_group_key_sync import (
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, track_audit_task, with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.holder_permissions import (
+    PERMISSION_SAVE_TX_TIMEOUT,
     PermissionEdit,
     PermissionHolder,
     plan_permission_edit,
@@ -3438,7 +3439,9 @@ async def _update_key_row_in_transaction(
 ) -> _KeyUpdateResult:
     hashed_token: Final = hash_token_if_needed(key)
     key_where: Final[_KeyRowWhere] = {"token": hashed_token}
-    async with prisma_client.tx() as tx_ctx:
+    async with (
+        prisma_client.tx() if permission is None else prisma_client.tx(timeout=PERMISSION_SAVE_TX_TIMEOUT) as tx_ctx
+    ):
         tx: Final[_KeyUpdateTx] = cast(  # cast-ok: the transaction object exposes the same table actions
             "_KeyUpdateTx", tx_ctx
         )
@@ -7480,7 +7483,7 @@ async def _execute_virtual_key_regeneration(
         prisma_client=prisma_client,
     )
 
-    async with prisma_client.tx() as tx:
+    async with prisma_client.tx() if permission is None else prisma_client.tx(timeout=PERMISSION_SAVE_TX_TIMEOUT) as tx:
         key_tx: Final = cast("_KeyUpdateTx", tx)  # cast-ok: transaction exposes the same table actions
         writer: Final = cast("PrismaTransaction", tx)  # cast-ok: the writer transaction
         permission_id: Final = None if permission is None else await save_permission_edit(writer, permission)

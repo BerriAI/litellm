@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -15,6 +16,10 @@ from litellm.repositories.prisma_protocols import DatabaseClient, TransactionDat
 
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
+
+# A permission save waits inside its transaction for the holder's row, so the wait has to fit in the transaction.
+# The same 30 s a team save already gets to wait for its organization; Prisma's default is 5 s.
+PERMISSION_SAVE_TX_TIMEOUT: Final = timedelta(seconds=30)
 
 _LOCK: Final[Mapping[Literal["key"], LiteralString]] = MappingProxyType(
     {"key": 'SELECT object_permission_id FROM "LiteLLM_VerificationToken" WHERE token = $1 FOR UPDATE'}
