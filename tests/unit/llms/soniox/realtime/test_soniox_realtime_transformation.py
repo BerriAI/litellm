@@ -366,7 +366,16 @@ def test_a_session_context_of_many_short_items_counts_a_token_per_item(context: 
     assert _types(tuple(_started_events(config))) == ["session.created", "error"]
 
 
-def test_an_oversized_session_context_is_left_out_before_it_is_merged_with_a_large_deployment_list():
+def test_session_terms_that_repeat_the_deployment_terms_are_merged_before_the_size_check():
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"terms": ["Gaza"]}))
+    update: Final = _session_update({"transcription": {"context": {"terms": ["Gaza"] * 2_000 + ["Rafah"]}}})
+
+    start: Final = _start_request(config.transform_realtime_request(update, MODEL))
+
+    assert start["context"] == {"terms": ["Gaza", "Rafah"]}
+
+
+def test_an_oversized_session_context_is_left_out_without_a_slow_merge_with_a_large_deployment_list():
     deployment_context: Final = {"terms": [f"deployment{index:05d}" for index in range(10_000)]}
     config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context=deployment_context))
     session_terms: Final = [f"t{index}" for index in range(400_000)]

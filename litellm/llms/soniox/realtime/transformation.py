@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
@@ -81,8 +82,8 @@ _SONIOX_CONTEXT: Final = TypeAdapter(SonioxContext)
 _MAX_CONTEXT_TOKENS: Final = 8_000
 _CONTEXT_REQUEST_TOKENS: Final = 32
 _CONTEXT_DROPPED: Final = (
-    f"Soniox realtime left out the session's prompt and context, since they would pass Soniox's limit of "
-    f"{_MAX_CONTEXT_TOKENS} context tokens"
+    f"Soniox realtime left out the session's prompt and context, since LiteLLM's cautious size estimate puts them "
+    f"past Soniox's limit of {_MAX_CONTEXT_TOKENS} context tokens"
 )
 _SETTINGS_RULE: Final = (
     "Soniox transcription settings need a string prompt, a context that is a string or an object with only general, "
@@ -235,7 +236,7 @@ def _merged_section(configured: JsonValue, session: JsonValue) -> JsonValue:
     if isinstance(configured, str) and isinstance(session, str):
         return f"{configured}\n\n{session}"
     if isinstance(configured, list) and isinstance(session, list):
-        return [*configured, *(item for item in session if item not in configured)]
+        return list({json.dumps(item, sort_keys=True): item for item in chain(configured, session)}.values())
     return session
 
 
@@ -325,12 +326,8 @@ def _within_context_limit(context: Mapping[str, JsonValue]) -> bool:
 
 def _session_overrides(session: SonioxSessionOptions, configured: SonioxRealtimeOptions) -> _SessionOverrides:
     session_context: Final = _merged_context(session.prompt, session.context)
-    merged: Final = (
-        _merged_context(configured.context, session_context)
-        if session_context and _within_context_limit(session_context)
-        else None
-    )
-    fits: Final = not session_context or (merged is not None and _within_context_limit(merged))
+    merged: Final = _merged_context(configured.context, session_context) if session_context else None
+    fits: Final = merged is None or _within_context_limit(merged)
     return _SessionOverrides(
         context=merged if fits else None,
         enable_speaker_diarization=session.enable_speaker_diarization,
