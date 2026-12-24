@@ -1501,6 +1501,28 @@ def test_merge_over_saved_preserves_secret_when_echoing_env_overlaid_host_and_po
     assert "password" not in _merge_over_saved(incoming_different_host, saved)
 
 
+def test_merge_over_saved_preserves_secret_for_saved_host_default_port_when_redis_url_env_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE
+
+    monkeypatch.setenv("REDIS_URL", "redis://env-url-redis:6379")
+    monkeypatch.delenv("REDIS_PORT", raising=False)
+
+    saved: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "password": "yaml-conn-secret",
+    }
+    incoming: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "port": 6379,
+        "password": _REDACTED_VALUE,
+    }
+    assert _merge_over_saved(incoming, saved)["password"] == "yaml-conn-secret"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("yaml_litellm_settings", "expected_key"),

@@ -217,7 +217,15 @@ def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str
     re-prefills it, so a redacted or omitted url means "keep the stored url" (same
     target) and only a different supplied url blocks reuse.
     """
-    effective_saved: Final = _resolve_cache_url_precedence(_overlay_environment(saved))
+    saved_has_discrete_target: Final = (
+        _has_connection_target(saved.get("host"))
+        or _has_connection_target(saved.get("redis_startup_nodes"))
+        or _has_connection_target(saved.get("sentinel_nodes"))
+    )
+    overlaid_saved: Final = _overlay_environment(saved)
+    if saved_has_discrete_target and not _has_connection_target(saved.get("url")):
+        overlaid_saved.pop("url", None)
+    effective_saved: Final = _resolve_cache_url_precedence(overlaid_saved)
     for field in _CONNECTION_TARGET_FIELDS:
         saved_value = saved.get(field)
         incoming_value = incoming.get(field)
