@@ -510,10 +510,21 @@ _FAILURE_EVENT_HOOKS: Final = ("async_log_failure_event",)
 _SYNC_FAILURE_EVENT_HOOKS: Final = ("log_failure_event",)
 _FAILED_ATTEMPT_HOOKS: Final = ("async_log_failed_attempt", "async_log_failure_event")
 _STRING_FAILURE_LOGGERS: Final = frozenset({"logfire"})
+_FUNCTION_LOGGERS_KEY: Final = "<function callbacks>"
 
 
 def _audience_key(callback: object) -> int | str:
-    return callback if isinstance(callback, str) else id(callback)
+    """Plain functions share one key, since a success function and a failure function often log to one place, so a
+    failure function that received a cut keeps it out of every success function's view."""
+    match callback:
+        case str():
+            return callback
+        case CustomLogger() | CustomLoggerV2():
+            return id(callback)
+        case _ if callable(callback):
+            return _FUNCTION_LOGGERS_KEY
+        case _:
+            return id(callback)
 
 
 def _hears_failure(callback: object, hooks: tuple[str, ...], reaches_v2: bool) -> bool:

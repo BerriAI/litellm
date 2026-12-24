@@ -3552,6 +3552,46 @@ async def test_a_cut_responses_stream_reaches_v2_string_and_function_loggers_onc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_failure_function", [True, False], ids=["success_and_failure_functions", "success_function"])
+async def test_a_cut_responses_stream_reaches_separate_success_and_failure_functions_once(
+    has_failure_function: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    success_rows: Final = _SuccessRowExporter()
+    success_spend: Final[list[float]] = []
+    failure_spend: Final[list[float]] = []
+
+    async def log_success_spend(
+        kwargs: Mapping[str, object], completion_response: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        success_spend.append(cast(float, kwargs["response_cost"]))
+
+    async def log_failure_spend(
+        kwargs: Mapping[str, object], completion_response: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        failure_spend.append(cast(float, kwargs["response_cost"]))
+
+    monkeypatch.setattr(responses_streaming_iterator, "executor", _InlineExecutor())
+    monkeypatch.setattr(litellm, "callbacks", [success_rows])
+    monkeypatch.setattr(litellm, "success_callback", [log_success_spend])
+    monkeypatch.setattr(litellm, "failure_callback", [log_failure_spend] if has_failure_function else [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    mock_a_cut_primary_and_an_answering_backup(respx_mock)
+
+    await stream_a_cut_responses_fallback_on_the_proxy_logging_object("function-pair-call")
+    await asyncio.wait_for(success_rows.succeeded.wait(), timeout=10)
+    for _ in range(100):
+        if len(success_spend) == 1 and len(failure_spend) == int(has_failure_function):
+            break
+        await asyncio.sleep(0.02)
+
+    billed: Final = success_rows.total()
+    assert (len(success_spend), len(failure_spend)) == (1, int(has_failure_function))
+    assert sum(success_spend) + sum(failure_spend) == pytest.approx(billed[0])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "routing_strategy",
     [
