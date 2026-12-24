@@ -18,7 +18,10 @@ from litellm.cost.shared.image_token_cost import (
 )
 from litellm.cost.shared.rate_keys import deployment_pricing
 from litellm.cost.shared.rust_routes import rust_image_cost, rust_returned_image_cost
-from litellm.litellm_core_utils.core_helpers import get_provider_response_headers_from_hidden_params
+from litellm.litellm_core_utils.core_helpers import (
+    attribute_or_none,
+    get_provider_response_headers_from_hidden_params,
+)
 from litellm.types.utils import CallTypes, ImageObject, ImageResponse, ModelInfo
 from litellm.utils import provider_matched_runtime_model_cost_registrations
 
@@ -67,6 +70,15 @@ def _openai_image_cost_from_usage(
     if "gpt-image" in model.lower() or (
         _deployment_prices_image_from_usage(pricing, image_response) and bill_usage() > 0
     ):
+        rust_cost: Final = (
+            _rust_first_token_image_cost(
+                model, custom_llm_provider, image_response, pricing, report_token_cost, infer_full_cache_split=True
+            )
+            if image_response.svg_usage is None and attribute_or_none(image_response.usage, "input_tokens") is not None
+            else None
+        )
+        if rust_cost is not None:
+            return rust_cost
         return bill_usage(report_token_cost=report_token_cost)
     return None
 
@@ -383,9 +395,18 @@ def _fal_ai_image_cost(
     )
 
 
-def _rust_token_image_cost(model: str, custom_llm_provider: str, image_response: ImageResponse) -> float | None:
-    """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image."""
-    usage: Final = normalized_image_usage(image_response)
+def _rust_token_image_cost(
+    model: str,
+    custom_llm_provider: str,
+    image_response: ImageResponse,
+    *,
+    infer_full_cache_split: bool = False,
+) -> float | None:
+    """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image.
+    None for a call that ran search grounding, which Python bills on top."""
+    if attribute_or_none(image_response.usage, "web_search_requests"):
+        return None
+    usage: Final = normalized_image_usage(image_response, infer_full_cache_split=infer_full_cache_split)
     return rust_image_cost(
         model,
         custom_llm_provider,
@@ -393,6 +414,24 @@ def _rust_token_image_cost(model: str, custom_llm_provider: str, image_response:
             "returned_images": len(image_response.data or ()),
             **({} if usage is None else {"tokens": {"usage": billed_usage(usage), "itemized": True}}),
         },
+    )
+
+
+def _rust_first_token_image_cost(
+    model: str,
+    custom_llm_provider: str,
+    image_response: ImageResponse,
+    pricing: ModelInfo | None,
+    report_token_cost: ImageTokenCostReporter | None,
+    *,
+    infer_full_cache_split: bool = False,
+) -> float | None:
+    """The Rust cost core's price for a token-billed image call. None for a deployment's own prices and for a call
+    that stores its cost by token type, which the provider's Python calculator handles."""
+    if pricing is not None or report_token_cost is not None:
+        return None
+    return _rust_token_image_cost(
+        model, custom_llm_provider, image_response, infer_full_cache_split=infer_full_cache_split
     )
 
 
@@ -509,6 +548,15 @@ class CostCalculatorUtils:
             return model_priced_cost
         if custom_llm_provider == litellm.LlmProviders.VERTEX_AI.value:
             if isinstance(completion_response, ImageResponse):
+                vertex_rust_cost: Final = (
+                    _rust_first_token_image_cost(
+                        model, custom_llm_provider, completion_response, pricing, report_token_cost
+                    )
+                    if vertex_location is None and service_tier is None
+                    else None
+                )
+                if vertex_rust_cost is not None:
+                    return vertex_rust_cost
                 return vertex_ai_image_cost_calculator(
                     model=model,
                     image_response=completion_response,
@@ -522,6 +570,11 @@ class CostCalculatorUtils:
                 return _bedrock_image_cost(model, completion_response, resolved_size, optional_params)
             raise TypeError("completion_response must be of type ImageResponse for bedrock image cost calculation")
         elif custom_llm_provider == litellm.LlmProviders.GEMINI.value:
+            gemini_rust_cost: Final = _rust_first_token_image_cost(
+                model, custom_llm_provider, completion_response, pricing, report_token_cost
+            )
+            if gemini_rust_cost is not None:
+                return gemini_rust_cost
             if call_type in (
                 CallTypes.image_edit.value,
                 CallTypes.aimage_edit.value,
