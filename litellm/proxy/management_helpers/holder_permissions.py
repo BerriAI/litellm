@@ -32,9 +32,6 @@ if TYPE_CHECKING:
     from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
     from litellm.proxy.utils import PrismaClient
 
-    from litellm.proxy.db.prisma_client import PrismaTransaction
-    from litellm.proxy.utils import PrismaClient
-
 _PERMISSION_SAVE_WAIT: Final = timedelta(seconds=60)
 
 _ACCOUNT_READERS: Final = (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
