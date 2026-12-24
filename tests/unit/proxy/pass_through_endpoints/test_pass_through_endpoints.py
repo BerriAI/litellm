@@ -8850,7 +8850,8 @@ async def test_configured_websocket_admission_uses_starlette_trace_header_preced
     assert (
         proxy_logging.pre_call_hook.await_args.kwargs["data"]["metadata"]["session_id"] == headers["x-litellm-trace-id"]
     )
-    assert "sec-websocket-protocol" not in redact.call_args.args[0]
+    assert redact.call_args_list
+    assert all("sec-websocket-protocol" not in call.args[0] for call in redact.call_args_list)
 
 
 @pytest.mark.parametrize("header", ["x-litellm-trace-id", "x-litellm-session-id"])
@@ -11297,12 +11298,12 @@ async def _relay_deepgram_listen(upstream_ws, client_receive, headers: Headers |
 
 
 async def test_deepgram_websocket_passthrough_uses_first_repeated_tags_header() -> None:
-    upstream = FakeUpstreamWebSocket(DEEPGRAM_FINAL_FRAME)
-    headers = Headers(raw=[(b"tags", b"first"), (b"tags", b"second")])
+    upstream: Final = FakeUpstreamWebSocket(DEEPGRAM_FINAL_FRAME)
+    headers: Final = Headers(raw=[(b"tags", b"first"), (b"tags", b"second")])
 
     _, success_handler = await _relay_deepgram_listen(upstream, _pending_receive, headers)
 
-    details = success_handler.call_args.kwargs["logging_obj"].model_call_details
+    details: Final = success_handler.call_args.kwargs["logging_obj"].model_call_details
     assert details["litellm_params"]["metadata"]["tags"] == ["first"]
 
 
@@ -13095,6 +13096,41 @@ async def test_soniox_logs_upstream_origin_and_deployment_on_connect_failure(
     assert all(
         marker not in caplog.text for marker in ("fixture-user", "fixture-password", "fixture-path", "fixture-query")
     )
+
+
+@pytest.mark.asyncio
+async def test_soniox_upstream_connection_uses_the_proxy_tls_configuration() -> None:
+    from litellm.llms.custom_httpx.http_handler import get_shared_realtime_ssl_context
+    from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
+
+    async def configure() -> SonioxPassthroughSession:
+        return SonioxPassthroughSession('{"model":"stt-rt-v5"}', "wire-fixture", 0.001)
+
+    offered_tls: Final[list[object]] = []
+
+    def unreachable_provider(uri: str, **options: object) -> None:
+        offered_tls.append(options.get("ssl"))
+        raise _websocket_connect_failure("unreachable_host")
+
+    proxy_tls: Final = get_shared_realtime_ssl_context()
+    client: Final = _client_websocket(_pending_receive)
+    with (
+        _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()),
+        patch(f"{_PT_MODULE}._DirectWebSocketConnect", new=unreachable_provider),
+    ):
+        await websocket_passthrough_request(
+            websocket=client,
+            target="wss://provider.example/transcribe-websocket",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            accept_websocket=False,
+            model="soniox/stt-rt-v5",
+            prepare_session=configure,
+        )
+
+    assert len(offered_tls) == 1
+    assert offered_tls[0] is proxy_tls
 
 
 async def _run_websocket_connect_failure(

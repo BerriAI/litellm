@@ -110,7 +110,7 @@ from litellm.llms.anthropic.common_utils import (
 from litellm.llms.base_llm.managed_resources.utils import (
     resolve_passthrough_managed_id_provider,
 )
-from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
+from litellm.llms.custom_httpx.http_handler import get_async_httpx_client, realtime_ssl_for_url
 from litellm.llms.eu_jev.common_utils import eu_jev_scoped_model, eu_jev_upstream_body
 from litellm.llms.mistral.common_utils import mistral_upstream_accepts_metadata
 from litellm.llms.oss_decision import validate_oss_request
@@ -4054,11 +4054,19 @@ async def websocket_passthrough_request(
 
     general_settings: Final = general_settings_view()
     configured_key_header: Final = general_settings.get("litellm_key_header_name")
-    request_headers: Final = dict(redact_credential_headers(dict(websocket.headers)))
-    if prepare_session is not None:
-        request_headers.pop("sec-websocket-protocol", None)
-        if isinstance(configured_key_header, str):
-            request_headers.pop(configured_key_header.lower(), None)
+    configured_key_header_names: Final[tuple[str, ...]] = (
+        (configured_key_header.lower(),) if isinstance(configured_key_header, str) else ()
+    )
+    credential_header_names: Final[frozenset[str]] = (
+        frozenset(("sec-websocket-protocol", *configured_key_header_names))
+        if prepare_session is not None
+        else frozenset()
+    )
+    request_headers: Final = dict(
+        redact_credential_headers(
+            {name: value for name, value in dict(websocket.headers).items() if name not in credential_header_names}
+        )
+    )
     dummy_request: Final = DummyRequest(
         url=logged_target,
         method="WEBSOCKET",
@@ -4284,6 +4292,7 @@ async def websocket_passthrough_request(
                     "Authorization": configured_session.upstream_authorization.get_secret_value(),
                 },
                 proxy=None if urlparse(target).scheme == "ws" else True,
+                ssl=realtime_ssl_for_url(target),
                 logger=logging.Logger("litellm.passthrough.websocket", logging.WARNING),
             )
         )
