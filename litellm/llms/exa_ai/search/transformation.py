@@ -44,9 +44,24 @@ _RESPONSE_METADATA_FIELDS: Final = frozenset(
 _RESULT_EXTRA_FIELDS: Final = frozenset(
     {"author", "id", "image", "favicon", "highlights", "summary", "extras", "score"}
 )
-_SUBPAGE_FIELDS: Final = frozenset({"title", "url", "publishedDate", "author", "id", "image", "favicon"})
+_SUBPAGE_FIELDS: Final = frozenset(
+    {
+        "title",
+        "url",
+        "publishedDate",
+        "author",
+        "id",
+        "image",
+        "favicon",
+        "text",
+        "highlights",
+        "highlightScores",
+        "summary",
+        "extras",
+    }
+)
 _ENTITY_FIELDS: Final = frozenset({"id", "type", "version", "properties"})
-_PUBLIC_ENTITY_TYPES: Final = ("company", "person", "publication")
+_PUBLIC_ENTITY_TYPES: Final = ("company", "person", "publication", "product")
 
 
 class ExaAISearchConfig(BaseSearchConfig):

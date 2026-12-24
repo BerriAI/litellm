@@ -5,7 +5,7 @@ from typing import Final
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.search.transformation import SearchResponse
 
 
@@ -30,6 +30,15 @@ def exa_ai_reported_cost(metadata: Mapping[str, object]) -> float | None:
     if isinstance(total, (float, int)) and not isinstance(total, bool) and 0 <= total <= sys.float_info.max:
         return float(total)
     return None
+
+
+def exa_ai_returned_results(response: object) -> int | None:
+    results: Final = (
+        response.results
+        if isinstance(response, SearchResponse)
+        else as_object_list((as_str_mapping(response) or {}).get("results"))
+    )
+    return None if results is None else len(results)
 
 
 def _non_negative_int(value: object) -> int | None:
@@ -67,15 +76,21 @@ def exa_ai_pricing_context(params: Mapping[str, object]) -> Mapping[str, object]
     }
 
 
-def exa_ai_list_price(base_price: float, optional_params: Mapping[str, object], rates: Mapping[str, object]) -> float:
+def exa_ai_list_price(
+    base_price: float,
+    optional_params: Mapping[str, object],
+    rates: Mapping[str, object],
+    returned_results: int | None = None,
+) -> float:
     """
     List price of one Exa /search request, for responses that carry no `costDollars.total`.
 
     Multi-query searches are joined into a single request, so this prices one request:
     the search type's base price, a per-result charge above the results that price includes,
-    and a per-page charge for each requested result when summaries are requested on a type that offers them.
+    and a per-page charge for each result when summaries are requested on a type that offers them.
+    Exa bills the results it returned, so the requested count stands in only when no response is at hand.
     """
-    results: Final = exa_ai_requested_results(optional_params)
+    results: Final = exa_ai_requested_results(optional_params) if returned_results is None else returned_results
     additional_results: Final = max(results - EXA_AI_INCLUDED_RESULTS, 0)
     summarized_pages: Final = results if _requests_summaries(optional_params) else 0
     surcharges: Final = _SURCHARGES.validate_python(rates)

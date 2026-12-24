@@ -20,6 +20,7 @@ from litellm.cost.search.providers.exa_ai import (
     exa_ai_metadata,
     exa_ai_reported_cost,
     exa_ai_requested_results,
+    exa_ai_returned_results,
 )
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE, NO_HIDDEN_VALUE, SupportsGetWithDefault
 from litellm.cost.shared.model_resolution import configured_search_cost_per_query, raw_cost_map_entry
@@ -72,13 +73,14 @@ class _QueryPrice(TypedDict, total=False):
 
 _QUERY_PRICE: Final = TypeAdapter(_QueryPrice)
 _PRICE_FIELDS: Final = frozenset({"input_cost_per_query", "tiered_pricing"})
+_EXA_SURCHARGE_FIELDS: Final = frozenset({"cost_per_additional_result", "output_cost_per_billable_unit"})
 
 
-def _operator_price_fields(model: str) -> frozenset[str]:
+def _operator_price_fields(model: str, fields: frozenset[str] = _PRICE_FIELDS) -> frozenset[str]:
     live: Final = raw_cost_map_entry(model)
     if not live:
         return frozenset()
-    if isinstance(live, AliasedCostEntry) and (registered := live.registered_fields & _PRICE_FIELDS):
+    if isinstance(live, AliasedCostEntry) and (registered := live.registered_fields & fields):
         return registered
     source: Final = get_model_cost_map_source_info()
     baseline: Final = (
@@ -87,7 +89,7 @@ def _operator_price_fields(model: str) -> frozenset[str]:
         else GetModelCostMap.loaded_model_cost_map()
     )
     reference: Final = baseline.get(model, {})
-    return frozenset(name for name in _PRICE_FIELDS if live.get(name) is not None and live[name] != reference.get(name))
+    return frozenset(name for name in fields if live.get(name) is not None and live[name] != reference.get(name))
 
 
 def _tavily_auto_depth(response: object) -> str | None:
@@ -129,7 +131,7 @@ def _pricing_model(
     )
     mode_model: Final = f"{custom_llm_provider}/search-{mode}"
     priced: Final = raw_cost_map_entry(mode_model) is not None or (
-        custom_llm_provider == "exa_ai" and mode_model in get_bundled_model_cost_map()
+        custom_llm_provider == "exa_ai" and mode != "auto" and mode_model in get_bundled_model_cost_map()
     )
     if not priced or (_operator_price_fields(generic_model) and not _operator_price_fields(mode_model)):
         return generic_model if custom_llm_provider == "exa_ai" else model
@@ -191,12 +193,12 @@ def search_provider_cost_per_query(
         row: Final = raw_cost_map_entry(pricing_model) or EMPTY_OPTIONAL_PARAMS
         # An older remote catalog can have only the legacy tiers.
         bundled: Final = get_bundled_model_cost_map()
-        generic: Final = bundled["exa_ai/search"]
-        base_price: Final = row.get("input_cost_per_query", bundled.get(pricing_model, generic)["input_cost_per_query"])
-        rates: Final = {**generic, **(raw_cost_map_entry("exa_ai/search") or {})}
+        base_price: Final = row.get(
+            "input_cost_per_query", bundled.get(pricing_model, bundled["exa_ai/search"])["input_cost_per_query"]
+        )
         if not isinstance(base_price, (int, float)):
             raise ValueError("Exa search requires a numeric base price")
-        return (exa_ai_list_price(base_price, params, rates), 0.0)
+        return (exa_ai_list_price(base_price, params, _exa_rates(), exa_ai_returned_results(search_response)), 0.0)
 
     live_price: Final = raw_cost_map_entry(pricing_model) if price_fields else None
     model_info: Final = (
@@ -204,6 +206,9 @@ def search_provider_cost_per_query(
         if live_price is not None
         else get_model_info(model=pricing_model, custom_llm_provider=custom_llm_provider)
     )
+    flat_price: Final = model_info.get("input_cost_per_query")
+    if is_exa and flat_price is not None and _adds_operator_exa_surcharges(price_fields):
+        return (exa_ai_list_price(flat_price, params, _exa_rates(), exa_ai_returned_results(search_response)), 0.0)
     # Check for tiered pricing (e.g., Exa AI based on max_results)
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if tiered_pricing and price_fields != frozenset({"input_cost_per_query"}):
@@ -225,6 +230,16 @@ def search_provider_cost_per_query(
 
     total_cost: Final = (1 if is_exa else number_of_queries) * cost_per_query
     return (total_cost, 0.0)  # (input_cost, output_cost)
+
+
+def _adds_operator_exa_surcharges(price_fields: frozenset[str]) -> bool:
+    return price_fields == frozenset({"input_cost_per_query"}) and bool(
+        _operator_price_fields("exa_ai/search", _EXA_SURCHARGE_FIELDS)
+    )
+
+
+def _exa_rates() -> Mapping[str, object]:
+    return {**get_bundled_model_cost_map()["exa_ai/search"], **(raw_cost_map_entry("exa_ai/search") or {})}
 
 
 def _number_of_queries(optional_params: Mapping[str, object] | None) -> int:

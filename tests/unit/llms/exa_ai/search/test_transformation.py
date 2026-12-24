@@ -178,6 +178,37 @@ def test_transform_search_response_maps_every_exa_result_in_provider_order():
             {"favicon": "https://example.com/favicon.ico", "subpages": []},
             {"favicon": "https://example.com/favicon.ico", "subpages": []},
         ),
+        (
+            {
+                "subpages": [
+                    {
+                        "url": "https://example.com/child",
+                        "text": "child page text",
+                        "summary": "child summary",
+                        "highlights": ["child highlight"],
+                        "highlightScores": [0.4],
+                        "extras": {"links": ["https://example.com/next"]},
+                        "internal": "provider-only detail",
+                    }
+                ]
+            },
+            {
+                "subpages": [
+                    {
+                        "url": "https://example.com/child",
+                        "text": "child page text",
+                        "summary": "child summary",
+                        "highlights": ["child highlight"],
+                        "highlightScores": [0.4],
+                        "extras": {"links": ["https://example.com/next"]},
+                    }
+                ]
+            },
+        ),
+        (
+            {"entities": [{"type": "product", "id": "product-1", "version": 1, "properties": {"name": "Headphones"}}]},
+            {"entities": [{"type": "product", "id": "product-1", "version": 1, "properties": {"name": "Headphones"}}]},
+        ),
     ],
 )
 def test_transform_search_response_attaches_only_the_exa_result_fields_it_returned(
@@ -352,28 +383,44 @@ def test_search_bills_the_cost_exa_reports(respx_mock: respx.MockRouter, reporte
     assert response.hidden_params["response_cost"] == reported_cost
 
 
+def _exa_results(count: int) -> list[dict[str, str]]:
+    return [{"title": f"Result {index}", "url": f"https://example.com/{index}"} for index in range(count)]
+
+
 @pytest.mark.usefixtures("exa_api_key")
 @pytest.mark.parametrize(
-    "body",
+    "receipt",
     [
-        '{"results": []}',
-        '{"results": [], "costDollars": {}}',
-        '{"results": [], "costDollars": {"total": null}}',
-        '{"results": [], "costDollars": {"total": -0.01}}',
-        '{"results": [], "costDollars": {"total": "0.022"}}',
-        '{"results": [], "costDollars": {"total": true}}',
-        '{"results": [], "costDollars": {"total": NaN}}',
-        '{"results": [], "costDollars": {"total": Infinity}}',
-        '{"results": [], "costDollars": "0.022"}',
-        '{"results": [], "costDollars": [0.022]}',
+        "",
+        ', "costDollars": {}',
+        ', "costDollars": {"total": null}',
+        ', "costDollars": {"total": -0.01}',
+        ', "costDollars": {"total": "0.022"}',
+        ', "costDollars": {"total": true}',
+        ', "costDollars": {"total": NaN}',
+        ', "costDollars": {"total": Infinity}',
+        ', "costDollars": "0.022"',
+        ', "costDollars": [0.022]',
     ],
 )
-def test_search_without_a_usable_exa_cost_bills_the_catalog_price(respx_mock: respx.MockRouter, body: str) -> None:
-    respx_mock.post(EXA_SEARCH_URL).respond(content=body, headers={"content-type": "application/json"})
+def test_search_without_a_usable_exa_cost_bills_the_catalog_price(respx_mock: respx.MockRouter, receipt: str) -> None:
+    respx_mock.post(EXA_SEARCH_URL).respond(
+        content=f'{{"results": {json.dumps(_exa_results(25))}{receipt}}}', headers={"content-type": "application/json"}
+    )
 
     response: Final = litellm.search(query="asyncio TaskGroup", search_provider="exa_ai", max_results=25)
 
     assert response.hidden_params["response_cost"] == pytest.approx(_catalog_price(25))
+
+
+@pytest.mark.usefixtures("exa_api_key")
+def test_search_without_an_exa_cost_bills_the_results_exa_returned(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post(EXA_SEARCH_URL).respond(json={"results": _exa_results(12)})
+    assert _catalog_price(12) != _catalog_price(25)
+
+    response: Final = litellm.search(query="asyncio TaskGroup", search_provider="exa_ai", max_results=25)
+
+    assert response.hidden_params["response_cost"] == pytest.approx(_catalog_price(12))
 
 
 @pytest.mark.usefixtures("exa_api_key")
@@ -394,7 +441,7 @@ def test_an_exa_discount_or_margin_applies_on_top_of_the_cost_exa_reports(
 
 @pytest.mark.usefixtures("exa_api_key")
 def test_a_caller_cannot_set_the_cost_exa_reports(respx_mock: respx.MockRouter) -> None:
-    route: Final = respx_mock.post(EXA_SEARCH_URL).respond(json={"results": []})
+    route: Final = respx_mock.post(EXA_SEARCH_URL).respond(json={"results": _exa_results(25)})
 
     response: Final = litellm.search(
         query="asyncio TaskGroup",
