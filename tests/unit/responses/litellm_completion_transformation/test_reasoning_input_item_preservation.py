@@ -1028,6 +1028,14 @@ _AFTER_PART_2: Final = {"type": "thinking", "thinking": "", "signature": "sig-af
             [_OPENING],
             id="reasoning_resent_without_its_answer",
         ),
+        pytest.param(
+            [_answer_item("Part 1. "), _reasoning_item(2, _AFTER_PART_1)],
+            [
+                {"type": "text", "text": "Part 1. "},
+                {k: v for k, v in _AFTER_PART_1.items() if k != "text_offset"},
+            ],
+            id="thinking_written_after_its_answer_text",
+        ),
     ],
 )
 async def test_a_follow_up_replays_only_thinking_that_goes_back_where_claude_wrote_it(
