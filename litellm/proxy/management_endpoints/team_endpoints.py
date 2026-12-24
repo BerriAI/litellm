@@ -5115,8 +5115,9 @@ def _updated_user_named_by(
 ) -> LiteLLM_UserTable | None:
     """The updated user this member names.
 
-    Strict organization membership matches a member named by an email sent with spaces around it to the user stored
-    under the trimmed email, so with it on that email is tried when nothing matches the member as sent.
+    On an organization's team, strict organization membership matches a member named by an email sent with spaces
+    around it to the user stored under the trimmed email, so there that email is tried when nothing matches the
+    member as sent.
     """
     as_sent: Final = next(
         (
@@ -5278,7 +5279,11 @@ async def bulk_team_member_add(
         )
 
         # Convert to bulk response format
-        results = _create_results_from_response(data.members, response, strict_org_membership_enabled())
+        results = _create_results_from_response(
+            data.members,
+            response,
+            match_trimmed_emails=response.organization_id is not None and strict_org_membership_enabled(),
+        )
 
         return BulkTeamMemberAddResponse(
             team_id=data.team_id,

@@ -1052,6 +1052,38 @@ def test_strict_bulk_member_add_by_a_spaced_email_reports_the_user_it_added(
         assert existing_user in _team_membership_user_ids(team)
 
 
+@_STRICT_GROUP
+@pytest.mark.parametrize("flag", ["on", "off"])
+def test_strict_bulk_member_add_to_a_team_with_no_organization_names_no_user_for_a_skipped_spaced_email(
+    gateway: Gateway, strict_membership_gateway: Gateway, flag: str
+) -> None:
+    proxy: Final = strict_membership_gateway if flag == "on" else gateway
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        email: Final = f"integration-{uuid.uuid4().hex}@example.com"
+        email_owner: Final = scenario.user(user_role="internal_user", user_email=email)
+        other_user: Final = scenario.user(user_role="internal_user")
+        seeded: Final = proxy.request(
+            "POST",
+            "/team/member_add",
+            {"team_id": team, "member": {"role": "user", "user_id": other_user, "user_email": f" {email} "}},
+        )
+        response: Final = proxy.request(
+            "POST",
+            "/team/bulk_member_add",
+            {
+                "team_id": team,
+                "members": [{"role": "user", "user_email": email}, {"role": "user", "user_email": f" {email} "}],
+            },
+        )
+        assert seeded.status_code == 200, seeded.text
+        assert response.status_code == 200, response.text
+        rows: Final = [object_value(row) for row in response.json()["results"]]
+        assert object_value(rows[0]["updated_user"])["user_id"] == email_owner, rows
+        assert rows[1]["updated_user"] is None, rows
+        assert {other_user, email_owner} <= _team_membership_user_ids(team)
+
+
 def test_strict_flag_off_bulk_create_keeps_the_team_when_the_org_add_fails(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         standalone_team: Final = scenario.team()
