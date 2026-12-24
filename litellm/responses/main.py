@@ -966,7 +966,7 @@ def _extra_body_after_the_prompt_hook(
         value is not None and as_str_mapping(value) is None
         for value in (request_kwargs.get("extra_body"), returned_params.get("extra_body"))
     ):
-        raise ValueError("The prompt manager set an extra_body that is not a JSON object")
+        raise TypeError("The prompt manager set an extra_body that is not a JSON object")
     left_in_place: Final = as_str_mapping(request_kwargs.get("extra_body"))
     returned: Final = as_str_mapping(returned_params.get("extra_body"))
     if returned is None or returned is left_in_place:
@@ -1011,14 +1011,22 @@ def _request_extra_body(
     return as_str_mapping(prompt_params["extra_body"])
 
 
-def _with_prompt_values(callers: Mapping[str, object] | None, prompt_value: object) -> Mapping[str, object] | None:
+def _with_prompt_values(
+    callers: Mapping[str, object] | None, prompt_value: object, field_name: str
+) -> Mapping[str, object] | None:
+    if prompt_value is None:
+        return callers
     prompt_values: Final = as_str_mapping(prompt_value)
-    return callers if prompt_values is None else {**(callers or {}), **prompt_values}
+    if prompt_values is None:
+        raise TypeError(f"The prompt manager set an {field_name} that is not a JSON object")
+    return {**(callers or {}), **prompt_values}
 
 
 def _prompt_timeout(prompt_value: object, callers: float | httpx.Timeout | None) -> float | httpx.Timeout | None:
-    if isinstance(prompt_value, bool) or not isinstance(prompt_value, int | float | httpx.Timeout):
+    if prompt_value is None:
         return callers
+    if isinstance(prompt_value, bool) or not isinstance(prompt_value, int | float | httpx.Timeout):
+        raise TypeError("The prompt manager set a timeout that is not a number")
     return prompt_value
 
 
@@ -2178,8 +2186,16 @@ def responses(
             **{key: value for key, value in kwargs.items() if key != "prompt_id"},
             **{key: value for key, value in prompt_params.items() if key in _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY},
         }
-        request_extra_headers: Final = _with_prompt_values(extra_headers, prompt_params.get("extra_headers"))
-        request_extra_query: Final = _with_prompt_values(extra_query, prompt_params.get("extra_query"))
+        tool_round_reasoning: Final = cast(  # cast-ok: a prompt manager's reasoning arrives as a plain dict
+            Reasoning | None, prompt_params.get("reasoning", reasoning)
+        )
+        tool_round_tool_choice: Final = cast(  # cast-ok: a prompt manager's tool_choice arrives as a plain value
+            ToolChoice | None, prompt_params.get("tool_choice", tool_choice)
+        )
+        request_extra_headers: Final = _with_prompt_values(
+            extra_headers, prompt_params.get("extra_headers"), "extra_headers"
+        )
+        request_extra_query: Final = _with_prompt_values(extra_query, prompt_params.get("extra_query"), "extra_query")
         call_timeout: Final = _prompt_timeout(prompt_params.get("timeout"), timeout)
 
         from litellm.litellm_core_utils.core_helpers import attribute_or_none
@@ -2261,13 +2277,13 @@ def responses(
             metadata=metadata,
             parallel_tool_calls=parallel_tool_calls,
             previous_response_id=previous_response_id,
-            reasoning=reasoning,
+            reasoning=tool_round_reasoning,
             store=store,
             background=background,
             stream=stream,
             temperature=temperature,
             text=text,
-            tool_choice=tool_choice,
+            tool_choice=tool_round_tool_choice,
             top_p=top_p,
             truncation=truncation,
             user=user,
@@ -2398,7 +2414,7 @@ def responses(
             stream=stream,
             temperature=temperature,
             text=text,
-            tool_choice=tool_choice,
+            tool_choice=tool_round_tool_choice,
             top_p=top_p,
             truncation=truncation,
             user=user,

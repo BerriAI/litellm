@@ -1341,3 +1341,41 @@ def test_a_sync_bridged_call_still_runs_its_prompt_on_the_chat_side(
 
     sent_messages: Final = json.loads(upstream.calls.last.request.content)["messages"]
     assert [message["content"] for message in sent_messages if message["role"] == "system"] == ["You are terse TAGGED"]
+
+
+def _returns_a_timeout_that_is_not_a_number(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "timeout": "soon"}
+
+
+def _returns_extra_headers_that_are_not_an_object(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "extra_headers": ["x-template: on"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize(
+    ("render", "error"),
+    [
+        (_returns_a_timeout_that_is_not_a_number, "timeout that is not a number"),
+        (_returns_extra_headers_that_are_not_an_object, "extra_headers that is not a JSON object"),
+    ],
+    ids=["timeout", "extra_headers"],
+)
+async def test_a_prompt_manager_transport_setting_of_the_wrong_type_fails_the_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, render: _ParamsRender, error: str, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(render)])
+    upstream: Final = _mock_openai_responses(respx_mock)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    with pytest.raises(litellm.APIConnectionError, match=error):
+        await _send(request, is_async)
+
+    assert upstream.call_count == 0

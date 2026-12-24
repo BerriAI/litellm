@@ -3738,7 +3738,7 @@ class _InPlaceExtraBodyPromptManager(CustomPromptManagement):
         tags: Final = extra_body.get("tags") if isinstance(extra_body, dict) else None
         if isinstance(tags, list):
             tags.append("template")
-        non_default_params["max_output_tokens"] = 64
+        non_default_params.update({"max_output_tokens": 64, "reasoning": {"effort": "low"}, "tool_choice": "auto"})
         return non_default_params
 
     def get_chat_completion_prompt(
@@ -3801,5 +3801,8 @@ async def test_every_gateway_mcp_round_sends_what_the_prompt_manager_set_once(
             litellm.responses(**request)
 
     sent_bodies: Final = tuple(json.loads(call.request.content) for call in route.calls)
-    assert [(body["tags"], body["max_output_tokens"]) for body in sent_bodies] == [(["caller", "template"], 64)] * 2
+    assert [(body["tags"], body["max_output_tokens"], body.get("reasoning")) for body in sent_bodies] == [
+        (["caller", "template"], 64, {"effort": "low"})
+    ] * 2
+    assert sent_bodies[0]["tool_choice"] == "auto"
     assert prompt_manager.runs == ["render"]
