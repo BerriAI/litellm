@@ -5,10 +5,24 @@ Base class for Additional Logging Utils for CustomLoggers
 - Get Request / Response Payload for the logging util
 """
 
+import math
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from datetime import datetime
+from typing import Final
 
 from litellm.types.integrations.base_health_check import IntegrationHealthCheckStatus
+from litellm.types.utils import Usage
+
+
+def billed_stream_failure_usage(kwargs: Mapping[str, object]) -> Usage | None:
+    if kwargs.get("stream_success_refused") is not True:
+        return None
+    cost: Final = kwargs.get("response_cost")
+    usage: Final = kwargs.get("combined_usage_object")
+    if isinstance(usage, Usage) and isinstance(cost, (int, float)) and math.isfinite(cost) and cost > 0:
+        return usage
+    return None
 
 
 class AdditionalLoggingUtils(ABC):
