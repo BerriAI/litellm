@@ -633,7 +633,6 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "github_copilot_user_session",
     "mock_response",
     "mock_tool_calls",
-    "cache_hit",
     "disable_global_guardrails",
     "disable_global_guardrail",
     "enable_prompt_caching",
