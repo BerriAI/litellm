@@ -114,6 +114,32 @@ def test_request_sends_thinking_first_when_an_unrelated_assistant_message_comes_
 
 
 @pytest.mark.parametrize("use_async", [False, True])
+def test_request_sends_list_content_thinking_first_when_an_unrelated_assistant_message_comes_before_it(
+    use_async: bool,
+):
+    content: Final = _assistant_content(
+        {"content": [_thinking("t0", "s0"), {"type": "text", "text": "Answer"}]}, use_async, earlier_text="Sure, on it."
+    )
+    assert content == [_reasoning("t0", "s0"), {"text": "Sure, on it."}, {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_keeps_a_cache_point_on_the_text_written_before_thinking(use_async: bool):
+    """Bedrock answers 400 "Cache point cannot be inserted after reasoning block" otherwise."""
+    content: Final = _assistant_content(
+        {
+            "content": [
+                {"type": "text", "text": "Plan", "cache_control": {"type": "ephemeral"}},
+                _thinking("t1", "s1"),
+            ]
+        },
+        use_async,
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    )
+    assert content == [{"text": "Plan"}, {"cachePoint": {"type": "default"}}, _reasoning("t1", "s1")]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
 def test_request_to_a_model_without_signed_thinking_still_sends_thinking_first(use_async: bool):
     content: Final = _assistant_content(
         {"content": "PlanAnswer", "thinking_blocks": [{"type": "thinking", "thinking": "t1", "text_offset": 4}]},
