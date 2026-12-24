@@ -2,7 +2,7 @@ import asyncio
 import json
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, groupby
 from types import MappingProxyType, TracebackType
@@ -14,6 +14,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     JsonValue,
+    SkipValidation,
     StrictBool,
     StrictStr,
     TypeAdapter,
@@ -130,7 +131,9 @@ class SonioxSessionOptions(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     prompt: StrictStr | None = None
-    context: StrictStr | Annotated[Mapping[str, JsonValue], AfterValidator(_soniox_context)] | None = None
+    context: StrictStr | Annotated[Mapping[str, JsonValue], SkipValidation, AfterValidator(_soniox_context)] | None = (
+        None
+    )
     enable_speaker_diarization: StrictBool | None = None
     enable_language_identification: StrictBool | None = None
 
@@ -232,11 +235,18 @@ def _context_sections(context: JsonValue | Mapping[str, JsonValue] | None) -> Ma
     return EMPTY_JSON_OBJECT
 
 
+def _merged_list(configured: Sequence[JsonValue], session: Sequence[JsonValue]) -> JsonValue:
+    items: Final = tuple(chain(configured, session))
+    if all(isinstance(item, str) for item in items):
+        return list(dict.fromkeys(items))
+    return list({json.dumps(item, sort_keys=True): item for item in items}.values())
+
+
 def _merged_section(configured: JsonValue, session: JsonValue) -> JsonValue:
     if isinstance(configured, str) and isinstance(session, str):
         return f"{configured}\n\n{session}"
     if isinstance(configured, list) and isinstance(session, list):
-        return list({json.dumps(item, sort_keys=True): item for item in chain(configured, session)}.values())
+        return _merged_list(configured, session)
     return session
 
 
@@ -251,22 +261,21 @@ def _merged_context(
     }
 
 
-def _string_tokens(text: str) -> int:
-    return 2 + len(text.encode()) + sum(1 for character in text if ord(character) > 0xFFFF)
+def _strings_tokens(texts: tuple[str, ...]) -> int:
+    joined: Final = "".join(texts)
+    astral_characters: Final = len(joined.encode("utf-16-le")) // 2 - len(joined)
+    return 2 * len(texts) + len(joined.encode()) + astral_characters
 
 
-def _item_tokens(item: JsonValue) -> int:
-    if isinstance(item, str):
-        return _string_tokens(item)
-    if isinstance(item, dict):
-        return 1 + sum(_string_tokens(value) for value in item.values() if isinstance(value, str))
-    return 0
+def _entry_strings(entries: tuple[Mapping[str, JsonValue], ...]) -> tuple[str, ...]:
+    return tuple(value for value in chain.from_iterable(entry.values() for entry in entries) if isinstance(value, str))
 
 
 def _section_tokens(section: JsonValue) -> int:
-    if isinstance(section, list):
-        return sum(_item_tokens(item) for item in section)
-    return _item_tokens(section)
+    items: Final = tuple(section) if isinstance(section, list) else (section,)
+    strings: Final = tuple(item for item in items if isinstance(item, str))
+    entries: Final = tuple(item for item in items if isinstance(item, dict))
+    return _strings_tokens(strings) + len(entries) + _strings_tokens(_entry_strings(entries))
 
 
 def _estimated_context_tokens(context: Mapping[str, JsonValue]) -> int:
@@ -308,7 +317,7 @@ def _changes_session(
 
 def _updated_session(started: SonioxSessionOptions, later: SonioxSessionOptions) -> SonioxSessionOptions:
     sent: Final = later.model_fields_set
-    return SonioxSessionOptions(
+    return SonioxSessionOptions.model_construct(
         prompt=later.prompt if "prompt" in sent else started.prompt,
         context=later.context if "context" in sent else started.context,
         enable_speaker_diarization=later.enable_speaker_diarization
