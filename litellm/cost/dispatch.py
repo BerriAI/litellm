@@ -651,14 +651,21 @@ def _rust_transcription_cost(call: _PricedCall) -> tuple[float, float] | None:
         addon for addon in transcription_addon_pricing_models_of(call.response) if raw_cost_map_entry(addon) is not None
     ]
     reports_tokens: Final = transcription_reports_tokens(call.usage)
-    if not transcription_uses_token_pricing(call.model_without_prefix, pricing_provider, call.usage) and not all(
-        _row_key(addon, pricing_provider) for addon in addons
-    ):
+    uses_tokens: Final = transcription_uses_token_pricing(call.model_without_prefix, pricing_provider, call.usage)
+    # a Bedrock row is named for its region, so the row is looked up here and named by its key. Tokens are priced on
+    # the row the full model name finds, seconds on the one the name without its provider finds
+    priced_model: Final = (
+        (_row_key(call.model, pricing_provider) if uses_tokens else row_key)
+        if call.custom_llm_provider == "bedrock"
+        else call.model_without_prefix
+    )
+    if priced_model is None:
+        return None
+    if not uses_tokens and not all(_row_key(addon, pricing_provider) for addon in addons):
         # an add-on its provider has no row for is an unmapped model, which the fallback raises on
         return None
     return rust_transcription_cost(
-        # a Bedrock row is named for its region, so the row is looked up here and named by its key
-        row_key if call.custom_llm_provider == "bedrock" else call.model_without_prefix,
+        priced_model,
         pricing_provider,
         call.usage,
         reports_tokens,

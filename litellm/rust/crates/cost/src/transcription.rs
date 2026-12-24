@@ -81,7 +81,8 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TranscriptionQuery) -> Pri
         source,
         &query.header,
         Receipt {
-            additional: addons,
+            // the add-ons are billed on the prompt side, where spend tracking reads them
+            prompt: receipt.prompt + addons,
             ..*receipt
         },
     )

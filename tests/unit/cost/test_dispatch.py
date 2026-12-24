@@ -18019,3 +18019,19 @@ def test_a_request_field_that_is_not_text_does_not_make_speech_free(field: str) 
 
     assert priced[0] > 0
     assert billed == priced
+
+
+def test_a_transcription_add_on_is_billed_on_the_prompt_side() -> None:
+    seconds: Final = 60.0
+    response: Final = TranscriptionResponse(text="hello")
+    response._hidden_params = {"transcription_addon_pricing_models": ["zoom_ai/add-on/diarization"]}
+
+    billed: Final = litellm.cost_per_token(
+        model="zoom-scribe-ar",
+        custom_llm_provider="zoom_ai",
+        call_type="transcription",
+        audio_transcription_file_duration=seconds,
+        response=response,
+    )
+
+    assert billed == (5.5e-05 * seconds + 1.333e-05 * seconds, 0.0)
