@@ -11,7 +11,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm.cost.search.providers.exa_ai import EXA_AI_PRICING_CONTEXT, exa_ai_pricing_context, exa_ai_reported_cost
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.url_utils import ensure_api_route
@@ -170,10 +170,8 @@ class ExaAISearchConfig(BaseSearchConfig):
         """
         response_json: Final = _JSON_OBJECT.validate_python(raw_response.json())
         params: Final = _JSON_OBJECT.validate_python(kwargs.get("optional_params") or {})
-        metadata: Final = {key: value for key, value in response_json.items() if key in _RESPONSE_METADATA_FIELDS}
+        envelope: Final = {key: value for key, value in response_json.items() if key in _RESPONSE_METADATA_FIELDS}
         pricing: Final = exa_ai_pricing_context(params)
-        if pricing and exa_ai_reported_cost(metadata) is None:
-            metadata[EXA_AI_PRICING_CONTEXT] = pricing
         response: Final = SearchResponse.model_validate(
             {
                 "results": [
@@ -181,33 +179,41 @@ class ExaAISearchConfig(BaseSearchConfig):
                     for value in _JSON_VALUES.validate_python(response_json.get("results") or [])
                 ],
                 "object": "search",
-                "provider_metadata": metadata,
+                "provider_metadata": {
+                    **envelope,
+                    **({EXA_AI_PRICING_CONTEXT: pricing} if pricing and exa_ai_reported_cost(envelope) is None else {}),
+                },
             }
         )
         set_hidden_params(response, dict(pricing))
         return response
 
 
+def _subpages(values: Iterable[object]) -> list[dict[str, object]]:
+    return [
+        {key: value for key, value in subpage.items() if key in _SUBPAGE_FIELDS}
+        for item in values
+        if (subpage := as_str_mapping(item)) is not None
+    ]
+
+
+def _public_entities(values: Iterable[object]) -> list[dict[str, object]]:
+    return [
+        {key: value for key, value in entity.items() if key in _ENTITY_FIELDS}
+        for item in values
+        if (entity := as_str_mapping(item)) is not None and entity.get("type") in _PUBLIC_ENTITY_TYPES
+    ]
+
+
 def _transform_result(raw_result: object) -> SearchResult:
     result: Final = _JSON_OBJECT.validate_python(raw_result)
-    extra_fields: Final = {key: value for key, value in result.items() if key in _RESULT_EXTRA_FIELDS}
-    subpages: Final = result.get("subpages")
-    if isinstance(subpages, list):
-        extra_fields["subpages"] = [
-            {key: value for key, value in subpage.items() if key in _SUBPAGE_FIELDS}
-            for item in _JSON_VALUES.validate_python(subpages)
-            if (subpage := as_str_mapping(item)) is not None
-        ]
-    entities: Final = result.get("entities")
-    if isinstance(entities, list):
-        extra_fields["entities"] = [
-            {key: value for key, value in entity.items() if key in _ENTITY_FIELDS}
-            for item in _JSON_VALUES.validate_python(entities)
-            if (entity := as_str_mapping(item)) is not None and entity.get("type") in _PUBLIC_ENTITY_TYPES
-        ]
+    subpages: Final = as_object_list(result.get("subpages"))
+    entities: Final = as_object_list(result.get("entities"))
     return SearchResult.model_validate(
         {
-            **extra_fields,
+            **{key: value for key, value in result.items() if key in _RESULT_EXTRA_FIELDS},
+            **({"subpages": _subpages(subpages)} if subpages is not None else {}),
+            **({"entities": _public_entities(entities)} if entities is not None else {}),
             "title": result.get("title", ""),
             "url": result.get("url", ""),
             "snippet": result.get("text")

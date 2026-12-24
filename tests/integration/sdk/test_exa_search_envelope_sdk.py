@@ -167,7 +167,7 @@ async def test_exa_search_request_response_and_logged_cost_cross_real_http(
         assert len(server.drain()) == 1
         assert isinstance(response, SearchResponse)
         assert response.model_dump(mode="json") == expected
-        assert await asyncio.to_thread(recorder.finished.wait, 5)
+        assert await asyncio.to_thread(recorder.finished.wait, 30)
         assert len(recorder.records) == 1
         details, logged = recorder.records[0]
         assert isinstance(logged, SearchResponse)

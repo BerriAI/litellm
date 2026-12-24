@@ -4,7 +4,7 @@ Cost calculation for search providers.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -67,7 +67,7 @@ class _QueryTier(TypedDict):
 
 class _QueryPrice(TypedDict, total=False):
     input_cost_per_query: ReadOnly[float | None]
-    tiered_pricing: ReadOnly[list[_QueryTier] | None]
+    tiered_pricing: ReadOnly[Sequence[_QueryTier] | None]
 
 
 _QUERY_PRICE: Final = TypeAdapter(_QueryPrice)

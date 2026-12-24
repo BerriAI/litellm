@@ -4948,8 +4948,9 @@ def _sets_video_price_per_second(value: Mapping[str, object]) -> bool:
 
 
 def _has_search_tiers(value: Mapping[str, object]) -> bool:
-    tiers: Final = value.get("tiered_pricing")
-    return isinstance(tiers, list) and bool(tiers) and isinstance(tiers[0], dict) and "max_results_range" in tiers[0]
+    tiers: Final = as_object_list(value.get("tiered_pricing"))
+    first_tier: Final = as_str_mapping(tiers[0]) if tiers else None
+    return first_tier is not None and "max_results_range" in first_tier
 
 
 def base_fields_replaced_by(
@@ -4967,12 +4968,12 @@ def base_fields_replaced_by(
         if value.get("output_cost_per_video") is None and _sets_video_price_per_second(value)
         else frozenset()
     )
-    search_tiers: Final = (
+    search_tiers: Final[frozenset[str]] = (
         frozenset({"input_cost_per_query"})
         if value.get("input_cost_per_query") is None and _has_search_tiers(value)
         else frozenset()
     )
-    search_price: Final = (
+    search_price: Final[frozenset[str]] = (
         frozenset({"tiered_pricing"})
         if value.get("input_cost_per_query") is not None
         and value.get("tiered_pricing") is None
