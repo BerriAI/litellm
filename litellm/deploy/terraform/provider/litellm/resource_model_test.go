@@ -1817,3 +1817,103 @@ func TestResourceLiteLLMModelRecreateSendsOnlyConfiguredAccessGroups(t *testing.
 		})
 	}
 }
+
+func TestResourceLiteLLMModelCodexPriority(t *testing.T) {
+	cases := []struct {
+		name     string
+		config   cty.Value
+		wantSent bool
+		wantVal  float64
+	}{
+		{name: "explicit zero", config: cty.NumberIntVal(0), wantSent: true, wantVal: 0},
+		{name: "positive", config: cty.NumberIntVal(10), wantSent: true, wantVal: 10},
+		{name: "negative", config: cty.NumberIntVal(-5), wantSent: true, wantVal: -5},
+		{name: "omitted", config: cty.NullVal(cty.Number), wantSent: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var createPayload map[string]interface{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				modelInfo := map[string]interface{}{
+					"id":         "model-123",
+					"db_model":   true,
+					"base_model": "gpt-5",
+					"tier":       "free",
+					"mode":       "chat",
+				}
+				if tc.wantSent {
+					modelInfo["codex_priority"] = int(tc.wantVal)
+				}
+				respBody, _ := json.Marshal(map[string]interface{}{
+					"model_name":     "codex-model",
+					"litellm_params": map[string]interface{}{"model": "openai/gpt-5", "custom_llm_provider": "openai"},
+					"model_info":     modelInfo,
+				})
+				switch r.URL.Path {
+				case "/model/new":
+					if err := json.NewDecoder(r.Body).Decode(&createPayload); err != nil {
+						t.Errorf("failed to decode create payload: %v", err)
+					}
+					w.Write(respBody)
+				case "/model/info":
+					w.Write([]byte(`{"data":[` + string(respBody) + `]}`))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMModel()
+			attrs := map[string]string{
+				"model_name":          "codex-model",
+				"custom_llm_provider": "openai",
+				"base_model":          "gpt-5",
+				"mode":                "chat",
+			}
+			diffAttrs := map[string]*terraform.ResourceAttrDiff{}
+			if tc.wantSent {
+				valStr := strconv.Itoa(int(tc.wantVal))
+				attrs["codex_priority"] = valStr
+				diffAttrs["codex_priority"] = &terraform.ResourceAttrDiff{New: valStr}
+			}
+			diff := &terraform.InstanceDiff{
+				Attributes: diffAttrs,
+				RawConfig:  cty.ObjectVal(map[string]cty.Value{"codex_priority": tc.config}),
+			}
+			d, err := schema.InternalMap(res.Schema).Data(&terraform.InstanceState{Attributes: attrs}, diff)
+			if err != nil {
+				t.Fatalf("data failed: %v", err)
+			}
+
+			if err := resourceLiteLLMModelCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
+				t.Fatalf("create failed: %v", err)
+			}
+
+			info := createPayload["model_info"].(map[string]interface{})
+			gotVal, sent := info["codex_priority"]
+			if sent != tc.wantSent {
+				t.Fatalf("codex_priority sent = %v (val=%v), want %v", sent, gotVal, tc.wantSent)
+			}
+			if tc.wantSent && gotVal != tc.wantVal {
+				t.Errorf("codex_priority = %v, want %v", gotVal, tc.wantVal)
+			}
+			if tc.wantSent && d.Get("codex_priority").(int) != int(tc.wantVal) {
+				t.Errorf("state codex_priority = %v, want %v", d.Get("codex_priority"), int(tc.wantVal))
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMModelReasoningEffortValidation(t *testing.T) {
+	validate := resourceLiteLLMModel().Schema["reasoning_effort"].ValidateFunc
+	for _, valid := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "default"} {
+		if _, errs := validate(valid, "reasoning_effort"); len(errs) != 0 {
+			t.Errorf("expected reasoning_effort %q to be valid, got %v", valid, errs)
+		}
+	}
+	if _, errs := validate("ultra", "reasoning_effort"); len(errs) == 0 {
+		t.Error("expected invalid reasoning_effort to fail validation")
+	}
+}

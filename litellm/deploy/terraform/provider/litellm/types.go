@@ -157,6 +157,7 @@ type LiteLLMParams struct {
 // ModelInfo represents information about a model.
 type ModelInfo struct {
 	BatchEnqueuedTokenLimit *int              `json:"batch_enqueued_token_limit,omitempty"`
+	CodexPriority           *int              `json:"codex_priority,omitempty"`
 	ID                      string            `json:"id"`
 	DBModel                 bool              `json:"db_model"`
 	BaseModel               string            `json:"base_model,omitempty"`

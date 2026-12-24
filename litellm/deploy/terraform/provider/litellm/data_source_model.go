@@ -24,6 +24,7 @@ type modelInfoParams struct {
 
 type modelInfoMeta struct {
 	BatchEnqueuedTokenLimit *int   `json:"batch_enqueued_token_limit"`
+	CodexPriority           *int   `json:"codex_priority"`
 	ID                      string `json:"id"`
 	DBModel                 bool   `json:"db_model"`
 	BaseModel               string `json:"base_model"`
@@ -119,6 +120,7 @@ func dataSourceLiteLLMModel() *schema.Resource {
 				Computed: true,
 			},
 			"batch_enqueued_token_limit": {Type: schema.TypeInt, Computed: true},
+			"codex_priority":             {Type: schema.TypeInt, Computed: true},
 			"db_model": {
 				Type:     schema.TypeBool,
 				Computed: true,
@@ -172,6 +174,13 @@ func dataSourceLiteLLMModelRead(d *schema.ResourceData, m interface{}) error {
 	if err := d.Set("batch_enqueued_token_limit", entry.ModelInfo.BatchEnqueuedTokenLimit); err != nil {
 		return err
 	}
+	if entry.ModelInfo.CodexPriority != nil {
+		if err := d.Set("codex_priority", *entry.ModelInfo.CodexPriority); err != nil {
+			return err
+		}
+	} else if err := d.Set("codex_priority", nil); err != nil {
+		return err
+	}
 	d.Set("db_model", entry.ModelInfo.DBModel)
 
 	log.Printf("[INFO] Successfully read model with ID: %s", modelID)
@@ -210,6 +219,7 @@ func dataSourceLiteLLMModels() *schema.Resource {
 						"team_id":                    {Type: schema.TypeString, Computed: true},
 						"display_name":               {Type: schema.TypeString, Computed: true},
 						"batch_enqueued_token_limit": {Type: schema.TypeInt, Computed: true},
+						"codex_priority":             {Type: schema.TypeInt, Computed: true},
 						"db_model":                   {Type: schema.TypeBool, Computed: true},
 					},
 				},
@@ -265,6 +275,9 @@ func dataSourceLiteLLMModelsRead(d *schema.ResourceData, m interface{}) error {
 		})
 		if entry.ModelInfo.BatchEnqueuedTokenLimit != nil {
 			models[len(models)-1]["batch_enqueued_token_limit"] = *entry.ModelInfo.BatchEnqueuedTokenLimit
+		}
+		if entry.ModelInfo.CodexPriority != nil {
+			models[len(models)-1]["codex_priority"] = *entry.ModelInfo.CodexPriority
 		}
 	}
 

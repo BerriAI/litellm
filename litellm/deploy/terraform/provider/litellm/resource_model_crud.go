@@ -462,6 +462,10 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 		value := limit.(int)
 		modelReq.ModelInfo.BatchEnqueuedTokenLimit = &value
 	}
+	if modelConfigAttrSet(d, "codex_priority") && (!isUpdate || d.HasChange("codex_priority")) {
+		value := d.Get("codex_priority").(int)
+		modelReq.ModelInfo.CodexPriority = &value
+	}
 	if isUpdate {
 		endpoint = endpointModelUpdate
 	}
@@ -603,6 +607,13 @@ func resourceLiteLLMModelRead(d *schema.ResourceData, m interface{}) error {
 	d.Set("team_id", GetStringValue(modelResp.ModelInfo.TeamID, d.Get("team_id").(string)))
 	d.Set("display_name", modelResp.ModelInfo.DisplayName)
 	if err := d.Set("batch_enqueued_token_limit", modelResp.ModelInfo.BatchEnqueuedTokenLimit); err != nil {
+		return err
+	}
+	if modelResp.ModelInfo.CodexPriority != nil {
+		if err := d.Set("codex_priority", *modelResp.ModelInfo.CodexPriority); err != nil {
+			return err
+		}
+	} else if err := d.Set("codex_priority", nil); err != nil {
 		return err
 	}
 	d.Set("access_groups", []string(modelResp.ModelInfo.AccessGroups))

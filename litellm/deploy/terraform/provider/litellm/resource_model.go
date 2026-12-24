@@ -37,9 +37,14 @@ func resourceLiteLLMModel() *schema.Resource {
 				Type:     schema.TypeString,
 				Optional: true,
 				ValidateFunc: validation.StringInSlice([]string{
+					"none",
+					"minimal",
 					"low",
 					"medium",
 					"high",
+					"xhigh",
+					"max",
+					"default",
 				}, false),
 			},
 			"thinking_enabled": {
@@ -115,6 +120,11 @@ func resourceLiteLLMModel() *schema.Resource {
 				Type:        schema.TypeString,
 				Optional:    true,
 				Description: "Human-readable name returned as display_name by /v1/models, shown in client model pickers instead of model_name",
+			},
+			"codex_priority": {
+				Type:        schema.TypeInt,
+				Optional:    true,
+				Description: "Integer priority stored in model_info.codex_priority to order the model in the Codex model catalog",
 			},
 			"access_groups": {
 				Type:        schema.TypeSet,

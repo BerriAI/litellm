@@ -27,6 +27,7 @@ longer signal it.
 
 ### Added
 
+- Configure `codex_priority` on `litellm_model` (preserving explicit `0` and omitting unset priorities), export `codex_priority` from the `litellm_model` and `litellm_models` data sources, and accept `none`, `minimal`, `xhigh`, `max`, and `default` for `reasoning_effort` on `litellm_model`.
 - Configure `max_budget_in_organization` on `litellm_organization_member` and `litellm_organization_member_add` (preserving explicit `0` and omitting unset budgets and empty `user_email`).
 - Configure `model_tpm_limit` and `model_rpm_limit` on `litellm_budget` and read them through the `litellm_budget` and `litellm_budgets` data sources, and clear `model_max_budget`, `model_tpm_limit`, and `model_rpm_limit` on `/budget/update` when removed from configuration.
 - Configure MCP client metadata forwarding and OAuth identity binding on servers. Read both settings through the MCP server data sources, and configure MCP tool-search ranking and embedding models on keys and teams.
