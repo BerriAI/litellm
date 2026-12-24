@@ -280,6 +280,57 @@ async def test_key_list_sorts_across_pages_with_nulls_last(
         await table.delete_many(where={"token": {"in": tokens}})
 
 
+@pytest.mark.parametrize("field", ("spend", "max_budget", "created_at", "updated_at", "key_alias"))
+@pytest.mark.parametrize("direction", ("asc", "desc"))
+@pytest.mark.parametrize("deleted", (False, True), ids=("live", "deleted"))
+async def test_key_list_pages_tied_sort_values_by_token(
+    field: str,
+    direction: str,
+    deleted: bool,
+    gateway: Gateway,
+    db: ManagementDatabase,
+    resources: ScratchResources,
+) -> None:
+    table: Final = (
+        DeletedVerificationTokenRepository(db.prisma).table if deleted else VerificationTokenRepository(db.prisma).table
+    )
+    tokens: Final = sorted(hash_token(f"{resources.prefix}-{index}") for index in range(6))
+    same_time: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    await table.create_many(
+        [
+            {
+                "token": token,
+                "key_alias": resources.prefix,
+                "spend": 0,
+                "max_budget": 10,
+                "created_at": same_time,
+                "updated_at": same_time,
+            }
+            for token in reversed(tokens)
+        ]
+    )
+    try:
+        pages: Final = [
+            gateway.client.get(
+                "/key/list",
+                headers={"Authorization": f"Bearer {gateway.key}"},
+                params={
+                    "key_alias": resources.prefix,
+                    "sort_by": field,
+                    "sort_order": direction,
+                    "size": "2",
+                    "page": str(page),
+                    **({"status": "deleted"} if deleted else {}),
+                },
+            )
+            for page in (1, 2, 3)
+        ]
+        assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+        assert list(chain.from_iterable(page.json()["keys"] for page in pages)) == tokens
+    finally:
+        await table.delete_many(where={"token": {"in": tokens}})
+
+
 @pytest.mark.parametrize(("direction", "owned"), (("asc", ("amy", "zoe")), ("desc", ("zoe", "amy"))))
 @pytest.mark.parametrize("deleted", (False, True), ids=("live", "deleted"))
 async def test_key_list_sorts_empty_and_null_owners_last(
