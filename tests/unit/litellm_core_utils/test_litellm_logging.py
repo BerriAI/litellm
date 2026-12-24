@@ -28,7 +28,7 @@ from datetime import datetime as datetime_standard_logging
 from datetime import datetime as datetime_unit_test
 from datetime import datetime as dt_object
 from importlib.machinery import ModuleSpec
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import ClassVar, Final, List, Literal, Optional, TypeAlias, cast
@@ -47,7 +47,7 @@ from pydantic import BaseModel, TypeAdapter
 import litellm
 from litellm import _logging as litellm_logger_settings
 from litellm._internal_context import current_request_parent_otel_span, in_post_response_phase
-from litellm._logging import format_base64_size, session_id_var, trace_id_var, verbose_logger
+from litellm._logging import JsonFormatter, format_base64_size, session_id_var, trace_id_var, verbose_logger
 from litellm._service_logger import ServiceLogging
 from litellm.caching.caching import Cache, DualCache
 from litellm.constants import (
@@ -13353,6 +13353,35 @@ def test_debugging_log_with_json_logs_tolerates_missing_headers(logging_obj, mon
         )
 
     assert "https://api.openai.com/v1" in warning.call_args.kwargs["extra"]["api_base"]
+
+
+@pytest.mark.parametrize("request_debug", [True, False], ids=["litellm_request_debug", "debug_logging"])
+def test_debugging_log_keeps_client_header_names_out_of_the_line_fields(
+    logging_obj: LitellmLogging, monkeypatch: pytest.MonkeyPatch, request_debug: bool
+) -> None:
+    monkeypatch.setattr(litellm, "json_logs", True)
+    logging_obj.litellm_request_debug = request_debug
+    stream: Final = StringIO()
+    handler: Final = logging.StreamHandler(stream)
+    handler.setFormatter(JsonFormatter())
+    previous_level: Final = verbose_logger.level
+    verbose_logger.addHandler(handler)
+    verbose_logger.setLevel(logging.DEBUG)
+    try:
+        logging_obj._print_llm_call_debugging_log(
+            api_base="https://api.openai.com/v1",
+            headers={"component": "forged", "message": "forged", "litellm_call_id": "someone-elses-call"},
+            additional_args={},
+        )
+    finally:
+        verbose_logger.removeHandler(handler)
+        verbose_logger.setLevel(previous_level)
+
+    (line,) = (json.loads(text) for text in stream.getvalue().splitlines())
+    assert line["component"] == verbose_logger.name
+    assert line["message"] == "POST Request Sent from LiteLLM"
+    assert "litellm_call_id" not in line
+    assert line["headers"]["component"] == "forged"
 
 
 def _streaming_logging_obj_with_callbacks(callbacks: list[CustomLogger]):
