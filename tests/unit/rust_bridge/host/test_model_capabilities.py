@@ -68,12 +68,18 @@ def test_unmapped_model_keeps_sampling_params_and_no_reasoning_features() -> Non
 @pytest.mark.parametrize(
     ("model", "flags", "known_without"),
     [
-        pytest.param("claude-test-listed-without", {}, True, id="listed-without-it"),
-        pytest.param("claude-test-listed-with", {"supports_between_tools_thinking": True}, False, id="listed-with-it"),
+        pytest.param("claude-test-reasoning-without", {"supports_reasoning": True}, True, id="reasoning-row-without-it"),
+        pytest.param(
+            "claude-test-reasoning-with",
+            {"supports_reasoning": True, "supports_between_tools_thinking": True},
+            False,
+            id="reasoning-row-with-it",
+        ),
+        pytest.param("gateway-registered-alias", {}, False, id="row-without-reasoning"),
         pytest.param("my-claude-gateway-alias", None, False, id="unlisted"),
     ],
 )
-def test_only_a_listed_model_is_projected_as_lacking_between_tools_thinking(
+def test_only_a_reasoning_model_is_projected_as_lacking_between_tools_thinking(
     monkeypatch: pytest.MonkeyPatch, model: str, flags: dict[str, bool] | None, known_without: bool
 ) -> None:
     if flags is not None:

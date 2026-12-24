@@ -1558,13 +1558,11 @@ class AnthropicModelInfo(BaseLLMModelInfo):
     def _known_without_between_tools_thinking(
         model: str, custom_llm_provider: str, deployment_capabilities: Container[str]
     ) -> bool:
-        from litellm.utils import ModelInfoLookupMiss, lookup_catalog_model_info
-
         if "supports_between_tools_thinking" in deployment_capabilities or AnthropicModelInfo.supports_model_capability(
             model, "supports_between_tools_thinking", custom_llm_provider
         ):
             return False
-        return not isinstance(lookup_catalog_model_info(model, custom_llm_provider), ModelInfoLookupMiss)
+        return AnthropicModelInfo.supports_model_capability(model, "supports_reasoning", custom_llm_provider)
 
     @staticmethod
     def _drop_unsupported_between_tools_thinking(
