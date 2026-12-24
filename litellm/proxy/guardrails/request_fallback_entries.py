@@ -11,6 +11,7 @@ from litellm.constants import (
     OPENAI_CHAT_COMPLETION_PARAMS,
     OPENAI_EMBEDDING_PARAMS,
     OPENAI_TRANSCRIPTION_PARAMS,
+    PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
 )
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY, PRE_CALL_CONTENT_KEYS
@@ -50,8 +51,9 @@ _GUARDRAIL_SELECTION_FIELDS: Final = frozenset(
     }
 )
 _KEPT_FROM_ENTRY: Final = _GUARDRAIL_SELECTION_FIELDS | frozenset(REQUEST_FALLBACK_FIELDS)
-_SHARED_FIELDS: Final = ("proxy_server_request",)
-_LEFT_OUT_OF_EVERY_SCAN: Final = frozenset((*REQUEST_FALLBACK_FIELDS, *_NESTED_SOURCE_FIELDS, *_SHARED_FIELDS))
+_LEFT_OUT_OF_EVERY_SCAN: Final = frozenset((*REQUEST_FALLBACK_FIELDS, *_NESTED_SOURCE_FIELDS, "litellm_logging_obj"))
+_COPIED_FIELDS: Final = PRE_CALL_CONTENT_KEYS | frozenset(_METADATA_FIELDS)
+_GUARDRAIL_LOG_KEYS: Final = ("standard_logging_guardrail_information", PRE_CALL_EXECUTED_GUARDRAILS_KEY)
 MAX_SCANNED_FALLBACK_ENTRIES: Final = 25
 _SNAPSHOT: Final = TypeAdapter(dict[str, object])
 
@@ -193,6 +195,17 @@ class _Scanned:
     request: dict[str, object]  # mutable-ok: the request carrying the metadata this scan's guardrails wrote
 
 
+def _metadata_after_scan(
+    request_bucket: object, scanned_bucket: object
+) -> dict[str, object] | None:  # mutable-ok: a request metadata bucket
+    scanned: Final = as_str_mapping(scanned_bucket)
+    if scanned is None:
+        return None
+    request_own: Final = as_str_mapping(request_bucket) or {}
+    kept: Final = {key: request_own[key] for key in _GUARDRAIL_LOG_KEYS if key in request_own}
+    return {**{key: value for key, value in scanned.items() if key not in _GUARDRAIL_LOG_KEYS}, **kept}
+
+
 async def _scan_once(
     request: dict[str, object],  # mutable-ok: the checked request payload, only read
     overlay: Mapping[str, object],
@@ -200,21 +213,23 @@ async def _scan_once(
     left_out: frozenset[str] = frozenset(),
 ) -> _Scanned:
     copied: Final = {key: copy.deepcopy(value) for key, value in overlay.items()}
-    shared: Final = {key: request[key] for key in _SHARED_FIELDS if key in request}
-    base: Final = _SNAPSHOT.validate_python(
-        independent_snapshot(
-            {
-                key: value
-                for key, value in request.items()
-                if key not in copied and key not in left_out and key not in _LEFT_OUT_OF_EVERY_SCAN
-            }
-        )
+    base: Final = {
+        key: value
+        for key, value in request.items()
+        if key not in copied and key not in left_out and key not in _LEFT_OUT_OF_EVERY_SCAN
+    }
+    isolated: Final = _SNAPSHOT.validate_python(
+        independent_snapshot({key: value for key, value in base.items() if key in _COPIED_FIELDS})
     )
-    scan_input: Final = {**base, **shared, **copied}
+    scan_input: Final = {**base, **isolated, **copied}
     sent_model: Final = scan_input.get("model")
     result: Final = await scanner(scan_input)
     scanned: Final = scan_input if result is None else result
-    metadata: Final = {field: scanned[field] for field in _METADATA_FIELDS if isinstance(scanned.get(field), dict)}
+    metadata: Final = {
+        field: adopted
+        for field in _METADATA_FIELDS
+        if (adopted := _metadata_after_scan(request.get(field), scanned.get(field))) is not None
+    }
     rerouted: Final = {"model": scanned["model"]} if scanned.get("model", sent_model) != sent_model else {}
     return _Scanned(scanned=scanned, rerouted=rerouted, request={**request, **metadata})
 

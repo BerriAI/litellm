@@ -393,3 +393,43 @@ async def test_content_entries_up_to_the_limit_are_each_scanned() -> None:
     settings_only: Final = [{"model": f"settings-{index}", "temperature": 1} for index in range(10)]
     await scan_request_fallback_entries(_request(fallbacks=[*entries, *settings_only]), scanner)
     assert [scan_input["model"] for scan_input in scanner.inputs] == [entry["model"] for entry in entries]
+
+
+class _LoggingScanner:
+    """Writes guardrail log records and a token map into the metadata it is handed, and keeps what it saw."""
+
+    def __init__(self) -> None:
+        self.inputs: Final[list[dict[str, object]]] = []  # mutable-ok: records each scan input
+
+    async def __call__(self, scan_input: dict[str, object]) -> Mapping[str, object]:  # mutable-ok: payload
+        self.inputs.append(scan_input)
+        metadata: Final = scan_input["metadata"]
+        assert isinstance(metadata, dict)
+        metadata.setdefault("standard_logging_guardrail_information", []).append({"guardrail_name": "entry-scan"})
+        metadata.setdefault("_pre_call_executed_guardrails", []).append("entry-scan")
+        metadata.setdefault("pii_tokens", {})["<PERSON_9>"] = "Margaret"
+        return scan_input
+
+
+@pytest.mark.asyncio
+async def test_an_entry_scan_leaves_the_requests_logging_untouched_and_keeps_other_metadata() -> None:
+    logging_obj: Final = object()
+    raw_request: Final = {"body": {"model": "primary"}}
+    request_metadata: Final = {
+        "standard_logging_guardrail_information": [{"guardrail_name": "request-scan"}],
+        "_pre_call_executed_guardrails": ["request-scan"],
+    }
+    request: Final = _request(
+        metadata=copy.deepcopy(request_metadata),
+        litellm_logging_obj=logging_obj,
+        proxy_server_request=raw_request,
+        fallbacks=[_entry("backup", CLEAN_MESSAGES)],
+    )
+    scanner: Final = _LoggingScanner()
+    rebuilt: Final = await scan_request_fallback_entries(request, scanner)
+    (scan_input,) = scanner.inputs
+    assert "litellm_logging_obj" not in scan_input
+    assert scan_input["proxy_server_request"] is raw_request
+    assert rebuilt["litellm_logging_obj"] is logging_obj
+    assert rebuilt["metadata"] == {**request_metadata, "pii_tokens": {"<PERSON_9>": "Margaret"}}
+    assert request["metadata"] == request_metadata
