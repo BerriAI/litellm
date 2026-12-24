@@ -2919,6 +2919,7 @@ _STORED_FILE_INPUTS: Final = (
         _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL}), id="input_file"
     ),
     pytest.param(_notes_turn({"type": "input_image", "image_url": _PNG_DATA_URL}), id="input_image"),
+    pytest.param(_notes_turn({"type": "input_image", "url": _PNG_DATA_URL}), id="input_image_under_url"),
     pytest.param(
         [
             {"role": "user", "content": "Open my notes."},
@@ -3051,6 +3052,31 @@ async def test_previous_response_on_a_file_spend_logs_stored_cut_answers_from_th
             _NOTES_DATA_URL[:200],
             id="tool_text_holding_a_data_url",
         ),
+        pytest.param(
+            [{"role": "user", "content": [{"type": "input_text", "text": _NOTES_QUESTION, "file_data": _NOTES_DATA_URL}]}],
+            _NOTES_QUESTION,
+            id="text_part_with_a_stray_file_data_key",
+        ),
+        pytest.param(
+            [
+                {"role": "user", "content": [{"type": "input_file", "file_data": _NOTES_DATA_URL}]},
+                _COMPACTION_ITEM_SENT,
+                {"role": "user", "content": "Plan a Tokyo trip."},
+            ],
+            "Plan a Tokyo trip.",
+            id="file_before_a_compaction_item",
+        ),
+        pytest.param(
+            _notes_turn(
+                {
+                    "type": "input_file",
+                    "file_data": "data:text/plain;name=litellm_truncated.txt;base64,"
+                    + base64.b64encode(b"Project Heron ships on Friday.").decode(),
+                }
+            ),
+            base64.b64encode(b"Project Heron ships on Friday.").decode(),
+            id="whole_file_named_after_the_marker",
+        ),
     ],
 )
 async def test_previous_response_still_replays_text_spend_logs_stored_cut(
@@ -3071,6 +3097,72 @@ async def test_previous_response_still_replays_text_spend_logs_stored_cut(
         sent_body: Final = route.calls.last.request.content.decode()
 
     assert replayed_text in sent_body
+
+
+async def test_previous_response_still_replays_a_long_image_link_spend_logs_stored_cut(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    image_link: Final = "https://images.example.com/chart.png?" + "&".join(f"part{number}=x" for number in range(500))
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="mistral", model_id=None, response_id="chatcmpl-chart-turn"
+    )
+    stored: Final = _StoredSpendLogs(
+        (_turn_stored_through_spend_logs(response_id, _notes_turn({"type": "input_image", "image_url": image_link})),)
+    )
+    mistral_answer: Final = {
+        "id": "chatcmpl-follow-up",
+        "object": "chat.completion",
+        "created": 1798000000,
+        "model": "mistral-large-latest",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+    }
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post("https://api.mistral.ai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=mistral_answer)
+        )
+        await litellm.aresponses(
+            model="mistral/mistral-large-latest",
+            input="Which day was that again?",
+            previous_response_id=response_id,
+            api_key="test-mistral-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert "https://images.example.com/chart.png?part0=x" in sent_body
+
+
+async def test_previous_response_still_replays_a_cut_file_to_a_model_that_never_reads_files(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="deepseek", model_id=None, response_id="chatcmpl-notes-turn"
+    )
+    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+    deepseek_answer: Final = {
+        "id": "chatcmpl-follow-up",
+        "object": "chat.completion",
+        "created": 1798000000,
+        "model": "deepseek-v4-pro",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+    }
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=r"https://api\.deepseek\.com/.*chat/completions").mock(
+            return_value=httpx.Response(200, json=deepseek_answer)
+        )
+        await litellm.aresponses(
+            model="deepseek/deepseek-v4-pro",
+            input="Which day was that again?",
+            previous_response_id=response_id,
+            api_key="test-deepseek-key",
+        )
+        sent_body: Final = route.calls.last.request.content.decode()
+
+    assert _NOTES_QUESTION in sent_body
 
 
 _TOKYO_REPLY: Final = [{"role": "assistant", "content": "Day 1: Asakusa."}]

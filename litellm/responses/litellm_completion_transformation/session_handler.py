@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import sys
 from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
@@ -661,27 +662,40 @@ def _nested_values(value: object) -> tuple[object, ...]:
     return () if items is None else tuple(items)
 
 
-def _file_sources(value: object) -> tuple[object, ...]:
-    fields: Final = as_str_mapping(value)
-    if fields is None:
-        return ()
-    image_url: Final = fields.get("image_url")
+_STORED_CUT_MARKER: Final = re.compile(rf"\({re.escape(LITELLM_TRUNCATED_PAYLOAD_FIELD)} (?:skipped )?\d+ chars[.)]")
+
+
+def _inline_media(part: Mapping[str, object]) -> object:
+    image_url: Final = part.get("image_url")
     image_url_fields: Final = as_str_mapping(image_url)
-    return (fields.get("file_data"), image_url if image_url_fields is None else image_url_fields.get("url"))
+    link: Final = image_url if image_url_fields is None else image_url_fields.get("url")
+    if isinstance(link, str):
+        return link if link.startswith("data:") else None
+    file_fields: Final = as_str_mapping(part.get("file")) or {}
+    audio_fields: Final = as_str_mapping(part.get("input_audio")) or {}
+    return file_fields.get("file_data") or audio_fields.get("data")
 
 
-def _is_stored_cut(value: object) -> bool:
-    return isinstance(value, str) and LITELLM_TRUNCATED_PAYLOAD_FIELD in value
+def _cut_media_kind(value: object) -> str | None:
+    from litellm.responses.litellm_completion_transformation.transformation import decode_responses_media
+
+    fields: Final = as_str_mapping(value)
+    part: Final = None if fields is None else as_str_mapping(decode_responses_media(fields))
+    if part is None:
+        return None
+    media: Final = _inline_media(part)
+    kind: Final = part.get("type")
+    stored_cut: Final = isinstance(media, str) and _STORED_CUT_MARKER.search(media) is not None
+    return kind if stored_cut and isinstance(kind, str) else None
 
 
-def _holds_cut_file(proxy_server_request: Mapping[str, object]) -> bool:
+def _cut_media_kinds(message: object) -> frozenset[str]:
     levels: Final = accumulate(
         repeat(None, DEFAULT_MAX_RECURSE_DEPTH),
         lambda level, _: tuple(chain.from_iterable(map(_nested_values, level))),
-        initial=(_stored_input(proxy_server_request),),
+        initial=(message,),
     )
-    nested: Final = chain.from_iterable(takewhile(bool, levels))
-    return any(map(_is_stored_cut, chain.from_iterable(map(_file_sources, nested))))
+    return frozenset(filter(None, map(_cut_media_kind, chain.from_iterable(takewhile(bool, levels)))))
 
 
 _STORED_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -839,13 +853,12 @@ class ResponsesSessionHandler:
         earlier_instructions: Final = _instruction_items_before(proxy_server_requests, start)
         names_by_turn: Final = _tool_names_by_turn(proxy_server_requests)
         custom_names_by_turn: Final = _custom_tool_names_by_turn(proxy_server_requests)
-        replayed_requests: Final = [
-            _replayed_request(index, proxy_server_requests[index], start, earlier_instructions)
-            for index in range(start.index, replayed_turns)
-        ]
         replayed_history: Final = ResponsesSessionHandler._history_of_turns(
             all_spend_logs[start.index : replayed_turns],
-            replayed_requests,
+            [
+                _replayed_request(index, proxy_server_requests[index], start, earlier_instructions)
+                for index in range(start.index, replayed_turns)
+            ],
             names_by_turn[start.index : replayed_turns],
             item_cache_control,
             tool_call_provider_fields,
@@ -878,7 +891,7 @@ class ResponsesSessionHandler:
             litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
-            replays_cut_files=any(map(_holds_cut_file, filter(None, replayed_requests))),
+            cut_media_kinds=frozenset(chain.from_iterable(map(_cut_media_kinds, chat_completion_message_history))),
             replayed_replies=_replies_through(start, replayed_turns),
             previous_response_ids=(
                 tuple(

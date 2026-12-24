@@ -1542,7 +1542,7 @@ class ChatCompletionSession(TypedDict, total=False):
     litellm_session_id: object
     instructions: ReadOnly[str | None]
     replays_redacted_turns: ReadOnly[bool]
-    replays_cut_files: ReadOnly[bool]
+    cut_media_kinds: ReadOnly[frozenset[str]]
     replayed_replies: ReadOnly[int]
     previous_response_ids: ReadOnly[tuple[str, ...]]
     """Spend log request ids of the replayed turns, root first, stored on the new turn so a follow-up or a fork
@@ -1568,12 +1568,32 @@ def _cut_file_history_error(
     client_response_ids: tuple[str, ...], model: str, provider: str | None
 ) -> UnresolvablePreviousResponseError:
     message: Final = (
-        f"Previous response with id '{client_response_ids[-1]}' cannot be replayed. LiteLLM stored a file or image "
-        "from an earlier turn of this conversation cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit, so it can no "
-        "longer send it whole. Send the whole conversation in input, starting from its first user message, or raise "
-        "MAX_STRING_LENGTH_PROMPT_IN_DB so new turns store their files whole."
+        f"Previous response with id '{client_response_ids[-1]}' cannot be replayed. LiteLLM stored a file, image, or "
+        "audio clip from an earlier turn of this conversation cut to the MAX_STRING_LENGTH_PROMPT_IN_DB limit, so it "
+        "can no longer send it whole. Send the whole conversation in input on every turn from here, starting from its "
+        "first user message, or ask the proxy admin to raise MAX_STRING_LENGTH_PROMPT_IN_DB so new turns store their "
+        "files whole."
     )
     return _previous_response_refused(client_response_ids, message, model, provider)
+
+
+_CUT_MEDIA_CAPABILITIES: Final = MappingProxyType(
+    {"image_url": "supports_vision", "file": "supports_pdf_input", "input_audio": "supports_audio_input"}
+)
+
+
+def _target_reads_cut_media(
+    cut_media_kinds: frozenset[str], model: str, custom_llm_provider: str | None, base_model: object
+) -> bool:
+    from litellm.utils import supports_factory
+
+    capability_model: Final = base_model if isinstance(base_model, str) and base_model else model
+    return any(
+        supports_factory(
+            model=capability_model, custom_llm_provider=custom_llm_provider, key=_CUT_MEDIA_CAPABILITIES[kind]
+        )
+        for kind in cut_media_kinds
+    )
 
 
 def _chain_session_metadata(chain_session: object, request_kwargs: Mapping[str, object]) -> Mapping[str, object]:
@@ -2247,7 +2267,10 @@ class LiteLLMCompletionResponsesConfig:
         )
         input_stands_alone: Final = input_replaces_history or holds_an_earlier_reply(request_input)
         replays_redacted_turns: Final = bool(chat_completion_session.get("replays_redacted_turns"))
-        replays_cut_files: Final = bool(chat_completion_session.get("replays_cut_files"))
+        cut_media_kinds: Final = chat_completion_session.get("cut_media_kinds", frozenset[str]())
+        replays_cut_files: Final = bool(cut_media_kinds) and _target_reads_cut_media(
+            cut_media_kinds, model, provider, _routed_base_model(request_kwargs)
+        )
         resent_over_unreplayable_turns: Final = (
             replays_redacted_turns or replays_cut_files
         ) and _resends_the_conversation(request_input, chat_completion_session.get("replayed_replies", 0))
