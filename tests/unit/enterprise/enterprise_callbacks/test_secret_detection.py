@@ -32,6 +32,7 @@ from litellm_enterprise.enterprise_callbacks.secret_detection import (
     _ENTERPRISE_SecretDetection,
     _masked_entity_count,
 )
+from litellm_enterprise.enterprise_callbacks.secrets_plugins.openai_api_key import OpenAIApiKeyDetector
 
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
@@ -1921,32 +1922,17 @@ def test_scan_message_does_not_stop_openai_key_at_token_characters():
     assert guardrail.redact_text("key sk-proj-abcde12345/extra") == "key [REDACTED]/extra"
 
 
+def test_openai_key_pattern_takes_a_digitless_sk_run_in_one_match() -> None:
+    """A digit lookahead inside the pattern fails at every `sk` of a digitless run and rescans the rest of it each
+    time, which is quadratic. Without it the whole run is one match, so no position inside it is tried again."""
+    content: Final = "-sk-" * 25_000
+    (pattern,) = OpenAIApiKeyDetector().denylist
+
+    assert [match.span() for match in pattern.finditer(content)] == [(1, len(content))]
+    assert _guardrail().scan_message_for_secrets(content) == []
+
+
 _SCALE: Final = 4
-_MEASUREMENTS: Final = 3
-
-
-def _cpu_seconds_to_scan(content: str) -> float:
-    """Least CPU time over repeated scans, each on a fresh guardrail so no scan is answered from the clean-scan cache.
-
-    The cost is inside the `re` engine, which no Python call count sees, so the measurement is this process's own CPU
-    time: a busy runner that parks the worker adds wall time but none of this.
-    """
-    return min(_cpu_seconds_of_one_scan(_guardrail(), content) for _ in range(_MEASUREMENTS))
-
-
-def _cpu_seconds_of_one_scan(guardrail: _ENTERPRISE_SecretDetection, content: str) -> float:
-    started: Final = time.process_time()
-    assert guardrail.scan_message_for_secrets(content) == []
-    return time.process_time() - started
-
-
-def test_scan_message_stays_linear_on_repeated_sk_separators() -> None:
-    size: Final = 25_000
-
-    small: Final = _cpu_seconds_to_scan("-sk-" * (size // _SCALE))
-    large: Final = _cpu_seconds_to_scan("-sk-" * size)
-
-    assert large <= 2 * _SCALE * small, (small, large)
 
 
 def _value_run(n: int) -> str:
@@ -1967,6 +1953,9 @@ def _value_repeat(n: int) -> str:
 
 def _assignment_flood(n: int) -> str:
     return f"api_key: '{OPENAI_KEY}'\n" + "\n".join(f"password{i}=aB3dE6gH9jK2mN5p{i}" for i in range(n))
+
+
+_MEASUREMENTS: Final = 3
 
 
 def _profiled_calls(guardrail: _ENTERPRISE_SecretDetection, content: str) -> int:
