@@ -10,6 +10,7 @@ from pydantic import TypeAdapter, ValidationError
 from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
     MODEL_INSIGHTS_DEFAULT_TASK,
     MODEL_INSIGHTS_TASK_TAG_PREFIX,
 )
@@ -98,8 +99,10 @@ def _entity_contributions(row: Mapping[str, object], metadata: Mapping[str, obje
     spend: Final = _number(row.get("spend"))
     entities: Final = _fields(metadata.get("accounting_entities"))
     customer: Final = _customer_ids(metadata)
+    api_key: Final = entities.get("api_key")
+    names_no_key_row: Final = isinstance(api_key, str) and api_key.startswith(f"{JWT_SESSION_KEY_PREFIX}-")
     identities: Final = (
-        ("LiteLLM_VerificationToken", "token", entities.get("api_key")),
+        ("LiteLLM_VerificationToken", "token", None if names_no_key_row else api_key),
         ("LiteLLM_UserTable", "user_id", entities.get("user")),
         ("LiteLLM_UserTable", "user_id", entities.get("proxy_budget_name")),
         ("LiteLLM_TeamTable", "team_id", entities.get("team_id")),

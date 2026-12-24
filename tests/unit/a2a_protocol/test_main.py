@@ -35,7 +35,6 @@ from litellm.a2a_protocol.utils import A2ARequestUtils
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.constants import DEFAULT_A2A_AGENT_TIMEOUT
 from litellm.llms.custom_httpx.http_handler import (
-    AsyncHTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
@@ -351,10 +350,6 @@ class _RequestRecorder:
         return httpx.Response(200, json=self.rpc_reply)
 
 
-def _a2a_client_cache_key(timeout: float, provider: str = httpxSpecialProvider.A2AProvider) -> str:
-    return "async_httpx_client" + f"timeout_{timeout}" + provider
-
-
 async def _seed_shared_a2a_client(
     card=_AGENT_CARD,
     rpc_reply=_RPC_REPLY,
@@ -371,19 +366,13 @@ async def _seed_shared_a2a_client(
     active_recorder: Final = recorder or _RequestRecorder(
         card=card, rpc_reply=rpc_reply, rpc_stream_events=rpc_stream_events
     )
-    handler = AsyncHTTPHandler(timeout=DEFAULT_A2A_AGENT_TIMEOUT)
-    owned_client = handler.client
-    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(active_recorder))
-    await owned_client.aclose()
-
-    litellm.in_memory_llm_clients_cache.set_cache(
-        key=_a2a_client_cache_key(DEFAULT_A2A_AGENT_TIMEOUT, provider), value=handler
-    )
-    seeded = get_async_httpx_client(
+    handler = get_async_httpx_client(
         llm_provider=provider,
         params={"timeout": DEFAULT_A2A_AGENT_TIMEOUT},
     )
-    assert seeded is handler, "cache key drifted from get_async_httpx_client; these tests would test nothing"
+    owned_client = handler.client
+    handler.client = httpx.AsyncClient(transport=httpx.MockTransport(active_recorder))
+    await owned_client.aclose()
 
     active_recorder.client = handler.client
     return active_recorder

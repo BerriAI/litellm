@@ -1574,6 +1574,71 @@ async def test_claude_converse_count_decides_the_response_format_tool_by_the_dep
 
 
 @pytest.mark.asyncio
+async def test_claude_converse_count_preserves_search_results_without_tools() -> None:
+    messages: Final[list[dict[str, JsonValue]]] = [
+        {"role": "user", "content": "What is XX?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "tooluse_1",
+                    "type": "function",
+                    "function": {"name": "RAGRequest", "arguments": '{"query": "What is XX?"}'},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "tooluse_1",
+            "content": "XX makes calls to Bedrock via LiteLLM.",
+            "search_results": [
+                {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [{"text": "XX makes calls to Bedrock via LiteLLM."}],
+                    "citations": {"enabled": True},
+                }
+            ],
+        },
+    ]
+
+    inference_body, counted_body = await _converse_inference_and_count_bodies(
+        messages,
+        [],
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        counted_model="anthropic.claude-sonnet-4-5-20250929-v1:0",
+    )
+
+    assert "toolConfig" not in inference_body
+    assert inference_body["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [{"text": "XX makes calls to Bedrock via LiteLLM."}],
+                    "citations": {"enabled": True},
+                }
+            }
+        ],
+    }
+    assert counted_body["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "type": "search_result",
+                "source": "https://www.xx.com/about",
+                "title": "About XX",
+                "content": [{"type": "text", "text": "XX makes calls to Bedrock via LiteLLM."}],
+                "citations": {"enabled": True},
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("modify_params", (False, True), ids=("modify_params_off", "modify_params"))
 @pytest.mark.parametrize(
     "continue_content", ("Go on.", [{"type": "text", "text": "Go on."}]), ids=("string_content", "list_content")
@@ -2078,3 +2143,69 @@ async def test_explicit_mantle_failure_does_not_probe_runtime() -> None:
     assert result.status_code == 404
     assert result.tokenizer_type == "bedrock_mantle_api"
     assert bedrock.posted_hosts() == (MANTLE_HOST,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_to_use", ("anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5-5"))
+@pytest.mark.parametrize(
+    ("deployment_params", "expected_host"),
+    (
+        ({"model": "bedrock_mantle/anthropic.claude-opus-5-5"}, MANTLE_HOST),
+        (
+            {"model": "bedrock_mantle/anthropic.claude-opus-5-5", "api_base": f"https://{PRIVATE_MANTLE_HOST}/v1"},
+            PRIVATE_MANTLE_HOST,
+        ),
+        ({"model": "anthropic.claude-opus-5-5", "custom_llm_provider": "bedrock_mantle"}, MANTLE_HOST),
+    ),
+    ids=("bedrock-mantle-model", "private-api-base", "custom-llm-provider"),
+)
+async def test_bedrock_mantle_deployment_counts_claude_once_on_its_mantle_endpoint(
+    model_to_use: str, deployment_params: Mapping[str, str], expected_host: str
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**DEPLOYMENT["litellm_params"], **deployment_params}},
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 271, "bedrock_mantle_api")
+    assert tuple((request.url.host, request.url.path) for request in bedrock.requests) == (
+        (expected_host, "/anthropic/v1/messages/count_tokens"),
+    )
+    assert _JSON_BODY.validate_json(bedrock.requests[0].content)["model"] == "anthropic.claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runtime_endpoint", "expected_host"),
+    ((None, RUNTIME_HOST), (f"https://{PRIVATE_RUNTIME_HOST}", PRIVATE_RUNTIME_HOST)),
+    ids=("default-runtime-host", "configured-runtime-endpoint"),
+)
+async def test_bedrock_mantle_deployments_runtime_count_model_never_counts_on_its_mantle_api_base(
+    runtime_endpoint: str | None, expected_host: str
+) -> None:
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 193}), mantle=(200, {"input_tokens": 271}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use="bedrock/anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **DEPLOYMENT["litellm_params"],
+                "model": "bedrock_mantle/anthropic.claude-haiku-4-5",
+                "api_base": f"https://{PRIVATE_MANTLE_HOST}/v1",
+                **({} if runtime_endpoint is None else {"aws_bedrock_runtime_endpoint": runtime_endpoint}),
+            }
+        },
+        request_model="served-model",
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 193, "bedrock_api")
+    assert bedrock.posted_hosts() == (expected_host,)

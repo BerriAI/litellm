@@ -278,3 +278,51 @@ async def test_key_list_sorts_across_pages_with_nulls_last(
             assert list(chain.from_iterable(page.json()["keys"] for page in pages)) == expected
     finally:
         await table.delete_many(where={"token": {"in": tokens}})
+
+
+@pytest.mark.parametrize(("direction", "owned"), (("asc", ("amy", "zoe")), ("desc", ("zoe", "amy"))))
+@pytest.mark.parametrize("deleted", (False, True), ids=("live", "deleted"))
+async def test_key_list_sorts_empty_and_null_owners_last(
+    direction: str,
+    owned: tuple[str, str],
+    deleted: bool,
+    gateway: Gateway,
+    db: ManagementDatabase,
+    resources: ScratchResources,
+) -> None:
+    table: Final = (
+        DeletedVerificationTokenRepository(db.prisma).table if deleted else VerificationTokenRepository(db.prisma).table
+    )
+    owners: Final = {
+        hash_token(f"{resources.prefix}-{index}"): owner
+        for index, owner in enumerate(("zoe", "", None, "amy", "", None, ""))
+    }
+    await table.create_many(
+        [{"token": token, "key_alias": resources.prefix, "user_id": owner} for token, owner in owners.items()]
+    )
+    try:
+        expected: Final = [
+            *sorted((token for token, owner in owners.items() if owner), key=lambda token: owned.index(owners[token])),
+            *sorted(token for token, owner in owners.items() if not owner),
+        ]
+        for size in (1, 2, 3, 100):
+            pages: Final = [
+                gateway.client.get(
+                    "/key/list",
+                    headers={"Authorization": f"Bearer {gateway.key}"},
+                    params={
+                        "key_alias": resources.prefix,
+                        "sort_by": "user_id",
+                        "sort_order": direction,
+                        "size": str(size),
+                        "page": str(page),
+                        **({"status": "deleted"} if deleted else {}),
+                    },
+                )
+                for page in range(1, len(owners) // size + 2)
+            ]
+            assert all(page.status_code == 200 for page in pages), [page.text for page in pages]
+            assert all(page.json()["total_count"] == len(owners) for page in pages)
+            assert list(chain.from_iterable(page.json()["keys"] for page in pages)) == expected
+    finally:
+        await table.delete_many(where={"token": {"in": list(owners)}})

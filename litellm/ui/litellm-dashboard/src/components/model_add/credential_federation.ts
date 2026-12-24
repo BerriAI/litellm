@@ -12,7 +12,7 @@ import {
 import { isBlank, type FederationField } from "./federation_field";
 import { isOpenAIProvider, OPENAI_FEDERATION_FIELDS, validateOpenAIFederationApiBase } from "./openai_federation";
 
-export type AuthMethod = "api_key" | "federation";
+export type AuthMethod = "api_key" | "federation" | "claude_subscription";
 
 export type FederatedProvider = "anthropic" | "openai";
 
@@ -20,7 +20,7 @@ export type FederatedSelection =
   | { readonly authMethod: "federation"; readonly provider: "openai" }
   | { readonly authMethod: "federation"; readonly provider: "anthropic"; readonly identitySource: IdentitySourceId };
 
-export type CredentialSelection = { readonly authMethod: "api_key" } | FederatedSelection;
+export type CredentialSelection = { readonly authMethod: "api_key" | "claude_subscription" } | FederatedSelection;
 
 export type ProviderFieldValidators = Readonly<Record<string, (value: unknown) => string | true>>;
 
@@ -58,7 +58,10 @@ export const selectionFor = (
   authMethod: AuthMethod,
   identitySource: IdentitySourceId,
 ): CredentialSelection => {
-  if (provider === null || authMethod === "api_key") {
+  if (authMethod === "claude_subscription" && provider === "anthropic") {
+    return { authMethod };
+  }
+  if (provider === null || authMethod !== "federation") {
     return { authMethod: "api_key" };
   }
   return provider === "anthropic"
@@ -69,8 +72,12 @@ export const selectionFor = (
 export const isFederatedCredential = (credentialValues: Record<string, unknown> | null | undefined): boolean =>
   FEDERATION_VALUE_KEYS.some((key) => !isBlank(credentialValues?.[key]));
 
-export const inferAuthMethod = (credentialValues: Record<string, unknown> | null | undefined): AuthMethod =>
-  isBlank(credentialValues?.[API_KEY]) && isFederatedCredential(credentialValues) ? "federation" : "api_key";
+export const inferAuthMethod = (credentialValues: Record<string, unknown> | null | undefined): AuthMethod => {
+  if (credentialValues?.anthropic_auth_type === "claude_subscription") {
+    return "claude_subscription";
+  }
+  return isBlank(credentialValues?.[API_KEY]) && isFederatedCredential(credentialValues) ? "federation" : "api_key";
+};
 
 export const providerFieldValidators = (selection: CredentialSelection): ProviderFieldValidators =>
   selection.authMethod === "federation" && selection.provider === "openai"
@@ -110,6 +117,9 @@ const toStoredType = (field: FederationField | undefined, value: unknown): unkno
 };
 
 const fixedValuesFor = (selection: CredentialSelection): Readonly<Record<string, string>> => {
+  if (selection.authMethod === "claude_subscription") {
+    return { anthropic_auth_type: selection.authMethod };
+  }
   const identitySource = identitySourceOf(selection);
   return identitySource === null ? {} : identitySourceById(identitySource).fixedValues;
 };
@@ -128,6 +138,9 @@ export const buildCreateCredentialValues = (
 
 const keysLeftBehind = (initial: CredentialSelection, selection: CredentialSelection): readonly string[] => {
   if (selection.authMethod !== initial.authMethod) {
+    if (initial.authMethod === "claude_subscription") {
+      return [API_KEY, "anthropic_auth_type"];
+    }
     return selection.authMethod === "federation" ? [API_KEY] : FEDERATION_VALUE_KEYS;
   }
   const identitySource = identitySourceOf(selection);

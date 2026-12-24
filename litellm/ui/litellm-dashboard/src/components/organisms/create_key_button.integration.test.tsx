@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
     userRole: "Admin",
     premiumUser: false,
   },
+  roleOnServer: null as string | null,
   can: {} as Record<string, boolean>,
   uiSettings: {} as Record<string, unknown>,
   tags: {} as Record<string, { name: string }>,
@@ -43,6 +44,18 @@ vi.mock("@/lib/toast", () => ({
   },
 }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => state.authorized }));
+vi.mock("@/app/(dashboard)/hooks/currentUser/useCurrentUser", async () => {
+  const { useCallback, useState } = await import("react");
+  return {
+    useRefreshCurrentUser: () => {
+      const [, rerender] = useState(0);
+      return useCallback(async () => {
+        if (state.roleOnServer) state.authorized = { ...state.authorized, userRole: state.roleOnServer };
+        rerender((count) => count + 1);
+      }, []);
+    },
+  };
+});
 vi.mock("@/app/(dashboard)/hooks/budgets/useBudgetOptions", () => ({
   useBudgetOptions: () => ({
     data: [{ budget_id: "svc-a-budget", max_budget: 0.5, created_at: "", updated_at: "" }],
@@ -129,6 +142,7 @@ const OPENAPI_SCHEMA = {
             title: "Model Max Budget",
           },
           max_budget: { type: "number", title: "Max Budget" },
+          send_invite_email: { anyOf: [{ type: "boolean" }, { type: "null" }], title: "Send Invite Email" },
         },
       },
     },
@@ -159,6 +173,7 @@ const ALL_CLOSED_PAYLOAD = {
   models: [],
   key_type: "llm_api",
   user_id: "test-user-id",
+  send_invite_email: undefined,
   duration: null,
   metadata: "{}",
 };
@@ -231,6 +246,12 @@ const openModal = async (props: Partial<React.ComponentProps<typeof CreateKey>> 
 const userSearchInput = (): Promise<HTMLElement> =>
   screen.findByPlaceholderText("Type email or user ID to search for users");
 
+const pickAlice = async () => {
+  vi.mocked(userFilterUICall).mockResolvedValue([{ user_id: "alice", user_email: "alice@example.com" }] as never);
+  await userEvent.type(await userSearchInput(), "alice");
+  await userEvent.click(await screen.findByRole("option", { name: "alice@example.com (alice)" }));
+};
+
 const BUDGET_AND_RATE_LIMIT_SECTIONS = ["Budget Settings", "Advanced Budget Settings", "Rate Limit Settings"];
 
 const openSection = async (name: RegExp) => {
@@ -262,6 +283,7 @@ describe("CreateKey", () => {
   beforeEach(() => {
     testQueryClient.clear();
     state.authorized = { accessToken: "test-token", userId: "test-user-id", userRole: "Admin", premiumUser: false };
+    state.roleOnServer = null;
     state.can = {};
     state.uiSettings = {};
     state.tags = {};
@@ -1071,6 +1093,54 @@ describe("CreateKey", () => {
       expect(await userSearchInput()).toBeInTheDocument();
     });
 
+    it("keeps send_invite_email out of the payload for another user while the switch is off", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
+      await pickAlice();
+      await submit();
+
+      const payload = await createdPayload();
+      expect(payload.user_id).toBe("alice");
+      expect(payload.send_invite_email).toBeUndefined();
+    });
+
+    it("sends send_invite_email for another user once the email switch is on", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(screen.getByRole("radio", { name: "Another User" }));
+      await pickAlice();
+      await userEvent.click(await screen.findByRole("switch", { name: /Email the key to its owner/ }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ user_id: "alice", send_invite_email: true });
+    });
+
+    it("sends send_invite_email for a key owned by you once the email switch is on", async () => {
+      await openModal();
+      await nameTheKey();
+      await userEvent.click(await screen.findByRole("switch", { name: /Email the key to its owner/ }));
+      await submit();
+
+      expect(await createdPayload()).toMatchObject({ user_id: "test-user-id", send_invite_email: true });
+    });
+
+    it("does not offer the email switch for a service account key", async () => {
+      await openModal();
+      await userEvent.click(screen.getByRole("radio", { name: "Service Account" }));
+
+      expect(screen.queryByRole("switch", { name: /Email the key to its owner/ })).not.toBeInTheDocument();
+    });
+
+    it("offers send_invite_email only as the owner switch, never as a free-text advanced field", async () => {
+      await openModal();
+      await openSection(/Optional Settings/i);
+      await openSection(SECTIONS.advanced);
+
+      expect(await screen.findByRole("spinbutton", { name: "Soft Budget" })).toBeInTheDocument();
+      expect(screen.queryByRole("textbox", { name: "Send Invite Email" })).not.toBeInTheDocument();
+    });
+
     it("hides the Another User option from a non-admin", async () => {
       state.authorized = { ...state.authorized, userRole: "Internal User" };
       await openModal();
@@ -1345,6 +1415,17 @@ describe("CreateKey", () => {
 
       await screen.findByLabelText(/Key Name/);
       await userEvent.type(await screen.findByLabelText(/Key Name/), "prefilled-type");
+      await submit();
+
+      expect((await createdPayload()).key_type).toBe("management");
+    });
+
+    it("keeps a management key type prefill for a non proxy admin so the key is not made as AI APIs", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      renderCreateKey({ autoOpenCreate: true, prefillData: { key_type: "management" } });
+
+      expect(await screen.findByLabelText("Key Type")).toHaveTextContent("Management");
+      fireEvent.change(await screen.findByLabelText(/Key Name/), { target: { value: "linked-management" } });
       await submit();
 
       expect((await createdPayload()).key_type).toBe("management");
@@ -1761,6 +1842,28 @@ describe("CreateKey", () => {
       const payload = await createdPayload();
       expect(payload.key_type).toBe("management");
       expect(payload.models).toStrictEqual([]);
+    });
+
+    it("offers Management to a user promoted to proxy admin while the page was open", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      state.roleOnServer = "Admin";
+      await openModal();
+      await nameTheKey();
+
+      await userEvent.click(await screen.findByLabelText("Key Type"));
+      await userEvent.click(await screen.findByRole("option", { name: /^Management/ }));
+      await submit();
+
+      expect((await createdPayload()).key_type).toBe("management");
+    });
+
+    it("disables the Management key type for a non proxy admin", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      await openModal();
+      await userEvent.click(await screen.findByLabelText("Key Type"));
+
+      expect(await screen.findByRole("option", { name: /^Management/ })).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByRole("option", { name: /^AI APIs/ })).not.toHaveAttribute("aria-disabled", "true");
     });
   });
 

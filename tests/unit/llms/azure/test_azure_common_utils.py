@@ -452,8 +452,6 @@ def test_initialize_honors_explicit_max_retries(setup_mocks, configured, expecte
             "arealtime",
             "anthropic_messages",
             "aanthropic_messages",
-            "add_message",
-            "arun_thread_stream",
             "aresponses",
             "aget_responses",
             "adelete_responses",
@@ -464,6 +462,7 @@ def test_initialize_honors_explicit_max_retries(setup_mocks, configured, expecte
             "acreate_fine_tuning_job",
             "acancel_fine_tuning_job",
             "alist_fine_tuning_jobs",
+            "alist_batches",
             "aretrieve_fine_tuning_job",
             "afile_list",
             "aimage_edit",
@@ -529,23 +528,6 @@ async def test_ensure_initialize_azure_sdk_client_always_used(call_type):
         },
         "aretrieve_batch": {"batch_id": "123"},
         "acancel_batch": {"batch_id": "123"},
-        "aget_assistants": {"custom_llm_provider": "azure"},
-        "acreate_assistants": {"custom_llm_provider": "azure"},
-        "adelete_assistant": {"custom_llm_provider": "azure", "assistant_id": "123"},
-        "acreate_thread": {"custom_llm_provider": "azure"},
-        "aget_thread": {"custom_llm_provider": "azure", "thread_id": "123"},
-        "a_add_message": {
-            "custom_llm_provider": "azure",
-            "thread_id": "123",
-            "role": "user",
-            "content": "Hello, how are you?",
-        },
-        "aget_messages": {"custom_llm_provider": "azure", "thread_id": "123"},
-        "arun_thread": {
-            "custom_llm_provider": "azure",
-            "assistant_id": "123",
-            "thread_id": "123",
-        },
         "acreate_file": {
             "custom_llm_provider": "azure",
             "file": MagicMock(),
@@ -590,19 +572,6 @@ async def test_ensure_initialize_azure_sdk_client_always_used(call_type):
     ):
         patch_target = (
             "litellm.batches.main.azure_batches_instance.initialize_azure_sdk_client"
-        )
-    elif (
-        call_type == CallTypes.aget_assistants
-        or call_type == CallTypes.acreate_assistants
-        or call_type == CallTypes.adelete_assistant
-        or call_type == CallTypes.acreate_thread
-        or call_type == CallTypes.aget_thread
-        or call_type == CallTypes.a_add_message
-        or call_type == CallTypes.aget_messages
-        or call_type == CallTypes.arun_thread
-    ):
-        patch_target = (
-            "litellm.assistants.main.azure_assistants_api.initialize_azure_sdk_client"
         )
     elif call_type == CallTypes.acreate_file or call_type == CallTypes.afile_content:
         patch_target = (
@@ -3532,46 +3501,6 @@ def test_azure_image_generation_with_an_unreadable_max_retries_still_draws_the_i
     assert route.call_count == 1
 
 
-@pytest.mark.parametrize("max_retries", ["", "  ", "3", -1], ids=["empty", "blank", "string", "negative"])
-def test_azure_assistants_list_with_any_max_retries_returns_the_assistants(
-    max_retries: str | int, no_azure_api_key, respx_mock
-):
-    api_base: Final = "https://assistants-retries.openai.azure.com"
-    route: Final = respx_mock.get(url__startswith=f"{api_base}/openai/assistants").respond(
-        200,
-        json={
-            "object": "list",
-            "data": [
-                {
-                    "id": "asst_retries",
-                    "object": "assistant",
-                    "created_at": 1,
-                    "model": "gpt-4o",
-                    "tools": [],
-                    "name": None,
-                    "description": None,
-                    "instructions": None,
-                    "metadata": {},
-                }
-            ],
-            "first_id": "asst_retries",
-            "last_id": "asst_retries",
-            "has_more": False,
-        },
-    )
-
-    assistants: Final = litellm.get_assistants(
-        custom_llm_provider="azure",
-        api_base=api_base,
-        api_key="assistants-key",
-        api_version=_SHARED_KEY_FILES_API_VERSION,
-        max_retries=max_retries,
-    )
-
-    assert [assistant.id for assistant in assistants.data] == ["asst_retries"]
-    assert route.call_count == 1
-
-
 @pytest.mark.parametrize("max_retries", ["abc", "2.5", "3.0"], ids=["word", "fraction", "decimal"])
 async def test_azure_streamed_chat_with_an_unreadable_max_retries_is_rejected_before_sending(
     max_retries: str, no_azure_api_key, respx_mock, monkeypatch
@@ -3669,4 +3598,3 @@ def test_base_validate_azure_environment_explicit_api_key_wins_over_deployment_e
     )
 
     assert headers == {"api-key": "explicit-deployment-key"}
-
