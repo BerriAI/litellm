@@ -2763,6 +2763,46 @@ async def test_router_loggers_never_receive_the_request_price_mark_while_the_cal
         assert "_request_set_prices" not in model_info
 
 
+def test_an_output_price_in_the_request_keeps_the_deployment_cache_read_price_on_a_long_prompt() -> None:
+    deployment_id: Final = "own-cache-read-with-request-price"
+    original_entries: Final = _snapshot_model_cost_entries(["gpt-5.4", "openai/gpt-5.4", deployment_id])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "own-cache-read",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4",
+                    "api_key": "unused",
+                    "cache_read_input_token_cost": 3e-8,
+                },
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+
+    def billed(**request_prices: float) -> float:
+        response: Final = router.completion(
+            model="own-cache-read",
+            messages=[{"role": "user", "content": "hello"}],
+            mock_response=ModelResponse(
+                model="gpt-5.4",
+                usage=Usage(
+                    prompt_tokens=295_000,
+                    completion_tokens=0,
+                    total_tokens=295_000,
+                    prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=290_000, text_tokens=5_000),
+                ),
+            ),
+            **request_prices,
+        )
+        return response._hidden_params["response_cost"]
+
+    try:
+        assert billed(output_cost_per_token=2e-5) == pytest.approx(billed())
+    finally:
+        _restore_model_cost_entries(original_entries)
+
+
 def test_router_request_rates_matching_a_tiered_deployment_bill_its_tiers_over_provider_cost() -> None:
     router: Final = litellm.Router(
         model_list=[

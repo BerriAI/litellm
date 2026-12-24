@@ -69,7 +69,11 @@ from litellm.cost.shared.model_resolution import (
     cost_map_entry_prices_anything,
     cost_map_key_declared_prices,
 )
-from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
+from litellm.cost.shared.rate_keys import (
+    FLAT_CACHE_RATE_KEYS,
+    SERVICE_TIER_COST_KEY_SUFFIXES,
+    is_threshold_variant_of_set_cache_rate,
+)
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.access_windows import access_windows_config_error
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
@@ -199,14 +203,12 @@ _CACHE_PRICING_FIELDS: Final = (
     "cache_read_input_token_cost",
     "cache_read_input_token_cost_above_200k_tokens",
 )
-_FLAT_CACHE_RATE_FIELDS: Final = ("cache_read_input_token_cost", "cache_creation_input_token_cost")
 _TIER_CACHE_RATE_FIELDS: Final = (
-    *_FLAT_CACHE_RATE_FIELDS,
+    *FLAT_CACHE_RATE_KEYS,
     "explicit_cache_read_input_token_cost",
     "cache_creation_input_token_cost_above_1hr",
     "cache_creation_input_token_cost_above_12hr",
 )
-_TOKEN_THRESHOLD: Final = re.compile(r"_above_\d+k?_tokens")
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
 _DISCOUNT_MULTIPLIER_MARKER: Final = "_discount_multiplier"
@@ -335,14 +337,6 @@ def _backend_cost_entry(
     return _MODEL_INFO_ADAPTER.validate_python(entry) if isinstance(entry, dict) else None
 
 
-def _is_threshold_variant_of_set_cache_rate(field: str, model_info: Mapping[str, object]) -> bool:
-    return (
-        field.startswith(_FLAT_CACHE_RATE_FIELDS)
-        and ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field) is not None
-        and model_info.get(_TOKEN_THRESHOLD.sub("", field, count=1)) is not None
-    )
-
-
 def _inherited_cache_pricing(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -355,7 +349,7 @@ def _inherited_cache_pricing(
     missing_fields: Final = tuple(
         field
         for field in inherited_fields
-        if model_info.get(field) is None and not _is_threshold_variant_of_set_cache_rate(field, model_info)
+        if model_info.get(field) is None and not is_threshold_variant_of_set_cache_rate(field, model_info)
     )
     if not missing_fields:
         return {}
@@ -429,7 +423,7 @@ def _inherited_off_peak_base_rates(
         if model_info.get(field) is None
         and value is not None
         and field not in superseded
-        and not _is_threshold_variant_of_set_cache_rate(field, model_info)
+        and not is_threshold_variant_of_set_cache_rate(field, model_info)
     }
 
 
@@ -533,7 +527,7 @@ def _inherited_unset_prices(
             for field, value in backend_entry.items()
             if (
                 _is_token_rate(field)
-                and not _is_threshold_variant_of_set_cache_rate(field, model_info)
+                and not is_threshold_variant_of_set_cache_rate(field, model_info)
                 and not field.startswith(modality_rates_of_set_directions)
                 and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
             )
@@ -736,7 +730,7 @@ def _bedrock_profile_pricing(backend_model: str, priced: Mapping[str, object]) -
     return {
         field: value
         for field, value in profile_pricing.items()
-        if not _is_threshold_variant_of_set_cache_rate(field, priced)
+        if not is_threshold_variant_of_set_cache_rate(field, priced)
     }
 
 
