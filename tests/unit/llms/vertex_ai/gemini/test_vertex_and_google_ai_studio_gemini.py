@@ -755,8 +755,15 @@ _PRODUCT_CODE: Final = {"type": "integer", "description": "A product code."}
 @pytest.mark.timeout(30)
 @pytest.mark.parametrize(
     "unsent",
-    [{"enum": list(range(20_000))}, {"x-codes": list(range(20_000))}, {"not": {"enum": list(range(20_000))}}],
-    ids=["integer-enum", "extension", "not"],
+    [
+        {"enum": list(range(20_000))},
+        {"x-codes": list(range(20_000))},
+        {"not": {"enum": list(range(20_000))}},
+        {"prefixItems": [{"type": "integer"} for _ in range(20_000)]},
+        {"patternProperties": {f"^code{index}$": {"type": "integer"} for index in range(20_000)}},
+        {"dependentRequired": {f"code{index}": ["code0"] for index in range(20_000)}},
+    ],
+    ids=["integer-enum", "extension", "not", "prefix-items", "pattern-properties", "dependent-required"],
 )
 @pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
 @pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
@@ -796,6 +803,43 @@ def test_a_tool_whose_shared_def_copies_past_the_limit_only_in_parts_gemini_drop
 
     assert mapped == mapped_codes(small_enum_code)
     assert "enum" in mapped["code149"]
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_an_untyped_enum_beside_prefix_items_maps_the_same_when_an_extension_takes_its_copy_past_the_limit(
+    config: VertexGeminiConfig,
+) -> None:
+    untyped_enum_code: Final = {"enum": ["red", "blue"], "prefixItems": [{"type": "integer"}]}
+
+    def mapped_codes(code: dict[str, object]) -> Mapping[str, object]:
+        return config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, {"$ref": "#/$defs/Code"}, code)]},
+            optional_params={},
+            model="gemini-3.8-flash",
+            drop_params=False,
+        )["tools"][0]["function_declarations"][0]["parameters"]["properties"]
+
+    assert mapped_codes({**untyped_enum_code, "x-codes": list(range(20_000))}) == mapped_codes(untyped_enum_code)
+
+
+@pytest.mark.parametrize("defs", [{}, {"Code": _PRODUCT_CODE}], ids=["no-defs", "with-defs"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_schema_with_a_non_string_key_maps_like_the_schema_without_it(
+    config: VertexGeminiConfig, defs: dict[str, object]
+) -> None:
+    properties: Final = {"code": {"$ref": "#/$defs/Code"}} if defs else {"code": _PRODUCT_CODE}
+    parameters: Final[dict[object, object]] = {"type": "object", "properties": properties, "$defs": defs}
+
+    def mapped_tools(schema: dict[object, object]) -> object:
+        return config.map_openai_params(
+            non_default_params={"tools": [{"type": "function", "function": {"name": "codes", "parameters": schema}}]},
+            optional_params={},
+            model="gemini-3.8-flash",
+            drop_params=False,
+        )["tools"]
+
+    assert mapped_tools({**parameters, 7: "seven"}) == mapped_tools(parameters)
 
 
 @pytest.mark.timeout(30)

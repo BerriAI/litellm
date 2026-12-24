@@ -934,6 +934,13 @@ def has_ref(schema: JsonValue) -> bool:
     return any(isinstance(node, dict) and "$ref" in node for node in _json_nodes(schema))
 
 
+def _may_hold_a_ref(schema: object) -> bool:
+    try:
+        return '"$ref"' in json.dumps(schema, default=str, skipkeys=True)
+    except (ValueError, RecursionError):
+        return True
+
+
 def enums_fit(request_parts: JsonValue) -> bool:
     return all(total <= GEMINI_MAX_ENUM_BYTES for total in accumulate(map(_enum_bytes, _json_nodes(request_parts))))
 
@@ -1021,6 +1028,8 @@ def _gemini_receives_every_part(body: Mapping[str, JsonValue], defs: Mapping[str
 
 
 def _defs_bytes_inlined_at_least(parameters: Mapping[str, JsonValue], bytes_left: int) -> int:
+    if not _may_hold_a_ref(parameters):
+        return 0
     body: Final = {key: value for key, value in parameters.items() if key not in ("$defs", "definitions")}
     return _schema_parts_to_inline_within(body, _root_defs(parameters), bytes_left)[2]
 
@@ -1275,28 +1284,15 @@ def _drop_annotations_gemini_schemas_lack(schema: JsonValue, depth: int = 0) -> 
 def drop_annotations_gemini_tools_lack(tools: Iterable[JsonValue]) -> None:
     for tool in tools:
         match tool:
-            case {"function": {"parameters": dict() as parameters}}:
+            case {"function": {"parameters": dict() as parameters}} if _may_hold_a_ref(parameters):
                 _drop_annotations_gemini_schemas_lack(parameters)
             case _:
                 pass
 
 
 _GEMINI_SCHEMA_FIELDS: Final = frozenset(get_type_hints(Schema))
-_SUBSCHEMA_KEYWORDS_GEMINI_SCHEMAS_LACK: Final = frozenset(
-    {
-        "not",
-        "if",
-        "then",
-        "else",
-        "contains",
-        "propertyNames",
-        "dependentSchemas",
-        "unevaluatedItems",
-        "unevaluatedProperties",
-        "contentSchema",
-        "discriminator",
-    }
-)
+_KEYWORDS_THE_BUILD_READS: Final = _GEMINI_SCHEMA_FIELDS | {"$ref", "$defs", "definitions", "oneOf", "allOf", "const"}
+_KEYWORDS_AN_ENUM_NODE_READS: Final = _KEYWORDS_OF_A_NON_STRING_NODE - _KEYWORDS_THE_BUILD_READS
 
 
 _TYPES_KEEPING_ENUMS: Final = frozenset({"string"})
@@ -1308,10 +1304,16 @@ def _build_drops_enum(node: Mapping[str, JsonValue], types_keeping_enums: Abstra
     return isinstance(node_type, str) and node_type.lower() not in types_keeping_enums and "anyOf" not in node
 
 
-def _gemini_receives(keyword: str, node: Mapping[str, JsonValue], types_keeping_enums: AbstractSet[str]) -> bool:
-    if keyword in _SUBSCHEMA_KEYWORDS_GEMINI_SCHEMAS_LACK or keyword.startswith("x-"):
-        return False
-    return keyword != "enum" or not _build_drops_enum(node, types_keeping_enums)
+def _gemini_receives(keyword: object, node: Mapping[str, JsonValue], types_keeping_enums: AbstractSet[str]) -> bool:
+    match keyword:
+        case "enum":
+            return not _build_drops_enum(node, types_keeping_enums)
+        case str() if keyword in _KEYWORDS_AN_ENUM_NODE_READS:
+            return "enum" in node
+        case str():
+            return keyword in _KEYWORDS_THE_BUILD_READS
+        case _:
+            return False
 
 
 def _subschemas_gemini_receives(
@@ -1527,12 +1529,16 @@ def build_vertex_schema_within(
     schema_name: str,
 ) -> tuple[dict[str, object], AnyOfMergeBudget]:
     schema: Final = cast("dict[str, JsonValue]", parameters)  # cast-ok: tool and response schemas are JSON request data
-    _drop_annotations_gemini_schemas_lack(schema)
+    inlines_refs: Final = _may_hold_a_ref(schema)
+    if inlines_refs:
+        _drop_annotations_gemini_schemas_lack(schema)
     defs: Final = _root_defs(schema)
     schema.pop("$defs", None)
     schema.pop("definitions", None)
     body, defs_to_inline = (
-        (schema, defs_with_alias_chains_shortened(schema, defs))
+        (schema, defs)
+        if not inlines_refs
+        else (schema, defs_with_alias_chains_shortened(schema, defs))
         if _gemini_receives_every_part(schema, defs)
         else _schema_parts_to_inline_within(
             schema, defs, merge_budget.inlined_defs_bytes_left, sends_integer_enums=send_integer_enums
@@ -1543,11 +1549,15 @@ def build_vertex_schema_within(
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     try:
-        inlined_bytes: Final = unpack_defs(
-            body,
-            defs_to_inline,
-            max_inlined_bytes=merge_budget.inlined_defs_bytes_left,
-            estimate_bytes=estimate_sent_json_bytes,
+        inlined_bytes: Final = (
+            unpack_defs(
+                body,
+                defs_to_inline,
+                max_inlined_bytes=merge_budget.inlined_defs_bytes_left,
+                estimate_bytes=estimate_sent_json_bytes,
+            )
+            if inlines_refs
+            else 0
         )
     except DefsInliningBudgetExceededError as error:
         raise _defs_past_shared_limit_error(
