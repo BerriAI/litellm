@@ -2,21 +2,16 @@ from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
-from pydantic import TypeAdapter
-
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.models.credentials import ModelGroupPerUserCredential
 from litellm.proxy.credential_endpoints.user_provider_credentials import per_user_connection_provider
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
 
-_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
-
 
 def _credential_name(deployment: Mapping[str, object]) -> str | None:
-    litellm_params: Final = deployment.get("litellm_params")
-    if not isinstance(litellm_params, Mapping):
-        return None
-    name: Final = _LITELLM_PARAMS.validate_python(litellm_params).get("litellm_credential_name")
+    litellm_params: Final = as_str_mapping(deployment.get("litellm_params"))
+    name: Final = litellm_params.get("litellm_credential_name") if litellm_params is not None else None
     return name if isinstance(name, str) and name else None
 
 

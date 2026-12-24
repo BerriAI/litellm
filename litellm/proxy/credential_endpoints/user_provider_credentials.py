@@ -32,6 +32,7 @@ from litellm.constants import (
     USER_PROVIDER_CREDENTIAL_CACHE_PREFIX,
     USER_PROVIDER_CREDENTIAL_NOT_CONNECTED,
 )
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.models.credentials import ClaudeCodeIdentity, PerUserConnectionProvider
 from litellm.proxy.common_utils.credential_hydration import stored_credential_provider
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -53,11 +54,8 @@ _CREDENTIAL_FIELDS: Final = TypeAdapter(dict[str, object])
 
 
 def is_github_copilot_per_user_credential(credential: CredentialItem | None) -> bool:
-    return (
-        credential is not None
-        and _CREDENTIAL_FIELDS.validate_python(credential.credential_values).get(GITHUB_COPILOT_AUTH_TYPE_KEY)
-        == GITHUB_COPILOT_PER_USER_AUTH_TYPE
-    )
+    values: Final = as_str_mapping(credential.credential_values) if credential is not None else None
+    return values is not None and values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
 
 
 def is_claude_code_connection(credential: CredentialItem | None) -> bool:

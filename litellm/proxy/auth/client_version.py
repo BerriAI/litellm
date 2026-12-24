@@ -1,19 +1,17 @@
 import re
-from collections.abc import Mapping
 from typing import Final
 
 from fastapi import status
 from packaging.version import InvalidVersion, Version
-from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import ProxyErrorTypes, ProxyException
 
 MIN_CLIENT_VERSIONS_SETTING: Final = "min_client_versions"
 
 _TOKEN: Final = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 _FIRST_PRODUCT: Final = re.compile(rf"\s*({_TOKEN})(?:/({_TOKEN}))?")
-_MINIMUMS: Final = TypeAdapter(Mapping[str, str])
 
 
 def _version(text: str | None) -> Version | None:
@@ -25,18 +23,29 @@ def _version(text: str | None) -> Version | None:
         return None
 
 
+def _configured_version(configured_minimum: object) -> Version | None:
+    match configured_minimum:
+        case bool():
+            return None
+        case str():
+            return _version(configured_minimum)
+        case int() | float():
+            return _version(str(configured_minimum))
+        case _:
+            return None
+
+
 def _minimum_for(client: str, configured: object) -> Version | None:
-    try:
-        minimums: Final = _MINIMUMS.validate_python(configured)
-    except ValidationError:
+    minimums: Final = as_str_mapping(configured)
+    if minimums is None:
         verbose_proxy_logger.warning(
             "general_settings.%s must map client names to versions, so it is not enforced", MIN_CLIENT_VERSIONS_SETTING
         )
         return None
     configured_minimum: Final = next(
-        (minimum for name, minimum in minimums.items() if name.casefold() == client.casefold()), None
+        (minimum for name, minimum in minimums.items() if str(name).casefold() == client.casefold()), None
     )
-    minimum: Final = _version(configured_minimum)
+    minimum: Final = _configured_version(configured_minimum)
     if configured_minimum is not None and minimum is None:
         verbose_proxy_logger.warning(
             "general_settings.%s sets %r for %s, which is not a version, so it is not enforced",

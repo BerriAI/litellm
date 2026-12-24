@@ -1224,20 +1224,39 @@ async def _authenticate_as_client(user_agent: str | None) -> UserAPIKeyAuth:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "user_agent",
-    ["litellm-vscode/1.9.9", "litellm-vscode/2.0.0-rc.1", "LiteLLM-VSCode/1.0.0 (darwin)", "litellm-vscode", "litellm-vscode/dev"],
+    ("user_agent", "general_settings"),
+    [
+        ("litellm-vscode/1.9.9", _VSCODE_MINIMUM),
+        ("litellm-vscode/2.0.0-rc.1", _VSCODE_MINIMUM),
+        ("LiteLLM-VSCode/1.0.0 (darwin)", _VSCODE_MINIMUM),
+        ("litellm-vscode", _VSCODE_MINIMUM),
+        ("litellm-vscode/dev", _VSCODE_MINIMUM),
+        ("litellm-vscode/1.9.9", {"min_client_versions": {"litellm-vscode": 2}}),
+        ("litellm-vscode/1.9.9", {"min_client_versions": {"litellm-vscode": "2.0.0", "lite-cli": 2.1}}),
+        ("litellm-vscode/1.9.9", {"min_client_versions": {7: "1.0", "litellm-vscode": "2.0.0"}}),
+    ],
+    ids=[
+        "older",
+        "prerelease_of_minimum",
+        "other_casing",
+        "no_version",
+        "unparsable_version",
+        "yaml_number_minimum",
+        "yaml_number_on_another_client",
+        "non_string_client_name",
+    ],
 )
 async def test_a_client_older_than_its_configured_minimum_is_refused_with_a_typed_error(
-    monkeypatch: pytest.MonkeyPatch, user_agent: str
+    monkeypatch: pytest.MonkeyPatch, user_agent: str, general_settings: Mapping[str, object]
 ) -> None:
     monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
-    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", _VSCODE_MINIMUM)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", general_settings)
 
     with pytest.raises(ProxyException) as exc_info:
         await _authenticate_as_client(user_agent)
 
     assert (exc_info.value.code, exc_info.value.type) == ("400", ProxyErrorTypes.client_version_too_old)
-    assert "requires litellm-vscode 2.0.0 or newer" in exc_info.value.message.casefold()
+    assert "requires litellm-vscode 2" in exc_info.value.message.casefold()
 
 
 @pytest.mark.asyncio
