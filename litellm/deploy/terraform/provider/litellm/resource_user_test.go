@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 )
@@ -258,6 +259,84 @@ func TestResourceUserUpdate_ClearsMaxParallelRequestsWithNull(t *testing.T) {
 	}
 	if got := d.Get("max_parallel_requests").(int); got != 0 {
 		t.Fatalf("expected max_parallel_requests to be cleared in state, got %d", got)
+	}
+}
+
+func TestResourceUserUpdate_ExplicitZeroMaxParallelRequestsSendsZero(t *testing.T) {
+	var updatePayload map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/update":
+			if err := json.NewDecoder(r.Body).Decode(&updatePayload); err != nil {
+				t.Fatalf("failed to decode update payload: %v", err)
+			}
+			w.Write([]byte(`{"user_id": "u-9"}`))
+		case "/user/info":
+			w.Write(userInfoBody("u-9", map[string]interface{}{
+				"user_role":             "internal_user",
+				"max_parallel_requests": 0,
+			}))
+		default:
+			t.Errorf("unexpected request to %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res := resourceLiteLLMUser()
+	attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
+	makeRaw := func(limit cty.Value) cty.Value {
+		vals := make(map[string]cty.Value, len(attrTypes))
+		for name, ty := range attrTypes {
+			vals[name] = cty.NullVal(ty)
+		}
+		vals["user_role"] = cty.StringVal("internal_user")
+		vals["max_parallel_requests"] = limit
+		return cty.ObjectVal(vals)
+	}
+	state := &terraform.InstanceState{
+		ID: "u-9",
+		Attributes: map[string]string{
+			"user_role":             "internal_user",
+			"max_parallel_requests": "5",
+		},
+	}
+
+	// Explicit 0 sends 0 rather than null.
+	diffZero := &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"max_parallel_requests": {Old: "5", New: "0"},
+		},
+		RawConfig: makeRaw(cty.NumberIntVal(0)),
+	}
+	dZero, err := schema.InternalMap(res.Schema).Data(state, diffZero)
+	if err != nil {
+		t.Fatalf("build ResourceData: %v", err)
+	}
+	if err := resourceLiteLLMUserUpdate(dZero, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if val, present := updatePayload["max_parallel_requests"]; !present || val != float64(0) {
+		t.Fatalf("expected max_parallel_requests=0 in update payload, got present=%v val=%#v", present, val)
+	}
+
+	// Null raw config sends null to clear.
+	updatePayload = nil
+	diffNull := &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"max_parallel_requests": {Old: "5", New: "0", NewRemoved: true},
+		},
+		RawConfig: makeRaw(cty.NullVal(cty.Number)),
+	}
+	dNull, err := schema.InternalMap(res.Schema).Data(state, diffNull)
+	if err != nil {
+		t.Fatalf("build ResourceData: %v", err)
+	}
+	if err := resourceLiteLLMUserUpdate(dNull, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if val, present := updatePayload["max_parallel_requests"]; !present || val != nil {
+		t.Fatalf("expected max_parallel_requests=null in update payload, got present=%v val=%#v", present, val)
 	}
 }
 

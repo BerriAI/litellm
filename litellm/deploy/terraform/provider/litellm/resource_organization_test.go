@@ -101,6 +101,120 @@ func TestValidateOrganizationMaxBudgetAlertEmails(t *testing.T) {
 	if !organizationMaxBudgetAlertEmailsEquivalent("max_budget_alert_emails", `{"50":["a@example.com","b@example.com"]}`, `{"50":"a@example.com, b@example.com"}`, nil) {
 		t.Fatal("expected comma-separated and list forms to be equivalent")
 	}
+	if !organizationMaxBudgetAlertEmailsEquivalent("max_budget_alert_emails", "", "{}", nil) {
+		t.Fatal("expected empty string and {} to be equivalent")
+	}
+	if !organizationMaxBudgetAlertEmailsEquivalent("max_budget_alert_emails", "{}", "", nil) {
+		t.Fatal("expected {} and empty string to be equivalent")
+	}
+}
+
+func TestOrganizationMaxBudgetAlertEmailsUpdateReplacesAndClearsViaV2(t *testing.T) {
+	storedMeta := map[string]interface{}{
+		"env":                     "prod",
+		"max_budget_alert_emails": map[string]interface{}{"50": []interface{}{"finance@example.com"}, "80": []interface{}{"ops@example.com"}},
+	}
+	var v2Payloads []map[string]interface{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/organization/update":
+			w.Write([]byte(`{"organization_id":"org-1"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/v2/organization/org-1":
+			var body map[string]interface{}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode v2 patch payload: %v", err)
+			}
+			v2Payloads = append(v2Payloads, body)
+			if meta, ok := body["metadata"].(map[string]interface{}); ok {
+				storedMeta = meta
+			}
+			w.Write([]byte(`{"organization_id":"org-1"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/organization/info":
+			resp, _ := json.Marshal([]map[string]interface{}{{
+				"organization_id":    "org-1",
+				"organization_alias": "acme",
+				"metadata":           storedMeta,
+			}})
+			w.Write(resp)
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	res := resourceLiteLLMOrganization()
+	state := &terraform.InstanceState{
+		ID: "org-1",
+		Attributes: map[string]string{
+			"organization_alias":      "acme",
+			"metadata.env":            "prod",
+			"metadata.%":              "1",
+			"max_budget_alert_emails": `{"50":["finance@example.com"],"80":["ops@example.com"]}`,
+		},
+	}
+
+	// Remove threshold 80, keeping threshold 50.
+	diffDropOne := &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"max_budget_alert_emails": {
+				Old: `{"50":["finance@example.com"],"80":["ops@example.com"]}`,
+				New: `{"50":["finance@example.com"]}`,
+			},
+		},
+	}
+	dDropOne, err := schema.InternalMap(res.Schema).Data(state, diffDropOne)
+	if err != nil {
+		t.Fatalf("build ResourceData: %v", err)
+	}
+	if err := resourceLiteLLMOrganizationUpdate(dDropOne, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if len(v2Payloads) != 1 {
+		t.Fatalf("expected 1 v2 patch call, got %d", len(v2Payloads))
+	}
+	meta1 := v2Payloads[0]["metadata"].(map[string]interface{})
+	if meta1["env"] != "prod" {
+		t.Fatalf("expected existing metadata env=prod preserved, got %#v", meta1)
+	}
+	alerts1 := meta1["max_budget_alert_emails"].(map[string]interface{})
+	if _, has80 := alerts1["80"]; has80 {
+		t.Fatalf("expected threshold 80 removed, got %#v", alerts1)
+	}
+	if _, has50 := alerts1["50"]; !has50 {
+		t.Fatalf("expected threshold 50 retained, got %#v", alerts1)
+	}
+
+	// Clear all thresholds.
+	state2 := dDropOne.State()
+	diffClear := &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"max_budget_alert_emails": {
+				Old:        `{"50":["finance@example.com"]}`,
+				New:        "",
+				NewRemoved: true,
+			},
+		},
+	}
+	dClear, err := schema.InternalMap(res.Schema).Data(state2, diffClear)
+	if err != nil {
+		t.Fatalf("build ResourceData: %v", err)
+	}
+	if err := resourceLiteLLMOrganizationUpdate(dClear, NewClient(srv.URL, "<API_KEY>", true)); err != nil {
+		t.Fatalf("clear update failed: %v", err)
+	}
+	if len(v2Payloads) != 2 {
+		t.Fatalf("expected 2 v2 patch calls, got %d", len(v2Payloads))
+	}
+	meta2 := v2Payloads[1]["metadata"].(map[string]interface{})
+	if meta2["env"] != "prod" {
+		t.Fatalf("expected existing metadata env=prod preserved on clear, got %#v", meta2)
+	}
+	if _, stillHasAlerts := meta2["max_budget_alert_emails"]; stillHasAlerts {
+		t.Fatalf("expected max_budget_alert_emails deleted from metadata, got %#v", meta2)
+	}
+	if got := dClear.Get("max_budget_alert_emails").(string); got != "" {
+		t.Fatalf("expected empty state after clearing alerts, got %q", got)
+	}
 }
 
 func TestAccLiteLLMOrganization_basic(t *testing.T) {

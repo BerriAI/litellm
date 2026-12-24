@@ -1,9 +1,11 @@
 package litellm
 
 import (
+	"context"
 	"fmt"
 	"log"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
@@ -14,6 +16,8 @@ func resourceLiteLLMOrganizationMember() *schema.Resource {
 		Read:   resourceLiteLLMOrganizationMemberRead,
 		Update: resourceLiteLLMOrganizationMemberUpdate,
 		Delete: resourceLiteLLMOrganizationMemberDelete,
+
+		CustomizeDiff: rejectClearingOrgMemberBudget,
 
 		Schema: map[string]*schema.Schema{
 			"organization_id": {
@@ -45,6 +49,21 @@ func resourceLiteLLMOrganizationMember() *schema.Resource {
 			},
 		},
 	}
+}
+
+func rejectClearingOrgMemberBudget(_ context.Context, d *schema.ResourceDiff, _ interface{}) error {
+	if d.Id() == "" || !d.HasChange("max_budget_in_organization") {
+		return nil
+	}
+	raw := d.GetRawConfig()
+	if raw == cty.NilVal || raw.IsNull() || !raw.IsKnown() {
+		return nil
+	}
+	budget := raw.GetAttr("max_budget_in_organization")
+	if budget.IsKnown() && budget.IsNull() {
+		return fmt.Errorf("removing max_budget_in_organization is not supported by /organization/member_update; set a new budget value or recreate the organization membership")
+	}
+	return nil
 }
 
 func orgMemberMaxBudgetConfigured(d *schema.ResourceData) (float64, bool) {
@@ -116,6 +135,8 @@ func resourceLiteLLMOrganizationMemberUpdate(d *schema.ResourceData, m interface
 	}
 	if budget, ok := orgMemberMaxBudgetConfigured(d); ok {
 		updateData["max_budget_in_organization"] = budget
+	} else if d.HasChange("max_budget_in_organization") {
+		return fmt.Errorf("removing max_budget_in_organization is not supported by /organization/member_update; set a new budget value or recreate the organization membership")
 	}
 
 	log.Printf("[DEBUG] Update organization member request payload: %+v", updateData)

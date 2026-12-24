@@ -175,6 +175,29 @@ func TestUpdateKeySendsLensOverrideAndMCPRanking(t *testing.T) {
 	}
 }
 
+func TestParseKeyResponseExcludesLensEnabledFromMetadata(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"info":{"token":"tok-lens","metadata":{"lens_enabled":true,"owner":"platform"}}}`))
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, resourceKey().Schema, map[string]interface{}{})
+	d.SetId("tok-lens")
+	if diags := resourceKeyRead(context.Background(), d, NewClient(srv.URL, "<API_KEY>", true)); diags.HasError() {
+		t.Fatalf("resourceKeyRead failed: %v", diags)
+	}
+	if got := d.Get("lens_enabled").(string); got != "true" {
+		t.Fatalf("expected lens_enabled=\"true\", got %q", got)
+	}
+	serverMeta := d.Get("server_metadata").(map[string]interface{})
+	if _, present := serverMeta["lens_enabled"]; present {
+		t.Fatalf("expected lens_enabled excluded from server_metadata, got %#v", serverMeta)
+	}
+	if serverMeta["owner"] != "platform" {
+		t.Fatalf("expected unrelated server_metadata preserved, got %#v", serverMeta)
+	}
+}
+
 func TestParseKeyResponseNewFields(t *testing.T) {
 	client := NewClient("http://localhost:4000", "test-key", true)
 	resp := map[string]interface{}{
@@ -1836,17 +1859,57 @@ func TestResourceKeyAllowedIPsLifecycle(t *testing.T) {
 		t.Fatalf("unrelated update sent allowed_ips = %v, want omitted", updateBodies[0]["allowed_ips"])
 	}
 
-	clearDiff, err := res.Diff(context.Background(), prior, terraform.NewResourceConfigRaw(map[string]interface{}{
-		"key_alias": "ip-key-renamed",
-	}), nil)
-	if err != nil {
-		t.Fatalf("clear diff failed: %v", err)
+	// Omitting allowed_ips in raw config preserves the stored allowlist and suppresses removal diff.
+	attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
+	makeRawConfig := func(allowedIPs cty.Value) cty.Value {
+		vals := make(map[string]cty.Value, len(attrTypes))
+		for name, ty := range attrTypes {
+			vals[name] = cty.NullVal(ty)
+		}
+		vals["key_alias"] = cty.StringVal("ip-key-renamed")
+		vals["allowed_ips"] = allowedIPs
+		return cty.ObjectVal(vals)
 	}
-	_, diags = res.Apply(context.Background(), prior, clearDiff, client)
-	if diags.HasError() {
+	omittedData, err := schema.InternalMap(res.Schema).Data(prior, &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"allowed_ips.#": {Old: "2", New: "0"},
+			"allowed_ips.0": {Old: "203.0.113.10", New: "", NewRemoved: true},
+			"allowed_ips.1": {Old: "10.0.0.0/8", New: "", NewRemoved: true},
+		},
+		RawConfig: makeRawConfig(cty.NullVal(cty.List(cty.String))),
+	})
+	if err != nil {
+		t.Fatalf("build omitted ResourceData: %v", err)
+	}
+	if !suppressUnconfiguredAllowedIPs("allowed_ips.#", "2", "0", omittedData) {
+		t.Fatal("suppressUnconfiguredAllowedIPs should suppress diff when allowed_ips is omitted in raw config")
+	}
+	if diags := resourceKeyUpdate(context.Background(), omittedData, client); diags.HasError() {
+		t.Fatalf("omitted allowed_ips update failed: %+v", diags)
+	}
+	if _, present := updateBodies[1]["allowed_ips"]; present {
+		t.Fatalf("omitted allowed_ips update sent allowed_ips = %v, want omitted", updateBodies[1]["allowed_ips"])
+	}
+
+	// Explicitly setting allowed_ips = [] clears the allowlist on /key/update.
+	clearData, err := schema.InternalMap(res.Schema).Data(prior, &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"allowed_ips.#": {Old: "2", New: "0"},
+			"allowed_ips.0": {Old: "203.0.113.10", New: "", NewRemoved: true},
+			"allowed_ips.1": {Old: "10.0.0.0/8", New: "", NewRemoved: true},
+		},
+		RawConfig: makeRawConfig(cty.ListValEmpty(cty.String)),
+	})
+	if err != nil {
+		t.Fatalf("build clear ResourceData: %v", err)
+	}
+	if suppressUnconfiguredAllowedIPs("allowed_ips.#", "2", "0", clearData) {
+		t.Fatal("suppressUnconfiguredAllowedIPs must not suppress diff when allowed_ips is explicitly []")
+	}
+	if diags := resourceKeyUpdate(context.Background(), clearData, client); diags.HasError() {
 		t.Fatalf("clear update failed: %+v", diags)
 	}
-	rawCleared, present := updateBodies[1]["allowed_ips"]
+	rawCleared, present := updateBodies[2]["allowed_ips"]
 	if !present {
 		t.Fatal("clearing allowed_ips omitted the field from /key/update, want []")
 	}

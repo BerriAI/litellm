@@ -192,7 +192,8 @@ func resourceKey() *schema.Resource {
 					Type:         schema.TypeString,
 					ValidateFunc: validateAllowedIPEntry,
 				},
-				Description: "Client IPv4 or IPv6 addresses and CIDR ranges allowed to use this key. Omit to keep the current list on update, and clear it to send an empty list (proxy admin only).",
+				DiffSuppressFunc: suppressUnconfiguredAllowedIPs,
+				Description:      "Client IPv4 or IPv6 addresses and CIDR ranges allowed to use this key. Omit to keep the current list on update, or set to [] to clear it (proxy admin only).",
 			},
 			"allowed_passthrough_routes": {
 				Type:     schema.TypeList,
@@ -436,7 +437,8 @@ func resourceKeyUpdate(ctx context.Context, d *schema.ResourceData, m interface{
 	key.ObjectPermission = mcpToolSearchPermission(d, true)
 	key.UpdateLensEnabled = d.HasChange("lens_enabled")
 	key.LensEnabled = lensEnabledValue(d.Get("lens_enabled").(string))
-	key.UpdateAllowedIPs = d.HasChange("allowed_ips")
+	allowedIPsConfigured, hasAllowedIPsRaw := attrConfigured(d, "allowed_ips")
+	key.UpdateAllowedIPs = d.HasChange("allowed_ips") && (!hasAllowedIPsRaw || allowedIPsConfigured)
 	if allowedRoutesNotConfigured(d) {
 		key.AllowedRoutes = nil
 	}
@@ -538,6 +540,14 @@ func suppressUnconfiguredAllowedRoutes(k, old, new string, d *schema.ResourceDat
 		return raw.IsNull()
 	}
 	return true
+}
+
+func suppressUnconfiguredAllowedIPs(k, old, new string, d *schema.ResourceData) bool {
+	if new != "" && new != "0" {
+		return false
+	}
+	configured, hasRaw := attrConfigured(d, "allowed_ips")
+	return hasRaw && !configured
 }
 
 var errKeyGone = errors.New("no longer exists")

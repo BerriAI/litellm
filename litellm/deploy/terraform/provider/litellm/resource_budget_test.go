@@ -332,6 +332,29 @@ func TestResourceBudgetUpdate_ClearsPerModelLimitsWithNull(t *testing.T) {
 	}
 }
 
+func TestResourceBudgetModelMaxBudgetValidationAndEmptyConvergence(t *testing.T) {
+	if !budgetModelMaxBudgetSuppressEquivalentJSON("model_max_budget", "", "{}", nil) {
+		t.Fatal("expected empty string and {} to be equivalent")
+	}
+	if !budgetModelMaxBudgetSuppressEquivalentJSON("model_max_budget", "{}", "", nil) {
+		t.Fatal("expected {} and empty string to be equivalent")
+	}
+	if budgetModelMaxBudgetSuppressEquivalentJSON("model_max_budget", `{"gpt-4o":{"max_budget":5}}`, "{}", nil) {
+		t.Fatal("expected non-empty object and {} not to be equivalent")
+	}
+	if _, errs := validateBudgetModelMaxBudget(`{"gpt-4o":{"max_budget":5}}`, "model_max_budget"); len(errs) != 0 {
+		t.Fatalf("expected valid object to pass validation, got %v", errs)
+	}
+	if _, errs := validateBudgetModelMaxBudget(`{}`, "model_max_budget"); len(errs) != 0 {
+		t.Fatalf("expected empty object to pass validation, got %v", errs)
+	}
+	for _, invalid := range []string{`[]`, `123`, `"text"`, `true`, `null`, `not-json`} {
+		if _, errs := validateBudgetModelMaxBudget(invalid, "model_max_budget"); len(errs) == 0 {
+			t.Errorf("expected validation error for non-object JSON %s", invalid)
+		}
+	}
+}
+
 func TestResourceBudgetDelete_SendsID(t *testing.T) {
 	var deletePayload map[string]interface{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -182,6 +182,41 @@ func TestOrganizationMemberBudgetAndEmailPayloads(t *testing.T) {
 		t.Fatalf("update should omit empty user_email, got %v", calls[0].body)
 	}
 
+	// Removing max_budget_in_organization fails instead of silently leaving the old budget on the proxy.
+	calls = nil
+	clearVals := make(map[string]cty.Value, len(attrTypes))
+	for name, ty := range attrTypes {
+		clearVals[name] = cty.NullVal(ty)
+	}
+	clearVals["organization_id"] = cty.StringVal("org-1")
+	clearVals["user_id"] = cty.StringVal("user-1")
+	clearVals["role"] = cty.StringVal("org_admin")
+	clearState := &terraform.InstanceState{
+		ID: "org-1:user-1",
+		Attributes: map[string]string{
+			"organization_id":            "org-1",
+			"user_id":                    "user-1",
+			"role":                       "org_admin",
+			"max_budget_in_organization": "50",
+		},
+	}
+	clearDiff := &terraform.InstanceDiff{
+		Attributes: map[string]*terraform.ResourceAttrDiff{
+			"max_budget_in_organization": {Old: "50", New: "0", NewRemoved: true},
+		},
+		RawConfig: cty.ObjectVal(clearVals),
+	}
+	dClear, err := schema.InternalMap(res.Schema).Data(clearState, clearDiff)
+	if err != nil {
+		t.Fatalf("build clear ResourceData: %v", err)
+	}
+	if err := resourceLiteLLMOrganizationMemberUpdate(dClear, client); err == nil {
+		t.Fatal("expected error when removing max_budget_in_organization on update")
+	}
+	if len(calls) != 0 {
+		t.Fatalf("expected no API call when rejecting budget removal, got %+v", calls)
+	}
+
 	// Delete omits empty user_email.
 	calls = nil
 	if err := resourceLiteLLMOrganizationMemberDelete(dUpdate, client); err != nil {

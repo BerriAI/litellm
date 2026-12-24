@@ -304,6 +304,13 @@ func TestTeamAndProjectPlansPreserveOrExplicitlyClearBatchAllocations(t *testing
 					}
 					continue
 				}
+				if tc.patchSupported && clear {
+					got, present := metadata[batchTokenAllocations]
+					if !present || got != nil {
+						t.Errorf("PATCH explicit clear sent allocation payload present=%v val=%#v, want nil", present, got)
+					}
+					continue
+				}
 				want := map[string]interface{}{"example-model": float64(1000)}
 				if clear {
 					want = map[string]interface{}{}
@@ -314,6 +321,42 @@ func TestTeamAndProjectPlansPreserveOrExplicitlyClearBatchAllocations(t *testing
 			}
 		})
 	}
+
+	t.Run("team_patch_removes_deleted_model_key_with_null", func(t *testing.T) {
+		res := ResourceLiteLLMTeam()
+		d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+			"team_alias": "example",
+			"metadata":   map[string]interface{}{"owner": "example"},
+		})
+		d.SetId("example")
+		if err := d.Set(batchTokenAllocations, map[string]int{"model-a": 1000, "model-b": 2000}); err != nil {
+			t.Fatal(err)
+		}
+		state := d.State()
+		diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(map[string]interface{}{
+			"team_alias":          "example",
+			"metadata":            map[string]interface{}{"owner": "example"},
+			batchTokenAllocations: map[string]interface{}{"model-a": 500},
+		}), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planned, err := schema.InternalMap(res.Schema).Data(state, diff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		patch := buildTeamMetadataPatch(planned)
+		got, ok := patch[batchTokenAllocations].(map[string]interface{})
+		if !ok {
+			t.Fatalf("expected nested patch map, got %#v", patch[batchTokenAllocations])
+		}
+		if got["model-a"] != 500 {
+			t.Errorf("model-a = %#v, want 500", got["model-a"])
+		}
+		if val, present := got["model-b"]; !present || val != nil {
+			t.Errorf("model-b present=%v val=%#v, want explicit nil to delete via merge patch", present, val)
+		}
+	})
 }
 
 func TestTeamCreateSendsConfiguredTeamID(t *testing.T) {

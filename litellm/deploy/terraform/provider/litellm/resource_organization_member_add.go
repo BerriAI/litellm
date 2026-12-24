@@ -15,6 +15,8 @@ func resourceLiteLLMOrganizationMemberAdd() *schema.Resource {
 		Update: resourceLiteLLMOrganizationMemberAddUpdate,
 		Delete: resourceLiteLLMOrganizationMemberAddDelete,
 
+		CustomizeDiff: rejectClearingOrgMemberBudget,
+
 		Schema: map[string]*schema.Schema{
 			"organization_id": {
 				Type:     schema.TypeString,
@@ -111,6 +113,12 @@ func resourceLiteLLMOrganizationMemberAddUpdate(d *schema.ResourceData, m interf
 	client := m.(*Client)
 	orgID := d.Get("organization_id").(string)
 
+	budget, budgetSet := orgMemberMaxBudgetConfigured(d)
+	budgetChanged := d.HasChange("max_budget_in_organization")
+	if budgetChanged && !budgetSet {
+		return fmt.Errorf("removing max_budget_in_organization is not supported by /organization/member_update; set a new budget value or recreate the organization membership")
+	}
+
 	o, n := d.GetChange("member")
 	oldMembers := o.(*schema.Set)
 	newMembers := n.(*schema.Set)
@@ -158,9 +166,6 @@ func resourceLiteLLMOrganizationMemberAddUpdate(d *schema.ResourceData, m interf
 			}
 		}
 	}
-
-	budget, budgetSet := orgMemberMaxBudgetConfigured(d)
-	budgetChanged := d.HasChange("max_budget_in_organization")
 
 	// Find members to update (exist in both but with different attributes or changed budget)
 	for key, newMember := range newMemberMap {

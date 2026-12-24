@@ -109,6 +109,7 @@ var keyFieldsStoredInMetadata = []string{
 	"rpm_limit_type",
 	"tpm_limit_type",
 	"prompts",
+	"lens_enabled",
 }
 
 func hoistKeyFieldsStoredInMetadata(info map[string]interface{}) {

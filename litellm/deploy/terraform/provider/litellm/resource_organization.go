@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -226,13 +227,15 @@ func resourceLiteLLMOrganizationUpdate(d *schema.ResourceData, m interface{}) er
 	if d.HasChange("model_max_budget") {
 		orgData["model_max_budget"] = parseKeyModelMaxBudget(d.Get("model_max_budget").(string))
 	}
-	if d.HasChange(organizationMaxBudgetAlertEmailsKey) {
+	var parsedAlerts map[string][]string
+	alertsChanged := d.HasChange(organizationMaxBudgetAlertEmailsKey)
+	if alertsChanged {
 		if raw := d.Get(organizationMaxBudgetAlertEmailsKey).(string); raw != "" {
-			parsed, err := parseOrganizationMaxBudgetAlertEmails(raw)
+			var err error
+			parsedAlerts, err = parseOrganizationMaxBudgetAlertEmails(raw)
 			if err != nil {
 				return fmt.Errorf("invalid %s: %w", organizationMaxBudgetAlertEmailsKey, err)
 			}
-			setOrganizationMetadataField(orgData, organizationMaxBudgetAlertEmailsKey, parsed)
 		}
 	}
 	log.Printf("[DEBUG] Update organization request payload: %+v", orgData)
@@ -247,8 +250,55 @@ func resourceLiteLLMOrganizationUpdate(d *schema.ResourceData, m interface{}) er
 		return err
 	}
 
+	if alertsChanged {
+		if err := replaceOrganizationAlertEmails(client, d.Id(), parsedAlerts); err != nil {
+			return err
+		}
+	}
+
 	log.Printf("[INFO] Successfully updated organization with ID: %s", d.Id())
 	return resourceLiteLLMOrganizationRead(d, m)
+}
+
+func replaceOrganizationAlertEmails(client *Client, orgID string, alerts map[string][]string) error {
+	infoResp, err := MakeRequest(client, "POST", endpointOrganizationInfo, map[string]interface{}{
+		"organizations": []string{orgID},
+	})
+	if err != nil {
+		return fmt.Errorf("error reading organization metadata before updating %s: %w", organizationMaxBudgetAlertEmailsKey, err)
+	}
+	defer infoResp.Body.Close()
+
+	if err := handleResponse(infoResp, "reading organization metadata"); err != nil {
+		return err
+	}
+
+	var orgResps []OrganizationResponse
+	if err := json.NewDecoder(infoResp.Body).Decode(&orgResps); err != nil {
+		return fmt.Errorf("error decoding organization info response: %w", err)
+	}
+
+	metadata := map[string]interface{}{}
+	if len(orgResps) > 0 && orgResps[0].Metadata != nil {
+		for k, v := range orgResps[0].Metadata {
+			metadata[k] = v
+		}
+	}
+	if len(alerts) > 0 {
+		metadata[organizationMaxBudgetAlertEmailsKey] = alerts
+	} else {
+		delete(metadata, organizationMaxBudgetAlertEmailsKey)
+	}
+
+	patchResp, err := MakeRequest(client, "PATCH", fmt.Sprintf("/v2/organization/%s", url.PathEscape(orgID)), map[string]interface{}{
+		"metadata": metadata,
+	})
+	if err != nil {
+		return fmt.Errorf("error updating organization %s: %w", organizationMaxBudgetAlertEmailsKey, err)
+	}
+	defer patchResp.Body.Close()
+
+	return handleResponse(patchResp, "updating organization metadata")
 }
 
 func resourceLiteLLMOrganizationDelete(d *schema.ResourceData, m interface{}) error {
@@ -378,8 +428,16 @@ func validateOrganizationMaxBudgetAlertEmails(v interface{}, k string) ([]string
 	return nil, nil
 }
 
+func isEmptyOrganizationAlertEmails(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	parsed, err := parseOrganizationMaxBudgetAlertEmails(raw)
+	return err == nil && len(parsed) == 0
+}
+
 func organizationMaxBudgetAlertEmailsEquivalent(_, oldValue, newValue string, _ *schema.ResourceData) bool {
-	if oldValue == "" && newValue == "" {
+	if isEmptyOrganizationAlertEmails(oldValue) && isEmptyOrganizationAlertEmails(newValue) {
 		return true
 	}
 	oldParsed, oldErr := parseOrganizationMaxBudgetAlertEmails(oldValue)

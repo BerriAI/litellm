@@ -8,7 +8,6 @@ import (
 	"reflect"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
 
 const (
@@ -17,6 +16,36 @@ const (
 	endpointBudgetUpdate = "/budget/update"
 	endpointBudgetDelete = "/budget/delete"
 )
+
+func isEmptyJSONObject(s string) bool {
+	if s == "" {
+		return true
+	}
+	var parsed map[string]interface{}
+	return json.Unmarshal([]byte(s), &parsed) == nil && parsed != nil && len(parsed) == 0
+}
+
+func validateBudgetModelMaxBudget(v interface{}, k string) ([]string, []error) {
+	raw, ok := v.(string)
+	if !ok {
+		return nil, []error{fmt.Errorf("expected type of %s to be string", k)}
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || parsed == nil {
+		return nil, []error{fmt.Errorf("%q must be a JSON object mapping model names to budget configs", k)}
+	}
+	return nil, nil
+}
+
+func budgetModelMaxBudgetSuppressEquivalentJSON(k, oldValue, newValue string, d *schema.ResourceData) bool {
+	if isEmptyJSONObject(oldValue) && isEmptyJSONObject(newValue) {
+		return true
+	}
+	return budgetSuppressEquivalentJSON(k, oldValue, newValue, d)
+}
 
 func budgetSuppressEquivalentJSON(k, oldValue, newValue string, d *schema.ResourceData) bool {
 	if oldValue == "" && newValue == "" {
@@ -84,8 +113,8 @@ func resourceLiteLLMBudget() *schema.Resource {
 			"model_max_budget": {
 				Type:             schema.TypeString,
 				Optional:         true,
-				ValidateFunc:     validation.StringIsJSON,
-				DiffSuppressFunc: budgetSuppressEquivalentJSON,
+				ValidateFunc:     validateBudgetModelMaxBudget,
+				DiffSuppressFunc: budgetModelMaxBudgetSuppressEquivalentJSON,
 				Description:      "JSON string of per-model budget config (e.g. '{\"gpt-4o\": {\"max_budget\": 10.0}}')",
 			},
 			"model_tpm_limit": {
@@ -255,7 +284,15 @@ func resourceLiteLLMBudgetUpdate(d *schema.ResourceData, m interface{}) error {
 
 	budgetData := buildBudgetData(d)
 	budgetData["budget_id"] = d.Id()
-	for _, key := range []string{"model_max_budget", "model_tpm_limit", "model_rpm_limit"} {
+	if d.HasChange("model_max_budget") {
+		if _, ok := budgetData["model_max_budget"]; !ok {
+			if raw := d.Get("model_max_budget").(string); raw != "" {
+				return fmt.Errorf("invalid model_max_budget: must be a JSON object")
+			}
+			budgetData["model_max_budget"] = nil
+		}
+	}
+	for _, key := range []string{"model_tpm_limit", "model_rpm_limit"} {
 		if d.HasChange(key) {
 			if _, ok := budgetData[key]; !ok {
 				budgetData[key] = nil

@@ -26,3 +26,26 @@ func updateBatchTokenAllocations(d *schema.ResourceData, metadata map[string]int
 		metadata[batchTokenAllocations] = map[string]int{}
 	}
 }
+
+func patchBatchTokenAllocations(d *schema.ResourceData, patch map[string]interface{}) {
+	if !d.HasChange(batchTokenAllocations) {
+		return
+	}
+	oldRaw, newRaw := d.GetChange(batchTokenAllocations)
+	oldMap, _ := oldRaw.(map[string]interface{})
+	newMap, _ := newRaw.(map[string]interface{})
+	if len(newMap) == 0 {
+		patch[batchTokenAllocations] = nil
+		return
+	}
+	nested := make(map[string]interface{}, len(oldMap)+len(newMap))
+	for k := range oldMap {
+		if _, stillPresent := newMap[k]; !stillPresent {
+			nested[k] = nil
+		}
+	}
+	for k, v := range newMap {
+		nested[k] = v
+	}
+	patch[batchTokenAllocations] = nested
+}

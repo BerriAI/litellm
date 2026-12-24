@@ -924,7 +924,7 @@ func buildTeamMetadataPatch(d *schema.ResourceData) map[string]interface{} {
 	} else if d.HasChange("soft_budget_alerting_emails") {
 		patch["soft_budget_alerting_emails"] = nil
 	}
-	updateBatchTokenAllocations(d, patch, true)
+	patchBatchTokenAllocations(d, patch)
 
 	if len(patch) == 0 {
 		return nil

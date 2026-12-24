@@ -103,7 +103,7 @@ The following arguments are supported:
 
 * `allowed_routes` - (Optional) List of proxy routes this key is allowed to call.
 
-* `allowed_ips` - (Optional) List of client IPv4 or IPv6 addresses and CIDR ranges allowed to use this key. Omit on update to keep the stored list, and remove it to send an empty list and clear the restriction (proxy admin only).
+* `allowed_ips` - (Optional) List of client IPv4 or IPv6 addresses and CIDR ranges allowed to use this key. Omit on update to keep the stored list, or set to `[]` to send an empty list and clear the restriction (proxy admin only).
 
 * `allowed_passthrough_routes` - (Optional) List of pass-through routes this key is allowed to call.
 
