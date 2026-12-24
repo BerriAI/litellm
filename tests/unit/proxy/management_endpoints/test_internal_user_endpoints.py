@@ -3521,41 +3521,14 @@ async def test_bulk_user_model_budget_clear_serializes_and_refreshes_cache(mocke
 
 @pytest.mark.asyncio
 async def test_bulk_user_update_serializes_metadata_for_all_users(mocker: MockerFixture) -> None:
-    import json
-
-    from litellm.proxy._types import LiteLLM_UserTable
-    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-    from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
-    from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
-
-    saved_user: Final = LiteLLM_UserTable(user_id="user-metadata")
-    prisma_client: Final = mocker.MagicMock()
-    prisma_client.db.litellm_usertable.find_many = mocker.AsyncMock(return_value=[saved_user])
-    prisma_client.db.litellm_usertable.update_many = mocker.AsyncMock(return_value=1)
-    prisma_client.tx = lambda: _transaction_over(prisma_client.db)
-    mocker.patch(  # test-quality-ok: substitute the database dependency
-        "litellm.proxy.proxy_server.prisma_client",
-        prisma_client,
-    )
-    mocker.patch(  # test-quality-ok: real isolated cache
-        "litellm.proxy.proxy_server.user_api_key_cache",
-        UserApiKeyCache(),
-    )
-    mocker.patch(  # test-quality-ok: observe the Redis publication boundary
-        "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
-        new_callable=mocker.AsyncMock,
-    )
-
     payload: Final = {"litellm/budget": "x", 'a: 1}) { count } #': "y"}
-    response: Final = await bulk_user_update(
-        data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": payload}),
-        user_api_key_dict=UserAPIKeyAuth(user_id="admin-metadata", user_role=LitellmUserRoles.PROXY_ADMIN),
-        litellm_changed_by=None,
+
+    transaction, response = await _write_metadata_to_all_users(
+        mocker, (LiteLLM_UserTable(user_id="user-metadata"),), payload
     )
 
     assert response.successful_updates == 1
-    prisma_client.db.litellm_usertable.update_many.assert_awaited_once()
-    sent_metadata: Final = prisma_client.db.litellm_usertable.update_many.call_args.kwargs["data"]["metadata"]
+    sent_metadata: Final = transaction.execute_raw.await_args.args[1]
     assert isinstance(sent_metadata, str)
     assert json.loads(sent_metadata) == payload
 
@@ -6687,33 +6660,27 @@ def _users_each_blocking_their_own_tool(count: int) -> tuple[LiteLLM_UserTable, 
 StoredMetadata = Mapping[str, Mapping[str, object]]
 
 
-def _rows_after_update_many(rows: StoredMetadata, where: Mapping[str, object], data: Mapping[str, object]) -> StoredMetadata:
-    written: Final = json.loads(str(data["metadata"]))
-    targets: Final = frozenset(rows) if where == {} else frozenset(cast(Mapping[str, Sequence[str]], where["user_id"])["in"])
-    return MappingProxyType({user_id: written if user_id in targets else metadata for user_id, metadata in rows.items()})
+def _own_text_block(metadata: Mapping[str, object], key: str) -> tuple[object, ...]:
+    stored: Final = metadata.get(key)
+    return tuple(entry for entry in stored if isinstance(entry, str)) if isinstance(stored, list) else ()
 
 
-def _rows_after_keeping_tool_blocks(
-    rows: StoredMetadata, key: str, user_ids: Sequence[str], tools: Sequence[str]
-) -> StoredMetadata:
-    kept: Final = dict(zip(user_ids, (json.loads(block) for block in tools), strict=True))
+def _rows_after_metadata_write(rows: StoredMetadata, written_text: str, key: str) -> StoredMetadata:
+    written: Final = cast(Mapping[str, object], json.loads(written_text))
     return MappingProxyType(
-        {user_id: {**metadata, key: kept[user_id]} if user_id in kept else metadata for user_id, metadata in rows.items()}
+        {
+            user_id: {**written, key: list(_own_text_block(metadata, key))} if _own_text_block(metadata, key) else written
+            for user_id, metadata in rows.items()
+        }
     )
 
 
 def _rows_after(rows: StoredMetadata, statement: tuple[str, tuple[object, ...], Mapping[str, object]]) -> StoredMetadata:
-    name, args, kwargs = statement
-    if name == "update_many":
-        return _rows_after_update_many(
-            rows, cast(Mapping[str, object], kwargs["where"]), cast(Mapping[str, object], kwargs["data"])
-        )
-    if name == "execute_raw":
-        _, key, user_ids, tools = args
-        return _rows_after_keeping_tool_blocks(
-            rows, str(key), cast(Sequence[str], user_ids), cast(Sequence[str], tools)
-        )
-    return rows
+    name, args, _ = statement
+    if name != "execute_raw":
+        return rows
+    _, written_text, key = args
+    return _rows_after_metadata_write(rows, str(written_text), str(key))
 
 
 async def _stored_after_all_users_metadata_write(
@@ -6778,7 +6745,7 @@ async def _stored_after_all_users_metadata_write(
             {
                 "user-blocked": {"region": "eu", "blocked_ai_tools": ["copilot"]},
                 "user-open": {"region": "eu"},
-                "user-joined": {"region": "us", "blocked_ai_tools": ["cursor"]},
+                "user-joined": {"region": "eu", "blocked_ai_tools": ["cursor"]},
             },
         ),
     ),

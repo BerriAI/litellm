@@ -179,11 +179,14 @@ _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _LOCK_ALL_USERS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
-_KEEP_EACH_USER_TOOL_BLOCK_SQL: Final = (
-    'UPDATE "LiteLLM_UserTable" AS stored SET metadata ='
-    " (CASE WHEN jsonb_typeof(stored.metadata) = 'object' THEN stored.metadata ELSE '{}'::jsonb END)"
-    " || jsonb_build_object($1::text, kept.tools::jsonb)"
-    " FROM unnest($2::text[], $3::text[]) AS kept(user_id, tools) WHERE stored.user_id = kept.user_id"
+_WRITE_ALL_USERS_METADATA_KEEPING_TOOL_BLOCKS_SQL: Final = (
+    'UPDATE "LiteLLM_UserTable" AS stored SET metadata = ('
+    " SELECT CASE WHEN kept.block IS NULL THEN $1::text::jsonb"
+    " ELSE COALESCE($1::text::jsonb, '{}'::jsonb) || jsonb_build_object($2::text, kept.block) END"
+    " FROM (SELECT jsonb_agg(listed.entry ORDER BY listed.position) AS block"
+    " FROM jsonb_array_elements(CASE WHEN jsonb_typeof(stored.metadata -> $2::text) = 'array'"
+    " THEN stored.metadata -> $2::text ELSE '[]'::jsonb END) WITH ORDINALITY AS listed(entry, position)"
+    " WHERE jsonb_typeof(listed.entry) = 'string') AS kept)"
 )
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
 
@@ -2515,18 +2518,16 @@ async def bulk_user_update(
                 tool_blocks_by_user: Final[Mapping[str, tuple[str, ...]]] = (
                     _tool_blocks_by_user(locked_users) if "metadata" in shared_values else MappingProxyType({})
                 )
-                if shared_values:
-                    shared_write: Final = {key: bulk_update_data[key] for key in shared_values}
-                    _ = await (
-                        update_many_in(
-                            user_tx_db(transaction),
-                            "user_id",
-                            (user.user_id for user in locked_users),
-                            data=shared_write,
-                            atomicity="caller_transaction",
-                        )
-                        if "metadata" in shared_values
-                        else user_tx_db(transaction).update_many(where={}, data=shared_write)
+                if shared_values.keys() - {"metadata"}:
+                    _ = await user_tx_db(transaction).update_many(
+                        where={},
+                        data={key: bulk_update_data[key] for key in shared_values if key != "metadata"},
+                    )
+                if "metadata" in shared_values:
+                    _ = await transaction.execute_raw(
+                        _WRITE_ALL_USERS_METADATA_KEEPING_TOOL_BLOCKS_SQL,
+                        bulk_update_data["metadata"],
+                        BLOCKED_AI_TOOLS_METADATA_KEY,
                     )
                 if role_defaults:
                     _ = await update_many_in(
@@ -2543,13 +2544,6 @@ async def bulk_user_update(
                         (uid for uid, user_windows in windows_by_user.items() if user_windows == windows_json),
                         data={"budget_limits": windows_json},
                         atomicity="caller_transaction",
-                    )
-                if tool_blocks_by_user:
-                    _ = await transaction.execute_raw(
-                        _KEEP_EACH_USER_TOOL_BLOCK_SQL,
-                        BLOCKED_AI_TOOLS_METADATA_KEY,
-                        list(tool_blocks_by_user),
-                        [safe_dumps(block) for block in tool_blocks_by_user.values()],
                     )
 
             for start in range(0, len(locked_users), _USER_CACHE_INVALIDATION_BATCH_SIZE):
