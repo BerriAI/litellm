@@ -11585,6 +11585,34 @@ def test_handle_anthropic_messages_response_logging_reparses_the_served_body_wit
     assert logged.usage.completion_tokens == 7  # type: ignore[attr-defined]
 
 
+@pytest.mark.asyncio
+async def test_a_native_messages_reply_that_rescues_a_blocked_bridged_one_logs_its_own_usage() -> None:
+    from litellm.utils import _schedule_async_success_logging
+
+    blocked: Final = ModelResponse(
+        id="chatcmpl-blocked",
+        model="gemini-2.5-flash",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": None}, "finish_reason": "content_filter"}],
+        usage=Usage(prompt_tokens=9, completion_tokens=0, total_tokens=9),
+    )
+    now: Final = datetime.datetime.now()
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.defer_async_logging = True
+    _schedule_async_success_logging(logging_obj, blocked, now, now, False)
+    logging_obj.record_bridged_model_response(blocked)
+
+    logging_obj.carry_failed_attempt_usage()
+    logged: Final = logging_obj._handle_anthropic_messages_response_logging(
+        result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}, "msg_rescued")
+    )
+
+    assert (logged.id, logged.choices[0].finish_reason) == ("msg_rescued", "stop")
+    assert (logged.usage.prompt_tokens, logged.usage.completion_tokens) == (12, 7)
+    assert [usage.prompt_tokens for usage, _ in logging_obj.failed_attempts_owed_on_success] == [9]
+
+
 def _upstream_messages_reply(usage: Mapping[str, object], message_id: str | None = None) -> dict[str, object]:
     return {
         **({} if message_id is None else {"id": message_id}),

@@ -4393,6 +4393,7 @@ class Logging(LiteLLMLoggingBaseClass):
         if parked is None or not self.unpark_success_log():
             return False
         served: Final = self.served_round(parked[0])
+        self.bridged_model_response = None
         if served is None:
             return True
         self.model_call_details["failed_attempts_usage"] = (
