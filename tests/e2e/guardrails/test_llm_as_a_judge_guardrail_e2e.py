@@ -15,6 +15,11 @@ also reads the guardrail's own run log at /guardrails/usage/logs, where an appro
 is recorded as `passed` and a fail-open as `flagged`. Without that leg the accept
 half would pass just as happily on a build where adjudication never ran at all.
 
+The rejected request is retried until it is blocked, because a replica that has not
+loaded the new guardrail yet serves it unguarded. That retry cannot hide a judge
+that approves English: any run the judge did adjudicate lands in the run log, and
+the log must hold exactly one `blocked` row beside the approval.
+
 The judge model is `openai/gpt-4.1` rather than the suite's usual gpt-5.5 because
 the guardrail hardcodes `temperature=0` on its judge call and gpt-5.5 rejects any
 temperature other than 1; the resulting BadRequestError is swallowed and the
@@ -30,7 +35,7 @@ import pytest
 from e2e_config import CHEAP_OPENAI_MODEL, unique_marker
 from e2e_http import UnknownApiError, unwrap
 from e2e_metadata import Domain, Mode, Provider, Subject, meta
-from guardrails_client import GuardrailsClient, JudgeCriterionBody, LLMAsAJudgeParamsBody
+from guardrails_client import GuardrailsClient, JudgeCriterionBody, LLMAsAJudgeParamsBody, poll_until_blocked
 from lifecycle import ResourceManager
 from native_guardrails import chat, poll_guardrail_usage_logs, response_text
 
@@ -78,11 +83,13 @@ class TestLLMAsAJudgeGuardrail:
         )
         resources.defer(lambda: client.delete_guardrail(guardrail_id))
 
-        rejected = chat(
-            client,
-            scoped_key,
-            prompt=f"Case {marker}. Reply with exactly this and nothing else: The weather is nice today.",
-            guardrail_name=name,
+        rejected = poll_until_blocked(
+            lambda: chat(
+                client,
+                scoped_key,
+                prompt=f"Case {marker}. Reply with exactly this and nothing else: The weather is nice today.",
+                guardrail_name=name,
+            )
         )
         match rejected:
             case UnknownApiError(status_code=422, body=body):

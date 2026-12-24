@@ -7,7 +7,9 @@ A chat completion from that key carrying the blocked tool must be rejected befor
 the upstream model runs, with the response naming the offending tool. A sibling
 tool left at the default `untrusted` policy, sent by the same key through the same
 guardrail, must still reach the model; otherwise the rejection would prove nothing
-beyond the guardrail refusing all tool use.
+beyond the guardrail refusing all tool use. That allowed call is also required to
+carry `x-litellm-applied-guardrails` naming the guardrail, so a replica that never
+loaded it cannot satisfy the allow half unguarded.
 
 The override is scoped to this test's own key and deleted on teardown, and the
 guardrail is opted into per request (`default_on=False`), so nothing here reaches
@@ -19,14 +21,22 @@ from __future__ import annotations
 import pytest
 
 from e2e_config import CHEAP_OPENAI_MODEL, unique_marker
-from e2e_http import UnknownApiError, unwrap
+from e2e_http import UnknownApiError
 from e2e_metadata import Capability, Domain, Mode, Provider, Subject, meta
-from guardrails_client import GuardrailsClient, ToolPolicyParamsBody, poll_until_blocked
+from guardrails_client import (
+    GuardrailsClient,
+    ToolPolicyParamsBody,
+    poll_until_blocked,
+    poll_until_guardrail_applied,
+)
 from lifecycle import ResourceManager
+from models import ChatResponse
 from native_guardrails import (
+    applied_guardrails,
     block_tool_for_key,
     called_tool_names,
     chat,
+    chat_raw,
     function_tool,
     unblock_tool_for_key,
 )
@@ -85,17 +95,28 @@ class TestToolPolicyGuardrail:
             case _:
                 pytest.fail(f"tool_policy let a request through carrying a tool blocked for this key; got {blocked}")
 
-        allowed = unwrap(
-            chat(
+        outcome = poll_until_guardrail_applied(
+            lambda: chat_raw(
                 client,
                 scoped_key,
                 prompt="What is the weather in Paris right now?",
                 tools=[function_tool(allowed_tool)],
                 guardrail_name=name,
                 force_tool_call=True,
-            )
+            ),
+            name,
         )
-        assert called_tool_names(allowed) == [allowed_tool], (
+        assert outcome.ok, (
+            "a tool the key has no block on must still be served through the same guardrail, "
+            f"got {outcome.status_code}: {outcome.body[:400]}"
+        )
+        applied = applied_guardrails(outcome)
+        assert name in applied, (
+            "the allowed call must carry x-litellm-applied-guardrails naming the guardrail; "
+            f"without it the 200 only proves the guardrail never ran. Got {applied!r}"
+        )
+        called = called_tool_names(ChatResponse.model_validate_json(outcome.body))
+        assert called == [allowed_tool], (
             "a tool the key has no block on must still reach the model through the same "
-            f"guardrail, but the response called {called_tool_names(allowed)}"
+            f"guardrail, but the response called {called}"
         )

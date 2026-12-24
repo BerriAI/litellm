@@ -17,7 +17,7 @@ from typing import Literal, Sequence
 from pydantic import BaseModel
 
 from e2e_config import CHEAP_OPENAI_MODEL, POLL_INTERVAL, POLL_TIMEOUT
-from e2e_http import NoBody, Result, Success, unwrap
+from e2e_http import NoBody, Result, StreamingResponse, Success, unwrap
 from e2e_metadata import step
 from guardrails_client import GuardrailsClient
 from models import ChatBody, ChatMessage, ChatResponse, ChatTool, ChatToolFunction
@@ -125,14 +125,43 @@ def chat(
     response would leave a post-call guardrail with nothing to judge."""
     return client.proxy.chat(
         key,
-        ChatBody(
-            model=CHEAP_OPENAI_MODEL,
-            messages=[ChatMessage(role="user", content=prompt)],
-            tools=list(tools) or None,
-            tool_choice="required" if force_tool_call else None,
-            guardrails=[guardrail_name],
-        ),
+        _chat_body(prompt=prompt, guardrail_name=guardrail_name, tools=tools, force_tool_call=force_tool_call),
     )
+
+
+@step('Send a raw /chat/completions request with the prompt "{prompt}" through the guardrail {guardrail_name}')
+def chat_raw(
+    client: GuardrailsClient,
+    key: str,
+    *,
+    prompt: str,
+    guardrail_name: str,
+    tools: Sequence[ChatTool] = (),
+    force_tool_call: bool = False,
+) -> StreamingResponse:
+    """The same request as `chat`, returned as the raw HTTP outcome so an allow
+    path can read `x-litellm-applied-guardrails`. A typed body cannot carry that
+    header, and without it a 200 from a replica that never loaded the guardrail
+    is indistinguishable from one the guardrail approved."""
+    return client.proxy.transport.send(
+        "/chat/completions",
+        headers=client.proxy.transport.bearer(key),
+        json=_chat_body(prompt=prompt, guardrail_name=guardrail_name, tools=tools, force_tool_call=force_tool_call),
+    )
+
+
+def _chat_body(*, prompt: str, guardrail_name: str, tools: Sequence[ChatTool], force_tool_call: bool) -> ChatBody:
+    return ChatBody(
+        model=CHEAP_OPENAI_MODEL,
+        messages=[ChatMessage(role="user", content=prompt)],
+        tools=list(tools) or None,
+        tool_choice="required" if force_tool_call else None,
+        guardrails=[guardrail_name],
+    )
+
+
+def applied_guardrails(outcome: StreamingResponse) -> list[str]:
+    return [name.strip() for name in outcome.headers.get("x-litellm-applied-guardrails", "").split(",")]
 
 
 def called_tool_names(response: ChatResponse) -> list[str]:
