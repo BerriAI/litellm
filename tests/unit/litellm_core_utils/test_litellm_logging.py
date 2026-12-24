@@ -18260,11 +18260,13 @@ def test_copy_for_new_call_logs_a_turn_under_its_own_call_id_against_the_connect
         "metadata": {"user_api_key": "hashed-key", "user_api_key_budget_reservation": reservation},
     }
     connection.model_call_details["litellm_params"] = connection.litellm_params
+    connection.fallback_start_time = datetime.datetime(2026, 1, 1, 11, 0, 0)
     turn_start: Final = datetime.datetime(2026, 1, 1, 12, 0, 0)
 
     turn: Final = connection.copy_for_new_call(litellm_call_id="turn-1", start_time=turn_start)
 
     assert (turn.litellm_call_id, turn.start_time) == ("turn-1", turn_start)
+    assert turn.fallback_start_time is None, "a turn is logged from its own start, not the connection's fallback"
     assert (turn.model_call_details["litellm_call_id"], turn.model_call_details["start_time"]) == ("turn-1", turn_start)
     assert turn.model_call_details["litellm_params"]["litellm_call_id"] == "turn-1"
     assert turn.litellm_params["metadata"]["user_api_key"] == "hashed-key"

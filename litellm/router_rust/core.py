@@ -5234,6 +5234,14 @@ class _Driver:
 
         carry_superseded_attempt_usage(self._request)
 
+    def _record_fallback_start(self, started: datetime) -> None:
+        """A fallback shares the request's logging object, so its stream's success log needs its own start."""
+        from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+
+        logging_obj: Final = self._request.get("litellm_logging_obj")
+        if isinstance(logging_obj, LiteLLMLogging):
+            logging_obj.fallback_start_time = started
+
     def _order_chain_failed(self, event: Mapping[str, object]) -> None:
         """The order path of ``async_function_with_fallbacks_common_utils`` raised: the chain's last
         hop's error, which the hop's level ended on, unless the level keeps its own."""
@@ -5544,6 +5552,8 @@ class _Driver:
         shape: Final = step.get("shape")
         if not isinstance(shape, AttemptShape):
             raise TypeError(f"the attempt step carries no AttemptShape: {shape!r}")
+        if shape.is_fallback:
+            self._record_fallback_start(self._attempt_started)
         params: Final = as_str_mapping(deployment.get("litellm_params")) or {}
         if shape.fallback_model_group is None:
             self._cache_lock, self._cache_lock_known = cache_lock(params), True

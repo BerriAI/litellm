@@ -4,6 +4,9 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from queue import SimpleQueue
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
 
@@ -2808,3 +2811,112 @@ def test_default_fallbacks_survive_a_fallbacks_settings_update(
     )
 
     assert _fallback_answer_and_wildcards(router) == (f"{expected_model} answer", [{"*": [expected_model]}])
+
+
+_REQUEST_RECEIVED: Final = datetime(2026, 1, 1, 12, 0, 0)
+
+
+@dataclass(frozen=True, slots=True)
+class _LoggedAttempt:
+    model: object
+    start: datetime
+    end: datetime
+    request_start: object
+
+
+class _AttemptRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failures: Final[SimpleQueue[_LoggedAttempt]] = SimpleQueue()
+        self.successes: Final[SimpleQueue[_LoggedAttempt]] = SimpleQueue()
+
+    @staticmethod
+    def _attempt(kwargs: dict[str, object], start: datetime, end: datetime) -> _LoggedAttempt:
+        return _LoggedAttempt(kwargs["model"], start, end, kwargs["start_time"])
+
+    def log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.failures.put(self._attempt(kwargs, start_time, end_time))
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.successes.put(self._attempt(kwargs, start_time, end_time))
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_failure_event(kwargs, response_obj, start_time, end_time)
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+async def _stream_one_request(model: str, sync: bool) -> None:
+    """Streams like the proxy does, with one logging object made when the request came in."""
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {
+                    "model": "openai/gpt-4",
+                    "api_key": "fake-key",
+                    "mock_response": "litellm.InternalServerError",
+                },
+            },
+            {
+                "model_name": "gpt-4-fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-4-fallback",
+                    "api_key": "fake-key",
+                    "mock_response": "fallback answer",
+                },
+            },
+        ],
+        num_retries=0,
+        fallbacks=[{"gpt-4": ["gpt-4-fallback"]}],
+    )
+    logging_obj, request = litellm.utils.function_setup(
+        original_function="completion" if sync else "acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=_REQUEST_RECEIVED,
+        litellm_call_id="streamed-request",
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+    )
+    if sync:
+        text = "".join(
+            chunk.choices[0].delta.content or ""
+            for chunk in router.completion(**request, litellm_logging_obj=logging_obj)
+        )
+    else:
+        stream: Final = await router.acompletion(**request, litellm_logging_obj=logging_obj)
+        text = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+        await logging_obj.stream_success_logged()
+    assert text == "fallback answer"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_streamed_fallback_is_logged_as_starting_after_the_attempt_it_replaces(
+    monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    recorder: Final = _AttemptRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    await _stream_one_request("gpt-4", sync)
+
+    fallback: Final = recorder.successes.get(timeout=10)
+    failed: Final = recorder.failures.get(timeout=10)
+    assert (failed.model, fallback.model) == ("gpt-4", "gpt-4-fallback")
+    assert failed.end <= fallback.start <= fallback.end
+    assert fallback.request_start == _REQUEST_RECEIVED, "total request latency is still measured from the request"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_stream_without_a_fallback_is_logged_as_starting_when_the_request_came_in(
+    monkeypatch: pytest.MonkeyPatch, sync: bool
+) -> None:
+    recorder: Final = _AttemptRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+
+    await _stream_one_request("gpt-4-fallback", sync)
+
+    assert recorder.successes.get(timeout=10).start == _REQUEST_RECEIVED

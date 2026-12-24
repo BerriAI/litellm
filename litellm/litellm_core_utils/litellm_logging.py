@@ -1555,6 +1555,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.applied_timeout: float | Timeout | None = None
         self.service_tier_dropped_before_sending: bool = False
         self.start_time = start_time  # log the call start time
+        self.fallback_start_time: datetime.datetime | None = None
         self.call_type = call_type
         self.recorded_batch_cost: RecordedBatchCost | None = None
         self.relays_llm_passthrough: Final = call_type in (
@@ -1737,6 +1738,7 @@ class Logging(LiteLLMLoggingBaseClass):
         new_call: Final = copy.copy(self)
         new_call.litellm_call_id = litellm_call_id
         new_call.start_time = start_time
+        new_call.fallback_start_time = None
         new_call.litellm_params = litellm_params
         new_call.model_call_details = {
             **{
@@ -4982,7 +4984,7 @@ class Logging(LiteLLMLoggingBaseClass):
         try:
             self._copy_logged_provider_to_litellm_params()
             if start_time is None:
-                start_time = self.start_time
+                start_time = self.fallback_start_time or self.start_time
             if end_time is None:
                 end_time = datetime.datetime.now()
             # A request re-dispatched to a fallback reuses this logging object but runs in
