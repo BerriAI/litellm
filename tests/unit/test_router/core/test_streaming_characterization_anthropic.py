@@ -936,6 +936,38 @@ async def test_a_bridged_context_window_error_frame_before_content_falls_back_th
 @pytest.mark.parametrize(
     "settings",
     [
+        pytest.param({"context_window_fallbacks": [{"a": ["b"]}]}, id="the context window chain"),
+        pytest.param({"fallbacks": [{"a": ["b"]}]}, id="the regular chain"),
+    ],
+)
+async def test_a_context_window_error_raised_before_content_falls_back(
+    settings: dict[str, object], make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP))
+    core: Final = make_core(model_list=GROUPS_AB, num_retries=0, **settings)
+    frames: Final = await collect_bytes(await open_stream(core))
+    assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert host.deployments_called() == ["a", "b"]
+
+
+async def test_a_context_window_error_raised_before_content_raises_when_its_chain_has_no_target_to_run(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", fallback_ok())
+    core: Final = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["a"]}], num_retries=0)
+    seen: list[object] = []
+    stream: Final = await open_stream(core)
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await drain_into(stream, seen)
+    assert seen == [MESSAGE_START]
+    assert host.deployments_called() == ["a"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
         pytest.param({"context_window_fallbacks": [{"a": ["a"]}]}, id="a chain naming only the group itself"),
         pytest.param({"context_window_fallbacks": [{"a": []}], "fallbacks": [{"a": ["b"]}]}, id="an empty chain"),
         pytest.param({"context_window_fallbacks": [{"a": ["b"]}], "max_fallbacks": 0}, id="max_fallbacks of zero"),

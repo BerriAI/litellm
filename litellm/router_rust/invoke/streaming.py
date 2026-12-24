@@ -2120,6 +2120,19 @@ def _stream_fallback_error_for_raised(
     return None
 
 
+def _anthropic_fallback_error_for_raised(
+    attempt: StreamAttempt, error: Exception, model: str, has_generated_content: bool
+) -> MidStreamFallbackError | None:
+    """A context window error a bridge raises before content takes the chain its error frame takes."""
+    if (
+        not has_generated_content
+        and isinstance(error, litellm_exceptions.ContextWindowExceededError)
+        and attempt.policy().get("context_window_takeover") is True
+    ):
+        return _stream_pre_content_error(error, model)
+    return _stream_fallback_error_for_raised(attempt, error, model, has_generated_content)
+
+
 def _stream_commits_now(chunk: object, has_generated_content: bool, buffered_chunk_count: int) -> bool:
     from litellm.llms.anthropic.messages.native.streaming_iterator import is_anthropic_content_delta_chunk
 
@@ -2365,7 +2378,7 @@ async def _anthropic_recover_stream_error(
     fallback_error: Final = (
         stream_error
         if isinstance(stream_error, MidStreamFallbackError)
-        else _stream_fallback_error_for_raised(attempt, stream_error, model, progress.has_generated_content)
+        else _anthropic_fallback_error_for_raised(attempt, stream_error, model, progress.has_generated_content)
     )
     if fallback_error is None:
         _raise_stream_failure(attempt, stream_error, not progress.content_seen)
