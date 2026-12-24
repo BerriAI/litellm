@@ -1455,7 +1455,7 @@ class AmazonConverseConfig(BaseConfig):
         candidates: Final = (model, *(f"{prefix}{base_model}" for prefix in ("global.", "us.", "eu.")))
         for candidate in candidates:
             if (
-                flag := AnthropicModelInfo._get_first_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
+                flag := AnthropicModelInfo._get_any_model_capability(  # pyright: ignore[reportPrivateUsage]  # Shared API
                     candidate, keys
                 )
             ) is not None:
