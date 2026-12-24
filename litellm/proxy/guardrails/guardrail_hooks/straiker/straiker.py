@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import hashlib
 import json
 import random
 import re
 import time
+import weakref
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -113,9 +113,13 @@ V3_BLOCKED_TURN_MEMORY: Final = 10_000
 V3_BLOCKED_TURN_TTL_SECONDS: Final = 24 * 60 * 60
 
 
-@functools.cache
+_V3_BLOCKED_TURNS_BY_POOL: Final = weakref.WeakValueDictionary[str, InMemoryCache]()
+
+
 def _v3_blocked_turns_of(pool: str) -> InMemoryCache:
-    return InMemoryCache(max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS)
+    return _V3_BLOCKED_TURNS_BY_POOL.setdefault(
+        pool, InMemoryCache(max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS)
+    )
 
 
 # An allowlist: the hook's request dict merges the client body with proxy state (`deployment`
@@ -1204,13 +1208,16 @@ class StraikerGuardrail(CustomGuardrail):
         # Blocked conversations by session, so a resend or a conversation grown past a blocked
         # turn is blocked again here: Straiker de-duplicates turns it has already scored per
         # session and answers a replay `allow`, whatever the original verdict was (measured
-        # 2026-09-20). Shared in this process by every copy of one guardrail in one mode, since every
+        # 2026-09-20). Shared in this process by the live copies of one guardrail in one mode, since every
         # copy used to run on each request, so any copy's block held for the whole pool, and a pooled
         # copy that did not see the block would otherwise get that `allow`; another process asks Straiker.
+        # A guardrail edited or re-added once its old copies are gone starts empty, as each copy did before.
         self._v3_blocked_turns = (
             blocked_turns
             if blocked_turns is not None
-            else _v3_blocked_turns_of(json.dumps([self.guardrail_name, _configured_modes(self.event_hook)]))
+            else _v3_blocked_turns_of(
+                json.dumps([self.guardrail_name, sorted(_configured_modes(self.event_hook) or ())])
+            )
         )
 
         self.configured_modes = _configured_modes(self.event_hook)
