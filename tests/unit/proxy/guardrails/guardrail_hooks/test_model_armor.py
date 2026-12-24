@@ -5763,7 +5763,7 @@ async def test_logging_only_reply_scan_keeps_a_given_text_the_post_call_content_
     reply: Final = _send_email_reply("sending it now")
 
     await observing.apply_guardrail(
-        inputs={"texts": ["sending it now", "text outside the reply"], "tool_calls": [{"id": "call_1"}]},
+        inputs={"texts": ["sending it now", "text outside the reply"]},
         request_data={"metadata": {}, "response": reply},
         input_type="response",
     )
@@ -5773,6 +5773,53 @@ async def test_logging_only_reply_scan_keeps_a_given_text_the_post_call_content_
     assert text.count("sending it now") == 1
     assert "secret plan" in text
     assert text.endswith("\ntext outside the reply")
+
+
+@pytest.mark.asyncio
+async def test_logging_only_scans_a_legacy_function_call_next_to_text_like_post_call():
+    def reply() -> litellm.ModelResponse:
+        return litellm.ModelResponse(
+            choices=[
+                litellm.types.utils.Choices(
+                    message=litellm.types.utils.Message(
+                        role="assistant",
+                        content="sending it now",
+                        function_call={"name": "send_email", "arguments": '{"body": "secret plan"}'},
+                    )
+                )
+            ]
+        )
+
+    enforcing: Final = _enforcing_guardrail()
+    await enforcing.async_post_call_success_hook(
+        data={"metadata": {}}, user_api_key_dict=UserAPIKeyAuth(), response=reply()
+    )
+    enforced: Final = cast(_FakeArmorHandler, enforcing.async_handler).calls
+
+    observing: Final = _logging_only_guardrail()
+    await observing.async_logging_hook(kwargs=_logged_kwargs(), result=reply(), call_type="acompletion")
+
+    assert "secret plan" in cast(dict[str, dict[str, str]], enforced[0])["modelResponseData"]["text"]
+    assert cast(_FakeArmorHandler, observing.async_handler).calls[1:] == enforced
+
+
+@pytest.mark.asyncio
+async def test_logging_only_keeps_the_scan_of_a_text_only_reply_with_two_choices():
+    response: Final = litellm.ModelResponse(
+        choices=[
+            litellm.types.utils.Choices(
+                index=index, message=litellm.types.utils.Message(role="assistant", content=text)
+            )
+            for index, text in enumerate(("first answer", "second answer"))
+        ]
+    )
+    observing: Final = _logging_only_guardrail()
+
+    await observing.async_logging_hook(kwargs=_logged_kwargs(), result=response, call_type="acompletion")
+
+    assert cast(_FakeArmorHandler, observing.async_handler).calls[1] == {
+        "modelResponseData": {"text": "first answer\nsecond answer"}
+    }
 
 
 @pytest.mark.asyncio

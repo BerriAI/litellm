@@ -1181,9 +1181,13 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
             messages: Final = inputs.get("structured_messages")
             return (get_last_user_message(messages) or "") if messages else "\n".join(texts)
         response: Final = request_data.get("response")
-        if not inputs.get("tool_calls") or not isinstance(response, (litellm.ModelResponse, ResponsesAPIResponse)):
+        if not isinstance(response, (litellm.ModelResponse, ResponsesAPIResponse)):
             return "\n".join(texts)
         reply: Final = self._response_content(response)
+        texts_in_reply: Final = tuple(text for text in texts if text in reply)
+        reply_has_calls: Final = len(reply) > sum(map(len, texts_in_reply))
+        if not reply_has_calls or (texts and not texts_in_reply):
+            return "\n".join(texts)
         return "\n".join((reply, *(text for text in texts if text not in reply)))
 
     def _extract_streaming_content(self, assembled_response: object) -> str:
