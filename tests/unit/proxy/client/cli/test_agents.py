@@ -1515,6 +1515,18 @@ class TestCodexModelSync:
             ("gpt-6.1-sol", 3),
         )
 
+    def test_an_alias_whose_prioritized_target_the_key_cannot_see_keeps_the_place_the_proxy_gives_it(
+        self, tmp_path: Path
+    ) -> None:
+        self._sync(
+            self._listing(self._row("plain"), self._row("team-fast")),
+            tmp_path,
+            model_info=self._deployments(self._deployment("plain")),
+            served=self._served_in_order("team-fast", "plain"),
+        )
+
+        assert self._written_order(tmp_path) == (("team-fast", 0), ("plain", 1))
+
     def test_a_teams_copy_with_a_priority_orders_the_catalog_the_proxy_serves_that_team(self, tmp_path: Path) -> None:
         self._sync(
             self._listing(self._row("plain"), self._row("coder")),

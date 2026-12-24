@@ -805,8 +805,13 @@ def _fetch_configured(
     served: Final = _fetch_validated(url, api_key, CodexStockCatalog, get=get)
     if served is None:
         return _keep_codex_values(named | tiered | prioritized, f"{url} served no Codex catalog", warn)
+    served_slugs: Final = frozenset(m.slug for m in served.models)
+    reordered: Final = [m.slug for m in served.models] != [m.id for m in models if m.id in served_slugs]
     return MappingProxyType(
-        {m.slug: _served_info(m, named | undeployed, tiered | undeployed, bool(prioritized)) for m in served.models}
+        {
+            m.slug: _served_info(m, named | undeployed, tiered | undeployed, bool(prioritized) or reordered)
+            for m in served.models
+        }
     )
 
 
