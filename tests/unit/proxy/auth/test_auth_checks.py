@@ -2140,6 +2140,35 @@ async def test_can_team_access_model_allows_alias_when_the_teams_own_deployment_
     )
 
 
+@pytest.mark.parametrize("model", ["another-teams-model", "openai/alias-to-another-teams-model"])
+@pytest.mark.asyncio
+async def test_can_team_access_model_denies_alias_to_another_teams_model_despite_a_wildcard_tag(model: str) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake"},
+                "model_info": {"id": "wildcard", "access_groups": ["wildcard-tag"]},
+            },
+            {
+                "model_name": "another-teams-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake"},
+                "model_info": {"id": "another-teams", "access_groups": ["other-tag"], "team_id": "team-x"},
+            },
+        ],
+        model_group_alias={"openai/alias-to-another-teams-model": "another-teams-model"},
+    )
+
+    with pytest.raises(ProxyException) as denied:
+        await can_team_access_model(
+            model=model,
+            team_object=LiteLLM_TeamTable(team_id="team-y", models=["wildcard-tag"]),
+            llm_router=router,
+        )
+
+    assert denied.value.type == ProxyErrorTypes.team_model_access_denied
+
+
 # ---------------------------------------------------------------------------
 # can_key_call_model with access_group_ids fallback
 # ---------------------------------------------------------------------------
