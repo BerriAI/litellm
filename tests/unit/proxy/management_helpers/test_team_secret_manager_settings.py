@@ -1,5 +1,6 @@
 import functools
 import sys
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Final
 
@@ -72,12 +73,13 @@ def test_a_team_row_hides_every_credential_and_keeps_the_rest_readable() -> None
     assert _metadata(team) == STORED_METADATA
 
 
-def test_a_credential_that_points_at_an_env_var_stays_readable() -> None:
+def test_a_credential_that_points_at_where_it_lives_stays_readable() -> None:
     team: Final = LiteLLM_TeamTable(
         team_id="team-1",
         metadata={
             "secret_manager_settings": {
                 "aws_secret_access_key": "os.environ/TEAM_A_SECRET",
+                "aws_web_identity_token": "oidc/google/https://team-a.example.com",
                 "aws_session_token": "token-mentioning-os.environ/TEAM_A_SECRET",
             }
         },
@@ -85,8 +87,54 @@ def test_a_credential_that_points_at_an_env_var_stays_readable() -> None:
 
     assert _settings_in_metadata(team_without_secrets(team)) == {
         "aws_secret_access_key": "os.environ/TEAM_A_SECRET",
+        "aws_web_identity_token": "oidc/google/https://team-a.example.com",
         "aws_session_token": "***REDACTED***",
     }
+
+
+SESSION_TAGS: Final = [{"Key": "team", "Value": "shared"}, {"Key": "cost_center", "Value": "shared"}]
+
+
+def _tagged_team() -> LiteLLM_TeamTable:
+    return LiteLLM_TeamTable(
+        team_id="team-1",
+        metadata={"secret_manager_settings": {"aws_secret_access_key": SECRET_ACCESS_KEY, "aws_session_tags": SESSION_TAGS}},
+    )
+
+
+def test_session_tags_read_back_as_stored_while_the_credentials_stay_hidden() -> None:
+    assert _settings_in_metadata(team_without_secrets(_tagged_team())) == {
+        "aws_secret_access_key": "***REDACTED***",
+        "aws_session_tags": SESSION_TAGS,
+    }
+
+
+def _with_first_value_changed(tags: list[object]) -> list[object]:
+    first: Final = as_str_mapping(tags[0]) or {}
+    return [{**first, "Value": "ml"}, *tags[1:]]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [_with_first_value_changed, lambda tags: [*tags, {"Key": "env", "Value": "prod"}], lambda tags: tags[1:]],
+    ids=["value_changed", "tag_added", "tag_removed"],
+)
+def test_a_session_tag_edit_made_on_the_read_saves_with_the_stored_credentials(
+    edit: Callable[[list[object]], list[object]],
+) -> None:
+    shown: Final = as_str_mapping(_settings_in_metadata(team_without_secrets(_tagged_team())))
+    shown_tags: Final = (shown or {}).get("aws_session_tags")
+    assert shown is not None and isinstance(shown_tags, list)
+
+    restored: Final = team_request_with_stored_secrets(
+        _request("metadata", {**shown, "aws_session_tags": edit(shown_tags)}), _tagged_team()
+    )
+
+    assert _settings_in_metadata(restored) == {
+        "aws_secret_access_key": SECRET_ACCESS_KEY,
+        "aws_session_tags": edit(list(SESSION_TAGS)),
+    }
+    assert not adds_masked_secrets(restored, _tagged_team())
 
 
 def _nested(depth: int, leaf: dict[str, object]) -> dict[str, object]:

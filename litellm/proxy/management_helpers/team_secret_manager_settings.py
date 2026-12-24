@@ -26,8 +26,20 @@ MASKED_SECRET_WITHOUT_STORED_VALUE: Final = (
 )
 
 
+_SECRET_REFERENCE_PREFIXES: Final = ("os.environ/", "oidc/")
+_FIELDS_WITHOUT_CREDENTIALS: Final = frozenset({"aws_session_tags"})
+
+
 def _holds_a_secret(value: object) -> bool:
-    return value not in (None, "") and not (isinstance(value, str) and value.startswith("os.environ/"))
+    return value not in (None, "") and not (isinstance(value, str) and value.startswith(_SECRET_REFERENCE_PREFIXES))
+
+
+def _shown_value(key: str, value: object, depth: int) -> object:
+    if key in _FIELDS_WITHOUT_CREDENTIALS:
+        return value
+    if _holds_a_secret(value) and is_sensitive_callback_key(key):
+        return CALLBACK_VARS_REDACTED
+    return _with_secrets_masked(value, depth + 1)
 
 
 def _with_secrets_masked(settings: object, depth: int = 0) -> object:
@@ -39,12 +51,7 @@ def _with_secrets_masked(settings: object, depth: int = 0) -> object:
         return CALLBACK_VARS_REDACTED
     if fields is None:
         return [_with_secrets_masked(item, depth + 1) for item in items or ()]
-    return {
-        key: CALLBACK_VARS_REDACTED
-        if _holds_a_secret(value) and is_sensitive_callback_key(key)
-        else _with_secrets_masked(value, depth + 1)
-        for key, value in fields.items()
-    }
+    return {key: _shown_value(key, value, depth) for key, value in fields.items()}
 
 
 def team_without_secrets(team: _RowT) -> _RowT:
