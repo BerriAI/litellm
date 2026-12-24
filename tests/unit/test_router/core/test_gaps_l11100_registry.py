@@ -335,14 +335,21 @@ def test_credentials_with_provider_name_the_provider(
     assert found["custom_llm_provider"] == expected_provider
 
 
-def test_credentials_with_provider_drop_an_unknown_credential_name(make_core: MakeCore) -> None:
+def test_credentials_with_provider_keep_an_unloaded_credential_name_so_the_call_refuses(
+    make_core: MakeCore,
+) -> None:
     found: Final = (
         make_core(model_list=[deployment("gpt", "a", litellm_credential_name="l11100-no-such-credential")])
         .registry()
         .credentials("a", form="with_provider")
     )
 
-    assert found == {"api_key": "sk-test", "model": "openai/a", "custom_llm_provider": "openai"}
+    assert found == {
+        "api_key": "sk-test",
+        "model": "openai/a",
+        "custom_llm_provider": "openai",
+        "litellm_credential_name": "l11100-no-such-credential",
+    }
 
 
 # --- router and deployment model info ------------------------------------------------------------------------

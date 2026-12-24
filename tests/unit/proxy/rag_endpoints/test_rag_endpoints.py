@@ -2253,6 +2253,32 @@ def test_rag_query_surfaces_upstream_status_code(client_internal_user, upstream_
     assert str(upstream_error) in response.json()["detail"]["error"]
 
 
+def test_rag_ingest_naming_an_unloaded_credential_answers_400_naming_it(client_internal_user, monkeypatch):
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-the-proxy-own-key")
+
+    with (
+        respx.mock(assert_all_mocked=False, assert_all_called=False) as upstream,
+        patch("litellm.vector_store_registry", None),  # test-quality-ok: proxy module global, no injection seam
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", None
+        ),  # test-quality-ok: proxy module global, no injection seam
+    ):
+        upstream.route().respond(200, json={})
+        response = client_internal_user.post(
+            "/v1/rag/ingest",
+            files={"file": ("sample.txt", io.BytesIO(b"test content"), "text/plain")},
+            data={
+                "request": '{"ingest_options":{"vector_store":'
+                '{"custom_llm_provider":"openai","litellm_credential_name":"gs-nocred"}}}'
+            },
+        )
+
+    assert response.status_code == 400, response.text
+    assert "gs-nocred" in response.json()["detail"]["error"]
+    assert upstream.calls.call_count == 0
+
+
 def test_rag_query_stream_returns_event_stream(client_internal_user):
     """
     A stream=true /v1/rag/query must return an SSE response. Returning the raw

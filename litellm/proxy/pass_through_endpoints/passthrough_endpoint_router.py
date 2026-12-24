@@ -261,12 +261,26 @@ class PassthroughEndpointRouter:
         )
 
     def _names_unloaded_vertex_target(
-        self, litellm_params: LiteLLMParamsTypedDict, project_id: str | None, location: str | None
+        self,
+        litellm_params: LiteLLMParamsTypedDict,
+        target: tuple[tuple[str, str | None], ...],
+        registered: bool,
     ) -> bool:
-        return (
-            _param(litellm_params, "vertex_project") == project_id
-            and _param(litellm_params, "vertex_location") == location
-            and self._names_unloaded_pass_through_credential(litellm_params, "vertex_ai")
+        return all(
+            _param(litellm_params, key) == wanted or (registered and _param(litellm_params, key) is None)
+            for key, wanted in target
+        ) and self._names_unloaded_pass_through_credential(litellm_params, "vertex_ai")
+
+    def _live_vertex_credentials(self, project_id: str, location: str) -> VertexPassThroughCredentials | None:
+        return next(
+            (
+                credentials
+                for deployment in self._pass_through_deployments(include_team_deployments=True)
+                if (credentials := self._resolve_vertex_deployment_credentials(deployment["litellm_params"]))
+                is not None
+                and (credentials.vertex_project, credentials.vertex_location) == (project_id, location)
+            ),
+            None,
         )
 
     def _resolve_matching_deployment_credentials(
@@ -543,22 +557,24 @@ class PassthroughEndpointRouter:
             location=location,
         )
 
-        if deployment_key is None:
+        if deployment_key is None or project_id is None or location is None:
             return self.default_vertex_config
+        live: Final = self._live_vertex_credentials(project_id, location)
+        if live is not None:
+            return live
+        registered: Final = deployment_key in self.deployment_key_to_vertex_credentials
+        target: Final = (("vertex_project", project_id), ("vertex_location", location))
         unloaded: Final = next(
             (
                 deployment["litellm_params"]
                 for deployment in self._pass_through_deployments(include_team_deployments=True)
-                if self._names_unloaded_vertex_target(deployment["litellm_params"], project_id, location)
+                if self._names_unloaded_vertex_target(deployment["litellm_params"], target, registered)
             ),
             None,
         )
         if unloaded is not None:
             raise unloaded_credential_error(unloaded)
-        if deployment_key in self.deployment_key_to_vertex_credentials:
-            return self.deployment_key_to_vertex_credentials[deployment_key]
-        else:
-            return self.default_vertex_config
+        return self.deployment_key_to_vertex_credentials.get(deployment_key, self.default_vertex_config)
 
     def _get_region_name_from_api_base(
         self,

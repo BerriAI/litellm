@@ -984,6 +984,44 @@ async def test_realtime_websocket_phase2_failure_sends_error_event_and_reasoned_
 
 
 @pytest.mark.asyncio
+async def test_realtime_websocket_on_an_unloaded_credential_names_it_as_a_client_error():
+    from litellm.proxy import proxy_server
+    from litellm.utils import unloaded_credential_error
+
+    events = []
+    websocket = MagicMock()
+    websocket.headers = {}
+    websocket.scope = {"headers": []}
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock(side_effect=lambda payload: events.append(("send_text", payload)))
+    websocket.close = AsyncMock(side_effect=lambda **kwargs: events.append(("close", kwargs)))
+    mock_processor = MagicMock()
+    mock_processor.common_processing_pre_call_logic = AsyncMock(
+        return_value=({"model": "gpt-realtime"}, MagicMock())
+    )
+    refusal = unloaded_credential_error({"litellm_credential_name": "rt-nocred", "model": "openai/gpt-realtime"})
+
+    with (
+        patch("litellm.proxy.proxy_server.can_key_call_resolved_model", new=AsyncMock(return_value=None)),
+        patch("litellm.proxy.proxy_server.ProxyBaseLLMRequestProcessing", return_value=mock_processor),
+        patch("litellm.proxy.proxy_server.route_request", new=AsyncMock(side_effect=refusal)),
+    ):
+        await proxy_server.realtime_websocket_endpoint(
+            websocket=websocket,
+            model="gpt-realtime",
+            intent=None,
+            guardrails=None,
+            user_api_key_dict=UserAPIKeyAuth(models=["*"]),
+        )
+
+    error_event = json.loads(events[0][1])
+    close_kwargs = events[1][1]
+    assert (error_event["error"]["type"], close_kwargs["code"]) == ("invalid_request_error", 1008)
+    assert "rt-nocred" in error_event["error"]["message"]
+    assert "rt-nocred" in close_kwargs["reason"]
+
+
+@pytest.mark.asyncio
 async def test_realtime_websocket_phase2_failure_on_closed_socket_does_not_escape():
     """The lower handler layer may have already closed the client socket before
     the phase-2 handler runs (it closes on backend failures itself, then can

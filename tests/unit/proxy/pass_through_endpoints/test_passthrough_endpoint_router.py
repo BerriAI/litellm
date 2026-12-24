@@ -503,6 +503,49 @@ def test_vertex_project_and_location_naming_a_deployment_with_a_missing_credenti
     assert passthrough_router.get_vertex_credentials(project_id="proj-other", location="us-central1") is None
 
 
+def test_a_vertex_project_known_only_from_a_deleted_credential_refuses_its_stale_registration(monkeypatch):
+    CredentialAccessor.upsert_credentials(
+        [
+            _vertex_credential(
+                "cred_gone",
+                {"vertex_project": "proj-db", "vertex_location": "global", "vertex_credentials": "{}"},
+            )
+        ]
+    )
+    llm_router = litellm.Router(
+        model_list=[
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_gone")
+        ]
+    )
+    passthrough_router = _passthrough_router(llm_router)
+    passthrough_router.add_vertex_credentials(project_id="proj-db", location="global", vertex_credentials="{}")
+    monkeypatch.setattr(litellm, "credential_list", [])
+
+    with pytest.raises(UnloadedCredentialError, match="cred_gone"):
+        passthrough_router.get_vertex_credentials(project_id="proj-db", location="global")
+    assert passthrough_router.get_vertex_credentials(project_id="proj-other", location="global") is None
+
+
+def test_a_vertex_project_served_by_a_loaded_deployment_ignores_a_sibling_naming_a_missing_credential():
+    CredentialAccessor.upsert_credentials(
+        [_vertex_credential("cred_live", {"vertex_credentials": '{"type": "service_account"}'})]
+    )
+    target = {"vertex_project": "proj-shared", "vertex_location": "us-central1"}
+    llm_router = litellm.Router(
+        model_list=[
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_gone", **target),
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_live", **target),
+        ]
+    )
+
+    resolved = _passthrough_router(llm_router).get_vertex_credentials(
+        project_id="proj-shared", location="us-central1"
+    )
+
+    assert resolved is not None
+    assert resolved.vertex_credentials == '{"type": "service_account"}'
+
+
 def _token_file(tmp_path, monkeypatch, value: str):
     monkeypatch.setenv("LITELLM_OIDC_ALLOWED_CREDENTIAL_DIRS", str(tmp_path))
     token = tmp_path / "token"

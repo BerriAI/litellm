@@ -6907,6 +6907,52 @@ async def test_ProxyConfig_get_credentials_carries_the_stored_display_name_and_m
 
 
 @pytest.mark.asyncio
+async def test_ProxyConfig_get_credentials_loads_a_row_with_no_credential_info_beside_its_neighbors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    pc = ProxyConfig()
+    fake_prisma = MagicMock()
+    fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(
+        return_value=[
+            {**_encrypted_credential_row("no-info-cred", "sk-no-info"), "credential_info": None},
+            _encrypted_credential_row("good-cred", "sk-good"),
+        ]
+    )
+    _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+
+    await pc.get_credentials(prisma_client=fake_prisma)
+
+    assert (
+        CredentialAccessor.get_credential_values("no-info-cred"),
+        CredentialAccessor.get_credential_values("good-cred"),
+    ) == ({"api_key": "sk-no-info"}, {"api_key": "sk-good"})
+
+
+@pytest.mark.asyncio
+async def test_ProxyConfig_get_credentials_skips_a_row_that_does_not_validate_and_loads_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+
+    pc = ProxyConfig()
+    fake_prisma = MagicMock()
+    fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(
+        return_value=[
+            {**_encrypted_credential_row("broken-cred", "sk-broken"), "credential_values": "not-a-mapping"},
+            _encrypted_credential_row("good-cred", "sk-good"),
+        ]
+    )
+    _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+
+    await pc.get_credentials(prisma_client=fake_prisma)
+
+    assert CredentialAccessor.find_credential("broken-cred") is None
+    assert CredentialAccessor.get_credential_values("good-cred") == {"api_key": "sk-good"}
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig_get_credentials_reads_a_reference_again_on_every_load(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
