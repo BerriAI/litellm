@@ -1592,6 +1592,78 @@ def strip_litellm_internal_message_fields(message: AllMessageValues) -> AllMessa
     return _message_without_fields(message, LITELLM_INTERNAL_MESSAGE_FIELDS)
 
 
+_TEXT_OFFSET_KEY: Final = "text_offset"
+_FORWARDED_TEXT_OFFSETS_KEY: Final = "thinking_text_offsets"
+_NO_FIELDS: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def thinking_block_without_text_offset(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    if fields is None or _TEXT_OFFSET_KEY not in fields:
+        return block
+    return {key: value for key, value in fields.items() if key != _TEXT_OFFSET_KEY}
+
+
+def _text_offsets(fields: Mapping[str, object]) -> tuple[object, ...]:
+    return tuple(
+        (as_str_mapping(block) or _NO_FIELDS).get(_TEXT_OFFSET_KEY)
+        for block in as_object_list(fields.get("thinking_blocks")) or ()
+    )
+
+
+def _provider_fields(message: Mapping[str, object]) -> Mapping[str, object]:
+    return as_str_mapping(message.get("provider_specific_fields")) or _NO_FIELDS
+
+
+def _with_plain_thinking_blocks(fields: Mapping[str, object]) -> Mapping[str, object]:
+    blocks: Final = as_object_list(fields.get("thinking_blocks"))
+    if blocks is None:
+        return fields
+    return {**fields, "thinking_blocks": [thinking_block_without_text_offset(block) for block in blocks]}
+
+
+def without_text_offsets(message: AllMessageValues) -> AllMessageValues:
+    """Drop the ``text_offset`` litellm puts on a thinking block written after text, which no upstream accepts."""
+    provider_fields: Final = _provider_fields(message)
+    if all(offset is None for offset in (*_text_offsets(message), *_text_offsets(provider_fields))):
+        return message
+    return cast(  # cast-ok: the same message with each thinking block minus text_offset
+        AllMessageValues,
+        {
+            **_with_plain_thinking_blocks(message),
+            **({"provider_specific_fields": _with_plain_thinking_blocks(provider_fields)} if provider_fields else {}),
+        },
+    )
+
+
+def with_text_offsets_beside_thinking_blocks(message: AllMessageValues) -> AllMessageValues:
+    """
+    ``without_text_offsets`` for an endpoint that can be another LiteLLM proxy. The offsets
+    move to ``provider_specific_fields``, which every LiteLLM version ignores or drops
+    before a provider call, so only a proxy that reads them restores the written order.
+    """
+    offsets: Final = _text_offsets(message)
+    plain: Final = without_text_offsets(message)
+    if all(offset is None for offset in offsets):
+        return plain
+    return cast(  # cast-ok: the same message with one more provider_specific_fields entry
+        AllMessageValues,
+        {**plain, "provider_specific_fields": {**_provider_fields(plain), _FORWARDED_TEXT_OFFSETS_KEY: list(offsets)}},
+    )
+
+
+def with_forwarded_text_offsets(message: Mapping[str, object], thinking_blocks: object) -> object:
+    """The thinking blocks with the offsets ``with_text_offsets_beside_thinking_blocks`` moved off them."""
+    offsets: Final = as_object_list(_provider_fields(message).get(_FORWARDED_TEXT_OFFSETS_KEY))
+    blocks: Final = as_object_list(thinking_blocks)
+    if offsets is None or blocks is None or len(offsets) != len(blocks):
+        return thinking_blocks
+    return [
+        block if fields is None or offset is None else {**fields, _TEXT_OFFSET_KEY: offset}
+        for block, fields, offset in zip(blocks, map(as_str_mapping, blocks), offsets)
+    ]
+
+
 _REPLAYED_TOOL_CALL_RESPONSE_ONLY_FIELDS: Final = frozenset({"index", "caller"})
 
 

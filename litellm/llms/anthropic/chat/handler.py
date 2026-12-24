@@ -1300,9 +1300,10 @@ class ModelResponseIterator:
         A thinking block is signed over the text written before it, so a block
         that follows text carries the length of that text as ``text_offset``.
         Only its first streamed fragment does, since a client that adds up the
-        deltas of a stream adds up their numbers too.
+        deltas of a stream adds up their numbers too. Prose held back in JSON
+        mode does not count, since the JSON answer replaces it.
         """
-        text_before: Final = self._streamed_text_length + len(self._held_prose)
+        text_before: Final = self._streamed_text_length
         if not text_before or self._text_offset_sent_for_block == self.thinking_block_index:
             return _TextOffset()
         self._text_offset_sent_for_block = self.thinking_block_index

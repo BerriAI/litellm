@@ -6172,3 +6172,40 @@ def test_streamed_thinking_written_before_all_text_carries_no_text_offset():
 
     assert [block for block in streamed_blocks if "text_offset" in block] == []
     assert assistant.thinking_blocks == [written[0], written[1]]
+
+
+def test_streamed_thinking_after_prose_held_back_for_a_json_answer_carries_no_text_offset() -> None:
+    iterator = ModelResponseIterator(
+        streaming_response=None,
+        sync_stream=True,
+        json_mode=True,
+        response_format_schema=response_format_schema({"type": "object", "properties": {"city": {"type": "string"}}}),
+    )
+    chunks = [
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Here you go."}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "thinking_delta", "thinking": "Paris."}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "signature_delta", "signature": "sig-one"}},
+        {"type": "content_block_stop", "index": 1},
+        {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "json_tool_call", "input": {}},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 2,
+            "delta": {"type": "input_json_delta", "partial_json": '{"city": "Paris"}'},
+        },
+        {"type": "content_block_stop", "index": 2},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}},
+    ]
+
+    deltas = [iterator.chunk_parser(chunk).choices[0].delta for chunk in chunks]
+
+    assert json.loads("".join(delta.content or "" for delta in deltas)) == {"city": "Paris"}
+    blocks = [block for delta in deltas for block in getattr(delta, "thinking_blocks", None) or []]
+    assert blocks
+    assert [block.get("text_offset") for block in blocks] == [None] * len(blocks)

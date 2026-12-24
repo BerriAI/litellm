@@ -2603,20 +2603,47 @@ class LiteLLMCompletionResponsesConfig:
             ]
         ] = []
 
+        def _run_ends_in_client_tool_calls(run_from_next_message_does: bool, index: int) -> bool:
+            if index + 1 < len(messages) and _role(messages[index + 1]) == "assistant":
+                return run_from_next_message_does
+            return _calls_only_client_tools(messages[index])
+
+        runs_end_in_client_tool_calls: Final[tuple[bool, ...]] = tuple(
+            accumulate(reversed(range(len(messages))), _run_ends_in_client_tool_calls, initial=False)
+        )[:0:-1]
+
         def _continues_into_client_tool_calls(index: int) -> bool:
             """
             Claude can write thinking after text in one turn, which reaches here as
             a text message, then reasoning, then the message with the tool calls.
             Every thinking block of such a turn is replayed, as the tool calls need.
             """
-            following: Final = messages[index + 1] if index + 1 < len(messages) else None
-            if _tool_calls(messages[index]) or _role(following) != "assistant" or _thinking_blocks(following) is None:
-                return False
-            turn_end: Final = next(
-                (later for later in range(index + 1, len(messages)) if _role(messages[later]) != "assistant"),
-                len(messages),
+            return (
+                _thinking_follows_in_turn(index)
+                and not _tool_calls(messages[index])
+                and runs_end_in_client_tool_calls[index]
             )
-            return _calls_only_client_tools(messages[turn_end - 1])
+
+        def _thinking_follows_in_turn(index: int) -> bool:
+            following: Final = messages[index + 1] if index + 1 < len(messages) else None
+            return _role(following) == "assistant" and _thinking_blocks(following) is not None
+
+        def _is_blank_text_between_thinking(index: int, msg: object) -> bool:
+            content: Final = _content(msg)
+            texts: Final = (
+                (content,)
+                if isinstance(content, str)
+                else tuple(
+                    message_field(part, "text") if message_field(part, "type") == "text" else None
+                    for part in parts_of(content)
+                )
+            )
+            return (
+                _thinking_follows_in_turn(index)
+                and _thinking_blocks(msg) is not None
+                and not _tool_calls(msg)
+                and all(isinstance(text, str) and not text.strip() for text in texts)
+            )
 
         for index, msg in enumerate(messages):
             if (
@@ -2631,6 +2658,13 @@ class LiteLLMCompletionResponsesConfig:
             if _role(msg) == "assistant":
                 _apply_pending(msg, pending, _continues_into_client_tool_calls(index))
                 pending = []
+                if _is_blank_text_between_thinking(index, msg):
+                    merged.append(
+                        LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
+                            _reasoning_text(msg), _thinking_blocks(msg) or ()
+                        )
+                    )
+                    continue
             elif pending:
                 # Not followed by an assistant message — keep the reasoning
                 # standalone instead of dropping it.
@@ -4558,15 +4592,20 @@ class LiteLLMCompletionResponsesConfig:
         if written is None:
             return None
         texts: Final = tuple(text for text, _ in written if text)
-        text_counts: Final = tuple(accumulate(bool(text) for text, _ in written))
+        text_counts: Final = tuple(accumulate(1 if text else 0 for text, _ in written))
+        blocks_by_text_count: Final = MappingProxyType(
+            {
+                texts_before: tuple(block for _, (_, block) in run if block is not None)
+                for texts_before, run in groupby(zip(text_counts, written), key=lambda counted: counted[0])
+            }
+        )
         runs: Final = tuple(
             tuple(
                 {
                     **{key: value for key, value in block.items() if key != "text_offset"},
                     **({"text_offset": 0} if texts_before else {}),
                 }
-                for count, (_, block) in zip(text_counts, written)
-                if count == texts_before and block is not None
+                for block in blocks_by_text_count.get(texts_before, ())
             )
             for texts_before in range(len(texts) + 1)
         )
