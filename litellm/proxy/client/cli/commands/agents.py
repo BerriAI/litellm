@@ -885,7 +885,7 @@ def _opencode_provider_filtered_out(config: Mapping[str, JsonValue]) -> bool:
     )
 
 
-def _opencode_config_text(config: Mapping[str, JsonValue]) -> str:
+def _opencode_config_text(config: Mapping[str, object]) -> str:
     """`config` as JSON the launch environment can carry: non-ASCII text as it is where that encodes, escaped where not."""
     text: Final = json.dumps(config, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     try:
