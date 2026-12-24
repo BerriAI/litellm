@@ -10622,35 +10622,25 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             )
         return attempts
 
-    @pytest.mark.asyncio
-    async def test_a_rate_limited_call_reaches_an_admin_configured_fallback_that_names_a_stored_credential(
-        self,
-    ) -> None:
-        processor: Final = ProxyBaseLLMRequestProcessing(data={"model": "gpt-a"})
-
-        attempts: Final = await self._call_rate_limited_on_gpt_a(processor, ProxyUserAPIKeyAuth(api_key="sk-caller"))
-
-        assert [attempt["model"] for attempt in attempts] == ["gpt-a", "gpt-b"]
-        assert processor.data["litellm_credential_name"] == "backup-cred"
-
     @pytest.mark.parametrize(
         "caller",
         [
+            ProxyUserAPIKeyAuth(api_key="sk-caller"),
             ProxyUserAPIKeyAuth(
                 api_key="sk-caller",
                 router_settings={
                     "fallbacks": [{"gpt-a": [{"model": "gpt-b", "litellm_credential_name": "backup-cred"}]}]
                 },
             ),
-            ProxyUserAPIKeyAuth(api_key="sk-caller", aliases={"gpt-b": "gpt-team-b"}),
-            ProxyUserAPIKeyAuth(api_key="sk-caller", team_model_aliases={"gpt-b": "gpt-team-b"}),
         ],
-        ids=["saved-on-the-key", "key-alias-moves-the-fallback", "team-alias-moves-the-fallback"],
+        ids=["config-yaml", "saved-on-the-key"],
     )
     @pytest.mark.asyncio
-    async def test_a_stored_credential_fallback_the_key_saved_or_redirects_stays_refused(
+    async def test_a_rate_limited_call_never_carries_a_fallbacks_stored_credential_name(
         self, caller: ProxyUserAPIKeyAuth
     ) -> None:
+        """A team-scoped model can share the fallback's public name, so the walk cannot know which
+        deployment a named credential would reach and treats a fallback entry like the request."""
         from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 
         processor: Final = ProxyBaseLLMRequestProcessing(data={"model": "gpt-a"})

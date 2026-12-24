@@ -1319,15 +1319,14 @@ def is_request_body_safe(
             _reject_url_valued_fallback_target(target)
     for user_config_params in _iter_user_config_litellm_params(request_body.get("user_config")):
         _reject_client_chosen_federation(user_config_params, manages_deployments=manages_deployments)
-        _check_banned_params(
-            _stored_credential_name_only(user_config_params),
-            general_settings,
-            llm_router,
-            manages_deployments=manages_deployments,
-            banned_params=(STORED_CREDENTIAL_PARAM,),
-            opt_in_groups=opt_in_groups,
-            defer_model_checks=defer_model_checks,
-        )
+    _reject_user_config_credential_names(
+        request_body,
+        general_settings,
+        llm_router,
+        manages_deployments=manages_deployments,
+        opt_in_groups=opt_in_groups,
+        defer_model_checks=defer_model_checks,
+    )
     litellm_params: Final = _coerce_metadata_to_dict(request_body.get("litellm_params"))
     if litellm_params is not None:
         _reject_request_credential_params(litellm_params, manages_deployments=manages_deployments)
@@ -1348,6 +1347,27 @@ def is_request_body_safe(
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
     return True
+
+
+def _reject_user_config_credential_names(
+    request_body: Mapping[str, object],
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    *,
+    manages_deployments: bool,
+    opt_in_groups: Callable[[], _OptInGroups],
+    defer_model_checks: bool,
+) -> None:
+    for user_config_params in _user_config_litellm_params(request_body):
+        _check_banned_params(
+            _stored_credential_name_only(user_config_params),
+            general_settings,
+            llm_router,
+            manages_deployments=manages_deployments,
+            banned_params=(STORED_CREDENTIAL_PARAM,),
+            opt_in_groups=opt_in_groups,
+            defer_model_checks=defer_model_checks,
+        )
 
 
 def _fallbacks_only(extra_body: Mapping[str, object]) -> Mapping[str, object]:
@@ -1439,11 +1459,7 @@ def carries_client_side_overrides(request_body: object) -> bool:
         return False
     try:
         return not is_request_body_safe(
-            request_body={
-                param: value
-                for param, value in _REQUEST_BODY.validate_python(request_body).items()
-                if param != STORED_CREDENTIAL_PARAM
-            },
+            request_body=without_stored_credential_names(_REQUEST_BODY.validate_python(request_body)),
             general_settings={},
             llm_router=None,
             model="",

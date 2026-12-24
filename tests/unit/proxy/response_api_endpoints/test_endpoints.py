@@ -1454,6 +1454,7 @@ def _request_for(method: str, path: str, body: bytes):
     [
         (b"", 1000, 0),
         (b'{"litellm_credential_name": "team-b-key"}', 1000, 0),
+        (b'{"extra_body": {"litellm_credential_name": "team-b-key"}}', 1000, 0),
         (b'{"api_base": "https://caller.example/v1"}', 100, 1),
     ],
 )
