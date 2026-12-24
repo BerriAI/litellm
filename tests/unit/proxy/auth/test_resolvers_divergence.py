@@ -4,7 +4,9 @@ import logging
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.resolvers.divergence import (
+    ConsumedSpendMetadata,
     SpendIdentity,
+    consumed_identity_from_metadata,
     log_identity_divergence,
     spend_identity_divergence,
 )
@@ -89,3 +91,13 @@ def test_different_consumed_user_id_warns(caplog):
     assert len(caplog.records) == 1
     message = caplog.records[0].getMessage()
     assert "user_id" in message and "u-1" in message and "u-OTHER" in message
+
+
+def test_consumed_identity_reads_spend_metadata_and_drops_non_string_values():
+    consumed = consumed_identity_from_metadata(
+        ConsumedSpendMetadata.model_validate(
+            {"user_api_key_user_id": "u-1", "user_api_key_team_id": 7, "user_api_key_alias": "alias"}
+        )
+    )
+
+    assert consumed == SpendIdentity(user_id="u-1", team_id=None, org_id=None)
