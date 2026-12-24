@@ -665,7 +665,8 @@ def test_sparkmaas_chat_uses_the_maas_key_and_forwards_thinking(
     (
         ("spark-x2.6-4b", "minimal", "low"),
         ("spark-x2.6-4b", "medium", "high"),
-        ("spark-x2.6-4b", "max", "xhigh"),
+        ("spark-x2.6-4b", "max", "high"),
+        ("spark-x2.6-4b", "xhigh", "high"),
         ("spark-x2.6-4b", "low", "low"),
         ("spark-x2.6", "medium", "medium"),
         ("spark-x2.6", "max", "max"),
@@ -709,3 +710,28 @@ def test_sparkmaas_api_base_env_points_calls_at_the_international_host(monkeypat
         litellm.completion(model="sparkmaas/spark-x2.6", messages=[{"role": "user", "content": "hi"}])
 
     assert international.call_count == 1
+
+
+def test_sparkmaas_drops_n_above_one_under_drop_params_and_refuses_it_otherwise(monkeypatch: pytest.MonkeyPatch):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.delenv("SPARKMAAS_API_BASE", raising=False)
+    messages: Final = [{"role": "user", "content": "hi"}]
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6"}
+        )
+        litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, n=2, drop_params=True)
+        dropped: Final = json.loads(route.calls.last.request.content)
+        litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, n=1)
+        kept: Final = json.loads(route.calls.last.request.content)
+        with pytest.raises(litellm.UnsupportedParamsError):
+            litellm.completion(model="sparkmaas/spark-x2.6", messages=messages, n=2)
+
+    assert "n" not in dropped
+    assert kept["n"] == 1
+    assert route.call_count == 2

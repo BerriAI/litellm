@@ -62793,7 +62793,7 @@
     },
     "sparkmaas/spark-x2.6-4b": {
         "cache_read_input_token_cost": 0,
-        "comment": "The Spark MaaS China catalog lists this model as free until 2026-12-31 10:00 Beijing time (02:00 UTC) and publishes no regular rate yet. Update then. It accepts reasoning_effort none, low, high and xhigh, and answers 400 to minimal, medium and max.",
+        "comment": "The Spark MaaS China catalog lists this model as free until 2026-12-31 10:00 Beijing time (02:00 UTC) and publishes no regular rate yet. Update then. Spark documents reasoning_effort none, low and high for it, and it answers 400 to minimal, medium and max.",
         "input_cost_per_token": 0,
         "litellm_provider": "sparkmaas",
         "max_input_tokens": 1024000,
@@ -62803,8 +62803,7 @@
         "reasoning_effort_levels": [
             "none",
             "low",
-            "high",
-            "xhigh"
+            "high"
         ],
         "source": "https://maas.xfyun.cn/modelSquare",
         "supported_endpoints": [
