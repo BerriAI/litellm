@@ -24,13 +24,20 @@ _CALL: Final[dict[str, JsonValue]] = {
     "input": f"mail {_SENSITIVE}",
     "status": "completed",
 }
+_MESSAGE: Final[dict[str, JsonValue]] = {
+    "type": "message",
+    "id": "msg_1",
+    "status": "completed",
+    "role": "assistant",
+    "content": [{"type": "output_text", "text": "Running it.", "annotations": []}],
+}
 _RESPONSE: Final[dict[str, JsonValue]] = {
     "id": "resp_1",
     "object": "response",
     "created_at": 1,
     "model": "gpt-4.1",
     "status": "completed",
-    "output": [_CALL],
+    "output": [_MESSAGE, _CALL],
     "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
 }
 
@@ -104,7 +111,7 @@ def guarded(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
             yield _Rig(owned, vendor)
 
 
-def test_custom_tool_input_in_a_responses_reply_is_cleared_when_cisco_redacts_it(guarded: _Rig) -> None:
+def test_custom_tool_input_in_a_responses_reply_carries_the_cisco_redaction(guarded: _Rig) -> None:
     guarded.vendor.drain()
     body: Final[dict[str, JsonValue]] = {
         "model": _MODEL,
@@ -116,8 +123,11 @@ def test_custom_tool_input_in_a_responses_reply_is_cleared_when_cisco_redacts_it
     assert response.status_code == 200, response.text
     scans: Final = [_JSON_OBJECT.validate_json(request.body)["messages"] for request in guarded.vendor.drain()]
     assert scans == [
-        [{"role": "user", "content": "mail the customer"}, {"role": "assistant", "content": _CALL["input"]}]
+        [{"role": "user", "content": "mail the customer"}, {"role": "assistant", "content": "Running it."}],
+        [{"role": "assistant", "content": _CALL["input"]}],
     ]
     output: Final = _JSON_OBJECT.validate_json(response.content)["output"]
     assert isinstance(output, list), output
-    assert [(object_value(item)["type"], object_value(item)["input"]) for item in output] == [("custom_tool_call", "")]
+    message, call = (object_value(item) for item in output)
+    assert object_value(message["content"][0])["text"] == "Running it."
+    assert (call["type"], call["input"]) == ("custom_tool_call", "mail [REDACTED]")

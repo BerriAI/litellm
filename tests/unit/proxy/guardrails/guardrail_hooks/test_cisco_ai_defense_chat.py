@@ -982,8 +982,22 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         )
 
     @pytest.mark.asyncio
-    async def test_redact_scans_and_clears_a_responses_api_custom_tool_call_input(self) -> None:
+    @pytest.mark.parametrize("typed", (False, True), ids=("dict-item", "typed-item"))
+    @pytest.mark.parametrize(
+        ("message", "tool_input", "redacted_message", "redacted_input", "action"),
+        (
+            ("ssn 123-45-6789.", "ls -la\n", "ssn [REDACTED].", "ls -la\n", "redact"),
+            ("Running it.", "echo 123-45-6789", "Running it.", "echo [REDACTED]", "redact"),
+            ("ssn 123-45-6789.", "echo 123-45-6789", "ssn [REDACTED].", "echo [REDACTED]", "redact"),
+            ("Running it.", "ls -la\n", "Running it.", "ls -la\n", "allow"),
+        ),
+        ids=("message", "input", "both", "neither"),
+    )
+    async def test_redact_keeps_message_text_and_custom_tool_input_apart(
+        self, typed: bool, message: str, tool_input: str, redacted_message: str, redacted_input: str, action: str
+    ) -> None:
         from litellm.types.llms.openai import ResponsesAPIResponse
+        from litellm.types.responses.main import CustomToolCallOutputItem
 
         g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
         call: Final = {
@@ -991,19 +1005,37 @@ class TestCiscoAIDefenseRedactionEdgeCases:
             "id": "ctc_1",
             "call_id": "call_1",
             "name": "exec",
-            "input": "echo 123-45-6789",
+            "input": tool_input,
+            "status": "completed",
         }
-        post_mock: Final = AsyncMock(return_value=_redact_response(sanitized_text="echo [REDACTED]"))
-        with _patch_inspection_post(g, post_mock):
+        text_item: Final = {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": message, "annotations": []}],
+        }
+        clean_call: Final = {**call, "id": "ctc_2", "call_id": "call_2", "input": "pwd"}
+
+        def inspect(**kwargs: object) -> object:
+            text: Final = kwargs["json"]["messages"][-1]["content"]
+            if "123-45-6789" not in text:
+                return _safe_response()
+            return _redact_response(sanitized_text=text.replace("123-45-6789", "[REDACTED]"))
+
+        data: Final = {"input": [{"role": "user", "content": "run it"}]}
+        response: Final = ResponsesAPIResponse(id="resp_1", created_at=0, output=[text_item, call, clean_call])
+        if typed:
+            response.output[1] = CustomToolCallOutputItem(**call)
+        with _patch_inspection_post(g, AsyncMock(side_effect=lambda *_args, **kwargs: inspect(**kwargs))):
             result: Final = await g.async_post_call_success_hook(
-                data={"input": [{"role": "user", "content": "run it"}]},
-                user_api_key_dict=UserAPIKeyAuth(),
-                response=ResponsesAPIResponse(id="resp_1", created_at=0, output=[call]),
+                data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
             )
 
-        sent: Final = post_mock.call_args.kwargs["json"]["messages"]
-        assert sent[-1] == {"role": "assistant", "content": "echo 123-45-6789"}
-        assert result.model_dump()["output"][0]["input"] == ""
+        output: Final = result.model_dump()["output"]
+        assert output[0]["content"][0]["text"] == redacted_message
+        assert [item["input"] for item in output[1:]] == [redacted_input, "pwd"]
+        assert data["metadata"]["cisco_ai_defense_chat_output_action"] == action
 
     @pytest.mark.asyncio
     async def test_redact_applies_to_all_choices_for_n_gt_1(self):

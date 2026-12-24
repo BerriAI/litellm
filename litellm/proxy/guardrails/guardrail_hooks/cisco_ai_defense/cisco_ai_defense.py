@@ -422,25 +422,51 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return response
 
         response_messages: Final = self._extract_response_messages(response)
-        if not response_messages:
+        custom_tool_calls: Final = tuple(
+            item
+            for item in self._field_list(response, "output")
+            if self._field(item, "type") == "custom_tool_call" and self._field(item, "input")
+        )
+        if not response_messages and not custom_tool_calls:
             verbose_proxy_logger.debug(
                 "Cisco AI Defense guardrail: no response content to scan, skipping post-call analysis"
             )
             return response
 
-        request_messages: Final = self._extract_inspect_messages_from_request(data)
-        conversation: Final = request_messages + response_messages
-
-        await self._inspect_chat(
-            messages=conversation,
-            request_data=data,
-            user_api_key_dict=user_api_key_dict,
-            direction="output",
-            response_obj=response,
-        )
+        if response_messages:
+            request_messages: Final = self._extract_inspect_messages_from_request(data)
+            await self._inspect_chat(
+                messages=request_messages + response_messages,
+                request_data=data,
+                user_api_key_dict=user_api_key_dict,
+                direction="output",
+                response_obj=response,
+            )
+        for custom_tool_call in custom_tool_calls:
+            await self._inspect_custom_tool_input(custom_tool_call, data, user_api_key_dict)
 
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
         return response
+
+    async def _inspect_custom_tool_input(
+        self,
+        custom_tool_call: object,
+        request_data: dict[str, object],  # mutable-ok: the shared inspection records its verdict on the request
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> None:
+        text: Final = self._field(custom_tool_call, "input")
+        if not isinstance(text, str):
+            return
+        message: Final = Message(content=text)
+        await self._inspect_chat(
+            messages=[{"role": "assistant", "content": text}],
+            request_data=request_data,
+            user_api_key_dict=user_api_key_dict,
+            direction="output",
+            response_obj=ModelResponse(choices=[Choices(message=message)]),
+        )
+        if message.content != text:
+            self._set_field(custom_tool_call, "input", message.content)
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -1155,6 +1181,12 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         if not isinstance(metadata_store, dict):
             return
         prefix: Final = f"cisco_ai_defense_{context.surface}_{context.direction}"
+        flagged: Final = CiscoAIDefenseGuardrail._field(request_data["metadata"], f"{prefix}_action") in (
+            _ACTION_BLOCK,
+            _ACTION_REDACT,
+        )
+        if context.direction == "output" and flagged and verdict.action == _ACTION_ALLOW:
+            return
         metadata_store[f"{prefix}_is_safe"] = verdict.is_safe
         if verdict.action:
             metadata_store[f"{prefix}_action"] = verdict.action
@@ -1720,16 +1752,15 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return True
 
     @staticmethod
-    def _clear_arguments_field(obj: object, key: str = "arguments") -> None:
-        """Clear a tool call's text: JSON ``arguments`` become ``"{}"``, a custom tool's ``input`` becomes empty."""
+    def _clear_arguments_field(obj: object) -> None:
+        """Set ``obj.arguments`` (or ``obj["arguments"]``) to ``"{}"``."""
         if obj is None:
             return
-        cleared: Final = "{}" if key == "arguments" else ""
         if isinstance(obj, dict):
-            obj[key] = cleared
+            obj["arguments"] = "{}"
             return
         try:
-            setattr(obj, key, cleared)
+            setattr(obj, "arguments", "{}")
         except (AttributeError, TypeError, ValueError):
             pass
 
@@ -1778,8 +1809,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             return False
         applied = False
         for index, item in enumerate(output_items):
-            args_key = "input" if self._field(item, "type") == "custom_tool_call" else "arguments"
-            args = self._field(item, args_key)
             if hosted_web_tool_arguments(item):
                 output_items[index] = with_web_search_call_arguments(item, "{}")  # rebind-ok: in-place redaction
                 applied = True
@@ -1798,8 +1827,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                                 applied = True
                             except (AttributeError, TypeError, ValueError):
                                 continue
+            args = item.get("arguments") if isinstance(item, dict) else getattr(item, "arguments", None)
             if isinstance(args, str) and args:
-                self._clear_arguments_field(item, args_key)
+                self._clear_arguments_field(item)
                 applied = True
         return applied
 
@@ -2135,7 +2165,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                     value = pget(key)
                     if isinstance(value, str) and value:
                         output_parts.append(value)
-            args = get("input" if get("type") == "custom_tool_call" else "arguments")
+            args = get("arguments")
             if isinstance(args, str) and args:
                 output_parts.append(args)
             direct = get("text")
@@ -2176,6 +2206,13 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         if isinstance(obj, dict):
             return obj.get(key)
         return getattr(obj, key, None)
+
+    @staticmethod
+    def _set_field(obj: object, key: str, value: object) -> None:
+        if isinstance(obj, dict):
+            obj[key] = value  # rebind-ok: a redaction must land on the reply it scanned
+        else:
+            setattr(obj, key, value)
 
     @classmethod
     def _field_list(cls, obj: object, key: str) -> list[object]:
