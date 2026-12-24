@@ -102,6 +102,7 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
 )
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
+from litellm.repositories.chunked_in import update_many_in
 from litellm.repositories.database import Database
 from litellm.router import Router
 from litellm.router_api import deployment_usable_by_team
@@ -1059,8 +1060,12 @@ async def _save_health_check_results_if_changed(
         and not _should_persist_health_check_result(result, latest_checks_map)
     ]
     if refresh_unchanged and confirmed:
-        await prisma_client.db.litellm_healthchecktable.update_many(
-            where={"health_check_id": {"in": confirmed}}, data={"updated_at": datetime.now(timezone.utc)}
+        _ = await update_many_in(
+            prisma_client.db.litellm_healthchecktable,
+            "health_check_id",
+            confirmed,
+            data={"updated_at": datetime.now(timezone.utc)},
+            atomicity="per_chunk_ok",
         )
     writes: Final = tuple(
         prisma_client.save_health_check_result(
