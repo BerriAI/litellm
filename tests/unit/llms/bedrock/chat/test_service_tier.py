@@ -517,20 +517,18 @@ def test_completion_bills_the_requested_service_tier_when_a_bedrock_attempt_shar
     bedrock_request_sent.clear()
     openai_request_sent.clear()
 
-    record_dropped_tier: Final = Logging.record_service_tier_dropped_before_sending
+    class LoggingThatRecordsOnceTheWinnerIsInFlight(Logging):
+        def record_service_tier_dropped_before_sending(self) -> None:
+            bedrock_attempt_started.set()
+            assert openai_request_sent.wait(timeout=10), "the winning attempt must be in flight first"
+            super().record_service_tier_dropped_before_sending()
 
-    def record_once_the_winner_is_in_flight(*args: object) -> None:
-        bedrock_attempt_started.set()
-        assert openai_request_sent.wait(timeout=10), "the winning attempt must be in flight first"
-        record_dropped_tier(*args)
-
-    monkeypatch.setattr(Logging, "record_service_tier_dropped_before_sending", record_once_the_winner_is_in_flight)
-    shared_logging: Final = Logging(
+    shared_logging: Final = LoggingThatRecordsOnceTheWinnerIsInFlight(
         model="openai/gpt-5",
         messages=[{"role": "user", "content": "Hello!"}],
         stream=False,
         call_type="completion",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="shared-call",
         function_id="shared-function",
     )
