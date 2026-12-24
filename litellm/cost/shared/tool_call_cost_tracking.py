@@ -12,6 +12,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
+from litellm.cost.shared.rust_routes import rust_azure_assistant_tools_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.web_search_requests import (
     get_anthropic_web_search_requests_from_response,
@@ -95,6 +96,23 @@ def _usage_reports_server_side_web_search_calls(usage: Usage) -> bool:
         return False
     calls: Final = details.get("web_search_calls")
     return isinstance(calls, int) and calls > 0
+
+
+_NOT_PLAIN_NUMBERS: Final = (float("nan"), float("nan"))
+
+
+def _stored_gigabyte_days(vector_store_usage: object) -> tuple[float, float] | None:
+    """``storage_gb`` and ``days`` of a vector store usage, each 0 when unset. None for a usage that is not a dict,
+    which bills nothing, and ``_NOT_PLAIN_NUMBERS`` for a count that is not a number."""
+    if not isinstance(vector_store_usage, dict):
+        return None
+    gigabytes: Final[object] = vector_store_usage.get("storage_gb", 0.0)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the usage is an untyped dict
+    days: Final[object] = vector_store_usage.get("days", 0.0)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the usage is an untyped dict
+    if isinstance(gigabytes, bool) or isinstance(days, bool):
+        return _NOT_PLAIN_NUMBERS
+    if not isinstance(gigabytes, (int, float)) or not isinstance(days, (int, float)):
+        return _NOT_PLAIN_NUMBERS
+    return float(gigabytes), float(days)
 
 
 class StandardBuiltInToolCostTracking:
@@ -517,6 +535,13 @@ class StandardBuiltInToolCostTracking:
         if custom_llm_provider != "azure":
             return 0.0
 
+        if deployment_row is None:
+            rust_cost: Final = StandardBuiltInToolCostTracking._rust_azure_assistant_costs(
+                model, standard_built_in_tools_params
+            )
+            if rust_cost is not None:
+                return rust_cost
+
         model_info: Final = deployment_row or StandardBuiltInToolCostTracking._safe_get_model_info(
             model=model, custom_llm_provider=custom_llm_provider
         )
@@ -533,6 +558,24 @@ class StandardBuiltInToolCostTracking:
         )
 
         return total_cost
+
+    @staticmethod
+    def _rust_azure_assistant_costs(
+        model: str, standard_built_in_tools_params: StandardBuiltInToolsParams
+    ) -> float | None:
+        """The Rust cost core's price for the add-ons. None when a count is not a plain number, which Python reads
+        its own way."""
+        vector_store_usage: Final[object] = standard_built_in_tools_params.get("vector_store_usage", None)
+        storage: Final = _stored_gigabyte_days(vector_store_usage) if vector_store_usage else None
+        if storage is _NOT_PLAIN_NUMBERS:
+            return None
+        input_tokens, output_tokens = StandardBuiltInToolCostTracking._extract_token_counts(
+            standard_built_in_tools_params.get("computer_use_usage", {})
+        )
+        sessions: Final = StandardBuiltInToolCostTracking._safe_convert_to_int(
+            standard_built_in_tools_params.get("code_interpreter_sessions", None)
+        )
+        return rust_azure_assistant_tools_cost(model, storage, (input_tokens or 0, output_tokens or 0), sessions or 0)
 
     @staticmethod
     def _extract_file_search_params(

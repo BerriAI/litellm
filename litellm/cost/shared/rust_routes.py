@@ -6,6 +6,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Final
 
+from litellm.constants import (
+    AZURE_COMPUTER_USE_INPUT_COST_PER_1K_TOKENS,
+    AZURE_COMPUTER_USE_OUTPUT_COST_PER_1K_TOKENS,
+    AZURE_FILE_SEARCH_COST_PER_GB_PER_DAY,
+    AZURE_VECTOR_STORE_COST_PER_GB_PER_DAY,
+    OPENAI_FILE_SEARCH_COST_PER_1K_CALLS,
+)
 from litellm.cost.shared.billed_usage import billed_usage
 from litellm.cost.shared.pricing_bridge import billed_at
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
@@ -251,5 +258,38 @@ def rust_returned_image_cost(
         "image",
         _header(model, custom_llm_provider),
         {"returned_images": returned_images, "billable_input_images": billable_input_images},
+    )
+    return None if receipt is None else receipt.total
+
+
+def rust_vector_store_search_cost(model: str, custom_llm_provider: str) -> tuple[float, float] | None:
+    """The cost of one vector store search, the query price on the store's cost map row."""
+    return _split(price_query("vector_store_search", _header(model, custom_llm_provider), {}))
+
+
+def rust_azure_assistant_tools_cost(
+    model: str,
+    vector_store: tuple[float, float] | None,
+    computer_use_tokens: tuple[int, int],
+    code_interpreter_sessions: int,
+) -> float | None:
+    """The cost of the Azure Assistants add-ons: stored vector store gigabyte days, computer use tokens and code
+    interpreter sessions."""
+    receipt: Final = price_query(
+        "assistant_tools",
+        _header(model, "azure"),
+        {
+            "vector_store": None if vector_store is None else {"gigabytes": vector_store[0], "days": vector_store[1]},
+            "computer_use": {"input_tokens": computer_use_tokens[0], "output_tokens": computer_use_tokens[1]},
+            "code_interpreter_sessions": code_interpreter_sessions,
+            "container": {"model": "azure/container", "provider": "azure"},
+            "defaults": {
+                "vector_store_per_gb_per_day": AZURE_VECTOR_STORE_COST_PER_GB_PER_DAY,
+                "computer_use_input_per_1k_tokens": AZURE_COMPUTER_USE_INPUT_COST_PER_1K_TOKENS,
+                "computer_use_output_per_1k_tokens": AZURE_COMPUTER_USE_OUTPUT_COST_PER_1K_TOKENS,
+                "file_search_per_gb_per_day": AZURE_FILE_SEARCH_COST_PER_GB_PER_DAY,
+                "file_search": OPENAI_FILE_SEARCH_COST_PER_1K_CALLS,
+            },
+        },
     )
     return None if receipt is None else receipt.total
