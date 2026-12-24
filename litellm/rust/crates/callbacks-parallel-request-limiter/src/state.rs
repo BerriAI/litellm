@@ -226,7 +226,12 @@ mod tests {
         let due_on_return = state.last_borrower_returns_released_slot();
 
         assert_eq!(
-            (lent_while_owned, deferred, lent_after_owner_let_go, due_on_return),
+            (
+                lent_while_owned,
+                deferred,
+                lent_after_owner_let_go,
+                due_on_return
+            ),
             (true, true, false, true)
         );
     }
