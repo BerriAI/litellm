@@ -185,8 +185,10 @@ def first_output_miss_or(error: Exception) -> Exception:
     return error if due is None or time.monotonic() < due.at else due.missed()
 
 
-def _capped(timeout: float | None, remaining: float) -> float:
-    return remaining if timeout is None else min(timeout, remaining)
+def _capped(timeout: float | None, remaining: float) -> float | None:
+    if timeout is None:
+        return remaining if remaining <= threading.TIMEOUT_MAX else None
+    return min(timeout, remaining)
 
 
 def _uncap(request: httpx.Request | httpcore.Request) -> None:

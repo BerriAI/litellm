@@ -12,7 +12,8 @@
 //! `process_*`, `python_*` and `platform` collectors, which a Rust process has no counterpart of;
 //! the metrics the proxy records outside the success and failure logs and the proxy failure hook
 //! (budgets, the dynamic limiter's shares, and the fallback counters the router's fallback events
-//! feed) are not recorded yet; and a scrape is always answered in the text format, as a scraper
+//! feed) are not recorded yet; the count of responses a provider filtered is declared but not
+//! recorded yet; and a scrape is always answered in the text format, as a scraper
 //! that asks for OpenMetrics still reads it.
 
 use std::{

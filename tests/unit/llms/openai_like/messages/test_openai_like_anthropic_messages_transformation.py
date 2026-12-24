@@ -568,3 +568,33 @@ def test_safeguards_reach_an_openai_like_host_with_only_the_client_betas(
         api_base="https://host/v1",
     )
     assert headers.get("anthropic-beta") == expected_beta, headers
+
+
+@pytest.mark.parametrize(
+    "field",
+    [{"server_timeout_minutes": 15}, {"resumption": {"type": "enabled"}}],
+)
+def test_openai_like_never_forwards_a_resumption_field_without_its_beta(
+    config: OpenAILikeAnthropicMessagesConfig, field: dict[str, object]
+) -> None:
+    allowed: Final = config.get_supported_anthropic_messages_params("some-model")
+    params: Final = {"max_tokens": 16, **{key: value for key, value in field.items() if key in allowed}}
+    messages: Final = [{"role": "user", "content": "hi"}]
+    headers, _ = config.validate_anthropic_messages_environment(
+        headers={},
+        model="some-model",
+        messages=messages,
+        optional_params=params,
+        litellm_params={},
+        api_key="k",
+        api_base="https://host/v1",
+    )
+    body: Final = config.transform_anthropic_messages_request(
+        model="some-model",
+        messages=messages,
+        anthropic_messages_optional_request_params=params,
+        litellm_params=GenericLiteLLMParams(),
+        headers=headers,
+    )
+    beta_sent: Final = "resumption-2026-10-08" in headers.get("anthropic-beta", "")
+    assert (next(iter(field)) in body) == beta_sent, (headers, body)
