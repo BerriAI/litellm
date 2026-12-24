@@ -4,10 +4,10 @@ Unit tests for cache settings management endpoints
 
 import asyncio
 import json
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 
 import litellm
 from litellm.proxy._types import LitellmTableNames, LitellmUserRoles
@@ -21,7 +21,6 @@ from litellm.proxy.management_endpoints.cache_settings_endpoints import (
     _merge_over_saved,
     _overlay_environment,
     _parse_stored_settings,
-    _redact_credentials,
     _resolve_cache_url_precedence,
     get_cache_settings,
     test_cache_connection,
@@ -1014,6 +1013,38 @@ async def test_test_cache_connection_survives_saved_lookup_failure(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_test_cache_connection_keeps_exact_cache_scope_away_from_the_redis_client() -> None:
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=None)
+    proxy_config: Final = MagicMock()
+    proxy_config.decrypt_db_variables = MagicMock(side_effect=lambda variables_dict: dict(variables_dict))
+    redis_client_class: Final = MagicMock()
+    redis_client_class.return_value.test_connection = AsyncMock(return_value={"status": "success", "message": "ok"})
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+        patch("litellm.caching.caching.RedisCache", redis_client_class),
+    ):
+        result: Final = await test_cache_connection(
+            request=CacheTestRequest(
+                cache_settings={
+                    "type": "redis",
+                    "host": "redis.internal",
+                    "port": "6379",
+                    "exact_cache_scope": "team",
+                }
+            ),
+            user_api_key_dict=_admin_auth(),
+        )
+
+    assert result.status == "success"
+    redis_client_class.assert_called_once()
+    assert redis_client_class.call_args.kwargs["host"] == "redis.internal"
+    assert "exact_cache_scope" not in redis_client_class.call_args.kwargs
+
+
+@pytest.mark.asyncio
 async def test_get_cache_settings_does_not_surface_non_display_env_credentials(monkeypatch):
     """The env overlay must not leak credential kwargs the UI does not manage.
 
@@ -1119,3 +1150,65 @@ async def test_test_cache_connection_does_not_replay_saved_password_to_new_host(
     # the stored password is NOT sent to the attacker-chosen host
     assert called_kwargs.get("password") != "realredispw"
     assert "password" not in called_kwargs
+
+
+@pytest.mark.asyncio
+async def test_update_cache_settings_rejects_invalid_exact_cache_scope_with_400() -> None:
+    from fastapi import HTTPException
+
+    mock_prisma: Final = MagicMock()
+    mock_prisma.db.litellm_cacheconfig.find_unique = AsyncMock(return_value=None)
+    proxy_config: Final = _mock_proxy_config_identity_crypto()
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+        patch("litellm.proxy.proxy_server.store_model_in_db", True),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await update_cache_settings(
+                request=CacheSettingsUpdateRequest(
+                    cache_settings={"type": "redis", "host": "localhost", "exact_cache_scope": "invalid"}
+                ),
+                user_api_key_dict=_admin_auth(),
+                litellm_changed_by=None,
+            )
+
+    assert exc_info.value.status_code == 400
+    assert "exact_cache_scope" in str(exc_info.value.detail)
+
+
+def test_merge_over_saved_preserves_exact_cache_scope_when_omitted() -> None:
+    saved: Final[dict[str, object]] = {"type": "redis", "host": "redis.example.com", "exact_cache_scope": "key"}
+    assert _merge_over_saved({"type": "redis", "host": "redis.example.com", "ttl": 60}, saved) == {
+        "type": "redis",
+        "host": "redis.example.com",
+        "ttl": 60,
+        "exact_cache_scope": "key",
+    }
+    assert _merge_over_saved(
+        {"type": "redis", "host": "redis.example.com", "exact_cache_scope": "team"}, saved
+    ) == {"type": "redis", "host": "redis.example.com", "exact_cache_scope": "team"}
+
+
+@pytest.mark.asyncio
+async def test_load_config_populates_redis_env_defaults_when_cache_params_only_sets_exact_cache_scope(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("litellm_settings:\n  cache: true\n  cache_params:\n    exact_cache_scope: key\n")
+    monkeypatch.setenv("REDIS_HOST", "redis.internal")
+    monkeypatch.setenv("REDIS_PORT", "6380")
+    captured: list[dict[str, object]] = []
+    config: Final = ProxyConfig()
+
+    def _capture_init_cache(cache_params: dict[str, object], enable_redis_auth_cache: bool = False) -> None:
+        captured.append(dict(cache_params))
+
+    monkeypatch.setattr(config, "init_cache", _capture_init_cache)
+    await config.load_config(router=None, config_file_path=str(config_file))
+
+    assert captured == [{"exact_cache_scope": "key", "type": "redis", "host": "redis.internal", "port": "6380"}]

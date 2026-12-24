@@ -16,7 +16,7 @@ from litellm_enterprise.types.proxy.audit_logging_endpoints import (
     PaginatedAuditLogResponse,
 )
 
-from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth, masked_audit_log_value
+from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth, masked_audit_log_value
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import AuditLogRepository
@@ -25,6 +25,19 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
 router = APIRouter()
+
+_AUDIT_READ_ROLES: Final = (
+    LitellmUserRoles.PROXY_ADMIN,
+    LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
+)
+
+
+def _require_audit_log_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
+    if user_api_key_dict.user_role not in _AUDIT_READ_ROLES:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Only proxy admins can access audit logs."},
+        )
 
 
 def _stored_value(value: object) -> object:
@@ -120,6 +133,7 @@ async def get_audit_logs(
         description="Column to sort by (e.g. 'updated_at', 'action', 'table_name')",
     ),
     sort_order: str = Query("desc", description="Sort order ('asc' or 'desc')"),
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     """
     Get all audit logs with filtering and pagination.
@@ -129,6 +143,7 @@ async def get_audit_logs(
     Note: object_team_id and object_key_hash use Prisma JSON path filtering,
     which requires PostgreSQL.
     """
+    _require_audit_log_admin(user_api_key_dict)
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -218,6 +233,7 @@ async def get_audit_log_by_id(
     Raises:
         HTTPException: If the audit log is not found or if there's a database connection error
     """
+    _require_audit_log_admin(user_api_key_dict)
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:

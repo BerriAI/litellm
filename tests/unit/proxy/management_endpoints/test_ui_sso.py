@@ -43,6 +43,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     TeamMappings,
 )
 from tests._master_key import MASTER_KEY
+from tests.unit.proxy.auth._user_table import UserTable, prisma_over, user_row
 
 
 def _sso_http_handler(route: Callable[[httpx.Request], httpx.Response] | None = None) -> AsyncHTTPHandler:
@@ -1866,7 +1867,7 @@ def test_sso_lookup_user_ids_never_offers_a_blank_id(
 
 
 @pytest.mark.asyncio
-async def test_get_user_info_from_db_user_not_exists_creates_user():
+async def test_get_user_info_from_db_user_not_exists_creates_user() -> None:
     """
     Test that get_user_info_from_db creates a new user when user doesn't exist in DB.
 
@@ -1879,6 +1880,7 @@ async def test_get_user_info_from_db_user_not_exists_creates_user():
     from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
 
     prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=None)
     user_api_key_cache = MagicMock()
     proxy_logging_obj = MagicMock()
     user_email = "newuser@example.com"
@@ -1958,7 +1960,7 @@ async def test_get_user_info_from_db_user_not_exists_creates_user():
 
 
 @pytest.mark.asyncio
-async def test_get_user_info_from_db_user_exists_updates_user():
+async def test_get_user_info_from_db_user_exists_updates_user() -> None:
     """
     Test that get_user_info_from_db updates existing user when user exists in DB.
 
@@ -1971,6 +1973,7 @@ async def test_get_user_info_from_db_user_exists_updates_user():
     from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
 
     prisma_client = MagicMock()
+    prisma_client.db.litellm_usertable.find_first = AsyncMock(return_value=None)
     user_api_key_cache = MagicMock()
     proxy_logging_obj = MagicMock()
     user_email = "existing@example.com"
@@ -2149,7 +2152,12 @@ async def test_get_user_info_from_db_keeps_reading_a_database_outage_as_no_accou
 @pytest.mark.asyncio
 async def test_get_user_info_from_db_keeps_the_matched_account_when_its_update_hits_a_database_outage() -> None:
     matched: Final = LiteLLM_UserTable(user_id="existing-user", user_email="existing@example.com")
-    prisma_client: Final = MagicMock(**{"db.litellm_usertable.update_many": AsyncMock(side_effect=_database_outage())})
+    prisma_client: Final = MagicMock(
+        **{
+            "db.litellm_usertable.update_many": AsyncMock(side_effect=_database_outage()),
+            "db.litellm_usertable.find_first": AsyncMock(return_value=None),
+        }
+    )
 
     assert await _sso_user_info_from_db(None, prisma_client, cached_user=matched) is matched
 
@@ -3994,6 +4002,138 @@ class TestCLIKeyRegenerationFlow:
                 'action="https://test.example.com/sso/cli/complete/cli-session-4567890"'
                 in result.body.decode()
             )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("browser_team_choice", [True, False])
+    async def test_cli_sso_callback_offers_a_team_picker_only_when_the_flow_chooses_the_team_in_the_browser(
+        self, browser_team_choice: bool
+    ):
+        from litellm.proxy.management_endpoints.ui_sso import (
+            CLI_SSO_BROWSER_TEAM_CHOICE,
+            cli_sso_callback,
+        )
+
+        mock_request: Final = MagicMock(spec=Request)
+        mock_request.scope = {}
+        mock_request.base_url = "http://internal-proxy.local/"
+        mock_cache: Final = MagicMock(redis_cache=None)
+        mock_cache.get_cache.return_value = {
+            "poll_secret_hash": "poll-secret-hash",
+            "user_code_hash": "user-code-hash",
+            "sso_complete": False,
+            "user_code_verified": False,
+            "session_data": None,
+            **({CLI_SSO_BROWSER_TEAM_CHOICE: True} if browser_team_choice else {}),
+        }
+        mock_prisma: Final = MagicMock()
+        mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
+            return_value=[
+                MagicMock(model_dump=lambda team_id=team_id, alias=alias: {"team_id": team_id, "team_alias": alias})
+                for team_id, alias in (("team-ops", "Ops <eu>"), ("team-claude", None), ("team-ops-us", "Ops <eu>"))
+            ]
+        )
+        with (
+            patch(
+                "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
+                return_value=LiteLLM_UserTable(
+                    user_id="dev-1", user_role="internal_user", teams=["team-claude", "team-ops", "team-ops-us"]
+                ),
+            ),
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),
+            patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
+            patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache),
+        ):
+            result: Final = await cli_sso_callback(
+                request=mock_request,
+                key="cli-session-4567890",
+                result=CustomOpenID(id="dev-1", email="dev-1@example.com", team_ids=[]),
+            )
+
+        page: Final = result.body.decode()
+        if not browser_team_choice:
+            assert 'name="team_id"' not in page
+            return
+        assert (
+            '<select id="team_id" name="team_id" required>'
+            '<option value="" disabled selected>Choose a team</option>'
+            '<option value="team-ops">Ops &lt;eu&gt; (team-ops)</option>'
+            '<option value="team-claude">team-claude</option>'
+            '<option value="team-ops-us">Ops &lt;eu&gt; (team-ops-us)</option>'
+            "</select>"
+        ) in page
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("posted_team_id", "chosen_team_id", "stored_teams"),
+        [("team-claude", "team-claude", ["team-claude", "team-ops"]), ("", None, ["team-ops", "team-claude"])],
+        ids=["chosen", "not_posted"],
+    )
+    async def test_cli_sso_complete_records_the_team_chosen_in_the_browser(
+        self, posted_team_id: str, chosen_team_id: str | None, stored_teams: list[str]
+    ):
+        from litellm.proxy.management_endpoints.ui_sso import (
+            CLI_SSO_BROWSER_TEAM_CHOICE,
+            CLI_SSO_CHOSEN_TEAM_ID,
+            _hash_cli_sso_secret,
+            _normalize_cli_sso_user_code,
+            cli_sso_complete,
+        )
+
+        mock_request: Final = MagicMock(spec=Request)
+        mock_request.body = AsyncMock(
+            return_value=f"user_code=ABCD-EFGH&browser_complete_token=browser-token&team_id={posted_team_id}".encode()
+        )
+        mock_cache: Final = MagicMock(redis_cache=None)
+        mock_cache.get_cache.return_value = {
+            "poll_secret_hash": _hash_cli_sso_secret("poll-secret"),
+            "user_code_hash": _hash_cli_sso_secret(_normalize_cli_sso_user_code("ABCD-EFGH")),
+            "browser_complete_token_hash": _hash_cli_sso_secret("browser-token"),
+            "sso_complete": True,
+            "user_code_verified": False,
+            "session_data": {"user_id": "dev-1", "teams": ["team-ops", "team-claude"]},
+            CLI_SSO_BROWSER_TEAM_CHOICE: True,
+        }
+
+        with patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache):
+            result: Final = await cli_sso_complete(request=mock_request, login_id="cli-session-4567890")
+
+        assert result.status_code == 200
+        stored: Final = mock_cache.set_cache.call_args.kwargs["value"]
+        assert stored["user_code_verified"] is True
+        assert stored[CLI_SSO_CHOSEN_TEAM_ID] == chosen_team_id
+        assert stored["session_data"]["teams"] == stored_teams
+
+    @pytest.mark.asyncio
+    async def test_cli_sso_complete_refuses_a_team_the_user_is_not_on(self):
+        from litellm.proxy.management_endpoints.ui_sso import (
+            CLI_SSO_BROWSER_TEAM_CHOICE,
+            _hash_cli_sso_secret,
+            _normalize_cli_sso_user_code,
+            cli_sso_complete,
+        )
+
+        mock_request: Final = MagicMock(spec=Request)
+        mock_request.body = AsyncMock(
+            return_value=b"user_code=ABCD-EFGH&browser_complete_token=browser-token&team_id=team-finance"
+        )
+        mock_cache: Final = MagicMock(redis_cache=None)
+        mock_cache.get_cache.return_value = {
+            "poll_secret_hash": _hash_cli_sso_secret("poll-secret"),
+            "user_code_hash": _hash_cli_sso_secret(_normalize_cli_sso_user_code("ABCD-EFGH")),
+            "browser_complete_token_hash": _hash_cli_sso_secret("browser-token"),
+            "sso_complete": True,
+            "user_code_verified": False,
+            "session_data": {"user_id": "dev-1", "teams": ["team-ops", "team-claude"]},
+            CLI_SSO_BROWSER_TEAM_CHOICE: True,
+        }
+
+        with patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache):
+            with pytest.raises(HTTPException) as exc_info:
+                await cli_sso_complete(request=mock_request, login_id="cli-session-4567890")
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail == "Choose one of the teams you belong to"
+        mock_cache.set_cache.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_cli_poll_key_returns_teams_for_selection(self):
@@ -7958,7 +8098,7 @@ class TestCliSsoAttributionMetadata:
         get_user_info_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_cli_sso_callback_persists_attribution_metadata(self, monkeypatch):
+    async def test_cli_sso_callback_persists_attribution_metadata(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from litellm.proxy._types import LiteLLM_UserTable
         from litellm.proxy.management_endpoints import ui_sso
 
@@ -7982,7 +8122,7 @@ class TestCliSsoAttributionMetadata:
             id="test-user-123",
             email="test@example.com",
             team_ids=[],
-            extra_fields={"employment_type": "contractor"},
+            extra_fields={"employment_type": "contract\x00or"},
         )
         mock_cache = MagicMock(redis_cache=None)
         mock_cache.get_cache.return_value = {
@@ -7993,9 +8133,8 @@ class TestCliSsoAttributionMetadata:
             "session_data": None,
         }
         mock_prisma = MagicMock()
-        mock_prisma.db.litellm_usertable.find_unique = AsyncMock(
-            return_value=MagicMock(metadata={"auth_provider": "generic"})
-        )
+        saved_metadata: Final = json.loads('{"level":' * 110 + '"recorded"' + '}' * 110)
+        mock_prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(metadata=saved_metadata))
         mock_prisma.db.litellm_usertable.update_many = AsyncMock()
         mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
             return_value=[
@@ -8044,8 +8183,9 @@ class TestCliSsoAttributionMetadata:
         update_data = mock_prisma.db.litellm_usertable.update_many.call_args.kwargs[
             "data"
         ]
-        assert update_data["metadata"]["acme_employment_type"] == "contractor"
-        assert update_data["metadata"]["auth_provider"] == "generic"
+        metadata: Final = json.loads(update_data["metadata"])
+        assert metadata["acme_employment_type"] == "contractor"
+        assert metadata == {**saved_metadata, "acme_employment_type": "contractor"}
 
     @pytest.mark.asyncio
     async def test_cli_poll_key_returns_attribution_metadata(self, monkeypatch):
@@ -10921,3 +11061,139 @@ async def test_cli_sso_login_never_serves_the_admin_login_form_on_a_ui_disabled_
     body = response.body.decode()
     assert "Admin UI is Disabled" in body
     assert 'name="username"' not in body
+
+
+@pytest.mark.parametrize("value, expected", [(False, False), ("false", False), ("true", True), (None, None)])
+def test_generic_response_convertor_carries_email_verified(value: object, expected: bool | None) -> None:
+    from litellm.proxy.management_endpoints.ui_sso import generic_response_convertor
+
+    claim: Final[Mapping[str, object]] = {} if value is None else {"email_verified": value}
+    response: Final = {"preferred_username": "user-1", "email": "owner@example.com", "sub": "user-1", **claim}
+    jwt_handler: Final = MagicMock()
+    jwt_handler.get_all_jwt_team_ids.return_value = []
+
+    assert generic_response_convertor(response=response, jwt_handler=jwt_handler).email_verified is expected
+
+
+async def _sso_sign_in(table: UserTable, sso_id: str, email_verified: bool | None = None) -> object:
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
+
+    auth_checks.last_db_access_time.clear()
+    return await get_user_info_from_db(
+        result=CustomOpenID(id=sso_id, email="owner@example.com", team_ids=[], email_verified=email_verified),
+        prisma_client=prisma_over(table),
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+        user_email="owner@example.com",
+        user_defined_values={
+            "models": [],
+            "user_id": sso_id,
+            "user_email": "owner@example.com",
+            "max_budget": None,
+            "user_role": None,
+            "budget_duration": None,
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other_email, stored",
+    [("owner@example.com", None), ("other@example.com", "owner@example.com")],
+)
+async def test_repeat_sso_sign_in_stores_an_email_only_when_no_other_user_has_it(
+    other_email: str, stored: str | None
+) -> None:
+    table: Final = UserTable(user_row("owner", other_email, sso_user_id="idp-owner"), user_row("idp-new", None))
+
+    user: Final = await _sso_sign_in(table, "idp-new")
+
+    assert getattr(user, "user_id", None) == "idp-new"
+    assert table.row("idp-new").user_email == stored
+    assert table.row("owner").user_email == other_email
+    assert table.row("owner").sso_user_id == "idp-owner"
+
+
+class _EmailLookupDown(UserTable):
+    async def find_first(self, where: Mapping[str, object], include: object = None) -> LiteLLM_UserTable | None:
+        raise TimeoutError("user table timed out")
+
+
+@pytest.mark.asyncio
+async def test_sso_sign_in_keeps_the_user_when_the_email_in_use_check_fails() -> None:
+    table: Final = _EmailLookupDown(user_row("idp-new", "old@example.com", sso_user_id="idp-new"))
+
+    user: Final = await _sso_sign_in(table, "idp-new")
+
+    assert getattr(user, "user_id", None) == "idp-new"
+    assert table.row("idp-new").user_email == "old@example.com"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "owner_sso_user_id, email_verified, new_user_email",
+    [("idp-owner", None, None), (None, False, None), (None, None, None)],
+)
+async def test_first_sso_sign_in_creates_its_own_user_without_another_users_email(
+    owner_sso_user_id: str | None, email_verified: bool | None, new_user_email: str | None
+) -> None:
+    table: Final = UserTable(user_row("owner", "owner@example.com", sso_user_id=owner_sso_user_id))
+    links_owner: Final = owner_sso_user_id is None and email_verified is None
+
+    with patch("litellm.proxy.proxy_server.prisma_client", prisma_over(table)):
+        user: Final = await _sso_sign_in(table, "idp-new", email_verified=email_verified)
+
+    assert getattr(user, "user_id", None) == ("owner" if links_owner else "idp-new")
+    assert table.row("owner").sso_user_id == ("idp-new" if links_owner else owner_sso_user_id)
+    if not links_owner:
+        assert table.row("idp-new").user_email == new_user_email
+
+
+@pytest.mark.asyncio
+async def test_repeat_sso_sign_in_keeps_the_earlier_email_write_when_opted_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER", "true")
+    table: Final = UserTable(user_row("owner", "owner@example.com", sso_user_id="idp-owner"), user_row("idp-new", None))
+
+    await _sso_sign_in(table, "idp-new")
+
+    assert table.row("idp-new").user_email == "owner@example.com"
+
+
+@pytest.mark.asyncio
+async def test_repeat_sso_sign_in_with_an_unchanged_email_runs_no_email_lookup() -> None:
+    table: Final = UserTable(user_row("idp-new", "Owner@Example.com", sso_user_id="idp-new"))
+
+    await _sso_sign_in(table, "idp-new")
+
+    assert table.first_lookups == []
+
+
+@pytest.mark.asyncio
+async def test_sso_sign_in_with_custom_values_missing_user_id_finds_the_existing_user() -> None:
+    from litellm.proxy.auth import auth_checks
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
+
+    auth_checks.last_db_access_time.clear()
+    table: Final = UserTable(user_row("idp-new", "owner@example.com", sso_user_id="idp-new"))
+
+    user: Final = await get_user_info_from_db(
+        result=CustomOpenID(id="idp-new", email="owner@example.com", team_ids=[]),
+        prisma_client=prisma_over(table),
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+        user_email="owner@example.com",
+        user_defined_values={
+            "models": [],
+            "user_email": "owner@example.com",
+            "max_budget": None,
+            "user_role": None,
+            "budget_duration": None,
+        },
+        alternate_user_id="idp-new",
+    )
+
+    assert getattr(user, "user_id", None) == "idp-new"
+

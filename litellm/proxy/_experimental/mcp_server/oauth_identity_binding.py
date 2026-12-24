@@ -14,7 +14,9 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
+from urllib.parse import urlparse
 
+import httpx
 import jwt
 from fastapi import HTTPException
 from jwt.types import Options
@@ -22,6 +24,13 @@ from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.litellm_core_utils.url_utils import (
+    SSRFError,
+    _origin_of,
+    async_get_configured_url,
+    async_safe_get,
+    origins_kept_by_redirect,
+)
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer
@@ -100,8 +109,8 @@ async def _fetch_issuer_jwks(binding: MCPOAuthIdentityBinding) -> Sequence[Mappi
     cached: Final = await _jwks_cache.async_get_cache(jwks_url)
     if isinstance(cached, list):
         return cached
-    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
-    response: Final = await client.get(jwks_url)
+    on_issuer_origin: Final = _origin_of(jwks_url, allow_userinfo=True) in origins_kept_by_redirect(binding.issuer)
+    response: Final = await _get_identity_document(jwks_url, configured=bool(binding.jwks_url) or on_issuer_origin)
     response.raise_for_status()
     document: Final = response.json()
     keys: Final = document.get("keys") if isinstance(document, dict) else None
@@ -111,10 +120,22 @@ async def _fetch_issuer_jwks(binding: MCPOAuthIdentityBinding) -> Sequence[Mappi
     return keys
 
 
+async def _get_identity_document(url: str, *, configured: bool) -> httpx.Response:
+    """GET a configured issuer URL as typed, or any other URL through the URL policy."""
+    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
+    try:
+        return await (async_get_configured_url if configured else async_safe_get)(client, url)
+    except SSRFError as exc:
+        verbose_logger.warning("MCP OAuth identity binding: request to %s refused: %s", urlparse(url).hostname, exc)
+        raise SSRFError(
+            f"request to {urlparse(url).hostname} was refused by the URL policy; "
+            "add the host to `user_url_allowed_hosts` if it is a legitimate internal service"
+        ) from None
+
+
 async def _discover_jwks_url(issuer: str) -> str:
     discovery_url: Final = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
-    client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.Oauth2Check)
-    response: Final = await client.get(discovery_url)
+    response: Final = await _get_identity_document(discovery_url, configured=True)
     response.raise_for_status()
     metadata: Final = response.json()
     jwks_uri: Final = metadata.get("jwks_uri") if isinstance(metadata, dict) else None

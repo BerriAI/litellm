@@ -28,7 +28,6 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.authz_code_refr
     AuthorizationCodeTokenUnreachable,
 )
 from litellm.proxy._experimental.mcp_server.outbound_credentials.dual_cache_token_backend import (
-    AsyncCache,
     DualCacheTokenCacheBackend,
 )
 from litellm.proxy._experimental.mcp_server.outbound_credentials.oauth_token_store import (
@@ -109,18 +108,35 @@ async def _persist_credential(
 
 
 async def _post_token_endpoint(
-    url: str, form: dict[str, str], headers: dict[str, str]
+    url: str,
+    form: dict[str, str],
+    headers: dict[str, str],
+    *,
+    server: MCPServer | None = None,
 ) -> AuthorizationCodeTokenSuccess | AuthorizationCodeTokenDenied | AuthorizationCodeTokenUnreachable:
     from litellm.llms.custom_httpx.http_handler import (  # noqa: PLC0415
         get_async_httpx_client,  # pyright: ignore
+    )
+    from litellm.proxy._experimental.mcp_server.oauth_utils import (  # noqa: PLC0415
+        post_mcp_oauth_endpoint,
+        should_follow_mcp_oauth_redirects,
+        validate_mcp_oauth_endpoint,
     )
     from litellm.types.llms.custom_http import httpxSpecialProvider  # noqa: PLC0415
 
     provider: Final = httpxSpecialProvider.Oauth2Check
     request_headers: Final = {"Accept": "application/json", **headers}
     try:
+        pinned_ips: Final = await validate_mcp_oauth_endpoint(url, server, "token")
         client: Final = get_async_httpx_client(llm_provider=provider)  # pyright: ignore
-        response: Final = await client.post(url, headers=request_headers, data=form)  # pyright: ignore
+        response: Final = await post_mcp_oauth_endpoint(
+            client,
+            url,
+            pinned_ips=pinned_ips,
+            headers=request_headers,
+            data=form,
+            follow_redirects=should_follow_mcp_oauth_redirects(),
+        )
         response.raise_for_status()  # pyright: ignore
     except httpx.HTTPStatusError as exc:
         verbose_logger.warning("MCP OAuth refresh token endpoint returned HTTP %s", exc.response.status_code)
@@ -263,8 +279,18 @@ def _build_per_user_oauth_token_store(
     server_lookup: ServerLookup,
 ) -> tuple[CachedOAuthTokenStore, bool]:
     backend, coordinator, uses_redis = _runtime_backend_and_coordinator()
+
+    async def _post_for_server(
+        server: MCPServer, url: str, form: dict[str, str], headers: dict[str, str]
+    ) -> AuthorizationCodeTokenSuccess | AuthorizationCodeTokenDenied | AuthorizationCodeTokenUnreachable:
+        return await _post_token_endpoint(url, form, headers, server=server)
+
     refresher: Final = AuthorizationCodeRefresher(
-        server_lookup, _post_token_endpoint, _persist_credential, revoke=_revoke_credential
+        server_lookup,
+        _post_token_endpoint,
+        _persist_credential,
+        revoke=_revoke_credential,
+        post_for_server=_post_for_server,
     )
     refreshing: Final = RefreshingTokenStore(
         V2PerUserTokenStore(partial(_read_bound_credential, server_lookup)), refresher, coordinator=coordinator

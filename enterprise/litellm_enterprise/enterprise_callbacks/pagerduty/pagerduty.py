@@ -12,11 +12,13 @@ However, this is under the enterprise license
 
 import asyncio
 import os
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Union
+from typing import Final, List, Optional, Union, cast
 
 from litellm._logging import verbose_logger
 from litellm.caching import DualCache
+from litellm.exceptions import MissingMessageRoleError
 from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -86,6 +88,9 @@ class PagerDutyAlerting(SlackAlerting):
         Record a failure event. Only send an alert to PagerDuty if the
         configured *failure* threshold is exceeded in the specified window.
         """
+        failure: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: callbacks get untyped kwargs
+        if isinstance(failure.get("exception"), MissingMessageRoleError):
+            return
         now = datetime.now(timezone.utc)
         standard_logging_payload: Optional[StandardLoggingPayload] = kwargs.get(
             "standard_logging_object"

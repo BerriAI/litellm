@@ -1798,6 +1798,7 @@ def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
         "LITELLM_MASTER_KEY",
         "LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY",
         "LITELLM_MIGRATE_FROM_MASTER_KEY",
+        "LITELLM_MIGRATE_FROM_SALT_KEY",
         "LITELLM_SALT_KEY",
         "WORKER_CONFIG",
         "DATABASE_URL",
@@ -1932,6 +1933,56 @@ async def test_proxy_startup_stops_when_the_requested_migration_fails(monkeypatc
     notices = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_MASTER_KEY" in record.message]
     assert len(notices) == 1
     assert "Could not migrate stored values" in notices[0]
+
+
+@pytest.mark.asyncio
+async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
+    prisma: Final = _PrismaClientWhoseDatabaseRejectsQueries()
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nobody@127.0.0.1:1/unreachable")
+    monkeypatch.setenv("DISABLE_PRISMA_HEALTH_CHECK_ON_STARTUP", "true")
+    monkeypatch.setenv("LITELLM_MIGRATE_FROM_SALT_KEY", "the-previous-salt-key")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-new-salt-key")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"),
+        pytest.raises(RuntimeError, match="permission denied"),
+    ):
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    assert len(notices) == 1
+    assert "Could not migrate stored values from the LITELLM_MIGRATE_FROM_SALT_KEY key" in notices[0]
+
+
+@pytest.mark.asyncio
+async def test_proxy_startup_says_a_lingering_migrate_from_salt_key_variable_can_be_deleted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy.proxy_server import proxy_startup_event
+
+    _boot_with_general_settings(monkeypatch, tmp_path, {"master_key": "sk-a-safe-master-key"})
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setenv("LITELLM_MIGRATE_FROM_SALT_KEY", "the-previous-salt-key")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "the-new-salt-key")
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        async with proxy_startup_event(FastAPI()):
+            pass
+
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
+    assert len(notices) == 1
+    assert "you may now delete LITELLM_MIGRATE_FROM_SALT_KEY" in notices[0]
 
 
 @pytest.mark.asyncio
@@ -6027,8 +6078,8 @@ async def test_model_info_v1_oci_secrets_not_leaked():
 
 def test_model_info_v1_list_skips_fastapi_jsonable_encoder(monkeypatch):
     """
-    /model/info serializes its multi-megabyte listing itself with orjson. FastAPI must not
-    re-walk the payload through `jsonable_encoder`, while values orjson cannot encode natively
+    /model/info serializes its multi-megabyte listing itself with meteorjson. FastAPI must not
+    re-walk the payload through `jsonable_encoder`, while values meteorjson cannot encode natively
     still come out as JSON.
     """
     created_at = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
@@ -8400,6 +8451,87 @@ async def test_batch_cost_poller_is_confirmed_before_serving(monkeypatch):
         assert batch_cost_poller_is_active() is True
         probe_where = mock_prisma_client.db.litellm_managedobjecttable.find_first.call_args[1]["where"]
         assert probe_where["batch_processed"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_bucket_name", "deployment_params", "poller_owns_it"),
+    (
+        ("batch-bucket", {}, True),
+        ("logs-bucket", {}, False),
+        ("team-bucket", {"gcs_bucket_name": "team-bucket"}, True),
+    ),
+    ids=(
+        "input_in_the_batch_bucket",
+        "input_in_the_logging_bucket_the_batch_bucket_overrides",
+        "input_in_the_deployment_bucket",
+    ),
+)
+async def test_the_started_batch_cost_poller_owns_a_vertex_batch_only_in_the_bucket_its_output_read_uses(
+    monkeypatch, input_bucket_name, deployment_params, poller_owns_it
+):
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    monkeypatch.setenv("GCS_BUCKET_NAME", "logs-bucket")
+    monkeypatch.setenv("GCS_BATCH_BUCKET_NAME", "batch-bucket")
+    from litellm.files.main import vertex_ai_files_instance
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+    from litellm.router import Router
+    from litellm.types.utils import LiteLLMBatch
+
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
+    mock_prisma_client.db.litellm_managedobjecttable.find_first = AsyncMock(return_value=None)
+    mock_proxy_logging = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    vertex_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gemini-3.5-flash-lite",
+                "litellm_params": {"model": "vertex_ai/gemini-3.5-flash-lite", **deployment_params},
+                "model_info": {"id": "batch-deployment"},
+            }
+        ]
+    )
+    batch_row: Final = MagicMock()
+    batch_row.unified_object_id = "8823717160934178816"
+    batch_row.file_purpose = "batch"
+    batch_row.batch_processed = False
+    batch_row.status = "validating"
+    batch_row.created_at = datetime.now(timezone.utc)
+    batch_row.file_object = LiteLLMBatch(
+        id="8823717160934178816",
+        completion_window="24h",
+        created_at=1,
+        endpoint="/v1/chat/completions",
+        input_file_id=(
+            f"gs://{input_bucket_name}/litellm-vertex-files/publishers/google/models/gemini-3.5-flash-lite/batch-input"
+        ),
+        object="batch",
+        status="validating",
+    ).model_dump_json()
+
+    with (
+        patch("litellm.proxy.proxy_server.proxy_config", _mock_scheduled_proxy_config()),
+        patch("litellm.proxy.proxy_server.store_model_in_db", False),
+        patch("litellm.proxy.proxy_server.llm_router", vertex_router),
+        patch("litellm.proxy.proxy_server.PROXY_BATCH_POLLING_ENABLED", True),
+        patch("litellm.constants.PROXY_BATCH_POLLING_ENABLED", True),
+        patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
+        patch.object(vertex_ai_files_instance, "BUCKET_NAME", "logs-bucket"),
+    ):
+        await ProxyStartupEvent.initialize_scheduled_background_jobs(
+            general_settings={"track_unmanaged_batch_cost": True},
+            prisma_client=mock_prisma_client,
+            proxy_budget_rescheduler_min_time=1,
+            proxy_budget_rescheduler_max_time=2,
+            proxy_batch_write_at=5,
+            proxy_logging_obj=mock_proxy_logging,
+        )
+
+        poller = proxy_server_module.scheduler.get_job("check_batch_cost_job").func.__self__
+        assert poller.owns_unmanaged_batch_cost(batch_row) is poller_owns_it
 
 
 @pytest.mark.asyncio
@@ -11200,6 +11332,17 @@ class TestTransformRequestBannedParams:
         assert response.status_code == 400, (
             f"Expected 400 for banned param '{banned}', got {response.status_code}: {response.json()}"
         )
+
+    def test_service_key_document_in_api_key_is_rejected(self, client: TestClient) -> None:
+        document: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+
+        response: Final = client.post(
+            "/utils/transform_request",
+            json={"call_type": "completion", "request_body": {"model": "sap/gpt-4o", "api_key": document}},
+        )
+
+        assert response.status_code == 400, response.text
+        assert "api_key is not allowed in request body" in response.json()["detail"]["error"]
 
 
 class TestTransformRequestOffEventLoop:

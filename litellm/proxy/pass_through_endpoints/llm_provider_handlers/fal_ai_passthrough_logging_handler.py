@@ -7,7 +7,7 @@ import httpx
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.fal_ai.cost_calculator import fal_ai_passthrough_cost, fal_ai_queue_base
+from litellm.llms.fal_ai.cost_calculator import fal_ai_passthrough_cost, fal_ai_passthrough_unit_rate, fal_ai_queue_base
 from litellm.proxy._types import PassThroughEndpointLoggingTypedDict
 from litellm.types.utils import ImageObject, ImageResponse
 
@@ -48,7 +48,11 @@ class FalAIPassthroughLoggingHandler:
                 if isinstance((url := part.get("url")), str)
             )
         )
-        response_cost: Final = fal_ai_passthrough_cost(model, request_body) if is_submit else None
+        response_cost: Final = (
+            fal_ai_passthrough_cost(model, request_body)
+            if is_submit and fal_ai_passthrough_unit_rate(model) is None
+            else None
+        )
         response._hidden_params["response_cost"] = response_cost  # pyright: ignore[reportPrivateUsage]  # the logger reads a precomputed cost off the response's hidden params
         logging_obj.model = model  # rebind-ok: the spend logger reads model and cost off the shared logging object
         logging_obj.model_call_details["model"] = model  # rebind-ok: same shared logging object

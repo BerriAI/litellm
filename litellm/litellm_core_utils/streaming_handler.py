@@ -317,6 +317,7 @@ class CustomStreamWrapper:
         self.replayed_service_tier = replayed_service_tier
         self.custom_llm_provider = custom_llm_provider
         self.logging_obj: LiteLLMLoggingObject = logging_obj
+        self._usage_recorded_before_this_stream: object = logging_obj.model_call_details.get("combined_usage_object")
         self.completion_stream = completion_stream
         self.sent_first_chunk = False
         self._choice_indexes_given_role: frozenset[int] = frozenset()
@@ -367,6 +368,7 @@ class CustomStreamWrapper:
         )  # GUARANTEE OPENAI HEADERS IN RESPONSE
 
         self._response_headers = _response_headers
+        self._response_cost_pending = False
         self.response_id: str | None = None
         self._ollama_response_ids = OllamaResponseIdNormalizer()
         self.received_model_id: str | None = None
@@ -2025,6 +2027,37 @@ class CustomStreamWrapper:
         if self.sent_last_chunk is True and not self.send_stream_usage:
             self._set_final_chunk_usage(chunk, estimate_unreported_usage=estimate_unreported_usage)
 
+    def defer_response_cost_to_stream_end(self) -> None:
+        self._response_cost_pending = True
+
+    def _final_response_cost_needs_pricing(self, complete_streaming_response: object) -> bool:
+        from litellm.litellm_core_utils.streaming_chunk_builder_utils import reported_cost_is_priced_by_calculator
+
+        if not self._response_cost_pending:
+            return False
+        self._response_cost_pending = False
+        built_cost: Final = (get_hidden_params(complete_streaming_response) or {}).get("response_cost")
+        if built_cost is not None:
+            self._hidden_params["response_cost"] = built_cost
+            return False
+        return not isinstance(complete_streaming_response, ModelResponse) or reported_cost_is_priced_by_calculator(
+            self.logging_obj
+        )
+
+    def _record_final_response_cost(self, complete_streaming_response: object) -> None:
+        if self._final_response_cost_needs_pricing(complete_streaming_response):
+            self._hidden_params["response_cost"] = self.logging_obj.response_cost_calculator(
+                result=complete_streaming_response
+            )
+
+    async def _async_record_final_response_cost(self, complete_streaming_response: object) -> None:
+        if not self._final_response_cost_needs_pricing(complete_streaming_response):
+            return
+        with anyio.CancelScope(shield=True):
+            self._hidden_params["response_cost"] = await asyncify(self.logging_obj.response_cost_calculator)(
+                result=complete_streaming_response
+            )
+
     def __next__(self) -> "ModelResponseStream":
         if self._closed:
             raise StopIteration
@@ -2149,6 +2182,7 @@ class CustomStreamWrapper:
                         getattr(complete_streaming_response, "usage"),
                     )
                     _stamp_served_service_tier(response, complete_streaming_response)
+                    self._record_final_response_cost(complete_streaming_response)
                     try:
                         _cache_copy = complete_streaming_response.model_copy(deep=True)
                         _log_copy = complete_streaming_response.model_copy(deep=True)
@@ -2414,6 +2448,7 @@ class CustomStreamWrapper:
                     getattr(complete_streaming_response, "usage"),
                 )
                 _stamp_served_service_tier(response, complete_streaming_response)
+                await self._async_record_final_response_cost(complete_streaming_response)
                 try:
                     _copy = complete_streaming_response.model_copy(deep=True)
                 except RuntimeError:
@@ -2456,17 +2491,19 @@ class CustomStreamWrapper:
                     complete_streaming_response,
                     cache_hit,
                 )
-            else:
+            elif self.logging_obj.claim_stream_success():
                 # prefer_async_handlers routes CustomLogger to async_success_handler
                 # when consumers use ``async for`` on sync-SDK streams. Legacy string
                 # callbacks still run via executor.submit inside dispatch_success_handlers.
-                asyncio.create_task(
-                    self.logging_obj.dispatch_success_handlers(
-                        complete_streaming_response,
-                        cache_hit=cache_hit,
-                        start_time=None,
-                        end_time=None,
-                        prefer_async_handlers=True,
+                self.logging_obj.track_stream_success_log(
+                    asyncio.create_task(
+                        self.logging_obj.dispatch_success_handlers(
+                            complete_streaming_response,
+                            cache_hit=cache_hit,
+                            start_time=None,
+                            end_time=None,
+                            prefer_async_handlers=True,
+                        )
                     )
                 )
 
@@ -2502,6 +2539,12 @@ class CustomStreamWrapper:
             )
         self._handle_stream_fallback_error(surfaced_error)
 
+    def _wrapped_stream_recorded_its_failure_usage(self) -> bool:
+        """A Responses API stream bridged to chat records the usage its provider reported for a failed response, and
+        its failure callback logs that usage, so a rebuild from the chunks seen here must not replace it."""
+        recorded: Final[object] = self.logging_obj.model_call_details.get("combined_usage_object")
+        return recorded is not None and recorded is not self._usage_recorded_before_this_stream
+
     def _record_partial_usage_for_failure(self) -> None:
         """
         A stream that breaks mid-flight still billed the provider for the chunks
@@ -2511,7 +2554,7 @@ class CustomStreamWrapper:
         later recovers via a router fallback overwrites this with the combined
         success log on the same request id, so this never double counts.
         """
-        if self.logging_obj is None or not self.chunks:
+        if self.logging_obj is None or not self.chunks or self._wrapped_stream_recorded_its_failure_usage():
             return
         try:
             partial_response: Final = litellm.stream_chunk_builder(

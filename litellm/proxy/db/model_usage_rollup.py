@@ -18,7 +18,7 @@ from litellm.constants import (
 )
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES, SpendLogsPayload
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
 
 if TYPE_CHECKING:
@@ -140,7 +140,7 @@ async def flush_model_usage_transactions(
     for attempt in range(n_retry_times + 1):
         try:
             async with _model_usage_batch(prisma_client) as batcher:
-                batcher.execute_raw(ROLLUP_LOCK_TIMEOUT_SQL, rollup_lock_timeout_setting())
+                batcher.execute_raw(rollup_lock_timeout_sql())
                 for key, grouped in groupby(ordered, key=lambda transaction: transaction.key):
                     entries = tuple(grouped)
                     spend = sum(entry.spend for entry in entries)

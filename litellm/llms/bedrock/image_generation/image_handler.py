@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -188,7 +189,7 @@ class BedrockImageGeneration(BaseAWSLLM):
         )
         return model_response
 
-    def _extract_headers_from_optional_params(self, optional_params: dict) -> dict:
+    def _extract_headers_from_optional_params(self, optional_params: dict) -> Mapping[str, str]:
         """
         Extract guardrail parameters from optional_params and convert them to headers.
         """
@@ -231,6 +232,7 @@ class BedrockImageGeneration(BaseAWSLLM):
             prepped (httpx.Request): The prepared request object
             body (bytes): The request body
         """
+        model_id_region: Final = self._get_unpinned_model_id_region(optional_params)
         boto3_credentials_info: Final = self._get_boto_credentials_from_optional_params(
             optional_params, model, bearer_token=bedrock_bearer_token(api_key)
         )
@@ -246,7 +248,7 @@ class BedrockImageGeneration(BaseAWSLLM):
         _, proxy_endpoint_url = self.get_runtime_endpoint(
             api_base=api_base,
             aws_bedrock_runtime_endpoint=boto3_credentials_info.aws_bedrock_runtime_endpoint,
-            aws_region_name=boto3_credentials_info.aws_region_name,
+            aws_region_name=model_id_region or boto3_credentials_info.aws_region_name,
         )
         proxy_endpoint_url = f"{proxy_endpoint_url}/model/{modelId}/invoke"
         data: Final = self._get_request_body(

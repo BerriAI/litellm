@@ -124,6 +124,32 @@ _INFERENCE_PROFILE_MINOR_RE: Final = re.compile(r":\d+$")
 _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
+_CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,8}")
+_CLAUDE_CODE_TAG_RE: Final = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+_CLAUDE_CODE_TURN_ORIGINS: Final = (
+    "human",
+    "sdk",
+    "scheduled",
+    "task_notification",
+    "auto_continuation",
+    "peer",
+    "host_synthetic",
+    "system",
+    "unknown",
+)
+_CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
+    {
+        "cc_version": re.compile(r"\d+\.\d+\.\d+(?:\.[0-9a-f]{3})?"),
+        "cch": re.compile(r"[0-9a-f]{5}"),
+        "cc_is_subagent": re.compile(r"true"),
+        "cc_prompt_id": re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+        "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
+        "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_gateway": re.compile(r"1|env"),
+    }
+)
 OBJECT_MAPPING_ADAPTER: Final = TypeAdapter(dict[object, object])
 OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -307,30 +333,61 @@ def _claude_code_billing_fields(text: str) -> tuple[tuple[str, str], ...] | None
     return parsed_fields
 
 
-def is_claude_code_billing_header(text: object) -> bool:
+def _is_claude_code_billing_field(key: str, value: str) -> bool:
+    """A known field must hold its own shape. Any other `cc_` field may hold one short tag, never prose."""
+    value_pattern: Final = _CLAUDE_CODE_BILLING_FIELD_VALUES.get(key, _CLAUDE_CODE_TAG_RE)
+    is_known_or_tag_key: Final = key in _CLAUDE_CODE_BILLING_FIELD_VALUES or (
+        key.startswith("cc_") and _CLAUDE_CODE_TAG_RE.fullmatch(key) is not None
+    )
+    return is_known_or_tag_key and value_pattern.fullmatch(value) is not None
+
+
+def is_claude_code_billing_header(text: object, *, only_claude_code_fields: bool = False) -> bool:
     if not isinstance(text, str):
         return False
     fields: Final = _claude_code_billing_fields(text)
-    return fields is not None and {"cc_version", "cc_entrypoint"} <= {key for key, _ in fields}
+    if fields is None:
+        return False
+    keys: Final = frozenset(key for key, _ in fields)
+    return _CLAUDE_CODE_BILLING_REQUIRED_KEYS <= keys and (
+        not only_claude_code_fields
+        or (len(keys) == len(fields) and all(_is_claude_code_billing_field(key, value) for key, value in fields))
+    )
+
+
+def claude_code_billing_header_text(system: object, *, only_claude_code_fields: bool = False) -> str | None:
+    if isinstance(system, str):
+        first_line: Final = system.partition("\n")[0]
+        return (
+            first_line
+            if is_claude_code_billing_header(first_line, only_claude_code_fields=only_claude_code_fields)
+            else None
+        )
+    blocks: Final = as_object_list(system)
+    first_block: Final = as_str_mapping(blocks[0]) if blocks else None
+    if first_block is None or first_block.get("type") != "text":
+        return None
+    first_text: Final = first_block.get("text")
+    return (
+        first_text
+        if isinstance(first_text, str)
+        and is_claude_code_billing_header(first_text, only_claude_code_fields=only_claude_code_fields)
+        else None
+    )
 
 
 def system_without_claude_code_billing_header(
-    system: object,
+    system: object, *, only_claude_code_fields: bool = False
 ) -> str | list[object] | None:  # mutable-ok: translated API system blocks
+    has_billing_header: Final = (
+        claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields) is not None
+    )
     if isinstance(system, str):
-        first_line, _, remainder = system.partition("\n")
-        return remainder if is_claude_code_billing_header(first_line) else system
+        return system.partition("\n")[2] if has_billing_header else system
     blocks: Final = as_object_list(system)
     if blocks is None:
         return None
-    first_block: Final = as_str_mapping(blocks[0]) if blocks else None
-    if (
-        first_block is not None
-        and first_block.get("type") == "text"
-        and is_claude_code_billing_header(first_block.get("text"))
-    ):
-        return list(blocks[1:])
-    return list(blocks)
+    return list(blocks[1:] if has_billing_header else blocks)
 
 
 def _claude_code_billing_texts(system: object) -> tuple[str, ...] | None:
@@ -2025,6 +2082,158 @@ def strip_encrypted_reasoning_blocks_from_anthropic_messages(
     return [m for m in stripped if m is not None]
 
 
+def _is_clear_thinking_edit(edit: object) -> bool:
+    match edit:
+        case {"type": str(edit_type)}:
+            return edit_type.startswith("clear_thinking_")
+        case _:
+            return False
+
+
+def requests_thinking(thinking: object) -> bool:
+    match thinking:
+        case {"type": "enabled" | "adaptive"}:
+            return True
+        case _:
+            return False
+
+
+def disables_thinking(thinking: object) -> bool:
+    match thinking:
+        case {"type": "disabled"}:
+            return True
+        case _:
+            return False
+
+
+def drop_clear_thinking_edits(params: MutableMapping[str, object]) -> bool:  # mutable-ok: edits in place
+    raw_context_management: Final = params.get("context_management")
+    if not isinstance(raw_context_management, dict):
+        return False
+    context_management: Final = OBJECT_MAPPING_ADAPTER.validate_python(raw_context_management)
+    raw_edits: Final = context_management.get("edits")
+    if not isinstance(raw_edits, list):
+        return False
+    edits: Final = OBJECT_LIST_ADAPTER.validate_python(raw_edits)
+    kept_edits: Final = [edit for edit in edits if not _is_clear_thinking_edit(edit)]
+    if len(kept_edits) == len(edits):
+        return False
+    if not kept_edits and len(context_management) == 1:
+        params.pop("context_management")
+        return True
+    params["context_management"] = {  # rebind-ok: callers mutate their request params in place
+        **context_management,
+        "edits": kept_edits,
+    }
+    return True
+
+
+def drop_clear_thinking_edits_for_model(
+    params: MutableMapping[str, object],  # mutable-ok: edits in place
+    model: str,
+    custom_llm_provider: str,
+    *,
+    warn: bool = True,
+    effort_decided: bool = False,
+) -> None:
+    if (
+        not has_clear_thinking_edit(params)
+        or _thinking_keeps_clear_thinking_edits(params, model, custom_llm_provider)
+        or not drop_clear_thinking_edits(params)
+    ):
+        return
+    if not warn:
+        return
+    model_default_decided: Final = not effort_decided and "thinking" not in params and "reasoning_effort" not in params
+    litellm.verbose_logger.warning(
+        "litellm removed the clear_thinking context-management edit for model %s because the request goes out with "
+        "thinking off.%s",
+        model,
+        " If this model thinks by default, set model_info.thinking_on_by_default to true to keep the edit."
+        if model_default_decided
+        else "",
+    )
+
+
+def _thinking_keeps_clear_thinking_edits(params: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    match params:
+        case {"thinking": {"type": "between_tools"}}:
+            return False
+        case {"thinking": {"type": "disabled"}} | {"reasoning_effort": "none"}:
+            return _requests_thinking(params) or AnthropicModelInfo.supports_model_capability(
+                model, "thinking_always_on", custom_llm_provider
+            )
+        case _:
+            return _requests_thinking(params) or AnthropicModelInfo.thinks_by_default(model, custom_llm_provider)
+
+
+def drop_clear_thinking_edits_for_dropped_thinking(
+    params: MutableMapping[str, object],  # mutable-ok: edits in place
+    model: str,
+    custom_llm_provider: str,
+) -> None:
+    if not has_clear_thinking_edit(params) or _effort_decides_thinking(params, model, custom_llm_provider):
+        return
+    drop_clear_thinking_edits_for_model(params, model, custom_llm_provider)
+
+
+def effort_none_pin_drops_clear_thinking_edits(
+    model: str, custom_llm_provider: str, request_params: Mapping[str, object], max_tokens: object
+) -> bool:
+    if not has_clear_thinking_edit(request_params):
+        return False
+    provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
+    if provider is None:
+        return False
+    from litellm.llms.anthropic.pass_through.messages.transformation import AnthropicMessagesConfig
+    from litellm.utils import ProviderConfigManager
+
+    config: Final = ProviderConfigManager.get_provider_anthropic_messages_config(model=model, provider=provider)
+    return isinstance(
+        config, AnthropicMessagesConfig
+    ) and not AnthropicMessagesConfig().keeps_clear_thinking_edits_under_effort_none(
+        request_params["context_management"],
+        model,
+        custom_llm_provider,
+        max_tokens if isinstance(max_tokens, int) else None,
+    )
+
+
+def _mapping_field(params: Mapping[str, object], key: str, field: str) -> object:
+    value: Final = params.get(key)
+    return OBJECT_MAPPING_ADAPTER.validate_python(value).get(field) if isinstance(value, dict) else None
+
+
+def _requests_thinking(params: Mapping[str, object]) -> bool:
+    match params:
+        case {"thinking": True | {"type": "enabled" | "adaptive"}}:
+            return True
+        case {"reasoning_effort": str() as effort}:
+            return effort != "none"
+        case _:
+            return False
+
+
+def _effort_decides_thinking(params: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    if _mapping_field(params, "output_config", "effort") is None:
+        return False
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+    return not AnthropicConfig.is_adaptive_thinking_model(
+        model, custom_llm_provider
+    ) and not AnthropicConfig.model_supports_effort_param(model, custom_llm_provider)
+
+
+def has_clear_thinking_edit(params: Mapping[str, object] | Mapping[object, object]) -> bool:
+    raw_context_management: Final = params.get("context_management")
+    if not isinstance(raw_context_management, dict):
+        return False
+    raw_edits: Final = OBJECT_MAPPING_ADAPTER.validate_python(raw_context_management).get("edits")
+    if not isinstance(raw_edits, list):
+        return False
+    return any(_is_clear_thinking_edit(edit) for edit in OBJECT_LIST_ADAPTER.validate_python(raw_edits))
+
+
 def _without_unsignable_thinking(
     message: dict[str, object],  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
 ) -> dict[str, object] | None:  # mutable-ok: AnthropicMessagesRequest.messages is typed list[dict]
@@ -2100,17 +2309,19 @@ def strip_thinking_blocks_from_anthropic_messages_request_dict(
 ) -> None:
     """
     Mutate an Anthropic Messages-style request dict: strip thinking blocks from
-    ``messages`` and remove the top-level ``thinking`` extended-thinking param.
+    ``messages`` and remove ``thinking`` unless a ``clear_thinking_*`` edit needs it.
     """
     msgs: Final = data.get("messages")
     if isinstance(msgs, list):
         data["messages"] = strip_thinking_blocks_from_anthropic_messages(msgs)
-    data.pop("thinking", None)
+    if not has_clear_thinking_edit(data):
+        data.pop("thinking", None)
 
 
 def strips_thinking_from_anthropic_messages_request(request_body: Mapping[object, object]) -> bool:
     messages: Final = as_object_list(request_body.get("messages"))
-    return "thinking" in request_body or (
+    drops_thinking: Final = "thinking" in request_body and not has_clear_thinking_edit(request_body)
+    return drops_thinking or (
         messages is not None and strip_thinking_blocks_from_anthropic_messages(messages) != messages
     )
 

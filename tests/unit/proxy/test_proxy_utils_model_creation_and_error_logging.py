@@ -190,6 +190,83 @@ async def test_proxy_only_error_log_keeps_tags_and_drops_caller_logging_fields(
     assert details["litellm_params"][metadata_field]["user_api_key_team_id"] == "team-a"
 
 
+_CALLER_TRACE: Final = {
+    "session_id": "private-session",
+    "trace_id": "private-trace",
+    "trace_name": "private-name",
+    "trace_user_id": "private-user",
+}
+
+
+def _logged_caller_trace(logger: "litellm.Logging", metadata_field: str) -> Mapping[str, object]:
+    logged: Final = logger.model_call_details["litellm_params"][metadata_field]
+    return {key: logged.get(key) for key in _CALLER_TRACE}
+
+
+def _request_with_prepared_logger(metadata_field: str) -> dict[str, object]:  # mutable-ok: _handle_logging_proxy_only_error takes and edits this dict
+    body: Final = {metadata_field: {**_CALLER_TRACE, "tags": ["keep"]}}
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "litellm_call_id": "request-call",
+        "litellm_trace_id": _CALLER_TRACE["trace_id"],
+        "litellm_session_id": _CALLER_TRACE["session_id"],
+        "proxy_server_request": {"body": body},
+        metadata_field: {**body[metadata_field], "requester_metadata": body[metadata_field].copy()},
+    }
+    logger, _ = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=real_datetime.datetime.now(),
+        **request_data,
+    )
+    request_data["litellm_logging_obj"] = logger
+    return request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_authenticated_rejection_keeps_caller_session_and_trace_on_prepared_logger(
+    metadata_field: str,
+) -> None:
+    request_data: Final = _request_with_prepared_logger(metadata_field)
+    logger: Final = request_data["litellm_logging_obj"]
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-a", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=HTTPException(status_code=429, detail="Rate limit"),
+    )
+
+    payload: Final = logger.model_call_details["standard_logging_object"]
+    assert "keep" in payload["request_tags"]
+    assert payload["metadata"]["user_api_key_team_id"] == "team-a"
+    assert payload["trace_id"] == _CALLER_TRACE["session_id"], payload
+    assert _logged_caller_trace(logger, metadata_field) == _CALLER_TRACE
+    assert logger.litellm_trace_id == _CALLER_TRACE["trace_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_auth_rejection_before_logger_setup_drops_caller_session_id(metadata_field: str) -> None:
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        metadata_field: {**_CALLER_TRACE, "tags": ["keep"]},
+    }
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-rejected", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=HTTPException(status_code=401, detail="Invalid key"),
+        error_type=ProxyErrorTypes.auth_error,
+    )
+
+    details: Final = request_data["litellm_logging_obj"].model_call_details
+    for value in _CALLER_TRACE.values():
+        assert value not in str(details)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
 async def test_proxy_only_error_log_drops_malformed_metadata_tags(metadata_field: str) -> None:
@@ -1869,6 +1946,20 @@ class TestPostCallFailureHookLLMExceptionAlerting:
     @pytest.mark.asyncio
     async def test_http_exception_does_not_alert(self):
         assert (await self._alerted(HTTPException(status_code=400, detail="blocked"))).called is False
+
+    @pytest.mark.asyncio
+    async def test_role_less_message_does_not_alert(self):
+        exc: Final = litellm.MissingMessageRoleError(
+            message="messages.0.role: Field required", model="openai/gpt-5.6", llm_provider="openai"
+        )
+        assert (await self._alerted(exc)).called is False
+
+    @pytest.mark.asyncio
+    async def test_malformed_tools_field_still_alerts(self):
+        exc: Final = litellm.MalformedRequestFieldError(
+            message="tools: Input should be a valid list", model="openai/gpt-5.6", llm_provider="openai"
+        )
+        assert (await self._alerted(exc)).called is True
 
     @pytest.mark.asyncio
     async def test_genuine_llm_api_error_still_alerts(self):

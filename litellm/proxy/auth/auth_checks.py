@@ -11,6 +11,7 @@ Run checks for:
 
 import asyncio
 import math
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -159,6 +160,7 @@ from litellm.repositories.table_repositories import (
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.router import Router
+from litellm.secret_managers.main import str_to_bool
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentTypedDict
@@ -179,6 +181,8 @@ from .auth_utils import (
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
+
+    from litellm.proxy.auth.resolvers.grants import UserModelGrant
 
     Span = _Span
 else:
@@ -216,6 +220,7 @@ class _PrismaVectorStoreRow(Protocol):
 
 class _PrismaUserRow(Protocol):
     user_id: str
+    sso_user_id: str | None
 
     @property
     def organization_memberships(self) -> Sequence[_PrismaModelDumpRow | None] | None: ...
@@ -466,6 +471,7 @@ _safe_json_loads_obj: Final = _typed_json_loads(safe_json_loads)
 
 last_db_access_time: Final = LimitedSizeOrderedDict(max_size=100)
 db_cache_expiry: Final = DEFAULT_IN_MEMORY_TTL  # refresh every 5s
+email_in_use_checked_at: Final = LimitedSizeOrderedDict(max_size=1000)
 
 _TEAM_MEMBERSHIP_INFLIGHT_MAX: Final = 10000
 _team_membership_inflight: Final = LimitedSizeOrderedDict(max_size=_TEAM_MEMBERSHIP_INFLIGHT_MAX)
@@ -520,7 +526,9 @@ def _get_router_zero_cost_cache(llm_router: Router) -> dict[str, bool] | None:
           previous router's ``id()`` and serving its cached entries.
     """
     cache: Final = getattr(llm_router, "_zero_cost_cache", None)
-    return cache if isinstance(cache, dict) else None
+    if not isinstance(cache, dict):
+        return None
+    return llm_router.get_zero_cost_cache()
 
 
 def is_model_cost_zero(model: str | list[str] | None, llm_router: Router | None) -> bool:
@@ -1046,13 +1054,31 @@ def is_mcp_discovery_request(route: str, request_body: Mapping[str, object]) -> 
 
 
 def route_skips_budget_checks(route: str) -> bool:
-    return route not in BUDGET_ENFORCED_SIDE_EFFECT_ROUTES and (
-        route in MODEL_DISCOVERY_ROUTES or not RouteChecks.is_llm_api_route(route=route)
+    if route in BUDGET_ENFORCED_SIDE_EFFECT_ROUTES:
+        return False
+    if route in MODEL_DISCOVERY_ROUTES:
+        return True
+    if RouteChecks.is_llm_api_route(route=route):
+        return False
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import the auth stack
+        InitPassThroughEndpointHelpers,
     )
 
+    return not InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route)
 
-def request_skips_budget_checks(route: str, model: str | list[str] | None, llm_router: Router | None) -> bool:
-    return route_skips_budget_checks(route=route) or is_model_cost_zero(model=model, llm_router=llm_router)
+
+def request_skips_budget_checks(
+    route: str,
+    model: str | list[str] | None,
+    llm_router: Router | None,
+    *,
+    request_body: Mapping[str, object] | None = None,
+) -> bool:
+    if route_skips_budget_checks(route=route):
+        return True
+    if request_body is not None and is_mcp_discovery_request(route=route, request_body=request_body):
+        return True
+    return is_model_cost_zero(model=model, llm_router=llm_router)
 
 
 async def common_checks(
@@ -1102,10 +1128,11 @@ async def common_checks(
         team_id=valid_token.team_id if valid_token is not None else None,
     )
 
-    skip_all_budget_checks: Final = (
-        skip_budget_checks
-        or route_skips_budget_checks(route=route)
-        or is_mcp_discovery_request(route=route, request_body=_typed_request_body(request_body))
+    skip_all_budget_checks: Final = skip_budget_checks or request_skips_budget_checks(
+        route=route,
+        model=_model,
+        llm_router=llm_router,
+        request_body=_typed_request_body(request_body),
     )
 
     membership_user_id: Final = (
@@ -1491,6 +1518,7 @@ async def common_checks(
             team_object=team_object,
             valid_token=valid_token,
             user_object=user_object,
+            project_object=project_object,
             deny_by_default=_vector_store_deny_by_default(_typed_request_body(general_settings)),
         )
 
@@ -2768,20 +2796,27 @@ def get_role_based_routes(
     )
 
 
+def read_email_verified(value: object) -> bool | None:
+    """Some identity providers send `email_verified` as the string "true" or "false"."""
+    if isinstance(value, bool):
+        return value
+    return str_to_bool(value) if isinstance(value, str) else None
+
+
 async def _get_fuzzy_user_object(
     prisma_client: PrismaClient,
     sso_user_id: str | None = None,
     user_email: str | None = None,
+    email_verified: bool | None = None,
 ) -> "_PrismaUserRow | None":
     """
     Checks if sso user is in db.
 
     Called when user id match is not found in db.
 
-    - Check if sso_user_id is user_id in db
     - Check if sso_user_id is sso_user_id in db
-    - Check if user_email is user_email in db
-    - If not, create new user with user_email and sso_user_id and user_id = sso_user_id
+    - Check if user_email is user_email in db, unless the email is unverified; with an sso_user_id, only an unlinked
+      row matches, and it is linked only if no other sign-in linked it first
     """
 
     response = None
@@ -2791,15 +2826,19 @@ async def _get_fuzzy_user_object(
             include={"organization_memberships": True},
         )
 
-    if response is None and user_email is not None:
-        # Use case-insensitive query to handle emails with different casing
-        # This matches the pattern used in _check_duplicate_user_email
+    links_any_user: Final = _email_fallback_links_any_user()
+    if response is None and user_email is not None and (links_any_user or email_verified is not False):
+        unlinked_only: Final[Mapping[str, None]] = (
+            {} if links_any_user or sso_user_id is None else {"sso_user_id": None}
+        )
         response = await _user_table(UserRepository(prisma_client)).find_first(
-            where={"user_email": {"equals": user_email, "mode": "insensitive"}},
+            where={"user_email": email_equals(user_email), **unlinked_only},
             include={"organization_memberships": True},
         )
 
-        if response is not None and sso_user_id is not None:  # update sso_user_id
+        if sso_user_id is not None and not links_any_user:
+            return await _link_by_email(prisma_client, response, sso_user_id)
+        if response is not None and sso_user_id is not None:
             asyncio.create_task(  # background task to update user with sso id
                 _user_table(UserRepository(prisma_client)).update(
                     where={"user_id": response.user_id},
@@ -2810,6 +2849,53 @@ async def _get_fuzzy_user_object(
     return response
 
 
+async def _link_by_email(
+    prisma_client: PrismaClient, row: "_PrismaUserRow | None", sso_user_id: str
+) -> "_PrismaUserRow | None":
+    writer: Final = UserRepository(prisma_client, use_writer=True)
+    if row is not None and await writer.link_null_sso_user_id(row.user_id, sso_user_id):
+        return row
+    return await _user_table(writer).find_unique(
+        where={"sso_user_id": sso_user_id}, include={"organization_memberships": True}
+    )
+
+
+async def _link_own_sign_in_id(
+    prisma_client: PrismaClient, row: "_PrismaUserRow | None", sso_user_id: str | None
+) -> None:
+    if row is None or row.sso_user_id is not None or sso_user_id != row.user_id or _email_fallback_links_any_user():
+        return
+    await UserRepository(prisma_client, use_writer=True).link_null_sso_user_id(row.user_id, row.user_id)
+
+
+def escape_ilike(value: str) -> str:
+    """Prisma runs an insensitive `equals` as ILIKE, where `%` and `_` are wildcards and `\\` escapes them."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def email_equals(user_email: str) -> Mapping[str, str]:
+    return {"equals": escape_ilike(user_email), "mode": "insensitive"}
+
+
+def _email_fallback_links_any_user() -> bool:
+    return str_to_bool(os.environ.get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")) is True
+
+
+async def _email_free_to_store(prisma_client: PrismaClient, user_email: str | None, user_id: str) -> str | None:
+    if user_email is None or await email_belongs_to_another_user(prisma_client, user_email, user_id):
+        return None
+    return user_email
+
+
+async def email_belongs_to_another_user(prisma_client: PrismaClient, user_email: str, user_id: str) -> bool:
+    if _email_fallback_links_any_user():
+        return False
+    holder: Final = await _user_table(UserRepository(prisma_client)).find_first(
+        where={"user_email": email_equals(user_email), "user_id": {"not": user_id}},
+    )
+    return holder is not None
+
+
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def _backfill_null_user_email(
     prisma_client: PrismaClient | None,
@@ -2818,6 +2904,14 @@ async def _backfill_null_user_email(
     user_email: str | None,
 ) -> LiteLLM_UserTable:
     if user_email is None or user_row.user_email is not None or prisma_client is None:
+        return user_row
+    in_use_key: Final = f"{user_row.user_id}:{user_email.casefold()}"
+    if not _should_check_db(
+        key=in_use_key, last_db_access_time=email_in_use_checked_at, db_cache_expiry=db_cache_expiry
+    ):
+        return user_row
+    _update_last_db_access_time(key=in_use_key, value=None, last_db_access_time=email_in_use_checked_at)
+    if await email_belongs_to_another_user(prisma_client, user_email, user_row.user_id):
         return user_row
 
     user_repo: Final = UserRepository(prisma_client)
@@ -2851,6 +2945,7 @@ async def get_user_object(
     sso_user_id: str | None = None,
     user_email: str | None = None,
     check_db_only: bool | None = None,
+    email_verified: bool | None = None,
 ) -> LiteLLM_UserTable | None:
     """
     - Check if user id in proxy User Table
@@ -2889,12 +2984,14 @@ async def get_user_object(
             response = await _user_table(UserRepository(prisma_client, use_writer=bool(check_db_only))).find_unique(
                 where={"user_id": user_id}, include={"organization_memberships": True}
             )
+            await _link_own_sign_in_id(prisma_client, response, sso_user_id)
 
             if response is None:
                 response = await _get_fuzzy_user_object(
                     prisma_client=prisma_client,
                     sso_user_id=sso_user_id,
                     user_email=user_email,
+                    email_verified=email_verified,
                 )
 
         else:
@@ -2911,9 +3008,15 @@ async def get_user_object(
                 scalar_default_params: Final = {
                     key: value for key, value in default_params.items() if key not in ("teams", "available_teams")
                 }
+                new_user_email: Final = await _email_free_to_store(prisma_client, user_email, user_id)
                 new_user_params: Final[dict[str, Any]] = {
                     "user_id": user_id,
-                    **({"user_email": user_email} if user_email is not None else {}),
+                    **({"user_email": new_user_email} if new_user_email is not None else {}),
+                    **(
+                        {"sso_user_id": sso_user_id}
+                        if sso_user_id is not None and not _email_fallback_links_any_user()
+                        else {}
+                    ),
                     **scalar_default_params,
                 }
                 if (
@@ -2933,7 +3036,7 @@ async def get_user_object(
                 if default_teams:
                     await add_new_user_to_default_team(
                         user_id=user_id,
-                        user_email=user_email,
+                        user_email=new_user_email,
                         user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
                         teams=default_teams,
                         prisma_client=prisma_client,
@@ -5472,7 +5575,7 @@ async def can_key_call_resolved_model(
         user_api_key_cache,
     )
 
-    skip_key_model_check: Final = valid_token.config or (
+    skip_key_model_check: Final = (
         isinstance(valid_token.models, list) and SpecialModelNames.all_team_models.value in valid_token.models
     )
     if not skip_key_model_check:
@@ -5804,29 +5907,154 @@ async def can_user_call_model(
     user_object: LiteLLM_UserTable | None,
     key_model_aliases: Mapping[str, str] | None = None,
 ) -> Literal[True]:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+        read_user_model_grant,
+    )
+
     if user_object is None:
         return True
 
-    if SpecialModelNames.no_default_models.value in user_object.models:
-        internal_message: Final = (
-            f"User not allowed to access model. No default model access, only team models allowed. "
-            f"Tried to access {model}"
-        )
-        raise ModelAccessDeniedProxyException(
-            message=model_access_denied_client_message(model=model),
-            internal_message=internal_message,
-            type=ProxyErrorTypes.key_model_access_denied,
-            param="model",
-            code=status.HTTP_403_FORBIDDEN,
-        )
+    match read_user_model_grant(user_object):
+        case UnrestrictedModelGrant():
+            return True
+        case UnreadableModelGrant():
+            raise ModelAccessDeniedProxyException(
+                message=model_access_denied_client_message(model=model),
+                internal_message=f"User model grants are unreadable. Tried to access {model}",
+                type=ProxyErrorTypes.key_model_access_denied,
+                param="model",
+                code=status.HTTP_403_FORBIDDEN,
+            )
+        case RestrictedModelGrant(models=models):
+            if SpecialModelNames.no_default_models.value in models:
+                internal_message: Final = (
+                    f"User not allowed to access model. No default model access, only team models allowed. "
+                    f"Tried to access {model}"
+                )
+                raise ModelAccessDeniedProxyException(
+                    message=model_access_denied_client_message(model=model),
+                    internal_message=internal_message,
+                    type=ProxyErrorTypes.key_model_access_denied,
+                    param="model",
+                    code=status.HTTP_403_FORBIDDEN,
+                )
 
-    return can_object_call_model(
-        model=model,
-        llm_router=llm_router,
-        models=user_object.models,
-        key_model_aliases=key_model_aliases,
-        object_type="user",
+            return can_object_call_model(
+                model=model,
+                llm_router=llm_router,
+                models=list(models),
+                key_model_aliases=key_model_aliases,
+                object_type="user",
+            )
+
+
+def user_grant_allows_model(
+    *,
+    model: str,
+    grant: "UserModelGrant",
+    llm_router: Router | None,
+    key_model_aliases: Mapping[str, str] | None = None,
+) -> bool:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
     )
+
+    match grant:
+        case UnreadableModelGrant():
+            return False
+        case UnrestrictedModelGrant():
+            return True
+        case RestrictedModelGrant(models=models):
+            if SpecialModelNames.no_default_models.value in models:
+                return False
+            try:
+                return can_object_call_model(
+                    model=model,
+                    llm_router=llm_router,
+                    models=list(models),
+                    key_model_aliases=key_model_aliases,
+                    object_type="user",
+                )
+            except ProxyException:
+                return False
+
+
+def personal_key_owner_model_access_applies(
+    *,
+    user_api_key_dict: UserAPIKeyAuth,
+    requested_team_object: LiteLLM_TeamTableCachedObj | None,
+    key_models: Sequence[str],
+    team_models: Sequence[str],
+) -> bool:
+    return (
+        user_api_key_dict.via_virtual_key
+        and user_api_key_dict.team_id is None
+        and requested_team_object is None
+        and user_api_key_dict.user_id is not None
+        and user_api_key_dict.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS
+        and user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+        and not key_models
+        and not team_models
+    )
+
+
+async def personal_key_owner_visible_models(
+    *,
+    models: Sequence[str],
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache | None,
+    proxy_logging_obj: ProxyLogging | None,
+) -> tuple[str, ...]:
+    from litellm.proxy.auth.resolvers.grants import (
+        RestrictedModelGrant,
+        UnreadableModelGrant,
+        UnrestrictedModelGrant,
+        read_user_model_grant,
+    )
+
+    if user_api_key_cache is None or user_api_key_dict.user_id is None:
+        return ()
+    try:
+        owner: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:  # noqa: BLE001  # fail closed if user lookup raises any cache/DB error
+        verbose_proxy_logger.debug(
+            "Failed to load owner models while listing models for a personal virtual key",
+            exc_info=True,
+        )
+        return ()
+
+    grant: Final = read_user_model_grant(owner)
+    match grant:
+        case UnreadableModelGrant():
+            return ()
+        case UnrestrictedModelGrant():
+            return tuple(models)
+        case RestrictedModelGrant():
+            aliases: Final = key_model_aliases_for_auth_check(user_api_key_dict)
+            return tuple(
+                model
+                for model in models
+                if user_grant_allows_model(
+                    model=model,
+                    grant=grant,
+                    llm_router=llm_router,
+                    key_model_aliases=aliases,
+                )
+            )
 
 
 def personal_key_team_model_access_applies(valid_token: UserAPIKeyAuth | None) -> bool:
@@ -7687,6 +7915,7 @@ async def vector_store_access_check(
     valid_token: UserAPIKeyAuth | None,
     *,
     user_object: LiteLLM_UserTable | None = None,
+    project_object: LiteLLM_ProjectTableCachedObj | None = None,
     deny_by_default: bool = False,
 ):
     """
@@ -7727,6 +7956,13 @@ async def vector_store_access_check(
     registry_ids: Final = (
         _strict_requested_vector_store_ids(_typed_request_body(request_body))
         if deny_by_default
+        or (
+            project_object is not None
+            and (
+                project_object.object_permission_id is not None
+                or (project_object.object_permission is not None and project_object.object_permission.vector_stores)
+            )
+        )
         else (
             litellm.vector_store_registry.get_vector_store_ids_to_run(
                 non_default_params=request_body, tools=request_body.get("tools", None)
@@ -7763,16 +7999,46 @@ async def vector_store_access_check(
                 vector_store_ids_to_run=vector_store_ids_to_run,
                 object_permissions=grant,
             )
+    if project_object is not None:
+        project_grant: Final = await _cached_object_permission(
+            project_object.object_permission_id,
+            project_object.object_permission,
+            prisma_client,
+            user_api_key_cache,
+        )
+        if project_grant is not None:
+            _can_object_call_vector_stores(
+                object_type="project",
+                vector_store_ids_to_run=vector_store_ids_to_run,
+                object_permissions=project_grant,
+            )
+        elif project_object.object_permission_id is not None:
+            raise ProxyException(
+                message=(
+                    f"Project={project_object.project_id} permission "
+                    f"{project_object.object_permission_id} could not be loaded for vector store access check."
+                ),
+                type=ProxyErrorTypes.project_vector_store_access_denied,
+                param="vector_store",
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
+    elif valid_token is not None and valid_token.project_id is not None:
+        raise ProxyException(
+            message=(f"Project={valid_token.project_id} could not be loaded for vector store access check."),
+            type=ProxyErrorTypes.project_vector_store_access_denied,
+            param="vector_store",
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
     return True
 
 
 def _can_object_call_vector_stores(
-    object_type: Literal["key", "team", "org", "user"],
+    object_type: Literal["key", "team", "org", "user", "project"],
     vector_store_ids_to_run: Sequence[str],
     object_permissions: _VectorStorePermissionsRow | None,
 ):
     """
-    Raises ProxyException if the object (key, team, org) cannot access the specific vector store.
+    Raises ProxyException if the object (key, team, org, project) cannot access the specific vector store.
     """
     if object_permissions is None:
         return True

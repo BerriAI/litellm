@@ -5666,7 +5666,9 @@ class TestMCPServerManagerReload:
         ):
             await manager.reload_servers_from_database()
 
-        mock_build.assert_awaited_once_with(db_row, env_vars_are_encrypted=True, register_oauth_discovery=False)
+        mock_build.assert_awaited_once_with(
+            db_row, env_vars_are_encrypted=True, register_oauth_discovery=False, for_registry=True
+        )
         assert manager.registry["server-1"] is rebuilt_server
 
     @pytest.mark.asyncio
@@ -7078,7 +7080,7 @@ async def test_probe_upstream_auth_returns_upstream_status():
     """_probe_upstream_auth forwards the status code from the upstream server."""
     from litellm.proxy._experimental.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
 
@@ -7099,6 +7101,35 @@ async def test_probe_upstream_auth_returns_upstream_status():
     assert kwargs["json"]["method"] == "initialize"
 
 
+@pytest.mark.parametrize(
+    "location,validation,expected",
+    [
+        ("/mcp/", True, (401, 'Bearer realm="mcp"')),
+        ("https://sign-in.example.com/login", True, (200, None)),
+        ("https://sign-in.example.com/login", False, (401, 'Bearer realm="mcp"')),
+    ],
+    ids=["same-origin-redirect", "other-origin-refused-fails-open", "other-origin-url-checks-off"],
+)
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.asyncio
+async def test_probe_upstream_auth_follows_redirects_on_the_server_origin(
+    location: str,
+    validation: bool,
+    expected: tuple[int, str | None],
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from litellm.proxy._experimental.mcp_server.server import _probe_upstream_auth
+
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setattr("litellm.user_url_validation", validation)
+    respx_mock.post("http://upstream.example/mcp").respond(307, headers={"location": location})
+    challenge = {"www-authenticate": 'Bearer realm="mcp"'}
+    respx_mock.post(httpx.URL("http://upstream.example/mcp").join(location)).respond(401, headers=challenge)
+
+    assert await _probe_upstream_auth("http://upstream.example/mcp", "Bearer expired") == expected
+
+
 @pytest.mark.asyncio
 async def test_probe_upstream_auth_surfaces_httpx_status_error():
     """Probe extracts status + WWW-Authenticate from httpx.HTTPStatusError.
@@ -7111,7 +7142,7 @@ async def test_probe_upstream_auth_surfaces_httpx_status_error():
 
     from litellm.proxy._experimental.mcp_server.server import _probe_upstream_auth
 
-    mock_response = MagicMock()
+    mock_response = MagicMock(is_redirect=False)
     mock_response.status_code = 401
     mock_response.headers = {"www-authenticate": 'Bearer realm="test"'}
     request = httpx.Request("POST", "http://upstream/mcp")

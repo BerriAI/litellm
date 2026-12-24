@@ -32,6 +32,7 @@ from litellm.constants import (
     MCP_PEEKED_BODY_SCOPE_KEY,
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.url_utils import SSRFError, _origin_of, origins_kept_by_redirect
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -72,6 +73,7 @@ from litellm.proxy._experimental.mcp_server.oauth_utils import (
     get_passthrough_www_authenticate,
     get_route_relative_request_path,
     redact_mcp_resource_url,
+    should_follow_mcp_oauth_redirects,
     well_known_root_suffix,
 )
 from litellm.proxy._experimental.mcp_server.scope_challenge import (
@@ -2115,6 +2117,17 @@ if MCP_AVAILABLE:
             return None
         return _get_authorization_header_from_scope(scope)
 
+    _probe_start_url: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("_probe_start_url", default="")
+
+    async def _keep_probe_on_its_origin(request: httpx.Request) -> None:
+        if _origin_of(str(request.url), allow_userinfo=True) not in origins_kept_by_redirect(_probe_start_url.get()):
+            raise SSRFError("MCP auth probe redirects must stay on the server's origin")
+
+    def _probe_result(response: httpx.Response) -> tuple[int, str | None]:
+        if response.is_redirect:
+            return response.status_code, None
+        return response.status_code, response.headers.get("www-authenticate")
+
     async def _probe_upstream_auth(
         url: str,
         auth_header: str,
@@ -2131,9 +2144,14 @@ if MCP_AVAILABLE:
         ``httpx.HTTPStatusError`` separately so the 401/403 we want to surface
         is not swallowed by the broad fail-open ``except Exception`` below.
         """
+        # With URL checks on, redirects are followed only while they stay on the server's origin;
+        # a refused hop falls through to the fail-open path below.
+        origin_guard: Final = (
+            {} if should_follow_mcp_oauth_redirects() else {"event_hooks": {"request": [_keep_probe_on_its_origin]}}
+        )
         client: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.MCP,
-            params={"timeout": timeout},
+            params={"timeout": timeout, **origin_guard},
         )
         probe_payload: Final = {
             "jsonrpc": "2.0",
@@ -2152,6 +2170,7 @@ if MCP_AVAILABLE:
             "Accept": "application/json, text/event-stream",
             **({"Authorization": auth_header} if auth_header else {}),
         }
+        start_token: Final = _probe_start_url.set(url)
         try:
             resp: Final = await client.post(
                 url=url,
@@ -2159,15 +2178,17 @@ if MCP_AVAILABLE:
                 json=probe_payload,
                 timeout=timeout,
             )
-            return resp.status_code, resp.headers.get("www-authenticate")
+            return _probe_result(resp)
         except httpx.HTTPStatusError as exc:
             # AsyncHTTPHandler.post() calls raise_for_status(); a 401/403 from
             # upstream lands here. Return its status so the caller can map it
             # to the appropriate response.
-            return exc.response.status_code, exc.response.headers.get("www-authenticate")
+            return _probe_result(exc.response)
         except Exception as exc:
             verbose_logger.debug("_probe_upstream_auth: probe to %s failed (%s), allowing request through", url, exc)
             return 200, None
+        finally:
+            _probe_start_url.reset(start_token)
 
     async def _check_passthrough_upstream_auth(
         scope: Scope,

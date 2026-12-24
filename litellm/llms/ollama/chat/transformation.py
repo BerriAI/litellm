@@ -15,6 +15,12 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     extract_images_from_message,
     extract_reasoning_content,
     parse_tool_call_arguments,
+    salvage_concatenated_tool_arguments,
+)
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    concatenated_argument_object_count,
+    split_tool_use_ids_of_message,
+    split_tool_use_ids_per_message,
 )
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -45,10 +51,25 @@ _REQUEST_PARAMS: Final = TypeAdapter(dict[str, object])
 _TOOL_CALL_ARGUMENTS: Final = TypeAdapter(dict[str, object])
 
 
-def _to_ollama_tool_call_function(model: str, tool_call: ChatCompletionAssistantToolCall) -> OllamaToolCallFunction:
+def _salvaged_tool_call_functions(
+    name: str, raw_arguments: object, tool_id: str | None, split_ids: Mapping[str, tuple[str, ...]]
+) -> tuple[OllamaToolCallFunction, ...]:
+    if not isinstance(raw_arguments, str):
+        return ()
+    objects: Final = salvage_concatenated_tool_arguments(raw_arguments)
+    extra_ids: Final = split_ids.get(tool_id, ()) if isinstance(tool_id, str) and tool_id else ()
+    if len(objects) > 1 + len(extra_ids):
+        return ()
+    return tuple(OllamaToolCallFunction(name=name, arguments=call_arguments) for call_arguments in objects)
+
+
+def _to_ollama_tool_call_functions(
+    model: str, tool_call: ChatCompletionAssistantToolCall, split_ids: Mapping[str, tuple[str, ...]]
+) -> tuple[OllamaToolCallFunction, ...]:
     function: Final = tool_call["function"]
     name: Final = function.get("name") or ""
     raw_arguments: Final[object] = function.get("arguments")
+    tool_id: Final = tool_call.get("id")
     try:
         parsed: Final[object] = (
             parse_tool_call_arguments(raw_arguments, tool_name=name, context="Ollama chat request")
@@ -57,12 +78,24 @@ def _to_ollama_tool_call_function(model: str, tool_call: ChatCompletionAssistant
         )
         arguments: Final = _TOOL_CALL_ARGUMENTS.validate_python({} if parsed is None else parsed)
     except ValueError:
-        raise litellm.BadRequestError(
-            message=f"OllamaException - arguments of assistant tool call {tool_call.get('id')!r} are not a JSON object",
-            model=model,
-            llm_provider="ollama_chat",
-        ) from None
-    return OllamaToolCallFunction(name=name, arguments=arguments)
+        salvaged: Final = _salvaged_tool_call_functions(name, raw_arguments, tool_id, split_ids)
+        if not salvaged:
+            raise litellm.BadRequestError(
+                message=f"OllamaException - arguments of assistant tool call {tool_id!r} are not a JSON object",
+                model=model,
+                llm_provider="ollama_chat",
+            ) from None
+        return salvaged
+    return (OllamaToolCallFunction(name=name, arguments=arguments),)
+
+
+def _tool_result_copies(
+    message: OllamaChatCompletionMessage, split_ids: Mapping[str, tuple[str, ...]]
+) -> tuple[OllamaChatCompletionMessage, ...]:
+    tool_call_id: Final = message.get("tool_call_id")
+    if not isinstance(tool_call_id, str):
+        return ()
+    return tuple({**message, "tool_call_id": split_id} for split_id in split_ids.get(tool_call_id, ()))
 
 
 class OllamaChatConfig(BaseConfig):
@@ -275,8 +308,11 @@ class OllamaChatConfig(BaseConfig):
         litellm_params["function_name"] = function_name
         tools: Final = optional_params.pop("tools", None)
 
+        split_ids_by_message: Final = split_tool_use_ids_per_message(
+            messages, concatenated_argument_object_count, str, "_"
+        )
         new_messages: Final = []
-        for m in messages:
+        for message_index, m in enumerate(messages):
             if isinstance(
                 m, BaseModel
             ):  # avoid message serialization issues - https://github.com/BerriAI/litellm/issues/5319
@@ -288,7 +324,12 @@ class OllamaChatConfig(BaseConfig):
                 for tool in tool_calls:
                     typed_tool = ChatCompletionAssistantToolCall(**tool)
                     if typed_tool["type"] == "function":
-                        new_tools.append(OllamaToolCall(function=_to_ollama_tool_call_function(model, typed_tool)))
+                        new_tools.extend(
+                            OllamaToolCall(function=function)
+                            for function in _to_ollama_tool_call_functions(
+                                model, typed_tool, split_tool_use_ids_of_message(split_ids_by_message, message_index)
+                            )
+                        )
             reasoning_content, parsed_content = extract_reasoning_content(cast(dict, m))
             content_str = convert_content_list_to_str(cast(AllMessageValues, m))
             images = extract_images_from_message(cast(AllMessageValues, m))
@@ -308,7 +349,14 @@ class OllamaChatConfig(BaseConfig):
             if tool_call_id is not None:
                 ollama_message["tool_call_id"] = cast(str, tool_call_id)
 
-            new_messages.append(ollama_message)
+            new_messages.extend(
+                (
+                    ollama_message,
+                    *_tool_result_copies(
+                        ollama_message, split_tool_use_ids_of_message(split_ids_by_message, message_index)
+                    ),
+                )
+            )
 
         # Load Config
         config: Final = self.get_config()

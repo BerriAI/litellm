@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 from collections import OrderedDict
@@ -6,9 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypedDict, cast
 
 from pydantic import ConfigDict, TypeAdapter
+from typing_extensions import TypeIs  # noqa: TID251  # TypeIs reaches typing only on 3.13
 
 import litellm
 from litellm._logging import verbose_logger
@@ -93,12 +95,34 @@ class _StartSpanKwargs(_StartSpanRequiredKwargs, total=False):
     kind: "_SpanKind"
 
 
-class _UsageCompletionTokensView(TypedDict, total=False):
-    completion_tokens: int
+class _SupportsGetWithDefault(Protocol):
+    def get(self, key: str, default: object = None, /) -> object: ...
 
 
-class _ResponseWithUsageView(TypedDict, total=False):
-    usage: "_UsageCompletionTokensView | None"
+@dataclass(frozen=True, slots=True)
+class _AttributeReads:
+    source: object
+
+    def get(self, key: str, default: object = None, /) -> object:
+        return getattr(self.source, key, default)
+
+
+def _has_get(
+    value: object,
+) -> TypeIs[_SupportsGetWithDefault]:  # guard-ok: hasattr sees what __getattr__ serves, which Protocol isinstance skips
+    return hasattr(value, "get")
+
+
+def _readable(value: object) -> _SupportsGetWithDefault:
+    return value if _has_get(value) else _AttributeReads(value)
+
+
+def _token_count(count: object) -> int | float:
+    return count if isinstance(count, int | float) else 0
+
+
+def _response_field(response_obj: object, key: str) -> object:
+    return _readable(response_obj).get(key)
 
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
@@ -955,6 +979,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     "exception": original_exception,
                     "standard_logging_object": {"error_information": error_information},
                 },
+                redact_provider_prompts=True,
             )
 
             # _record_exception_on_span only stamps when error_code is set;
@@ -1668,7 +1693,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return key not in self._metric_attr_exclude
         return True
 
-    def _record_metrics(self, kwargs, response_obj, start_time, end_time):
+    def _record_metrics(self, kwargs, response_obj: object, start_time, end_time):
         duration_s: Final = (end_time - start_time).total_seconds()
         params: Final = kwargs.get("litellm_params") or {}
         provider: Final = _provider_label(params.get("custom_llm_provider"))
@@ -1706,12 +1731,15 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self._token_usage_histogram
                 and response_obj
                 and not is_unbilled_non_inference_call_from_params(kwargs.get("call_type"), params, response_obj)
-                and (usage := response_obj.get("usage"))
+                and (usage := _response_field(response_obj, "usage"))
             ):
                 in_attrs: Final = {**common_attrs, TOKEN_TYPE_ATTRIBUTE: "input"}
                 out_attrs: Final = {**common_attrs, TOKEN_TYPE_ATTRIBUTE: "output"}
-                self._token_usage_histogram.record(usage.get("prompt_tokens", 0), attributes=in_attrs)
-                self._token_usage_histogram.record(usage.get("completion_tokens", 0), attributes=out_attrs)
+                usage_fields: Final = _readable(usage)
+                self._token_usage_histogram.record(_token_count(usage_fields.get("prompt_tokens")), attributes=in_attrs)
+                self._token_usage_histogram.record(
+                    _token_count(usage_fields.get("completion_tokens")), attributes=out_attrs
+                )
 
         cost: Final = kwargs.get("response_cost")
         if self._cost_histogram and cost:
@@ -1769,7 +1797,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
     def _record_time_per_output_token_metric(
         self,
         kwargs: dict,
-        response_obj: "_ResponseWithUsageView | None",
+        response_obj: object,
         end_time: datetime,
         duration_s: float,
         common_attrs: dict,
@@ -1788,12 +1816,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         ):
             return
 
-        # Get completion tokens from response_obj
-        completion_tokens = None
-        if response_obj and (usage := response_obj.get("usage")):
-            completion_tokens = usage.get("completion_tokens")
-
-        if completion_tokens is None or completion_tokens <= 0:
+        usage: Final = _response_field(response_obj, "usage")
+        completion_tokens: Final = _readable(usage).get("completion_tokens") if usage else None
+        if not isinstance(completion_tokens, int | float) or completion_tokens <= 0:
             return
 
         # Calculate generation time
@@ -1916,11 +1941,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         parent_ctx: Final = span.get_span_context()
         provider: Final = _provider_label((kwargs.get("litellm_params") or {}).get("custom_llm_provider"))
+        response_fields: Final = response_obj if hasattr(response_obj, "get") else {}
 
         if self._gen_ai_semconv_latest_experimental:
             self._emit_inference_details_event(
                 kwargs=kwargs,
-                response_obj=response_obj,
+                response_obj=response_fields,
                 provider=provider,
                 otel_logger=otel_logger,
                 parent_ctx=parent_ctx,
@@ -1957,7 +1983,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             otel_logger.emit(log_record)
 
         # per-choice events
-        for idx, choice in enumerate(response_obj.get("choices", [])):
+        for idx, choice in enumerate(response_fields.get("choices", [])):
             attrs = {
                 "event_name": "gen_ai.content.completion",
                 "gen_ai.system": provider,
@@ -2221,7 +2247,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         ):
             parent_otel_span.end(end_time=self._to_ns(end_time))
 
-    def _record_exception_on_span(self, span: Span, kwargs: dict):
+    def _record_exception_on_span(self, span: Span, kwargs: dict, redact_provider_prompts: bool = False):
         """
         Record exception information on the span using OTEL standard methods.
 
@@ -2308,6 +2334,25 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     span=span,
                     key=ErrorAttributes.ERROR_STACK_TRACE,
                     value=error_information["traceback"],
+                )
+
+            provider_specific_fields: Final = _JSON_OBJECT.validate_python(error_information).get(
+                "provider_specific_fields"
+            )
+            if provider_specific_fields:
+                from litellm.litellm_core_utils.provider_error_fields import (
+                    redact_prompt_fields_from_provider_error,
+                )
+
+                safe_provider_fields: Final[object] = (
+                    provider_specific_fields
+                    if self._capture_in_span() and not redact_provider_prompts
+                    else redact_prompt_fields_from_provider_error(provider_specific_fields)
+                )
+                self.safe_set_attribute(
+                    span=span,
+                    key=ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS,
+                    value=json.dumps(safe_provider_fields, default=str),
                 )
 
         except Exception as e:
@@ -2527,7 +2572,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             # but Embeddings and Image-gen responses do not.  Fall back to
             # the litellm call ID so every call type can be correlated
             # across LiteLLM UI, Phoenix traces, and provider logs (Issue #8).
-            response_id = (response_obj.get("id") if response_obj else None) or standard_logging_payload.get("id")
+            response_id = _response_field(response_obj, "id") or standard_logging_payload.get("id")
             if response_id:
                 self.safe_set_attribute(
                     span=span,
@@ -2544,17 +2589,18 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 )
 
             # The model used to generate the response.
-            if response_obj and response_obj.get("model"):
+            response_model: Final = _response_field(response_obj, "model")
+            if response_model:
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.LLM_RESPONSE_MODEL.value,
-                    value=response_obj.get("model"),
+                    value=response_model,
                 )
 
             self._set_service_tier_attributes(span=span, standard_logging_payload=standard_logging_payload)
 
             usage: Final = (
-                response_obj.get("usage")
+                _response_field(response_obj, "usage")
                 if response_obj
                 and not is_unbilled_non_inference_call_from_params(
                     kwargs.get("call_type"), litellm_params, response_obj
@@ -2562,24 +2608,25 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 else None
             )
             if usage:
+                usage_fields: Final = _readable(usage)
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_USAGE_TOTAL_TOKENS.value,
-                    value=usage.get("total_tokens"),
+                    value=usage_fields.get("total_tokens"),
                 )
 
                 # The number of tokens used in the LLM response (completion).
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_USAGE_OUTPUT_TOKENS.value,
-                    value=usage.get("completion_tokens"),
+                    value=usage_fields.get("completion_tokens"),
                 )
 
                 # The number of tokens used in the LLM prompt.
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_USAGE_INPUT_TOKENS.value,
-                    value=usage.get("prompt_tokens"),
+                    value=usage_fields.get("prompt_tokens"),
                 )
 
                 ########################################################################
@@ -2654,7 +2701,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             #############################################
             ########## LLM Response Attributes ##########
             #############################################
-            if response_obj is not None:
+            if response_obj is not None and hasattr(response_obj, "get"):
                 if response_obj.get("choices"):
                     transformed_choices: Final = self._transform_choices_to_otel_semantic_conventions(
                         response_obj.get("choices")
@@ -3512,6 +3559,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     "exception": _exception,
                     "standard_logging_object": {"error_information": error_information},
                 },
+                redact_provider_prompts=True,
             )
             parent_otel_span.end(end_time=_end_time_ns)
 
@@ -3587,6 +3635,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         self._record_exception_on_span(
             span=span,
             kwargs={"standard_logging_object": {"error_information": error_information}},
+            redact_provider_prompts=True,
         )
 
     def set_preprocessing_duration_attribute(self, span: Span | None, container: object) -> None:

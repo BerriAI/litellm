@@ -218,6 +218,7 @@ class LiteLLMError:
     CODE: Final = "litellm.provider.error.code"
     STACK_TRACE: Final = "litellm.provider.error.stack_trace"
     LLM_PROVIDER: Final = "litellm.provider.error.llm_provider"
+    PROVIDER_SPECIFIC_FIELDS: Final = "litellm.provider.error.provider_specific_fields"
 
 
 class ExceptionEvent:

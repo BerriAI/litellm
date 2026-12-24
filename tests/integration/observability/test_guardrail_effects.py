@@ -950,13 +950,7 @@ def test_bedrock_passthrough_converse_guardrail_ignores_denied_term_in_tool_defi
             assert [json.loads(request.body)["texts"] for request in policy.drain()] == [[allowed], [denied]]
 
 
-@pytest.mark.covers("other.observability.guardrails.bedrock_post_call_scans_streamed_anthropic_messages_tool_use")
-def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_builder_500(
-    gateway: Gateway, tmp_path: Path
-) -> None:
-    identity: Final = "guardrail" + uuid.uuid4().hex
-    guardrail_id: Final = "synthetic" + uuid.uuid4().hex[:8]
-    spoken: Final = "Checking the forecast"
+def _anthropic_tool_call_frames(spoken: str) -> tuple[bytes, ...]:
     frames: Final = (
         'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_synthetic", "type": "message", '
         '"role": "assistant", "model": "claude-sonnet-4-5-20250929", "content": [], "stop_reason": null, '
@@ -975,6 +969,17 @@ def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_
         '"stop_sequence": null}, "usage": {"output_tokens": 9}}\n\n',
         'event: message_stop\ndata: {"type": "message_stop"}\n\n',
     )
+    return tuple(frame.encode() for frame in frames)
+
+
+@pytest.mark.covers("other.observability.guardrails.bedrock_post_call_scans_streamed_anthropic_messages_tool_use")
+def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_builder_500(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    identity: Final = "guardrail" + uuid.uuid4().hex
+    guardrail_id: Final = "synthetic" + uuid.uuid4().hex[:8]
+    spoken: Final = "Checking the forecast"
+    frames: Final = _anthropic_tool_call_frames(spoken)
     tools: Final = [
         {
             "name": "lookup_weather",
@@ -995,7 +1000,7 @@ def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_
         body: Final = json.loads(request.body)
         assert body["stream"] is True, body
         assert body["tools"] == tools, body
-        return Reply(content_type="text/event-stream", chunks=tuple(frame.encode() for frame in frames))
+        return Reply(content_type="text/event-stream", chunks=frames)
 
     with wire_server(guardrail) as policy, wire_server(provider) as upstream:
         config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
@@ -1050,7 +1055,7 @@ def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_
                     "usage": {"input_tokens": 11, "output_tokens": 1},
                 },
             }, response.text
-            assert tail == "".join(frames[1:]), response.text
+            assert tail == b"".join(frames[1:]).decode(), response.text
             assert len(policy.drain()) == len(upstream.drain()) == 1
 
 
@@ -2201,7 +2206,7 @@ def _chat_completion_body(secret: str) -> bytes:
     ).encode()
 
 
-def _responses_tool_call_frames(secret: str, *, with_text: bool) -> tuple[bytes, ...]:
+def _responses_tool_call_frames(secret: str, *, with_text: bool, completed: bool = True) -> tuple[bytes, ...]:
     identity: Final = "resp_" + uuid.uuid4().hex
     arguments: Final = json.dumps({"query": secret})
     pending: Final = {"type": "function_call", "id": "fc_" + identity, "call_id": "call_" + identity, "name": "lookup"}
@@ -2239,11 +2244,174 @@ def _responses_tool_call_frames(secret: str, *, with_text: bool) -> tuple[bytes,
             "delta": arguments,
         },
         {"type": "response.output_item.done", "output_index": tool_index, "item": finished},
-        {"type": "response.completed", "response": {**envelope, "status": "completed", "output": output}},
     )
-    encoded: Final = tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
-    released_through: Final = len(events) - 1 if with_text else 3
+    completion: Final = (
+        ({"type": "response.completed", "response": {**envelope, "status": "completed", "output": output}},)
+        if completed
+        else ()
+    )
+    encoded: Final = tuple(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (*events, *completion)
+    )
+    released_through: Final = len(events) if with_text else 3
     return (b"".join(encoded[:released_through]), b"".join(encoded[released_through:]))
+
+
+@pytest.mark.parametrize(
+    ("route", "deployment", "request_fields", "finish_event", "completed"),
+    [
+        pytest.param(
+            "/v1/messages",
+            "anthropic/claude-sonnet-4-5-20250929",
+            {"messages": [{"role": "user", "content": "check the forecast"}], "max_tokens": 64},
+            "message_stop",
+            True,
+            id="anthropic",
+        ),
+        pytest.param(
+            "/v1/responses",
+            "openai/responses/gpt-4o-mini",
+            {"input": "check the forecast"},
+            "response.completed",
+            True,
+            id="responses",
+        ),
+        pytest.param(
+            "/v1/responses",
+            "openai/responses/gpt-4o-mini",
+            {"input": "check the forecast"},
+            "response.output_item.done",
+            False,
+            id="responses-without-completion",
+        ),
+    ],
+)
+def test_custom_code_reads_plain_streamed_tool_calls(
+    session_gateway: Gateway,
+    tmp_path: Path,
+    route: str,
+    deployment: str,
+    request_fields: dict[str, JsonValue],
+    finish_event: str,
+    completed: bool,
+) -> None:
+    spoken: Final = "Checking the forecast"
+    marker: Final = "Weather update redacted"
+    finish_upstream: Final = threading.Event()
+
+    def provider(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.target == route, request.target
+        assert json.loads(request.body)["stream"] is True
+        frames: Final = (
+            _anthropic_tool_call_frames(spoken)
+            if route == "/v1/messages"
+            else _responses_tool_call_frames(spoken, with_text=True, completed=completed)
+        )
+        return Reply(
+            content_type="text/event-stream",
+            chunks=frames,
+            gate_after_first=None if completed else finish_upstream,
+        )
+
+    verdict: Final = "Tool fields were plain"
+    expected_tool: Final = "lookup_weather" if route == "/v1/messages" else "lookup"
+    missing_tool: Final = "    if not tools:\n        return block('Expected a tool call')\n" if completed else ""
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    tools = inputs.get('tool_calls', [])\n"
+        f"{missing_tool}"
+        "    for tool in tools:\n"
+        "        if 'function' not in list(tool) or 'arguments' not in list(tool['function']):\n"
+        "            return block('Expected plain tool fields')\n"
+        f"        if tool['function']['name'] != {expected_tool!r}:\n"
+        "            return block('Unexpected tool name')\n"
+        "    if inputs.get('texts'):\n"
+        f"        inputs['texts'][0] = {marker!r}\n"
+        "    if tools:\n"
+        f"        return flag({verdict!r})\n"
+        "    return allow()\n"
+    )
+    with wire_server(provider) as upstream:
+        config: Final = tmp_path / "plain-stream-values.yaml"
+        config.write_text(
+            yaml.safe_dump(
+                {
+                    "model_list": [
+                        {
+                            "model_name": "weather",
+                            "litellm_params": {
+                                "model": deployment,
+                                "api_key": "sk-test-fake-key",
+                                "api_base": upstream.url if route == "/v1/messages" else upstream.url + "/v1",
+                            },
+                        }
+                    ],
+                    "general_settings": {"master_key": session_gateway.key},
+                    "guardrails": [
+                        {
+                            "guardrail_name": "plain-stream-values",
+                            "litellm_params": {
+                                "guardrail": "custom_code",
+                                "mode": "post_call",
+                                "default_on": not completed,
+                                "streaming_end_of_stream_only": True,
+                                "streaming_buffer_until_moderated": completed,
+                                "custom_code": code,
+                            },
+                        }
+                    ],
+                    **(
+                        {
+                            "policies": {"weather": _detect_only_pipeline_policy("plain-stream-values")},
+                            "policy_attachments": [{"policy": "weather", "scope": "*"}],
+                        }
+                        if completed
+                        else {}
+                    ),
+                }
+            )
+        )
+        with owned_proxy_process(
+            session_gateway, tmp_path, {"LITELLM_LOG": "INFO"}, config=config, state=OwnedState.PRIVATE
+        ) as owned:
+            candidate: Final = owned.gateway
+            body: Final = {"model": "weather", "stream": True, **request_fields}
+            headers: Final = {"Authorization": f"Bearer {candidate.key}", "Content-Type": "application/json"}
+            lines: Final = []
+            try:
+                with candidate.client.stream("POST", route, json=body, headers=headers) as response:
+                    assert response.status_code == 200, response.read()
+                    for line in response.iter_lines():
+                        lines.append(line)
+                        if (
+                            not completed
+                            and line.startswith("data: {")
+                            and json.loads(line[6:])["type"] == finish_event
+                        ):
+                            break
+                policy_log: Final = eventually(
+                    owned.log.read_text, lambda log: f"Flagging response - {verdict}" in log, seconds=5
+                )
+            finally:
+                finish_upstream.set()
+    assert f"Flagging response - {verdict}" in policy_log, policy_log
+    transcript: Final = "\n".join(lines)
+    events: Final = tuple(json.loads(line[6:]) for line in transcript.splitlines() if line.startswith("data: {"))
+    assert events[-1]["type"] == finish_event, transcript
+    if not completed:
+        assert events[-1]["item"]["name"] == "lookup", transcript
+    text_deltas: Final = (
+        tuple(
+            event["delta"]["text"]
+            for event in events
+            if event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta"
+        )
+        if route == "/v1/messages"
+        else tuple(event["delta"] for event in events if event["type"] == "response.output_text.delta")
+    )
+    assert text_deltas == ((marker,) if completed else (spoken,)), transcript
 
 
 def _responses_stream_frames(secret: str) -> tuple[bytes, ...]:

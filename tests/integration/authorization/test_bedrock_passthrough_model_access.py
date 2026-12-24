@@ -1,8 +1,11 @@
 import json
+from pathlib import Path
 from typing import Final
 
 import pytest
+from integration._support.aws_control_plane import ControlPlaneRequest, control_plane, json_reply
 from integration._support.client import Gateway
+from integration._support.process import owned_proxy
 from integration._support.upstream import _aws_event_frame
 from integration._support.wire import Reply, Request, wire_server
 
@@ -34,6 +37,42 @@ def bedrock_peer(request: Request) -> Reply:
     if request.target.endswith("-stream"):
         return Reply(body=_STREAM_BYTES, content_type="application/vnd.amazon.eventstream")
     return Reply(body=_CONVERSE_RESPONSE)
+
+
+def test_bedrock_agent_runtime_signs_its_own_headers_and_filters_the_gateway_key(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    host: Final = "bedrock-agent-runtime.us-east-1.amazonaws.com"
+    path: Final = "/knowledgebases/integration/retrieve"
+    signer: Final = "INTEGRATION" + "BEDROCK"
+    body: Final = {"retrievalQuery": {"text": "integration control"}}
+
+    def retrieve(request: ControlPlaneRequest) -> Reply:
+        assert (request.method, request.target, json.loads(request.body)) == ("POST", path, body)
+        return json_reply(200, {"retrievalResults": []})
+
+    with control_plane(tmp_path, (host,)) as upstream, upstream.answering(signer, retrieve):
+        environment: Final = {
+            **upstream.environment(),
+            "AIOHTTP_TRUST_ENV": "True",
+            "AWS_ACCESS_KEY_ID": signer,
+            "AWS_SECRET_ACCESS_KEY": "integration signing input",
+            "AWS_REGION_NAME": "us-east-1",
+        }
+        with owned_proxy(gateway, tmp_path, environment) as proxy, proxy.scenario() as scenario:
+            key: Final = scenario.key()
+            response: Final = proxy.client.post(
+                f"/bedrock{path}",
+                json=body,
+                headers={"x-litellm-api-key": key, "x-audit-credential": key, "x-audit-control": "kept"},
+            )
+
+            assert (response.status_code, response.json()) == (200, {"retrievalResults": []}), response.text
+            (recorded,) = upstream.drain()
+            assert recorded.credential == signer
+            assert recorded.headers["x-audit-control"] == "kept"
+            assert all(key not in value for value in recorded.headers.values())
+            assert upstream.refusals() == ()
 
 
 @pytest.mark.covers("authz.key_models.bedrock_passthrough_route_model_is_enforced")

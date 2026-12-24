@@ -158,15 +158,16 @@ def test_caller_headers_for_other_servers_and_unknown_headers_never_reach_the_pe
     ("auth_type", "per_server_header"),
     (("none", True), ("true_passthrough", False)),
 )
+@pytest.mark.parametrize("scheme", ("Bearer", "BEARER"))
 def test_callers_own_litellm_key_never_reaches_the_peer_over_rest(
-    gateway: Gateway, auth_type: str, per_server_header: bool
+    gateway: Gateway, auth_type: str, per_server_header: bool, scheme: str
 ) -> None:
     with mcp_peer() as peer, gateway.scenario() as scenario:
         alias: Final = "cred" + uuid.uuid4().hex[:8]
         identity: Final = register_mcp(scenario, peer, alias, auth_type=auth_type)
         key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
         caller_headers: Final = {
-            "x-litellm-api-key": f"Bearer {key}",
+            "x-litellm-api-key": f"{scheme} {key}",
             (f"x-mcp-{alias}-authorization" if per_server_header else "Authorization"): f"Bearer {key}",
         }
         peer.drain()

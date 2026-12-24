@@ -53,6 +53,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, project_cache_key
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
     build_bulk_upsert,
@@ -552,11 +553,13 @@ class DBSpendUpdateWriter:
         end_time: datetime,
         response_cost: float | None,
         project_id: str | None = None,
+        *,
+        fal_result_id: str | None = None,
     ) -> bool:
         """Record the request's spend, answering whether its cost still needs charging.
 
-        False only for a batch retrieve whose cost row another retrieve already wrote,
-        so the caller leaves the key, team, and user counters alone (LIT-7048).
+        False when a batch retrieve or Fal result was already charged, so the caller
+        leaves the key, team, and user counters alone.
         """
         from litellm.proxy.proxy_server import (
             disable_spend_logs,
@@ -587,26 +590,37 @@ class DBSpendUpdateWriter:
             )
 
             llm_router: Final = get_llm_router()
-            payload: Final = get_logging_payload(
+            raw_payload: Final = get_logging_payload(
                 kwargs=kwargs,
                 response_obj=completion_response,
                 start_time=start_time,
                 end_time=end_time,
                 llm_router=llm_router,
             )
-            payload["spend"] = response_cost or 0.0
-            if isinstance(payload["startTime"], datetime):
-                payload["startTime"] = payload["startTime"].isoformat()
-            if isinstance(payload["endTime"], datetime):
-                payload["endTime"] = payload["endTime"].isoformat()
+            raw_payload["spend"] = response_cost or 0.0
+            if isinstance(raw_payload["startTime"], datetime):
+                raw_payload["startTime"] = raw_payload["startTime"].isoformat()
+            if isinstance(raw_payload["endTime"], datetime):
+                raw_payload["endTime"] = raw_payload["endTime"].isoformat()
 
             if org_id is not None and org_id != "":
-                payload["organization_id"] = org_id
+                raw_payload["organization_id"] = org_id
 
             if team_id is not None and team_id != "":
-                payload["team_id"] = team_id
+                raw_payload["team_id"] = team_id
 
-            if not await self._record_spend_log(
+            payload: Final = cast(  # cast-ok: the conformed copy has the payload's keys
+                SpendLogsPayload, conform_spend_log_columns(raw_payload, containers_only=True)
+            )
+
+            if fal_result_id is not None:
+                if prisma_client is None:
+                    raise RuntimeError("Fal result settlement requires a database writer")
+                if not await self._persist_fal_result(
+                    prisma_client, fal_result_id, payload, hashed_token, write_spend_log=not disable_spend_logs
+                ):
+                    return False
+            elif not await self._record_spend_log(
                 payload=payload,
                 prisma_client=prisma_client,
                 disable_spend_logs=disable_spend_logs,
@@ -638,7 +652,7 @@ class DBSpendUpdateWriter:
                 self._batch_database_updates(
                     response_cost=response_cost,
                     user_id=user_id,
-                    hashed_token=hashed_token,
+                    hashed_token=hashed_token if fal_result_id is None else None,
                     team_id=team_id,
                     org_id=org_id,
                     project_id=project_id,
@@ -660,6 +674,8 @@ class DBSpendUpdateWriter:
             verbose_proxy_logger.debug("Runs spend update on all tables")
             return True
         except Exception:
+            if fal_result_id is not None:
+                raise
             spend_log_error(
                 "Spend tracking - update_database failed. Spend log insertion or daily transaction enqueue "
                 "may not have completed for this request. "
@@ -672,6 +688,43 @@ class DBSpendUpdateWriter:
                 end_user_id,
             )
             return True
+
+    @staticmethod
+    async def _persist_fal_result(
+        prisma_client: "PrismaClient",
+        job_id: str,
+        payload: SpendLogsPayload,
+        hashed_token: str | None,
+        *,
+        write_spend_log: bool,
+    ) -> bool:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import (
+            configured_spend_logs_metadata_fields,
+            spend_log_row_with_retained_metadata,
+        )
+        from litellm.repositories.prisma_protocols import TableActions
+
+        async with prisma_client.tx() as tx:
+            claimed: Final = await tx.execute_raw(
+                'INSERT INTO "LiteLLM_BackgroundResponseSettlement" (response_id) '
+                "VALUES ($1) ON CONFLICT (response_id) DO NOTHING",
+                job_id,
+            )
+            if claimed == 0:
+                return False
+            if write_spend_log:
+                row: Final = spend_log_row_with_retained_metadata(payload, configured_spend_logs_metadata_fields())
+                spend_logs: Final = cast("TableActions[object]", tx.litellm_spendlogs)  # cast-ok: generic Prisma action
+                await spend_logs.create_many(data=[prisma_client.jsonify_object(row)], skip_duplicates=False)
+            if hashed_token is not None and payload["spend"] > 0:
+                await tx.execute_raw(
+                    'UPDATE "LiteLLM_VerificationToken" '
+                    "SET spend = spend + $1, total_spend = total_spend + $1, "
+                    "last_active = CURRENT_TIMESTAMP AT TIME ZONE 'UTC' WHERE token = $2",
+                    payload["spend"],
+                    hashed_token,
+                )
+        return True
 
     async def _record_spend_log(
         self,
@@ -708,7 +761,8 @@ class DBSpendUpdateWriter:
         )
 
         row: Final = spend_log_row_with_retained_metadata(
-            _batch_cost_row_to_write(payload, disable_spend_logs), configured_spend_logs_metadata_fields()
+            conform_spend_log_columns(_batch_cost_row_to_write(payload, disable_spend_logs)),
+            configured_spend_logs_metadata_fields(),
         )
         spend_logs: Final = SpendLogsRepository(prisma_client).table
         try:
@@ -1450,9 +1504,9 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         agent_id: str | None,
         prisma_client: PrismaClient | None,
-    ):
+    ) -> None:
         try:
-            if agent_id is None or prisma_client is None:
+            if not isinstance(agent_id, str) or prisma_client is None:
                 return
 
             await self.spend_update_queue.add_update(

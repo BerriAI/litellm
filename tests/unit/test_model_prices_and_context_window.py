@@ -27,6 +27,23 @@ def prices() -> dict:
     return json.loads(PRICES_PATH.read_text())
 
 
+class _RealtimeVisionRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    supported_modalities: tuple[str, ...]
+    supports_vision: bool = False
+
+
+@pytest.mark.parametrize("model", ("gpt-realtime-2.1", "gpt-realtime-2.1-mini"))
+@pytest.mark.parametrize("catalog", (PRICES_PATH, BACKUP_PRICES_PATH))
+def test_openai_realtime_vision_matches_declared_input_modalities(model: str, catalog: Path) -> None:
+    prices: Final = TypeAdapter(dict[str, JsonValue]).validate_json(catalog.read_bytes())
+    row: Final = _RealtimeVisionRow.model_validate(prices[model])
+    assert "image" in row.supported_modalities
+    assert row.supports_vision is True
+    assert litellm.supports_vision(model) is True
+
+
 class _CopilotEndpointRow(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 

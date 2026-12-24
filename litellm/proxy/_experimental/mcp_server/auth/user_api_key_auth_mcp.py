@@ -89,6 +89,7 @@ from litellm.repositories.table_repositories import (
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -583,7 +584,7 @@ def _admission_failure_fallback(
         )
     ):
         verbose_logger.debug("MCP pass-through cold start: deferring admission to route 401 emitter")
-        return UserAPIKeyAuth()
+        return MCPUnsignedCaller()
     if _is_gateway_dcr_challenge_scope(
         route=request_route,
         mcp_servers=mcp_servers,
@@ -729,7 +730,7 @@ class MCPRequestHandler:
             request_route: Final = get_request_route(request)
             # Only OAuth metadata routes registered under /.well-known/ are public.
             if request_route.startswith("/.well-known/"):
-                validated_user_api_key_auth = UserAPIKeyAuth()
+                validated_user_api_key_auth = MCPUnsignedCaller()  # rebind-ok: pre-existing rebinding
             elif (
                 has_explicit_litellm_key
                 and oauth2_headers
@@ -778,7 +779,7 @@ class MCPRequestHandler:
                 and not mcp_server_auth_headers
                 and not mcp_auth_header
             ):
-                validated_user_api_key_auth = UserAPIKeyAuth()
+                validated_user_api_key_auth = MCPUnsignedCaller()  # rebind-ok: pre-existing rebinding
             elif (
                 bridge_delegate_target := MCPRequestHandler._single_dcr_bridge_delegate_target(
                     path=request_route,
@@ -1045,6 +1046,7 @@ class MCPRequestHandler:
         """
         from litellm.proxy._experimental.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
+            has_upstream_auth_boundary,
         )
         from litellm.types.mcp import MCPAuth
 
@@ -1054,7 +1056,7 @@ class MCPRequestHandler:
 
         for name in target_names:
             server = global_mcp_server_manager.get_mcp_server_by_name(name, client_ip=client_ip)
-            if server is None or server.auth_type != MCPAuth.true_passthrough:
+            if server is None or server.auth_type != MCPAuth.true_passthrough or not has_upstream_auth_boundary(server):
                 return False
         return True
 
@@ -1103,7 +1105,7 @@ class MCPRequestHandler:
             allowed: Final = frozenset(await global_mcp_server_manager.get_allowed_mcp_servers(identity))
             if all(server.server_id in allowed for server in targets):
                 return identity.model_copy(update={"mcp_forwards_caller_authorization": True})
-        return UserAPIKeyAuth().model_copy(update={"mcp_forwards_caller_authorization": True})
+        return MCPUnsignedCaller().model_copy(update={"mcp_forwards_caller_authorization": True})
 
     @staticmethod
     def _single_dcr_bridge_delegate_target(

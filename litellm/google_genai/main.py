@@ -15,6 +15,7 @@ from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, request_timeout
 # Import the adapter for fallback to completion format
 from litellm.google_genai.adapters.handler import CUSTOM_PRICING_PARAMS, GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import adapter_untranslated_generation_config
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.google_genai.transformation import (
     GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
@@ -22,7 +23,11 @@ from litellm.llms.base_llm.google_genai.transformation import (
 )
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.custom_llm import CustomLLM
-from litellm.llms.vertex_ai.gemini.transformation import snake_to_camel
+from litellm.llms.vertex_ai.gemini.transformation import (
+    snake_to_camel,
+    tool_config_keeping_tool_choice,
+    without_streamed_args_flag,
+)
 from litellm.main import register_custom_pricing_for_request
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router import GenericLiteLLMParams
@@ -267,18 +272,33 @@ class GenerateContentHelper:
 
 def _merge_native_request_fields(
     native_request_fields: dict[str, object],
-    extra_body: dict[str, object] | None,
+    extra_body: Mapping[str, object] | None,
 ) -> dict[str, object] | None:
     """
     Merge native top-level request fields into ``extra_body`` so the HTTP handler
     forwards them verbatim onto the outgoing request body. An explicit ``extra_body``
-    value wins on conflict. Returns ``None`` only when there is genuinely nothing to
+    value wins on conflict, except that a ``functionCallingConfig`` setting neither a mode
+    nor allowed function names keeps the request's. Returns ``None`` only when there is genuinely nothing to
     forward (no native fields and no caller-supplied ``extra_body``), preserving the
     prior behavior without discarding an explicit ``extra_body={}``.
     """
     if not native_request_fields and extra_body is None:
         return None
-    return {**native_request_fields, **(extra_body or {})}
+    caller_fields: Final = extra_body or {}
+    merged: Final = {**native_request_fields, **caller_fields}
+    tool_config: Final = tool_config_keeping_tool_choice(
+        native_request_fields.get("toolConfig"), caller_fields.get("toolConfig")
+    )
+    return merged if tool_config is None else {**merged, "toolConfig": tool_config}
+
+
+def _unary_extra_body(
+    setup_result: GenerateContentSetupResult, extra_body: Mapping[str, object] | None
+) -> dict[str, object] | None:
+    merged: Final = _merge_native_request_fields(setup_result.native_request_fields, extra_body)
+    if merged is None or not drops_unsupported_params(setup_result.litellm_params.drop_params):
+        return merged
+    return dict(without_streamed_args_flag(merged))
 
 
 def _custom_adapter_logging_obj(setup_result: GenerateContentSetupResult) -> LiteLLMLoggingObj | None:
@@ -574,7 +594,7 @@ def generate_content(
                 litellm_params=setup_result.litellm_params,
                 logging_obj=setup_result.litellm_logging_obj,
                 extra_headers=extra_headers,
-                extra_body=_merge_native_request_fields(setup_result.native_request_fields, extra_body),
+                extra_body=_unary_extra_body(setup_result, extra_body),
                 timeout=timeout or request_timeout,
                 _is_async=_is_async,
                 client=kwargs.get("client"),

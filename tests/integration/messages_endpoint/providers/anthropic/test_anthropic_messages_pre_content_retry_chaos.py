@@ -19,7 +19,6 @@ import yaml
 from integration._support.anthropic_sse import (
     Attempts,
     delta_text,
-    dropping_reply,
     event_type,
     event_types,
     message_id,
@@ -129,9 +128,15 @@ def _served(request: Request, marker: str, attempt: int) -> Reply:
     raise AssertionError(request.target)
 
 
+# The surviving worker reads the released bodies about 300 ms after the release, while it also takes
+# over the killed worker's load. The drop has to come after that read, or message_start is never seen.
+_BURST_DROP_PAUSE: Final = 2.0
+
+
 def _drop_or_500(request: Request, marker: str) -> Reply:
     if request.target == "/v1/messages":
-        return dropping_reply(message_stream(f"msg_{marker}_a1", _ANTHROPIC_BACKEND, _answer(marker)), abort_after=1)
+        chunks: Final = message_stream(f"msg_{marker}_a1", _ANTHROPIC_BACKEND, _answer(marker))
+        return stream_reply(chunks, abort_after=1, pause=_BURST_DROP_PAUSE)
     return openai_error(500)
 
 

@@ -95,7 +95,7 @@ def _server(mode: str = "enforce", **binding_overrides: object) -> MCPServer:
 async def test_fetch_issuer_jwks_fetches_and_caches_keys():
     binding: Final = _server(jwks_url="https://idp.example.com/jwks-cache").oauth_identity_binding
     assert binding is not None
-    response: Final = MagicMock()
+    response: Final = MagicMock(is_redirect=False)
     response.json.return_value = {"keys": [_PUBLIC_JWK]}
     client: Final = MagicMock()
     client.get = AsyncMock(return_value=response)
@@ -108,14 +108,14 @@ async def test_fetch_issuer_jwks_fetches_and_caches_keys():
         second: Final = await _fetch_issuer_jwks(binding)
 
     assert first == second == [_PUBLIC_JWK]
-    client.get.assert_awaited_once_with("https://idp.example.com/jwks-cache")
+    client.get.assert_awaited_once_with("https://idp.example.com/jwks-cache", follow_redirects=False)
 
 
 @pytest.mark.asyncio
 async def test_fetch_issuer_jwks_rejects_malformed_document():
     binding: Final = _server(jwks_url="https://idp.example.com/jwks-invalid").oauth_identity_binding
     assert binding is not None
-    response: Final = MagicMock()
+    response: Final = MagicMock(is_redirect=False)
     response.json.return_value = {}
     client: Final = MagicMock()
     client.get = AsyncMock(return_value=response)
@@ -130,7 +130,7 @@ async def test_fetch_issuer_jwks_rejects_malformed_document():
 
 @pytest.mark.asyncio
 async def test_discover_jwks_url_returns_provider_uri():
-    response: Final = MagicMock()
+    response: Final = MagicMock(is_redirect=False)
     response.json.return_value = {"jwks_uri": "https://idp.example.com/jwks"}
     client: Final = MagicMock()
     client.get = AsyncMock(return_value=response)
@@ -142,12 +142,14 @@ async def test_discover_jwks_url_returns_provider_uri():
         result: Final = await _discover_jwks_url("https://idp.example.com/")
 
     assert result == "https://idp.example.com/jwks"
-    client.get.assert_awaited_once_with("https://idp.example.com/.well-known/openid-configuration")
+    client.get.assert_awaited_once_with(
+        "https://idp.example.com/.well-known/openid-configuration", follow_redirects=False
+    )
 
 
 @pytest.mark.asyncio
 async def test_discover_jwks_url_rejects_missing_provider_uri():
-    response: Final = MagicMock()
+    response: Final = MagicMock(is_redirect=False)
     response.json.return_value = {}
     client: Final = MagicMock()
     client.get = AsyncMock(return_value=response)
@@ -665,3 +667,45 @@ async def test_audit_matching_login_without_nonce_does_not_report_failure(caplog
     )
     assert result is None
     assert "oauth_identity_binding audit" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "jwks_uri,fetched",
+    [("https://idp.internal/keys", True), ("https://keys.internal/keys", False)],
+    ids=["jwks-on-issuer-origin", "jwks-on-unrelated-internal-host"],
+)
+@pytest.mark.asyncio
+async def test_discovered_jwks_on_the_issuer_origin_is_fetched_like_the_issuer(
+    jwks_uri: str, fetched: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    import httpx
+
+    from litellm.litellm_core_utils import url_utils
+    from litellm.litellm_core_utils.url_utils import SSRFError
+
+    monkeypatch.setattr("litellm.user_url_validation", True)
+    monkeypatch.setattr(
+        url_utils.socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", port or 443))],
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/openid-configuration":
+            return httpx.Response(200, json={"jwks_uri": jwks_uri})
+        return httpx.Response(200, json={"keys": [_PUBLIC_JWK]})
+
+    binding: Final = MCPOAuthIdentityBinding(mode="enforce", issuer="https://idp.internal", audiences=[AUDIENCE])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with patch(  # test-quality-ok: no HTTP dependency injection seam exists for JWKS fetching
+            "litellm.proxy._experimental.mcp_server.oauth_identity_binding.get_async_httpx_client",
+            return_value=client,
+        ):
+            if fetched:
+                assert await _fetch_issuer_jwks(binding) == [_PUBLIC_JWK]
+            else:
+                with pytest.raises(SSRFError, match="keys.internal") as refused:
+                    await _fetch_issuer_jwks(binding)
+                assert "10.0.0.8" not in str(refused.value)

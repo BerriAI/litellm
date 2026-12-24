@@ -43,7 +43,8 @@ class _TextCompletionRequest:
 
     # This mutates the original dict, but we'll still return it anyways
     def update_original_body(self, prompt_messages: list[dict]) -> dict[str, object]:
-        assert len(prompt_messages) == 1
+        if len(prompt_messages) != 1:
+            raise ValueError(f"Pangea returned {len(prompt_messages)} prompt messages, expected exactly one")
         self.body["prompt"] = prompt_messages[0]["content"]
         return self.body
 
