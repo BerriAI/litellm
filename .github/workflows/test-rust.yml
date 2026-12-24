@@ -158,7 +158,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
-            cargo nextest run --workspace --locked -E 'not (rdeps(litellm-redis-testing) | rdeps(litellm-db-testing) | rdeps(litellm-storage-clickhouse) | rdeps(litellm-spend-clickhouse))'
+            # Skip only the tests that start containers. rdeps() is transitive
+            # and would also drop the bridge, budgets and gateway suites.
+            cargo nextest run --workspace --locked -E 'not (package(litellm-redis-testing) | package(litellm-db-testing) | package(litellm-redis-client) | package(litellm-redis-connect) | package(litellm-redis-store) | package(litellm-storage-clickhouse) | package(litellm-spend-clickhouse) | (package(litellm-gateway) & test(/^redis::tests::/)))'
           else
             cargo nextest run --workspace --locked
           fi
