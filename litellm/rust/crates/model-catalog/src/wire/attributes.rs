@@ -64,12 +64,17 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Whether Bedrock Converse serves the ultrafast service tier for this model.
+    bedrock_supports_converse_ultrafast_service_tier: bool,
+    /// Native structured output by default when the row has no `supports_bedrock_native_structured_output_by_default`.
+    bedrock_supports_native_structured_output_by_default_v2: bool,
     bedrock_supports_tool_call_streaming: bool,
     comment: String,
     /// Reasoning effort the provider applies when the request omits reasoning_effort. Gates whether a non-default temperature or the top_p/logprobs sampling params are accepted, which hold only when the effort resolves to 'none'.
     default_reasoning_effort: EffortLevel,
     /// Date the provider deprecates the model, YYYY-MM-DD.
     deprecation_date: IsoDate,
+    elevenlabs_supports_realtime_dialogue: bool,
     /// What depends on Fireworks AI serving the model.
     fireworks_ai_provider_config: FireworksAiProviderCostMapConfig,
     gemini_audio_only_live: bool,
@@ -175,6 +180,7 @@ attributes! {
     vertex_ai_audio_api: VertexAiAudioApi,
     /// What depends on Vertex AI serving the model.
     vertex_ai_provider_config: VertexAiProviderCostMapConfig,
+    vertex_ai_supports_speaker_labels_with_custom_vocabulary: bool,
     /// Whether web search is billed per query or per prompt.
     web_search_billing_unit: WebSearchBillingUnit,
     /// USD cost per call of the GA web_search tool, keyed by search context size, where it differs from search_context_cost_per_query.
@@ -303,6 +309,7 @@ provider_config! {
         supported_audio_formats: Vec<AudioFormat>,
         supports_logprobs: bool,
         supports_search_tools_with_functions: bool,
+        supports_speaker_labels_with_custom_vocabulary: bool,
         supports_speech_metadata: bool,
         supports_url_context: bool,
         uses_embed_content: bool,
@@ -357,6 +364,7 @@ provider_config! {
         supports_converse_cache_point: bool,
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_result_images: bool,
+        supports_converse_ultrafast_service_tier: bool,
         supports_embedding_image_input: bool,
         supports_image_input: bool,
         supports_invoke_messages: bool,
@@ -663,8 +671,12 @@ mod tests {
     #[case::reasoning_signer_not_a_name("bedrock_converse_reasoning_signer", json!(["oai"]), false)]
     #[case::invoke_chat_body("bedrock_invoke_takes_openai_chat_body", json!(true), true)]
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
+    #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
+    #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
     #[case::gemini_thinking_level("gemini_uses_thinking_level", json!(false), true)]
     #[case::gemini_thinking_level_not_a_flag("gemini_uses_thinking_level", json!("yes"), false)]
+    #[case::elevenlabs_realtime_dialogue("elevenlabs_supports_realtime_dialogue", json!(true), true)]
+    #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
@@ -764,6 +776,11 @@ mod tests {
     #[case::vertex_ai_provider_config_shared_key(
         "vertex_ai_provider_config",
         json!({"supports_speech_metadata": true, "supports_logprobs": true}),
+        true
+    )]
+    #[case::vertex_ai_provider_config_speaker_labels_with_custom_vocabulary(
+        "vertex_ai_provider_config",
+        json!({"supports_speaker_labels_with_custom_vocabulary": true}),
         true
     )]
     #[case::vertex_ai_provider_config_audio_formats(
