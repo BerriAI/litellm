@@ -29,7 +29,8 @@ import i18n from "@/i18n/i18n";
 import { cn } from "@/lib/cva.config";
 import { copyToClipboard } from "@/utils/dataUtils";
 
-import { CLOUDS, matchOf, relativeTime, scopeOf, type Match } from "./discoveryRows";
+import { matchOf, type Match } from "./discoveryMatch";
+import { CLOUDS, relativeTime, scopeOf } from "./discoveryRows";
 import type { DiscoveredAgent, Source } from "./discoveryTypes";
 
 export interface AgentRow {

@@ -4,21 +4,17 @@ import { renderWithProviders } from "@/../tests/test-utils";
 import { describe, expect, it, vi } from "vitest";
 import { DataTable } from "@/components/shared/DataTable";
 import { getAgentColumns, type AgentRow } from "./DiscoveredTableColumns";
+import type { Registration, Source } from "./discoveryTypes";
 
-const row = (name: string, status: string, reason: string | null, ...linked: string[]) =>
-  ({
-    agent: {
-      source_id: "aws",
-      external_id: `id-${name}`,
-      name,
-      version: null,
-      first_seen: "2026-01-01T00:00:00Z",
-      last_seen: "2026-01-01T00:00:00Z",
-      missing_since: null,
-      registration: { status, reason, agents: linked.map((agent) => ({ name: agent, version: "2" })) },
-    },
-    source: { provider: "aws_agentcore", name: "Production", account: "1111", region: "us-east-1", project: null },
-  }) as AgentRow;
+const account = { provider: "aws_agentcore", name: "Production", account: "1111", region: "us-east-1", project: null };
+const source = account as Source;
+
+const row = (name: string, status: string, reason: string | null, ...linked: string[]): AgentRow => {
+  const agents = linked.map((agent) => ({ name: agent, version: "2" }));
+  const seen = { first_seen: "2026-01-01T00:00:00Z", last_seen: "2026-01-01T00:00:00Z", missing_since: null };
+  const registration = { status, reason, agents } as Registration;
+  return { agent: { source_id: "aws", external_id: `id-${name}`, name, version: null, ...seen, registration }, source };
+};
 
 const rows = [
   row("matched", "registered", null, "billing"),
