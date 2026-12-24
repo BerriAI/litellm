@@ -1732,13 +1732,7 @@ class TestABareEffortOnAModelTheCostMapDoesNotList:
             ({"reasoning_effort_levels": ["none"]}, None),
             ({"reasoning_effort_levels": ["low", "high"], "supports_reasoning": False}, None),
         ],
-        ids=[
-            "undeclared",
-            "declared-to-reason",
-            "declaring-its-levels",
-            "declaring-only-none",
-            "declared-not-to-reason",
-        ],
+        ids=["undeclared", "declared-to-reason", "declaring-its-levels", "declaring-only-none", "declared-not-to-reason"],
     )
     async def test_it_is_sent_only_once_the_deployment_says_the_model_reasons(
         self,

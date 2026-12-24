@@ -2454,9 +2454,7 @@ async def test_proxy_startup_stops_when_the_requested_salt_key_migration_fails(
         async with proxy_startup_event(FastAPI()):
             pass
 
-    notices: Final = [
-        record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message
-    ]
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
     assert len(notices) == 1
     assert "Could not migrate stored values from the LITELLM_MIGRATE_FROM_SALT_KEY key" in notices[0]
     assert prisma.disconnect_calls == 1
@@ -2479,9 +2477,7 @@ async def test_proxy_startup_says_a_lingering_migrate_from_salt_key_variable_can
         async with proxy_startup_event(FastAPI()):
             pass
 
-    notices: Final = [
-        record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message
-    ]
+    notices: Final = [record.getMessage() for record in caplog.records if "LITELLM_MIGRATE_FROM_SALT_KEY" in record.message]
     assert len(notices) == 1
     assert "you may now delete LITELLM_MIGRATE_FROM_SALT_KEY" in notices[0]
 

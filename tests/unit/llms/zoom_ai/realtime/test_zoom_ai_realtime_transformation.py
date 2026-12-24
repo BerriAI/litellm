@@ -23,11 +23,7 @@ from litellm.llms.zoom_ai.realtime.transformation import (
 from litellm.types.guardrails import GuardrailEventHooks
 
 _JSON: Final = TypeAdapter(object)
-_TOOL: Final[Mapping[str, object]] = {
-    "type": "function",
-    "name": "get_weather",
-    "parameters": {"type": "object", "properties": {}},
-}
+_TOOL: Final[Mapping[str, object]] = {"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {}}}
 _BYOL: Final = ZoomAIThinkProvider.model_validate(
     {"byol_provider": "anthropic", "byol_model": "claude-haiku-5-5", "byol_api_key": "<BYOL_KEY>"}
 )
@@ -46,10 +42,7 @@ _APPEND: Final = {"type": "input_audio_buffer.append", "audio": "AAAA"}
 _GUARDRAIL_UPDATE: Final = {
     "type": "session.update",
     "event_id": "litellm_guardrail_1",
-    "session": {
-        "type": "realtime",
-        "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}},
-    },
+    "session": {"type": "realtime", "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}}},
 }
 _GATED_TURNS: Final = {"create_response": False, "interrupt_response": True}
 _GATED_SESSION_UPDATED: Final = json.dumps(
@@ -105,10 +98,7 @@ def _zoom_error_for_the_unknown_item_deleted_last(sent: Sequence[str | bytes]) -
     deletes: Final = [event for event in map(_JSON.validate_json, sent) if _is_item_delete(event)]
     item_id: Final = deletes[-1]["item_id"]
     return json.dumps(
-        {
-            "type": "error",
-            "error": {"type": "invalid_request_error", "message": f"unknown conversation item: '{item_id}'"},
-        }
+        {"type": "error", "error": {"type": "invalid_request_error", "message": f"unknown conversation item: '{item_id}'"}}
     )
 
 
@@ -271,10 +261,7 @@ async def test_under_drop_params_a_turn_detection_sent_after_turning_it_off_turn
         ({"audio": {"input": {"turn_detection": None}}}, "audio.input.turn_detection"),
         ({"audio": {"input": {"turn_detection": {"type": "near_field_vad"}}}}, "audio.input.turn_detection.type"),
         ({"audio": {"input": {"turn_detection": {"threshold": 0.7}}}}, "audio.input.turn_detection.threshold"),
-        (
-            {"audio": {"input": {"turn_detection": {"silence_duration_ms": 200}}}},
-            "audio.input.turn_detection.silence_duration_ms",
-        ),
+        ({"audio": {"input": {"turn_detection": {"silence_duration_ms": 200}}}}, "audio.input.turn_detection.silence_duration_ms"),
         ({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16000}}}}, "audio.output.format"),
         ({"audio": {"output": {"voice": "Marin"}}}, "audio.output.voice"),
         ({"audio": {"output": {"speed": 1.5}}}, "audio.output.speed"),
@@ -752,11 +739,7 @@ async def test_input_waiting_for_zoom_is_measured_in_bytes_so_6_mb_of_two_byte_t
     backend: Final = ZoomAIVoiceAgentBackend(_FakeZoomSocket())
     item: Final = {
         "type": "conversation.item.create",
-        "item": {
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": "é" * (6 * 1024 * 1024)}],
-        },
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "é" * (6 * 1024 * 1024)}]},
     }
 
     with pytest.raises(RealtimeTranscriptionProtocolError, match="passed 10 MB"):
@@ -1038,11 +1021,7 @@ async def test_zoom_speech_reaches_the_client_at_the_ga_24_khz_rate_without_a_se
         _FakeZoomSocket(
             *(
                 json.dumps(
-                    {
-                        "type": "response.output_audio.delta",
-                        "item_id": "item_1",
-                        "delta": base64.b64encode(chunk).decode(),
-                    }
+                    {"type": "response.output_audio.delta", "item_id": "item_1", "delta": base64.b64encode(chunk).decode()}
                 )
                 for chunk in (pcm[:split_at_byte], pcm[split_at_byte:])
             )
@@ -1095,10 +1074,7 @@ async def test_response_events_name_the_24_khz_rate_the_client_hears(event_type:
 
     assert _JSON.validate_json(await backend.recv()) == {
         "type": event_type,
-        "response": {
-            **zoom_response,
-            "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "jenna"}},
-        },
+        "response": {**zoom_response, "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "jenna"}}},
     }
 
 
@@ -1119,10 +1095,7 @@ async def test_the_byol_key_goes_in_every_session_update_until_zoom_accepts_it()
     assert zoom.sent_events() == [
         {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": _BYOL_THINK, "speak": {"voice": "bob"}}},
         {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": _BYOL_THINK, "speak": {"voice": "ava"}}},
-        {
-            "type": "session.update",
-            "session": {"listen": _LISTEN_24K, "think": {"instructions": "Be brief."}, "speak": {}},
-        },
+        {"type": "session.update", "session": {"listen": _LISTEN_24K, "think": {"instructions": "Be brief."}, "speak": {}}},
     ]
 
 
@@ -1159,7 +1132,9 @@ async def test_binary_frames_are_forwarded_untouched() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("think_provider", "model"), ((None, "voice-agent"), (_BYOL, "voice-agent-byol")))
+@pytest.mark.parametrize(
+    ("think_provider", "model"), ((None, "voice-agent"), (_BYOL, "voice-agent-byol"))
+)
 async def test_zoom_session_events_reach_the_client_as_ga_sessions_naming_the_billed_tier(
     think_provider: ZoomAIThinkProvider | None, model: str
 ) -> None:
@@ -1240,9 +1215,7 @@ def test_byol_params_on_the_standard_voice_agent_are_refused_so_billing_matches_
 
 
 def test_a_byol_deployment_without_its_llm_is_refused_naming_the_missing_params() -> None:
-    with pytest.raises(
-        ValueError, match=r"voice-agent-byol needs a valid byol_provider, byol_model, byol_api_key\."
-    ) as rejection:
+    with pytest.raises(ValueError, match=r"voice-agent-byol needs a valid byol_provider, byol_model, byol_api_key\.") as rejection:
         zoom_ai_think_provider("voice-agent-byol", {"model": "zoom_ai/voice-agent-byol", "api_key": "<ZOOM_KEY>"})
 
     assert "pydantic" not in str(rejection.value)
@@ -1256,8 +1229,6 @@ def test_a_rejected_byol_config_never_echoes_the_key() -> None:
 
     assert "<BYOL_KEY>" not in str(rejection.value)
     assert "<ZOOM_KEY>" not in str(rejection.value)
-    assert "<BYOL_KEY>" not in repr(
-        zoom_ai_think_provider(
-            "voice-agent-byol", {"byol_provider": "openai", "byol_model": "gpt-5.5", "byol_api_key": "<BYOL_KEY>"}
-        )
-    )
+    assert "<BYOL_KEY>" not in repr(zoom_ai_think_provider(
+        "voice-agent-byol", {"byol_provider": "openai", "byol_model": "gpt-5.5", "byol_api_key": "<BYOL_KEY>"}
+    ))

@@ -395,14 +395,7 @@ async def test_a_price_registered_at_runtime_reaches_the_cached_deployment_price
 async def test_a_model_info_refresh_with_no_price_change_keeps_the_cached_deployment_price() -> None:
     model: Final = "openai/unchanged-price-test"
     litellm.register_model(
-        {
-            model: {
-                "litellm_provider": "openai",
-                "mode": "chat",
-                "input_cost_per_token": 0.001,
-                "output_cost_per_token": 0.002,
-            }
-        }
+        {model: {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.002}}
     )
     router: Final = Router(
         model_list=[
@@ -431,12 +424,7 @@ async def test_a_model_info_refresh_with_no_price_change_keeps_the_cached_deploy
 @pytest.mark.usefixtures("local_model_cost_map")
 def test_a_scheduled_price_coming_due_reaches_the_cached_deployment_price_without_hanging() -> None:
     model: Final = "openai/scheduled-price-test"
-    base: Final = {
-        "litellm_provider": "openai",
-        "mode": "chat",
-        "input_cost_per_token": 0.001,
-        "output_cost_per_token": 0.002,
-    }
+    base: Final = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.001, "output_cost_per_token": 0.002}
     litellm.register_model({model: base})
     router: Final = Router(
         model_list=[

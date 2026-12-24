@@ -58,5 +58,7 @@ def test_add_deployment_sync_without_master_key():
                 assert result == 0
             except Exception as e:
                 if "Master key is not initialized" in str(e):
-                    pytest.fail(f"_add_deployment raised exception about master_key: {e}")
+                    pytest.fail(
+                        f"_add_deployment raised exception about master_key: {e}"
+                    )
                 raise

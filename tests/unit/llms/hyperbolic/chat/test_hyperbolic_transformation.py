@@ -245,7 +245,9 @@ def test_hyperbolic_stream_request_carries_stream_options_and_the_completion_tok
 ) -> None:
     messages: Final = [{"role": "user", "content": "hi"}]
     route: Final = respx_mock.post("https://api.hyperbolic.ai/inference/v1/chat/completions").mock(
-        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"data: [DONE]\n\n")
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=b"data: [DONE]\n\n"
+        )
     )
 
     list(

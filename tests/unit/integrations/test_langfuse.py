@@ -1825,10 +1825,7 @@ def test_tags_header_reaches_the_trace_ahead_of_the_request_tags_without_repeati
                 "metadata": {"tags": ["team:a"]},
                 "proxy_server_request": {"headers": {"langfuse_tags": '["org:x", "agent:y", {"env": "prod"}]'}},
             },
-            "standard_logging_object": {
-                "request_tags": ["team:a", {"env": "prod"}, "User-Agent: curl"],
-                "metadata": {},
-            },
+            "standard_logging_object": {"request_tags": ["team:a", {"env": "prod"}, "User-Agent: curl"], "metadata": {}},
             "messages": [{"role": "user", "content": "the-input"}],
             "optional_params": {},
         },
@@ -2844,7 +2841,9 @@ def test_langfuse_logging_without_request_response(monkeypatch: pytest.MonkeyPat
             "messages": [{"role": "user", "content": _LANGFUSE_REDACTED}],
             "optional_params": {},
         },
-        response_obj=litellm.ModelResponse(choices=[{"message": {"role": "assistant", "content": _LANGFUSE_REDACTED}}]),
+        response_obj=litellm.ModelResponse(
+            choices=[{"message": {"role": "assistant", "content": _LANGFUSE_REDACTED}}]
+        ),
     )
     span = _exported_span(logger, exporter)
 

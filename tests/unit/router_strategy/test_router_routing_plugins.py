@@ -222,7 +222,8 @@ async def test_deployments_sharing_an_id_are_each_kept_by_their_own_model(kept):
     messages: Final = [{"role": "user", "content": "hi"}]
 
     answers: Final = {
-        (await router.acompletion(model="shared-id", messages=messages)).choices[0].message.content for _ in range(20)
+        (await router.acompletion(model="shared-id", messages=messages)).choices[0].message.content
+        for _ in range(20)
     }
 
     assert answers == {kept}

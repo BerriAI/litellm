@@ -46,7 +46,9 @@ class MockHTTPHandler:
     def get(self, url, params=None, headers=None, timeout=None):
         # Store params for audience verification
         self.last_params = params
-        logger.debug(f"MockHTTPHandler.get called with url={url}, params={params}, headers={headers}")
+        logger.debug(
+            f"MockHTTPHandler.get called with url={url}, params={params}, headers={headers}"
+        )
         mock_response = Mock()
         mock_response.status_code = self.status_code
         mock_response.text = self.text
@@ -92,7 +94,9 @@ def test_oidc_google_success():
 
     assert result == "mocked_token"
     assert mock_handler.last_params == {"audience": "[invalid url, do not cite]"}
-    mock_oidc_cache.set_cache.assert_called_once_with(key=secret_name, value="mocked_token", ttl=3540)
+    mock_oidc_cache.set_cache.assert_called_once_with(
+        key=secret_name, value="mocked_token", ttl=3540
+    )
 
 
 def test_oidc_google_cached():
@@ -186,7 +190,9 @@ def test_oidc_google_long_lived_token_still_capped_at_default_ttl():
             result = get_secret(secret_name)
 
     assert result == mock_handler.text
-    mock_oidc_cache.set_cache.assert_called_once_with(key=secret_name, value=mock_handler.text, ttl=3540)
+    mock_oidc_cache.set_cache.assert_called_once_with(
+        key=secret_name, value=mock_handler.text, ttl=3540
+    )
 
 
 def test_oidc_google_non_jwt_token_keeps_default_ttl():
@@ -205,7 +211,9 @@ def test_oidc_google_non_jwt_token_keeps_default_ttl():
             result = get_secret(secret_name)
 
     assert result == "mocked_token"
-    mock_oidc_cache.set_cache.assert_called_once_with(key=secret_name, value="mocked_token", ttl=3540)
+    mock_oidc_cache.set_cache.assert_called_once_with(
+        key=secret_name, value="mocked_token", ttl=3540
+    )
 
 
 def test_oidc_google_failure():
@@ -230,6 +238,7 @@ def test_oidc_google_failure():
                     get_secret(secret_name)
 
 
+
 def test_oidc_google_fetches_the_token_from_the_metadata_host_gce_metadata_host_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -245,7 +254,6 @@ def test_oidc_google_fetches_the_token_from_the_metadata_host_gce_metadata_host_
         token: Final = get_secret(f"oidc/google/{audience}")
 
     assert token == "metadata-host-token"
-
 
 def test_oidc_google_secret_outside_a_model_api_key_keeps_its_metadata_wait_when_gce_metadata_timeout_is_set(
     monkeypatch: pytest.MonkeyPatch,
@@ -305,7 +313,9 @@ def test_oidc_github_success(mock_get_http_handler, mock_oidc_cache, mock_env):
     assert mock_handler.last_params == {"audience": "github-audience"}
     logger.debug(f"set_cache call args: {mock_oidc_cache.set_cache.call_args}")
     mock_oidc_cache.set_cache.assert_called_once()
-    mock_oidc_cache.set_cache.assert_called_with(key=secret_name, value="mocked_token", ttl=295)
+    mock_oidc_cache.set_cache.assert_called_with(
+        key=secret_name, value="mocked_token", ttl=295
+    )
 
 
 def test_oidc_github_missing_env():
@@ -346,7 +356,9 @@ def test_oidc_azure_ad_token_success(mock_get_azure_ad_token_provider, monkeypat
         result = get_secret(secret_name)
 
         assert result == "azure_ad_token"
-        mock_get_azure_ad_token_provider.assert_called_once_with(azure_scope="api://azure-audience")
+        mock_get_azure_ad_token_provider.assert_called_once_with(
+            azure_scope="api://azure-audience"
+        )
         mock_token_provider.assert_called_once_with()
 
 
@@ -544,9 +556,7 @@ class _FailingSecretManager(CustomSecretManager):
         raise RuntimeError("secret manager is down")
 
 
-def test_read_secret_from_manager_raises_where_get_secret_falls_back_to_the_environment(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_read_secret_from_manager_raises_where_get_secret_falls_back_to_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "secret_manager_client", _FailingSecretManager())
     monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
     monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
@@ -649,10 +659,7 @@ def test_get_secret_str_with_env_fallback_falls_back_to_env_when_manager_misses_
     monkeypatch.setenv("MICROSOFT_CLIENT_SECRET", "env-ms-value")
 
     assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") == "env-ms-value"
-    assert (
-        get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env={"MICROSOFT_CLIENT_SECRET": "custom-env"})
-        == "custom-env"
-    )
+    assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env={"MICROSOFT_CLIENT_SECRET": "custom-env"}) == "custom-env"
 
     monkeypatch.delenv("MICROSOFT_CLIENT_SECRET", raising=False)
     assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET") is None
@@ -804,9 +811,7 @@ async def test_get_secret_str_with_env_fallback_custom_env_isolated_when_local_m
 
     custom_env: Final[dict[str, str]] = {"MICROSOFT_CLIENT_SECRET": "custom-env-secret"}
     assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=custom_env) == "custom-env-secret"
-    assert (
-        await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=custom_env) == "custom-env-secret"
-    )
+    assert await async_get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=custom_env) == "custom-env-secret"
 
     empty_env: Final[dict[str, str]] = {}
     assert get_secret_str_with_env_fallback("MICROSOFT_CLIENT_SECRET", env=empty_env) is None

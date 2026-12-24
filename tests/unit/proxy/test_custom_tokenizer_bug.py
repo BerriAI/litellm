@@ -108,6 +108,7 @@ async def test_model_without_custom_tokenizer_uses_default(monkeypatch):
     assert response.total_tokens > 0
 
 
+
 def _vertex_glm_router(model_info: Mapping[str, object]) -> Router:
     return Router(
         model_list=[

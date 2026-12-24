@@ -1467,12 +1467,7 @@ def test_reasoning_tag_splitter_handles_tags_split_across_chunks():
 
 
 def test_reasoning_tag_splitter_joins_reasoning_wrapped_per_chunk():
-    chunks = [
-        "<reasoning>91 is 7</reasoning>",
-        "<reasoning> times 1</reasoning>",
-        "<reasoning>3</reasoning>",
-        "\n\nNo.",
-    ]
+    chunks = ["<reasoning>91 is 7</reasoning>", "<reasoning> times 1</reasoning>", "<reasoning>3</reasoning>", "\n\nNo."]
     assert _run_splitter(chunks) == ("91 is 7 times 13", "No.")
 
 

@@ -228,9 +228,9 @@ def test_without_an_api_key_the_minted_google_token_replaces_every_anthropic_cre
         api_key=None,
     )
 
-    assert {
-        name.lower(): value for name, value in headers.items() if name.lower() in ("authorization", "x-api-key")
-    } == {"authorization": f"Bearer {MINTED_TOKEN}"}
+    assert {name.lower(): value for name, value in headers.items() if name.lower() in ("authorization", "x-api-key")} == {
+        "authorization": f"Bearer {MINTED_TOKEN}"
+    }
 
 
 @pytest.mark.parametrize("inference_geo", [None, "us"], ids=["global", "us-only"])
@@ -380,9 +380,7 @@ async def test_closing_a_stream_early_closes_the_upstream_response(run_async: bo
         await async_stream.__anext__()
         await async_stream.aclose()
     else:
-        sync_stream: Final = litellm.completion(
-            **deployment, client=HTTPHandler(client=httpx.Client(transport=transport))
-        )
+        sync_stream: Final = litellm.completion(**deployment, client=HTTPHandler(client=httpx.Client(transport=transport)))
         next(sync_stream)
         sync_stream.close()
 

@@ -44,6 +44,7 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
+
     pass
 
 
@@ -673,7 +674,10 @@ async def test_responses_call_sends_the_provider_only_the_client_metadata_and_se
     await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
 
     assert [json.loads(call.request.read()).get("metadata") for call in provider.calls] == [client_metadata]
-    assert [_minutes_count(router, kind, router_minute_pinned) for kind in ("itpm", "otpm")] == [10, 5]
+    assert [
+        _minutes_count(router, kind, router_minute_pinned)
+        for kind in ("itpm", "otpm")
+    ] == [10, 5]
 
 
 @pytest.mark.parametrize(
@@ -777,7 +781,10 @@ async def test_retried_call_settles_deployment_io_tokens_to_the_successful_attem
     await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
 
     assert provider.call_count == 2
-    assert [_minutes_count(router, kind, router_minute_pinned, model) for kind in ("itpm", "otpm")] == [10, 5]
+    assert [
+        _minutes_count(router, kind, router_minute_pinned, model)
+        for kind in ("itpm", "otpm")
+    ] == [10, 5]
 
 
 @pytest.mark.asyncio
@@ -1143,11 +1150,7 @@ async def _backup_usage_after_serving(request: dict[str, object]) -> tuple[int |
                     200,
                     json={
                         "candidates": [refusal],
-                        "usageMetadata": {
-                            "promptTokenCount": 777,
-                            "candidatesTokenCount": 333,
-                            "totalTokenCount": 1110,
-                        },
+                        "usageMetadata": {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110},
                     },
                 )
             )
@@ -1183,9 +1186,9 @@ async def test_a_fallback_serving_a_refused_image_counts_the_same_model_group_us
         litellm_call_id="image-refused-then-served-by-a-fallback",
     )
 
-    assert await _backup_usage_after_serving(
-        {**request, "litellm_logging_obj": logging_obj}
-    ) == await _backup_usage_after_serving({"model": "backup", "prompt": "a single small red dot"})
+    assert await _backup_usage_after_serving({**request, "litellm_logging_obj": logging_obj}) == await (
+        _backup_usage_after_serving({"model": "backup", "prompt": "a single small red dot"})
+    )
 
 
 async def _refusing_fallback_usage(request: dict[str, object]) -> tuple[int | None, int | None]:
@@ -1216,11 +1219,7 @@ async def _refusing_fallback_usage(request: dict[str, object]) -> tuple[int | No
                     200,
                     json={
                         "candidates": [refusal],
-                        "usageMetadata": {
-                            "promptTokenCount": 777,
-                            "candidatesTokenCount": 333,
-                            "totalTokenCount": 1110,
-                        },
+                        "usageMetadata": {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110},
                     },
                 )
             )
@@ -1248,9 +1247,9 @@ async def test_a_refusing_fallback_counts_the_same_model_group_usage_on_a_shared
         litellm_call_id="image-refused-by-a-fallback-on-a-shared-logging-object",
     )
 
-    assert await _refusing_fallback_usage(
-        {**request, "litellm_logging_obj": logging_obj}
-    ) == await _refusing_fallback_usage({"model": "outage", "prompt": "a single small red dot"})
+    assert await _refusing_fallback_usage({**request, "litellm_logging_obj": logging_obj}) == await (
+        _refusing_fallback_usage({"model": "outage", "prompt": "a single small red dot"})
+    )
 
 
 async def _multi_image_refusing_fallback_usage(

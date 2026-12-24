@@ -1268,6 +1268,7 @@ async def test_concurrent_socket_turns_hold_their_tokens_on_the_team_share_until
     assert isinstance(held_while_running, (int, float)) and sum(logged_usage) < held_while_running <= 150
 
 
+
 @pytest.mark.parametrize(
     "rate_limit_type, refusals",
     [("output", 0), ("input", 1), ("total", 1)],
@@ -1298,7 +1299,6 @@ async def test_continued_socket_turns_hold_their_history_on_the_team_share_only_
 
     assert [type(outcome) for outcome in concurrent].count(ProxyRateLimitError) == refusals
 
-
 @pytest.mark.parametrize(
     "warmup, refusals", [({"generate": False}, 0), ({}, 1)], ids=["warmup-turns", "generating-turns"]
 )
@@ -1326,7 +1326,6 @@ async def test_concurrent_warmup_socket_turns_hold_only_their_input_on_the_team_
     concurrent: Final = await asyncio.create_task(socket(), context=contextvars.Context())
 
     assert [type(outcome) for outcome in concurrent].count(ProxyRateLimitError) == refusals
-
 
 async def _settled() -> None:
     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER

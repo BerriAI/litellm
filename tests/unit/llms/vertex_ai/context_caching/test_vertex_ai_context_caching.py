@@ -2737,6 +2737,7 @@ async def test_a_mark_on_the_latest_turn_sends_the_whole_conversation_uncached_i
     assert [content["role"] for content in generated["contents"]] == ["user", "model", "user"]
 
 
+
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 async def test_a_reminder_after_the_marked_latest_turn_still_sends_the_conversation_uncached_in_order(
     local_model_cost_map, use_async: bool
@@ -2930,10 +2931,7 @@ async def test_a_reminder_inside_the_cached_prefix_stays_in_its_place_in_the_gem
             {"role": "user", "content": "question 1"},
             {"role": "system", "content": "1 of 8 turns used"},
             {"role": "assistant", "content": "answer 1"},
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": "question 2", "cache_control": {"type": "ephemeral"}}],
-            },
+            {"role": "user", "content": [{"type": "text", "text": "question 2", "cache_control": {"type": "ephemeral"}}]},
             {"role": "assistant", "content": "answer 2"},
             {"role": "user", "content": "question 3"},
         ],
@@ -2941,17 +2939,12 @@ async def test_a_reminder_inside_the_cached_prefix_stays_in_its_place_in_the_gem
     )
 
     created: Final = next(
-        json.loads(call.content)
-        for call in calls
-        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+        json.loads(call.content) for call in calls if call.method == "POST" and call.url.path.endswith("/cachedContents")
     )
     generated: Final = next(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
     assert created["system_instruction"] == {"parts": [{"text": "shared policy " * 3000}]}
     assert created["contents"] == [
-        {
-            "role": "user",
-            "parts": [{"text": "question 1"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}],
-        },
+        {"role": "user", "parts": [{"text": "question 1"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}]},
         {"role": "model", "parts": [{"text": "answer 1"}]},
         {"role": "user", "parts": [{"text": "question 2"}]},
     ]
@@ -3401,9 +3394,7 @@ async def test_cache_creation_drops_tool_call_arguments_gemini_cannot_use_when_d
     )
 
     created: Final = next(
-        json.loads(call.content)
-        for call in calls
-        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+        json.loads(call.content) for call in calls if call.method == "POST" and call.url.path.endswith("/cachedContents")
     )
     function_call: Final = created["contents"][1]["parts"][0]["function_call"]
     assert (function_call["name"], function_call["args"]) == ("get_weather", {})
@@ -3484,9 +3475,7 @@ def test_a_reminder_after_the_cached_block_stays_out_of_the_gemini_cache_and_rea
         )
 
     created: Final = tuple(
-        json.loads(call.content)
-        for call in calls
-        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+        json.loads(call.content) for call in calls if call.method == "POST" and call.url.path.endswith("/cachedContents")
     )
     generated: Final = tuple(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
     assert len(created) == 1
@@ -3497,10 +3486,7 @@ def test_a_reminder_after_the_cached_block_stays_out_of_the_gemini_cache_and_rea
     assert generated[1]["contents"] == [
         {"role": "user", "parts": [{"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}]},
         {"role": "model", "parts": [{"text": "answer 1"}]},
-        {
-            "role": "user",
-            "parts": [{"text": "question 2"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "2 of 8 turns used"}],
-        },
+        {"role": "user", "parts": [{"text": "question 2"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "2 of 8 turns used"}]},
     ]
 
 
@@ -3528,24 +3514,16 @@ def test_a_cache_mark_on_the_last_reminder_keeps_one_gemini_cache_and_the_remind
         )
 
     created: Final = tuple(
-        json.loads(call.content)
-        for call in calls
-        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+        json.loads(call.content) for call in calls if call.method == "POST" and call.url.path.endswith("/cachedContents")
     )
     generated: Final = tuple(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
     assert len(created) == 1
     assert created[0]["system_instruction"] == {"parts": [{"text": "shared policy " * 3000}]}
     assert generated[1]["cachedContent"] == "cachedContents/created"
     assert generated[1]["contents"] == [
-        {
-            "role": "user",
-            "parts": [{"text": "question 1"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}],
-        },
+        {"role": "user", "parts": [{"text": "question 1"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}]},
         {"role": "model", "parts": [{"text": "answer 1"}]},
-        {
-            "role": "user",
-            "parts": [{"text": "question 2"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "2 of 8 turns used"}],
-        },
+        {"role": "user", "parts": [{"text": "question 2"}, {"text": CONVERTED_SYSTEM_NOTE}, {"text": "2 of 8 turns used"}]},
     ]
 
 
@@ -3578,9 +3556,7 @@ async def test_a_ttl_on_a_reminder_that_ends_the_cached_block_still_sets_how_lon
         )
 
     created: Final = tuple(
-        json.loads(call.content)
-        for call in calls
-        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+        json.loads(call.content) for call in calls if call.method == "POST" and call.url.path.endswith("/cachedContents")
     )
     generated: Final = tuple(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
     assert [("question 1" in json.dumps(body["contents"]), body.get("ttl")) for body in created] == [(True, "300s")]
@@ -3604,9 +3580,7 @@ async def test_a_reminder_ttl_gets_its_own_gemini_cache_beside_one_made_without_
         )
 
     created: Final = tuple(
-        json.loads(call.content)
-        for call in calls
-        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+        json.loads(call.content) for call in calls if call.method == "POST" and call.url.path.endswith("/cachedContents")
     )
     assert [body.get("ttl") for body in created] == [None, "300s"]
     assert created[0]["displayName"] != created[1]["displayName"]
@@ -3641,10 +3615,7 @@ def test_a_cached_block_from_a_later_turn_that_ends_on_a_reminder_goes_out_uncac
     assert generated["contents"] == [
         {"role": "user", "parts": [{"text": "question 1"}]},
         {"role": "model", "parts": [{"text": "answer 1 " * 3000}]},
-        {
-            "role": "user",
-            "parts": [{"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}, {"text": "question 2"}],
-        },
+        {"role": "user", "parts": [{"text": CONVERTED_SYSTEM_NOTE}, {"text": "1 of 8 turns used"}, {"text": "question 2"}]},
     ]
 
 
@@ -3696,10 +3667,7 @@ def test_a_model_without_system_messages_gets_a_later_reminder_the_same_way_with
         {"role": "system", "content": "2 of 8 turns used"},
     ]
     cached: Final[list[AllMessageValues]] = [
-        {
-            "role": "user",
-            "content": [{"type": "text", "text": "shared policy " * 3000, "cache_control": {"type": "ephemeral"}}],
-        },
+        {"role": "user", "content": [{"type": "text", "text": "shared policy " * 3000, "cache_control": {"type": "ephemeral"}}]},
         *later_turns,
     ]
     uncached: Final[list[AllMessageValues]] = [{"role": "user", "content": "shared policy " * 3000}, *later_turns]
@@ -3727,10 +3695,7 @@ async def test_a_model_without_system_messages_takes_a_video_in_a_later_system_m
         {"role": "user", "content": "Describe the clip"},
     ]
     cached: Final[list[AllMessageValues]] = [
-        {
-            "role": "user",
-            "content": [{"type": "text", "text": "shared policy " * 3000, "cache_control": {"type": "ephemeral"}}],
-        },
+        {"role": "user", "content": [{"type": "text", "text": "shared policy " * 3000, "cache_control": {"type": "ephemeral"}}]},
         *later_turns,
     ]
     uncached: Final[list[AllMessageValues]] = [{"role": "user", "content": "shared policy " * 3000}, *later_turns]
@@ -3777,9 +3742,7 @@ def _cached_request_with_search_and_functions(model: str) -> dict[str, object]:
 
 def _created_and_generated_bodies(calls: list[httpx.Request]) -> tuple[dict, dict]:
     created: Final = next(
-        json.loads(call.content)
-        for call in calls
-        if call.method == "POST" and call.url.path.endswith("/cachedContents")
+        json.loads(call.content) for call in calls if call.method == "POST" and call.url.path.endswith("/cachedContents")
     )
     generated: Final = next(json.loads(call.content) for call in calls if call.url.path.endswith(":generateContent"))
     return created, generated
@@ -3810,10 +3773,7 @@ async def test_a_caller_who_turns_server_side_tools_off_caches_functions_without
 ) -> None:
     calls: Final[list[httpx.Request]] = []
     await complete(
-        {
-            **_cached_request_with_search_and_functions(search_with_functions_model),
-            "includeServerSideToolInvocations": False,
-        },
+        {**_cached_request_with_search_and_functions(search_with_functions_model), "includeServerSideToolInvocations": False},
         calls,
     )
 
@@ -3821,6 +3781,7 @@ async def test_a_caller_who_turns_server_side_tools_off_caches_functions_without
     assert {key for tool in created["tools"] for key in tool} == {"function_declarations"}
     assert "toolConfig" not in created
     assert "toolConfig" not in generated
+
 
 
 @pytest.mark.parametrize(

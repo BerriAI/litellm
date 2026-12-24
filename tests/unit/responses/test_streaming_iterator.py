@@ -1587,7 +1587,9 @@ async def test_cache_hit_on_a_faked_azure_stream_shows_only_what_the_deployment_
     first_cost: Final = 20 * 3e-6 + 60 * 5e-6 if deployment_price is None else replayed_cost
     assert first_events[-1].response.usage.cost == pytest.approx(first_cost)
     assert replayed_events[-1].type == f"response.{status}"
-    assert replayed_events[-1].response.usage.cost == (None if replayed_cost is None else pytest.approx(replayed_cost))
+    assert replayed_events[-1].response.usage.cost == (
+        None if replayed_cost is None else pytest.approx(replayed_cost)
+    )
 
 
 def test_stamp_responses_usage_cost_stamps_computed_cost():

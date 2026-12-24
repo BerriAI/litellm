@@ -316,7 +316,9 @@ def test_any_failure_through_the_configured_endpoint_lists_through_the_regional_
     )
 
 
-@pytest.mark.parametrize(("api_key", "warns"), [(None, True), (BEARER_TOKEN, False)], ids=["sigv4", "bedrock-api-key"])
+@pytest.mark.parametrize(
+    ("api_key", "warns"), [(None, True), (BEARER_TOKEN, False)], ids=["sigv4", "bedrock-api-key"]
+)
 @pytest.mark.parametrize(
     "control_plane_endpoint",
     [

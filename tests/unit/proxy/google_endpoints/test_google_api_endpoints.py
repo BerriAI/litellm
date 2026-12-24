@@ -244,9 +244,7 @@ def test_google_count_tokens_uses_normalized_total_when_provider_shape_differs()
         assert body["litellm_count_model"] == "us.anthropic.claude-opus-5-5"
 
 
-@pytest.mark.parametrize(
-    "path", ["/v1beta/models/count-log-claude:countTokens", "/models/count-log-claude:countTokens"]
-)
+@pytest.mark.parametrize("path", ["/v1beta/models/count-log-claude:countTokens", "/models/count-log-claude:countTokens"])
 def test_google_count_tokens_logs_one_line_with_the_callers_call_id_model_and_count(
     monkeypatch: pytest.MonkeyPatch, token_count_log_lines: Callable[[], tuple[dict[str, object], ...]], path: str
 ) -> None:
@@ -380,9 +378,7 @@ async def test_google_count_tokens_sends_the_persistent_setup_only_when_generate
                     "object": "chat.completion",
                     "created": 0,
                     "model": "gpt-6.3-astra",
-                    "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
-                    ],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
                 },
             )

@@ -369,14 +369,8 @@ def test_an_unset_location_goes_to_global_when_the_cost_map_lists_no_regions(
 @pytest.mark.parametrize(
     ("custom_api_base", "url"),
     [
-        (
-            "https://psc.example.internal",
-            "https://psc.example.internal/v1/projects/my-project/locations/global/decisions",
-        ),
-        (
-            "https://corp-proxy.example/v1",
-            "https://corp-proxy.example/v1/projects/my-project/locations/global/decisions",
-        ),
+        ("https://psc.example.internal", "https://psc.example.internal/v1/projects/my-project/locations/global/decisions"),
+        ("https://corp-proxy.example/v1", "https://corp-proxy.example/v1/projects/my-project/locations/global/decisions"),
         (
             "https://corp-proxy.example/v1beta1/",
             "https://corp-proxy.example/v1beta1/projects/my-project/locations/global/decisions",
@@ -386,9 +380,7 @@ def test_an_unset_location_goes_to_global_when_the_cost_map_lists_no_regions(
 def test_a_custom_api_base_keeps_the_project_and_location_path(custom_api_base: str, url: str) -> None:
     config: Final = VertexAIDecisionsConfig(vertex_auth=_StaticVertexAuth())
 
-    api_base: Final = config.resolve_call_api_base(
-        custom_api_base, "gemini-decision-2", {"vertex_project": "my-project"}
-    )
+    api_base: Final = config.resolve_call_api_base(custom_api_base, "gemini-decision-2", {"vertex_project": "my-project"})
 
     assert api_base is not None
     assert config.get_complete_url(api_base, "gemini-decision-2") == url
@@ -628,11 +620,7 @@ def _user_config_with_a_gateway(router_settings: Mapping[str, object]) -> dict[s
                 {"model_name": "decision", "litellm_params": dict(_USER_DEPLOYMENT)},
                 {
                     "model_name": "gateway",
-                    "litellm_params": {
-                        "model": "vertex_ai/gemini-2.5-pro",
-                        "vertex_project": "my-project",
-                        **_CALLER_HOST,
-                    },
+                    "litellm_params": {"model": "vertex_ai/gemini-2.5-pro", "vertex_project": "my-project", **_CALLER_HOST},
                 },
             ],
             **router_settings,

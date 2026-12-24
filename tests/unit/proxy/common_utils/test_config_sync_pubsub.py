@@ -1258,7 +1258,9 @@ async def test_proxy_config_shutdown_survives_a_failing_subscriber_stop() -> Non
     assert config.config_sync_subscriber is None
 
 
-_RUST_GATEWAY_FIXTURE: Final = Path(__file__).parents[4] / "litellm/rust/crates/redis-store/fixtures/config_change.json"
+_RUST_GATEWAY_FIXTURE: Final = (
+    Path(__file__).parents[4] / "litellm/rust/crates/redis-store/fixtures/config_change.json"
+)
 
 
 def _rust_gateway_fixture() -> dict:

@@ -29,7 +29,9 @@ from litellm.utils import TranscriptionResponse
 class MockGuardrail(CustomGuardrail):
     """Mock guardrail for testing"""
 
-    async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+    async def apply_guardrail(
+        self, inputs: dict, request_data: dict, input_type: str, **kwargs
+    ) -> dict:
         texts = inputs.get("texts", [])
         return {"texts": [f"{text} [GUARDRAILED]" for text in texts]}
 
@@ -148,7 +150,9 @@ class TestPIIMaskingScenario:
         class PIIMaskingGuardrail(CustomGuardrail):
             """Mock PII masking guardrail"""
 
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 # Simple mock: replace email-like patterns
                 import re
 
@@ -191,14 +195,18 @@ class TestPIIMaskingScenario:
         class PIIMaskingGuardrail(CustomGuardrail):
             """Mock PII masking guardrail"""
 
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 import re
 
                 texts = inputs.get("texts", [])
                 masked_texts = []
                 for text in texts:
                     # Mask credit card numbers
-                    masked = re.sub(r"\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}", "[CC_REDACTED]", text)
+                    masked = re.sub(
+                        r"\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}", "[CC_REDACTED]", text
+                    )
                     # Mask SSNs
                     masked = re.sub(r"\d{3}-\d{2}-\d{4}", "[SSN_REDACTED]", masked)
                     # Mask emails
@@ -230,18 +238,28 @@ class TestPIIMaskingScenario:
         assert "[SSN_REDACTED]" in result.text
         assert "[EMAIL_REDACTED]" in result.text
 
+
     @pytest.mark.asyncio
     async def test_pii_is_masked_in_every_copy_of_the_transcript(self):
         class SSNMaskingGuardrail(CustomGuardrail):
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 import re
 
-                return {"texts": [re.sub(r"\d{3}-\d{2}-\d{4}", "[SSN]", text) for text in inputs.get("texts", [])]}
+                return {
+                    "texts": [
+                        re.sub(r"\d{3}-\d{2}-\d{4}", "[SSN]", text)
+                        for text in inputs.get("texts", [])
+                    ]
+                }
 
         response = TranscriptionResponse(
             text="my ssn is 123-45-6789",
             polished_text="My SSN is 123-45-6789.",
-            segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}],
+            segments=[
+                {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}
+            ],
             words=[
                 {"word": "ssn", "start": 0.2, "end": 0.6},
                 {"word": "123-45-6789", "start": 0.9, "end": 2.0},
@@ -255,7 +273,9 @@ class TestPIIMaskingScenario:
         assert "123-45-6789" not in result.model_dump_json()
         assert result.text == "my ssn is [SSN]"
         assert result.polished_text == "My SSN is [SSN]."
-        assert result.segments == [{"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is [SSN]"}]
+        assert result.segments == [
+            {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is [SSN]"}
+        ]
         assert result.words == [
             {"word": "ssn", "start": 0.2, "end": 0.6},
             {"word": "[SSN]", "start": 0.9, "end": 2.0},
@@ -266,16 +286,28 @@ class TestPIIMaskingScenario:
         received: list[list[str]] = []
 
         class RecordingSSNGuardrail(CustomGuardrail):
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 import re
 
                 received.append(list(inputs.get("texts", [])))
-                return {"texts": [re.sub(r"\d{3}-\d{2}-\d{4}", "[SSN]", text) for text in inputs.get("texts", [])]}
+                return {
+                    "texts": [
+                        re.sub(r"\d{3}-\d{2}-\d{4}", "[SSN]", text)
+                        for text in inputs.get("texts", [])
+                    ]
+                }
 
         spoken = ["word"] * 300 + ["123-45-6789"]
         response = TranscriptionResponse(text=" ".join(spoken))
-        response["segments"] = [{"id": 0, "start": 0.0, "end": 301.0, "text": " ".join(spoken)}]
-        response["words"] = [{"word": word, "start": float(i), "end": float(i + 1)} for i, word in enumerate(spoken)]
+        response["segments"] = [
+            {"id": 0, "start": 0.0, "end": 301.0, "text": " ".join(spoken)}
+        ]
+        response["words"] = [
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(spoken)
+        ]
 
         result = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, RecordingSSNGuardrail(guardrail_name="mask_ssn")
@@ -302,13 +334,23 @@ class TestPIIMaskingScenario:
         self, spoken: list[str], masked_words: list[str]
     ):
         class NameMaskingGuardrail(CustomGuardrail):
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 import re
 
-                return {"texts": [re.sub(r"John\s+Smith", "[PERSON]", text) for text in inputs.get("texts", [])]}
+                return {
+                    "texts": [
+                        re.sub(r"John\s+Smith", "[PERSON]", text)
+                        for text in inputs.get("texts", [])
+                    ]
+                }
 
         response = TranscriptionResponse(text=" ".join(spoken))
-        response["words"] = [{"word": word, "start": float(i), "end": float(i + 1)} for i, word in enumerate(spoken)]
+        response["words"] = [
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(spoken)
+        ]
 
         result = await OpenAIAudioTranscriptionHandler().process_output_response(
             response, NameMaskingGuardrail(guardrail_name="mask_name")
@@ -316,7 +358,8 @@ class TestPIIMaskingScenario:
 
         assert "Smith" not in result.model_dump_json()
         assert result.words == [
-            {"word": word, "start": float(i), "end": float(i + 1)} for i, word in enumerate(masked_words)
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(masked_words)
         ]
 
     @pytest.mark.asyncio
@@ -328,12 +371,16 @@ class TestPIIMaskingScenario:
         spoken = ["Hi,", "this", "is", "Dana", "Smith", "calling"]
         response = TranscriptionResponse(text=" ".join(spoken))
         response["segments"] = [{"id": 0, "start": 0.0, "end": 6.0, "text": " ".join(spoken)}]
-        response["words"] = [{"word": word, "start": float(i), "end": float(i + 1)} for i, word in enumerate(spoken)]
+        response["words"] = [
+            {"word": word, "start": float(i), "end": float(i + 1)}
+            for i, word in enumerate(spoken)
+        ]
 
         result = await OpenAIAudioTranscriptionHandler().process_output_response(response, guardrail)
 
         assert "Smith" not in result.model_dump_json()
         assert [word["word"] for word in result.words] == ["Hi,", "this", "is", "[KEYWORD_REDACTED]", "", "calling"]
+
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -347,7 +394,9 @@ class TestPIIMaskingScenario:
         self, masked: str | None, expected_texts: list[str]
     ):
         class LineMaskingGuardrail(CustomGuardrail):
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 texts = inputs.get("texts", [])
                 if masked is None:
                     return {"texts": texts}
@@ -370,16 +419,22 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("kept_text", [0, -1])
-    async def test_a_guardrail_returning_one_text_leaves_no_unmasked_copy(self, kept_text: int):
+    async def test_a_guardrail_returning_one_text_leaves_no_unmasked_copy(
+        self, kept_text: int
+    ):
         class SingleTextGuardrail(CustomGuardrail):
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 scanned = inputs["texts"][kept_text]
                 return {"texts": [scanned.replace("123-45-6789", "[SSN]")]}
 
         response = TranscriptionResponse(
             text="my ssn is 123-45-6789",
             polished_text="My SSN is 123-45-6789.",
-            segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}],
+            segments=[
+                {"id": 0, "start": 0.0, "end": 2.0, "text": "my ssn is 123-45-6789"}
+            ],
             words=[
                 {"word": "ssn", "start": 0.2, "end": 0.6},
                 {"word": "123-45-6789", "start": 0.9, "end": 2.0},
@@ -444,7 +499,9 @@ class TestPIIMaskingScenario:
         )
 
         assert [segment["text"] for segment in result.segments] == self._MASKED_CLAIM_SEGMENTS
-        assert [word["word"] for word in result.words] == ["[PERSON]" if word == "Dana" else word for word in spoken]
+        assert [word["word"] for word in result.words] == [
+            "[PERSON]" if word == "Dana" else word for word in spoken
+        ]
 
     @pytest.mark.asyncio
     async def test_a_guardrail_collapsing_whitespace_keeps_its_mask_punctuation_on_unpunctuated_segments(self):
@@ -495,7 +552,9 @@ class TestPIIMaskingScenario:
 
         assert "Dana" not in result.model_dump_json()
         assert [segment["text"] for segment in result.segments] == self._MASKED_CLAIM_SEGMENTS
-        assert [word["word"] for word in result.words] == ["[PERSON]" if word == "Dana" else word for word in spoken]
+        assert [word["word"] for word in result.words] == [
+            "[PERSON]" if word == "Dana" else word for word in spoken
+        ]
         assert [(word["start"], word["end"]) for word in result.words] == timings
 
     @staticmethod
@@ -545,7 +604,9 @@ class TestPIIMaskingScenario:
             response, self._first_text_only_name_mask()
         )
 
-        assert [word["word"] for word in result.words] == ["[PERSON]" if word == "Dana" else word for word in spoken]
+        assert [word["word"] for word in result.words] == [
+            "[PERSON]" if word == "Dana" else word for word in spoken
+        ]
 
     @pytest.mark.asyncio
     async def test_words_split_at_inner_punctuation_keep_their_own_text_when_only_the_masked_first_text_returns(
@@ -561,7 +622,9 @@ class TestPIIMaskingScenario:
             response, self._first_text_only_name_mask()
         )
 
-        assert [word["word"] for word in result.words] == ["[PERSON]" if word == "Dana" else word for word in spoken]
+        assert [word["word"] for word in result.words] == [
+            "[PERSON]" if word == "Dana" else word for word in spoken
+        ]
 
     @pytest.mark.asyncio
     async def test_punctuated_words_keep_the_punctuation_after_a_masked_full_name(self):
@@ -749,9 +812,7 @@ class TestPIIMaskingScenario:
 
         assert result.text == "The team met [PERSON] in last meeting."
         assert [segment["text"] for segment in result.segments] == [" The team met [PERSON] in last meeting."]
-        assert (
-            " ".join(filter(None, (word["word"] for word in result.words))) == "The team met [PERSON] in last meeting"
-        )
+        assert " ".join(filter(None, (word["word"] for word in result.words))) == "The team met [PERSON] in last meeting"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("repeated", ["first", "last"])
@@ -810,9 +871,7 @@ class TestPIIMaskingScenario:
                 added: Final = masked[0] if repeats_a_copy else "Reviewed by policy."
                 at: Final = {"start": 0, "between": len(masked), "end": len(returned)}
                 return {
-                    "texts": returned
-                    if added_at is None
-                    else [*returned[: at[added_at]], added, *returned[at[added_at] :]]
+                    "texts": returned if added_at is None else [*returned[: at[added_at]], added, *returned[at[added_at] :]]
                 }
 
         first: Final = " Hi team, this is Dana at 555-0134 with the budget."
@@ -870,9 +929,7 @@ class TestPIIMaskingScenario:
             else TranscriptionResponse(
                 text=text,
                 segments=segments,
-                words=[
-                    {"word": word, "start": index * 0.5, "end": index * 0.5 + 0.5} for index, word in enumerate(spoken)
-                ],
+                words=[{"word": word, "start": index * 0.5, "end": index * 0.5 + 0.5} for index, word in enumerate(spoken)],
             )
         )
 
@@ -957,9 +1014,7 @@ class TestPIIMaskingScenario:
             return TranscriptionResponse(
                 text=text,
                 segments=[{"id": 0, "start": 0.0, "end": 2.0, "text": segment}],
-                words=[
-                    {"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)
-                ],
+                words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
             )
 
         handler: Final = OpenAIAudioTranscriptionHandler()
@@ -1188,9 +1243,7 @@ class TestPIIMaskingScenario:
         )
 
         assert result.text == "Dana Whitfield."
-        assert [entry["text"] for entry in getattr(result, "segments", None) or []] == (
-            [] if segment is None else [segment]
-        )
+        assert [entry["text"] for entry in getattr(result, "segments", None) or []] == ([] if segment is None else [segment])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1308,7 +1361,9 @@ class TestPIIMaskingScenario:
         assert "Dana" not in result.model_dump_json()
         assert result.text == "".join(self._MASKED_CLAIM_SEGMENTS).strip()
         assert [segment["text"] for segment in result.segments] == self._MASKED_CLAIM_SEGMENTS
-        assert [word["word"] for word in result.words] == ["[PERSON]" if word == "Dana" else word for word in spoken]
+        assert [word["word"] for word in result.words] == [
+            "[PERSON]" if word == "Dana" else word for word in spoken
+        ]
 
     @pytest.mark.asyncio
     async def test_a_full_name_masked_only_in_the_word_list_keeps_the_sentence_end_in_text_and_segments(self):
@@ -1327,9 +1382,7 @@ class TestPIIMaskingScenario:
             " I spoke with your office last week.",
             " Please call [PERSON] back today.",
         ]
-        spoken: Final = (
-            "Hello my name is Dana Whitfield I spoke with your office last week Please call Dana back today".split()
-        )
+        spoken: Final = "Hello my name is Dana Whitfield I spoke with your office last week Please call Dana back today".split()
         response: Final = TranscriptionResponse(
             text="Hello, my name is Dana Whitfield. I spoke with your office last week. Please call Dana back today.",
             segments=[
@@ -1380,11 +1433,7 @@ class TestPIIMaskingScenario:
     @pytest.mark.parametrize(
         "text, spoken, refusal",
         [
-            (
-                "This transcript was withheld.",
-                ("This", "transcript", "was", "withheld"),
-                "This transcript was withheld by policy.",
-            ),
+            ("This transcript was withheld.", ("This", "transcript", "was", "withheld"), "This transcript was withheld by policy."),
             ("Call me back.", ("Call", "me", "back"), "Policy blocked this, call back"),
             ("Call me back.", ("Call", "me", "back"), "Blocked: call me back"),
             ("Yes, no, no, maybe.", ("yes", "no", "no", "maybe"), "Note: yes no no Maybe"),
@@ -1449,17 +1498,7 @@ class TestPIIMaskingScenario:
             " then [PERSON] spoke with you.",
         ]
         assert [word["word"] for word in result.words] == [
-            "Hi",
-            "this",
-            "is",
-            "[PERSON]",
-            "",
-            "then",
-            "[PERSON]",
-            "",
-            "spoke",
-            "with",
-            "you",
+            "Hi", "this", "is", "[PERSON]", "", "then", "[PERSON]", "", "spoke", "with", "you"
         ]
 
     @pytest.mark.asyncio
@@ -1554,11 +1593,7 @@ class TestPIIMaskingScenario:
             (("hi",), "hi (reviewed)", ["hi (reviewed)"]),
             (("call", "me", "back"), "call me (beep) back", ["call", "me (beep)", "back"]),
             (("Dana", "called", "back"), "[PERSON] called back (reviewed)", ["[PERSON]", "called", "back (reviewed)"]),
-            (
-                ("no", "no", "no", "no"),
-                "Note: no no (beep) no [REDACTED]",
-                ["Note: no", "no (beep)", "no", "[REDACTED]"],
-            ),
+            (("no", "no", "no", "no"), "Note: no no (beep) no [REDACTED]", ["Note: no", "no (beep)", "no", "[REDACTED]"]),
             (
                 ("j", "r", "smith", "called"),
                 "Note: content was reviewed. [PERSON] called",
@@ -1790,9 +1825,7 @@ class TestPIIMaskingScenario:
         assert not [field for field in fields if any(word in field for word in spoken.split())]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("name", "replacement"), [("Dana", "D."), ("Dana Whitfield", "D."), ("Dana Whitfield", "")]
-    )
+    @pytest.mark.parametrize(("name", "replacement"), [("Dana", "D."), ("Dana Whitfield", "D."), ("Dana Whitfield", "")])
     async def test_a_guardrail_returning_every_text_keeps_its_own_edits_in_segments_and_words(
         self, name: str, replacement: str
     ):
@@ -1807,21 +1840,7 @@ class TestPIIMaskingScenario:
                 return {"texts": [text.replace(name, replacement) for text in inputs["texts"]]}
 
         segment: Final = " Hi, my name is Dana Whitfield and I am calling about my claim."
-        spoken: Final = [
-            "Hi",
-            "my",
-            "name",
-            "is",
-            "Dana",
-            "Whitfield",
-            "and",
-            "I",
-            "am",
-            "calling",
-            "about",
-            "my",
-            "claim",
-        ]
+        spoken: Final = ["Hi", "my", "name", "is", "Dana", "Whitfield", "and", "I", "am", "calling", "about", "my", "claim"]
         response: Final = TranscriptionResponse(
             text=segment.strip(),
             polished_text=segment.strip(),
@@ -1979,19 +1998,13 @@ class TestPIIMaskingScenario:
         "sentences",
         [
             (
-                (
-                    "你好,我是王晓明,我打电话是关于我的保险理赔",
-                    ("你好", "我是", "王", "晓", "明", "我", "打电话", "是", "关于", "我的", "保险", "理赔"),
-                ),
+                ("你好,我是王晓明,我打电话是关于我的保险理赔", ("你好", "我是", "王", "晓", "明", "我", "打电话", "是", "关于", "我的", "保险", "理赔")),
                 ("上周我和你们办公室谈过延误的事", ("上周", "我", "和", "你们", "办公室", "谈过", "延误", "的", "事")),
                 ("请今天下午给我回电话", ("请", "今天", "下午", "给我", "回", "电话")),
             ),
             (
                 ("你好,我打电话是关于我的保险理赔", ("你好", "我", "打电话", "是", "关于", "我的", "保险", "理赔")),
-                (
-                    "上周王晓明和你们办公室谈过延误的事",
-                    ("上周", "王", "晓", "明", "和", "你们", "办公室", "谈过", "延误", "的", "事"),
-                ),
+                ("上周王晓明和你们办公室谈过延误的事", ("上周", "王", "晓", "明", "和", "你们", "办公室", "谈过", "延误", "的", "事")),
                 ("请今天下午给我回电话", ("请", "今天", "下午", "给我", "回", "电话")),
             ),
         ],
@@ -2024,9 +2037,7 @@ class TestPIIMaskingScenario:
             response, FirstTextOnlyChineseNameMask(guardrail_name="first_text_zh")
         )
 
-        assert [segment["text"] for segment in result.segments] == [
-            text.replace("王晓明", "[PERSON]") for text in texts
-        ]
+        assert [segment["text"] for segment in result.segments] == [text.replace("王晓明", "[PERSON]") for text in texts]
         assert [word["word"] for word in result.words] == [
             {"王": "[PERSON]", "晓": "", "明": ""}.get(word, word) for word in spoken
         ]
@@ -2095,13 +2106,7 @@ class TestPIIMaskingScenario:
                 ["pick", "up", "bread,", "then", "go"],
             ),
             ("a ; b ; c", ["a;", "b;", "c"], "a ; b", "a , b", ["a,", "b;", "c"]),
-            (
-                "pick up bread; then go",
-                ["pick", "up", "bread;", "then", "go"],
-                ";",
-                ",",
-                ["pick", "up", "bread,", "then", "go"],
-            ),
+            ("pick up bread; then go", ["pick", "up", "bread;", "then", "go"], ";", ",", ["pick", "up", "bread,", "then", "go"]),
             ("wait@# then go", ["wait@#", "then", "go"], "@#", "*", ["wait*", "then", "go"]),
             (
                 "call Dana @#$% now",
@@ -2647,7 +2652,9 @@ class TestPIIMaskingScenario:
         )
 
         assert result.text == text.replace(secret, "[SECRET]")
-        assert [word["word"] for word in result.words] == ["[SECRET]" if word == secret else word for word in spoken]
+        assert [word["word"] for word in result.words] == [
+            "[SECRET]" if word == secret else word for word in spoken
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("secret", ["€£", "¥", "§°±"])
@@ -2932,47 +2939,16 @@ class TestPIIMaskingScenario:
                 str.maketrans(",.", "，。"),
                 "Send the draft to the owner, Dana Whitfield, and to the reviewer, Marcus Bell, by Friday.",
                 (
-                    " Send the draft to the owner,",
-                    " Dana Whitfield,",
-                    " and to the reviewer,",
-                    " Marcus Bell,",
+                    " Send the draft to the owner,", " Dana Whitfield,", " and to the reviewer,", " Marcus Bell,",
                     " by Friday.",
                 ),
                 (
-                    "Send",
-                    "the",
-                    "draft",
-                    "to",
-                    "the",
-                    "owner,",
-                    "Dana",
-                    "Whitfield,",
-                    "and",
-                    "to",
-                    "the",
-                    "reviewer,",
-                    "Marcus",
-                    "Bell,",
-                    "by",
-                    "Friday.",
+                    "Send", "the", "draft", "to", "the", "owner,", "Dana", "Whitfield,",
+                    "and", "to", "the", "reviewer,", "Marcus", "Bell,", "by", "Friday.",
                 ),
                 [
-                    "Send",
-                    "the",
-                    "draft",
-                    "to",
-                    "the",
-                    "owner，",
-                    "[PERSON]",
-                    "，",
-                    "and",
-                    "to",
-                    "the",
-                    "reviewer，",
-                    "[PERSON]",
-                    "，",
-                    "by",
-                    "Friday。",
+                    "Send", "the", "draft", "to", "the", "owner，", "[PERSON]", "，",
+                    "and", "to", "the", "reviewer，", "[PERSON]", "，", "by", "Friday。",
                 ],
             ),
             (
@@ -2981,47 +2957,16 @@ class TestPIIMaskingScenario:
                 str.maketrans(",.", "，。"),
                 "Send the draft to the owner, Dana Whitfield, and to the reviewer, Marcus Bell, by Friday.",
                 (
-                    " Send the draft to the owner,",
-                    " Dana Whitfield,",
-                    " and to the reviewer,",
-                    " Marcus Bell,",
+                    " Send the draft to the owner,", " Dana Whitfield,", " and to the reviewer,", " Marcus Bell,",
                     " by Friday.",
                 ),
                 (
-                    "Send",
-                    "the",
-                    "draft",
-                    "to",
-                    "the",
-                    "owner,",
-                    "Dana",
-                    "Whitfield,",
-                    "and",
-                    "to",
-                    "the",
-                    "reviewer,",
-                    "Marcus",
-                    "Bell,",
-                    "by",
-                    "Friday.",
+                    "Send", "the", "draft", "to", "the", "owner,", "Dana", "Whitfield,",
+                    "and", "to", "the", "reviewer,", "Marcus", "Bell,", "by", "Friday.",
                 ),
                 [
-                    "Send",
-                    "the",
-                    "draft",
-                    "to",
-                    "the",
-                    "owner，",
-                    "[PERSON]",
-                    "，，",
-                    "and",
-                    "to",
-                    "the",
-                    "reviewer，",
-                    "[PERSON]",
-                    "，，",
-                    "by",
-                    "Friday。",
+                    "Send", "the", "draft", "to", "the", "owner，", "[PERSON]", "，，",
+                    "and", "to", "the", "reviewer，", "[PERSON]", "，，", "by", "Friday。",
                 ],
             ),
         ],
@@ -3165,10 +3110,7 @@ class TestPIIMaskingScenario:
         )
 
         assert result.text == "王小明(项目经理)说，预算没问题。"
-        assert [segment["text"] for segment in result.segments] == [
-            " 王 小 明 ( 项 目 经 理 ) 说，",
-            " 预 算 没 问题。",
-        ]
+        assert [segment["text"] for segment in result.segments] == [" 王 小 明 ( 项 目 经 理 ) 说，", " 预 算 没 问题。"]
 
     @pytest.mark.asyncio
     async def test_a_spaced_mask_in_unspaced_chinese_keeps_the_reply_as_the_text(self):
@@ -3183,38 +3125,8 @@ class TestPIIMaskingScenario:
                 return {"texts": [inputs["texts"][0].replace("王小明", "（ 项 目 ）")]}
 
         spoken: Final = (
-            "王",
-            "小",
-            "明、",
-            "李",
-            "华",
-            "和",
-            "张",
-            "伟",
-            "今天",
-            "开",
-            "会",
-            "；",
-            "王",
-            "小",
-            "明",
-            "（",
-            "项",
-            "目",
-            "经",
-            "理",
-            "）",
-            "说，",
-            "预",
-            "算、",
-            "时间",
-            "和",
-            "人",
-            "员",
-            "都",
-            "没",
-            "问题。",
-            "谢谢。",
+            "王", "小", "明、", "李", "华", "和", "张", "伟", "今天", "开", "会", "；", "王", "小", "明",
+            "（", "项", "目", "经", "理", "）", "说，", "预", "算、", "时间", "和", "人", "员", "都", "没", "问题。", "谢谢。",
         )
         response: Final = TranscriptionResponse(
             text="".join(spoken),
@@ -3227,14 +3139,7 @@ class TestPIIMaskingScenario:
 
         assert result.text == "".join(spoken).replace("王小明", "（ 项 目 ）")
         assert [word["word"] for word in result.words] == [
-            "（项目）",
-            "",
-            "、",
-            *spoken[3:12],
-            "（项目）",
-            "",
-            "",
-            *spoken[15:],
+            "（项目）", "", "、", *spoken[3:12], "（项目）", "", "", *spoken[15:]
         ]
 
     @pytest.mark.asyncio
@@ -3309,37 +3214,9 @@ class TestPIIMaskingScenario:
                     " Then copy the lead （ PERSON） on the note and call （ PERSON） at noon",
                 ),
                 (
-                    "Send",
-                    "the",
-                    "draft",
-                    "to",
-                    "the",
-                    "owner",
-                    "（ PERSON）",
-                    "",
-                    "and",
-                    "to",
-                    "the",
-                    "reviewer",
-                    "（ PERSON）",
-                    "",
-                    "by",
-                    "Friday",
-                    "Then",
-                    "copy",
-                    "the",
-                    "lead",
-                    "（ PERSON）",
-                    "",
-                    "on",
-                    "the",
-                    "note",
-                    "and",
-                    "call",
-                    "（ PERSON）",
-                    "",
-                    "at",
-                    "noon",
+                    "Send", "the", "draft", "to", "the", "owner", "（ PERSON）", "", "and", "to", "the", "reviewer",
+                    "（ PERSON）", "", "by", "Friday", "Then", "copy", "the", "lead", "（ PERSON）", "", "on", "the",
+                    "note", "and", "call", "（ PERSON）", "", "at", "noon",
                 ),
             ),
             (
@@ -3452,17 +3329,9 @@ class TestPIIMaskingScenario:
     @pytest.mark.parametrize(
         ("captions", "reply", "masked_captions"),
         [
-            (
-                ("我见到了约翰。", "他说没问题。"),
-                "我见到了[PERSON] 。他说没问题 。",
-                ["我见到了[PERSON] 。", "他说没问题 。"],
-            ),
+            (("我见到了约翰。", "他说没问题。"), "我见到了[PERSON] 。他说没问题 。", ["我见到了[PERSON] 。", "他说没问题 。"]),
             (("我见到了约翰", "他说没问题。"), "我见到了（ 人 名 ）他说没问题。", ["我见到了（人名）", "他说没问题。"]),
-            (
-                ("我见到了约翰。", "他说没问题。"),
-                "我见到了[PERSON] 。他说没问题。",
-                ["我见到了[PERSON]。", "他说没问题。"],
-            ),
+            (("我见到了约翰。", "他说没问题。"), "我见到了[PERSON] 。他说没问题。", ["我见到了[PERSON]。", "他说没问题。"]),
         ],
     )
     async def test_captions_copy_the_space_a_text_reply_puts_before_a_chinese_mark_only_when_it_always_does(
@@ -3686,12 +3555,7 @@ class TestPIIMaskingScenario:
     async def test_a_one_line_reply_that_drops_the_stops_keeps_each_name_mask_in_its_caption(
         self, reply: str, mask: str
     ):
-        captions: Final = (
-            " We met Dana Whitfield.",
-            " Marcus Bell agreed.",
-            " Marcus Bell agreed.",
-            " John Smith left early.",
-        )
+        captions: Final = (" We met Dana Whitfield.", " Marcus Bell agreed.", " Marcus Bell agreed.", " John Smith left early.")
         response: Final = TranscriptionResponse(
             text="".join(captions).strip(),
             segments=[
@@ -3713,19 +3577,7 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     async def test_two_names_masked_side_by_side_in_a_word_list_keep_a_mask_on_each_name(self):
-        spoken: Final = (
-            "the",
-            "first",
-            "speaker",
-            "is",
-            "dana",
-            "whitfield",
-            "marcus",
-            "bell",
-            "will",
-            "follow",
-            "her",
-        )
+        spoken: Final = ("the", "first", "speaker", "is", "dana", "whitfield", "marcus", "bell", "will", "follow", "her")
         response: Final = TranscriptionResponse(
             text=" ".join(spoken),
             words=[{"word": word, "start": index * 0.3, "end": index * 0.3 + 0.3} for index, word in enumerate(spoken)],
@@ -3854,8 +3706,7 @@ class TestPIIMaskingScenario:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "reply",
-        ["call （ PERSON） today and then call （ PERSON）", "Call （ PERSON） today and then call （ PERSON）"],
+        "reply", ["call （ PERSON） today and then call （ PERSON）", "Call （ PERSON） today and then call （ PERSON）"]
     )
     async def test_a_lowercase_word_list_masks_the_name_words_instead_of_the_word_before_them(self, reply: str):
         spoken: Final = ("call", "dana", "whitfield", "today", "and", "then", "call", "marcus")
@@ -4048,7 +3899,9 @@ class TestPIIMaskingScenario:
             response, FirstTextOnlyNameMask(guardrail_name="first_text_name")
         )
 
-        assert [segment["text"] for segment in result.segments] == [text.replace(name, mask) for text in sentences]
+        assert [segment["text"] for segment in result.segments] == [
+            text.replace(name, mask) for text in sentences
+        ]
         assert [word["word"] for word in result.words] == expected
 
     @pytest.mark.asyncio
@@ -4080,25 +3933,8 @@ class TestPIIMaskingScenario:
     @pytest.mark.asyncio
     async def test_a_repeated_sentence_in_word_pieces_keeps_every_masked_name_when_the_guardrail_returns_one_text(self):
         sentence: Final = (
-            "Maria",
-            " agreed",
-            " and",
-            " noted",
-            " that",
-            " the",
-            " travel",
-            " policy",
-            " still",
-            " needs",
-            " one",
-            " more",
-            " review",
-            " before",
-            " anyone",
-            " signs",
-            " off",
-            " on",
-            " it.",
+            "Maria", " agreed", " and", " noted", " that", " the", " travel", " policy", " still", " needs",
+            " one", " more", " review", " before", " anyone", " signs", " off", " on", " it.",
         )
         spoken: Final = (*sentence, " John", "ny.", " Maria", *sentence[1:], " John", " thank", "s.")
 
@@ -4172,8 +4008,7 @@ class TestPIIMaskingScenario:
         vocabulary: Final = ("你好", "我们", "保险", "理赔", "办公室", "今天", "下午", "电话", "请", "的")
         choices: Final = random.Random(0)
         spoken: Final = tuple(
-            "王晓明" if index % 25 == 0 else "嗯" if index % 10 == 3 else choices.choice(vocabulary)
-            for index in range(400)
+            "王晓明" if index % 25 == 0 else "嗯" if index % 10 == 3 else choices.choice(vocabulary) for index in range(400)
         )
 
         class FirstTextOnlyNameMask(CustomGuardrail):
@@ -4209,7 +4044,9 @@ class TestPIIMaskingScenario:
         spoken: Final = (*chain.from_iterable((*stretch, "李", "培") for stretch in stretches[:-1]), *stretches[-1])
 
         class UnspacedNameMask(CustomGuardrail):
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 return {"texts": [text.replace(" ", "").replace("李培", "[人名]") for text in inputs["texts"]]}
 
         response: Final = TranscriptionResponse(
@@ -4336,12 +4173,7 @@ class TestPIIMaskingScenario:
                 {"Dana": "[PERSON]"},
                 ["Hel", "lo", " [PERSON],", "", "", " thanks", " for", " calling", "."],
             ),
-            (
-                "Call Dana back today.",
-                ("Call", "Dana", "back", "today"),
-                {"Dana": "???"},
-                ["Call", "???", "back", "today"],
-            ),
+            ("Call Dana back today.", ("Call", "Dana", "back", "today"), {"Dana": "???"}, ["Call", "???", "back", "today"]),
             (
                 "Dana, Dana called back today.",
                 ("Dana", "Dana", "called", "back", "today"),
@@ -4398,9 +4230,7 @@ class TestPIIMaskingScenario:
                 input_type: Literal["request", "response"],
                 logging_obj: LiteLLMLoggingObj | None = None,
             ) -> GenericGuardrailAPIInputs:
-                return {
-                    "texts": [reduce(lambda masked, name: masked.replace(*name), masks.items(), inputs["texts"][0])]
-                }
+                return {"texts": [reduce(lambda masked, name: masked.replace(*name), masks.items(), inputs["texts"][0])]}
 
         response: Final = TranscriptionResponse(
             text=text,
@@ -4442,11 +4272,7 @@ class TestPIIMaskingScenario:
             ) -> GenericGuardrailAPIInputs:
                 return {"texts": [inputs["texts"][-1].replace(name, mask)]}
 
-        sentences: Final = (
-            "我的名字是约翰·史密斯。",
-            "昨天我们在北京开会讨论了明年的预算和计划。",
-            "谢谢大家今天来参加这个会议。",
-        )
+        sentences: Final = ("我的名字是约翰·史密斯。", "昨天我们在北京开会讨论了明年的预算和计划。", "谢谢大家今天来参加这个会议。")
         response: Final = TranscriptionResponse(
             text="".join(sentences),
             segments=[
@@ -4471,7 +4297,9 @@ class TestPIIMaskingScenario:
         self,
     ):
         class WordListOnlyNameMask(CustomGuardrail):
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 return {"texts": [re.sub("(?i)john smith", "[PERSON]", inputs["texts"][-1])]}
 
         sentences: Final = (
@@ -4479,9 +4307,7 @@ class TestPIIMaskingScenario:
             " Send it to john.smith at example.com.",
             " The Smith-Jones account is overdue.",
         )
-        spoken: Final = (
-            "Please call John Smith today Send it to john smith at example com The Smith Jones account is overdue"
-        )
+        spoken: Final = "Please call John Smith today Send it to john smith at example com The Smith Jones account is overdue"
         response: Final = TranscriptionResponse(
             text="".join(sentences).strip(),
             segments=[
@@ -4525,7 +4351,9 @@ class TestPIIMaskingScenario:
         self, text: str, polished: str, masked_polished: str
     ):
         class FirstTextOnlyFullNameMask(CustomGuardrail):
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 return {"texts": [inputs["texts"][0].replace("Dana Whitfield", "[PERSON]")]}
 
         result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
@@ -4785,45 +4613,13 @@ class TestPIIMaskingScenario:
                 (("玛丽亚|约翰", "[PERSON]"),),
                 ("我见到了玛丽亚。", "约翰也同意。", "约翰也同意。", "谢谢大家!"),
                 (
-                    "我",
-                    "见",
-                    "到了",
-                    "玛",
-                    "丽",
-                    "亚。",
-                    "约",
-                    "翰",
-                    "也",
-                    "同",
-                    "意。",
-                    "约",
-                    "翰",
-                    "也",
-                    "同",
-                    "意。",
-                    "谢谢",
-                    "大家",
+                    "我", "见", "到了", "玛", "丽", "亚。", "约", "翰", "也",
+                    "同", "意。", "约", "翰", "也", "同", "意。", "谢谢", "大家",
                 ),
                 ["我见到了[PERSON]", "[PERSON]也同意", "[PERSON]也同意", "谢谢大家"],
                 [
-                    "我",
-                    "见",
-                    "到了",
-                    "[PERSON]",
-                    "",
-                    "",
-                    "[PERSON]",
-                    "",
-                    "也",
-                    "同",
-                    "意",
-                    "[PERSON]",
-                    "",
-                    "也",
-                    "同",
-                    "意",
-                    "谢谢",
-                    "大家",
+                    "我", "见", "到了", "[PERSON]", "", "", "[PERSON]", "", "也",
+                    "同", "意", "[PERSON]", "", "也", "同", "意", "谢谢", "大家",
                 ],
             ),
             (
@@ -4872,36 +4668,9 @@ class TestPIIMaskingScenario:
                 (("田中|山田|ジョン", "[PERSON] [PERSON] [PERSON]"),),
                 ("田中さんに会いました。", "山田さんも来ました。", "ジョンさんは帰りました。"),
                 (
-                    "田",
-                    "中",
-                    "さ",
-                    "ん",
-                    "に",
-                    "会",
-                    "い",
-                    "ま",
-                    "し",
-                    "た。",
-                    "山",
-                    "田",
-                    "さ",
-                    "ん",
-                    "も",
-                    "来",
-                    "ま",
-                    "し",
-                    "た。",
-                    "ジ",
-                    "ョ",
-                    "ン",
-                    "さ",
-                    "ん",
-                    "は",
-                    "帰",
-                    "り",
-                    "ま",
-                    "し",
-                    "た。",
+                    "田", "中", "さ", "ん", "に", "会", "い", "ま", "し", "た。",
+                    "山", "田", "さ", "ん", "も", "来", "ま", "し", "た。",
+                    "ジ", "ョ", "ン", "さ", "ん", "は", "帰", "り", "ま", "し", "た。",
                 ),
                 [
                     "[PERSON] [PERSON][PERSON]さんに会いました",
@@ -4909,81 +4678,22 @@ class TestPIIMaskingScenario:
                     "[PERSON][PERSON][PERSON]さんは帰りました",
                 ],
                 [
-                    "[PERSON] [PERSON]",
-                    "[PERSON]",
-                    "さ",
-                    "ん",
-                    "に",
-                    "会",
-                    "い",
-                    "ま",
-                    "し",
-                    "た",
-                    "[PERSON] [PERSON]",
-                    "[PERSON]",
-                    "さ",
-                    "ん",
-                    "も",
-                    "来",
-                    "ま",
-                    "し",
-                    "た",
-                    "[PERSON]",
-                    "[PERSON]",
-                    "[PERSON]",
-                    "さ",
-                    "ん",
-                    "は",
-                    "帰",
-                    "り",
-                    "ま",
-                    "し",
-                    "た",
+                    "[PERSON] [PERSON]", "[PERSON]", "さ", "ん", "に", "会", "い", "ま", "し", "た",
+                    "[PERSON] [PERSON]", "[PERSON]", "さ", "ん", "も", "来", "ま", "し", "た",
+                    "[PERSON]", "[PERSON]", "[PERSON]", "さ", "ん", "は", "帰", "り", "ま", "し", "た",
                 ],
             ),
             (
                 (("ジョン", "[PERSON] **** ****"),),
                 ("ヤマダタロウさんに 会いました。", "ジョンも同意しました。", "ありがとう。"),
                 (
-                    "ヤ",
-                    "マ",
-                    "ダ",
-                    "タ",
-                    "ロ",
-                    "ウ",
-                    "さん",
-                    "に",
-                    "会",
-                    "いました",
-                    "ジ",
-                    "ョ",
-                    "ン",
-                    "も",
-                    "同",
-                    "意",
-                    "しました",
-                    "ありがとう",
+                    "ヤ", "マ", "ダ", "タ", "ロ", "ウ", "さん", "に", "会", "いました",
+                    "ジ", "ョ", "ン", "も", "同", "意", "しました", "ありがとう",
                 ),
                 ["ヤマダタロウさんに 会いました", "[PERSON]********も同意しました", "ありがとう"],
                 [
-                    "ヤ",
-                    "マ",
-                    "ダ",
-                    "タ",
-                    "ロ",
-                    "ウ",
-                    "さん",
-                    "に",
-                    "会",
-                    "いました",
-                    "[PERSON]",
-                    "****",
-                    "****",
-                    "も",
-                    "同",
-                    "意",
-                    "しました",
-                    "ありがとう",
+                    "ヤ", "マ", "ダ", "タ", "ロ", "ウ", "さん", "に", "会", "いました",
+                    "[PERSON]", "****", "****", "も", "同", "意", "しました", "ありがとう",
                 ],
             ),
             (
@@ -4992,60 +4702,21 @@ class TestPIIMaskingScenario:
                 ("我", "见", "到了", "王", "小", "明", "约", "翰", "也", "同", "意", "谢谢", "大家"),
                 ["我见到了[PERSON][PERSON][PERSON]", "[PERSON][PERSON][PERSON]也同意", "谢谢大家"],
                 [
-                    "我",
-                    "见",
-                    "到了",
-                    "[PERSON]",
-                    "[PERSON]",
-                    "[PERSON]",
-                    "[PERSON][PERSON]",
-                    "[PERSON]",
-                    "也",
-                    "同",
-                    "意",
-                    "谢谢",
-                    "大家",
+                    "我", "见", "到了", "[PERSON]", "[PERSON]", "[PERSON]", "[PERSON][PERSON]", "[PERSON]",
+                    "也", "同", "意", "谢谢", "大家",
                 ],
             ),
             (
                 (("约翰|玛丽亚|王晓明", "[PERSON] **** ****"), ("、", "")),
                 ("我见到了约翰、玛丽亚。", "王晓明也同意。", "谢谢大家!"),
                 (
-                    "我",
-                    "见",
-                    "到了",
-                    "约",
-                    "翰、",
-                    "玛",
-                    "丽",
-                    "亚。",
-                    "王",
-                    "晓",
-                    "明",
-                    "也",
-                    "同",
-                    "意。",
-                    "谢谢",
-                    "大家",
+                    "我", "见", "到了", "约", "翰、", "玛", "丽", "亚。",
+                    "王", "晓", "明", "也", "同", "意。", "谢谢", "大家",
                 ),
                 ["我见到了[PERSON] ********[PERSON]********", "[PERSON]********也同意", "谢谢大家"],
                 [
-                    "我",
-                    "见",
-                    "到了",
-                    "[PERSON] ****",
-                    "****",
-                    "[PERSON]",
-                    "****",
-                    "****",
-                    "[PERSON]",
-                    "****",
-                    "****",
-                    "也",
-                    "同",
-                    "意",
-                    "谢谢",
-                    "大家",
+                    "我", "见", "到了", "[PERSON] ****", "****", "[PERSON]", "****", "****",
+                    "[PERSON]", "****", "****", "也", "同", "意", "谢谢", "大家",
                 ],
             ),
             (
@@ -5058,48 +4729,11 @@ class TestPIIMaskingScenario:
             (
                 (("约翰·史密斯|王小明", "[PERSON][PERSON][PERSON][PERSON][PERSON]"),),
                 ("我见到了约翰·史密斯。", "王小明也同意。", "谢谢大家!"),
-                (
-                    "我",
-                    "见",
-                    "到了",
-                    "约",
-                    "翰",
-                    "·",
-                    "史",
-                    "密",
-                    "斯",
-                    "王",
-                    "小",
-                    "明",
-                    "也",
-                    "同",
-                    "意",
-                    "谢谢",
-                    "大家",
-                ),
+                ("我", "见", "到了", "约", "翰", "·", "史", "密", "斯", "王", "小", "明", "也", "同", "意", "谢谢", "大家"),
+                ["我见到了[PERSON][PERSON][PERSON][PERSON][PERSON]", "[PERSON][PERSON][PERSON][PERSON][PERSON]也同意", "谢谢大家"],
                 [
-                    "我见到了[PERSON][PERSON][PERSON][PERSON][PERSON]",
-                    "[PERSON][PERSON][PERSON][PERSON][PERSON]也同意",
-                    "谢谢大家",
-                ],
-                [
-                    "我",
-                    "见",
-                    "到了",
-                    "[PERSON]",
-                    "[PERSON]",
-                    "",
-                    "[PERSON]",
-                    "[PERSON]",
-                    "[PERSON]",
-                    "[PERSON][PERSON]",
-                    "[PERSON][PERSON]",
-                    "[PERSON]",
-                    "也",
-                    "同",
-                    "意",
-                    "谢谢",
-                    "大家",
+                    "我", "见", "到了", "[PERSON]", "[PERSON]", "", "[PERSON]", "[PERSON]", "[PERSON]",
+                    "[PERSON][PERSON]", "[PERSON][PERSON]", "[PERSON]", "也", "同", "意", "谢谢", "大家",
                 ],
             ),
             (
@@ -5120,88 +4754,30 @@ class TestPIIMaskingScenario:
                 ((r"Dana|J\.|Smith|Marcus", "[PERSON] [PERSON]"),),
                 (" We met Dana J. Smith.", " Marcus agreed.", " Thank you."),
                 ("We", "met", "Dana", "J.", "Smith.", "Marcus", "agreed.", "Thank", "you."),
+                [" We met [PERSON] [PERSON] [PERSON] [PERSON] [PERSON] [PERSON]", " [PERSON] [PERSON] agreed", " Thank you"],
                 [
-                    " We met [PERSON] [PERSON] [PERSON] [PERSON] [PERSON] [PERSON]",
-                    " [PERSON] [PERSON] agreed",
-                    " Thank you",
-                ],
-                [
-                    "We",
-                    "met",
-                    "[PERSON] [PERSON]",
-                    "[PERSON] [PERSON]",
-                    "[PERSON] [PERSON]",
-                    "[PERSON] [PERSON]",
-                    "agreed",
-                    "Thank",
-                    "you",
+                    "We", "met", "[PERSON] [PERSON]", "[PERSON] [PERSON]", "[PERSON] [PERSON]", "[PERSON] [PERSON]",
+                    "agreed", "Thank", "you",
                 ],
             ),
             (
                 (("约翰|玛丽亚|王小明", "****[PERSON]"),),
                 ("我见到了约翰玛丽亚。", "王小明也同意。", "谢谢大家!"),
-                (
-                    "我",
-                    "见",
-                    "到",
-                    "了",
-                    "约",
-                    "翰",
-                    "玛",
-                    "丽",
-                    "亚",
-                    "王",
-                    "小",
-                    "明",
-                    "也",
-                    "同",
-                    "意",
-                    "谢",
-                    "谢",
-                    "大",
-                    "家",
-                ),
+                ("我", "见", "到", "了", "约", "翰", "玛", "丽", "亚", "王", "小", "明", "也", "同", "意", "谢", "谢", "大", "家"),
                 ["我见到了****[PERSON]****[PERSON]", "****[PERSON]也同意", "谢谢大家"],
                 [
-                    "我",
-                    "见",
-                    "到",
-                    "了",
-                    "****",
-                    "[PERSON]",
-                    "****",
-                    "",
-                    "[PERSON]",
-                    "****",
-                    "[PERSON]",
-                    "",
-                    "也",
-                    "同",
-                    "意",
-                    "谢",
-                    "谢",
-                    "大",
-                    "家",
+                    "我", "见", "到", "了", "****", "[PERSON]", "****", "", "[PERSON]", "****", "[PERSON]", "",
+                    "也", "同", "意", "谢", "谢", "大", "家",
                 ],
             ),
             (
                 (("Smith-Jones", "[PERSON] [PERSON] [PERSON] [PERSON]"), ("Mary|Dana", "[PERSON] [PERSON]")),
                 (" We met Mary Smith-Jones.", " Dana agreed.", " Thank you."),
                 ("We", "met", "Mary", "Smith-Jones.", "Dana", "agreed.", "Thank", "you."),
+                [" We met [PERSON] [PERSON] [PERSON] [PERSON] [PERSON] [PERSON]", " [PERSON] [PERSON] agreed", " Thank you"],
                 [
-                    " We met [PERSON] [PERSON] [PERSON] [PERSON] [PERSON] [PERSON]",
-                    " [PERSON] [PERSON] agreed",
-                    " Thank you",
-                ],
-                [
-                    "We",
-                    "met",
-                    "[PERSON] [PERSON] [PERSON]",
-                    "[PERSON] [PERSON] [PERSON]",
-                    "[PERSON] [PERSON]",
-                    "agreed",
-                    "Thank",
-                    "you",
+                    "We", "met", "[PERSON] [PERSON] [PERSON]", "[PERSON] [PERSON] [PERSON]", "[PERSON] [PERSON]",
+                    "agreed", "Thank", "you",
                 ],
             ),
             (
@@ -5229,53 +4805,13 @@ class TestPIIMaskingScenario:
                 (("约翰|玛丽亚|王小明|田中", "[PERSON]s"),),
                 ("我们见了约翰和玛丽亚。", "王小明说。", "好!", "田中さんも来ました。"),
                 (
-                    "我们",
-                    "见了",
-                    "约",
-                    "翰",
-                    "和",
-                    "玛",
-                    "丽",
-                    "亚。",
-                    "王",
-                    "小",
-                    "明",
-                    "说。",
-                    "好!",
-                    "田",
-                    "中",
-                    "さ",
-                    "ん",
-                    "も",
-                    "来",
-                    "ま",
-                    "し",
-                    "た。",
+                    "我们", "见了", "约", "翰", "和", "玛", "丽", "亚。", "王", "小", "明", "说。", "好!",
+                    "田", "中", "さ", "ん", "も", "来", "ま", "し", "た。",
                 ),
                 ["我们见了[PERSON]s和[PERSON]s", "[PERSON]s说", "好", "[PERSON]sさんも来ました"],
                 [
-                    "我们",
-                    "见了",
-                    "[PERSON]s",
-                    "",
-                    "和",
-                    "[PERSON]s",
-                    "",
-                    "",
-                    "[PERSON]s",
-                    "",
-                    "",
-                    "说",
-                    "好",
-                    "[PERSON]s",
-                    "",
-                    "さ",
-                    "ん",
-                    "も",
-                    "来",
-                    "ま",
-                    "し",
-                    "た",
+                    "我们", "见了", "[PERSON]s", "", "和", "[PERSON]s", "", "", "[PERSON]s", "", "", "说", "好",
+                    "[PERSON]s", "", "さ", "ん", "も", "来", "ま", "し", "た",
                 ],
             ),
             (
@@ -5416,20 +4952,7 @@ class TestPIIMaskingScenario:
         [
             (
                 (" We met Dana Whitfield.", " Marcus agreed.", " John Smith called.", " Thank you all."),
-                (
-                    "We",
-                    "met",
-                    "Dana",
-                    "Whitfield",
-                    "Marcus",
-                    "agreed",
-                    "John",
-                    "Smith",
-                    "called",
-                    "Thank",
-                    "you",
-                    "all",
-                ),
+                ("We", "met", "Dana", "Whitfield", "Marcus", "agreed", "John", "Smith", "called", "Thank", "you", "all"),
                 "We met [PERSON] [PERSON] [PERSON]. [PERSON] [PERSON] [PERSON] agreed. "
                 "[PERSON] [PERSON] [PERSON] called. Thank you all.",
                 (
@@ -5465,10 +4988,7 @@ class TestPIIMaskingScenario:
                 ),
             ),
             (
-                (
-                    " We met Dana at the office today.",
-                    " Later Ann, Bob, Cy, Di came by to say hello to everyone there.",
-                ),
+                (" We met Dana at the office today.", " Later Ann, Bob, Cy, Di came by to say hello to everyone there."),
                 (
                     "We",
                     "met",
@@ -5703,9 +5223,7 @@ class TestPIIMaskingScenario:
         words: Final = ("王", "小", "明", "说,", "好。", "田", "中", "さ", "ん", "も", "来", "ま", "し", "た。")
         response: Final = TranscriptionResponse(
             text=" ".join(segments),
-            segments=[
-                {"id": index, "start": index, "end": index + 1, "text": text} for index, text in enumerate(segments)
-            ],
+            segments=[{"id": index, "start": index, "end": index + 1, "text": text} for index, text in enumerate(segments)],
             words=[{"word": word, "start": index * 0.2, "end": index * 0.2 + 0.2} for index, word in enumerate(words)],
         )
 
@@ -5740,11 +5258,7 @@ class _PatternMask(CustomGuardrail):
             re.sub(
                 r"\b\d{3}-\d{3}\b|\b\d{3}, \d{3}\b|\b\d{6}\b|\b\d{3} \d{3} \d{4}\b|one two three four five six",
                 "[NUMBER]",
-                re.sub(
-                    "[Dd]ana",
-                    "[PERSON]",
-                    re.sub(r"\bcard\b", "[CARD]", re.sub(r"Kim(?=,)", "KIM", re.sub(r"Kim(?=\s)", "[PERSON]", text))),
-                ),
+                re.sub("[Dd]ana", "[PERSON]", re.sub(r"\bcard\b", "[CARD]", re.sub(r"Kim(?=,)", "KIM", re.sub(r"Kim(?=\s)", "[PERSON]", text)))),
             )
             for text in texts
         )
@@ -5923,7 +5437,6 @@ class TestCopiesTheGuardrailReturnedNothingFor:
 
     async def test_quotes_a_guardrail_wraps_its_reply_in_do_not_count_as_a_mask(self):
         """The quoted word is no mask, so the word list shows what its own scan put in its place"""
-
         class _Quoted(_PatternMask):
             async def apply_guardrail(
                 self,
@@ -6084,7 +5597,9 @@ class TestContentModerationScenario:
         class ProfanityFilterGuardrail(CustomGuardrail):
             """Mock profanity filter guardrail"""
 
-            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
+            async def apply_guardrail(
+                self, inputs: dict, request_data: dict, input_type: str, **kwargs
+            ) -> dict:
                 # Simple mock: replace common profanity
                 bad_words = ["badword1", "badword2", "inappropriate"]
                 texts = inputs.get("texts", [])
@@ -6099,7 +5614,9 @@ class TestContentModerationScenario:
         handler = OpenAIAudioTranscriptionHandler()
         guardrail = ProfanityFilterGuardrail(guardrail_name="content_filter")
 
-        response = TranscriptionResponse(text="This contains badword1 and inappropriate content with badword2")
+        response = TranscriptionResponse(
+            text="This contains badword1 and inappropriate content with badword2"
+        )
 
         result = await handler.process_output_response(response, guardrail)
 

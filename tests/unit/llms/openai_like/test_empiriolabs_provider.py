@@ -13,7 +13,9 @@ import httpx
 import pytest
 import respx
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../..")))
+sys.path.insert(
+    0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../.."))
+)
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -231,9 +233,7 @@ def _responses_reply(usage: Mapping[str, object], stream: bool) -> httpx.Respons
         "created_at": 1700000000,
         "model": BILLED_MODEL,
         "status": "completed",
-        "output": [
-            {"type": "message", "id": "msg_test", "status": "completed", "role": "assistant", "content": content}
-        ],
+        "output": [{"type": "message", "id": "msg_test", "status": "completed", "role": "assistant", "content": content}],
         "usage": usage,
     }
     if not stream:

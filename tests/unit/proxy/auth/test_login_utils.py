@@ -1812,11 +1812,7 @@ class TestDisablePasswordLoginWhenSSOEnabled:
         throttle: Final = _throttle(source_limit=1, user_limit=10)
 
         with patch.dict(os.environ, {"MICROSOFT_CLIENT_ID": "ms-client", "MICROSOFT_TENANT": "ms-tenant"}, clear=True):
-            for username, expected_status in (
-                ("first", rejected_status),
-                ("second", rejected_status),
-                ("third", "429"),
-            ):
+            for username, expected_status in (("first", rejected_status), ("second", rejected_status), ("third", "429")):
                 with pytest.raises(ProxyException) as rejected:
                     await authenticate_user(
                         username=username,

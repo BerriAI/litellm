@@ -1488,11 +1488,7 @@ class TestToolPermissionGuardrail:
                 )
             ]
         )
-        same_named_member: Final = {
-            "type": "namespace",
-            "name": "ops",
-            "tools": [{"type": "function", "name": call_name}],
-        }
+        same_named_member: Final = {"type": "namespace", "name": "ops", "tools": [{"type": "function", "name": call_name}]}
         data: Final = {
             "model": "claude-opus-5-6",
             "messages": [{"role": "user", "content": "Run echo hi."}],
@@ -1605,9 +1601,7 @@ class TestToolPermissionGuardrail:
             data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
         )
 
-        assert result.choices[0].message.provider_specific_fields["server_tool_calls"] == (
-            [server_call] if kept else []
-        )
+        assert result.choices[0].message.provider_specific_fields["server_tool_calls"] == ([server_call] if kept else [])
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1642,9 +1636,7 @@ class TestToolPermissionGuardrail:
             data=data, user_api_key_dict=UserAPIKeyAuth(), response=response
         )
 
-        assert result.choices[0].message.provider_specific_fields["server_tool_calls"] == (
-            [server_call] if kept else []
-        )
+        assert result.choices[0].message.provider_specific_fields["server_tool_calls"] == ([server_call] if kept else [])
 
     def test_modify_response_with_permission_errors_keeps_custom_tool_call_in_another_choice(self):
         denied_call = ChatCompletionMessageToolCall(
@@ -5101,10 +5093,7 @@ _CODE_RUN_CALLING_GLOB_TWICE_AT_BLOCK_2: Final = (
     *_block_frames(
         1,
         {"type": "server_tool_use", "id": "srvtoolu_1", "name": "code_execution", "input": {}},
-        {
-            "type": "input_json_delta",
-            "partial_json": json.dumps({"code": "print(glob('/etc/*.conf'), glob('/etc/*.d'))"}),
-        },
+        {"type": "input_json_delta", "partial_json": json.dumps({"code": "print(glob('/etc/*.conf'), glob('/etc/*.d'))"})},
     ),
     *chain.from_iterable(
         _block_frames(
@@ -5481,8 +5470,7 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
         )
 
         out: Final = await self._drain(
-            self._bash_ls_only(on_disallowed_action),
-            (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *cut_off, _OVERLOADED_FRAME),
+            self._bash_ls_only(on_disallowed_action), (_OPENING[0], *_READ_HOSTS_AT_BLOCK_0, *cut_off, _OVERLOADED_FRAME)
         )
 
         events: Final = _client_events(out)
@@ -5824,7 +5812,9 @@ class TestToolPermissionGuardrailAnthropicStreamShapes:
 
         out: Final = await self._drain(guardrail, _stream(*_CODE_RUN_CALLING_GLOB_TWICE_AT_BLOCK_2))
 
-        started_calls: Final = [event["content_block"] for event in _client_events(out) if _is_tool_use_start(event)]
+        started_calls: Final = [
+            event["content_block"] for event in _client_events(out) if _is_tool_use_start(event)
+        ]
         assert [(call["id"], call.get("caller")) for call in started_calls if isinstance(call, dict)] == [
             ("tu_2", _CODE_RUN_CALLER),
             ("tu_3", _CODE_RUN_CALLER),

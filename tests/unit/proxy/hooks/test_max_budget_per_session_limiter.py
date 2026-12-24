@@ -62,7 +62,9 @@ async def test_budget_per_session_under_budget_passes():
 
     mock_agent = _make_mock_agent(max_budget_per_session=5.0)
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = mock_agent
 
         result = await handler.async_pre_call_hook(
@@ -95,7 +97,9 @@ async def test_budget_per_session_exceeds_budget():
 
     mock_agent = _make_mock_agent(max_budget_per_session=1.0)
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = mock_agent
 
         with pytest.raises(HTTPException) as exc_info:
@@ -129,7 +133,9 @@ async def test_budget_per_session_independent_sessions():
 
     mock_agent = _make_mock_agent(max_budget_per_session=2.0)
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = mock_agent
 
         # Session A should be blocked
@@ -161,18 +167,14 @@ async def test_repeated_polls_of_a_finished_job_charge_the_session_once():
     handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
     video = VideoObject(id="job-1", object="video", status="completed")
     batch = Batch(
-        id="job-1",
-        completion_window="24h",
-        created_at=1,
-        endpoint="/v1/chat/completions",
-        input_file_id="file-1",
-        object="batch",
-        status="completed",
-        output_file_id="file-out",
+        id="job-1", completion_window="24h", created_at=1, endpoint="/v1/chat/completions",
+        input_file_id="file-1", object="batch", status="completed", output_file_id="file-out",
     )
     polls = (("avideo_status", video, 0.4), ("aretrieve_batch", batch, 0.1), ("acompletion", None, 0.01))
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=5.0)
         for call_type, response_obj, cost in polls * 3:
             await handler.async_log_success_event(
@@ -199,17 +201,13 @@ async def test_a_batch_retrieve_before_its_cost_is_final_charges_the_session_not
 
     def polled(status: str, output_file_id: str | None = None) -> Batch:
         return Batch(
-            id="batch-1",
-            completion_window="24h",
-            created_at=1,
-            endpoint="/v1/chat/completions",
-            input_file_id="file-1",
-            object="batch",
-            status=status,
-            output_file_id=output_file_id,
+            id="batch-1", completion_window="24h", created_at=1, endpoint="/v1/chat/completions",
+            input_file_id="file-1", object="batch", status=status, output_file_id=output_file_id,
         )
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=5.0)
         for response_obj, cost in (
             (polled("in_progress"), 0.01),
@@ -261,7 +259,9 @@ async def test_every_video_poll_pays_its_guardrail_and_only_the_finished_poll_pa
     handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
     completed_polls: Final = 3
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=5.0)
         await handler.async_log_success_event(
             _video_poll(0.0, guardrail_cost=guardrail_cost, status="in_progress"),
@@ -347,7 +347,9 @@ async def test_a_finished_video_polled_without_pause_is_not_charged_again_once_t
         "litellm_params": {"metadata": {"session_id": "session-jobs", "agent_id": "agent-budget-123"}},
     }
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=5.0)
         for _ in range(3):
             await handler.async_log_success_event(_video_poll(0.4), video, None, None)
@@ -367,7 +369,9 @@ async def test_a_finished_video_whose_charge_missed_redis_is_charged_on_the_next
     )
     video: Final = VideoObject(id="job-1", object="video", status="completed")
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=5.0)
         redis.scripts_fail = True
         await handler.async_log_success_event(_video_poll(0.4), video, None, None)
@@ -385,7 +389,9 @@ async def test_a_cost_that_is_not_a_finite_number_leaves_the_session_spend_alone
     cache_key = handler._make_cache_key("session-unpriced")
     await handler._increment_spend(cache_key, 0.25)
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=5.0)
         await handler.async_log_success_event(
             {
@@ -510,12 +516,12 @@ async def test_a_retry_counts_the_follow_up_its_failure_already_billed_once_towa
         custom_llm_provider="openai",
     )
     earlier_attempt: Final = (Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500), 0.5)
-    served: Final = ModelResponse(
-        model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
-    )
+    served: Final = ModelResponse(model="gpt-4o-mini", usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
     now: Final = datetime.now()
 
-    with patch("litellm.proxy.agent_endpoints.agent_registry.global_agent_registry") as mock_registry:
+    with patch(
+        "litellm.proxy.agent_endpoints.agent_registry.global_agent_registry"
+    ) as mock_registry:
         mock_registry.get_agent_by_id.return_value = _make_mock_agent(max_budget_per_session=5.0)
         logging_obj.record_served_rounds_for_failure((earlier_attempt,))
         await logging_obj.async_failure_handler(Exception("the agentic follow-up failed"), "", now, now)

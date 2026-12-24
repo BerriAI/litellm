@@ -659,12 +659,7 @@ class TestUpCanInvokeTheRealLoginCommand:
             ({"LITELLM_PROXY_LOGIN_PKCE": "false"}, "true", "classic", "team-a"),
             ({}, "true", "pkce", None),
         ],
-        ids=[
-            "pkce-and-team-from-env",
-            "team-from-env",
-            "env-pkce-off-beats-saved-setting",
-            "no-env-keeps-saved-setting",
-        ],
+        ids=["pkce-and-team-from-env", "team-from-env", "env-pkce-off-beats-saved-setting", "no-env-keeps-saved-setting"],
     )
     def test_the_login_lite_up_starts_honors_the_login_env_vars(
         self, secret_vault_factory, login_edges, env, saved_pkce, flow, team

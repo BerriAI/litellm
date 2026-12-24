@@ -511,11 +511,7 @@ def test_allocations_may_not_be_added_or_raised_past_their_models_pool(requested
             ({"openai/gpt-5.5": 200},),
             (BatchEnqueuedTokenOvercommit("openai/*", 1100, 1000),),
         ),
-        (
-            {"openai/gpt-5.5": 600, "openai/gpt-5.4-nano": 500},
-            (),
-            (BatchEnqueuedTokenOvercommit("openai/*", 1100, 1000),),
-        ),
+        ({"openai/gpt-5.5": 600, "openai/gpt-5.4-nano": 500}, (), (BatchEnqueuedTokenOvercommit("openai/*", 1100, 1000),)),
         ({"openai/gpt-5.5": 600, "openai/gpt-5.4-nano": 300}, ({"openai/gpt-5.4-nano": 100},), ()),
     ],
     ids=["across owners", "within one owner", "filling the pool exactly"],

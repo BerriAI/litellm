@@ -133,7 +133,6 @@ print(directory)
 print(os.path.isdir(directory))
 """
 
-
 class TestMaybeSetupPrometheusMultiprocDir:
     def test_respects_existing_env_var(self, tmp_path):
         """When PROMETHEUS_MULTIPROC_DIR is already set, don't override it."""
@@ -373,7 +372,9 @@ class TestMaybeSetupPrometheusMultiprocDir:
     def test_auto_created_dir_outlives_forked_workers_and_is_removed_when_the_proxy_exits(self) -> None:
         boot: Final = subprocess.run(
             [sys.executable, "-I", "-c", _BOOT_THEN_FORK_A_WORKER],
-            env={key: value for key, value in os.environ.items() if key.upper() != "PROMETHEUS_MULTIPROC_DIR"},
+            env={
+                key: value for key, value in os.environ.items() if key.upper() != "PROMETHEUS_MULTIPROC_DIR"
+            },
             capture_output=True,
             text=True,
             check=True,

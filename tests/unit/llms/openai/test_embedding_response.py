@@ -18,11 +18,9 @@ def _sdk_parse(content: bytes) -> dict[str, object]:
     )
     with OpenAI(api_key="unused", http_client=httpx.Client(transport=transport)) as client, warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return (
-            client.embeddings.with_raw_response.create(input="unused", model="unused", encoding_format="float")
-            .parse()
-            .model_dump()
-        )
+        return client.embeddings.with_raw_response.create(
+            input="unused", model="unused", encoding_format="float"
+        ).parse().model_dump()
 
 
 def _body(*embeddings: object, **extra: object) -> bytes:

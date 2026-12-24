@@ -1440,7 +1440,9 @@ class TestAgenticStreamingIteratorHoldBack:
         follow_up = _follow_up_stream()
         stalled = GatedStream(follow_up[:2], follow_up[2:])
         chunks = _text_then_tool_use_stream()
-        iterator = _build_hold_back_iterator(MockAsyncStream(chunks), _hooks_returning(stalled))
+        iterator = _build_hold_back_iterator(
+            MockAsyncStream(chunks), _hooks_returning(stalled)
+        )
 
         before_stall = await _read_until_ping(iterator)
         stalled.gate.set()
@@ -1489,7 +1491,9 @@ class TestAgenticStreamingIteratorHoldBack:
     async def test_closing_during_the_follow_up_closes_it(self, follow_up_frame_pending):
         follow_up_frames = _follow_up_stream()
         follow_up = GatedStream(follow_up_frames[:2], follow_up_frames[2:])
-        iterator = _build_hold_back_iterator(MockAsyncStream(_text_then_tool_use_stream()), _hooks_returning(follow_up))
+        iterator = _build_hold_back_iterator(
+            MockAsyncStream(_text_then_tool_use_stream()), _hooks_returning(follow_up)
+        )
 
         if follow_up_frame_pending:
             await _read_until_ping(iterator)
@@ -1513,7 +1517,9 @@ class TestAgenticStreamingIteratorHoldBack:
                 hooks_cancelled.set()
                 raise
 
-        iterator = _build_hold_back_iterator(MockAsyncStream(_text_then_tool_use_stream()), _hooks_running(hooks))
+        iterator = _build_hold_back_iterator(
+            MockAsyncStream(_text_then_tool_use_stream()), _hooks_running(hooks)
+        )
 
         while not hooks_started.is_set():
             await iterator.__anext__()

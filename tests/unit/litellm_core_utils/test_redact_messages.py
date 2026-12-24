@@ -2445,11 +2445,7 @@ async def test_logger_opted_out_of_message_logging_leaves_the_next_logger_its_pr
         pytest.param(
             {
                 "output": [],
-                "tool_choice": {
-                    "type": "allowed_tools",
-                    "mode": "required",
-                    "tools": [{"type": "function", "name": "f"}],
-                },
+                "tool_choice": {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "f"}]},
             },
             id="allowed_tools_tool_choice",
         ),

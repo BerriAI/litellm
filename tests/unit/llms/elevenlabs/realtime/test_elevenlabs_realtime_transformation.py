@@ -556,13 +556,7 @@ def test_live_chinese_partials_with_provisional_trailing_punctuation_stream_only
     )
     committed: Final = "今天天气很好，我们一起去公园散步吧，下午我们再回来喝茶。"
 
-    assert _streamed_deltas(partials, committed) == (
-        "今天天气",
-        "很好",
-        "，我们一起去公园",
-        "散步吧",
-        "，下午我们再回来喝茶。",
-    )
+    assert _streamed_deltas(partials, committed) == ("今天天气", "很好", "，我们一起去公园", "散步吧", "，下午我们再回来喝茶。")
 
 
 @pytest.mark.parametrize(
@@ -600,7 +594,6 @@ def test_malformed_server_messages_raise_the_protocol_error(payload: str | bytes
 def test_bytes_payloads_are_decoded():
     assert parse_server_message(_frame("partial_transcript", text="hi").encode()) is not None
 
-
 EMPTY_TRANSFORM_INPUT: Final[RealtimeResponseTransformInput] = {
     "session_configuration_request": None,
     "current_output_item_id": None,
@@ -623,9 +616,7 @@ def _configured(update: str | None = None) -> ElevenLabsRealtimeConfig:
 
 
 def _response(config: ElevenLabsRealtimeConfig, payload: str) -> list[dict[str, object]]:
-    response: Final = config.transform_realtime_response(
-        payload, SCRIBE_REALTIME_MODEL, MagicMock(), EMPTY_TRANSFORM_INPUT
-    )
+    response: Final = config.transform_realtime_response(payload, SCRIBE_REALTIME_MODEL, MagicMock(), EMPTY_TRANSFORM_INPUT)
     events: Final = response["response"]
     assert isinstance(events, list)
     return [dict(event) for event in events]
@@ -633,9 +624,7 @@ def _response(config: ElevenLabsRealtimeConfig, payload: str) -> list[dict[str, 
 
 def test_session_update_becomes_one_configure_message_and_later_updates_are_ignored():
     config: Final = ElevenLabsRealtimeConfig(options=ElevenLabsRealtimeOptions(keyterms=("keyword",)))
-    sent: Final = config.transform_realtime_request(
-        _session_update(rate=16_000, turn_detection=None), SCRIBE_REALTIME_MODEL
-    )
+    sent: Final = config.transform_realtime_request(_session_update(rate=16_000, turn_detection=None), SCRIBE_REALTIME_MODEL)
 
     assert len(sent) == 1
     assert isinstance(sent[0], str)
@@ -656,9 +645,7 @@ def test_audio_before_session_update_is_rejected():
 def test_append_becomes_input_audio_chunks_that_reassemble_the_audio():
     config: Final = _configured(_session_update(rate=16_000))
     audio: Final = bytes(range(256)) * ((MAX_AUDIO_CHUNK_BYTES // 256) + 1)
-    chunks: Final = [
-        json.loads(sent) for sent in config.transform_realtime_request(_append(audio), SCRIBE_REALTIME_MODEL)
-    ]
+    chunks: Final = [json.loads(sent) for sent in config.transform_realtime_request(_append(audio), SCRIBE_REALTIME_MODEL)]
 
     assert len(chunks) == 2
     assert all(chunk["message_type"] == "input_audio_chunk" for chunk in chunks)
@@ -668,9 +655,7 @@ def test_append_becomes_input_audio_chunks_that_reassemble_the_audio():
 
 
 def test_response_create_has_no_elevenlabs_equivalent_and_is_dropped():
-    assert (
-        _configured().transform_realtime_request(json.dumps({"type": "response.create"}), SCRIBE_REALTIME_MODEL) == ()
-    )
+    assert _configured().transform_realtime_request(json.dumps({"type": "response.create"}), SCRIBE_REALTIME_MODEL) == ()
 
 
 def test_clear_without_uncommitted_audio_sends_nothing_and_keeps_the_next_turn():
@@ -685,12 +670,8 @@ def test_clear_without_uncommitted_audio_sends_nothing_and_keeps_the_next_turn()
 
 
 @pytest.mark.parametrize("model", [SCRIBE_REALTIME_MODEL, "scribe_v3_live"])
-@pytest.mark.parametrize(
-    ("options", "addon_count"), [(ElevenLabsRealtimeOptions(keyterms=("LiteLLM",)), 1), (NO_OPTIONS, 0)]
-)
-def test_keyterms_add_a_priced_addon_model_to_the_session(
-    options: ElevenLabsRealtimeOptions, addon_count: int, model: str
-):
+@pytest.mark.parametrize(("options", "addon_count"), [(ElevenLabsRealtimeOptions(keyterms=("LiteLLM",)), 1), (NO_OPTIONS, 0)])
+def test_keyterms_add_a_priced_addon_model_to_the_session(options: ElevenLabsRealtimeOptions, addon_count: int, model: str):
     config: Final = ElevenLabsRealtimeConfig(options=options)
     config.transform_realtime_request(_session_update(model=model), model)
     addons: Final = config.transcription_addon_pricing_models()
@@ -704,7 +685,9 @@ async def _billing_session(rate: int, upstream: RealtimeBackend) -> tuple[Eleven
     async def connect(url: str, headers: Mapping[str, str]) -> RealtimeBackend:
         return upstream
 
-    def factory(url: str, headers: Mapping[str, str], on_audio_sent: Callable[[float], None]) -> RealtimeBackend:
+    def factory(
+        url: str, headers: Mapping[str, str], on_audio_sent: Callable[[float], None]
+    ) -> RealtimeBackend:
         return ElevenLabsRealtimeBackend(url, headers, connect=connect, on_audio_sent=on_audio_sent)
 
     config: Final = ElevenLabsRealtimeConfig(backend_factory=factory)
@@ -1062,9 +1045,7 @@ async def test_open_backend_returns_the_injected_backend_for_the_url_and_headers
         calls.append((url, headers))
         return sentinel
 
-    backend: Final = await ElevenLabsRealtimeConfig(backend_factory=factory).open_backend(
-        "wss://h/p", {"xi-api-key": "k"}
-    )
+    backend: Final = await ElevenLabsRealtimeConfig(backend_factory=factory).open_backend("wss://h/p", {"xi-api-key": "k"})
 
     assert backend is sentinel
     assert calls == [("wss://h/p", {"xi-api-key": "k"})]

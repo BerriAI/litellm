@@ -1478,11 +1478,7 @@ async def test_sync_keeps_a_child_route_ahead_of_a_working_parent_route_added_be
         "include_subpath": True,
         "methods": ["GET"],
     }
-    narrow: Final[dict[str, object]] = {
-        "path": "/sync-scope/narrow",
-        "target": "http://narrow.test",
-        "methods": ["POST"],
-    }
+    narrow: Final[dict[str, object]] = {"path": "/sync-scope/narrow", "target": "http://narrow.test", "methods": ["POST"]}
     saved_registry: Final = dict(_registered_pass_through_routes)
     try:
         _registered_pass_through_routes.clear()
@@ -13587,9 +13583,7 @@ _BUSY_PROXY_REJECTION: Final = ProxyException(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"]
-)
+@pytest.mark.parametrize("rejection", [_BUSY_GUARDRAIL, _BUSY_PROXY_REJECTION], ids=["http_exception", "proxy_exception"])
 async def test_chat_completion_pass_through_endpoint_keeps_a_guardrails_retry_after(
     rejection: Exception,
     monkeypatch: pytest.MonkeyPatch,
@@ -13766,8 +13760,6 @@ async def test_chat_completion_pass_through_endpoint_without_a_model_answers_mod
     logged_exception: Final = proxy_logging.post_call_failure_hook.call_args.kwargs["original_exception"]
     assert isinstance(logged_exception, ProxyModelNotFoundError)
     assert raised.value.code == "400"
-
-
 @pytest.mark.parametrize(
     "content_type, general_settings, expected_body_read, expected_seen",
     [
@@ -13789,9 +13781,7 @@ async def test_chat_completion_pass_through_endpoint_reads_the_body_sign_in_read
     expected_seen: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    add_litellm_data: Final = AsyncMock(
-        side_effect=HTTPException(status_code=400, detail="stop after the body is read")
-    )
+    add_litellm_data: Final = AsyncMock(side_effect=HTTPException(status_code=400, detail="stop after the body is read"))
     proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(side_effect=lambda **kwargs: kwargs["data"])
     proxy_logging.post_call_failure_hook = AsyncMock()
@@ -15916,11 +15906,7 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_is_not_
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == (
-        "400",
-        "invalid_request_error",
-        "request_body",
-    )
+    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
     assert raised.value.message == "Invalid JSON payload: expected an object"
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -15942,11 +15928,7 @@ async def test_chat_completion_pass_through_endpoint_refuses_a_body_that_does_no
             user_api_key_dict=UserAPIKeyAuth(),
         )
 
-    assert (raised.value.code, raised.value.type, raised.value.param) == (
-        "400",
-        "invalid_request_error",
-        "request_body",
-    )
+    assert (raised.value.code, raised.value.type, raised.value.param) == ("400", "invalid_request_error", "request_body")
     assert raised.value.message.startswith("Invalid JSON payload: ")
     proxy_logging.pre_call_hook.assert_not_called()
 
@@ -16317,3 +16299,4 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
     )
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
+

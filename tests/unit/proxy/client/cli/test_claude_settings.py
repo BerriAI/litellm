@@ -455,9 +455,7 @@ class TestMergeClaudeSettings:
         assert merged["env"]["OTEL_LOGS_EXPORTER"] == "otlp"
         assert "OTEL_EXPORTER_OTLP_HEADERS" not in merged["env"]
 
-    @pytest.mark.parametrize(
-        "credential", [StaticToken("token-abc"), ApiKeyHelper("/usr/local/bin/lite auth print-token")]
-    )
+    @pytest.mark.parametrize("credential", [StaticToken("token-abc"), ApiKeyHelper("/usr/local/bin/lite auth print-token")])
     def test_a_collector_set_for_one_signal_is_dropped_so_the_gateway_key_only_reaches_the_gateway(self, credential):
         settings = {
             "env": {
@@ -473,9 +471,7 @@ class TestMergeClaudeSettings:
         assert [key for key in merged["env"] if key.startswith("OTEL_EXPORTER_OTLP_") and "ENDPOINT" in key] == [
             "OTEL_EXPORTER_OTLP_ENDPOINT"
         ]
-        assert not [
-            key for key in merged["env"] if key.endswith(("_TRACES_HEADERS", "_LOGS_HEADERS", "_METRICS_HEADERS"))
-        ]
+        assert not [key for key in merged["env"] if key.endswith(("_TRACES_HEADERS", "_LOGS_HEADERS", "_METRICS_HEADERS"))]
 
     def test_a_content_setting_the_user_turned_off_stays_off(self):
         settings = {"env": {"OTEL_LOG_USER_PROMPTS": "0", "OTEL_LOG_TOOL_CONTENT": "0"}}

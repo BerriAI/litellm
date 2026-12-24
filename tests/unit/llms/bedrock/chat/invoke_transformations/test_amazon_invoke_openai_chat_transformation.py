@@ -54,9 +54,7 @@ def _handle_recording(requests: list[httpx.Request], model_id: str):
 @pytest.mark.parametrize("model_id", OPENAI_CHAT_BODY_MODELS)
 def test_invoke_sends_the_openai_chat_body_and_reads_the_chat_completion(fake_aws_env: None, model_id: str) -> None:
     requests: Final[list[httpx.Request]] = []
-    client: Final = HTTPHandler(
-        client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id)))
-    )
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
 
     response: Final = litellm.completion(
         model=f"bedrock/invoke/{model_id}",
@@ -103,9 +101,7 @@ def test_models_that_only_take_the_prompt_body_keep_it(model: str) -> None:
 @pytest.mark.parametrize("model_id", ["qwen.qwen3-32b-v1:0", "mistral.mistral-large-3-675b-instruct"])
 def test_logit_bias_is_refused_or_dropped_before_reaching_aws(fake_aws_env: None, model_id: str) -> None:
     requests: Final[list[httpx.Request]] = []
-    client: Final = HTTPHandler(
-        client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id)))
-    )
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
     request: Final = {
         "model": f"bedrock/invoke/{model_id}",
         "messages": list(MESSAGES),
@@ -126,9 +122,7 @@ def test_logit_bias_is_refused_or_dropped_before_reaching_aws(fake_aws_env: None
 @pytest.mark.parametrize("model_id", ["qwen.qwen3-235b-a22b-2507-v1:0", "mistral.devstral-2-123b"])
 def test_logit_bias_reaches_aws_for_models_that_take_it(fake_aws_env: None, model_id: str) -> None:
     requests: Final[list[httpx.Request]] = []
-    client: Final = HTTPHandler(
-        client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id)))
-    )
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
 
     litellm.completion(
         model=f"bedrock/invoke/{model_id}",
@@ -164,9 +158,7 @@ def _sent_tool_call_ids(request: httpx.Request) -> tuple[str, str]:
 def test_mistral_gets_tool_call_ids_it_accepts(fake_aws_env: None, tool_call_id: str) -> None:
     requests: Final[list[httpx.Request]] = []
     model_id: Final = "mistral.mistral-large-3-675b-instruct"
-    client: Final = HTTPHandler(
-        client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id)))
-    )
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
 
     litellm.completion(
         model=f"bedrock/invoke/{model_id}",
@@ -184,9 +176,7 @@ def test_mistral_gets_tool_call_ids_it_accepts(fake_aws_env: None, tool_call_id:
 def test_mistral_keeps_tool_call_ids_it_already_accepts(fake_aws_env: None) -> None:
     requests: Final[list[httpx.Request]] = []
     model_id: Final = "mistral.ministral-3-8b-instruct"
-    client: Final = HTTPHandler(
-        client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id)))
-    )
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
 
     litellm.completion(
         model=f"bedrock/invoke/us.{model_id}",
@@ -201,9 +191,7 @@ def test_mistral_keeps_tool_call_ids_it_already_accepts(fake_aws_env: None) -> N
 def test_qwen_keeps_the_callers_tool_call_ids(fake_aws_env: None) -> None:
     requests: Final[list[httpx.Request]] = []
     model_id: Final = "qwen.qwen3-32b-v1:0"
-    client: Final = HTTPHandler(
-        client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id)))
-    )
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(_handle_recording(requests, model_id))))
 
     litellm.completion(
         model=f"bedrock/invoke/{model_id}",

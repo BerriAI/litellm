@@ -67,10 +67,7 @@ def float32s(encoded: str) -> list[float]:
     [
         ("hello big world", ["hello big world"]),
         (["hello big world", "good morning"], ["hello big world", "good morning"]),
-        (
-            ["这是一个用于测试的中文句子，它包含了很多个汉字和标点符号。"],
-            ["这是一个用于测试的中文句子，它包含了很多个汉字和标点符号。"],
-        ),
+        (["这是一个用于测试的中文句子，它包含了很多个汉字和标点符号。"], ["这是一个用于测试的中文句子，它包含了很多个汉字和标点符号。"]),
     ],
 )
 def test_input_goes_out_as_a_text_inputs_list_in_embedding_mode_to_the_bare_endpoint(
@@ -87,11 +84,7 @@ def test_input_goes_out_as_a_text_inputs_list_in_embedding_mode_to_the_bare_endp
         ("embedding", index, vector) for index, vector in enumerate(VECTORS[: len(text_inputs)])
     ]
     assert result.usage is not None
-    assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (
-        tokens,
-        0,
-        tokens,
-    )
+    assert (result.usage.prompt_tokens, result.usage.completion_tokens, result.usage.total_tokens) == (tokens, 0, tokens)
 
 
 @pytest.mark.parametrize("call", ["sync", "async"])

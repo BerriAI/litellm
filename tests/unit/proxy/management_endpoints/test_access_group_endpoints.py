@@ -871,9 +871,7 @@ def test_access_group_write_evicts_cached_teams_aliases_and_keys(
     for worker_cache in (cache, peer):
         assert {key.key: worker_cache.get_cache(key) for key in evicted} == dict.fromkeys(key.key for key in evicted)
         assert worker_cache.get_cache(untouched) is not None
-    assert [frozenset(batch) for batch in channel_fake.bulk] == [frozenset(key.key for key in evicted)], (
-        channel_fake.bulk
-    )
+    assert [frozenset(batch) for batch in channel_fake.bulk] == [frozenset(key.key for key in evicted)], channel_fake.bulk
 
 
 def test_delete_access_group_503_on_db_connection_error(client_and_mocks):

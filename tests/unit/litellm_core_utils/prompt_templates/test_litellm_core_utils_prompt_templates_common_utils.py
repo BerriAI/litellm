@@ -356,10 +356,7 @@ class TestUnpackLegacyDefs:
 
         schema: Final = {
             "type": "object",
-            "properties": {
-                "anything": {"$ref": "#/definitions/Anything"},
-                "nothing": {"$ref": "#/definitions/Nothing"},
-            },
+            "properties": {"anything": {"$ref": "#/definitions/Anything"}, "nothing": {"$ref": "#/definitions/Nothing"}},
             "definitions": {"Anything": True, "Nothing": False},
         }
 
@@ -1081,10 +1078,7 @@ def test_get_semantic_cache_prompt_from_messages_matches_get_str_from_messages_w
 def test_get_str_from_messages_keeps_the_text_a_fallback_block_carries_like_a_text_block() -> None:
     user_turn: Final = {"role": "user", "content": "Hi"}
     reply: Final = {"type": "text", "text": "Hello"}
-    with_fallback: Final = [
-        user_turn,
-        {"role": "assistant", "content": [{"type": "fallback", "text": "carried"}, reply]},
-    ]
+    with_fallback: Final = [user_turn, {"role": "assistant", "content": [{"type": "fallback", "text": "carried"}, reply]}]
     with_text: Final = [user_turn, {"role": "assistant", "content": [{"type": "text", "text": "carried"}, reply]}]
 
     assert get_str_from_messages(with_fallback) == get_str_from_messages(with_text)
@@ -1333,9 +1327,7 @@ def test_old_path_patch_with_create_leaves_the_moved_helper_in_place() -> None:
 
 def test_overriding_a_moved_helper_through_the_old_path_warns_and_deleting_it_restores_the_released_one() -> None:
     moved_name: Final = "_attempt_json_repair"
-    with pytest.warns(
-        DeprecationWarning, match=r"common_utils\._attempt_json_repair moved to .*\.tool_call_json_repair"
-    ):
+    with pytest.warns(DeprecationWarning, match=r"common_utils\._attempt_json_repair moved to .*\.tool_call_json_repair"):
         setattr(common_utils, moved_name, mock.Mock(return_value={"overridden": True}))
     assert parse_tool_call_arguments('{"a": 1') == {"overridden": True}
     delattr(common_utils, moved_name)
@@ -1569,10 +1561,7 @@ def test_defs_unpacked_drops_a_required_next_to_a_ref_when_either_side_is_not_a_
         },
         "$defs": {"City": city, "Town": town},
     }
-    assert defs_unpacked(schema, keep_ref_siblings=True) == {
-        "type": "object",
-        "properties": {"capital": city, "town": town},
-    }
+    assert defs_unpacked(schema, keep_ref_siblings=True) == {"type": "object", "properties": {"capital": city, "town": town}}
 
 
 def test_defs_unpacked_counts_the_annotations_next_to_a_ref_against_the_inlining_budget() -> None:
@@ -1587,14 +1576,13 @@ def test_defs_unpacked_counts_the_annotations_next_to_a_ref_against_the_inlining
         defs_unpacked(schema, keep_ref_siblings=True)
 
 
+
 def test_anthropic_pdf_check_reads_the_media_type_without_copying_the_document() -> None:
     data: Final = "A" * (8 * 1024 * 1024)
     messages: Final = (
         {
             "role": "user",
-            "content": [
-                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
-            ],
+            "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}],
         },
     )
     tracemalloc.start()

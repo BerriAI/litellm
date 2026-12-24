@@ -720,6 +720,7 @@ async def test_async_post_call_failure_hook_reads_used_client_oauth_token_from_t
     assert json.loads(payload["metadata"])["used_client_oauth_token"] is expected
 
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_route, body",
@@ -3845,7 +3846,9 @@ async def test_a_completed_cost_failure_raises_the_live_spend_counters_once(live
     for key, spend in _LIVE_COUNTERS.items():
         live_spend_counters.set_local(key, spend)
 
-    await _fail_request(ProxyDBLogger(), {"standard_logging_object": {"cost_finalized": True, "response_cost": 0.125}})
+    await _fail_request(
+        ProxyDBLogger(), {"standard_logging_object": {"cost_finalized": True, "response_cost": 0.125}}
+    )
 
     assert await _counter_values(live_spend_counters) == pytest.approx(
         {key: spend + 0.125 for key, spend in _LIVE_COUNTERS.items()}
@@ -3975,7 +3978,8 @@ async def test_a_billed_attempt_on_a_deployment_the_router_dropped_debits_every_
     )
 
     assert {
-        group: live_spend_counters.get_local(f"spend:model_access_group:{group}") for group in ("premium", "pool")
+        group: live_spend_counters.get_local(f"spend:model_access_group:{group}")
+        for group in ("premium", "pool")
     } == pytest.approx({"premium": 0.25, "pool": 1.25})
 
 
@@ -4936,9 +4940,7 @@ def _grounded_gemini_kwargs(response_cost: float) -> dict:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("opted_in", "finalized"), [(True, False), (False, False), (True, True)])
-async def test_track_cost_callback_frees_grounding_under_the_allowance_only_when_opted_in(
-    monkeypatch, opted_in, finalized
-):
+async def test_track_cost_callback_frees_grounding_under_the_allowance_only_when_opted_in(monkeypatch, opted_in, finalized):
     monkeypatch.setattr(litellm, "apply_search_free_tier", opted_in, raising=False)
     counter = _SharedCounter()
     kwargs = _grounded_gemini_kwargs(response_cost=1.0)
@@ -5218,6 +5220,7 @@ async def test_async_post_call_failure_hook_settles_the_reservation_but_writes_n
     assert len(writer.rows) == rows_written
 
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("marked", "rows_written"), [(False, 1), (True, 0)], ids=["refused-caller", "failed-authentication"]
@@ -5240,7 +5243,6 @@ async def test_async_post_call_failure_hook_writes_no_row_for_a_failed_authentic
         user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", request_route="/chat/completions"),
     )
     assert len(writer.rows) == rows_written
-
 
 class _RecordedCharges:
     def __init__(self, outcomes: tuple[bool, ...]) -> None:

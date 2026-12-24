@@ -149,12 +149,7 @@ def test_a_404_without_not_found_retries_falls_back_to_bad_request_then_default_
         == 0
     )
     assert get_num_retries_from_retry_policy(exception=exception, retry_policy=RetryPolicy(DefaultRetries=3)) == 3
-    assert (
-        get_num_retries_from_retry_policy(
-            exception=_error(litellm.NotFoundError), retry_policy=RetryPolicy(DefaultRetries=3)
-        )
-        == 3
-    )
+    assert get_num_retries_from_retry_policy(exception=_error(litellm.NotFoundError), retry_policy=RetryPolicy(DefaultRetries=3)) == 3
 
 
 _PROXY_MODEL_DENIAL_TYPES: Final = (
@@ -190,12 +185,8 @@ def _relayed_by_another_proxy(body: str) -> str:
 
 
 def _messages_route_404(litellm_error_type: str, hops: int = 0) -> litellm.NotFoundError:
-    body: Final = reduce(
-        lambda inner, _: _relayed_by_another_proxy(inner), range(hops), _denial_body(litellm_error_type)
-    )
-    return litellm.NotFoundError(
-        message=f"AnthropicException - {body}", llm_provider="anthropic", model="claude-opus-5-5"
-    )
+    body: Final = reduce(lambda inner, _: _relayed_by_another_proxy(inner), range(hops), _denial_body(litellm_error_type))
+    return litellm.NotFoundError(message=f"AnthropicException - {body}", llm_provider="anthropic", model="claude-opus-5-5")
 
 
 def _provider_not_found(model: str) -> str:
@@ -215,9 +206,7 @@ def test_a_proxy_model_denial_404_gets_the_retries_its_old_403_got(litellm_error
         response=httpx.Response(403, request=httpx.Request("POST", "http://upstream-proxy/v1/messages")),
     )
 
-    assert (
-        get_num_retries_from_retry_policy(exception=_messages_route_404(litellm_error_type), retry_policy=policy) == 1
-    )
+    assert get_num_retries_from_retry_policy(exception=_messages_route_404(litellm_error_type), retry_policy=policy) == 1
     assert get_num_retries_from_retry_policy(exception=old_403, retry_policy=policy) == 1
 
 
@@ -266,10 +255,7 @@ def test_a_proxy_model_denial_404_the_litellm_proxy_provider_quotes_as_a_python_
     upstream_message: Final = _relayed_on_the_chat_route(_denial_body("key_model_access_denied"))
     body: Final = {"message": upstream_message, "type": "invalid_request_error", "param": None, "code": "404"}
     denial: Final = litellm.NotFoundError(
-        message=f"Error code: 404 - {dict(error=body)}",
-        llm_provider="litellm_proxy",
-        model="claude-opus-5-5",
-        body=body,
+        message=f"Error code: 404 - {dict(error=body)}", llm_provider="litellm_proxy", model="claude-opus-5-5", body=body
     )
 
     assert get_num_retries_from_retry_policy(exception=denial, retry_policy=policy) == 1
@@ -284,9 +270,7 @@ def test_a_failure_other_than_a_404_quoting_a_relayed_denial_is_recorded_as_its_
     exception_type: type[Exception],
 ) -> None:
     upstream_message: Final = _relayed_on_the_chat_route(_denial_body("key_model_access_denied"))
-    failure: Final = exception_type(
-        message=f"OpenAIException - {upstream_message}", llm_provider="openai", model="claude-opus-5-5"
-    )
+    failure: Final = exception_type(message=f"OpenAIException - {upstream_message}", llm_provider="openai", model="claude-opus-5-5")
     failure.body = {"message": upstream_message, "type": "invalid_request_error", "param": None, "code": None}  # pyright: ignore[reportAttributeAccessIssue]  # the body the OpenAI client leaves on its errors
 
     assert proxy_denial_readable_text(failure) == str(failure)
@@ -298,10 +282,7 @@ def test_a_relayed_denial_404_with_a_lone_surrogate_is_read_as_the_exception_tex
     )
     body: Final = {"message": upstream_message, "type": "invalid_request_error", "param": None, "code": "404"}
     denial: Final = litellm.NotFoundError(
-        message=f"Error code: 404 - {dict(error=body)}",
-        llm_provider="litellm_proxy",
-        model="claude-opus-5-5",
-        body=body,
+        message=f"Error code: 404 - {dict(error=body)}", llm_provider="litellm_proxy", model="claude-opus-5-5", body=body
     )
 
     readable: Final = proxy_denial_readable_text(denial)
@@ -319,9 +300,7 @@ def test_a_relayed_prefix_whose_class_name_is_not_ascii_is_not_read_as_a_denial(
     relayed: Final = f"litellm.NotFoundError: {class_name}Exception - {_denial_body('key_model_access_denied')}"
 
     assert not is_proxy_model_access_denial(relayed)
-    assert is_proxy_model_access_denial(
-        f"litellm.NotFoundError: OpenAIException - {_denial_body('key_model_access_denied')}"
-    )
+    assert is_proxy_model_access_denial(f"litellm.NotFoundError: OpenAIException - {_denial_body('key_model_access_denied')}")
 
 
 @pytest.mark.parametrize(
@@ -330,9 +309,7 @@ def test_a_relayed_prefix_whose_class_name_is_not_ascii_is_not_read_as_a_denial(
         f"AnthropicException - {_provider_not_found(_MODEL_NAMING_A_DENIAL)}",
         f"AnthropicException - {_relayed_by_another_proxy(_provider_not_found(_MODEL_NAMING_A_DENIAL))}",
         "AnthropicException - "
-        + _provider_not_found(
-            f"litellm.NotFoundError: AnthropicException - {_denial_body('team_model_access_denied')}"
-        ),
+        + _provider_not_found(f"litellm.NotFoundError: AnthropicException - {_denial_body('team_model_access_denied')}"),
         'GroqException - The model `x "litellm_error_type":"team_model_access_denied"` does not exist.',
     ),
     ids=("echoed", "echoed_then_relayed", "echoed_with_another_proxys_prefix", "echoed_in_plain_text"),
@@ -359,9 +336,7 @@ def test_not_found_retries_leaves_a_plain_400_alone():
     exception: Final = _error(litellm.BadRequestError)
     assert exception.status_code == 400
 
-    assert (
-        get_num_retries_from_retry_policy(exception=exception, retry_policy=RetryPolicy(NotFoundErrorRetries=0)) is None
-    )
+    assert get_num_retries_from_retry_policy(exception=exception, retry_policy=RetryPolicy(NotFoundErrorRetries=0)) is None
     assert (
         get_num_retries_from_retry_policy(
             exception=exception, retry_policy=RetryPolicy(NotFoundErrorRetries=0, BadRequestErrorRetries=2)

@@ -2102,9 +2102,9 @@ async def test_an_embedding_settled_on_a_model_group_that_prices_no_media_refund
     handler.v3_limiter = PROXY_MaxParallelRequestsHandler_v3(
         handler.internal_usage_cache,
         rate_limit_store=handler.logger.rate_limits,
-        media_model_resolver=lambda model, _team_id: (
-            ("bedrock/amazon.titan-embed-image-v1",) if model == "shared-model" else ()
-        ),
+        media_model_resolver=lambda model, _team_id: ("bedrock/amazon.titan-embed-image-v1",)
+        if model == "shared-model"
+        else (),
     )
     with redis.answering(saturation_reads(handler, "shared-model", 0.5)):
         await handler.async_pre_call_hook(
@@ -2293,7 +2293,9 @@ async def _close_realtime_session(handler: _PROXY_DynamicRateLimitHandlerV3, tot
         response=[],
         call_type=CallTypes.arealtime.value,
         litellm_params={"metadata": {}, "litellm_metadata": {"model_group": "shared-model"}},
-        combined_usage_object=litellm.Usage(prompt_tokens=total_tokens, completion_tokens=0, total_tokens=total_tokens),
+        combined_usage_object=litellm.Usage(
+            prompt_tokens=total_tokens, completion_tokens=0, total_tokens=total_tokens
+        ),
     )
 
 

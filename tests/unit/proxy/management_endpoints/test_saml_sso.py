@@ -762,9 +762,7 @@ async def test_saml_cli_device_login_completes_after_signed_assertion(
             "headers": [],
         }
     )
-    expected_relay: Final = f"litellm-session-token:{login_id}" + (
-        f":{user_code}" if user_code and prefill_enabled else ""
-    )
+    expected_relay: Final = f"litellm-session-token:{login_id}" + (f":{user_code}" if user_code and prefill_enabled else "")
     redirect: Final = await google_login(request, source="litellm-cli", key=login_id, user_code=user_code)
     relay: Final = parse_qs(urlparse(redirect.headers["location"]).query)["RelayState"][0]
     assert relay == expected_relay

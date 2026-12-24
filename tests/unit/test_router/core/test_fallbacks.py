@@ -1352,9 +1352,7 @@ def test_a_sync_fallback_starts_only_while_the_total_timeout_has_time_left(
 def stream_failing_before_content(make_core: MakeCore, host: ScriptedHost) -> RouterCore:
     host.answer("openai/a", chat_stream(error=rate_limit(), leading_role_chunk=True, sync=True))
     host.answer("openai/b", chat_stream("from b", model="b", sync=True))
-    return build(
-        make_core, model_list=[deployment("a", "a", stream=True), deployment("b", "b")], fallbacks=[{"a": ["b"]}]
-    )
+    return build(make_core, model_list=[deployment("a", "a", stream=True), deployment("b", "b")], fallbacks=[{"a": ["b"]}])
 
 
 def test_a_sync_stream_failing_before_content_starts_no_fallback_past_the_total_timeout(

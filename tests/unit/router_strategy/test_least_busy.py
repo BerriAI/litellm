@@ -1287,7 +1287,9 @@ def test_a_sync_text_completion_does_not_keep_its_deployment_busy(
                 "object": "chat.completion",
                 "created": 1,
                 "model": "gpt-4.1-mini",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
             },
         )

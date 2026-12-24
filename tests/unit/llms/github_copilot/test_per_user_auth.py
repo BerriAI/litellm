@@ -1029,9 +1029,7 @@ def test_e2e_per_user_requests_carry_the_configured_client_headers(
         _ = call(litellm_credential_name="copilot-cred", secret_fields=_secret_fields("user-a", "gho_a"))
 
     upstream: Final = next(r for r in requests if r.url.host.endswith("githubcopilot.com")).headers
-    assert (upstream.get_list("user-agent"), "editor-version" in upstream) == (["configured-client/2.0"], False), (
-        upstream
-    )
+    assert (upstream.get_list("user-agent"), "editor-version" in upstream) == (["configured-client/2.0"], False), upstream
 
 
 def test_e2e_embedding_per_user_credential(per_user_credential):

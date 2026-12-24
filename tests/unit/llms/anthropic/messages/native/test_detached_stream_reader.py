@@ -109,9 +109,7 @@ async def test_async_sse_wrapper_drains_stalled_upstream_when_drain_slot_availab
 
     assert not upstream_cancelled, "pump aborted upstream despite having an available detached-drain slot"
     assert iterator.logging_call_count == 1
-    assert len(iterator.logged_chunks) == 3, (
-        f"expected all 3 chunks drained and billed, got {len(iterator.logged_chunks)}"
-    )
+    assert len(iterator.logged_chunks) == 3, f"expected all 3 chunks drained and billed, got {len(iterator.logged_chunks)}"
     assert b"tail" in iterator.logged_chunks[1], "in-flight chunk was dropped during detached drain"
     assert b"message_stop" in iterator.logged_chunks[2], "terminal message_stop chunk was not drained"
 
@@ -137,10 +135,7 @@ async def test_async_sse_wrapper_closes_non_generator_iterator_on_stalled_detach
         async def __anext__(self) -> dict[str, object]:
             if self._index == 0:
                 self._index += 1
-                return {
-                    "type": "message_start",
-                    "message": {"id": "m", "usage": {"input_tokens": 5, "output_tokens": 1}},
-                }
+                return {"type": "message_start", "message": {"id": "m", "usage": {"input_tokens": 5, "output_tokens": 1}}}
             self.parked.set()
             try:
                 await self.never_fires.wait()

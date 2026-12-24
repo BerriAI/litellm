@@ -745,7 +745,6 @@ def test_region_path_invoke_with_a_model_id_arn_goes_to_and_signs_for_the_arn_re
     assert response.choices[0].message.content == f"from {region}"
     assert f"/{region}/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
 
-
 _SPOKEN_QUESTION: Final = [
     {
         "role": "user",
@@ -753,10 +752,7 @@ _SPOKEN_QUESTION: Final = [
             {"type": "text", "text": "What does the audio say?"},
             {
                 "type": "input_audio",
-                "input_audio": {
-                    "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=",
-                    "format": "wav",
-                },
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
             },
         ],
     }

@@ -37,7 +37,9 @@ class TestSAPTransformationIntegration:
 
         result = mock_config.transform_request(model, messages, optional_params, {}, {})
 
-        model_params = result["config"]["modules"]["prompt_templating"]["model"]["params"]
+        model_params = result["config"]["modules"]["prompt_templating"]["model"][
+            "params"
+        ]
 
         assert "temperature" in model_params
         assert "frequency_penalty" in model_params
@@ -45,16 +47,18 @@ class TestSAPTransformationIntegration:
         assert "model_version" not in model_params
         assert "tools" not in model_params
 
-        model_version = result["config"]["modules"]["prompt_templating"]["model"]["version"]
+        model_version = result["config"]["modules"]["prompt_templating"]["model"][
+            "version"
+        ]
         assert model_version == "v1.5"
 
         prompt = result["config"]["modules"]["prompt_templating"]["prompt"]
         if "tools" in prompt:
             assert isinstance(prompt["tools"], list)
             for tool in prompt["tools"]:
-                assert tool["function"]["parameters"]["type"] == "object", (
-                    "SAP API requires parameters.type == 'object'"
-                )
+                assert (
+                    tool["function"]["parameters"]["type"] == "object"
+                ), "SAP API requires parameters.type == 'object'"
                 assert "properties" in tool["function"]["parameters"]
 
     def test_transform_request_parameter_handling_robustness(self, mock_config):
@@ -95,25 +99,33 @@ class TestSAPTransformationIntegration:
 
         for i, test_case in enumerate(test_cases):
             filtered_params = {
-                k: v for k, v in test_case["params"].items() if k not in {"tools", "model_version", "deployment_url"}
+                k: v
+                for k, v in test_case["params"].items()
+                if k not in {"tools", "model_version", "deployment_url"}
             }
 
             for expected_param in test_case["expected_in_model"]:
-                assert expected_param in filtered_params, f"Case {i + 1}: {expected_param} should be in model params"
+                assert (
+                    expected_param in filtered_params
+                ), f"Case {i + 1}: {expected_param} should be in model params"
 
             for excluded_param in test_case["expected_excluded"]:
-                assert excluded_param not in filtered_params, (
-                    f"Case {i + 1}: {excluded_param} should be excluded from model params"
-                )
+                assert (
+                    excluded_param not in filtered_params
+                ), f"Case {i + 1}: {excluded_param} should be excluded from model params"
 
-            result = mock_config.transform_request(model, messages, test_case["params"], {}, {})
+            result = mock_config.transform_request(
+                model, messages, test_case["params"], {}, {}
+            )
             if result and "config" in result:
-                model_params = result["config"]["modules"]["prompt_templating"]["model"]["params"]
+                model_params = result["config"]["modules"]["prompt_templating"][
+                    "model"
+                ]["params"]
 
                 for excluded_param in test_case["expected_excluded"]:
-                    assert excluded_param not in model_params, (
-                        f"Case {i + 1}: {excluded_param} should not be in actual model params"
-                    )
+                    assert (
+                        excluded_param not in model_params
+                    ), f"Case {i + 1}: {excluded_param} should not be in actual model params"
 
     def test_config_transform_with_response_format_json_object(self, mock_config):
         expected_dict = {
@@ -136,7 +148,9 @@ class TestSAPTransformationIntegration:
         }
         config = mock_config.transform_request(
             model="gpt-4o",
-            messages=[{"role": "user", "content": "First man on the moon, answer in json"}],
+            messages=[
+                {"role": "user", "content": "First man on the moon, answer in json"}
+            ],
             optional_params={
                 "response_format": {"type": "json_object"},
                 "deployment_url": "shouldn't be in results",
@@ -178,7 +192,9 @@ class TestSAPTransformationIntegration:
 
         config = mock_config.transform_request(
             model="gpt-4o",
-            messages=[{"role": "user", "content": "First man on the moon, answer in json"}],
+            messages=[
+                {"role": "user", "content": "First man on the moon, answer in json"}
+            ],
             optional_params={
                 "response_format": expected_response_format,
                 "deployment_url": "shouldn't be in results",
@@ -186,15 +202,27 @@ class TestSAPTransformationIntegration:
             litellm_params={},
             headers={},
         )
-        assert config["config"]["modules"]["prompt_templating"]["prompt"]["response_format"] == expected_response_format
-        assert len(config["config"]["modules"]["prompt_templating"]["model"]["params"]) == 0
+        assert (
+            config["config"]["modules"]["prompt_templating"]["prompt"][
+                "response_format"
+            ]
+            == expected_response_format
+        )
+        assert (
+            len(config["config"]["modules"]["prompt_templating"]["model"]["params"])
+            == 0
+        )
 
     def test_config_transform_with_stream(self, mock_config):
         expected_dict = {
             "config": {
                 "modules": {
                     "prompt_templating": {
-                        "prompt": {"template": [{"role": "user", "content": "Hello, how are you?"}]},
+                        "prompt": {
+                            "template": [
+                                {"role": "user", "content": "Hello, how are you?"}
+                            ]
+                        },
                         "model": {
                             "name": "anthropic--claude-4-sonnet",
                             "params": {},
@@ -232,7 +260,9 @@ class TestSAPTransformationIntegration:
             headers={},
         )
 
-        assert config["config"]["modules"]["prompt_templating"]["prompt"]["defaults"] == {"user_query": "default value"}
+        assert config["config"]["modules"]["prompt_templating"]["prompt"][
+            "defaults"
+        ] == {"user_query": "default value"}
         assert config["config"]["modules"]["prompt_templating"]["model"]["params"] == {}
 
     def test_sap_placeholder_values(self, mock_config):
@@ -296,8 +326,14 @@ class TestSAPTransformationIntegration:
         assert config["placeholder_values"] == placeholder_values
         modules = config["config"]["modules"]
         assert modules["grounding"]["type"] == "document_grounding_service"
-        assert modules["grounding"]["config"]["placeholders"]["output"] == "grounding_response"
-        assert modules["grounding"]["config"]["filters"][0]["data_repository_type"] == "vector"
+        assert (
+            modules["grounding"]["config"]["placeholders"]["output"]
+            == "grounding_response"
+        )
+        assert (
+            modules["grounding"]["config"]["filters"][0]["data_repository_type"]
+            == "vector"
+        )
         assert modules["prompt_templating"]["model"]["params"] == {}
 
     def test_grounding_search_config_rejects_both_count_fields(self, mock_config):
@@ -409,7 +445,10 @@ class TestSAPTransformationIntegration:
                 headers={},
             )
 
-        assert "For using SAP Filtering Module you must provide at least one property" in str(exc_info.value)
+        assert (
+            "For using SAP Filtering Module you must provide at least one property"
+            in str(exc_info.value)
+        )
 
     def test_sap_masking(self, mock_config):
         masking_config = {
@@ -473,7 +512,9 @@ class TestSAPTransformationIntegration:
                 headers={},
             )
 
-        assert "must set exactly one of: 'providers' or 'masking_providers'" in str(exc_info.value)
+        assert "must set exactly one of: 'providers' or 'masking_providers'" in str(
+            exc_info.value
+        )
 
     def test_masking_providers_deprecated_emits_warning(self, mock_config):
         masking_config = {
@@ -495,7 +536,8 @@ class TestSAPTransformationIntegration:
                 headers={},
             )
         assert any(
-            issubclass(warning.category, DeprecationWarning) and "masking_providers" in str(warning.message)
+            issubclass(warning.category, DeprecationWarning)
+            and "masking_providers" in str(warning.message)
             for warning in w
         ), "Expected DeprecationWarning for 'masking_providers'"
 
@@ -534,7 +576,10 @@ class TestSAPTransformationIntegration:
                 headers={},
             )
 
-        assert "TranslationModuleConfig requires at least one of 'input' or 'output'" in str(exc_info.value)
+        assert (
+            "TranslationModuleConfig requires at least one of 'input' or 'output'"
+            in str(exc_info.value)
+        )
 
     def test_sap_multiple_modules(self, mock_config):
         translation_config = {
@@ -570,15 +615,34 @@ class TestSAPTransformationIntegration:
             assert translation["input"]["config"]["target_language"] == "de-DE"
             assert translation["output"]["config"]["target_language"] == "fr-FR"
 
-            assert config["config"]["modules"][1]["prompt_templating"]["model"]["name"] == "gpt-5"
-            assert config["config"]["modules"][0]["prompt_templating"]["model"]["name"] == "gpt-4o"
-            assert config["config"]["modules"][0]["prompt_templating"]["model"]["params"] == {}
             assert (
-                config["config"]["modules"][1]["prompt_templating"]["prompt"]["template"][0]["content"]
+                config["config"]["modules"][1]["prompt_templating"]["model"]["name"]
+                == "gpt-5"
+            )
+            assert (
+                config["config"]["modules"][0]["prompt_templating"]["model"]["name"]
+                == "gpt-4o"
+            )
+            assert (
+                config["config"]["modules"][0]["prompt_templating"]["model"]["params"]
+                == {}
+            )
+            assert (
+                config["config"]["modules"][1]["prompt_templating"]["prompt"][
+                    "template"
+                ][0]["content"]
                 == "Hello world!"
             )
-            assert config["config"]["modules"][0]["prompt_templating"]["prompt"]["template"][0]["content"] == "Hello."
-            assert config["config"]["modules"][1]["translation"]["input"]["type"] == "sap_document_translation"
+            assert (
+                config["config"]["modules"][0]["prompt_templating"]["prompt"][
+                    "template"
+                ][0]["content"]
+                == "Hello."
+            )
+            assert (
+                config["config"]["modules"][1]["translation"]["input"]["type"]
+                == "sap_document_translation"
+            )
 
 
 class TestCacheControl:
@@ -890,18 +954,16 @@ class TestNormalizeReasoningContent:
     def test_list_reasoning_content_mapped_to_thinking_blocks(self):
         """List-shaped reasoning_content is converted to thinking_blocks."""
         raw: Final = {
-            "choices": [
-                {
-                    "message": {
-                        "role": "assistant",
-                        "content": "Latin.",
-                        "reasoning_content": [
-                            {"content": "Romans spoke Latin.", "signature": "sig1"},
-                            {"content": "That is well known.", "signature": "sig2"},
-                        ],
-                    }
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Latin.",
+                    "reasoning_content": [
+                        {"content": "Romans spoke Latin.", "signature": "sig1"},
+                        {"content": "That is well known.", "signature": "sig2"},
+                    ],
                 }
-            ]
+            }]
         }
         out: Final = self._normalize_reasoning_blocks(raw, "message")
         msg: Final = out["choices"][0]["message"]
@@ -936,6 +998,7 @@ class TestNormalizeReasoningContent:
         out: Final = self._normalize_reasoning_blocks(raw, "message")
         assert out["choices"][0]["message"]["reasoning_content"] == "thought A"
         assert out["choices"][1]["message"]["reasoning_content"] == "thought B"
+
 
     def test_null_content_block_keeps_its_signature(self):
         raw: Final = {
@@ -977,20 +1040,18 @@ class TestNormalizeReasoningContent:
             "object": "chat.completion",
             "created": 1700000000,
             "model": "gemini-test",
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": "The answer is 42.",
-                        "reasoning_content": [
-                            {"content": "Let me think.", "signature": "sig1"},
-                            {"content": "Yes, 42.", "signature": "sig2"},
-                        ],
-                    },
-                    "finish_reason": "stop",
-                }
-            ],
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "The answer is 42.",
+                    "reasoning_content": [
+                        {"content": "Let me think.", "signature": "sig1"},
+                        {"content": "Yes, 42.", "signature": "sig2"},
+                    ],
+                },
+                "finish_reason": "stop",
+            }],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         }
 
@@ -1032,11 +1093,7 @@ class TestNormalizeChoice:
     def test_message_list_reasoning_content_normalized(self):
         choice: Final = {
             "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": "hi",
-                "reasoning_content": [{"content": "thought", "signature": "s1"}],
-            },
+            "message": {"role": "assistant", "content": "hi", "reasoning_content": [{"content": "thought", "signature": "s1"}]},
             "finish_reason": "stop",
         }
         result: Final = self._normalize_choice(choice, "message")
@@ -1064,11 +1121,7 @@ class TestNormalizeChoice:
             "id": "c1",
             "object": "chat.completion.chunk",
             "choices": [
-                {
-                    "index": 0,
-                    "delta": {"reasoning_content": [{"content": "stream thought", "signature": "sig"}]},
-                    "finish_reason": None,
-                }
+                {"index": 0, "delta": {"reasoning_content": [{"content": "stream thought", "signature": "sig"}]}, "finish_reason": None}
             ],
         }
         result: Final = self._normalize_reasoning_blocks(raw, "delta")
@@ -1088,13 +1141,17 @@ class TestMessagesToSapTemplateReasoningContent:
             {
                 "role": "assistant",
                 "content": "4",
-                "reasoning_content": [{"content": "Simple arithmetic.", "signature": "sig1"}],
+                "reasoning_content": [
+                    {"content": "Simple arithmetic.", "signature": "sig1"}
+                ],
             },
             {"role": "user", "content": "Are you sure?"},
         ]
         result: Final = _messages_to_sap_template(messages)
         assistant_msg: Final = result[1]
-        assert assistant_msg["reasoning_content"] == ({"content": "Simple arithmetic.", "signature": "sig1"},)
+        assert assistant_msg["reasoning_content"] == (
+            {"content": "Simple arithmetic.", "signature": "sig1"},
+        )
 
     def test_litellm_normalized_assistant_message_round_trips_signature(self):
         """After a non-streaming SAP call, the ModelResponse has reasoning_content: str
@@ -1197,27 +1254,21 @@ class TestAssistantMessageReasoningCoercion:
     _model = SAPAssistantMessage
 
     def test_thinking_blocks_rebuilt_into_sap_reasoning_content(self):
-        result: Final = self._validate(
-            {
-                "role": "assistant",
-                "content": "hello",
-                "thinking_blocks": [{"type": "thinking", "thinking": "step one", "signature": "sig1"}],
-                "reasoning_content": "step one",
-            },
-            self._model,
-        )
+        result: Final = self._validate({
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": [{"type": "thinking", "thinking": "step one", "signature": "sig1"}],
+            "reasoning_content": "step one",
+        }, self._model)
         assert result["reasoning_content"] == ({"content": "step one", "signature": "sig1"},)
         assert "thinking_blocks" not in result
 
     def test_string_reasoning_content_is_dropped(self):
-        result: Final = self._validate(
-            {
-                "role": "assistant",
-                "content": "hello",
-                "reasoning_content": "some thought from another provider",
-            },
-            self._model,
-        )
+        result: Final = self._validate({
+            "role": "assistant",
+            "content": "hello",
+            "reasoning_content": "some thought from another provider",
+        }, self._model)
         assert "reasoning_content" not in result or result.get("reasoning_content") is None
         assert "thinking_blocks" not in result
 
@@ -1227,14 +1278,11 @@ class TestAssistantMessageReasoningCoercion:
         assert result.get("reasoning_content") is None
 
     def test_list_reasoning_content_passes_through(self):
-        result: Final = self._validate(
-            {
-                "role": "assistant",
-                "content": "hi",
-                "reasoning_content": [{"content": "thought", "signature": "s1"}],
-            },
-            self._model,
-        )
+        result: Final = self._validate({
+            "role": "assistant",
+            "content": "hi",
+            "reasoning_content": [{"content": "thought", "signature": "s1"}],
+        }, self._model)
         assert result["reasoning_content"] == ({"content": "thought", "signature": "s1"},)
 
 

@@ -2565,10 +2565,7 @@ def _usage_free_stream_completion_tokens(respx_mock: respx.MockRouter, field: st
             200,
             text=_openai_sse(
                 {"choices": [{"index": 0, "delta": {"role": "assistant", field: ""}, "finish_reason": None}]},
-                *(
-                    {"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]}
-                    for piece in _REFUSAL_PIECES
-                ),
+                *({"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]} for piece in _REFUSAL_PIECES),
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
             ),
             headers={"content-type": "text/event-stream"},

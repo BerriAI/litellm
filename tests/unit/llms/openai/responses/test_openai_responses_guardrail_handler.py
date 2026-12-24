@@ -296,10 +296,7 @@ class EchoObjectArgumentsGuardrail(CustomGuardrail):
             return reduce(lambda inner, _: {"a": inner}, range(self.nesting), parsed)
 
         tool_calls = [
-            {
-                **tool_call,
-                "function": {**tool_call["function"], "arguments": answer(tool_call["function"]["arguments"])},
-            }
+            {**tool_call, "function": {**tool_call["function"], "arguments": answer(tool_call["function"]["arguments"])}}
             for tool_call in inputs.get("tool_calls", [])
         ]
         return {**inputs, "tool_calls": tool_calls}
@@ -420,12 +417,7 @@ async def test_history_tool_call_arguments_a_guardrail_returns_as_an_object_are_
         "input": [
             {"type": "message", "role": "user", "content": "pay the invoice"},
             {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note":"plain"}'},
-            {
-                "type": "function_call",
-                "call_id": "call_2",
-                "name": "pay",
-                "arguments": '{"note":"persimmon","shop":"café"}',
-            },
+            {"type": "function_call", "call_id": "call_2", "name": "pay", "arguments": '{"note":"persimmon","shop":"café"}'},
             {"type": "tool_search_call", "id": "ts_1", "call_id": "ts_1", "arguments": {"query": "persimmon"}},
         ],
     }
@@ -446,12 +438,7 @@ async def test_history_tool_call_object_answer_with_text_utf8_cannot_hold_is_wri
         "model": "gpt-4o",
         "input": [
             {"type": "message", "role": "user", "content": "pay the invoice"},
-            {
-                "type": "function_call",
-                "call_id": "call_1",
-                "name": "pay",
-                "arguments": '{"note":"persimmon","tag":"\\ud83d"}',
-            },
+            {"type": "function_call", "call_id": "call_1", "name": "pay", "arguments": '{"note":"persimmon","tag":"\\ud83d"}'},
         ],
     }
 
@@ -2959,9 +2946,7 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
             ) -> GenericGuardrailAPIInputs:
                 texts = inputs.get("texts", [])
                 if in_place:
-                    texts[0] = texts[0].replace(
-                        "world", "[MASKED]"
-                    )  # rebind-ok: exercise a guardrail that mutates the input list in place
+                    texts[0] = texts[0].replace("world", "[MASKED]")  # rebind-ok: exercise a guardrail that mutates the input list in place
                     return inputs
                 return {**inputs, "texts": [t.replace("world", "[MASKED]") for t in texts]}
 
@@ -4811,9 +4796,7 @@ class RowArgumentsAsObjectsGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenericGuardrailAPIInputs:
-        rows: Final = json.loads(
-            json.dumps(list(inputs.get("structured_messages") or [])).replace("persimmon", "[MASKED]")
-        )
+        rows: Final = json.loads(json.dumps(list(inputs.get("structured_messages") or [])).replace("persimmon", "[MASKED]"))
         for call in chain.from_iterable(row.get("tool_calls") or [] for row in rows):
             call["function"]["arguments"] = json.loads(call["function"]["arguments"])
         return {**inputs, "structured_messages": rows}
@@ -5246,9 +5229,9 @@ class TestProvenancePatching:
         result: Final = await OpenAIResponsesHandler().process_input_messages(data, SsnMaskingStructuredGuardrail())
 
         assert SSN not in json.dumps(result["input"])
-        assert [
-            (item["call_id"], item["arguments"]) for item in result["input"] if item["type"] == "function_call"
-        ] == [(call_id, json.dumps({"ssn": REDACTED_SSN}))]
+        assert [(item["call_id"], item["arguments"]) for item in result["input"] if item["type"] == "function_call"] == [
+            (call_id, json.dumps({"ssn": REDACTED_SSN}))
+        ]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

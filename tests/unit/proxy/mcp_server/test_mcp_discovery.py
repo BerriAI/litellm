@@ -22,7 +22,9 @@ class TestMCPRegistryFile:
         )
 
     def test_registry_file_exists(self, registry_path):
-        assert os.path.exists(registry_path), f"Registry file not found at {registry_path}"
+        assert os.path.exists(
+            registry_path
+        ), f"Registry file not found at {registry_path}"
 
     def test_registry_file_is_valid_json(self, registry_path):
         with open(registry_path, "r") as f:
@@ -39,38 +41,44 @@ class TestMCPRegistryFile:
         required_fields = ["name", "title", "description", "category", "transport"]
         for server in servers:
             for field in required_fields:
-                assert field in server, f"Server {server.get('name', '?')} missing field '{field}'"
+                assert (
+                    field in server
+                ), f"Server {server.get('name', '?')} missing field '{field}'"
 
     def test_registry_server_names_are_unique(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         names = [s["name"] for s in data["servers"]]
-        assert len(names) == len(set(names)), (
-            f"Duplicate server names found: {[n for n in names if names.count(n) > 1]}"
-        )
+        assert len(names) == len(
+            set(names)
+        ), f"Duplicate server names found: {[n for n in names if names.count(n) > 1]}"
 
     def test_registry_transport_values_are_valid(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         valid_transports = {"stdio", "http", "sse"}
         for server in data["servers"]:
-            assert server["transport"] in valid_transports, (
-                f"Server {server['name']} has invalid transport '{server['transport']}'"
-            )
+            assert (
+                server["transport"] in valid_transports
+            ), f"Server {server['name']} has invalid transport '{server['transport']}'"
 
     def test_stdio_servers_have_command(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         for server in data["servers"]:
             if server["transport"] == "stdio":
-                assert "command" in server and server["command"], f"stdio server {server['name']} missing 'command'"
+                assert (
+                    "command" in server and server["command"]
+                ), f"stdio server {server['name']} missing 'command'"
 
     def test_http_servers_have_url(self, registry_path):
         with open(registry_path, "r") as f:
             data = json.load(f)
         for server in data["servers"]:
             if server["transport"] in ("http", "sse"):
-                assert "url" in server and server["url"], f"HTTP/SSE server {server['name']} missing 'url'"
+                assert (
+                    "url" in server and server["url"]
+                ), f"HTTP/SSE server {server['name']} missing 'url'"
 
     def test_linear_uses_streamable_http(self, registry_path):
         """Linear's MCP server should default to streamable HTTP at /mcp, not SSE at /sse."""
@@ -135,7 +143,9 @@ class TestMCPRegistryFile:
         with open(registry_path, "r") as f:
             data = json.load(f)
         proxy_dir: Final = os.path.dirname(registry_path)
-        source_logos_dir: Final = os.path.join(proxy_dir, "..", "ui", "litellm-dashboard", "public", "assets", "logos")
+        source_logos_dir: Final = os.path.join(
+            proxy_dir, "..", "ui", "litellm-dashboard", "public", "assets", "logos"
+        )
         bundled: Final = [s for s in data["servers"] if s.get("icon_url", "").startswith("/ui/assets/logos/")]
         assert bundled, "at least one registry entry ships its own icon"
         for server in bundled:
@@ -239,7 +249,9 @@ class TestMCPDiscoverEndpoint:
         assert [s["name"] for s in body["servers"]] == ["slack", "linear"]
         assert body["categories"] == ["Communication", "Productivity"]
 
-    def test_deployment_mode_self_hosted_filters_servers_and_categories(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_deployment_mode_self_hosted_filters_servers_and_categories(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         client: Final = self._build_client(monkeypatch)
         response: Final = client.get("/v1/mcp/discover", params={"deployment_mode": "self_hosted"})
         assert response.status_code == 200, response.text
@@ -337,7 +349,9 @@ class TestMCPDiscoverEndpoint:
             route="/v1/mcp/discover", valid_token=key, request=get_request
         )
         with pytest.raises(HTTPException) as exc_info:
-            RouteChecks.assert_key_allowed_routes_grant(route="/v1/mcp/discover", valid_token=key, request=post_request)
+            RouteChecks.assert_key_allowed_routes_grant(
+                route="/v1/mcp/discover", valid_token=key, request=post_request
+            )
         assert exc_info.value.status_code == 403
 
         for role in (

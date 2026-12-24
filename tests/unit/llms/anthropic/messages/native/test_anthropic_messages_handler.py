@@ -176,9 +176,7 @@ WEATHER_TOOL: Final = {
             id="chat-completions-url-flag-plain-chat-other-host",
         ),
         pytest.param(
-            {"model": "bedrock_mantle/openai.gpt-oss-120b", "aws_region_name": "us-east-1"},
-            False,
-            id="mantle-chat-model",
+            {"model": "bedrock_mantle/openai.gpt-oss-120b", "aws_region_name": "us-east-1"}, False, id="mantle-chat-model"
         ),
         pytest.param({"model": "gemini/gemini-2.5-flash"}, False, id="gemini"),
     ],
@@ -773,7 +771,9 @@ _STRICT_TOOLS_REJECTION: Final = "Too many strict tools (21). The maximum number
 
 
 def _anthropic_rejection(message: str) -> httpx.Response:
-    return httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+    return httpx.Response(
+        400, json={"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+    )
 
 
 def _replayed_thinking_tool_round(tool_use_id: str, thinking: bool) -> list[dict[str, object]]:
@@ -845,9 +845,7 @@ async def test_a_gateway_that_rejects_the_callers_tool_use_ids_gets_one_retry_wi
 @pytest.mark.parametrize(
     ("rejection", "tool_use_id"),
     [
-        pytest.param(
-            "tools.0.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'", "functions.Bash:0", id="other-field"
-        ),
+        pytest.param("tools.0.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'", "functions.Bash:0", id="other-field"),
         pytest.param(_TOOL_USE_ID_REJECTION, "toolu_01", id="ids-already-match"),
     ],
 )
@@ -2365,11 +2363,7 @@ _CLAUDE_CODE_EFFORT_REQUEST: Final = {
             {"supports_adaptive_thinking": True},
             "declared",
             {"reasoning_effort": "high", "temperature": 0},
-            (
-                {"type": "enabled", "budget_tokens": min(DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET, 4095)},
-                None,
-                None,
-            ),
+            ({"type": "enabled", "budget_tokens": min(DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET, 4095)}, None, None),
             id="adaptive-drops-temperature-under-legacy-thinking-from-reasoning-effort",
         ),
         pytest.param(
@@ -4564,12 +4558,7 @@ async def test_azure_messages_send_no_tool_search_unless_deferred_tools_is_nativ
         ("azure/gpt-6.1-sol", {"deferred_tools": "passthrough"}, {}, "Pick native or emulate"),
         ("mistral/mistral-medium-latest", {"deferred_tools": "passthrough"}, {}, "Pick emulate or drop"),
         ("bedrock/converse/us.amazon.nova-2-lite-v1:0", {"deferred_tools": "passthrough"}, {}, "Pick emulate or drop"),
-        (
-            "bedrock/chat_completions/moonshotai.kimi-k3.1",
-            {"deferred_tools": "passthrough"},
-            {},
-            "Pick emulate or drop",
-        ),
+        ("bedrock/chat_completions/moonshotai.kimi-k3.1", {"deferred_tools": "passthrough"}, {}, "Pick emulate or drop"),
         ("gemini/gemini-pro-latest", {"deferred_tools": "passthrough"}, {}, "Pick emulate or drop"),
         ("vertex_ai/gemini-pro-latest", {"deferred_tools": "passthrough"}, {}, "Pick emulate or drop"),
         ("vertex_ai_beta/gemini-pro-latest", {"deferred_tools": "passthrough"}, {}, "Pick emulate or drop"),
@@ -5316,11 +5305,7 @@ async def test_chat_bridged_request_without_any_message_content_answers_400_befo
             "messages.1.role",
             "messages.1.role: Input should be 'user', 'assistant', 'system'",
         ),
-        (
-            {"role": None, "content": "hi"},
-            "messages.1.role",
-            "messages.1.role: Input should be 'user', 'assistant', 'system'",
-        ),
+        ({"role": None, "content": "hi"}, "messages.1.role", "messages.1.role: Input should be 'user', 'assistant', 'system'"),
         ("hi", "messages.1", "messages.1: Input does not match the expected shape."),
     ],
     ids=["unknown_role", "unhashable_role", "null_role", "not_an_object"],

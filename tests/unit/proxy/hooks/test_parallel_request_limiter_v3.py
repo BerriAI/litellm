@@ -2420,7 +2420,9 @@ async def test_concurrent_responses_websocket_turns_cannot_reserve_past_the_key_
     api_key: Final = hash_token("ws-concurrent-turns")
     admit: Final = _admit_responses_websocket_turns(handler, api_key)
 
-    outcomes: Final = await asyncio.gather(*(admit(_FIVE_HUNDRED_TOKEN_TURN) for _ in range(3)), return_exceptions=True)
+    outcomes: Final = await asyncio.gather(
+        *(admit(_FIVE_HUNDRED_TOKEN_TURN) for _ in range(3)), return_exceptions=True
+    )
 
     assert [type(outcome) for outcome in outcomes].count(ProxyRateLimitError) == 1
     assert _tokens(handler, "api_key", api_key) == 1000
@@ -2895,17 +2897,9 @@ def test_media_models_resolve_to_each_deployment_base_model():
     ("litellm_params", "model_info", "expected"),
     [
         ({"model": "voyage-multimodal-3.5", "custom_llm_provider": "voyage"}, {}, "voyage/voyage-multimodal-3.5"),
-        (
-            {"model": "voyage/voyage-multimodal-3.5", "custom_llm_provider": "voyage"},
-            {},
-            "voyage/voyage-multimodal-3.5",
-        ),
+        ({"model": "voyage/voyage-multimodal-3.5", "custom_llm_provider": "voyage"}, {}, "voyage/voyage-multimodal-3.5"),
         ({"model": "litellm_proxy/photos", "custom_llm_provider": "litellm_proxy"}, {"base_model": "gpt-4o"}, "gpt-4o"),
-        (
-            {"model": "voyage/voyage-multimodal-3.5"},
-            {"base_model": "voyage-multimodal-3"},
-            "voyage/voyage-multimodal-3",
-        ),
+        ({"model": "voyage/voyage-multimodal-3.5"}, {"base_model": "voyage-multimodal-3"}, "voyage/voyage-multimodal-3"),
         (
             {"model": "twelvelabs.marengo-embed-3-0-v1:0", "custom_llm_provider": "bedrock"},
             {"base_model": "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/photos"},
@@ -2960,9 +2954,7 @@ def _png_photo(width: int, height: int) -> str:
     ("model", "provider"),
     [("gpt-4o", "litellm_proxy"), ("gpt-6-astra", "hosted_vllm"), ("claude-sonnet-4-5@20250929", "vertex_ai")],
 )
-def test_a_chat_photo_estimate_ignores_a_custom_llm_provider_set_apart_from_the_model(
-    model: str, provider: str
-) -> None:
+def test_a_chat_photo_estimate_ignores_a_custom_llm_provider_set_apart_from_the_model(model: str, provider: str) -> None:
     from litellm.proxy.hooks.parallel_request_limiter_v3 import _resolve_media_models
 
     router: Final = Router(
@@ -2975,7 +2967,9 @@ def test_a_chat_photo_estimate_ignores_a_custom_llm_provider_set_apart_from_the_
     )
     photo_request: Final = {
         "model": "photos",
-        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": _png_photo(1024, 768)}}]}],
+        "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": _png_photo(1024, 768)}}]}
+        ],
     }
 
     def estimate(resolver: Callable[[str, str | None], tuple[str, ...]]) -> int:

@@ -1124,9 +1124,7 @@ async def test_virtual_key_max_budget_decides_a_queued_chat_call(monkeypatch, sp
     monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
     monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", _NoMembershipRowPrisma())
 
-    headers: Final = (
-        [(b"authorization", b"Bearer sk-ant-oat-test"), (b"x-litellm-api-key", key.encode())] if oauth else []
-    )
+    headers: Final = [(b"authorization", b"Bearer sk-ant-oat-test"), (b"x-litellm-api-key", key.encode())] if oauth else []
     request: Final = Request(scope={"type": "http", "method": "POST", "path": route, "headers": headers})
     request._url = URL(url=route)
 
@@ -1915,7 +1913,9 @@ async def test_websocket_uses_the_configured_proxy_auth_header(monkeypatch: pyte
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
 
     monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
-    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {"litellm_key_header_name": "X-Iap-Assertion"})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server, "general_settings", {"litellm_key_header_name": "X-Iap-Assertion"}
+    )
     sent: Final[list[Message]] = []
     websocket: Final = _websocket_with_authorization(sent, "Basic provider-credential")
     websocket.scope["headers"].append((b"x-iap-assertion", f"Bearer {MASTER_KEY}".encode()))
@@ -1979,14 +1979,12 @@ async def test_iap_rejects_multiple_assertion_values(coalesced: bool, monkeypatc
     monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", settings)
     assertion: Final = jwt.encode({"sub": "caller"}, JWT_SIGNING_KEY, algorithm="RS256").encode()
     values: Final = [b"not-a-jwt, " + assertion] if coalesced else [b"not-a-jwt", assertion]
-    request: Final = FastAPIRequest(
-        {
-            "type": "http",
-            "method": "GET",
-            "path": "/user/info",
-            "headers": [(b"x-iap-assertion", value) for value in values],
-        }
-    )
+    request: Final = FastAPIRequest({
+        "type": "http",
+        "method": "GET",
+        "path": "/user/info",
+        "headers": [(b"x-iap-assertion", value) for value in values],
+    })
 
     with pytest.raises(HTTPException) as detection:
         has_iap_jwt(request, settings)
@@ -1997,8 +1995,7 @@ async def test_iap_rejects_multiple_assertion_values(coalesced: bool, monkeypatc
     with pytest.raises(ProxyException) as authentication:
         await user_api_key_auth(request=request, api_key="")
     assert (authentication.value.code, authentication.value.message) == (
-        "401",
-        "Multiple values for the configured proxy auth header",
+        "401", "Multiple values for the configured proxy auth header"
     )
 
 
@@ -2027,21 +2024,19 @@ def test_iap_origin_matches_the_external_tls_endpoint(
     monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", settings)
     monkeypatch.setattr(litellm.proxy.proxy_server, "origins", ["*"])
     assertion: Final = jwt.encode({"sub": "iap-user"}, token_bytes(32), algorithm="HS256")
-    request: Final = FastAPIRequest(
-        {
-            "type": "http",
-            "scheme": "http",
-            "path": "/user/info",
-            "client": ("127.0.0.1" if trusted_peer else "192.0.2.10", 4000),
-            "headers": [
-                (b"host", b"internal.example.test"),
-                (b"x-forwarded-proto", b"https"),
-                (b"x-forwarded-host", b"proxy.example.test"),
-                (b"origin", b"https://proxy.example.test"),
-                (b"x-iap-assertion", assertion.encode()),
-            ],
-        }
-    )
+    request: Final = FastAPIRequest({
+        "type": "http",
+        "scheme": "http",
+        "path": "/user/info",
+        "client": ("127.0.0.1" if trusted_peer else "192.0.2.10", 4000),
+        "headers": [
+            (b"host", b"internal.example.test"),
+            (b"x-forwarded-proto", b"https"),
+            (b"x-forwarded-host", b"proxy.example.test"),
+            (b"origin", b"https://proxy.example.test"),
+            (b"x-iap-assertion", assertion.encode()),
+        ],
+    })
     if allowed:
         _reject_disallowed_iap_origin(request, settings)
     else:

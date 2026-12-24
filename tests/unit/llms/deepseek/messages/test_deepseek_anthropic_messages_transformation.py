@@ -516,12 +516,7 @@ def _outbound_messages(
             id="only_the_loop_after_the_last_user_text_turn",
         ),
         pytest.param(
-            [
-                _QUESTION,
-                _tool_use_turn("toolu_1"),
-                _tool_result_turn("toolu_1"),
-                {"role": "assistant", "content": "It"},
-            ],
+            [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1"), {"role": "assistant", "content": "It"}],
             [
                 _QUESTION,
                 _tool_use_turn("toolu_1", _EMPTY_THINKING),
@@ -546,12 +541,7 @@ def _outbound_messages(
             id="list_prefill",
         ),
         pytest.param(
-            [
-                _QUESTION,
-                _tool_use_turn("toolu_1"),
-                _tool_result_turn("toolu_1"),
-                {"role": "assistant", "content": None},
-            ],
+            [_QUESTION, _tool_use_turn("toolu_1"), _tool_result_turn("toolu_1"), {"role": "assistant", "content": None}],
             [
                 _QUESTION,
                 _tool_use_turn("toolu_1", _EMPTY_THINKING),

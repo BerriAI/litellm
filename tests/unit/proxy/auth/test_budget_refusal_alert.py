@@ -45,34 +45,19 @@ def _logger(emailer: RecordingEmailer) -> ProxyLogging:
 store: Final = test_native_budgets.store
 CONFIG: Final = {"100": ["finance@example.test"]}
 CALLER: Final = UserAPIKeyAuth(
-    token="key",
-    user_id="user",
-    team_id="team",
-    org_id="org",
-    project_id="project",
-    user_email="owner@example.test",
-    spend=0,
-    max_budget=500,
+    token="key", user_id="user", team_id="team", org_id="org", project_id="project",
+    user_email="owner@example.test", spend=0, max_budget=500,
     metadata={"max_budget_alert_emails": CONFIG},
     team_metadata={"max_budget_alert_emails": CONFIG, "team_member_max_budget_alert_emails": CONFIG},
 )
 
 
 async def _reserve(
-    counters: tuple[BudgetCounter, ...],
-    caller: UserAPIKeyAuth,
-    emailer: RecordingEmailer,
-    *,
-    strict: bool = False,
+    counters: tuple[BudgetCounter, ...], caller: UserAPIKeyAuth, emailer: RecordingEmailer, *, strict: bool = False,
 ) -> None:
     await budget_reservation._native_budget_plan(  # pyright: ignore[reportPrivateUsage]  # drives Rust admission
-        counters=counters,
-        valid_token=caller,
-        reservation_cost=2,
-        input_token_counts={},
-        input_cost=0,
-        fail_closed_budget_enforcement=strict,
-        proxy_logging_obj=_logger(emailer),
+        counters=counters, valid_token=caller, reservation_cost=2, input_token_counts={},
+        input_cost=0, fail_closed_budget_enforcement=strict, proxy_logging_obj=_logger(emailer),
     )
 
 
@@ -95,12 +80,7 @@ async def _reserve(
     ],
 )
 async def test_refusal_uses_exact_counter_and_existing_recipient_policy(
-    store: SpendCounterStore,
-    mode: str,
-    scope: str,
-    entity_id: str,
-    identity_field: str,
-    alerts: tuple[str, ...],
+    store: SpendCounterStore, mode: str, scope: str, entity_id: str, identity_field: str, alerts: tuple[str, ...],
 ) -> None:
     cap: Final = 1e-7 if mode == "tiny" else 10.0
     spend: Final = cap - (5e-13 if mode == "tiny" else 0.5 if mode == "estimate" else 0)
@@ -112,27 +92,21 @@ async def test_refusal_uses_exact_counter_and_existing_recipient_policy(
     window: Final = replace(overall, counter_key=f"{key}:window:1d", window_duration="1d")
     store.set_local(overall.counter_key, 0 if mode == "window" else spend)
     store.set_local(window.counter_key, spend if mode == "window" else 0)
-    caller: Final = (
-        CALLER.model_copy(update={"metadata": {}, "team_metadata": {}}) if mode == "unconfigured" else CALLER
-    )
+    caller: Final = CALLER.model_copy(update={"metadata": {}, "team_metadata": {}}) if mode == "unconfigured" else CALLER
     emailer: Final = RecordingEmailer()
     with pytest.raises(litellm.BudgetExceededError) as denial:
         await _reserve((overall, window), caller, emailer, strict=mode == "estimate")
     await asyncio.gather(*_tasks())
     unconfigured: Final = {"Key": ("token_budget",), "Team": ("team_budget",), "TeamMember": ()}
     expected: Final = {
-        "window": (),
-        "estimate": (),
-        "unconfigured": unconfigured.get(scope, alerts),
-        "other_owner": unconfigured.get(scope, alerts),
+        "window": (), "estimate": (),
+        "unconfigured": unconfigured.get(scope, alerts), "other_owner": unconfigured.get(scope, alerts),
     }.get(mode, alerts)
     receipts: Final = tuple(emailer.calls.get_nowait() for _ in range(emailer.calls.qsize()))
     assert tuple(sorted(kind for kind, _ in receipts)) == expected
     for kind, info in receipts:
         assert (info.spend, info.max_budget, getattr(info, identity_field)) == (
-            cap,
-            cap,
-            "user" if scope == "TeamMember" else refused_id,
+            cap, cap, "user" if scope == "TeamMember" else refused_id,
         )
         assert info.max_budget_alert_emails == (CONFIG if kind == "max_budget_alert" else None)
         assert info.event_group is not None and info.event_group.value == (
@@ -146,20 +120,12 @@ async def test_refusal_uses_exact_counter_and_existing_recipient_policy(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "scope,key,entity",
-    [
-        ("Key", "spend:key:key", "key"),
-        ("Team", "spend:team:team", "team"),
-        ("TeamMember", "spend:team_member:user:team", "user:team"),
-    ],
-)
+@pytest.mark.parametrize("scope,key,entity", [
+    ("Key", "spend:key:key", "key"), ("Team", "spend:team:team", "team"),
+    ("TeamMember", "spend:team_member:user:team", "user:team"),
+])
 async def test_background_alert_failure_preserves_denial_and_releases_task(
-    store: SpendCounterStore,
-    caplog: pytest.LogCaptureFixture,
-    scope: str,
-    key: str,
-    entity: str,
+    store: SpendCounterStore, caplog: pytest.LogCaptureFixture, scope: str, key: str, entity: str,
 ) -> None:
     store.set_local(key, 10)
     release: Final = asyncio.Event()
@@ -182,8 +148,7 @@ async def test_refusal_does_not_guess_the_counter_or_team_member_context(refused
     budget_refusal_alert.alert_budget_refusal(
         BudgetRefusal(counter_key=refused_key, observed_spend=10, estimate_only=False),
         counters=(BudgetCounter("spend:team_member:other:team", 10, 0, "TeamMember", "other:team"),),
-        valid_token=CALLER,
-        proxy_logging_obj=_logger(emailer),
+        valid_token=CALLER, proxy_logging_obj=_logger(emailer),
     )
     await asyncio.gather(*_tasks())
     assert emailer.calls.empty()

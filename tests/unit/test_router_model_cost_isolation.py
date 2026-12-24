@@ -1427,8 +1427,7 @@ def test_a_bedrock_native_output_opt_out_leaves_its_sibling_on_native_output(opt
     bare_model: Final = "anthropic.claude-sonnet-4-5-20250929-v1:0"
     backend_model: Final = f"bedrock/{bare_model}"
     model_keys: Final = {
-        key: copy.deepcopy(litellm.model_cost.get(key))
-        for key in ("opted-out-id", "sibling-id", bare_model, backend_model)
+        key: copy.deepcopy(litellm.model_cost.get(key)) for key in ("opted-out-id", "sibling-id", bare_model, backend_model)
     }
     try:
         Router(

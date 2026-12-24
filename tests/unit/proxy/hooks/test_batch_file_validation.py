@@ -55,7 +55,11 @@ def _stand_in_limiter_answers_its_own_calls(monkeypatch: pytest.MonkeyPatch) -> 
 def _models(file_content_as_dict):
     """Distinct body.model values, mirroring how the rate limiter collects the
     models from a streamed batch file before the access check."""
-    return [entry["body"]["model"] for entry in file_content_as_dict if (entry.get("body") or {}).get("model")]
+    return [
+        entry["body"]["model"]
+        for entry in file_content_as_dict
+        if (entry.get("body") or {}).get("model")
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -82,14 +86,18 @@ def test_token_counter_counts_text_completion_prompt():
     `messages`), letting `prompt`-style batches slip past TPM limits."""
     from litellm.batches.batch_utils import count_entry_tokens
 
-    tokens = count_entry_tokens({"body": {"model": "gpt-3.5-turbo-instruct", "prompt": "hello world"}})
+    tokens = count_entry_tokens(
+        {"body": {"model": "gpt-3.5-turbo-instruct", "prompt": "hello world"}}
+    )
     assert tokens > 0
 
 
 def test_token_counter_counts_embedding_input_string():
     from litellm.batches.batch_utils import count_entry_tokens
 
-    tokens = count_entry_tokens({"body": {"model": "text-embedding-3-small", "input": "hello world"}})
+    tokens = count_entry_tokens(
+        {"body": {"model": "text-embedding-3-small", "input": "hello world"}}
+    )
     assert tokens > 0
 
 
@@ -189,7 +197,9 @@ async def test_pre_call_rejects_unauthorized_model_in_batch_file():
 
     # Simulated decoded batch file: caller is restricted to gpt-3.5
     # but the JSONL points at gpt-4o.
-    file_dict = [{"body": {"model": "gpt-4o", "messages": [{"role": "user", "content": "x"}]}}]
+    file_dict = [
+        {"body": {"model": "gpt-4o", "messages": [{"role": "user", "content": "x"}]}}
+    ]
 
     user = UserAPIKeyAuth(
         api_key="sk-restricted",
@@ -616,10 +626,7 @@ async def test_disabling_batch_input_file_reads_warns_once_that_the_pools_go_une
     ):
         for _ in range(2):
             await rate_limiter.async_pre_call_hook(
-                user_api_key_dict=user,
-                cache=MagicMock(),
-                data={"input_file_id": "file-abc123"},
-                call_type="acreate_batch",
+                user_api_key_dict=user, cache=MagicMock(), data={"input_file_id": "file-abc123"}, call_type="acreate_batch"
             )
 
     pool_warnings = [
@@ -698,7 +705,10 @@ async def test_pre_call_does_not_skip_for_spoofed_provider():
     mock_router.resolve_model_name_from_model_id.return_value = "my-openai-model"
 
     mock_content = MagicMock()
-    mock_content.content = b'{"body": {"model": "my-openai-model", "messages": [{"role": "user", "content": "hi"}]}}\n'
+    mock_content.content = (
+        b'{"body": {"model": "my-openai-model", '
+        b'"messages": [{"role": "user", "content": "hi"}]}}\n'
+    )
 
     with (
         patch(
@@ -710,7 +720,9 @@ async def test_pre_call_does_not_skip_for_spoofed_provider():
             "litellm.proxy.openai_files_endpoints.common_utils.get_credentials_for_model",
             return_value={"custom_llm_provider": "openai"},
         ),
-        patch("litellm.afile_content", new=AsyncMock(return_value=mock_content)) as mock_afile_content,
+        patch(
+            "litellm.afile_content", new=AsyncMock(return_value=mock_content)
+        ) as mock_afile_content,
     ):
         await rate_limiter.async_pre_call_hook(
             user_api_key_dict=user,
@@ -737,7 +749,11 @@ async def test_count_input_file_usage_decodes_model_embedded_file_id():
 
     original_file_id = "file-provider-xyz"
     encoded_payload = (
-        base64.urlsafe_b64encode(f"litellm:{original_file_id};model,my-vllm-batch".encode()).decode().rstrip("=")
+        base64.urlsafe_b64encode(
+            f"litellm:{original_file_id};model,my-vllm-batch".encode()
+        )
+        .decode()
+        .rstrip("=")
     )
     encoded_file_id = f"file-{encoded_payload}"
 
@@ -791,7 +807,9 @@ async def test_pre_call_allows_stripped_provider_model_when_key_has_proxy_alias(
         parallel_request_limiter=_mock_parallel_request_limiter(),
     )
     proxy_alias = "openai/openai/gpt-5.5-batch"
-    file_dict = [{"body": {"model": "gpt-5.5", "messages": [{"role": "user", "content": "x"}]}}]
+    file_dict = [
+        {"body": {"model": "gpt-5.5", "messages": [{"role": "user", "content": "x"}]}}
+    ]
     user = UserAPIKeyAuth(
         api_key="sk-ok",
         user_id="alice",
@@ -876,13 +894,17 @@ async def test_pre_call_uses_target_model_names_not_stripped_reverse_lookup(
     def _resolve(model_id):
         for deployment in mock_router.model_list:
             actual_model = deployment.get("litellm_params", {}).get("model")
-            if actual_model == model_id or (actual_model and actual_model.endswith(f"/{model_id}")):
+            if actual_model == model_id or (
+                actual_model and actual_model.endswith(f"/{model_id}")
+            ):
                 return deployment.get("model_name")
         return None
 
     mock_router.resolve_model_name_from_model_id.side_effect = _resolve
 
-    file_dict = [{"body": {"model": "gpt-5.5", "messages": [{"role": "user", "content": "x"}]}}]
+    file_dict = [
+        {"body": {"model": "gpt-5.5", "messages": [{"role": "user", "content": "x"}]}}
+    ]
     user = UserAPIKeyAuth(
         api_key="sk-ok",
         user_id="alice",
@@ -950,7 +972,9 @@ def _make_rate_limiter():
 
 def test_get_batch_routing_model_uses_request_model_for_plain_file():
     rate_limiter = _make_rate_limiter()
-    assert rate_limiter._get_batch_routing_model({"model": "gpt-4o-mini"}) == "gpt-4o-mini"
+    assert (
+        rate_limiter._get_batch_routing_model({"model": "gpt-4o-mini"}) == "gpt-4o-mini"
+    )
 
 
 def test_get_batch_routing_model_prefers_file_bound_over_request_model():
@@ -961,9 +985,15 @@ def test_get_batch_routing_model_prefers_file_bound_over_request_model():
     import base64
 
     rate_limiter = _make_rate_limiter()
-    encoded = base64.urlsafe_b64encode(b"litellm:file-xyz;model,vllm-batch").decode().rstrip("=")
+    encoded = (
+        base64.urlsafe_b64encode(b"litellm:file-xyz;model,vllm-batch")
+        .decode()
+        .rstrip("=")
+    )
     assert (
-        rate_limiter._get_batch_routing_model({"input_file_id": f"file-{encoded}", "model": "gpt-4o-mini"})
+        rate_limiter._get_batch_routing_model(
+            {"input_file_id": f"file-{encoded}", "model": "gpt-4o-mini"}
+        )
         == "vllm-batch"
     )
 
@@ -978,8 +1008,15 @@ def test_get_batch_routing_model_decodes_model_embedded_file_id():
     import base64
 
     rate_limiter = _make_rate_limiter()
-    encoded = base64.urlsafe_b64encode(b"litellm:file-xyz;model,vllm-batch").decode().rstrip("=")
-    assert rate_limiter._get_batch_routing_model({"input_file_id": f"file-{encoded}"}) == "vllm-batch"
+    encoded = (
+        base64.urlsafe_b64encode(b"litellm:file-xyz;model,vllm-batch")
+        .decode()
+        .rstrip("=")
+    )
+    assert (
+        rate_limiter._get_batch_routing_model({"input_file_id": f"file-{encoded}"})
+        == "vllm-batch"
+    )
 
 
 def test_get_batch_routing_model_uses_unified_file_id_target():
@@ -998,7 +1035,10 @@ def test_get_batch_routing_model_uses_unified_file_id_target():
             return_value=["model-a", "model-b"],
         ),
     ):
-        assert rate_limiter._get_batch_routing_model({"input_file_id": "file-managed"}) == "model-a"
+        assert (
+            rate_limiter._get_batch_routing_model({"input_file_id": "file-managed"})
+            == "model-a"
+        )
 
 
 def test_key_requires_batch_model_access_check_branches():
@@ -1007,17 +1047,36 @@ def test_key_requires_batch_model_access_check_branches():
     check = PROXY_BatchRateLimiter._key_requires_batch_model_access_check
     assert check(UserAPIKeyAuth(api_key="sk", models=["*"])) is False
     assert check(UserAPIKeyAuth(api_key="sk", models=["all-proxy-models"])) is False
-    assert check(UserAPIKeyAuth(api_key="sk", models=[], access_group_ids=["grp"])) is True
+    assert (
+        check(UserAPIKeyAuth(api_key="sk", models=[], access_group_ids=["grp"])) is True
+    )
     assert check(UserAPIKeyAuth(api_key="sk", models=[])) is False
     assert check(UserAPIKeyAuth(api_key="sk", models=["gpt-4o-mini"])) is True
     # Wildcard / all-proxy-models grant access to every model, so
     # can_key_call_model passes any model regardless of access groups (which
     # only ever widen access). Such keys must not be forced to download and
     # validate the JSONL even when access_group_ids are also present.
-    assert check(UserAPIKeyAuth(api_key="sk", models=["*"], access_group_ids=["grp"])) is False
-    assert check(UserAPIKeyAuth(api_key="sk", models=["all-proxy-models"], access_group_ids=["grp"])) is False
+    assert (
+        check(UserAPIKeyAuth(api_key="sk", models=["*"], access_group_ids=["grp"]))
+        is False
+    )
+    assert (
+        check(
+            UserAPIKeyAuth(
+                api_key="sk", models=["all-proxy-models"], access_group_ids=["grp"]
+            )
+        )
+        is False
+    )
     # A concrete model allowlist is still a subset even with access groups.
-    assert check(UserAPIKeyAuth(api_key="sk", models=["gpt-4o-mini"], access_group_ids=["grp"])) is True
+    assert (
+        check(
+            UserAPIKeyAuth(
+                api_key="sk", models=["gpt-4o-mini"], access_group_ids=["grp"]
+            )
+        )
+        is True
+    )
 
 
 def test_has_applicable_batch_rate_limits():
@@ -1053,12 +1112,14 @@ async def test_should_skip_ignores_client_supplied_metadata_flag():
     ]
     user = UserAPIKeyAuth(api_key="sk", models=["*"])
     with patch("litellm.proxy.proxy_server.general_settings", {}):
-        should_skip, descriptors = await rate_limiter._should_skip_batch_input_file_processing(
-            data={
-                "input_file_id": "file-abc",
-                "litellm_metadata": {"skip_batch_input_file_rate_limiting": True},
-            },
-            user_api_key_dict=user,
+        should_skip, descriptors = (
+            await rate_limiter._should_skip_batch_input_file_processing(
+                data={
+                    "input_file_id": "file-abc",
+                    "litellm_metadata": {"skip_batch_input_file_rate_limiting": True},
+                },
+                user_api_key_dict=user,
+            )
         )
     assert should_skip is False
 
@@ -1078,14 +1139,20 @@ async def test_should_not_skip_for_forged_model_embedded_file_id():
         {"rate_limit": {"requests_per_unit": 5}}
     ]
     user = UserAPIKeyAuth(api_key="sk", models=["*"])
-    encoded = base64.urlsafe_b64encode(b"litellm:file-xyz;model,gpt-4o-mini").decode().rstrip("=")
+    encoded = (
+        base64.urlsafe_b64encode(b"litellm:file-xyz;model,gpt-4o-mini")
+        .decode()
+        .rstrip("=")
+    )
     with patch(
         "litellm.proxy.proxy_server.general_settings",
         {"skip_batch_input_file_rate_limiting_for_models": ["gpt-4o-mini"]},
     ):
-        should_skip, descriptors = await rate_limiter._should_skip_batch_input_file_processing(
-            data={"input_file_id": f"file-{encoded}"},
-            user_api_key_dict=user,
+        should_skip, descriptors = (
+            await rate_limiter._should_skip_batch_input_file_processing(
+                data={"input_file_id": f"file-{encoded}"},
+                user_api_key_dict=user,
+            )
         )
     assert should_skip is False
     assert descriptors is not None
@@ -1106,9 +1173,11 @@ async def test_should_not_skip_for_skip_listed_top_level_model():
         "litellm.proxy.proxy_server.general_settings",
         {"skip_batch_input_file_rate_limiting_for_models": ["gpt-4o-mini"]},
     ):
-        should_skip, descriptors = await rate_limiter._should_skip_batch_input_file_processing(
-            data={"model": "gpt-4o-mini", "input_file_id": "file-abc"},
-            user_api_key_dict=user,
+        should_skip, descriptors = (
+            await rate_limiter._should_skip_batch_input_file_processing(
+                data={"model": "gpt-4o-mini", "input_file_id": "file-abc"},
+                user_api_key_dict=user,
+            )
         )
     assert should_skip is False
 
@@ -1127,7 +1196,11 @@ async def test_should_not_skip_when_file_bound_provider_is_rate_limited():
         {"rate_limit": {"requests_per_unit": 5}}
     ]
     user = UserAPIKeyAuth(api_key="sk", models=["*"])
-    encoded = base64.urlsafe_b64encode(b"litellm:file-orig;model,vllm-batch").decode().rstrip("=")
+    encoded = (
+        base64.urlsafe_b64encode(b"litellm:file-orig;model,vllm-batch")
+        .decode()
+        .rstrip("=")
+    )
 
     def _creds(model_id, **kwargs):
         provider = "hosted_vllm" if model_id == "vllm-batch" else "openai"
@@ -1144,9 +1217,11 @@ async def test_should_not_skip_when_file_bound_provider_is_rate_limited():
             side_effect=_creds,
         ),
     ):
-        should_skip, descriptors = await rate_limiter._should_skip_batch_input_file_processing(
-            data={"input_file_id": f"file-{encoded}", "model": "gpt-skip"},
-            user_api_key_dict=user,
+        should_skip, descriptors = (
+            await rate_limiter._should_skip_batch_input_file_processing(
+                data={"input_file_id": f"file-{encoded}", "model": "gpt-skip"},
+                user_api_key_dict=user,
+            )
         )
     assert should_skip is False
     assert descriptors is not None
@@ -1164,7 +1239,11 @@ async def test_should_skip_when_file_bound_provider_is_skip_listed():
         {"rate_limit": {"requests_per_unit": 5}}
     ]
     user = UserAPIKeyAuth(api_key="sk", models=["*"])
-    encoded = base64.urlsafe_b64encode(b"litellm:file-orig;model,vllm-batch").decode().rstrip("=")
+    encoded = (
+        base64.urlsafe_b64encode(b"litellm:file-orig;model,vllm-batch")
+        .decode()
+        .rstrip("=")
+    )
 
     def _creds(model_id, **kwargs):
         provider = "hosted_vllm" if model_id == "vllm-batch" else "openai"
@@ -1181,9 +1260,11 @@ async def test_should_skip_when_file_bound_provider_is_skip_listed():
             side_effect=_creds,
         ),
     ):
-        should_skip, descriptors = await rate_limiter._should_skip_batch_input_file_processing(
-            data={"input_file_id": f"file-{encoded}", "model": "gpt-skip"},
-            user_api_key_dict=user,
+        should_skip, descriptors = (
+            await rate_limiter._should_skip_batch_input_file_processing(
+                data={"input_file_id": f"file-{encoded}", "model": "gpt-skip"},
+                user_api_key_dict=user,
+            )
         )
     assert should_skip is True
 
@@ -1202,7 +1283,9 @@ async def test_warns_once_for_unsupported_model_skip_setting():
             "litellm.proxy.proxy_server.general_settings",
             {"skip_batch_input_file_rate_limiting_for_models": ["gpt-4o-mini"]},
         ),
-        patch("litellm.proxy.hooks.batch_rate_limiter.verbose_proxy_logger") as mock_logger,
+        patch(
+            "litellm.proxy.hooks.batch_rate_limiter.verbose_proxy_logger"
+        ) as mock_logger,
     ):
         for _ in range(3):
             await rate_limiter._should_skip_batch_input_file_processing(
@@ -1210,7 +1293,10 @@ async def test_warns_once_for_unsupported_model_skip_setting():
                 user_api_key_dict=user,
             )
     assert mock_logger.warning.call_count == 1
-    assert "skip_batch_input_file_rate_limiting_for_models" in mock_logger.warning.call_args[0][0]
+    assert (
+        "skip_batch_input_file_rate_limiting_for_models"
+        in mock_logger.warning.call_args[0][0]
+    )
 
 
 @pytest.mark.asyncio
@@ -1225,7 +1311,9 @@ async def test_no_warning_when_model_skip_setting_absent():
             "litellm.proxy.proxy_server.general_settings",
             {"skip_batch_input_file_rate_limiting_for_providers": ["openai"]},
         ),
-        patch("litellm.proxy.hooks.batch_rate_limiter.verbose_proxy_logger") as mock_logger,
+        patch(
+            "litellm.proxy.hooks.batch_rate_limiter.verbose_proxy_logger"
+        ) as mock_logger,
     ):
         await rate_limiter._should_skip_batch_input_file_processing(
             data={"model": "gpt-4o-mini", "input_file_id": "file-abc"},
@@ -1237,12 +1325,16 @@ async def test_no_warning_when_model_skip_setting_absent():
 @pytest.mark.asyncio
 async def test_should_skip_when_no_rate_limits_configured():
     rate_limiter = _make_rate_limiter()
-    rate_limiter.parallel_request_limiter.batch_rate_limit_descriptors.return_value = [{"rate_limit": {}}]
+    rate_limiter.parallel_request_limiter.batch_rate_limit_descriptors.return_value = [
+        {"rate_limit": {}}
+    ]
     user = UserAPIKeyAuth(api_key="sk", models=["*"])
     with patch("litellm.proxy.proxy_server.general_settings", {}):
-        should_skip, descriptors = await rate_limiter._should_skip_batch_input_file_processing(
-            data={"model": "gpt-4o-mini", "input_file_id": "file-abc"},
-            user_api_key_dict=user,
+        should_skip, descriptors = (
+            await rate_limiter._should_skip_batch_input_file_processing(
+                data={"model": "gpt-4o-mini", "input_file_id": "file-abc"},
+                user_api_key_dict=user,
+            )
         )
     assert should_skip is True
     assert descriptors is None
@@ -1252,7 +1344,9 @@ async def test_should_skip_when_no_rate_limits_configured():
 async def test_should_not_skip_and_reuses_descriptors_when_limits_present():
     rate_limiter = _make_rate_limiter()
     descriptors = [{"rate_limit": {"tokens_per_unit": 100}}]
-    rate_limiter.parallel_request_limiter.batch_rate_limit_descriptors.return_value = descriptors
+    rate_limiter.parallel_request_limiter.batch_rate_limit_descriptors.return_value = (
+        descriptors
+    )
     user = UserAPIKeyAuth(api_key="sk", models=["*"])
     with patch("litellm.proxy.proxy_server.general_settings", {}):
         should_skip, returned = await rate_limiter._should_skip_batch_input_file_processing(
@@ -1277,10 +1371,12 @@ async def test_resolve_fetch_params_uses_request_model_credentials():
             },
         ),
     ):
-        provider_file_id, fetch_kwargs = await rate_limiter._resolve_batch_input_file_fetch_params(
-            file_id="file-plain-openai",
-            custom_llm_provider="openai",
-            data={"model": "my-vllm-batch"},
+        provider_file_id, fetch_kwargs = (
+            await rate_limiter._resolve_batch_input_file_fetch_params(
+                file_id="file-plain-openai",
+                custom_llm_provider="openai",
+                data={"model": "my-vllm-batch"},
+            )
         )
     assert provider_file_id == "file-plain-openai"
     assert fetch_kwargs["model"] == "my-vllm-batch"
@@ -1298,10 +1394,12 @@ async def test_resolve_fetch_params_fails_open_on_credential_lookup_error():
             side_effect=HTTPException(status_code=404, detail="no creds"),
         ),
     ):
-        provider_file_id, fetch_kwargs = await rate_limiter._resolve_batch_input_file_fetch_params(
-            file_id="file-plain-openai",
-            custom_llm_provider="openai",
-            data={"model": "my-vllm-batch"},
+        provider_file_id, fetch_kwargs = (
+            await rate_limiter._resolve_batch_input_file_fetch_params(
+                file_id="file-plain-openai",
+                custom_llm_provider="openai",
+                data={"model": "my-vllm-batch"},
+            )
         )
     assert provider_file_id == "file-plain-openai"
     assert fetch_kwargs == {"custom_llm_provider": "openai"}
@@ -1312,10 +1410,16 @@ async def test_resolve_fetch_params_model_embedded_fails_open_on_credential_erro
     import base64
 
     rate_limiter = _make_rate_limiter()
-    encoded = base64.urlsafe_b64encode(b"litellm:file-orig;model,vllm-batch").decode().rstrip("=")
+    encoded = (
+        base64.urlsafe_b64encode(b"litellm:file-orig;model,vllm-batch")
+        .decode()
+        .rstrip("=")
+    )
     encoded_file_id = f"file-{encoded}"
 
-    get_credentials = MagicMock(side_effect=HTTPException(status_code=404, detail="no creds"))
+    get_credentials = MagicMock(
+        side_effect=HTTPException(status_code=404, detail="no creds")
+    )
     with (
         patch("litellm.proxy.proxy_server.llm_router", MagicMock()),
         patch(
@@ -1323,14 +1427,17 @@ async def test_resolve_fetch_params_model_embedded_fails_open_on_credential_erro
             get_credentials,
         ),
     ):
-        provider_file_id, fetch_kwargs = await rate_limiter._resolve_batch_input_file_fetch_params(
-            file_id=encoded_file_id,
-            custom_llm_provider="openai",
-            data={},
+        provider_file_id, fetch_kwargs = (
+            await rate_limiter._resolve_batch_input_file_fetch_params(
+                file_id=encoded_file_id,
+                custom_llm_provider="openai",
+                data={},
+            )
         )
     get_credentials.assert_called_once()
     assert provider_file_id == "file-orig"
     assert fetch_kwargs == {"custom_llm_provider": "openai"}
+
 
 
 def _a_team_wildcard_caller(team_models: list[str]) -> UserAPIKeyAuth:
@@ -1339,11 +1446,15 @@ def _a_team_wildcard_caller(team_models: list[str]) -> UserAPIKeyAuth:
     family: Final = min(
         model for model in litellm.open_ai_chat_completion_models if "-" in model and "/" not in model
     ).partition("-")[0]
-    return UserAPIKeyAuth(api_key="sk", user_id="u", team_id="team-a", team_models=team_models, models=[f"{family}-*"])
+    return UserAPIKeyAuth(
+        api_key="sk", user_id="u", team_id="team-a", team_models=team_models, models=[f"{family}-*"]
+    )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("team_models, reads_with_the_team_key", [(["openai/*"], True), (["claude-opus-4-6"], False)])
+@pytest.mark.parametrize(
+    "team_models, reads_with_the_team_key", [(["openai/*"], True), (["claude-opus-4-6"], False)]
+)
 async def test_the_input_file_is_read_with_the_provider_key_its_upload_used(
     team_models: list[str], reads_with_the_team_key: bool
 ):
@@ -1373,7 +1484,6 @@ async def test_the_input_file_is_read_with_the_provider_key_its_upload_used(
     assert fetch_kwargs.get("api_key") == upload.get("api_key")
     assert (upload.get("api_key") == "team-openai-key") is reads_with_the_team_key
 
-
 @pytest.mark.asyncio
 async def test_check_and_increment_computes_descriptors_when_not_passed():
     from litellm.proxy.hooks.batch_rate_limiter import (
@@ -1382,7 +1492,9 @@ async def test_check_and_increment_computes_descriptors_when_not_passed():
     )
 
     parallel_request_limiter = _mock_parallel_request_limiter()
-    parallel_request_limiter.batch_rate_limit_descriptors.return_value = [{"rate_limit": {"tokens_per_unit": 100}}]
+    parallel_request_limiter.batch_rate_limit_descriptors.return_value = [
+        {"rate_limit": {"tokens_per_unit": 100}}
+    ]
     parallel_request_limiter.atomic_check_and_increment_by_n = AsyncMock(
         return_value={"overall_code": "OK", "statuses": []}
     )
@@ -1672,7 +1784,9 @@ async def test_should_not_skip_when_project_has_io_limit_for_non_routing_model()
     rate_limiter = _make_rate_limiter()
     # No key/team/model-level limits at all -- only a project OTPM limit for a
     # model unrelated to the routing model below.
-    rate_limiter.parallel_request_limiter.batch_rate_limit_descriptors.return_value = [{"rate_limit": {}}]
+    rate_limiter.parallel_request_limiter.batch_rate_limit_descriptors.return_value = [
+        {"rate_limit": {}}
+    ]
     user = UserAPIKeyAuth(
         api_key="sk",
         models=["*"],
@@ -1694,7 +1808,9 @@ async def test_should_skip_when_project_has_no_io_limits_and_no_other_limits():
     with no ITPM/OTPM configuration anywhere must still get the fast-path
     skip when no other rate limits apply, exactly as before this fix."""
     rate_limiter = _make_rate_limiter()
-    rate_limiter.parallel_request_limiter.batch_rate_limit_descriptors.return_value = [{"rate_limit": {}}]
+    rate_limiter.parallel_request_limiter.batch_rate_limit_descriptors.return_value = [
+        {"rate_limit": {}}
+    ]
     user = UserAPIKeyAuth(
         api_key="sk",
         models=["*"],
@@ -1831,7 +1947,9 @@ async def test_count_input_file_usage_streams_without_building_list():
 
     with (
         patch("litellm.afile_content", new=AsyncMock(return_value=fake_content)),
-        patch("litellm.batches.batch_utils.get_file_content_as_dictionary") as mock_dict_list,
+        patch(
+            "litellm.batches.batch_utils.get_file_content_as_dictionary"
+        ) as mock_dict_list,
     ):
         usage = await rate_limiter.count_input_file_usage(
             file_id="file-not-managed",
@@ -1966,7 +2084,9 @@ async def test_count_input_file_usage_collects_models_after_malformed_line():
     )
     fake_content = MagicMock()
     fake_content.content = (
-        _one_row_batch_bytes("only-allowed") + b"{ this is not valid json\n" + _one_row_batch_bytes("restricted-model")
+        _one_row_batch_bytes("only-allowed")
+        + b"{ this is not valid json\n"
+        + _one_row_batch_bytes("restricted-model")
     )
     user = UserAPIKeyAuth(
         api_key="sk-x",
@@ -2098,7 +2218,9 @@ def test_estimate_entry_output_tokens_prefers_max_tokens_over_max_output_tokens(
         ({"n": 3}, 2997),
     ],
 )
-def test_estimate_entry_output_tokens_multiplies_candidate_count(body_extra, expected, monkeypatch: pytest.MonkeyPatch):
+def test_estimate_entry_output_tokens_multiplies_candidate_count(
+    body_extra, expected, monkeypatch: pytest.MonkeyPatch
+):
     """A row generating n / best_of candidates consumes that many completions'
     worth of output tokens, so the OTPM reservation must scale with the
     effective candidate count. Pre-fix a `max_tokens: 40, n: 10` row consumed

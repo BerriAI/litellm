@@ -193,7 +193,9 @@ async def test_generate_content_stream_returns_text_and_usage(
     assert frames == (
         {
             "responseId": "scripted-stream",
-            "candidates": [{"content": {"role": "model", "parts": [{"text": "Scientists trust "}]}}],
+            "candidates": [
+                {"content": {"role": "model", "parts": [{"text": "Scientists trust "}]}}
+            ],
         },
         {
             "responseId": "scripted-stream",
@@ -280,7 +282,9 @@ def test_normalize_response_schema_sends_integer_enums_to_gemini_3(
 
 
 @pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
-@pytest.mark.parametrize(("takes_json_schema", "sent_key"), [(True, "responseJsonSchema"), (False, "responseSchema")])
+@pytest.mark.parametrize(
+    ("takes_json_schema", "sent_key"), [(True, "responseJsonSchema"), (False, "responseSchema")]
+)
 def test_native_generate_content_sends_the_schema_field_the_called_provider_row_declares(
     monkeypatch: pytest.MonkeyPatch, route: str, takes_json_schema: bool, sent_key: str
 ) -> None:
@@ -303,9 +307,9 @@ def test_native_generate_content_sends_the_schema_field_the_called_provider_row_
         generate_content_config_dict={"responseSchema": {"type": "object", "properties": {"a": {"type": "string"}}}},
     )
 
-    assert {"responseJsonSchema", "responseSchema"} & set(
-        _JSON_OBJECT.validate_python(request)["generationConfig"]
-    ) == {sent_key}
+    assert {"responseJsonSchema", "responseSchema"} & set(_JSON_OBJECT.validate_python(request)["generationConfig"]) == {
+        sent_key
+    }
 
 
 @pytest.mark.parametrize(
@@ -323,5 +327,7 @@ def test_normalize_response_schema_drops_integer_enums_past_the_enum_budget(
     GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-flash-latest")
 
     assert config_dict["responseSchema"]["properties"]["level"] == (
-        {"type": "integer", "enum": [str(value) for value in values]} if integer_enum_sent else {"type": "integer"}
+        {"type": "integer", "enum": [str(value) for value in values]}
+        if integer_enum_sent
+        else {"type": "integer"}
     )

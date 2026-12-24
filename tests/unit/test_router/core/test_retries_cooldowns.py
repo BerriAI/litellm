@@ -521,12 +521,7 @@ async def test_a_streaming_attempt_under_a_header_total_timeout_runs_unbounded(
         ({"total_timeout": None}, 4),
         ({"total_timeout": 5, "stream": True}, 4),
     ],
-    ids=[
-        "first_backoff_outlasts_the_budget",
-        "every_backoff_fits_the_budget",
-        "none_is_unbounded",
-        "a_stream_is_unbounded",
-    ],
+    ids=["first_backoff_outlasts_the_budget", "every_backoff_fits_the_budget", "none_is_unbounded", "a_stream_is_unbounded"],
 )
 def test_a_sync_retry_runs_only_while_its_backoff_fits_the_total_timeout_keyword_which_is_never_sent(
     make_core: MakeCore, host: ScriptedHost, request_fields: Mapping[str, object], expected_calls: int
@@ -614,9 +609,7 @@ class _SlowPick(CustomRoutingStrategyBase):
         self._host: Final = host
         self._picked: Final = picked
 
-    async def async_get_available_deployment(
-        self, *args: object, **kwargs: object
-    ) -> Mapping[str, object]:  # kwargs-ok: any pick
+    async def async_get_available_deployment(self, *args: object, **kwargs: object) -> Mapping[str, object]:  # kwargs-ok: any pick
         return self._picked
 
     def get_available_deployment(self, *args: object, **kwargs: object) -> Mapping[str, object]:  # kwargs-ok: any pick

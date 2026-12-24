@@ -111,28 +111,19 @@ def _host(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "cached,spent,inference,threshold,soft,owners",
-    [
-        (0, 100, True, "100", None, 1),
-        (0, 100, True, "50", None, 2),
-        (0, 85, True, None, None, 1),
-        (0, 79, True, None, None, 0),
-        (85, 100, False, None, None, 1),
-        (0, 100, True, None, None, 1),
-        (60, 60, True, None, 50, 1),
-        (85, 85, True, None, 50, 2),
-    ],
-)
+@pytest.mark.parametrize("cached,spent,inference,threshold,soft,owners", [
+    (0, 100, True, "100", None, 1),
+    (0, 100, True, "50", None, 2),
+    (0, 85, True, None, None, 1),
+    (0, 79, True, None, None, 0),
+    (85, 100, False, None, None, 1),
+    (0, 100, True, None, None, 1),
+    (60, 60, True, None, 50, 1),
+    (85, 85, True, None, 50, 2),
+])
 async def test_key_budget_dispatch_preserves_spend_and_one_sender_per_email_event(
-    store: SpendCounterStore,
-    monkeypatch: pytest.MonkeyPatch,
-    cached: float,
-    spent: float,
-    inference: bool,
-    threshold: str | None,
-    soft: float | None,
-    owners: int,
+    store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, cached: float, spent: float,
+    inference: bool, threshold: str | None, soft: float | None, owners: int,
 ) -> None:
     smtp: Final = MagicMock()
     send_message: Final = smtp.return_value.__enter__.return_value.send_message
@@ -149,10 +140,7 @@ async def test_key_budget_dispatch_preserves_spend_and_one_sender_per_email_even
     host.proxy_logging_obj.slack_alerting_instance = sender
     host.proxy_logging_obj.email_logging_instance = SMTPEmailLogger()
     key: Final = UserAPIKeyAuth(
-        token="budget-key",
-        spend=cached,
-        max_budget=100,
-        soft_budget=soft,
+        token="budget-key", spend=cached, max_budget=100, soft_budget=soft,
         metadata={"max_budget_alert_emails": {threshold: ["configured@example.test"]}} if threshold else {},
     )
     refused: Final = inference and spent >= 100
@@ -894,7 +882,9 @@ async def test_jwt_core_outcome_checks_dispatched_url_model_against_allowed_mode
     settings: Final = RustAuthSettings(
         {"enable_jwt_auth": True}, jwt_auth, core.HostFacts(master_key=None, premium=True, has_db=True)
     )
-    auth_req: Final = core.request(token, f"/openai/deployments/{url_model}/chat/completions", "POST", model=body_model)
+    auth_req: Final = core.request(
+        token, f"/openai/deployments/{url_model}/chat/completions", "POST", model=body_model
+    )
     outcome: Final = await _core_outcome(
         RustPlan.Jwt,
         auth_req,
@@ -961,7 +951,6 @@ async def test_jwt_core_outcome_checks_unrewritten_url_group_not_shared_latest_t
         model_type=LiteLLM_UserTable,
     )
     token: Final = _token({"sub": "u-jwt-latest", "scope": "read"})
-
     async def _json_body_receive() -> dict[str, object]:
         return {"type": "http.request", "body": b'{"model":"opus-latest"}', "more_body": False}
 
@@ -1049,7 +1038,6 @@ async def test_jwt_core_outcome_keeps_rewritten_google_native_latest_alias(
         model_type=LiteLLM_UserTable,
     )
     token: Final = _token({"sub": "u-jwt-google", "scope": "read"})
-
     async def _empty_json_receive() -> dict[str, object]:
         return {"type": "http.request", "body": b"{}", "more_body": False}
 
@@ -1081,7 +1069,9 @@ async def test_jwt_core_outcome_keeps_rewritten_google_native_latest_alias(
     settings: Final = RustAuthSettings(
         {"enable_jwt_auth": True}, jwt_auth, core.HostFacts(master_key=None, premium=True, has_db=True)
     )
-    auth_req: Final = core.request(token, "/models/gemini-latest:generateContent", "POST", model="gemini-latest")
+    auth_req: Final = core.request(
+        token, "/models/gemini-latest:generateContent", "POST", model="gemini-latest"
+    )
     outcome: Final = await _core_outcome(
         RustPlan.Jwt,
         auth_req,

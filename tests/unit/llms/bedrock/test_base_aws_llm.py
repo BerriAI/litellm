@@ -298,11 +298,7 @@ DEPLOYMENT_KEY_PAIR: Final = MappingProxyType(
             id="long-term-deployment-key-pair-beside-an-env-token-alone",
         ),
         pytest.param(
-            {
-                "AWS_ACCESS_KEY_ID": "AKIAENVIDENTITY",
-                "AWS_SECRET_ACCESS_KEY": ENV_SECRET_KEY,
-                "AWS_SESSION_TOKEN": "stray",
-            },
+            {"AWS_ACCESS_KEY_ID": "AKIAENVIDENTITY", "AWS_SECRET_ACCESS_KEY": ENV_SECRET_KEY, "AWS_SESSION_TOKEN": "stray"},
             {},
             "AKIAENVIDENTITY",
             None,
@@ -4479,10 +4475,7 @@ def test_sign_request_signs_for_the_aws_host_region_over_the_model_path_region(
     headers, _ = base_aws_llm._sign_request(
         service_name="bedrock",
         headers={},
-        optional_params={
-            "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
-            "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
-        },
+        optional_params={"aws_access_key_id": "<AWS_ACCESS_KEY_ID>", "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>"},
         request_data={"messages": []},
         api_base=api_base,
         model="us-west-2/us.anthropic.claude-sonnet-5-5",

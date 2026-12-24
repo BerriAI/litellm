@@ -1533,11 +1533,7 @@ CLIENT_WEB_SEARCH_FUNCTION: Final = {
 def _search_sse_body() -> bytes:
     events: Final = (
         {"type": "response.created", "response": {**SEARCH_RESPONSE, "status": "in_progress", "output": []}},
-        {
-            "type": "response.output_item.added",
-            "output_index": 0,
-            "item": {**SEARCH_CALL_ITEM, "status": "in_progress"},
-        },
+        {"type": "response.output_item.added", "output_index": 0, "item": {**SEARCH_CALL_ITEM, "status": "in_progress"}},
         {"type": "response.output_item.done", "output_index": 0, "item": SEARCH_CALL_ITEM},
         {
             "type": "response.output_item.added",
@@ -3368,9 +3364,8 @@ def test_messages_leaves_the_timing_items_out_when_the_next_turn_is_not_persiste
     assert {"type": "clock"} not in request_body.get("tools", [])
 
 
-@pytest.mark.parametrize(
-    "deployment_effort", [{}, {"reasoning_effort": PERSISTENT_REASONING}], ids=["plain", "persistent"]
-)
+
+@pytest.mark.parametrize("deployment_effort", [{}, {"reasoning_effort": PERSISTENT_REASONING}], ids=["plain", "persistent"])
 def test_messages_leaves_openai_timing_items_out_of_a_backend_that_ignores_persistence(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, deployment_effort: dict[str, object]
 ) -> None:

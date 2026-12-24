@@ -265,7 +265,9 @@ async def _background_work_done() -> None:
     assert not pending, "the sideband kept rejoining the call"
 
 
-_STOPPED_REJOINING: Final = "The proxy's sideband stopped rejoining rtc_abc123 on /v1/realtime, so the call is not metered if it is still running: "
+_STOPPED_REJOINING: Final = (
+    "The proxy's sideband stopped rejoining rtc_abc123 on /v1/realtime, so the call is not metered if it is still running: "
+)
 
 
 def _sideband_logs(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:

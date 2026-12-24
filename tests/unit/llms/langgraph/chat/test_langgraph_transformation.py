@@ -305,10 +305,7 @@ _SPOKEN_QUESTION: Final = [
             {"type": "text", "text": "What does the audio say?"},
             {
                 "type": "input_audio",
-                "input_audio": {
-                    "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=",
-                    "format": "wav",
-                },
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
             },
         ],
     }

@@ -198,11 +198,7 @@ _QUESTION: Final = {"type": "text", "text": "What is in this file?"}
                 _QUESTION,
             ],
             [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": "tool_1",
-                    "content": [{"type": "text", "text": "Notes", **_CACHED}],
-                },
+                {"type": "tool_result", "tool_use_id": "tool_1", "content": [{"type": "text", "text": "Notes", **_CACHED}]},
                 _QUESTION,
             ],
         ),

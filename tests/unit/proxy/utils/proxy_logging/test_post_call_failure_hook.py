@@ -290,9 +290,7 @@ async def test_post_call_failure_hook_attributes_no_deployment_to_a_model_name_h
     monkeypatch.setattr(
         proxy_server,
         "llm_router",
-        litellm.Router(
-            model_list=[{"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]
-        ),
+        litellm.Router(model_list=[{"model_name": "openai/*", "litellm_params": {"model": "openai/*", "api_key": "k"}}]),
     )
     monkeypatch.setattr(litellm, "callbacks", [_RecordingLogger()])
     proxy_logging.alert_types = []

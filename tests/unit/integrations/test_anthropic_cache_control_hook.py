@@ -2496,9 +2496,7 @@ class TestEnableAnthropicPromptCaching:
         assert [point["index"] for point in points] == expected_indexes, points
 
     @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai", "azure_ai"])
-    def test_base_model_does_not_turn_on_auto_caching_outside_bedrock(
-        self, monkeypatch, local_model_cost_map, provider
-    ):
+    def test_base_model_does_not_turn_on_auto_caching_outside_bedrock(self, monkeypatch, local_model_cost_map, provider):
         monkeypatch.setitem(
             litellm.model_cost,
             "claude-qa-cached",

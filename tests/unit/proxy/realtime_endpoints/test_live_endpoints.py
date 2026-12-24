@@ -291,9 +291,7 @@ def test_create_refuses_a_session_the_proxy_could_not_join_to_meter(
         )
     )
 
-    async def _provider_refuses_the_sideband(
-        client: SidebandClientWebSocket, *_args: object, **_kwargs: object
-    ) -> None:
+    async def _provider_refuses_the_sideband(client: SidebandClientWebSocket, *_args: object, **_kwargs: object) -> None:
         await close_after_upstream_handshake_refusal(client, 404)
 
     monkeypatch.setattr(proxy_server, "_route_realtime_websocket_session", _provider_refuses_the_sideband)

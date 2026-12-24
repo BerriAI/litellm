@@ -193,11 +193,12 @@ FAKE_VECTORS: dict[str, Vector] = {
 }
 
 
+
+
 def _paged_params():
     from mcp.types import PaginatedRequestParams
 
     return PaginatedRequestParams()
-
 
 class RecordingEmbedder:
     def __init__(self) -> None:
@@ -1483,8 +1484,7 @@ class TestDispatchVirtualMcpTool:
         sentinel_logging_obj = object()
         with (
             patch.object(
-                mcp_operations,
-                "_build_virtual_call_logging_obj",
+                mcp_operations, "_build_virtual_call_logging_obj",
                 new_callable=AsyncMock,
                 return_value=sentinel_logging_obj,
             ) as mock_build,
@@ -1617,9 +1617,7 @@ class TestCaptureHostProgressCallback:
     @pytest.mark.parametrize("token", ["tok12345", 12345, 0])
     @pytest.mark.parametrize("message", [None, "halfway"])
     @pytest.mark.parametrize("delivery_error", [None, RuntimeError("request stream closed")])
-    async def test_forwards_progress_on_originating_request(
-        self, _mcp_request_ctx, token, message, delivery_error
-    ) -> None:
+    async def test_forwards_progress_on_originating_request(self, _mcp_request_ctx, token, message, delivery_error) -> None:
         from mcp.server.connection import Connection
         from mcp.server.session import ServerSession
         from mcp.shared.dispatcher import DispatchContext
@@ -1832,9 +1830,7 @@ def _caller(
             _PROXY_KEYWORD, _ranking("keyword"), _ranking("embedding", "team-emb"), None, id="key_keyword_beats_team"
         ),
         pytest.param(_PROXY_KEYWORD, _ranking(model="key-emb"), None, None, id="model_alone_keeps_keyword"),
-        pytest.param(
-            _PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"
-        ),
+        pytest.param(_PROXY_EMBEDDING, _ranking(model="key-emb"), None, "key-emb", id="key_model_under_proxy_embedding"),
         pytest.param(
             _PROXY_KEYWORD,
             _ranking(model="key-emb"),
@@ -1890,9 +1886,7 @@ async def _proxy_search(caller: UserAPIKeyAuth, query: str) -> CallToolResult:
     )
 
 
-def _catalog_for(
-    **kwargs: object,
-) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
+def _catalog_for(**kwargs: object) -> AggregateToolListing:  # kwargs-ok: stands in for _list_mcp_tools, which both routes call with many keywords
     tools: Final = (
         [with_mcp_proxy_identity(tool, "treasury") for tool in CATALOG] if kwargs.get("mcp_proxy_mode") else CATALOG
     )
@@ -1981,7 +1975,6 @@ async def test_a_key_embedding_model_the_router_refuses_is_a_tool_error_on_eithe
     search: Callable[[UserAPIKeyAuth, str], Awaitable[CallToolResult]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "mcp_tool_search", {})
-
     async def refuse(model: str, input: Sequence[str], metadata: Mapping[str, object]) -> None:
         raise litellm.BadRequestError(message=f"no healthy deployments for {model}", model=model, llm_provider="openai")
 
@@ -2203,15 +2196,10 @@ async def test_only_a_key_or_team_embedding_model_is_checked_against_the_key_mod
         None
         if agent_models is None
         else AgentResponse(
-            agent_id="agent-1",
-            agent_name="agent",
-            agent_card_params={},
-            object_permission={"models": list(agent_models)},
+            agent_id="agent-1", agent_name="agent", agent_card_params={}, object_permission={"models": list(agent_models)}
         )
     )
-    caller: Final = (
-        key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
-    )
+    caller: Final = key if agent is None else key.model_copy(update={"agent_id": "agent-1", "managed_agent_policy": agent})
     with (
         patch(  # test-quality-ok: the proxy's router is a module global; the handler reaches it the way production does
             "litellm.proxy.proxy_server.llm_router", router

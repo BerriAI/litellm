@@ -42,9 +42,7 @@ def _make_guardrail(name="g", should_run=True, override=None):
 
 
 @pytest.mark.asyncio
-async def test_post_call_success_hook_returns_response_when_no_callbacks(
-    proxy_logging, make_user_api_key_auth, mock_callbacks_disabled
-):
+async def test_post_call_success_hook_returns_response_when_no_callbacks(proxy_logging, make_user_api_key_auth, mock_callbacks_disabled):
     response = {"original": True, "model": "m", "choices": []}
     out = await proxy_logging.post_call_success_hook(
         data={}, response=response, user_api_key_dict=make_user_api_key_auth()
@@ -84,7 +82,9 @@ async def test_post_call_success_hook_guardrail_should_not_run_skipped(
 
 
 @pytest.mark.asyncio
-async def test_post_call_success_hook_guardrail_error_raises(proxy_logging, make_user_api_key_auth, monkeypatch):
+async def test_post_call_success_hook_guardrail_error_raises(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
     g = _make_guardrail()
     g.async_post_call_success_hook = AsyncMock(side_effect=RuntimeError("blocked"))
     monkeypatch.setattr(litellm, "callbacks", [g])
@@ -244,6 +244,7 @@ async def test_post_call_success_hook_drops_token_data_only_from_choices_a_guard
     assert served is response
     assert token_ids_of(served) == kept
     assert (getattr(served.choices[0], "logprobs", None) is None) is (kept is None)
+
 
 
 _LOOKUP_TOOL_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
@@ -509,9 +510,7 @@ async def test_post_call_success_hook_keeps_token_data_only_when_a_callback_appe
 
     choice = served["choices"][0]
     assert choice["message"]["content"] == edit(content)
-    assert (
-        choice["provider_specific_fields"]["token_ids"] == [785, 6722, 315, 9625, 374, 12095, 13]
-    ) is keeps_token_data
+    assert (choice["provider_specific_fields"]["token_ids"] == [785, 6722, 315, 9625, 374, 12095, 13]) is keeps_token_data
     assert (choice["logprobs"] is not None) is keeps_token_data
 
 
@@ -844,9 +843,7 @@ async def test_post_call_success_hook_checks_token_data_of_a_new_answer_after_ea
 
     served = await proxy_logging.post_call_success_hook(
         data={"model": "m", "messages": [{"role": "user", "content": "capital of Italy?"}]},
-        response=_vllm_chat_response(
-            "The capital of Italy is Rome.", token_ids=_ROME_TOKEN_IDS, logprob=-0.3
-        ).model_dump(),
+        response=_vllm_chat_response("The capital of Italy is Rome.", token_ids=_ROME_TOKEN_IDS, logprob=-0.3).model_dump(),
         user_api_key_dict=make_user_api_key_auth(),
     )
 
@@ -861,9 +858,7 @@ def _responses_output_text(text: str, logprobs_requested: bool) -> ResponseOutpu
         type="output_text",
         text=text,
         annotations=[],
-        logprobs=[Logprob(token=text, logprob=-len(text) / 100, bytes=[], top_logprobs=[])]
-        if logprobs_requested
-        else [],
+        logprobs=[Logprob(token=text, logprob=-len(text) / 100, bytes=[], top_logprobs=[])] if logprobs_requested else [],
     )
 
 
@@ -931,9 +926,7 @@ async def test_post_call_success_hook_drops_logprobs_only_from_responses_output_
     )
 
     served = await proxy_logging.post_call_success_hook(
-        data={"model": "m", "input": "capital of France?"},
-        response=response,
-        user_api_key_dict=make_user_api_key_auth(),
+        data={"model": "m", "input": "capital of France?"}, response=response, user_api_key_dict=make_user_api_key_auth()
     )
 
     (message,) = (item for item in served.output if item.id == "msg_1")

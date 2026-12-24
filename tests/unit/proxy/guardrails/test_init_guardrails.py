@@ -650,9 +650,7 @@ def test_init_guardrails_v2_joins_failures_whose_errors_end_with_a_period_into_r
         init_guardrails_v2(all_guardrails=guardrails, fail_on_invalid_guardrail=True)
 
     message: Final = str(refused.value)
-    assert str(refused.value.__cause__).endswith("."), (
-        f"the first error must end with a period: {refused.value.__cause__}"
-    )
+    assert str(refused.value.__cause__).endswith("."), f"the first error must end with a period: {refused.value.__cause__}"
     assert ".." not in message, message
     assert ". Guardrail 'unknown-kind' also failed to initialize: " in message, message
 

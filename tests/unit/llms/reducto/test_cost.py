@@ -9,9 +9,7 @@ from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUs
 
 def _ocr_cost(provider: str, prices: dict[str, float], usage: OCRUsageInfo) -> float:
     model: Final = f"{provider}/ocr-cost-test-model"
-    litellm.register_model(
-        {model: {"litellm_provider": provider, "mode": "ocr", **prices}}, persist_across_reloads=False
-    )
+    litellm.register_model({model: {"litellm_provider": provider, "mode": "ocr", **prices}}, persist_across_reloads=False)
     return completion_cost(
         completion_response=OCRResponse(
             pages=[OCRPage(index=0, markdown="page")], model="ocr-cost-test-model", usage_info=usage
@@ -23,13 +21,17 @@ def _ocr_cost(provider: str, prices: dict[str, float], usage: OCRUsageInfo) -> f
 
 
 def test_ocr_cost_prefers_credit_pricing_when_pages_processed_is_none():
-    cost: Final = _ocr_cost("reducto", {"ocr_cost_per_credit": 0.003}, OCRUsageInfo(pages_processed=None, credits=10))
+    cost: Final = _ocr_cost(
+        "reducto", {"ocr_cost_per_credit": 0.003}, OCRUsageInfo(pages_processed=None, credits=10)
+    )
 
     assert cost == 0.03
 
 
 def test_ocr_cost_bills_a_fraction_of_a_credit():
-    cost: Final = _ocr_cost("reducto", {"ocr_cost_per_credit": 0.004}, OCRUsageInfo(pages_processed=1, credits=0.5))
+    cost: Final = _ocr_cost(
+        "reducto", {"ocr_cost_per_credit": 0.004}, OCRUsageInfo(pages_processed=1, credits=0.5)
+    )
 
     assert cost == 0.002
 

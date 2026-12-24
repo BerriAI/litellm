@@ -92,9 +92,7 @@ def test_error_mentions_both_credential_types_when_nothing_is_configured():
     assert "client_secret" in message
 
 
-def test_embedding_falls_back_to_entra_token_instead_of_openai_key(
-    monkeypatch,
-):  # test-quality-ok: asserts the embedding handler is authed with the Entra token, not the OpenAI key fallback; live path proven by the PR's Azure Foundry e2e QA
+def test_embedding_falls_back_to_entra_token_instead_of_openai_key(monkeypatch):  # test-quality-ok: asserts the embedding handler is authed with the Entra token, not the OpenAI key fallback; live path proven by the PR's Azure Foundry e2e QA
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-key")
 
     with (

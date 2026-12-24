@@ -161,9 +161,9 @@ def test_appgw_pattern_captures_no_backend_prefix_the_gateway_dropped(pattern: s
         overlap: Final = _string_prefix_overlap(pattern, backend_prefix)
         if overlap is None:
             continue
-        assert any(overlap.startswith(gateway_prefix) for gateway_prefix in GATEWAY_PATH_PREFIXES), (
-            f"{pattern}* would send backend traffic under {overlap} to the gateway, which drops it"
-        )
+        assert any(
+            overlap.startswith(gateway_prefix) for gateway_prefix in GATEWAY_PATH_PREFIXES
+        ), f"{pattern}* would send backend traffic under {overlap} to the gateway, which drops it"
 
 
 @pytest.mark.parametrize("pattern", sorted(_APPGW_PATTERNS))

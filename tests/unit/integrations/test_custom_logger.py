@@ -234,9 +234,9 @@ class TestStandardLoggingPayloadExcludedFields:
         payload["call_type"] = "arerank"
         payload["model_parameters"] = {"texts": ["private document"], "top_n": 1}
 
-        result = CustomLogger(turn_off_message_logging=True).redact_standard_logging_payload_from_model_call_details(
-            create_model_call_details(payload)
-        )
+        result = CustomLogger(
+            turn_off_message_logging=True
+        ).redact_standard_logging_payload_from_model_call_details(create_model_call_details(payload))
 
         assert "call_type" not in result["standard_logging_object"]
         assert result["standard_logging_object"]["model_parameters"] == {"texts": "redacted-by-litellm", "top_n": 1}

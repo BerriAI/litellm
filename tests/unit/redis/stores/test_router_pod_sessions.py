@@ -16,13 +16,7 @@ class _Clock:
 
 
 def _reserve(
-    store: RouterPodSessionStore,
-    session: str | None,
-    pods: tuple[str, ...],
-    retry: int,
-    attempt: str,
-    *,
-    pool: str = "pool",
+    store: RouterPodSessionStore, session: str | None, pods: tuple[str, ...], retry: int, attempt: str, *, pool: str = "pool"
 ) -> PodReservation:
     result: Final = store.reserve(pool, session, pods, retry, attempt)
     assert isinstance(result, PodReservation), result

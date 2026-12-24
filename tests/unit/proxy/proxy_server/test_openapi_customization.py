@@ -74,7 +74,9 @@ def test_generate_stable_operation_id_multi_method_no_suffix():
     observed = {
         "operation_id": _generate_stable_operation_id(route),
         "method_count": len(route.methods),
-        "has_method_suffix": _generate_stable_operation_id(route).endswith(("_get", "_post")),
+        "has_method_suffix": _generate_stable_operation_id(route).endswith(
+            ("_get", "_post")
+        ),
     }
     assert normalize(observed) == {
         "operation_id": "multi_op_v1_things__id_",
@@ -165,7 +167,9 @@ def test_ensure_unique_openapi_operation_ids_respects_reserved():
         }
     }
     reserved = {"reserved_get"}
-    result = ensure_unique_openapi_operation_ids(schema, reserved_operation_ids=reserved)
+    result = ensure_unique_openapi_operation_ids(
+        schema, reserved_operation_ids=reserved
+    )
     observed = {
         "rewritten": result["paths"]["/a"]["get"]["operationId"],
         "still_includes_original": "reserved_get" in reserved,
@@ -208,9 +212,7 @@ def test_inject_websocket_stubs_into_openapi_schema_adds_stub():
 
 def test_inject_websocket_stubs_into_openapi_schema_documents_query_params_that_forward_their_fields():
     query_param: Final = AttributeForwarder(SimpleNamespace(name="session_id", required=True))
-    route: Final = SimpleNamespace(
-        path="/ws/chat", name="ws_chat", dependant=SimpleNamespace(query_params=[query_param])
-    )
+    route: Final = SimpleNamespace(path="/ws/chat", name="ws_chat", dependant=SimpleNamespace(query_params=[query_param]))
 
     result: Final = _inject_websocket_stubs_into_openapi_schema({"paths": {}}, [route])
 

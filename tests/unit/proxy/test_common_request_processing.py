@@ -12,17 +12,7 @@ import time
 import traceback
 import weakref
 from base64 import urlsafe_b64encode
-from collections.abc import (
-    AsyncGenerator,
-    AsyncIterable,
-    AsyncIterator,
-    Awaitable,
-    Callable,
-    Coroutine,
-    Iterator,
-    Mapping,
-    Sequence,
-)
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from functools import partial
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
@@ -6443,9 +6433,7 @@ class TestHandleLLMApiExceptionCreateMayExist:
             data: dict[str, object],
             call_type: str,
         ) -> None:
-            raise httpx.ReadTimeout(
-                "guardrail timed out", request=httpx.Request("POST", "https://guardrail.invalid/check")
-            )
+            raise httpx.ReadTimeout("guardrail timed out", request=httpx.Request("POST", "https://guardrail.invalid/check"))
 
     async def _invoke(
         self,
@@ -6760,7 +6748,9 @@ class TestHandleLLMApiExceptionFramingHeaders:
 
         proxy_exc: Final = await self._invoke(raised, callback_headers={"x-request-id": "set-by-hook"})
 
-        assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == ["set-by-hook"]
+        assert [value for name, value in proxy_exc.headers.items() if name.lower() == "x-request-id"] == [
+            "set-by-hook"
+        ]
 
     async def test_a_raised_proxy_error_keeps_its_differently_cased_call_id_beside_the_logged_one(self) -> None:
         from litellm.proxy._types import ProxyException
@@ -7370,7 +7360,6 @@ class TestDisconnectGatherCleanup:
         monkeypatch.setattr(
             litellm.proxy.common_request_processing, "route_request", AsyncMock(return_value=provider())
         )
-
         async def connected_receive() -> dict[str, object]:
             await asyncio.Event().wait()
             return {"type": "http.disconnect"}
@@ -8056,9 +8045,7 @@ async def test_raw_model_name_strips_the_provider_prefix_on_a_response_cache_hit
     upstream_params: Final = {"api_base": "https://upstream.example/v1", "api_key": "<API_KEY>"}
     router: Final = (
         Router(
-            model_list=[
-                {"model_name": "public-alias", "litellm_params": {"model": deployment_model, **upstream_params}}
-            ],
+            model_list=[{"model_name": "public-alias", "litellm_params": {"model": deployment_model, **upstream_params}}],
             cache_responses=True,
         )
         if routed
@@ -12937,9 +12924,7 @@ class TestStreamingClientDisconnectBilling:
         builder_threads: Final = queue.SimpleQueue[int]()
         build_chunks: Final = litellm.stream_chunk_builder
 
-        def threaded_builder(
-            *args: object, **kwargs: object
-        ) -> object:  # kwargs-ok: spies on untyped builder signature
+        def threaded_builder(*args: object, **kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
             builder_threads.put(threading.get_ident())
             return build_chunks(*args, **kwargs)
 
@@ -12977,9 +12962,7 @@ class TestStreamingClientDisconnectBilling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("disable_counting", (False, True))
-    async def test_disconnect_bills_partial_streamed_spend(
-        self, monkeypatch: pytest.MonkeyPatch, disable_counting: bool
-    ):
+    async def test_disconnect_bills_partial_streamed_spend(self, monkeypatch: pytest.MonkeyPatch, disable_counting: bool):
         monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
         recorder = _RecordingSuccessLogger()
         original_callbacks = litellm.callbacks
@@ -16889,13 +16872,7 @@ class TestResolveLitellmCallId:
         assert uuid.UUID(resolved).version == 4
 
 
-_EMPTY_OUTPUT_MESSAGE: Final = {
-    "id": "msg_1",
-    "type": "message",
-    "role": "assistant",
-    "status": "in_progress",
-    "content": [],
-}
+_EMPTY_OUTPUT_MESSAGE: Final = {"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}
 
 
 class _ProviderStreamStillOpen(httpx.AsyncByteStream):
@@ -17319,7 +17296,9 @@ class TestDetachedStreamFailureHook:
 
             return iterator_hook
 
-        _, stream = self._armed_stream(recorder, iterator_hook_for, self_billing_provider_stream(), call_type=call_type)
+        _, stream = self._armed_stream(
+            recorder, iterator_hook_for, self_billing_provider_stream(), call_type=call_type
+        )
 
         first_chunk: Final = asyncio.create_task(stream.__anext__())
         await asyncio.wait_for(guardrail_holds_provider_output.wait(), timeout=5)
@@ -18677,7 +18656,9 @@ class TestAnthropicMessagesStreamErrorFrame:
 
     async def test_a_refusal_raised_before_anything_is_sent_answers_with_its_status(self) -> None:
         refusal: Final = HTTPException(status_code=400, detail={"error": self._POLICY_REFUSAL})
-        response: Final = await create_response(self._sse_generator_cut_after((), refusal), "text/event-stream", {})
+        response: Final = await create_response(
+            self._sse_generator_cut_after((), refusal), "text/event-stream", {}
+        )
 
         error: Final = await self._anthropic_sdk_error_for(response)
 

@@ -30,11 +30,7 @@ def test_volcengine_embedding_request_and_response(monkeypatch: pytest.MonkeyPat
     )
 
     response: Final = litellm.embedding(
-        model="volcengine/doubao-embedding-text-240715",
-        input=["first", "second"],
-        api_key="test-key",
-        encoding_format="float",
-        user="user-1",
+        model="volcengine/doubao-embedding-text-240715", input=["first", "second"], api_key="test-key", encoding_format="float", user="user-1"
     )
 
     assert json.loads(route.calls.last.request.content) == {

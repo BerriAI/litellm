@@ -507,17 +507,11 @@ def test_cost_map_guard_loads_the_cost_map_the_merge_would_ship(tmp_path: Path) 
     _git(repo, "config", "user.email", "t@t")
     _git(repo, "config", "user.name", "t")
     base_rows: Final = MappingProxyType(
-        {
-            "row-main-drops": {"mode": "evaluation"},
-            "row-nobody-edits": {"mode": "chat"},
-            "row-pr-edits": {"mode": "chat"},
-        }
+        {"row-main-drops": {"mode": "evaluation"}, "row-nobody-edits": {"mode": "chat"}, "row-pr-edits": {"mode": "chat"}}
     )
     merge_base: Final = _commit_cost_map(repo, base_rows, "cost map when the pull request branched")
     _git(repo, "checkout", "-q", "-b", "feature")
-    head: Final = _commit_cost_map(
-        repo, {**base_rows, "row-pr-edits": {"mode": "embedding"}}, "pull request edits a row"
-    )
+    head: Final = _commit_cost_map(repo, {**base_rows, "row-pr-edits": {"mode": "embedding"}}, "pull request edits a row")
     _git(repo, "checkout", "-q", "main")
     tip: Final = _commit_cost_map(
         repo, {key: row for key, row in base_rows.items() if key != "row-main-drops"}, "main drops a mode"

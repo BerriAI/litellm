@@ -1593,7 +1593,9 @@ def test_bridged_chat_stream_carries_the_annotations_the_non_stream_reply_has(
         chunks: Final = list(litellm.completion(**request, stream=True))
 
     deltas: Final = [choice.delta for choice in itertools.chain.from_iterable(chunk.choices for chunk in chunks)]
-    streamed: Final = list(itertools.chain.from_iterable(getattr(delta, "annotations", None) or () for delta in deltas))
+    streamed: Final = list(
+        itertools.chain.from_iterable(getattr(delta, "annotations", None) or () for delta in deltas)
+    )
     streamed_text: Final = "".join(delta.content or "" for delta in deltas)
     rebuilt: Final = litellm.stream_chunk_builder(chunks=chunks).choices[0].message
 
@@ -3041,7 +3043,9 @@ class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.SyncByteStream, httpx.A
             }
             for sequence_number in range(1, 50)
         )
-        return tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (created, *deltas))
+        return tuple(
+            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (created, *deltas)
+        )
 
     def __iter__(self) -> Iterator[bytes]:
         yield from self._frames()
@@ -3057,9 +3061,7 @@ class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.SyncByteStream, httpx.A
         self.closed = True
 
 
-def _bridged_chat_stream(
-    provider_stream: _ProviderStreamThatSendsItsWholeAnswerAtOnce, sync: bool
-) -> CustomStreamWrapper:
+def _bridged_chat_stream(provider_stream: _ProviderStreamThatSendsItsWholeAnswerAtOnce, sync: bool) -> CustomStreamWrapper:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
     )

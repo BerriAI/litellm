@@ -9399,11 +9399,7 @@ def _cut_tool_call_completion_tokens(respx_mock: respx.MockRouter, credentials: 
                             "role": "model",
                             "parts": [
                                 {
-                                    "functionCall": {
-                                        "id": "call_weather",
-                                        "name": "get_weather",
-                                        "args": {"city": "Paris"},
-                                    },
+                                    "functionCall": {"id": "call_weather", "name": "get_weather", "args": {"city": "Paris"}},
                                     "thoughtSignature": thought_signature,
                                 }
                             ],

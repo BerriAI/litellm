@@ -609,11 +609,7 @@ async def test_the_baseline_follows_a_repointed_capable_alias(monkeypatch: pytes
 async def test_the_baseline_follows_a_cost_map_price_change(monkeypatch: pytest.MonkeyPatch) -> None:
     def priced(first: float, second: float) -> Mapping[str, Mapping[str, object]]:
         return {
-            f"openai/{name}": {
-                "litellm_provider": "openai",
-                "input_cost_per_token": price,
-                "output_cost_per_token": price,
-            }
+            f"openai/{name}": {"litellm_provider": "openai", "input_cost_per_token": price, "output_cost_per_token": price}
             for name, price in (("capable-first", first), ("capable-second", second))
         }
 

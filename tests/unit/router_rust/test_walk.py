@@ -63,9 +63,7 @@ def _stream_envelope(original: Exception | None) -> MidStreamFallbackError:
         (RateLimitError("rate limited", "anthropic", "primary"), "RateLimitError"),
     ],
 )
-def test_previous_models_names_the_provider_error_behind_a_stream_fallback(
-    error: Exception, expected_type: str
-) -> None:
+def test_previous_models_names_the_provider_error_behind_a_stream_fallback(error: Exception, expected_type: str) -> None:
     walk = WalkMetadata({"model": "primary"}, "litellm_metadata", _no_base_model)
     walk.log_retry({"scope": 0, "model": "primary"}, error)
     walk.hop({"parent": 0, "scope": 1, "from": "primary", "to": "backup", "depth": 1})

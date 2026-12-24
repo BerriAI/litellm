@@ -33,7 +33,9 @@ class TestOVHCloudConfig:
         )
 
         assert transformed_request["model"] == model
-        assert transformed_request["messages"] == [{"role": "user", "content": "Hello, world!"}]
+        assert transformed_request["messages"] == [
+            {"role": "user", "content": "Hello, world!"}
+        ]
 
     def test_transform_request_with_extra_body(self):
         """Test request transformation with extra_body parameters"""
@@ -46,7 +48,9 @@ class TestOVHCloudConfig:
         )
 
         assert transformed_request["custom_param"] == "custom_value"
-        assert transformed_request["messages"] == [{"role": "user", "content": "Hello, world!"}]
+        assert transformed_request["messages"] == [
+            {"role": "user", "content": "Hello, world!"}
+        ]
 
     def test_map_openai_params(self):
         """Test OpenAI parameter mapping"""
