@@ -295,6 +295,41 @@ async def test_concurrent_session_repin_claims_keep_the_shared_winner_after_reco
 
 
 @pytest.mark.asyncio
+async def test_workers_racing_past_a_deleted_deployments_caller_pin_agree_on_one_replacement(
+    redis: RedisCache, session_id: str
+) -> None:
+    async def serve(worker: RouterSessionPinStore, deployment: str) -> None:
+        await DeploymentAffinityCheck(
+            pins=worker,
+            ttl_seconds=60,
+            enable_user_key_affinity=True,
+            enable_responses_api_affinity=False,
+            registered_deployment_ids=lambda model_group: ("replacement", "other"),
+        ).async_pre_call_deployment_hook(
+            kwargs={
+                "metadata": {"user_api_key_hash": "caller", "deployment_model_name": session_id},
+                "model_info": {"id": deployment},
+            },
+            call_type=None,
+        )
+
+    workers: Final = (_pins(redis), _pins(redis))
+    key: Final = DeploymentAffinityCheck.get_affinity_cache_key(model_group=session_id, user_key="caller")
+    try:
+        await workers[0].set(key, {"model_id": "original"}, 60)
+        assert await workers[1].get(key) == {"model_id": "original"}
+
+        await asyncio.gather(serve(workers[0], "replacement"), serve(workers[1], "other"))
+
+        shared: Final = await workers[0].get_shared(key)
+        assert shared in ({"model_id": "replacement"}, {"model_id": "other"})
+        assert [worker.get_local(key) for worker in workers] == [shared, shared]
+    finally:
+        for spelled in redis.redis_client.scan_iter(f"*{session_id}*"):
+            redis.redis_client.delete(spelled)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stored", ["original", '"original"', '{"model_id":"original"}'])
 async def test_session_repin_lua_preserves_healthy_legacy_pins_and_replaces_unavailable_ones(
     redis: RedisCache, session_id: str, stored: str
