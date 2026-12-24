@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, Final, Protocol, TypedDict
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypedDict
 
 from pydantic import TypeAdapter
 
@@ -394,29 +394,16 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
             verbose_logger.exception("Error creating vector index: %s", e)
             raise
 
+    async def vector_request(
+        self, operation: Literal["PutVectors", "QueryVectors", "DeleteVectors"], payload: Mapping[str, object]
+    ) -> httpx.Response:
+        body: Final = {"vectorBucketName": self.vector_bucket_name, "indexName": self.index_name, **payload}
+        url: Final = f"https://s3vectors.{self.aws_region_name}.api.aws/{operation}"
+        return await self._sign_and_execute_request("POST", url, data=safe_dumps(body))
+
     async def _put_vectors(self, vectors: Sequence[S3VectorEntry]):
-        """
-        Call PutVectors API to store vectors in S3 Vectors.
-
-        Args:
-            vectors: List of vector objects with keys: "key", "data", "metadata"
-        """
-        verbose_logger.debug("Storing %s vectors in %s/%s", len(vectors), self.vector_bucket_name, self.index_name)
-
-        url: Final = f"https://s3vectors.{self.aws_region_name}.api.aws/PutVectors"
-
-        # Prepare request body per AWS API docs
-        request_body: Final = {
-            "vectorBucketName": self.vector_bucket_name,
-            "indexName": self.index_name,
-            "vectors": vectors,
-        }
-
         try:
-            response: Final[httpx.Response] = await self._sign_and_execute_request(
-                "POST", url, data=safe_dumps(request_body)
-            )
-
+            response: Final = await self.vector_request("PutVectors", {"vectors": vectors})
             if response.status_code in (200, 201):
                 verbose_logger.info("Successfully stored %s vectors in index %s", len(vectors), self.index_name)
             else:
@@ -547,11 +534,7 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
         response = await litellm.aembedding(model=embedding_model, input=[query])
         query_embedding: Final[Sequence[float]] = response.data[0]["embedding"]
 
-        # Call QueryVectors API
-        url: Final = f"https://s3vectors.{self.aws_region_name}.api.aws/QueryVectors"
-
         request_body: Final = {
-            "vectorBucketName": self.vector_bucket_name,
             "indexName": vector_store_id,
             "queryVector": {"float32": query_embedding},
             "topK": top_k,
@@ -560,10 +543,7 @@ class S3VectorsRAGIngestion(BaseRAGIngestion, BaseAWSLLM):
         }
 
         try:
-            query_response: Final[httpx.Response] = await self._sign_and_execute_request(
-                "POST", url, data=safe_dumps(request_body)
-            )
-
+            query_response: Final = await self.vector_request("QueryVectors", request_body)
             if query_response.status_code == 200:
                 results: Final = require_attributes(
                     _DECODED_JSON.validate_python(query_response.json()), S3VectorsQueryResponse, "get"

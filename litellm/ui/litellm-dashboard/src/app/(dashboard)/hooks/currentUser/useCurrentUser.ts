@@ -1,7 +1,8 @@
-import { skipToken, useQuery, type UseQueryOptions } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient, type UseQueryOptions } from "@tanstack/react-query";
 import { fetchClient } from "@/lib/http/api";
 import { getAuthHeaderName } from "@/lib/http/runtime";
 import type { components } from "@/lib/http/schema";
+import { useCallback } from "react";
 import { createQueryKeys } from "../common/queryKeysFactory";
 
 export type CurrentUser = components["schemas"]["CurrentUserResponse"];
@@ -25,4 +26,9 @@ export const useCurrentUser = (accessToken: string | null, authHeaderName?: stri
     retry: 1,
   };
   return useQuery(options);
+};
+
+export const useRefreshCurrentUser = () => {
+  const queryClient = useQueryClient();
+  return useCallback(() => queryClient.invalidateQueries({ queryKey: currentUserKeys.all }), [queryClient]);
 };

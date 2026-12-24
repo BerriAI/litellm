@@ -831,6 +831,33 @@ def plan_for(endpoint: str) -> Plan:
     return plan
 
 
+_RESPONSE_LOOKUP_ENDPOINTS: Final = frozenset(
+    {"aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"}
+)
+
+
+def response_not_found(plan: Plan, request: Mapping[str, object], refusal: BaseException) -> BaseException:
+    """``refusal``, or the 404 a response id that names no deployment gets when the router refused ``model=None``."""
+    from litellm.exceptions import BadRequestError, NotFoundError
+    from litellm.types.router import RouterErrors
+
+    response_id: Final = request.get("response_id")
+    if plan.endpoint not in _RESPONSE_LOOKUP_ENDPOINTS or response_id is None or request.get("model") is not None:
+        return refusal
+    if not isinstance(refusal, BadRequestError) or refusal.llm_provider:
+        return refusal
+    if not refusal.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}"):
+        return refusal
+    return NotFoundError(
+        message=(
+            f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
+            "so it was not sent to a provider"
+        ),
+        model=None,
+        llm_provider="",
+    )
+
+
 def generic_plan(endpoint: str) -> Plan | None:
     if endpoint in PLANS:
         return PLANS[endpoint]
@@ -1802,9 +1829,10 @@ def _silent_kwargs(kwargs: Mapping[str, object]) -> dict[str, object]:  # mutabl
     """`_get_silent_experiment_kwargs`."""
     from litellm.litellm_core_utils.core_helpers import (
         safe_deep_copy,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+        with_parent_otel_span_hidden,
     )
 
-    silent: Final = safe_deep_copy(dict(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
+    silent: Final = safe_deep_copy(with_parent_otel_span_hidden(kwargs))  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     original_metadata: Final = kwargs.get("metadata")
     if original_metadata is not None and silent.get("metadata") is original_metadata:  # pyright: ignore[reportUnknownMemberType]  # litellm's untyped helpers and request values
         silent["metadata"] = dict(original_metadata)  # pyright: ignore[reportArgumentType, reportCallIssue]  # the request's metadata dict
@@ -2179,7 +2207,7 @@ class RustEndpoints:
                 kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
                     "client"
                 ] = client
-            return await self._ageneric(plan, kwargs, passthrough=True)
+            return await self._ageneric(plan, kwargs, passthrough=True, keep_filter_refusal=True)
         return await self._ageneric(plan, kwargs)
 
     async def generic(self, plan: Plan, request: Mapping[str, object]) -> object:
@@ -2194,6 +2222,7 @@ class RustEndpoints:
         kwargs: Mapping[str, object],
         *,
         passthrough: bool = False,
+        keep_filter_refusal: bool = False,
     ) -> object:
         """`_ageneric_api_call_with_fallbacks`."""
         if "model" not in kwargs:
@@ -2203,7 +2232,12 @@ class RustEndpoints:
             sent: Final = without(prepared, *ROUTING_KEYS)
             return await self._direct(plan.host_op, {"model": name, **sent})
 
-        return await self._core.drive(plan, kwargs, passthrough=passthrough_call if passthrough else None)
+        return await self._core.drive(
+            plan,
+            kwargs,
+            {"keep_callback_filter_refusal": True} if keep_filter_refusal else None,
+            passthrough=passthrough_call if passthrough else None,
+        )
 
     def _sync_factory(self, name: str, plan: Plan) -> Callable[..., object]:
         is_vector_store: Final = name.startswith("vector_store_")

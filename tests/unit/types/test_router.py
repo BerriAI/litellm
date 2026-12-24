@@ -123,6 +123,53 @@ def test_invalid_pricing_is_rejected():
 
 
 @pytest.mark.parametrize(
+    ("priority", "expected"),
+    [
+        (-1, -1),
+        ("0", 0),
+        (" -3 ", -3),
+        (1.0, 1),
+        (2**63 - 1, 2**63 - 1),
+        ("high", None),
+        ("18446744073709551616", None),
+        ("1" * 5000, None),
+        (1e20, None),
+        (2**63, None),
+        (2.5, None),
+        (True, None),
+        (False, None),
+        ([1], None),
+    ],
+    ids=[
+        "integer",
+        "quoted_integer",
+        "padded_quoted_integer",
+        "whole_float",
+        "largest_router_int",
+        "word",
+        "quoted_past_64_bits",
+        "quoted_past_python_digit_limit",
+        "huge_float",
+        "int_past_64_bits",
+        "fraction",
+        "true",
+        "false",
+        "list",
+    ],
+)
+def test_a_deployment_keeps_any_codex_priority_and_reads_only_a_whole_number(
+    priority: object, expected: int | None
+) -> None:
+    deployment: Final = Deployment(
+        model_name="in-house-coder",
+        litellm_params=LiteLLM_Params(model="openai/gpt-5.4-mini"),
+        model_info={"codex_priority": priority},
+    )
+
+    assert deployment.model_info.codex_priority == expected
+
+
+@pytest.mark.parametrize(
     "value, expected",
     [
         (True, True),
@@ -262,6 +309,14 @@ def test_model_info_rejects_offset_aware_access_window_times():
         )
 
 
+@pytest.mark.parametrize("params_class", [GenericLiteLLMParams, LiteLLM_Params])
+def test_a_numeric_workspace_id_is_kept_as_a_string(params_class: type[GenericLiteLLMParams]):
+    params: Final = params_class(model="bedrock/claude_platform/claude-sonnet-4-5", workspace_id=123)
+
+    assert params.workspace_id == "123"
+    assert params.model_dump(exclude_none=True)["workspace_id"] == "123"
+
+
 def test_credential_litellm_params_declares_every_anthropic_wif_field():
     """Without these, get_deployment_credentials_with_provider round-trips litellm_params
     through a strict Pydantic dump and silently drops every WIF field before files/batches/
@@ -378,7 +433,7 @@ def test_server_owned_registry_includes_anthropic_openai_and_oauth_token_exchang
         + oauth_token_exchange_litellm_params
         + github_copilot_oauth_litellm_params
         + provider_oauth_litellm_params
-        + ("chatgpt_auth_file",)
+        + ("anthropic_auth_type", "chatgpt_auth_file")
     )
     assert set(openai_wif_litellm_params) == {
         "openai_identity_provider_id",

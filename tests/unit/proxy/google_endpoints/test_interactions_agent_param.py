@@ -18,29 +18,6 @@ import respx
 from fastapi.testclient import TestClient
 
 
-class TestInteractionsAgentParameter:
-    """Proxy endpoint must keep agent and model separate."""
-
-    def test_create_interaction_uses_model_only_from_body(self):
-        """POST /v1beta/interactions: model kwarg is only the request's model field."""
-        data = {
-            "agent": "mqy-custom-slides-agent",
-            "input": "hello",
-        }
-        # Fixed behavior: do NOT fall back agent → model
-        model_for_routing = data.get("model")
-        assert model_for_routing is None
-        assert data.get("agent") == "mqy-custom-slides-agent"
-
-    def test_model_field_still_used_when_present(self):
-        data = {
-            "model": "gemini-2.5-flash",
-            "input": "hello",
-        }
-        model_for_routing = data.get("model")
-        assert model_for_routing == "gemini-2.5-flash"
-
-
 class TestInteractionsAgentOnlyProviderRouting:
     """SDK: agent-only create must not call get_llm_provider on the agent name."""
 

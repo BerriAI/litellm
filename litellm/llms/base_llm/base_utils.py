@@ -112,6 +112,9 @@ class BaseLLMModelInfo(ABC):
         """
         return None
 
+    def lists_served_model_ids(self) -> bool:
+        return False
+
     @abstractmethod
     def get_models(self, api_key: str | None = None, api_base: str | None = None) -> list[str]:
         """

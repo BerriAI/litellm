@@ -462,3 +462,46 @@ def test_update_messages_xlitellm_decode_does_not_override_mapping():
     updated = update_messages_with_model_file_ids(messages, "model-A", mapping)
 
     assert updated[0]["content"][0]["file"]["file_id"] == "provider-explicit-id"
+
+
+def _managed_vector_store_id(provider_vector_store_id: str) -> str:
+    import base64
+
+    from litellm.llms.base_llm.managed_resources.utils import generate_unified_id_string
+
+    unified_id: Final = generate_unified_id_string(
+        resource_type="vector_store",
+        unified_uuid="553d57b2-89b6-4286-a340-3b0c198f179e",
+        target_model_names=["gpt-6.3-astra"],
+        provider_resource_id=provider_vector_store_id,
+        model_id="model-A",
+    )
+    return base64.urlsafe_b64encode(unified_id.encode()).decode().rstrip("=")
+
+
+@pytest.mark.parametrize("update_kind", ["add", "replace"])
+def test_update_responses_input_decodes_managed_vector_store_ids_in_configuration_update_tools(
+    update_kind: str,
+) -> None:
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+        update_responses_input_with_model_file_ids,
+    )
+
+    user_turn: Final = {"role": "user", "content": "Search the handbook."}
+    function_entry: Final = {"definition": {"type": "function", "name": "lookup", "parameters": {}}}
+    reference_entry: Final = {"reference": {"type": "file_search"}}
+
+    def configuration_update(vector_store_ids: list[str]) -> dict[str, object]:
+        file_search_entry: Final = {
+            "definition": {"type": "file_search", "vector_store_ids": vector_store_ids, "max_num_results": 3}
+        }
+        return {
+            "type": "configuration_update",
+            "tools": {update_kind: [file_search_entry, function_entry, reference_entry]},
+        }
+
+    updated: Final = update_responses_input_with_model_file_ids(
+        [user_turn, configuration_update([_managed_vector_store_id("vs_provider_native"), "vs_already_native"])]
+    )
+
+    assert updated == [user_turn, configuration_update(["vs_provider_native", "vs_already_native"])]

@@ -167,5 +167,5 @@ async def test_voight_anthropic_messages_request_is_bridged_to_chat_completions(
 def test_voight_wildcard_lists_every_voight_row():
     from litellm.proxy.auth.model_checks import get_known_models_from_wildcard
 
-    assert len(_VOIGHT_ROWS) == 18
+    assert len(_VOIGHT_ROWS) == 20
     assert set(get_known_models_from_wildcard("voight/*")) == _VOIGHT_ROWS

@@ -11,15 +11,6 @@ class AnthropicChatModelCostMapConfig(ChatModelCostMapConfig):
     the row wrote, so a row that writes `null` stays unset and a reader can prefer the row's flat value.
     """
 
-    supports_function_calling: StrictBool | None = True
-    supports_parallel_function_calling: StrictBool | None = True
-    supports_pdf_input: StrictBool | None = True
-    supports_reasoning: StrictBool | None = True
-    supports_system_messages: StrictBool | None = True
-    supports_vision: StrictBool | None = True
-    supports_xhigh_reasoning_effort: StrictBool | None = True
-    supports_none_reasoning_effort: StrictBool | None = False
-
     supports_adaptive_thinking: StrictBool | None = True
     supports_between_tools_thinking: StrictBool | None = None
     supports_forced_tool_use: StrictBool | None = None

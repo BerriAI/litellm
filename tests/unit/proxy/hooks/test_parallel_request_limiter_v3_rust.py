@@ -57,6 +57,7 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     _merge_ratelimit_statuses_into_additional_headers,  # pyright: ignore[reportPrivateUsage]  # the header merge has no public entry point
     _request_stash,
     atomic_check_and_increment_by_n,
+    borrowing_request_slot,
     current_time,
     enforce_mcp_server_rate_limits,
     estimate_input_and_output_tokens,
@@ -2196,7 +2197,7 @@ async def test_refunding_a_frame_charge_returns_exactly_that_charge(limit: str) 
 
     refund: Final = await charge()
     assert refund is not None
-    await refund()
+    await refund(0, 0)
 
     await charge()
     with pytest.raises(HTTPException) as over_limit:
@@ -2220,8 +2221,8 @@ async def test_refunding_more_than_was_counted_leaves_no_credit_against_the_limi
 
     refund: Final = await charge()
     assert refund is not None
-    await refund()
-    await refund()
+    await refund(0, 0)
+    await refund(0, 0)
 
     await charge()
     with pytest.raises(HTTPException) as over_limit:
@@ -4404,6 +4405,135 @@ async def test_mcp_tool_call_inside_admitted_request_reuses_its_parallel_slot() 
         CallTypes.aresponses.value,
     )
     assert await in_flight() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sampling_succeeds", "tokens_added"), [(True, 15), (False, 0)], ids=["succeeds", "fails"])
+async def test_sampling_inside_a_tool_call_runs_on_the_tool_calls_slot_and_settles_its_own_tokens(
+    sampling_succeeds: bool, tokens_added: int
+) -> None:
+    api_key: Final = hash_token("mcp-sampling-key")
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1, tpm_limit=10**6)
+    parallel_key: Final = RateLimitScope("api_key", api_key).gauge
+    tool_request_state: Final = handler.native_logger.request_state()
+
+    def in_flight() -> int:
+        return _gauge_in_flight(handler, _local(handler, parallel_key))
+
+    async def pre_call(data: dict[str, object], call_type: str, request_state: object = tool_request_state) -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=local_cache,
+            data=data,
+            call_type=call_type,
+            request_state=request_state,
+        )
+
+    await pre_call(
+        {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "Tool: sample"}]},
+        CallTypes.call_mcp_tool.value,
+    )
+    tokens_before_sampling: Final = _tokens_counted(handler, "api_key", api_key)
+    sampling_kwargs: Final = {
+        "litellm_call_id": "sampling",
+        "call_type": CallTypes.acompletion.value,
+        "standard_logging_object": {"metadata": {"user_api_key_hash": api_key}},
+    }
+    async with borrowing_request_slot(get_request_stash()):
+        await pre_call(
+            {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "summarize"}],
+                "litellm_call_id": "sampling",
+            },
+            CallTypes.acompletion.value,
+        )
+        assert in_flight() == 1
+        assert _rate_limits_checked(), "sampling on a borrowed slot must keep its own rate-limit snapshot"
+        if sampling_succeeds:
+            await handler.async_log_success_event(
+                kwargs=sampling_kwargs,
+                response_obj=ModelResponse(usage=Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)),
+                start_time=None,
+                end_time=None,
+            )
+        else:
+            await handler.async_log_failure_event(
+                kwargs=sampling_kwargs, response_obj=None, start_time=None, end_time=None
+            )
+    assert _tokens_counted(handler, "api_key", api_key) == tokens_before_sampling + tokens_added
+    assert in_flight() == 1
+    with pytest.raises(HTTPException):
+        await contextvars.Context().run(
+            asyncio.create_task,
+            pre_call(
+                {"model": "gpt-4o-mini", "input": "other"},
+                CallTypes.aresponses.value,
+                handler.native_logger.request_state(),
+            ),
+        )
+
+    await handler.async_log_success_event(
+        kwargs={"litellm_call_id": "tool"}, response_obj=None, start_time=None, end_time=None
+    )
+    assert in_flight() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sampling_succeeds", [True, False], ids=["succeeds", "fails"])
+async def test_sampling_outside_a_tool_call_takes_and_gives_back_a_slot_of_its_own(sampling_succeeds: bool) -> None:
+    api_key: Final = hash_token("mcp-listing-sampling-key")
+    local_cache: Final = DualCache()
+    handler: Final = _PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(local_cache))
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=2)
+    parallel_key: Final = RateLimitScope("api_key", api_key).gauge
+    outer_request_state: Final = handler.native_logger.request_state()
+
+    def in_flight() -> int:
+        return _gauge_in_flight(handler, _local(handler, parallel_key))
+
+    async def pre_call(data: dict[str, object]) -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict,
+            cache=local_cache,
+            data=data,
+            call_type=CallTypes.acompletion.value,
+            request_state=outer_request_state,
+        )
+
+    await pre_call(
+        {
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "list tools"}],
+            "litellm_call_id": "listing-outer",
+        }
+    )
+    async with borrowing_request_slot(None):
+        await pre_call(
+            {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "sampled while listing tools"}],
+                "litellm_call_id": "listing-sampling",
+            }
+        )
+        assert in_flight() == 2
+        sampling_kwargs: Final = {"litellm_call_id": "listing-sampling", "call_type": CallTypes.acompletion.value}
+        if sampling_succeeds:
+            await handler.async_log_success_event(
+                kwargs=sampling_kwargs, response_obj=None, start_time=None, end_time=None
+            )
+        else:
+            await handler.async_log_failure_event(
+                kwargs=sampling_kwargs, response_obj=None, start_time=None, end_time=None
+            )
+    assert in_flight() == 1
+
+    await handler.async_log_success_event(
+        kwargs={"litellm_call_id": "listing-outer"}, response_obj=None, start_time=None, end_time=None
+    )
+    assert in_flight() == 0
 
 
 @pytest.mark.asyncio
