@@ -1124,7 +1124,9 @@ def _without_orphaned_clock(params: Mapping[str, object], requested: object, kep
     return {**params, "tools": [tool for tool in tools if not is_hosted_clock_tool(tool)]}
 
 
-_PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset({litellm.LlmProviders.BEDROCK_MANTLE.value})
+_PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL: Final = frozenset(
+    {litellm.LlmProviders.BEDROCK_MANTLE.value, litellm.LlmProviders.VERTEX_AI.value}
+)
 _PROVIDERS_WITHOUT_STORED_INPUT_ITEMS: Final = frozenset(
     {litellm.LlmProviders.BEDROCK.value, litellm.LlmProviders.BEDROCK_MANTLE.value}
 )
@@ -1152,8 +1154,12 @@ def _stored_response_provider_config(
         model=model.removeprefix(f"{provider}/"), provider=provider, api_base=api_base
     )
     if provider in _PROVIDERS_ADDRESSING_STORED_RESPONSES_BY_MODEL:
-        return model_config
+        return model_config if model_config is None or _continues_stored_responses(model_config, model) else None
     return provider_config if model_config is not None else None
+
+
+def _continues_stored_responses(provider_config: BaseResponsesAPIConfig, model: str) -> bool:
+    return "previous_response_id" in provider_config.get_supported_openai_params(model)
 
 
 def _api_base_kwarg(kwargs: Mapping[str, object]) -> str | None:
