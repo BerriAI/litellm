@@ -131,7 +131,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         return frozenset()
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
-    REPEATS_BODY_DANGEROUS_TOOL_USE_BETA_IN_HEADER = False
+    KEEPS_NEWER_DANGEROUS_TOOL_USE_BETAS_IN_HEADER = False
 
     def get_error_class(
         self,
@@ -595,20 +595,20 @@ class AmazonAnthropicClaudeMessagesConfig(
             beta_set.add(ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER)
 
         carries_safeguards: Final = anthropic_messages_optional_request_params.get("safeguards") is not None
-        dangerous_tool_use_beta: Final = ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value
+        dangerous_tool_use_betas: Final = frozenset(beta for beta in beta_set if is_dangerous_tool_use_beta(beta))
         if carries_safeguards and not any(is_dangerous_tool_use_beta(beta) for beta in user_beta_set):
-            beta_set.add(dangerous_tool_use_beta)
+            beta_set.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
         elif (
             not carries_safeguards
-            and dangerous_tool_use_beta in beta_set
+            and dangerous_tool_use_betas
             and self.drops_dangerous_tool_use_beta_without_safeguards()
         ):
-            beta_set.discard(dangerous_tool_use_beta)
+            beta_set.difference_update(dangerous_tool_use_betas)
             verbose_logger.debug(
                 "Bedrock Invoke: dropping %s from client headers because the request has no safeguards. Bedrock "
-                "answers it with 'invalid beta flag' next to structured outputs before Opus 4.7, and on Sonnet 4.5, "
-                "Opus 4.5, and Opus 4.6 even alone.",
-                dangerous_tool_use_beta,
+                "answers them with 'invalid beta flag' next to structured outputs before Opus 4.7, on Sonnet 4.5, "
+                "Opus 4.5, and Opus 4.6 even alone, and on Opus 4.1 for a value newer than the default.",
+                sorted(dangerous_tool_use_betas),
             )
 
         self._filter_context_management_for_bedrock_invoke(

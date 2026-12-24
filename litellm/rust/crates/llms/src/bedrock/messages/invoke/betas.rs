@@ -101,19 +101,11 @@ fn user_betas(headers: &Headers) -> BTreeSet<String> {
         .collect()
 }
 
-pub(super) fn without_dangerous_tool_use_betas_the_body_sends(
-    headers: Headers,
-    body_betas: Option<&Value>,
-) -> Headers {
-    let body_sends_one = body_betas.and_then(Value::as_array).is_some_and(|betas| {
-        betas
-            .iter()
-            .filter_map(Value::as_str)
-            .any(is_dangerous_tool_use)
-    });
-    if !body_sends_one {
-        return headers;
-    }
+fn is_dangerous_tool_use_other_than_the_default(beta: &str) -> bool {
+    beta != DANGEROUS_TOOL_USE && is_dangerous_tool_use(beta)
+}
+
+pub(super) fn without_dangerous_tool_use_betas_other_than_the_default(headers: Headers) -> Headers {
     headers
         .into_iter()
         .filter_map(|(name, value)| {
@@ -123,7 +115,9 @@ pub(super) fn without_dangerous_tool_use_betas_the_body_sends(
             let kept = value
                 .split(',')
                 .map(str::trim)
-                .filter(|beta| !beta.is_empty() && !is_dangerous_tool_use(beta))
+                .filter(|beta| {
+                    !beta.is_empty() && !is_dangerous_tool_use_other_than_the_default(beta)
+                })
                 .collect::<Vec<_>>()
                 .join(",");
             (!kept.is_empty()).then_some((name, kept))
@@ -418,7 +412,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     if carries_safeguards && !user.iter().any(|beta| is_dangerous_tool_use(beta)) {
         betas.insert(DANGEROUS_TOOL_USE.into());
     } else if !carries_safeguards && settings.drops_dangerous_tool_use_beta_without_safeguards {
-        betas.remove(DANGEROUS_TOOL_USE);
+        betas.retain(|beta| !is_dangerous_tool_use(beta));
     }
     filter_context_management_for_bedrock_invoke(
         body,
@@ -573,13 +567,13 @@ mod tests {
         "dangerous-tool-use-2026-09-03,interleaved-thinking-2025-05-14",
         Value::Null
     )]
-    #[case::newer_dangerous_tool_use_kept_without_safeguards(
+    #[case::newer_dangerous_tool_use_dropped_without_safeguards(
         "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
-        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])
+        json!(["context-1m-2025-08-07"])
     )]
-    #[case::only_the_default_dangerous_tool_use_dropped_without_safeguards(
+    #[case::every_dangerous_tool_use_dropped_without_safeguards(
         "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
-        json!(["dangerous-tool-use-2099-01-01"])
+        Value::Null
     )]
     fn user_betas_go_through_the_bedrock_column(#[case] header: &str, #[case] expected: Value) {
         assert_eq!(
@@ -685,24 +679,17 @@ mod tests {
     }
 
     #[rstest]
-    #[case::with_safeguards(
+    #[case::default_beside_another_with_safeguards(
         json!({"safeguards": {"mode": "block"}}),
         "anthropic-beta",
-        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
-        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"]),
-        Some("context-1m-2025-08-07")
+        "dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"]),
+        Some("context-1m-2025-08-07,dangerous-tool-use-2026-09-03")
     )]
-    #[case::without_safeguards(
-        json!({}),
+    #[case::newer_beside_another_with_safeguards(
+        json!({"safeguards": {"mode": "block"}}),
         "anthropic-beta",
-        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
-        json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"]),
-        Some("context-1m-2025-08-07")
-    )]
-    #[case::capitalized_header(
-        json!({}),
-        "Anthropic-Beta",
-        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
         json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"]),
         Some("context-1m-2025-08-07")
     )]
@@ -713,12 +700,19 @@ mod tests {
         json!(["dangerous-tool-use-2099-01-01"]),
         None
     )]
-    #[case::only_dangerous_tool_use_betas_without_safeguards(
-        json!({}),
+    #[case::none_sent_with_safeguards(
+        json!({"safeguards": {"mode": "block"}}),
         "anthropic-beta",
-        "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
-        json!(["dangerous-tool-use-2099-01-01"]),
-        None
+        "context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"]),
+        Some("context-1m-2025-08-07")
+    )]
+    #[case::both_with_safeguards(
+        json!({"safeguards": {"mode": "block"}}),
+        "anthropic-beta",
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", "dangerous-tool-use-2099-01-01"]),
+        Some("context-1m-2025-08-07,dangerous-tool-use-2026-09-03")
     )]
     #[case::only_the_default_without_safeguards(
         json!({}),
@@ -727,7 +721,35 @@ mod tests {
         Value::Null,
         Some("dangerous-tool-use-2026-09-03")
     )]
-    fn dangerous_tool_use_betas_go_out_once(
+    #[case::newer_beside_another_without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07"]),
+        Some("context-1m-2025-08-07")
+    )]
+    #[case::only_a_newer_one_without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        "dangerous-tool-use-2099-01-01",
+        Value::Null,
+        None
+    )]
+    #[case::default_and_newer_without_safeguards(
+        json!({}),
+        "anthropic-beta",
+        "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
+        Value::Null,
+        Some("dangerous-tool-use-2026-09-03")
+    )]
+    #[case::capitalized_header(
+        json!({}),
+        "Anthropic-Beta",
+        "dangerous-tool-use-2099-01-01,dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+        json!(["context-1m-2025-08-07"]),
+        Some("context-1m-2025-08-07,dangerous-tool-use-2026-09-03")
+    )]
+    fn only_the_default_dangerous_tool_use_beta_stays_in_the_header(
         #[case] params: Value,
         #[case] name: &str,
         #[case] sent: &str,

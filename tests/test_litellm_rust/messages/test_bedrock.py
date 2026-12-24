@@ -1769,11 +1769,7 @@ async def test_bedrock_safeguards_forward_the_callers_dangerous_tool_use_betas_u
 @pytest.mark.parametrize(
     ("sent_betas", "betas"),
     (
-        pytest.param(
-            _invoke_sent_betas,
-            ["context-1m-2025-08-07", _NEWER_DANGEROUS_TOOL_USE],
-            id="invoke-drops-only-the-default",
-        ),
+        pytest.param(_invoke_sent_betas, ["context-1m-2025-08-07"], id="invoke-drops-them"),
         pytest.param(
             _mantle_sent_betas,
             ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", _NEWER_DANGEROUS_TOOL_USE],
@@ -1782,7 +1778,7 @@ async def test_bedrock_safeguards_forward_the_callers_dangerous_tool_use_betas_u
     ),
 )
 @pytest.mark.parametrize("safeguards", ({}, {"safeguards": None}), ids=("absent", "null"))
-async def test_bedrock_without_safeguards_keeps_the_callers_newer_dangerous_tool_use_beta(
+async def test_bedrock_without_safeguards_drops_the_callers_dangerous_tool_use_betas_only_on_invoke(
     server: RecordingServer,
     sent_betas: Callable[..., Awaitable[object]],
     betas: list[str],
@@ -1805,11 +1801,11 @@ async def test_bedrock_without_safeguards_keeps_the_callers_newer_dangerous_tool
             ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03", _NEWER_DANGEROUS_TOOL_USE],
             id="with-safeguards",
         ),
-        pytest.param({}, ["context-1m-2025-08-07", _NEWER_DANGEROUS_TOOL_USE], id="without-safeguards"),
+        pytest.param({}, ["context-1m-2025-08-07"], id="without-safeguards"),
     ),
 )
 @pytest.mark.parametrize("header_name", ("anthropic-beta", "Anthropic-Beta"))
-async def test_bedrock_invoke_sends_the_callers_dangerous_tool_use_betas_only_in_the_body(
+async def test_bedrock_invoke_header_keeps_only_the_default_dangerous_tool_use_beta(
     server: RecordingServer, safeguards: Mapping[str, object], betas: list[str], header_name: str
 ) -> None:
     server.default_response = ResponseSpec(body=MESSAGES_RESPONSE)
@@ -1818,6 +1814,6 @@ async def test_bedrock_invoke_sends_the_callers_dangerous_tool_use_betas_only_in
     await _rust(server, extra_headers={header_name: client_beta}, **safeguards)
 
     [sent] = server.requests
-    assert _betas(sent) == ["context-1m-2025-08-07"]
+    assert _betas(sent) == ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"]
     assert _OBJECT.validate_python(sent.body)["anthropic_beta"] == betas
     assert_served_natively(server)

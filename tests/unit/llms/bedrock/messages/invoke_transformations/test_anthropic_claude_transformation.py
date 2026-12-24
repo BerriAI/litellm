@@ -1541,7 +1541,7 @@ def test_bedrock_messages_forwards_the_callers_dangerous_tool_use_betas_with_saf
 
 
 @pytest.mark.parametrize("request_params", [{}, {"safeguards": None}], ids=["absent", "null"])
-def test_bedrock_messages_drops_only_the_default_dangerous_tool_use_beta_without_safeguards(
+def test_bedrock_messages_drops_every_dangerous_tool_use_beta_without_safeguards(
     local_beta_headers_config: None, request_params: dict[str, object]
 ) -> None:
     from litellm.types.router import GenericLiteLLMParams
@@ -1556,7 +1556,7 @@ def test_bedrock_messages_drops_only_the_default_dangerous_tool_use_beta_without
         },
     )
 
-    assert result["anthropic_beta"] == ["context-1m-2025-08-07", NEWER_DANGEROUS_TOOL_USE_BETA]
+    assert result["anthropic_beta"] == ["context-1m-2025-08-07"]
 
 
 @pytest.mark.parametrize(
@@ -3809,21 +3809,21 @@ async def test_bedrock_chat_fallback_to_anthropic_sends_the_tool_bedrock_cleaned
     [
         pytest.param(
             "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            {},
+            {"safeguards": []},
+            "anthropic-beta",
+            "dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+            "context-1m-2025-08-07,dangerous-tool-use-2026-09-03",
+            ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"],
+            id="invoke-default-beside-another-with-safeguards",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {"safeguards": []},
             "anthropic-beta",
             f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
             "context-1m-2025-08-07",
             ["context-1m-2025-08-07", NEWER_DANGEROUS_TOOL_USE_BETA],
-            id="invoke",
-        ),
-        pytest.param(
-            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            {},
-            "Anthropic-Beta",
-            f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
-            "context-1m-2025-08-07",
-            ["context-1m-2025-08-07", NEWER_DANGEROUS_TOOL_USE_BETA],
-            id="invoke-capitalized-header",
+            id="invoke-newer-beside-another-with-safeguards",
         ),
         pytest.param(
             "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -3836,12 +3836,12 @@ async def test_bedrock_chat_fallback_to_anthropic_sends_the_tool_bedrock_cleaned
         ),
         pytest.param(
             "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            {},
+            {"safeguards": []},
             "anthropic-beta",
-            f"dangerous-tool-use-2026-09-03,{NEWER_DANGEROUS_TOOL_USE_BETA}",
-            None,
-            [NEWER_DANGEROUS_TOOL_USE_BETA],
-            id="invoke-default-and-newer-without-safeguards",
+            "context-1m-2025-08-07",
+            "context-1m-2025-08-07,dangerous-tool-use-2026-09-03",
+            ["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"],
+            id="invoke-none-sent-with-safeguards",
         ),
         pytest.param(
             "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -3851,6 +3851,33 @@ async def test_bedrock_chat_fallback_to_anthropic_sends_the_tool_bedrock_cleaned
             "dangerous-tool-use-2026-09-03",
             None,
             id="invoke-default-without-safeguards-stays-in-the-header",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {},
+            "anthropic-beta",
+            f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            "context-1m-2025-08-07",
+            ["context-1m-2025-08-07"],
+            id="invoke-newer-without-safeguards",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {},
+            "Anthropic-Beta",
+            f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            "context-1m-2025-08-07",
+            ["context-1m-2025-08-07"],
+            id="invoke-capitalized-header",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {},
+            "anthropic-beta",
+            f"dangerous-tool-use-2026-09-03,{NEWER_DANGEROUS_TOOL_USE_BETA}",
+            "dangerous-tool-use-2026-09-03",
+            None,
+            id="invoke-default-and-newer-without-safeguards",
         ),
         pytest.param(
             "bedrock/mantle/anthropic.claude-scripted-9",
@@ -3863,7 +3890,7 @@ async def test_bedrock_chat_fallback_to_anthropic_sends_the_tool_bedrock_cleaned
         ),
     ],
 )
-async def test_bedrock_messages_invoke_sends_a_dangerous_tool_use_beta_once(
+async def test_bedrock_messages_invoke_header_keeps_only_the_default_dangerous_tool_use_beta(
     model: str,
     request_params: dict[str, object],
     header_name: str,

@@ -41,6 +41,7 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
 )
 from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
+from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.bedrock import GuardrailConfigBlock
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
@@ -104,13 +105,6 @@ _COHERE_INVOKE_RESPONSE: Final = TypeAdapter(_CohereInvokeResponse)
 _LLAMA_INVOKE_RESPONSE: Final = TypeAdapter(_LlamaInvokeResponse)
 _INVOKE_SERVICE_TIER_PARAMS: Final = TypeAdapter(_InvokeServiceTierParams)
 
-
-class _BodyAnthropicBetas(TypedDict, total=False):
-    anthropic_beta: ReadOnly[tuple[str, ...]]
-
-
-_BODY_ANTHROPIC_BETAS: Final = TypeAdapter(_BodyAnthropicBetas)
-
 _GUARDRAIL_CONFIG_EXPECTED_FORMAT: Final = (
     "{'guardrailIdentifier': str, 'guardrailVersion': str, 'trace': 'enabled'|'disabled'|'enabled_full'}"
 )
@@ -150,27 +144,23 @@ def bedrock_invoke_guardrail_headers(raw_guardrail_config: object) -> "dict[str,
     return {name: value for name, value in candidate_headers.items() if value is not None}
 
 
-def _body_sends_a_dangerous_tool_use_beta(body: object) -> bool:
-    try:
-        betas: Final = _BODY_ANTHROPIC_BETAS.validate_python(body).get("anthropic_beta", ())
-    except ValidationError:
-        return False
-    return any(is_dangerous_tool_use_beta(beta) for beta in betas)
+def _is_dangerous_tool_use_beta_other_than_the_default(beta: str) -> bool:
+    return beta != ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value and is_dangerous_tool_use_beta(beta)
 
 
-def _without_dangerous_tool_use_betas_the_body_sends(
-    headers: Mapping[str, object], body: object
-) -> Mapping[str, object]:
+def _without_dangerous_tool_use_betas_other_than_the_default(headers: Mapping[str, object]) -> Mapping[str, object]:
     betas: Final = get_anthropic_beta_from_headers(headers)
-    if not _body_sends_a_dangerous_tool_use_beta(body) or not any(is_dangerous_tool_use_beta(beta) for beta in betas):
+    if not any(_is_dangerous_tool_use_beta_other_than_the_default(beta) for beta in betas):
         return headers
-    kept: Final = ",".join(beta for beta in betas if beta and not is_dangerous_tool_use_beta(beta))
+    kept: Final = ",".join(
+        beta for beta in betas if beta and not _is_dangerous_tool_use_beta_other_than_the_default(beta)
+    )
     others: Final = {name: value for name, value in headers.items() if name != "anthropic-beta"}
     return {**others, "anthropic-beta": kept} if kept else others
 
 
 class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
-    REPEATS_BODY_DANGEROUS_TOOL_USE_BETA_IN_HEADER: ClassVar[bool] = True
+    KEEPS_NEWER_DANGEROUS_TOOL_USE_BETAS_IN_HEADER: ClassVar[bool] = True
 
     def __init__(self, **kwargs):
         BaseConfig.__init__(self, **kwargs)
@@ -252,8 +242,8 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         return self._sign_request(
             service_name="bedrock",
             headers=headers
-            if self.REPEATS_BODY_DANGEROUS_TOOL_USE_BETA_IN_HEADER
-            else dict(_without_dangerous_tool_use_betas_the_body_sends(headers, request_data)),
+            if self.KEEPS_NEWER_DANGEROUS_TOOL_USE_BETAS_IN_HEADER
+            else dict(_without_dangerous_tool_use_betas_other_than_the_default(headers)),
             optional_params=optional_params,
             request_data=request_data,
             api_base=api_base,

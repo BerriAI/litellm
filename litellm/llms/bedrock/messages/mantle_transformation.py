@@ -43,7 +43,7 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = (
         AmazonAnthropicClaudeMessagesConfig.BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS | {"service_tier"}
     )
-    REPEATS_BODY_DANGEROUS_TOOL_USE_BETA_IN_HEADER = True
+    KEEPS_NEWER_DANGEROUS_TOOL_USE_BETAS_IN_HEADER = True
 
     @property
     def beta_headers_provider(self) -> str:

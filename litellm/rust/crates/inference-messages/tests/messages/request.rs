@@ -901,35 +901,49 @@ async fn safeguards_forward_a_newer_dangerous_tool_use_beta_alone(
 }
 
 #[rstest]
-#[case::invoke_newer_beside_another(
+#[case::invoke_default_beside_another_with_safeguards(
+    "bedrock",
+    json!({"safeguards": []}),
+    "dangerous-tool-use-2026-09-03,context-1m-2025-08-07",
+    Some("context-1m-2025-08-07,dangerous-tool-use-2026-09-03"),
+    json!(["context-1m-2025-08-07", "dangerous-tool-use-2026-09-03"])
+)]
+#[case::invoke_newer_beside_another_with_safeguards(
     "bedrock",
     json!({"safeguards": []}),
     "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
     Some("context-1m-2025-08-07"),
     json!(["context-1m-2025-08-07", "dangerous-tool-use-2099-01-01"])
 )]
-#[case::invoke_newer_alone(
+#[case::invoke_newer_alone_with_safeguards(
     "bedrock",
     json!({"safeguards": []}),
     "dangerous-tool-use-2099-01-01",
     None,
     json!(["dangerous-tool-use-2099-01-01"])
 )]
-#[case::invoke_default_and_newer_without_safeguards(
-    "bedrock",
-    json!({}),
-    "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
-    None,
-    json!(["dangerous-tool-use-2099-01-01"])
-)]
-#[case::invoke_default_without_safeguards_stays_in_the_header(
+#[case::invoke_default_without_safeguards(
     "bedrock",
     json!({}),
     "dangerous-tool-use-2026-09-03",
     Some("dangerous-tool-use-2026-09-03"),
     Value::Null
 )]
-#[case::mantle_keeps_the_header(
+#[case::invoke_newer_beside_another_without_safeguards(
+    "bedrock",
+    json!({}),
+    "dangerous-tool-use-2099-01-01,context-1m-2025-08-07",
+    Some("context-1m-2025-08-07"),
+    json!(["context-1m-2025-08-07"])
+)]
+#[case::invoke_default_and_newer_without_safeguards(
+    "bedrock",
+    json!({}),
+    "dangerous-tool-use-2026-09-03,dangerous-tool-use-2099-01-01",
+    Some("dangerous-tool-use-2026-09-03"),
+    Value::Null
+)]
+#[case::mantle_keeps_a_newer_one_in_the_header(
     "bedrock_mantle",
     json!({"safeguards": []}),
     "dangerous-tool-use-2099-01-01",
@@ -937,7 +951,7 @@ async fn safeguards_forward_a_newer_dangerous_tool_use_beta_alone(
     Value::Null
 )]
 #[tokio::test]
-async fn bedrock_sends_a_dangerous_tool_use_beta_once(
+async fn bedrock_invoke_header_keeps_only_the_default_dangerous_tool_use_beta(
     call: MessagesCall,
     #[case] provider: &str,
     #[case] fields: Value,
