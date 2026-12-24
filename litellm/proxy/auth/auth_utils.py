@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -44,7 +45,11 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
-from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    declared_authenticating_provider,
+    get_llm_provider,
+    inferred_provider,
+)
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
     SSRFError,
@@ -1326,7 +1331,6 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
-    _reject_user_config_deployments_on_proxy_credentials(request_body, route)
     return True
 
 
@@ -1386,13 +1390,6 @@ def _is_login_and_password(value: object) -> bool:
     return _is_non_blank_string(value) and ":" in str(value)
 
 
-def _is_watsonx_credentials(value: object) -> bool:
-    document: Final = _coerce_metadata_to_dict(value)
-    return document is not None and any(
-        _is_non_blank_string(document.get(key)) for key in ("apikey", "api_key", "token")
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class _CallerCredential:
     fields: tuple[str, ...]
@@ -1426,6 +1423,19 @@ def _caller_aws_keys(outranked_by_env: tuple[str, ...]) -> _CallerCredential:
 
 
 _CALLER_AWS_KEYS: Final = _caller_aws_keys(_AWS_ENV_OUTRANKING_CALLER_KEYS)
+_CALLER_SIGV4_ONLY_AWS_KEYS: Final = _caller_aws_keys(("AWS_PROFILE_NAME", "AWS_ROLE_NAME", "AWS_WEB_IDENTITY_TOKEN"))
+_COMPLETION_CALL_TYPES: Final = frozenset(
+    call_type.value
+    for call_type in (
+        CallTypes.completion,
+        CallTypes.acompletion,
+        CallTypes.anthropic_messages,
+        CallTypes.responses,
+        CallTypes.aresponses,
+        CallTypes.text_completion,
+        CallTypes.atext_completion,
+    )
+)
 _BEDROCK_BEARER: Final = _CallerCredential(
     ("api_key",),
     call_types=frozenset(
@@ -1449,7 +1459,7 @@ _BEDROCK_BEARER: Final = _CallerCredential(
 )
 _AZURE_ENV_ENTRA_CREDENTIALS: Final = ("AZURE_USERNAME", "AZURE_CLIENT_SECRET")
 _CALLER_AZURE_CREDENTIALS: Final = (
-    _CallerCredential(("api_key",), outranked_by_env=("AZURE_OPENAI_AD_TOKEN", *_AZURE_ENV_ENTRA_CREDENTIALS)),
+    _CallerCredential(("api_key",), outranked_by_env=("AZURE_OPENAI_AD_TOKEN", "AZURE_USERNAME")),
     _CallerCredential(("azure_ad_token",), outranked_by_env=_AZURE_ENV_ENTRA_CREDENTIALS),
     _CallerCredential(("tenant_id", "client_id", "client_secret")),
     _CallerCredential(("azure_username", "azure_password", "client_id")),
@@ -1463,14 +1473,6 @@ _CALLER_WATSONX_CREDENTIALS: Final = (
     _CallerCredential(("token",)),
     _CallerCredential(("zen_api_key",), outranked_by_env=("WATSONX_TOKEN",)),
     _CallerCredential(("api_key",), outranked_by_env=("WATSONX_TOKEN", "WATSONX_ZENAPIKEY")),
-    _CallerCredential(
-        ("watsonx_credentials",),
-        accepts=_is_watsonx_credentials,
-        outranked_by_env=("WATSONX_TOKEN", "WATSONX_ZENAPIKEY"),
-    ),
-    _CallerCredential(
-        ("wx_credentials",), accepts=_is_watsonx_credentials, outranked_by_env=("WATSONX_TOKEN", "WATSONX_ZENAPIKEY")
-    ),
 )
 _CALLER_CREDENTIALS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerCredential, ...]]] = MappingProxyType(
     {
@@ -1479,16 +1481,22 @@ _CALLER_CREDENTIALS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerCredential, ...
             _CALLER_API_KEY,
             _caller_aws_keys((*_AWS_ENV_OUTRANKING_CALLER_KEYS, "BEDROCK_MANTLE_API_KEY")),
         ),
-        LlmProviders.SAGEMAKER.value: (_CALLER_AWS_KEYS,),
+        LlmProviders.SAGEMAKER.value: (_CALLER_SIGV4_ONLY_AWS_KEYS,),
         LlmProviders.SAGEMAKER_CHAT.value: (_CALLER_AWS_KEYS,),
-        LlmProviders.SAGEMAKER_NOVA.value: (_CALLER_AWS_KEYS,),
-        LlmProviders.AWS_POLLY.value: (_CALLER_AWS_KEYS,),
+        LlmProviders.SAGEMAKER_NOVA.value: (_CALLER_SIGV4_ONLY_AWS_KEYS,),
+        LlmProviders.AWS_POLLY.value: (_CALLER_SIGV4_ONLY_AWS_KEYS,),
         LlmProviders.VERTEX_AI.value: _CALLER_VERTEX_CREDENTIALS,
         LlmProviders.VERTEX_AI_BETA.value: _CALLER_VERTEX_CREDENTIALS,
         LlmProviders.AZURE.value: _CALLER_AZURE_CREDENTIALS,
         LlmProviders.AZURE_TEXT.value: _CALLER_AZURE_CREDENTIALS,
         LlmProviders.AZURE_AI.value: (_CALLER_API_KEY, _CallerCredential(("azure_ad_token",))),
-        LlmProviders.SAP_GENERATIVE_AI_HUB.value: (_CallerCredential(("api_key",), accepts=_is_credential_document),),
+        LlmProviders.SAP_GENERATIVE_AI_HUB.value: (
+            _CallerCredential(("api_key",), accepts=_is_credential_document, call_types=_COMPLETION_CALL_TYPES),
+        ),
+        LlmProviders.DATABRICKS.value: (
+            _CallerCredential(("api_key",), outranked_by_env=("DATABRICKS_CLIENT_ID", "DATABRICKS_CLIENT_SECRET")),
+        ),
+        LlmProviders.VLLM.value: (),
         LlmProviders.WATSONX.value: _CALLER_WATSONX_CREDENTIALS,
         LlmProviders.WATSONX_TEXT.value: _CALLER_WATSONX_CREDENTIALS,
         LlmProviders.GIGACHAT.value: (
@@ -1519,6 +1527,7 @@ _KEYLESS_PROVIDERS: Final[Mapping[str, _KeylessProvider]] = MappingProxyType(
 )
 _PROXY_HOST_CREDENTIAL_PARAMS: Final = ("aws_profile_name", "oci_key_file")
 _ROUTING_DIVERTING_PARAMS: Final = frozenset({"api_key", "api_base"})
+_AGENT_WRAPPER_PREFIX: Final = re.compile(rf"^(?:{re.escape(LlmProviders.LITELLM_AGENT.value)}/)+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1526,20 +1535,28 @@ class _UserConfigDeployment:
     name: object
     providers: tuple[str | None, ...]
     layers: tuple[Mapping[str, object], ...]
+    refusal: str | None = None
 
 
-def _reject_user_config_deployments_on_proxy_credentials(request_body: Mapping[str, object], route: str | None) -> None:
+def reject_user_config_deployments_on_proxy_credentials(
+    request_body: Mapping[str, object],
+    route: str | None,
+    proxy_holds: Callable[[str], bool] | None = None,
+) -> None:
+    """Raise ``ValueError`` for a request-body ``user_config`` deployment or search tool that carries no credential
+    of its own. Runs after the caller is authenticated, since it may read the proxy's secrets."""
     deployments: Final = _user_config_deployments(request_body)
     if not deployments:
         return
     call_types: Final = frozenset(
         call_type.value for call_type in (get_call_types_for_route(route) if route else None) or ()
     )
+    holds: Final = proxy_holds or partial(_proxy_env_holds, minute=int(time.time() // 60))
     refused: Final = next(
         (
             (deployment.name, refusal)
             for deployment in deployments
-            if (refusal := _first_proxy_credential_refusal(deployment, call_types)) is not None
+            if (refusal := _first_proxy_credential_refusal(deployment, call_types, holds)) is not None
         ),
         None,
     )
@@ -1547,19 +1564,31 @@ def _reject_user_config_deployments_on_proxy_credentials(request_body: Mapping[s
         raise ValueError(f"Rejected Request: user_config deployment {refused[0]!r} {refused[1]}")
 
 
-def _first_proxy_credential_refusal(deployment: _UserConfigDeployment, call_types: frozenset[str]) -> str | None:
+@lru_cache(maxsize=512)
+def _proxy_env_holds(env_var: str, minute: int) -> bool:
+    return bool(get_secret_str_with_env_fallback(env_var))
+
+
+def _first_proxy_credential_refusal(
+    deployment: _UserConfigDeployment, call_types: frozenset[str], proxy_holds: Callable[[str], bool]
+) -> str | None:
+    if deployment.refusal is not None:
+        return deployment.refusal
     return next(
         (
             refusal
             for provider in deployment.providers
-            if (refusal := _proxy_credential_refusal(deployment.layers, provider, call_types)) is not None
+            if (refusal := _proxy_credential_refusal(deployment.layers, provider, call_types, proxy_holds)) is not None
         ),
         None,
     )
 
 
 def _proxy_credential_refusal(
-    layers: tuple[Mapping[str, object], ...], provider: str | None, call_types: frozenset[str]
+    layers: tuple[Mapping[str, object], ...],
+    provider: str | None,
+    call_types: frozenset[str],
+    proxy_holds: Callable[[str], bool],
 ) -> str | None:
     host_param: Final = next((param for param in _PROXY_HOST_CREDENTIAL_PARAMS if _any_layer_sets(layers, param)), None)
     if host_param is not None:
@@ -1567,13 +1596,15 @@ def _proxy_credential_refusal(
     name: Final = provider or "provider"
     self_hosted: Final = _KEYLESS_PROVIDERS.get(provider or "")
     if self_hosted is not None:
-        return _self_hosted_refusal(layers, name, self_hosted)
+        return _self_hosted_refusal(layers, name, self_hosted, proxy_holds)
     accepted: Final = _CALLER_CREDENTIALS_BY_PROVIDER.get(provider or "", (_CALLER_API_KEY,))
     if not accepted:
         return f"uses {name}, which only runs on credentials the proxy holds."
-    if any(_carries(layers, credential, call_types) for credential in accepted):
+    if any(_carries(layers, credential, call_types, proxy_holds) for credential in accepted):
         return None
-    sendable: Final = tuple(credential for credential in accepted if not _outranked_by_proxy_env(credential))
+    sendable: Final = tuple(
+        credential for credential in accepted if not _outranked_by_proxy_env(credential, proxy_holds)
+    )
     remedy: Final = (
         f"Set {', or '.join(' and '.join(credential.fields) for credential in sendable)} in its litellm_params."
         if sendable
@@ -1582,27 +1613,32 @@ def _proxy_credential_refusal(
     return f"carries no {name} credential of its own, so it would run on the proxy's. {remedy}"
 
 
-def _outranked_by_proxy_env(credential: _CallerCredential) -> bool:
-    return any(get_secret_str_with_env_fallback(env_var) for env_var in credential.outranked_by_env)
+def _outranked_by_proxy_env(credential: _CallerCredential, proxy_holds: Callable[[str], bool]) -> bool:
+    return any(map(proxy_holds, credential.outranked_by_env))
 
 
 def _self_hosted_refusal(
-    layers: tuple[Mapping[str, object], ...], name: str, self_hosted: _KeylessProvider
+    layers: tuple[Mapping[str, object], ...],
+    name: str,
+    self_hosted: _KeylessProvider,
+    proxy_holds: Callable[[str], bool],
 ) -> str | None:
-    if not _runs_on_the_callers_server(layers, self_hosted):
+    if not _runs_on_the_callers_server(layers, self_hosted, proxy_holds):
         return f"names no api_base of its own, so it would run on the proxy's {name} server. Set api_base in its litellm_params."
     if _field_carried(layers, "api_key", _is_non_blank_string) or not (
-        litellm.api_key or any(get_secret_str_with_env_fallback(env) for env in self_hosted.key_env_vars)
+        litellm.api_key or any(map(proxy_holds, self_hosted.key_env_vars))
     ):
         return None
     return f"carries no {name} api_key of its own, so it would send the proxy's. Set api_key in its litellm_params."
 
 
-def _runs_on_the_callers_server(layers: tuple[Mapping[str, object], ...], self_hosted: _KeylessProvider) -> bool:
+def _runs_on_the_callers_server(
+    layers: tuple[Mapping[str, object], ...], self_hosted: _KeylessProvider, proxy_holds: Callable[[str], bool]
+) -> bool:
     if _field_carried(layers, "api_base", _is_non_blank_string):
         return True
     return self_hosted.public_default_base_env_vars is not None and not any(
-        get_secret_str_with_env_fallback(env_var) for env_var in self_hosted.public_default_base_env_vars
+        map(proxy_holds, self_hosted.public_default_base_env_vars)
     )
 
 
@@ -1634,14 +1670,64 @@ def _litellm_params(entry: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def _model_deployment(name: object, layers: tuple[Mapping[str, object], ...]) -> _UserConfigDeployment:
+    model: Final = layers[-1].get("model")
+    if isinstance(model, str) and "*" in model:
+        return _UserConfigDeployment(
+            name,
+            (),
+            layers,
+            f"names the wildcard model {model!r}, so each request picks its provider. List each model it serves instead.",
+        )
     declared: Final = tuple(
         dict.fromkeys(
             provider for layer in layers if isinstance(provider := layer.get("custom_llm_provider"), str) and provider
         )
     )
-    model: Final = layers[-1].get("model")
-    inferred: Final = inferred_provider(model) if isinstance(model, str) else None
-    return _UserConfigDeployment(name, declared or (inferred,), layers)
+    resolved: Final = tuple(
+        _resolve_provider(model, provider, layers) if isinstance(model, str) else (provider, None)
+        for provider in declared or (None,)
+    )
+    replaced: Final = next((swapped for _, swapped in resolved if swapped is not None), None)
+    if replaced is not None:
+        return _UserConfigDeployment(
+            name,
+            (),
+            layers,
+            f"names an endpoint for which the proxy's own {replaced} key replaces the one it carries. "
+            f"Name the provider in its model, such as '{replaced}/<model>', instead.",
+        )
+    return _UserConfigDeployment(name, tuple(provider for provider, _ in resolved), layers)
+
+
+def _resolve_provider(
+    model: str, declared: str | None, layers: tuple[Mapping[str, object], ...]
+) -> tuple[str | None, str | None]:
+    """The provider the call resolves to, and that provider's name again when resolving hands the call the proxy's
+    own key in place of the caller's, as an ``api_base`` on a known host does, else None."""
+    wraps_an_agent: Final = declared in (None, LlmProviders.LITELLM_AGENT.value)
+    unwrapped: Final = _AGENT_WRAPPER_PREFIX.sub("", model) if wraps_an_agent else model
+    declared_inner: Final = None if wraps_an_agent else declared
+    authenticating: Final = declared_authenticating_provider(unwrapped, declared_inner)
+    if authenticating is not None:
+        return authenticating, None
+    api_key: Final = _first_layer_value(layers, "api_key")
+    api_base: Final = _first_layer_value(layers, "api_base")
+    caller_key: Final = api_key if isinstance(api_key, str) and api_key.strip() else None
+    try:
+        _, provider, dynamic_api_key, _ = get_llm_provider(
+            model=unwrapped,
+            custom_llm_provider=declared_inner,
+            api_base=api_base if isinstance(api_base, str) and api_base.strip() else None,
+            api_key=caller_key,
+        )
+    except Exception:  # noqa: BLE001  # get_llm_provider raises for a name it cannot place, which then has no provider
+        return declared_inner, None
+    replaced: Final = caller_key is not None and dynamic_api_key is not None and dynamic_api_key != caller_key
+    return provider, provider if replaced else None
+
+
+def _first_layer_value(layers: tuple[Mapping[str, object], ...], field: str) -> object:
+    return next((layer[field] for layer in layers if field in layer), None)
 
 
 def _search_provider(params: Mapping[str, object]) -> str | None:
@@ -1650,15 +1736,18 @@ def _search_provider(params: Mapping[str, object]) -> str | None:
 
 
 def _carries(
-    layers: tuple[Mapping[str, object], ...], credential: _CallerCredential, call_types: frozenset[str]
+    layers: tuple[Mapping[str, object], ...],
+    credential: _CallerCredential,
+    call_types: frozenset[str],
+    proxy_holds: Callable[[str], bool],
 ) -> bool:
     if credential.call_types is not None and not (call_types and call_types <= credential.call_types):
         return False
-    if _outranked_by_proxy_env(credential) or any(
-        _any_layer_sets(layers, field) for field in credential.outranked_by_fields
-    ):
+    if not all(_field_carried(layers, field, credential.accepts) for field in credential.fields):
         return False
-    return all(_field_carried(layers, field, credential.accepts) for field in credential.fields)
+    return not any(_any_layer_sets(layers, field) for field in credential.outranked_by_fields) and not (
+        _outranked_by_proxy_env(credential, proxy_holds)
+    )
 
 
 def _any_layer_sets(layers: tuple[Mapping[str, object], ...], field: str) -> bool:

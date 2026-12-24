@@ -922,6 +922,29 @@ async def test_create_rejects_a_row_carrying_client_side_credentials() -> None:
     assert harness.router.acompletion.await_count == 0
 
 
+KEYLESS_USER_CONFIG_ROWS: Final = jsonl(
+    chat_row("row-1", "hi 1"),
+    chat_row(
+        "row-2",
+        "hi 2",
+        model="caller-model",
+        user_config={"model_list": [{"model_name": "caller-model", "litellm_params": {"model": "openai/gpt-5.4-mini"}}]},
+    ),
+)
+
+
+async def test_create_rejects_a_row_whose_user_config_deployment_carries_no_credential() -> None:
+    harness: Final = make_runner(
+        content=KEYLESS_USER_CONFIG_ROWS, general_settings={"allow_client_side_credentials": True}
+    )
+    with pytest.raises(ProxyException) as raised:
+        await harness.create()
+    assert raised.value.code == "400"
+    assert raised.value.message.startswith("Invalid batch input file: line 2")
+    assert "carries no openai credential of its own" in raised.value.message
+    assert harness.router.acompletion.await_count == 0
+
+
 SERVICE_KEY_ROWS: Final = jsonl(
     chat_row("row-1", "hi 1"),
     chat_row(

@@ -27,7 +27,7 @@ from litellm.llms.base_llm.files.storage_backend_factory import get_storage_back
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
-from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.auth.auth_utils import is_request_body_safe, reject_user_config_deployments_on_proxy_credentials
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
@@ -554,6 +554,7 @@ class LiteLLMExecutedBatchRunner:
                     model=model,
                     team_id=team_id,
                 )
+                reject_user_config_deployments_on_proxy_credentials(body, None)
             except ValueError as e:
                 return str(e)
             return None

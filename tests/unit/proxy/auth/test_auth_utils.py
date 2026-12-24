@@ -4,6 +4,7 @@ Unit tests for auth_utils functions related to rate limiting and customer ID ext
 
 import base64
 import json
+import os
 import traceback
 import logging
 import time
@@ -51,6 +52,7 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route_template,
     enforce_team_s3_bucket_allowlist,
     is_request_body_safe,
+    reject_user_config_deployments_on_proxy_credentials,
     normalize_request_route,
     pre_db_read_auth_checks,
 )
@@ -574,7 +576,12 @@ _PROXY_CREDENTIAL_ENV_VARS: Final = (
     "AZURE_OPENAI_AD_TOKEN",
     "AZURE_USERNAME",
     "AZURE_CLIENT_SECRET",
+    "AZURE_CLIENT_ID",
+    "AZURE_TENANT_ID",
     "AWS_ROLE_NAME",
+    "DATABRICKS_CLIENT_ID",
+    "DATABRICKS_CLIENT_SECRET",
+    "GROQ_API_KEY",
     "WATSONX_TOKEN",
     "WATSONX_ZENAPIKEY",
     "GIGACHAT_ACCESS_TOKEN",
@@ -583,13 +590,20 @@ _PROXY_CREDENTIAL_ENV_VARS: Final = (
 
 
 def _check_user_config(request_body: Mapping[str, object], route: str = "/v1/chat/completions") -> bool:
-    return is_request_body_safe(
-        request_body={"model": "caller-model", **request_body},
+    body: Final = {"model": "caller-model", **request_body}
+    assert is_request_body_safe(
+        request_body=body,
         general_settings={"allow_client_side_credentials": True},
         llm_router=None,
         model="caller-model",
         route=route,
     )
+    reject_user_config_deployments_on_proxy_credentials(body, route, proxy_holds=_reads_the_proxy_env_now)
+    return True
+
+
+def _reads_the_proxy_env_now(env_var: str) -> bool:
+    return bool(os.environ.get(env_var))
 
 
 def _one_deployment(litellm_params: Mapping[str, object], **user_config: object) -> Mapping[str, object]:
@@ -618,6 +632,20 @@ def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
             id="a_role_the_proxy_already_runs_as_signs_with_its_identity",
         ),
         pytest.param({"model": "sap/gpt-5.4-mini", "api_key": "caller-key"}, id="sap_key_that_is_no_service_key"),
+        pytest.param({"model": "*", "api_key": "caller-key"}, id="wildcard_model_lets_the_request_pick_the_provider"),
+        pytest.param(
+            {"model": "litellm_agent/vertex_ai/gemini-3.8-flash", "api_key": "caller-key"},
+            id="agent_wrapper_over_vertex",
+        ),
+        pytest.param(
+            {"model": "vertex_ai/gemini-3.8-flash", "custom_llm_provider": "litellm_agent", "api_key": "caller-key"},
+            id="declared_agent_wrapper_over_vertex",
+        ),
+        pytest.param(
+            {"model": "watsonx/ibm/granite-4-h-small", "watsonx_credentials": {"apikey": "caller"}},
+            id="watsonx_mints_its_token_from_the_proxys_key",
+        ),
+        pytest.param({"model": "vllm/caller-model", "api_key": "caller-key"}, id="in_process_vllm_runs_on_the_proxy"),
         pytest.param(
             {"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS, "aws_profile_name": "proxy-host-profile"},
             id="bedrock_host_profile_outranks_keys",
@@ -634,6 +662,7 @@ def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
         pytest.param({"model": "oci/xai.grok-4", "api_key": "caller-key"}, id="oci_signs_with_its_own_keys"),
         pytest.param({"model": "github_copilot/gpt-5.4-mini", "api_key": "caller-key"}, id="github_copilot_host_token"),
         pytest.param({"model": None}, id="no_model"),
+        pytest.param({"model": "a-model-no-provider-serves"}, id="model_without_a_provider"),
         pytest.param({"model": "hosted_vllm/caller-model"}, id="self_hosted_without_its_own_server"),
         pytest.param(
             {"model": "hosted_vllm/caller-model", "api_key": "caller-key"},
@@ -749,8 +778,8 @@ def test_a_credential_the_call_would_not_use_does_not_count(request_body: Mappin
             _one_deployment({"model": "azure_ai/gpt-5.4-mini", "azure_ad_token": "caller"}), id="azure_ai_ad_token"
         ),
         pytest.param(
-            _one_deployment({"model": "watsonx/ibm/granite-4-h-small", "watsonx_credentials": {"apikey": "caller"}}),
-            id="watsonx_credentials",
+            _one_deployment({"model": "databricks/databricks-claude-haiku-5-5", "api_key": "caller"}),
+            id="databricks_api_key",
         ),
         pytest.param(
             _one_deployment({"model": "sap/gpt-5.4-mini", "api_key": {"clientid": "caller", "clientsecret": "caller"}}),
@@ -8342,6 +8371,20 @@ def test_a_search_tool_that_takes_no_key_is_allowed_without_one(proxy_holds_no_s
             id="azure_env_entra_client_outranks_a_callers_token",
         ),
         pytest.param(
+            _one_deployment({"model": "databricks/databricks-claude-haiku-5-5", "api_key": "caller"}),
+            "DATABRICKS_CLIENT_SECRET",
+            "/v1/chat/completions",
+            id="databricks_env_oauth_outranks_api_key",
+        ),
+        pytest.param(
+            _one_deployment(
+                {"model": "llama-3.3-70b-versatile", "api_key": "caller", "api_base": "https://api.groq.com/openai/v1"}
+            ),
+            "GROQ_API_KEY",
+            "/v1/chat/completions",
+            id="a_known_endpoint_swaps_in_the_proxys_key",
+        ),
+        pytest.param(
             _one_deployment({"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS}),
             "AWS_ROLE_NAME",
             "/v1/chat/completions",
@@ -8407,3 +8450,53 @@ def test_a_dataforseo_search_tool_counts_only_a_login_and_password_key(
     else:
         with pytest.raises(ValueError, match="carries no dataforseo credential of its own"):
             _check_user_config(request_body, route="/v1/search")
+
+
+@pytest.mark.parametrize(
+    ("request_body", "proxy_env", "route"),
+    (
+        pytest.param(
+            _one_deployment({"model": "azure/gpt-5.4-mini", "api_key": "caller"}),
+            {"AZURE_TENANT_ID": "t", "AZURE_CLIENT_ID": "c", "AZURE_CLIENT_SECRET": "s"},
+            "/v1/chat/completions",
+            id="azure_key_beside_the_proxys_entra_client",
+        ),
+        pytest.param(
+            _one_deployment({"model": "sagemaker/caller-endpoint", **_CALLER_AWS_KEYS}),
+            {"AWS_BEARER_TOKEN_BEDROCK": "proxy-bearer"},
+            "/v1/chat/completions",
+            id="sagemaker_keys_beside_a_bedrock_bearer_it_never_reads",
+        ),
+    ),
+)
+def test_a_proxy_credential_the_provider_does_not_read_does_not_block_the_callers(
+    request_body: Mapping[str, object],
+    proxy_env: Mapping[str, str],
+    route: str,
+    proxy_holds_no_self_hosted_keys: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name, value in proxy_env.items():
+        monkeypatch.setenv(name, value)
+
+    assert _check_user_config(request_body, route=route) is True
+
+
+def test_a_sap_service_key_does_not_count_on_embeddings(proxy_holds_no_self_hosted_keys: None) -> None:
+    request_body: Final = _one_deployment(
+        {"model": "sap/text-embedding-3-small", "api_key": {"clientid": "caller", "clientsecret": "caller"}}
+    )
+
+    assert _check_user_config(request_body) is True
+    with pytest.raises(ValueError, match="carries no sap credential of its own"):
+        _check_user_config(request_body, route="/v1/embeddings")
+
+
+def test_the_default_env_reader_sees_a_proxy_credential_that_outranks_the_callers(
+    proxy_holds_no_self_hosted_keys: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIGACHAT_ACCESS_TOKEN", "proxy-owned-value")
+    body: Final = {"model": "caller-model", **_one_deployment({"model": "gigachat/GigaChat-2-Max", "api_key": "caller"})}
+
+    with pytest.raises(ValueError, match="carries no gigachat credential of its own"):
+        reject_user_config_deployments_on_proxy_credentials(body, "/v1/chat/completions")

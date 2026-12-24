@@ -3710,6 +3710,32 @@ async def test_centralized_common_checks_runs_for_standard_auth():
             setattr(_proxy_server_mod, k, v)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_auth_skips_common_checks", (False, True))
+async def test_centralized_checks_refuse_a_user_config_deployment_without_its_own_credential(
+    custom_auth_skips_common_checks: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    request = Request(scope={"type": "http"})
+    request._url = URL(url="/chat/completions")
+    custom_auth = AsyncMock() if custom_auth_skips_common_checks else None
+    for name, value in _proxy_attrs_for_centralized_checks(user_custom_auth=custom_auth).items():
+        monkeypatch.setattr(_proxy_server_mod, name, value)
+    user_config = {"model_list": [{"model_name": "caller-model", "litellm_params": {"model": "openai/gpt-5.4-mini"}}]}
+
+    with patch("litellm.proxy.auth.user_api_key_auth.common_checks", new_callable=AsyncMock):
+        with pytest.raises(ValueError, match="'caller-model' carries no openai credential of its own"):
+            await run_centralized_common_checks(
+                user_api_key_auth_obj=UserAPIKeyAuth(api_key="sk-test", user_id="u1"),
+                request=request,
+                request_data={"model": "caller-model", "user_config": user_config},
+                route="/chat/completions",
+            )
+
+
 async def _run_checks_for_cached_user(db_user: LiteLLM_UserTable, token: UserAPIKeyAuth) -> None:
     """Run the centralized gate for `token` on /chat/completions with `db_user` as
     the cached row its user_id resolves to."""

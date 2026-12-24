@@ -141,6 +141,7 @@ from litellm.proxy.auth.auth_utils import (
     pass_through_serving_entries,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
+    reject_user_config_deployments_on_proxy_credentials,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
     request_fields_for_body_check,
@@ -3067,6 +3068,8 @@ async def run_centralized_common_checks(
             team_id=user_api_key_auth_obj.team_id,
             defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
         )
+    if not sub_call:
+        reject_user_config_deployments_on_proxy_credentials(request_fields_for_body_check(request, request_data), route)
 
     # Public routes (e.g. /health/liveness) are exempt from
     # auth in the builder — the wrapper must not retroactively apply
