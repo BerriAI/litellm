@@ -355,3 +355,45 @@ def test_a_refused_cache_point_moves_to_an_answer_that_ends_in_a_tool_call(
     kinds: Final = _block_kinds(_REQUEST.validate_json(route.calls[0].request.content))
     assert kinds[1] == ["toolUse", "cachePoint"]
     assert "cachePoint" not in kinds[-1]
+
+
+def test_a_cache_point_after_a_leading_document_moves_past_a_closing_pdf(
+    respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    body: Final = _completion_body(
+        respx_mock,
+        [{"role": "user", "content": [_file("text/plain"), _QUESTION, _file("application/pdf", marked=False)]}],
+    )
+
+    assert _block_kinds(body) == [["document", "text", "document", "cachePoint"]]
+
+
+def test_a_profile_arn_that_sets_the_flag_logs_no_warning(
+    respx_mock: respx.MockRouter, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    arn: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/declared-profile"
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        _routed_body(respx_mock, arn, {_FLAG: True})
+
+    assert not [message for message in map(logging.LogRecord.getMessage, caplog.records) if _FLAG in message]
+
+
+def test_a_nested_cost_map_flag_on_a_nova_row_decides(
+    respx_mock: respx.MockRouter, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row: Final = litellm.model_cost[_NOVA]
+    nested: Final = {**(row.get("bedrock_provider_config") or {}), "supports_converse_cache_point_after_non_pdf_document": False}
+    monkeypatch.setitem(row, "bedrock_provider_config", nested)
+
+    body: Final = _completion_body(respx_mock, [{"role": "user", "content": [_QUESTION, _file("text/plain")]}], _NOVA)
+
+    assert _block_kinds(body) == [["text", "document"]]
+
+
+def test_a_deployment_flag_written_as_a_string_is_read_as_a_boolean(
+    respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    body: Final = _routed_body(respx_mock, _CLAUDE, {_FLAG: "true"})
+
+    assert _block_kinds(body) == [["text", "document", "cachePoint"]]

@@ -1557,19 +1557,21 @@ def bedrock_converse_supports_cache_point_after_non_pdf_document(
     to refuse it, the way the tool cache point setting falls back on the Nova name, so Nova (checked live), any
     family nobody checked, and an application inference profile ARN with no base_model keep their request as sent.
     """
-    entries: Final = (
-        *_cache_point_flag_entries(model, model_info),
-        *(entry for entry in _bedrock_price_map_entries(model) if entry is not None),
+    deployment: Final = (
+        None if model_info is None else lax_bool(model_info.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG))
     )
-    declared: Final = next(
+    if deployment is not None:
+        return deployment
+    rows: Final = (_model_cost_row_as_read(key) for key in _bedrock_price_map_keys(model))
+    mapped: Final = next(
         (
-            entry.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG) is True
-            for entry in entries
-            if entry.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG) is not None
+            flag
+            for row in rows
+            if row is not None and (flag := lax_bool(row.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG))) is not None
         ),
         None,
     )
-    return declared if declared is not None else not _is_claude_behind_any_region_prefix(model)
+    return mapped if mapped is not None else not _is_claude_behind_any_region_prefix(model)
 
 
 _BEDROCK_INVOKE_BODY_FLAGS: Final = frozenset({"supports_bedrock_invoke_messages", "supports_bedrock_invoke_prompt"})
