@@ -2,7 +2,9 @@
 Email Templates used by the LiteLLM Email Service in slack_alerting.py
 """
 
-KEY_CREATED_EMAIL_TEMPLATE = """
+from typing import Final
+
+KEY_CREATED_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi {recipient_email}, <br/>
@@ -45,14 +47,14 @@ KEY_CREATED_EMAIL_TEMPLATE = """
 """
 
 
-USER_INVITED_EMAIL_TEMPLATE = """
+USER_INVITED_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi {recipient_email}, <br/>
 
                     You were invited to use OpenAI Proxy API for team {team_name}  <br /> <br />
 
-                    <a href="{base_url}" style="display: inline-block; padding: 10px 20px; background-color: #87ceeb; color: #fff; text-decoration: none; border-radius: 20px;">Get Started here</a> <br /> <br />
+                    <a href="{base_url}" style="display: inline-block; padding: 10px 20px; background-color: #87ceeb; color: #fff; text-decoration: none; border-radius: 20px;">Accept Invitation</a> <br /> <br />
 
                     
                     If you have any questions, please send an email to {email_support_contact} <br /> <br />
@@ -61,14 +63,14 @@ USER_INVITED_EMAIL_TEMPLATE = """
                     The LiteLLM team <br />
 """
 
-SOFT_BUDGET_ALERT_EMAIL_TEMPLATE = """
+KEY_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi {recipient_email}, <br/>
 
                     Your LiteLLM API key has crossed its <b>soft budget limit of {soft_budget}</b>. <br /> <br />
 
-                    <b>Current Spend:</b> {spend} <br />
+                    {key_identity}<b>Current Spend:</b> {spend} <br />
                     <b>Soft Budget:</b> {soft_budget} <br />
                     {max_budget_info}
 
@@ -84,7 +86,10 @@ SOFT_BUDGET_ALERT_EMAIL_TEMPLATE = """
                     {email_footer}
 """
 
-TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE = """
+# litellm-enterprise 0.1.95 imports the original templates without passing key_identity.
+SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = KEY_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE.replace("{key_identity}", "")
+
+TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi {team_alias} team member, <br/>
@@ -107,14 +112,14 @@ TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE = """
                     {email_footer}
 """
 
-MAX_BUDGET_ALERT_EMAIL_TEMPLATE = """
+KEY_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi {recipient_email}, <br/>
 
                     Your LiteLLM API key has reached <b>{percentage}% of its maximum budget</b>. <br /> <br />
 
-                    <b>Current Spend:</b> {spend} <br />
+                    {key_identity}<b>Current Spend:</b> {spend} <br />
                     <b>Maximum Budget:</b> {max_budget} <br />
                     <b>Alert Threshold:</b> {alert_threshold} ({percentage}%) <br />
 
@@ -124,6 +129,61 @@ MAX_BUDGET_ALERT_EMAIL_TEMPLATE = """
                     </p>
 
                     You can view your usage and manage your budget in the <a href="{base_url}">LiteLLM Dashboard</a>. <br /> <br />
+
+                    If you have any questions, please send an email to {email_support_contact} <br /> <br />
+
+                    {email_footer}
+"""
+
+MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = KEY_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.replace("{key_identity}", "")
+
+GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
+                    <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
+
+                    <p> Hi, <br/>
+
+                    {group_title} <b>{alias}</b> has reached <b>{percentage}% of its {group} budget</b>{period}. <br /> <br />
+
+                    <b>{spend_label}:</b> {spend} <br />
+                    <b>{group_title} Budget:</b> {max_budget} <br />
+                    <b>Alert Threshold:</b> {alert_threshold} ({percentage}%) <br />
+
+                    <p style="color: #dc2626; font-weight: 500;">
+                    Warning: Once the {group} reaches its budget of {max_budget}, requests from all keys in this {group} will be rejected.
+                    </p>
+
+                    You can view usage and manage the {group} budget in the <a href="{base_url}">LiteLLM Dashboard</a>. <br /> <br />
+
+                    If you have any questions, please send an email to {email_support_contact} <br /> <br />
+
+                    {email_footer}
+"""
+
+# The published sender imports the team template and supplies only team_alias.
+TEAM_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = (
+    GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.replace("{group_title}", "Team")
+    .replace("{group}", "team")
+    .replace("{alias}", "{team_alias}")
+    .replace("{period}", "")
+    .replace("{spend_label}", "Current Spend")
+)
+
+TEAM_MEMBER_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
+                    <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
+
+                    <p> Hi, <br/>
+
+                    Team member <b>{member}</b> has reached <b>{percentage}% of their team member budget</b> in team <b>{team_alias}</b>. <br /> <br />
+
+                    <b>Current Spend:</b> {spend} <br />
+                    <b>Team Member Budget:</b> {max_budget} <br />
+                    <b>Alert Threshold:</b> {alert_threshold} ({percentage}%) <br />
+
+                    <p style="color: #dc2626; font-weight: 500;">
+                    Warning: Once this member reaches their team member budget of {max_budget}, their requests in this team will be rejected.
+                    </p>
+
+                    You can view usage and manage team member budgets in the <a href="{base_url}">LiteLLM Dashboard</a>. <br /> <br />
 
                     If you have any questions, please send an email to {email_support_contact} <br /> <br />
 

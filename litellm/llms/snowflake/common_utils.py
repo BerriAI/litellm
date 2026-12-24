@@ -1,12 +1,9 @@
-from typing import Optional
-
-
 class SnowflakeBase:
     def validate_environment(
         self,
-        headers: dict,
-        JWT: Optional[str] = None,
-    ) -> dict:
+        headers: dict[str, str],
+        JWT: str | None = None,
+    ) -> dict[str, str]:
         """
         Return headers to use for Snowflake completion request
 
