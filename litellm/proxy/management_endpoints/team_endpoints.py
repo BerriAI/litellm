@@ -310,6 +310,7 @@ if TYPE_CHECKING:
     from prisma import Prisma
     from prisma import models as prisma_models
     from prisma import types as prisma_types
+    from prisma.client import TransactionManager
 
 router: Final = APIRouter()
 
@@ -1412,6 +1413,8 @@ async def _check_org_team_limits(
             pass
         else:
             for m in data.models:
+                if m == SpecialModelNames.no_default_models.value:
+                    continue
                 if isinstance(m, str) and m in org_table.models:
                     continue
                 is_allowed = False
@@ -1467,6 +1470,17 @@ _ORG_TEAM_ALLOCATION_LOCK_SQL: Final = (
     "SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext('org_team_allocation'), hashtext($1))"
 )
 
+_ORG_TEAM_ALLOCATIONS_SQL: Final = """
+SELECT team_id, tpm_limit, rpm_limit,
+       jsonb_strip_nulls(jsonb_build_object(
+           'model_rpm_limit', metadata -> 'model_rpm_limit',
+           'model_tpm_limit', metadata -> 'model_tpm_limit'
+       )) AS metadata
+FROM "LiteLLM_TeamTable"
+WHERE organization_id = $1
+"""
+_TEAM_ALLOCATION_ROWS: Final = TypeAdapter(list[LiteLLM_TeamTable])
+
 
 def _requests_guaranteed_throughput(data: NewTeamRequest | UpdateTeamRequest) -> bool:
     metadata: Final[Mapping[str, object]] = data.metadata or {}
@@ -1490,9 +1504,11 @@ async def _recheck_org_guaranteed_throughput_locked(
     data: NewTeamRequest | UpdateTeamRequest,
 ) -> None:
     """Holds the organization's allocation lock until `tx` ends, so the team write that follows on `tx` is
-    checked against every allocation committed before it."""
+    checked against every allocation committed before it. Saves queue on that lock inside the transaction
+    timeout, so the read under it fetches only the columns the check sums."""
     await tx.query_raw(_ORG_TEAM_ALLOCATION_LOCK_SQL, org_table.organization_id)
-    await _check_org_guaranteed_throughput(org_table, data, tx.litellm_teamtable)
+    rows: Final = await tx.query_raw(_ORG_TEAM_ALLOCATIONS_SQL, org_table.organization_id)
+    _check_org_guaranteed_throughput_against(org_table, data, _TEAM_ALLOCATION_ROWS.validate_python(rows))
 
 
 async def _check_org_guaranteed_throughput(
@@ -1503,11 +1519,18 @@ async def _check_org_guaranteed_throughput(
     teams: Final = await team_table.find_many(
         where={"organization_id": org_table.organization_id},
     )
+    _check_org_guaranteed_throughput_against(
+        org_table, data, [LiteLLM_TeamTable.model_validate(team.model_dump()) for team in teams]
+    )
 
+
+def _check_org_guaranteed_throughput_against(
+    org_table: LiteLLM_OrganizationTable,
+    data: NewTeamRequest | UpdateTeamRequest,
+    teams: Sequence[LiteLLM_TeamTable],
+) -> None:
     updated_team_id: Final = data.team_id if isinstance(data, UpdateTeamRequest) else None
-    team_objs: Final = [
-        LiteLLM_TeamTable.model_validate(team.model_dump()) for team in teams if team.team_id != updated_team_id
-    ]
+    team_objs: Final = [team for team in teams if team.team_id != updated_team_id]
 
     check_org_team_model_specific_limits(
         teams=team_objs,
@@ -1671,6 +1694,15 @@ class _OrgAllocation:
     data: UpdateTeamRequest
 
 
+_ORG_ALLOCATION_TX_TIMEOUT: Final = timedelta(seconds=30)
+
+
+def _team_update_tx(prisma_client: PrismaClient, org_allocation: "_OrgAllocation | None") -> "TransactionManager":
+    """Saves of one organization's teams queue on its allocation lock inside the transaction, so that wait must
+    fit in the transaction's timeout or the save fails with a 500."""
+    return prisma_client.tx(timeout=_ORG_ALLOCATION_TX_TIMEOUT) if org_allocation is not None else prisma_client.tx()
+
+
 async def _write_team_update(
     prisma_client: PrismaClient | None,
     team_id: str,
@@ -1681,7 +1713,7 @@ async def _write_team_update(
 ) -> "prisma_models.LiteLLM_TeamTable | None":
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
     if (rebases_windows or org_allocation is not None) and prisma_client is not None:
-        async with prisma_client.tx() as tx_ctx:
+        async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
             if org_allocation is not None:
                 await _recheck_org_guaranteed_throughput_locked(
@@ -4570,22 +4602,43 @@ async def _team_member_delete(
     return existing_team_row, tuple(fresh_members), tuple(new_team_members)
 
 
-async def _roster_user_id_for_email(
+async def _roster_user_ids_for_email(
     prisma_client: PrismaClient, roster: Sequence[Member], user_email: str | None
-) -> str | None:
-    """The first roster entry `/team/info` shows with this email: its roster email, else its user row's."""
+) -> tuple[str | None, ...]:
+    """The roster entries `/team/info` shows with this email, in roster order: its roster email, else its user row's."""
     if not user_email:
-        return None
-    users_with_email: Final = await _user_db(prisma_client).find_many(where={"user_email": user_email})
-    user_ids_with_email: Final = frozenset(user.user_id for user in users_with_email)
-    return next(
-        (
-            m.user_id
-            for m in roster
-            if m.user_email == user_email or (not m.user_email and m.user_id in user_ids_with_email)
-        ),
-        None,
+        return ()
+    no_roster_email_ids: Final = tuple(m.user_id for m in roster if not m.user_email and m.user_id is not None)
+    users_with_email: Final = await find_many_in(
+        UserRepository(prisma_client, use_writer=True).table,
+        "user_id",
+        no_roster_email_ids,
+        where={"user_email": user_email},
     )
+    user_ids_with_email: Final = frozenset(user.user_id for user in users_with_email)
+    return tuple(
+        m.user_id
+        for m in roster
+        if m.user_email == user_email or (not m.user_email and m.user_id in user_ids_with_email)
+    )
+
+
+async def _email_names_another_member(
+    prisma_client: PrismaClient, roster: Sequence[Member], user_id: str, user_email: str | None
+) -> bool:
+    """Whether `/team/info` shows this email on other roster entries and not on this user_id's."""
+    if not user_email:
+        return False
+    own_entries: Final = tuple(m for m in roster if m.user_id == user_id)
+    if any(m.user_email == user_email for m in own_entries):
+        return False
+    if any(not m.user_email for m in own_entries):
+        own_user: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(
+            where={"user_id": user_id}
+        )
+        if own_user is not None and own_user.user_email == user_email:
+            return False
+    return bool(await _roster_user_ids_for_email(prisma_client, roster, user_email))
 
 
 @router.post(
@@ -4633,7 +4686,9 @@ async def team_member_update(
     validate_budget_duration(data.budget_duration)
     validate_team_model_max_budget(data.model_max_budget, premium_user=premium_user)
 
-    _existing_team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": data.team_id})
+    _existing_team_row: Final = await TeamRepository(prisma_client, use_writer=True).table.find_unique(
+        where={"team_id": data.team_id}
+    )
 
     if _existing_team_row is None:
         raise HTTPException(
@@ -4654,17 +4709,29 @@ async def team_member_update(
             },
         )
 
+    roster: Final = existing_team_row.members_with_roles
     received_user_id: Final = (
         data.user_id
         if data.user_id is not None
-        else await _roster_user_id_for_email(prisma_client, existing_team_row.members_with_roles, data.user_email)
+        else next(iter(await _roster_user_ids_for_email(prisma_client, roster, data.user_email)), None)
     )
     if received_user_id is None:
         raise HTTPException(
             status_code=400,
             detail={"error": f"User id doesn't exist in team table. Data={data}"},
         )
-    existing_membership: Final = await _team_membership_db(prisma_client).find_unique(
+    if all(member.user_id != received_user_id for member in roster):
+        raise HTTPException(
+            status_code=404, detail={"error": f"User {received_user_id} is not a member of team {data.team_id}"}
+        )
+    if data.user_id is not None and await _email_names_another_member(
+        prisma_client, roster, data.user_id, data.user_email
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"user_id={received_user_id} and user_email={data.user_email} are different team members"},
+        )
+    existing_membership: Final = await TeamMembershipRepository(prisma_client, use_writer=True).table.find_unique(
         where={"user_id_team_id": {"user_id": received_user_id, "team_id": data.team_id}}
     )
     identified_budget_id: Final = existing_membership.budget_id if existing_membership is not None else None
@@ -7017,6 +7084,19 @@ async def list_team_v2(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _TeamsWithModelTable:
+    table: "TableActions[_RawTeamRow]"
+
+    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_RawTeamRow]:
+        return await self.table.find_many(where=where, include={"litellm_model_table": True})
+
+
+_TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
+ WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))
+ ORDER BY ctid"""
+
+
 async def _authorize_and_filter_teams(
     user_api_key_dict: UserAPIKeyAuth,
     user_id: str | None,
@@ -7078,16 +7158,25 @@ async def _authorize_and_filter_teams(
             if team.members_with_roles and any(m.get("user_id") == user_id for m in team.members_with_roles)
         ]
 
-    response: Final = await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True})
     if not user_id:
         # Proxy admin: all teams
-        return list(response)
+        return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
 
-    # Prisma can't filter JSON arrays, so membership is filtered in Python
+    member_team_ids: Final = [
+        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
+    ]
+    teams_by_id: Final = {
+        team.team_id: team
+        for team in await find_many_in(
+            _TeamsWithModelTable(_raw_team_db(TeamRepository(prisma_client))), "team_id", member_team_ids
+        )
+    }
     return [
         team
-        for team in response
-        if team.members_with_roles and any(m.get("user_id") == user_id for m in team.members_with_roles)
+        for team in (teams_by_id.get(team_id) for team_id in member_team_ids)
+        if team is not None
+        and team.members_with_roles
+        and any(m.get("user_id") == user_id for m in team.members_with_roles)
     ]
 
 
@@ -7761,6 +7850,35 @@ class _TeamDailyActivityScope(NamedTuple):
     api_key_filter: str | list[str] | None  # mutable-ok: downstream daily-activity signatures take str | list unions
 
 
+_EVERY_TEAM_ALIAS_SQL: Final = 'SELECT team_id, team_alias FROM "LiteLLM_TeamTable"'
+
+
+class _TeamAliasRow(TypedDict):
+    team_id: ReadOnly[str]
+    team_alias: ReadOnly[str | None]
+
+
+_TEAM_ALIAS_ROWS: Final = TypeAdapter(tuple[_TeamAliasRow, ...])
+
+
+async def _alias_metadata_of_every_team(
+    prisma_client: PrismaClient,
+) -> dict[str, dict[str, object]]:  # mutable-ok: entity_metadata_field shape
+    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await prisma_client.db.query_raw(_EVERY_TEAM_ALIAS_SQL))
+    return {row["team_id"]: {"team_alias": row["team_alias"]} for row in rows}
+
+
+async def _teams_named(
+    prisma_client: PrismaClient, team_ids: Sequence[str] | None, *, tolerate_database_outage: bool
+) -> Sequence["prisma_models.LiteLLM_TeamTable"]:
+    lookup: Final = (
+        find_many_in(_team_db(prisma_client), "team_id", team_ids)
+        if team_ids
+        else _team_db(prisma_client).find_many(where={})
+    )
+    return await unless_database_fails(lookup, [], "its team aliases") if tolerate_database_outage else await lookup
+
+
 async def resolve_team_daily_activity_scope(
     *,
     team_ids: str | None,
@@ -7805,17 +7923,17 @@ async def resolve_team_daily_activity_scope(
                         message=f"User does not belong to Team= {team_id}. Call `/user/info` to see user's teams",
                     )
 
-    ## Fetch team aliases and check team admin status
-    where_condition: Final[_TeamIdInFilter] = {}
-    if team_ids_list:
-        where_condition["team_id"] = {"in": list(team_ids_list)}
-    team_alias_lookup: Final = _team_db(prisma_client).find_many(where=where_condition)
-    team_aliases: Final = (
-        await unless_database_fails(team_alias_lookup, [], "its team aliases")
-        if user_api_key_has_admin_view(user_api_key_dict)
-        else await team_alias_lookup
+    has_admin_view: Final = user_api_key_has_admin_view(user_api_key_dict)
+    team_aliases: Final[Sequence[prisma_models.LiteLLM_TeamTable]] = (
+        ()
+        if has_admin_view and not team_ids_list
+        else await _teams_named(prisma_client, team_ids_list, tolerate_database_outage=has_admin_view)
     )
-    team_alias_metadata: Final = {t.team_id: {"team_alias": _as_object(t.team_alias)} for t in team_aliases}
+    team_alias_metadata: Final[dict[str, dict[str, object]]] = (  # mutable-ok: entity_metadata_field shape
+        await unless_database_fails(_alias_metadata_of_every_team(prisma_client), {}, "its team aliases")
+        if has_admin_view and not team_ids_list
+        else {t.team_id: {"team_alias": _as_object(t.team_alias)} for t in team_aliases}
+    )
 
     # Check if user is team admin or has /team/daily/activity permission
     # If not, filter by user's API keys.

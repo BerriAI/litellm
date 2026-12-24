@@ -28,6 +28,7 @@ from collections.abc import (
     Coroutine,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     Sequence,
@@ -198,6 +199,14 @@ from litellm.proxy.common_utils.callback_utils import (
 )
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401, RUF100  # legacy module exports
     realtime_request_body,
+)
+from litellm.proxy.common_utils.token_count_capability_drops import (
+    CHAT_ROUTE_PARAMS,
+    DroppingCompletionTarget,
+    PdfOnlyRequest,
+    dropped_tool_params,
+    inference_chat_params,
+    pdf_free_messages,
 )
 from litellm.proxy.common_utils.token_count_settings import (
     TOKENIZER_LOAD_MAX_RUNNING,
@@ -399,6 +408,7 @@ from litellm.constants import (
     DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL,
     DEFAULT_MAX_LRU_CACHE_SIZE,
     DEFAULT_MODEL_CREATED_AT_TIME,
+    JWT_SESSION_KEY_PREFIX,
     LITELLM_PROXY_ADMIN_NAME,
     LITELLM_PROXY_BUDGET_NAME,
     MONTHLY_SPEND_REPORT_JOB_ID,
@@ -587,6 +597,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     bill_detached_stream_drains_on_shutdown,
     close_guarded_stream,
     create_response,
+    first_stream_frame_refused,
     is_azure_model_router_request,
     log_llm_api_exception,
     open_sse_before_first_byte,
@@ -654,7 +665,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
 from litellm.proxy.common_utils.load_config_utils import BucketReadErrorLog, get_config_from_bucket
-from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, rendered_model_response
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
     CallerAliases,
@@ -852,6 +863,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     request_routing_metadata,
     request_served_model,
     sanitize_for_log,
+    should_auto_drop_params_for_agentic_cli,
 )
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
@@ -1085,6 +1097,7 @@ from litellm.proxy.pass_through_endpoints.openai_passthrough_endpoints import (
     router as openai_passthrough_router,
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
+    InitPassThroughEndpointHelpers,
     PassThroughRouteFailure,
     initialize_pass_through_endpoints,
 )
@@ -1155,6 +1168,7 @@ from litellm.proxy.ui_crud_endpoints.user_banner_endpoints import (
     router as user_banner_endpoints_router,
 )
 from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
+    LateStreamChunkHookWatch,
     PrismaClient,
     ProxyLogging,
     ProxyUpdateSpend,
@@ -3980,6 +3994,8 @@ async def _stored_budget_limits(entity_type: Litellm_EntityType, entity_id: str)
     """Read only: caching the row here could race a delete and put a just-deleted key back into the auth cache."""
     if prisma_client is None:
         return None
+    if entity_type == Litellm_EntityType.KEY and entity_id.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
+        return None
     absent_key: Final = budget_windows_absent_cache_key(entity_type.value, entity_id)
     if _budget_windows_absent_marker(absent_key) is True:
         return None
@@ -6227,6 +6243,38 @@ def _with_config_file_pass_through_endpoints(
             **resolved,
             "pass_through_endpoints": _pass_through_endpoints_beside_db(db_endpoints, config_endpoints),
         }
+    )
+
+
+def _methods_served_with_auth(endpoint: Mapping[str, SettingsJsonValue]) -> tuple[str, ...]:
+    path: Final = endpoint.get("path")
+    if not isinstance(path, str):
+        return ()
+    # an entry can answer methods it does not list, so check every method a route answers on its path
+    answered: Final = InitPassThroughEndpointHelpers.registered_methods(path)
+    return tuple(
+        method
+        for method in sorted(answered | {"HEAD"} if "GET" in answered else answered)
+        if InitPassThroughEndpointHelpers.serves_with_auth(path, method)
+    )
+
+
+def _with_auth_kept_where_served_with_auth(
+    endpoints: Sequence[SettingsJsonValue], paths: frozenset[object] | None = None
+) -> tuple[SettingsJsonValue, ...]:
+    """
+    ``endpoints`` followed by an auth-on entry for each path and methods whose serving route requires auth.
+    A request is open only when no entry serving it requires auth, so those methods keep requiring a key
+    while every other method keeps the auth its own entry sets.
+    """
+    guarded: Final = (
+        (endpoint.get("path"), _methods_served_with_auth(endpoint))
+        for endpoint in endpoints
+        if isinstance(endpoint, dict) and (paths is None or endpoint.get("path") in paths)
+    )
+    return (
+        *endpoints,
+        *({"path": path, "methods": list(methods), "auth": True} for path, methods in guarded if methods),
     )
 
 
@@ -9171,7 +9219,7 @@ class ProxyConfig:
     async def _apply_alert_to_webhook_url_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
         if "alert_to_webhook_url" in db_values and self.settings.source("alert_to_webhook_url") == "db":
             proxy_logging_obj.slack_alerting_instance.update_values(
-                alert_to_webhook_url=self.settings.get("alert_to_webhook_url"), llm_router=llm_router
+                alert_to_webhook_url=db_values["alert_to_webhook_url"], llm_router=llm_router
             )
 
     async def _apply_plugins_setting(self, db_values: Mapping[str, SettingsJsonValue]) -> None:
@@ -9192,11 +9240,14 @@ class ProxyConfig:
         )
 
     async def serve_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> None:
-        self._publish_pass_through_endpoints(db_endpoints)
-        _log_pass_through_route_failures(
-            await initialize_pass_through_endpoints(
-                pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
-            )
+        # A route still serving its last working version keeps requiring auth, whatever the save that failed says
+        self._publish_pass_through_endpoints(_with_auth_kept_where_served_with_auth(db_endpoints))
+        failures: Final = await initialize_pass_through_endpoints(
+            pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
+        )
+        _log_pass_through_route_failures(failures)
+        self._publish_pass_through_endpoints(
+            _with_auth_kept_where_served_with_auth(db_endpoints, frozenset(failure.path for failure in failures))
         )
 
     _serve_pass_through_endpoints = serve_pass_through_endpoints
@@ -11773,11 +11824,13 @@ async def _apply_streaming_chunk_hooks(
         str_so_far=str_so_far if str_so_far else None,
     )
 
-    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
-        response_str: Final = litellm.get_response_string(response_obj=chunk)
-        str_so_far += response_str
+    return chunk, str_so_far + _model_chunk_text(chunk)
 
-    return chunk, str_so_far
+
+def _model_chunk_text(chunk: object) -> str:
+    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
+        return litellm.get_response_string(response_obj=chunk)
+    return ""
 
 
 async def _through_chunk_hooks(
@@ -12118,11 +12171,13 @@ async def async_data_generator(
         # ``async_post_call_streaming_iterator_hook`` or has
         # ``apply_guardrail``; the per-chunk hook (which builds ``str_so_far``
         # and calls ``async_post_call_streaming_hook``) is only needed when
-        # there is an active CustomGuardrail or a class that overrides the
-        # per-chunk hook. Coalescing them into a single flag forced wasted
+        # a class overrides the per-chunk hook. Coalescing them into a single flag forced wasted
         # ``get_response_string`` work per chunk on every deployment that
         # happened to ship a streaming-iterator override (the default).
-        needs_per_chunk_hook: Final = not restores_reply and proxy_logging_obj.needs_per_chunk_streaming_hook()
+        needs_per_chunk_hook = (  # rebind-ok: can turn on mid-stream
+            not restores_reply and proxy_logging_obj.needs_per_chunk_streaming_hook()
+        )
+        late_hook_watch: Final = LateStreamChunkHookWatch(hook_needed_at_start=restores_reply or needs_per_chunk_hook)
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
         strip_stream_usage: Final = bool(request_data.get("_litellm_strip_stream_usage"))
@@ -12160,6 +12215,11 @@ async def async_data_generator(
                 continue
             chunk = item
             chunk_received_at = time.perf_counter()
+            if not needs_per_chunk_hook:
+                text_before_hook = late_hook_watch.text_sent_before_hook_appeared(chunk, _model_chunk_text)
+                if text_before_hook is not None:
+                    needs_per_chunk_hook = True
+                    _str_so_far = text_before_hook
             if needs_per_chunk_hook:
                 ### CALL HOOKS ### - modify outgoing data
                 chunk, _str_so_far = await _apply_streaming_chunk_hooks(
@@ -12372,6 +12432,7 @@ async def async_data_generator(
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
             left_before_provider_output=client_disconnected
             and not provider_output_taken
+            and not first_stream_frame_refused(request)
             and not withheld_provider_output(_UNTYPED_VALUE.validate_python(response)),
         )
 
@@ -13611,8 +13672,11 @@ class ProxyStartupEvent:
                 default_days=lambda: configured_key_expiry_alert_days(current_general_settings()),
                 pod_lock_manager=proxy_logging_obj.db_spend_update_writer.pod_lock_manager,
             )
-        except Exception:  # noqa: BLE001  # a setup failure must not stop later background jobs registering
-            verbose_proxy_logger.exception("Failed to set up key expiry alert job")
+        except Exception as e:  # noqa: BLE001  # a setup failure must not stop later background jobs registering
+            if isinstance(e, ModuleNotFoundError) and e.name == "litellm_enterprise":
+                verbose_proxy_logger.debug("Enterprise package not installed, skipping key expiry alerts")
+            else:
+                verbose_proxy_logger.exception("Failed to set up key expiry alert job")
             return None
 
     @classmethod
@@ -15181,7 +15245,7 @@ async def embeddings(
             version=version,
         )
 
-        return response
+        return rendered_model_response(response, fastapi_response)
     except Exception as e:
         raise await base_llm_response_processor.handle_llm_api_exception(
             e=_embedding_block_exception(e) if isinstance(e, ModifyResponseException) else e,
@@ -16247,6 +16311,7 @@ from litellm.repositories.verification_token_repository import VerificationToken
 from litellm.responses.litellm_completion_transformation.count_request import (
     COUNTED_CHAT_PARAMS,
     ChatCountBridgeError,
+    ChatCountRequest,
     chat_count_request,
     counted_chat_params,
     with_provider_file_ids,
@@ -16396,7 +16461,7 @@ async def _with_resolved_credentials(deployment: Mapping[str, object] | None) ->
 
 _DEPLOYMENT_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
 _COUNT_OPTION_DEFAULTS: Final = TypeAdapter(Mapping[str, JsonValue])
-_REQUEST_DROP_SETTINGS: Final = ("drop_params", "additional_drop_params")
+_REQUEST_DROP_SETTINGS: Final = ("drop_params", "additional_drop_params", "allowed_openai_params")
 
 
 def _count_options_with_defaults(
@@ -16406,6 +16471,14 @@ def _count_options_with_defaults(
         {name: defaults[name] for name in COUNT_TOKEN_OPTION_NAMES if defaults.get(name) is not None}
     )
     return MappingProxyType(without_dropped_paths({**default_options, **count_options}, additional_drop_params))
+
+
+def _responses_drop_settings(responses_request: Mapping[str, object] | None) -> Mapping[str, object]:
+    return {
+        name: responses_request[name]
+        for name in _REQUEST_DROP_SETTINGS
+        if responses_request is not None and name in responses_request
+    }
 
 
 def _cleared_reasoning_effort(request: TokenCountRequest) -> Mapping[str, JsonValue]:
@@ -17481,6 +17554,17 @@ async def token_counter(
         user_api_key_dict: the caller, whose team picks the deployment the count runs on
     """
     call_id: Final = resolve_litellm_call_id(litellm_call_id)
+    caller_set_drop_params: Final = "drop_params" in request.model_fields_set
+    auto_drop_params: Final = should_auto_drop_params_for_agentic_cli(
+        http_request.headers.get("user-agent", ""), caller_set_drop_params, proxy_config
+    )
+    sent_drop_params: Final = (
+        {"drop_params": True}
+        if auto_drop_params
+        else {"drop_params": request.drop_params}
+        if caller_set_drop_params
+        else {}
+    )
     match google_token_count_request(request):
         case ProxyException() as invalid_body:
             raise with_litellm_call_id(rejected_token_count(invalid_body, call_id, request.model), call_id)
@@ -17494,13 +17578,14 @@ async def token_counter(
                             **{
                                 name: value
                                 for name, value in (
-                                    ("drop_params", counted_request.drop_params),
                                     ("additional_drop_params", counted_request.additional_drop_params),
+                                    ("allowed_openai_params", counted_request.allowed_openai_params),
                                     ("instructions", counted_request.instructions),
                                     ("extra_body", counted_request.extra_body),
                                 )
                                 if value is not None
                             },
+                            **sent_drop_params,
                             **_cleared_reasoning_effort(counted_request),
                         }
                     ),
@@ -17686,6 +17771,79 @@ def _with_chat_timeout(litellm_params: Mapping[str, object]) -> Mapping[str, obj
     return {**litellm_params, "timeout": llm_router.settings().timeout_for(litellm_params)}
 
 
+def _reaches_completion(
+    deployment: _TokenCountDeployment,
+    request_model: str,
+    responses_request: Mapping[str, object] | None,
+    messages_format: TokenCountMessagesFormat,
+    request_params: Mapping[str, object],
+) -> bool:
+    match messages_format:
+        case "anthropic":
+            return _messages_route(deployment, request_model, request_params) == Target.CHAT_COMPLETIONS
+        case "openai":
+            return responses_request is None or not _serves_native_responses(
+                deployment, request_model, responses_request
+            )
+
+
+def _dropping_completion_target(
+    deployment: _TokenCountDeployment,
+    request_model: str,
+    responses_request: Mapping[str, object] | None,
+    messages_format: TokenCountMessagesFormat,
+    count_deployment: Mapping[str, object] | None,
+    request_params: Mapping[str, object],
+) -> DroppingCompletionTarget | None:
+    if not deployment_drops_params(count_deployment) or not _reaches_completion(
+        deployment, request_model, responses_request, messages_format, request_params
+    ):
+        return None
+    served_by: Final = _deployment_llm_provider(deployment, request_model, responses_request)
+    if served_by is None:
+        return None
+    model, custom_llm_provider = served_by
+    return DroppingCompletionTarget(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        model_info=deployment.get("model_info"),
+        base_model=_inference_base_model(deployment, responses_request or {}),
+        litellm_params=_DEPLOYMENT_LITELLM_PARAMS.validate_python((count_deployment or {}).get("litellm_params") or {}),
+        api_base=_deployment_api_base(deployment, responses_request),
+    )
+
+
+_CountMessage = TypeVar("_CountMessage", bound=Mapping[str, object])
+
+
+def _refusing_pdf_only_requests(
+    readable_messages: tuple[_CountMessage, ...] | PdfOnlyRequest | None, responses_request: Mapping[str, object] | None
+) -> tuple[_CountMessage, ...] | None:
+    if isinstance(readable_messages, PdfOnlyRequest):
+        raise ProxyException(
+            message=readable_messages.message,
+            type="invalid_request_error",
+            param="messages" if responses_request is None else "input",
+            code=400,
+        )
+    return readable_messages
+
+
+def _chat_count_without_drops(
+    chat_count: ChatCountRequest,
+    readable_messages: tuple[Mapping[str, object], ...] | None,
+    dropped_tools: frozenset[str],
+) -> ChatCountRequest:
+    return replace(
+        chat_count,
+        messages=chat_count.messages if readable_messages is None else readable_messages,
+        tools=None if "tools" in dropped_tools else chat_count.tools,
+        params=MappingProxyType(
+            {name: value for name, value in chat_count.params.items() if name not in dropped_tools}
+        ),
+    )
+
+
 async def _count_request_tokens(
     request: TokenCountRequest,
     count_route: CountRoute,
@@ -17748,7 +17906,11 @@ async def _count_request_tokens(
         if _model is not None:
             model_to_use = _model
 
-    sent_params: Final[Mapping[str, object]] = {**_router_default_litellm_params(llm_router), **request_litellm_params}
+    sent_params: Final[Mapping[str, object]] = {
+        **_router_default_litellm_params(llm_router),
+        **_responses_drop_settings(responses_request),
+        **request_litellm_params,
+    }
     count_deployment: Final = _deployment_with_request_drop_settings(deployment, sent_params)
     count_litellm_params: Final = _DEPLOYMENT_LITELLM_PARAMS.validate_python(
         (count_deployment or {}).get("litellm_params") or {}
@@ -17772,7 +17934,43 @@ async def _count_request_tokens(
     prompt_as_message: Final = prompt_as_turn or (
         prompt_only and custom_llm_provider in _PROVIDERS_COUNTING_WITHOUT_MESSAGES
     )
-    request_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
+    completion_target: Final = _dropping_completion_target(
+        deployment_view, request.model, responses_request, messages_format, count_deployment, count_litellm_params
+    )
+    sent_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
+    continues_conversation: Final = bool(_responses_routing_kwargs(responses_request).get("previous_response_id"))
+    readable_messages: Final = (
+        None
+        if sent_messages is None
+        else _refusing_pdf_only_requests(
+            await pdf_free_messages(
+                sent_messages, messages_format, completion_target, continues_conversation=continues_conversation
+            ),
+            responses_request,
+        )
+    )
+    request_messages: Final = sent_messages if readable_messages is None else list(readable_messages)
+    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
+    dropped_tools: Final = dropped_tool_params(
+        completion_target,
+        inference_chat_params(
+            request.model_dump(include=set(CHAT_ROUTE_PARAMS), exclude_none=True),
+            messages_format,
+            count_options,
+            responses_request,
+            completion_target,
+        ),
+        # TODO: generateContent sends what additional_drop_params names, so a Google-format count keeps it until
+        # that inference route drops it too
+        frozenset() if contents is not None else count_policy.additional_drop_params,
+    )
+    count_tools: Final = None if "tools" in dropped_tools else _COUNT_TOOLS.validate_python(tools)
+    capability_request: Final = request.model_copy(
+        update={
+            **({} if readable_messages is None else {"messages": request_messages}),
+            **({"tools": None} if "tools" in dropped_tools else {}),
+        }
+    )
     request_system: Final = _counted_request_system(system, messages_format, count_deployment)
     local_count_error: Final = malformed_text_count_error(request_messages, messages_format, count_deployment)
     malformed_messages: Final = (
@@ -17796,7 +17994,7 @@ async def _count_request_tokens(
             route,
             request_messages,
             request_system,
-            _COUNT_TOOLS.validate_python(tools),
+            count_tools,
             messages_format,
             context_edits,
             deployment_view,
@@ -17841,11 +18039,22 @@ async def _count_request_tokens(
     )
     if isinstance(chat_count, ChatCountBridgeError):
         raise ProxyException(message=chat_count.message, type="invalid_request_error", param=chat_count.param, code=400)
+    counted_chat: Final = (
+        None
+        if chat_count is None
+        else _chat_count_without_drops(
+            chat_count,
+            _refusing_pdf_only_requests(
+                await pdf_free_messages(chat_count.messages, "openai", completion_target, continues_conversation=False),
+                responses_request,
+            ),
+            dropped_tools,
+        )
+    )
     native_responses: Final = responses_request is not None and _serves_native_responses(
         deployment_view, request.model, responses_request
     )
-    count_tools: Final = _COUNT_TOOLS.validate_python(tools)
-    provider_carries_tools: Final = sends_function_tools(count_tools if chat_count is None else chat_count.tools)
+    provider_carries_tools: Final = sends_function_tools(count_tools if counted_chat is None else counted_chat.tools)
     openai_model: Final = deployment_openai_model(deployment_view)
     template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
     tool_section: Final = chat_template_tool_section(template_model)
@@ -17860,8 +18069,7 @@ async def _count_request_tokens(
         if count_tools is None
         else list(_with_strict_by_default(count_tools) if strict_by_default else count_tools)
     )
-    count_policy: Final = _count_drop_policy(deployment_view, {**request_litellm_params, **(responses_request or {})})
-    host_tool_choice: Final = None if "tool_choice" in count_policy.additional_drop_params else request.tool_choice
+    host_tool_choice: Final = None if "tool_choice" in dropped_tools else request.tool_choice
     sent_tool_choice: Final = (
         host_tool_choice
         if isinstance(host_tool_choice, (str, Mapping))
@@ -17875,10 +18083,12 @@ async def _count_request_tokens(
     )
     counted_carries_tools: Final = provider_carries_tools and not host_omits_tools
     chat_params: Final[Mapping[str, JsonValue]] = (
-        chat_count.params
-        if chat_count is not None
+        counted_chat.params
+        if counted_chat is not None
         else counted_chat_params(
-            request.model_dump(include=set(COUNTED_CHAT_PARAMS), exclude_none=True),
+            request.model_dump(
+                include={name for name in COUNTED_CHAT_PARAMS if name not in dropped_tools}, exclude_none=True
+            ),
             deployment_defaults,
             (),
             drop_policy(count_litellm_params),
@@ -17905,8 +18115,8 @@ async def _count_request_tokens(
                 provider_counter,
                 custom_llm_provider,
                 messages=(
-                    [dict(message) for message in chat_count.messages]
-                    if chat_count is not None
+                    [dict(message) for message in counted_chat.messages]
+                    if counted_chat is not None
                     else [{"role": "user", "content": prompt}]
                     if prompt_as_message
                     else inference_messages
@@ -17918,8 +18128,8 @@ async def _count_request_tokens(
                     None
                     if host_omits_tools
                     else request_tools
-                    if chat_count is None
-                    else [dict(tool) for tool in chat_count.tools or ()] or None
+                    if counted_chat is None
+                    else [dict(tool) for tool in counted_chat.tools or ()] or None
                 ),
                 system=(
                     system_without_claude_code_billing_header(inference_system)
@@ -17972,7 +18182,7 @@ async def _count_request_tokens(
         else await _bridged_request_view(
             request_messages,
             request_system,
-            _COUNT_TOOLS.validate_python(tools),
+            count_tools,
             messages_format,
             replace(context_edits, drop_invalid_edits=False),
             deployment_view,
@@ -18028,7 +18238,7 @@ async def _count_request_tokens(
         if responses_request is None
         else _without_caller_instructions_message(local_messages, responses_request)
     )
-    prompt_turn: Final = prompt_as_turn or (prompt_only and not (system_message is None and not tools))
+    prompt_turn: Final = prompt_as_turn or (prompt_only and not (system_message is None and not count_tools))
     typed_messages: Final = cast(  # cast-ok: request messages are raw chat-shaped dicts that token_counter normalizes
         Sequence[AllMessageValues] | None,
         [{"role": "user", "content": prompt}] if prompt_turn else (None if prompt_only else conversation_messages),
@@ -18051,9 +18261,9 @@ async def _count_request_tokens(
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
     exact: Final = (
         await _kimi_k3_count(
-            request
+            capability_request
             if counted_view is None
-            else request.model_copy(update={"messages": local_messages, "system": local_system}),
+            else capability_request.model_copy(update={"messages": local_messages, "system": local_system}),
             messages_format,
             model_to_use,
             kimi_k3_messages,
@@ -18292,6 +18502,14 @@ async def non_admin_all_models(
     return unique_models
 
 
+def _ids_and_owning_teams(deployments: Iterable[DeploymentTypedDict]) -> Iterator[tuple[str, str | None]]:
+    for deployment in deployments:
+        model_id: object = deployment.get("model_info", {}).get("id")
+        owning_team: object = deployment.get("model_info", {}).get("team_id")
+        if isinstance(model_id, str):
+            yield model_id, owning_team if isinstance(owning_team, str) else None
+
+
 def _add_team_models_to_all_models(
     team_db_objects_typed: list[LiteLLM_TeamTable],
     llm_router: Router,
@@ -18302,32 +18520,29 @@ def _add_team_models_to_all_models(
     team_models: Final[dict[str, set[str]]] = {}
     registry: Final = llm_router.registry()
     proxy_model_list: Final = registry.names()
+    deployed_model_names: Final = frozenset(proxy_model_list)
     model_access_groups: Final = registry.access_groups()
+    any_team_reaches_every_model: Final = any(
+        not team.models or SpecialModelNames.all_proxy_models.value in team.models for team in team_db_objects_typed
+    )
+    deployment_ids_and_owning_teams: Final = tuple(
+        _ids_and_owning_teams((registry.deployments() or ()) if any_team_reaches_every_model else ())
+    )
 
     for team_object in team_db_objects_typed:
         if (
             not team_object.models  # None or empty list = all model access
             or SpecialModelNames.all_proxy_models.value in team_object.models
         ):
-            model_list = registry.deployments()
-            if model_list is not None:
-                for model in model_list:
-                    model_id = model.get("model_info", {}).get("id", None)
-                    if model_id is None:
-                        continue
-                    # if team model id set, check if team id in user_teams
-                    team_model_id = model.get("model_info", {}).get("team_id", None)
-                    can_add_model = False
-                    if team_model_id is None or team_model_id in team_object.team_id:
-                        can_add_model = True
-
-                    if can_add_model:
-                        team_models.setdefault(model_id, set()).add(team_object.team_id)
+            for model_id, team_model_id in deployment_ids_and_owning_teams:
+                if team_model_id is None or team_model_id in team_object.team_id:
+                    team_models.setdefault(model_id, set()).add(team_object.team_id)
         else:
             resolved_model_names = get_team_models(
                 team_models=team_object.models,
                 proxy_model_list=proxy_model_list,
                 model_access_groups=model_access_groups,
+                deployed_model_names=deployed_model_names,
             )
             for model_name in resolved_model_names:
                 _models = registry.deployments(model_name=model_name, team_id=team_object.team_id)
@@ -21913,7 +22128,7 @@ async def onboarding(invite_link: str, request: Request):
         master_key,
         algorithm="HS256",
     )
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(user_obj.user_role)
 
     returned_ui_token_object: Final = ReturnedUITokenObject(
         user_id=user_obj.user_id,
@@ -22025,7 +22240,7 @@ async def _generate_onboarding_ui_session_token(user_obj: _UserTableRow) -> str:
 
     from litellm.types.proxy.ui_sso import ReturnedUITokenObject
 
-    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation()
+    disabled_non_admin_personal_key_creation: Final = get_disabled_non_admin_personal_key_creation(user_obj.user_role)
     returned_ui_token_object: Final = ReturnedUITokenObject(
         user_id=user_obj.user_id,
         key=key,
@@ -24006,6 +24221,7 @@ async def get_config(
 
         # Check if slack alerting is on
         _alerting: Final = _general_settings.get("alerting", [])
+        _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.selected_alert_types()
         alerting_data: Final = []
         if "slack" in _alerting:
             _slack_values, _ = resolve_fields(
@@ -24013,10 +24229,9 @@ async def get_config(
             )
             _slack_env_vars: Final = _apply_alerting_env_role_gate(_slack_values, is_full_admin)
 
-            _alerting_types: Final = proxy_logging_obj.slack_alerting_instance.selected_alert_types()
             _all_alert_types: Final = proxy_logging_obj.slack_alerting_instance._all_possible_alert_types()
             _alerts_to_webhook: Final = _apply_webhook_role_gate(
-                proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url, is_full_admin
+                proxy_logging_obj.slack_alerting_instance.saved_alert_to_webhook_url, is_full_admin
             )
             alerting_data.append(
                 {
@@ -24057,7 +24272,9 @@ async def get_config(
             "status": "success",
             "callbacks": _data_to_return,
             "alerts": alerting_data,
+            "alert_types": _alerting_types,
             "active_alerting_destinations": tuple(_alerting),
+            "alerting_set_in_config": proxy_config.settings.owned_by_config("alerting"),
             **({"agent_change_alerts": True} if change_requests_enabled() else {}),
             "router_settings": _router_settings,
             "available_callbacks": all_available_callbacks,
