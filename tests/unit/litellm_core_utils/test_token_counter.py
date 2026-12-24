@@ -5313,7 +5313,7 @@ def test_token_counter_counts_top_level_thinking_blocks(as_tuple: bool) -> None:
     ],
     ids=["whitespace_block", "shorter_block"],
 )
-def test_token_counter_never_counts_less_than_the_echoed_reasoning_content(
+def test_token_counter_counts_the_echoed_reasoning_content_once_beside_a_shorter_block(
     thinking_blocks: list[dict[str, str]],
 ) -> None:
     reasoning: Final = "Let me check every single detail carefully before answering the question."
@@ -5323,7 +5323,7 @@ def test_token_counter_never_counts_less_than_the_echoed_reasoning_content(
     reasoning_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_reasoning])
     both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
 
-    assert both_count >= reasoning_count
+    assert both_count == reasoning_count
 
 
 def test_token_counter_counts_reasoning_content_once_beside_blocks_with_no_thinking_text() -> None:
