@@ -62,6 +62,7 @@ from litellm.constants import (
 from litellm.integrations.custom_guardrail import MCP_SERVER_GUARDRAILS_KEY
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
@@ -4124,13 +4125,15 @@ async def _execute_mcp_server_tool_call(
         if virtual_tool_result is not None:
             return virtual_tool_result
 
-        # Create a body date for logging
-        body_data: Final = {"name": params.name, "arguments": params.arguments}
         # Set trace/session id from raw_headers so spend logs and logging_obj stay consistent (same as A2A)
         chain_id: Final = get_chain_id_from_headers(raw_headers)
-        if chain_id:
-            body_data["litellm_trace_id"] = chain_id
-            body_data["litellm_session_id"] = chain_id
+        chain_ids: Final = {
+            "litellm_trace_id": chain_id,
+            "litellm_session_id": chain_id,
+            **sent_session_kwargs({"metadata": {"headers": raw_headers}}),
+        }
+        # Create a body date for logging
+        body_data: Final = {"name": params.name, "arguments": params.arguments, **(chain_ids if chain_id else {})}
 
         request: Final = build_synthetic_mcp_request(
             path="/mcp/tools/call",
