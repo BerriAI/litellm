@@ -9,6 +9,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Sequence
 from itertools import chain
+from types import SimpleNamespace
 from typing import Final, Literal
 from unittest.mock import patch
 
@@ -22,7 +23,8 @@ from litellm.caching.dual_cache import DualCache
 
 from fastapi import HTTPException
 
-from litellm.exceptions import GuardrailRaisedException
+from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
+from litellm.exceptions import GuardrailRaisedException, ModifyResponseException
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import update_messages_with_model_file_ids
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.proxy._types import UserAPIKeyAuth
@@ -2018,36 +2020,88 @@ class TestToolPermissionGuardrailContainerUploads:
         assert excinfo.value.detail["guardrail_name"] == "container-uploads"
         assert "'deny_code'" in excinfo.value.detail["detection_message"]
 
+    async def _outcome(self, guardrail: ToolPermissionGuardrail, request: dict[str, object]) -> str:
+        try:
+            await self._deployment_call(guardrail, request)
+        except HTTPException:
+            return "rejected"
+        except ModifyResponseException as replaced:
+            return f"replaced: {replaced.message}"
+        return "through"
+
+    def _pipeline_request(self, mode: str, step: PipelineStep) -> dict[str, object]:
+        return {
+            **self._request(),
+            "metadata": {
+                "_guardrail_pipelines": [("monitor-tools", GuardrailPipeline(mode=mode, steps=[step]))],
+                "_pipeline_managed_guardrails": frozenset({step.guardrail}),
+            },
+        }
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("pipeline_mode", "on_fail", "rejected"),
+        ("pipeline_mode", "step", "outcome"),
         [
-            ("pre_call", "allow", False),
-            ("pre_call", "next", False),
-            ("pre_call", "block", True),
-            ("pre_call", "modify_response", True),
-            ("post_call", "allow", True),
+            ("pre_call", PipelineStep(guardrail="container-uploads", on_fail="allow"), "through"),
+            ("pre_call", PipelineStep(guardrail="container-uploads", on_fail="next"), "through"),
+            ("pre_call", PipelineStep(guardrail="container-uploads", on_fail="block"), "rejected"),
+            (
+                "pre_call",
+                PipelineStep(
+                    guardrail="container-uploads",
+                    on_fail="modify_response",
+                    modify_response_message="Files need review first",
+                ),
+                "replaced: Files need review first",
+            ),
+            ("post_call", PipelineStep(guardrail="container-uploads", on_fail="allow"), "rejected"),
         ],
+        ids=["allow", "next", "block", "modify_response", "post_call_pipeline"],
     )
-    async def test_follows_the_failure_action_of_the_pipeline_step_that_runs_this_guardrail(
-        self, pipeline_mode: str, on_fail: str, rejected: bool
+    async def test_follows_the_failure_action_of_the_pipeline_step_that_ran_this_guardrail(
+        self, pipeline_mode: str, step: PipelineStep, outcome: str
     ) -> None:
         guardrail = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
         )
-        pipeline = GuardrailPipeline(
-            mode=pipeline_mode, steps=[PipelineStep(guardrail="container-uploads", on_fail=on_fail)]
-        )
-        request = {
-            **self._request(),
-            "metadata": {
-                "_guardrail_pipelines": [("monitor-tools", pipeline)],
-                "_pipeline_managed_guardrails": frozenset({"container-uploads"}),
-            },
-        }
+        request = self._pipeline_request(pipeline_mode, step)
         guardrail.mark_pre_call_hook_ran(request)
 
-        assert await self._rejects(guardrail, request) == rejected
+        assert await self._outcome(guardrail, request) == outcome
+
+    @pytest.mark.asyncio
+    async def test_logs_a_file_a_pipeline_lets_through_as_an_intervention(self) -> None:
+        guardrail = self._guardrail(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
+        )
+        request = self._pipeline_request("pre_call", PipelineStep(guardrail="container-uploads", on_fail="allow"))
+        guardrail.mark_pre_call_hook_ran(request)
+
+        await self._deployment_call(guardrail, request)
+
+        logged = request["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_status"] for entry in logged] == ["guardrail_intervened"]
+
+    @pytest.mark.asyncio
+    async def test_lets_through_a_file_when_the_pipeline_ended_before_this_guardrail_ran(self) -> None:
+        guardrail = self._guardrail(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=True
+        )
+        request = self._pipeline_request("pre_call", PipelineStep(guardrail="container-uploads", on_fail="block"))
+
+        assert await self._outcome(guardrail, request) == "through"
+
+    @pytest.mark.asyncio
+    async def test_keeps_a_rejected_file_out_of_the_deployment_health_metrics(self) -> None:
+        guardrail = self._guardrail([{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}])
+        litellm_params: dict[str, object] = {}
+        request = {
+            **self._request(),
+            "litellm_logging_obj": SimpleNamespace(model_call_details={"litellm_params": litellm_params}),
+        }
+
+        assert await self._outcome(guardrail, request) == "rejected"
+        assert litellm_params[PROXY_REJECTED_BEFORE_ROUTING_KEY] is True
 
     @pytest.mark.asyncio
     async def test_records_the_rejection_for_guardrail_logs(self) -> None:
