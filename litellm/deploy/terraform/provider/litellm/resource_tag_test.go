@@ -485,16 +485,22 @@ func TestResourceLiteLLMTagDelete(t *testing.T) {
 	}
 }
 
-// count and for_each can only depend on values known at plan time, and a
-// Computed attribute left out of the config is unknown until apply.
-func TestResourceLiteLLMTag_BudgetAttributesStayKnownAtPlan(t *testing.T) {
-	for _, key := range []string{"budget_id", "model_max_budget"} {
-		if resourceLiteLLMTag().Schema[key].Computed {
-			t.Errorf("%s must not be Computed: count or for_each on it fails with an unknown value at plan", key)
+// count and for_each can only depend on values known at plan time, so a new
+// tag must not plan budget_id or model_max_budget as known after apply.
+func TestResourceLiteLLMTag_CreatePlanKeepsBudgetAttributesKnown(t *testing.T) {
+	for _, config := range []map[string]interface{}{
+		{"name": "prod"},
+		{"name": "prod", "tpm_limit": 100},
+	} {
+		diff, err := resourceLiteLLMTag().Diff(context.Background(), nil, terraform.NewResourceConfigRaw(config), nil)
+		if err != nil {
+			t.Fatalf("diff failed: %v", err)
 		}
-	}
-	if resourceLiteLLMTag().CustomizeDiff != nil {
-		t.Error("litellm_tag must not plan budget_id as known after apply")
+		for _, key := range []string{"budget_id", "model_max_budget"} {
+			if attr := diff.Attributes[key]; attr != nil && attr.NewComputed {
+				t.Errorf("config %v: %s is planned as known after apply, so count or for_each on it fails at plan", config, key)
+			}
+		}
 	}
 }
 

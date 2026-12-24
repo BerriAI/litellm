@@ -150,6 +150,8 @@ func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema
 // A tag that links an existing budget through budget_id shares it with every
 // other entity on that budget. A limit the tag declares that the linked budget
 // does not hold is not planned, so the tag never writes into the shared budget.
+// The SDK stores an unset number as 0, so a limit the linked budget holds as 0
+// cannot be told apart from one it lacks and is not planned either.
 func tagSuppressLimitAbsentFromLinkedBudget(_, oldValue, _ string, d *schema.ResourceData) bool {
 	return (oldValue == "" || oldValue == "0") && tagLinksConfiguredBudget(d)
 }
