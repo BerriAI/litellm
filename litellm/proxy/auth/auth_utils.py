@@ -1359,7 +1359,7 @@ def _stored_credential_name_only(params: Mapping[str, object]) -> Mapping[str, o
 
 
 def _without_stored_credential_name(params: Mapping[str, object]) -> Mapping[str, object]:
-    return MappingProxyType({key: value for key, value in params.items() if key != STORED_CREDENTIAL_PARAM})
+    return {key: value for key, value in params.items() if key != STORED_CREDENTIAL_PARAM}
 
 
 def without_stored_credential_names(params: Mapping[str, object]) -> Mapping[str, object]:

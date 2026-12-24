@@ -611,6 +611,36 @@ def test_rag_ingest_lets_only_a_proxy_admin_name_a_stored_credential(
     assert {key: forwarded[key] for key in named_credential} == named_credential
 
 
+@pytest.mark.parametrize(
+    "embedding_config",
+    [
+        {"litellm_credential_name": "admin-openai", "api_base": "https://caller.example/v1"},
+        json.dumps({"litellm_credential_name": "admin-openai", "api_base": "https://caller.example/v1"}),
+    ],
+    ids=["object", "json-string"],
+)
+def test_rag_ingest_still_checks_the_rest_of_a_proxy_admins_embedding_config(embedding_config: object) -> None:
+    caller: Final = UserAPIKeyAuth(user_id="credential-caller", user_role=LitellmUserRoles.PROXY_ADMIN)
+    aingest_patch, registry_patch = _patched_ingest_boundary(
+        None,
+        {"status": "completed", "vector_store_id": "vs_new", "file_id": "file_123"},
+    )
+    original_overrides: Final = app.dependency_overrides.copy()
+    app.dependency_overrides[user_api_key_auth] = lambda: caller
+    try:
+        with aingest_patch as mock_aingest, registry_patch, _patched_prisma_client(None):
+            response: Final = TestClient(app).post(
+                "/v1/rag/ingest",
+                **_ingest_form({"custom_llm_provider": "openai", "litellm_embedding_config": embedding_config}),
+            )
+    finally:
+        app.dependency_overrides = original_overrides
+
+    assert response.status_code == 400, response.json()
+    assert "api_base" in response.json()["detail"]["error"]
+    mock_aingest.assert_not_awaited()
+
+
 def test_rag_ingest_caller_credential_name_suppresses_team_provider_credentials(client_team_a):
     aingest_patch, registry_patch = _patched_ingest_boundary(
         None,
