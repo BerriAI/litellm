@@ -11,9 +11,10 @@ limits, mode, display name and service tiers: ``router-core/src/group_info.rs``)
 counters' keys are the ``router_usage`` store's. What lives in this process is answered here as a
 query asks for it, at query time: the cost map (``get_model_info``, ``litellm.model_cost``),
 provider resolution, the wildcard pattern routes, what the background refresh discovered, and a
-group deployment's validated params, supported params, endpoints, fast mode and reasoning efforts.
-``ModelGroupInfo`` is built here from the group's first deployment (its validation is the model's,
-and a field whose value it rejects takes its default) and takes what router-core's merge assigned.
+group deployment's validated params, supported params, endpoints, fast mode and reasoning efforts,
+and its model info as ``ModelGroupInfo`` validates each field.
+``ModelGroupInfo`` is built here from the group's first deployment (its validation is the model's)
+and takes what router-core's merge assigned.
 
 Still the Python router core's rules here: the model group alias a group-info query resolves
 first (the alias map is the registry's live Python objects), the cache of discovered limits, the
@@ -25,7 +26,7 @@ import builtins
 import dataclasses
 import math
 from collections.abc import Callable, Mapping, Sequence
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
@@ -156,37 +157,68 @@ def _without_unpriced_bedrock_base_model(entry: object) -> object:
     return without(mapping, "base_model")
 
 
+@cache
+def _group_field_adapter(field: str) -> TypeAdapter[object]:
+    return TypeAdapter(ModelGroupInfo.model_fields[field].annotation)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Readable:
+    value: object
+
+
+def _as_group_field(field: str, value: object) -> _Readable | None:
+    """``value`` as ``ModelGroupInfo`` validates ``field``, or ``None`` when it cannot. A value validation leaves
+    equal, without turning it into a boolean, is kept as given, so one that was already valid reaches router-core
+    unchanged."""
+    try:
+        validated: Final = _group_field_adapter(field).validate_python(value)
+    except ValidationError:
+        return None
+    readable: Final = list(validated) if isinstance(validated, tuple) else validated
+    unchanged: Final = readable == value and isinstance(readable, bool) == isinstance(value, bool)
+    return _Readable(value if unchanged else readable)
+
+
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
-def _warn_ignored_model_info(model_group: str, field: str, value_type: str, problem: str) -> None:
+def _warn_ignored_model_info(model_group: str, field: str, value_type: str, outcome: str) -> None:
     verbose_router_logger.warning(
-        "model_info.%s of a deployment of %s is %s, %s, so the model group ignores it",
-        field,
+        "A deployment of %s has %s for model_info.%s, which the model group cannot read, so it %s",
         model_group,
         value_type,
-        problem,
+        field,
+        outcome,
     )
 
 
-def _first_problem_by_field(error: ValidationError) -> Mapping[str, str]:
-    located: Final = tuple((str(detail["loc"][0]), detail["msg"]) for detail in error.errors() if detail["loc"])
-    return MappingProxyType({field: problem for field, problem in reversed(located)})
+def _configured_field(field: str, value: object) -> tuple[str, object] | None:
+    if value is None or field not in ModelGroupInfo.model_fields:
+        return field, value
+    readable: Final = _as_group_field(field, value)
+    return None if readable is None else (field, readable.value)
 
 
-def _readable_group_info(model_group: str, seed: Mapping[str, object]) -> ModelGroupInfo:
-    """``ModelGroupInfo`` from the group's first entry, leaving out each field whose value it cannot read, so
-    that field takes its default instead of failing the group."""
-    try:
-        return ModelGroupInfo(**seed)
-    except ValidationError as error:
-        unreadable: Final = _first_problem_by_field(error)
-        for field, problem in unreadable.items():
-            _warn_ignored_model_info(
-                model_group,
-                field,
-                json_type_description(seed.get(field)),
-                f"which the model group cannot read ({problem})",
-            )
-        return ModelGroupInfo(**without(seed, *unreadable))
+def _with_model_info_the_group_reads(deployment: Mapping[str, object]) -> Mapping[str, object]:
+    """A stored deployment as router-core reads its usage limits and mode, with each ``ModelGroupInfo`` field of
+    its ``model_info`` validated and one that does not validate left out, as if it were not set."""
+    configured: Final = _configured_model_info(deployment).items()
+    readable: Final = (_configured_field(field, value) for field, value in configured)
+    return {**deployment, "model_info": dict(entry for entry in readable if entry is not None)}
+
+
+def _merged_field(
+    model_group: str, field: str, value: object, unset: Callable[[str], tuple[_Readable | None, str]]
+) -> tuple[str, object] | None:
+    if value is None or field not in ModelGroupInfo.model_fields:
+        return field, value
+    readable: Final = _as_group_field(field, value)
+    if readable is not None:
+        return field, readable.value
+    replacement, outcome = unset(field)
+    _warn_ignored_model_info(
+        model_group, field, json_type_description(value), "leaves it unset" if replacement is None else outcome
+    )
+    return None if replacement is None else (field, replacement.value)
 
 
 def _configured_model_info(deployment: Mapping[str, object]) -> Mapping[str, object]:
@@ -501,10 +533,10 @@ class HostModelInfo:
             self._team_deployments_named(team_id, model_group)
         )
         model_list: Final = self._core_get_model_list_of_routed_group(model_group, team_id)
-        configured_descriptions: Final = tuple(_configured_model_info(m).get("description") for m in model_list)
-        description: Final[str | None] = next((d for d in configured_descriptions if isinstance(d, str)), None)
-        for ignored in (d for d in configured_descriptions if d is not None and not isinstance(d, str)):
-            _warn_ignored_model_info(model_group, "description", json_type_description(ignored), "not a string")
+        description: Final[str | None] = next(
+            (d for d in (_configured_model_info(m).get("description") for m in model_list) if isinstance(d, str)),
+            None,
+        )
         # The wildcard check is asked only for a deployment that is not the group's by name.
         pattern_routes: Final = (
             not serves_team_deployments
@@ -525,7 +557,7 @@ class HostModelInfo:
                 "serves_team_deployments": serves_team_deployments,
                 "pattern_routes": pattern_routes,
                 "description": description,
-                "deployments": [wire.to_wire(model) for model in model_list],
+                "deployments": [wire.to_wire(_with_model_info_the_group_reads(model)) for model in model_list],
             }
         )
         done: Final = _drive_model_info(call, partial(self._answer_group_lookup, group=group, wire=wire))
@@ -587,8 +619,8 @@ class HostModelInfo:
                 }
             case "group_seed":
                 entry: Final[object] = wire.from_wire(step["info"])
-                seed: Final = cast(Mapping[str, object], entry)  # cast-ok: the first deployment's entry
-                group.info = _readable_group_info(group.model_group, seed)  # rebind-ok: the merge's state
+                seed: Final = cast(dict[str, Any], entry)  # cast-ok: the first deployment's entry
+                group.info = ModelGroupInfo(**seed)  # rebind-ok: the merge's state, built from the first deployment
                 return group.info.model_dump(mode="json", include=set(_GROUP_COMPARED_FIELDS))
             case "reasoning_intersect":
                 current: Final = cast("Sequence[str] | None", step["current"])  # cast-ok: plain JSON efforts
@@ -645,8 +677,13 @@ class HostModelInfo:
         )
         deployment_is_mapped: Final = deployment_is_catalog_mapped(model_info, operator_info)  # pyright: ignore[reportArgumentType]  # the merged model info, or None
         litellm_model, llm_provider = self._model_group_llm_provider(litellm_params)
+        merged_info: Final = as_str_mapping(model_info)
         answer: Final[dict[str, object]] = {  # mutable-ok: built here
-            "model_info": wire.to_wire(model_info),
+            "model_info": wire.to_wire(
+                None
+                if merged_info is None
+                else self._model_info_the_group_reads(group.model_group, merged_info, litellm_model, llm_provider)
+            ),
             "mapped": deployment_is_mapped,
             "litellm_model": litellm_model,
             "llm_provider": llm_provider,
@@ -656,6 +693,37 @@ class HostModelInfo:
                 self._host.invoke("get_supported_openai_params")(model=litellm_model, custom_llm_provider=llm_provider)
             )
         return answer
+
+    def _model_info_the_group_reads(
+        self, model_group: str, merged_info: Mapping[str, object], litellm_model: str, llm_provider: str
+    ) -> dict[str, object]:  # mutable-ok: the wire reads only a dict
+        """A deployment's merged model info with each ``ModelGroupInfo`` field validated. A value that does not
+        validate, whether the deployment set it or it reached the deployment through a cost-map row it shares,
+        reads as if the deployment had not set it: the loaded catalog's value, the provider's supported params for
+        ``supported_openai_params``, or nothing."""
+        catalog_key: Final = merged_info.get(COST_MAP_LOOKUP_KEY)
+        catalog_row: Final = (
+            GetModelCostMap.loaded_model_cost_map().get(catalog_key) if isinstance(catalog_key, str) else None
+        )
+        fallback: Final = partial(
+            self._unset_group_field,
+            catalog_row=catalog_row or {},
+            litellm_model=litellm_model,
+            llm_provider=llm_provider,
+        )
+        readable: Final = (_merged_field(model_group, field, value, fallback) for field, value in merged_info.items())
+        return dict(entry for entry in readable if entry is not None)
+
+    def _unset_group_field(
+        self, field: str, *, catalog_row: Mapping[str, object], litellm_model: str, llm_provider: str
+    ) -> tuple[_Readable | None, str]:
+        if field == "supported_openai_params":
+            params: Final[object] = self._host.invoke("get_supported_openai_params")(
+                model=litellm_model, custom_llm_provider=llm_provider
+            )
+            return None if params is None else _as_group_field(field, params), "uses the provider's supported params"
+        catalog_value: Final = catalog_row.get(field)
+        return None if catalog_value is None else _as_group_field(field, catalog_value), "uses the catalog's value"
 
     def _cached_get_model_group_info(self, model_group: str) -> ModelGroupInfo | None:
         """

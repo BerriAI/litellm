@@ -468,15 +468,21 @@ def test_group_info_supports_continuation_when_any_deployment_does(make_core: Ma
     assert plain is not None and plain.supports_continuation is False
 
 
-@pytest.mark.parametrize("value", ["maybe", "", ["x"], "true", 1])
-def test_group_info_counts_only_a_boolean_true_supports_continuation(make_core: MakeCore, value: object) -> None:
+@pytest.mark.parametrize(
+    ("value", "reads"),
+    [("maybe", False), ("", False), (["x"], False), ("true", True), (1, True)],
+    ids=["maybe", "empty", "list", "true-text", "one"],
+)
+def test_group_info_reads_supports_continuation_as_model_group_info_validates_it(
+    make_core: MakeCore, value: object, reads: bool
+) -> None:
     core: Final = make_core(
         model_list=[deployment("g", "a", model="openai/gpt-4o", model_info={"supports_continuation": value})]
     )
 
     info: Final = core.registry().group("g")
     assert info is not None
-    assert info.supports_continuation is False
+    assert info.supports_continuation is reads
 
 
 @pytest.mark.parametrize(
