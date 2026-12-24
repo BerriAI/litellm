@@ -34,6 +34,7 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
     {
         Permission.MCP_SERVER_READ,
         Permission.MCP_SERVER_CONNECTION_UPDATE,
+        Permission.MCP_SERVER_CREATE,
         Permission.MCP_SERVER_HEALTH_RUN,
         Permission.MCP_SERVER_LIMITS_UPDATE,
         Permission.MCP_SERVER_METADATA_UPDATE,

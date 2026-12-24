@@ -1,6 +1,6 @@
 """What a role may do to an MCP server: the stored row the decision is made on, and what the save must still pass."""
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
@@ -11,7 +11,13 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.models.mcp_server import LiteLLM_MCPServerTable
-from litellm.proxy._types import LitellmUserRoles, MCPApprovalStatus, UpdateMCPServerRequest, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LitellmUserRoles,
+    MCPApprovalStatus,
+    NewMCPServerRequest,
+    UpdateMCPServerRequest,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.management.roles.authorize import held, require
 from litellm.proxy.management.roles.permissions import NeedsPermissions, NeedsProxyAdmin, Permission
 from litellm.proxy.mcp_server.db import (
@@ -19,12 +25,17 @@ from litellm.proxy.mcp_server.db import (
     get_mcp_server,
     mcp_identifier_is_granted,
     readable_mcp_server,
+    saved_server_names,
+    servers_with_accounts,
 )
 from litellm.proxy.mcp_server.oauth_utils import strip_admin_oauth_url_trust
 from litellm.proxy.mcp_server.role_view import submission_shown
 from litellm.proxy.mcp_server.role_write_rules import (
     EDIT_PERMISSION,
     SERVER_MANAGED,
+    add_needs,
+    beyond_any_role,
+    connects,
     edit_needs,
     gateway_only,
     info_needs,
@@ -32,8 +43,15 @@ from litellm.proxy.mcp_server.role_write_rules import (
     role_may_approve,
     written_as,
 )
+from litellm.proxy.mcp_server.utils import (
+    compute_short_server_prefix,
+    header_keys_for_identifier,
+    iter_known_server_prefixes,
+)
+from litellm.types.mcp_server.mcp_server_manager import resolve_test_oauth2_flow
 
 if TYPE_CHECKING:
+    from prisma import Prisma
     from prisma import models as prisma_db_models
 
     from litellm.proxy.utils import PrismaClient
@@ -107,9 +125,15 @@ async def prepare_role_edit(
         key: value for key, value in sent_info.items() if written_as(shown, key) != written_as(sent_info, key)
     }
     _check_info(caller, changes)
+    # Read after the row, so accounts saved from here on move updated_at and the save is refused.
+    has_accounts: Final = connects(fields, frozenset(changes)) and bool(
+        await servers_with_accounts(prisma_client.writer_db, (stored.server_id,))
+    )
 
     def judge(before: LiteLLM_MCPServerTable, after: LiteLLM_MCPServerTable) -> None:
-        needs: Final = edit_needs(fields, stored=before, merged=after, sent=frozenset(changes))
+        needs: Final = edit_needs(
+            fields, stored=before, merged=after, sent=frozenset(changes), has_accounts=has_accounts
+        )
         if needs is not None:
             require(caller, needs)
 
@@ -148,17 +172,51 @@ def _saw(seen: str | None, stored: datetime | None) -> bool:
         return False
 
 
-async def _name_is_claimed(prisma_client: "PrismaClient", names: Sequence[str]) -> bool:
-    """A grant, a toolset or the public list may already name it, so a server that takes it is reachable at once."""
+async def _name_is_claimed(prisma_client: "PrismaClient", names: Sequence[str], *, deciding: str = "") -> bool:
+    """Whether a server taking one of ``names`` would be reached by what is meant for something else. ``deciding`` is
+    the id of the saved server the names are already on.
+    """
     from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manager
 
-    registered: Final = (
-        (server.server_id, server.name, server.alias, server.server_name, *(server.access_groups or ()))
-        for server in global_mcp_server_manager.get_registry().values()
+    # Saved servers are read from the database: this worker may not have loaded the latest save or delete. A waiting or
+    # rejected one counts too, as a proxy admin can put it in service without this check.
+    stored: Final = await saved_server_names(prisma_client, leaving_out=deciding)
+    saved: Final = (
+        (
+            server.server_id,
+            server.alias,
+            server.server_name,
+            compute_short_server_prefix(server.server_id),
+            *(server.mcp_access_groups or ()),
+        )
+        for server in stored
     )
+    loaded: Final = global_mcp_server_manager.registry
+    configured: Final = (
+        (
+            server.server_id,
+            server.name,
+            server.alias,
+            server.server_name,
+            *iter_known_server_prefixes(server),
+            *(server.access_groups or ()),
+        )
+        for server in global_mcp_server_manager.get_registry().values()
+        if server.server_id not in loaded
+    )
+    # A prefix that collided was hashed again when this worker loaded the server.
+    rehashed: Final = tuple(loaded[row.server_id].short_prefix for row in stored if row.server_id in loaded)
     public: Final = litellm.public_mcp_servers or ()
-    live: Final = frozenset(name.lower() for name in chain(public, *registered) if name)
-    return any(name.lower() in live for name in names) or await mcp_identifier_is_granted(prisma_client, names)
+    keys: Final = tuple(
+        chain.from_iterable(
+            header_keys_for_identifier(name) for name in chain(public, rehashed, *configured, *saved) if name
+        )
+    )
+    # An ``x-mcp-<name>-<header>`` credential header is read as naming what comes before the first "-".
+    live: Final = frozenset(chain(keys, (key.split("-", 1)[0] for key in keys)))
+    asked: Final = chain.from_iterable(map(header_keys_for_identifier, names))
+    # A grant matches an exact id or name, so the database is asked for these as written.
+    return not live.isdisjoint(asked) or await mcp_identifier_is_granted(prisma_client, names)
 
 
 def _refuse_own_submission(submitted: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth) -> None:
@@ -184,7 +242,9 @@ async def check_role_decides(
         return
     names: Final = tuple(filter(None, (submitted.server_id, submitted.server_name, submitted.alias)))
     plain: Final = role_may_approve(submitted, submission_shown(submitted, held(caller)))
-    if not plain or await _name_is_claimed(prisma_client, names):
+    # Read after the row, so accounts saved from here on move updated_at and the approval answers 409.
+    accounts: Final = await servers_with_accounts(prisma_client.writer_db, (submitted.server_id,))
+    if not plain or accounts or await _name_is_claimed(prisma_client, names, deciding=submitted.server_id):
         require(caller, NeedsProxyAdmin())
     _refuse_non_text(submitted.mcp_info or {})
 
@@ -200,3 +260,46 @@ def check_role_deletes(deleted: "prisma_db_models.LiteLLM_MCPServerTable", calle
         # Deleting a waiting submission turns it down, so it takes what rejecting it does.
         _refuse_own_submission(server, caller)
         require(caller, _DECIDES)
+
+
+async def check_role_adds(
+    prisma_client: "PrismaClient", servers: Iterable[NewMCPServerRequest], caller: UserAPIKeyAuth
+) -> None:
+    """Every server an add or import would create is checked before the first one is, so a refusal creates nothing."""
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    wanted: Final = tuple(servers)
+    for server in wanted:
+        # Grants outlive the server they were written for, so only a proxy admin picks an id.
+        if server.server_id is not None:
+            require(caller, NeedsProxyAdmin())
+        require(caller, add_needs(server))
+        _refuse_non_text(server.mcp_info or {})
+    # One lookup for all of them, as it reads every grant.
+    named: Final = chain.from_iterable((server.server_name, server.alias) for server in wanted)
+    names: Final = tuple(filter(None, named))
+    if names and await _name_is_claimed(prisma_client, names):
+        require(caller, NeedsProxyAdmin())
+
+
+def check_role_tests(server: NewMCPServerRequest, caller: UserAPIKeyAuth) -> None:
+    """Refuses a test a role holder may not run. Call it before anything is contacted."""
+    # A test under a saved server's id sends its stored secrets to whatever the request describes.
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    credentials: Final = server.credentials or {}
+    flow: Final = resolve_test_oauth2_flow(
+        oauth2_flow=server.oauth2_flow,
+        token_url=server.token_url,
+        client_id=credentials.get("client_id"),
+        client_secret=credentials.get("client_secret"),
+    )
+    # A test can sign in as the gateway where the saved server would not, as it ignores ``authorization_url``.
+    if server.server_id or flow == "client_credentials" or beyond_any_role(server):
+        require(caller, NeedsProxyAdmin())
+
+
+async def check_role_deletes_accounts(server_id: str, caller: UserAPIKeyAuth, tx: "Prisma") -> None:
+    """Call it on the delete transaction, after the row is locked. The deleted row does not say it had accounts."""
+    if await servers_with_accounts(tx, (server_id,)):
+        require(caller, NeedsProxyAdmin())

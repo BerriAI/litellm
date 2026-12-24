@@ -133,6 +133,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.customer_hierarchy_auth import validate_required_customer_headers_metadata
+from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import (
     broadcast_evictions,
@@ -165,6 +166,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     entries_outranked_by,
     entry_names_model,
     is_enforced_budget_entry,
+    model_entries_displaced_by,
     proxy_routed_models,
     resolve_model_budget,
 )
@@ -1793,11 +1795,12 @@ def _check_team_model_budget_update_authority(
             _check_existing_model_cap_kept(entry=entry, cap_entry=entry, proposed=proposed, existing=existing)
             if is_enforced_budget_entry(existing) or not is_enforced_budget_entry(proposed):
                 continue
-        governing = resolve_model_budget(model=entry, model_max_budget=existing_model_max_budget, team_id=data.team_id)
-        if governing is not None and entry_names_model(entry=governing.budget_model, model=entry):
-            _check_existing_model_cap_kept(
-                entry=entry, cap_entry=governing.budget_model, proposed=proposed, existing=governing.budget_config
-            )
+        _check_displaced_model_caps_kept(
+            entry=entry,
+            proposed=proposed,
+            existing_model_max_budget=existing_model_max_budget,
+            routed_models=routed_models,
+        )
         _check_new_entry_outranks_no_cap(
             entry=entry,
             existing_model_max_budget=existing_model_max_budget,
@@ -1819,6 +1822,24 @@ def _check_existing_model_cap_kept(entry: str, cap_entry: str, proposed: BudgetC
             )
         },
     )
+
+
+def _check_displaced_model_caps_kept(
+    entry: str,
+    proposed: BudgetConfig,
+    existing_model_max_budget: Mapping[str, object],
+    routed_models: RoutedModels,
+) -> None:
+    """A new entry takes over the requests of each model entry it is resolved ahead of, so it must not be looser."""
+    displaced_caps: Final = (
+        (displaced, _existing_model_cap(existing_model_max_budget[displaced]))
+        for displaced in model_entries_displaced_by(
+            entry=entry, model_max_budget=existing_model_max_budget, routed_models=routed_models
+        )
+    )
+    for displaced, cap in displaced_caps:
+        if cap is not None:
+            _check_existing_model_cap_kept(entry=entry, cap_entry=displaced, proposed=proposed, existing=cap)
 
 
 def _check_new_entry_outranks_no_cap(
@@ -1891,6 +1912,13 @@ def _should_auto_add_team_creator(
 
 
 #### TEAM MANAGEMENT ####
+async def _license_blocks_new_team(license_check: LicenseCheck, prisma_client: PrismaClient) -> bool:
+    if license_check.team_limit() is None:
+        return False
+    total_teams: Final = await _team_db(prisma_client).count()
+    return total_teams > 0 and license_check.is_team_count_over_limit(team_count=total_teams)
+
+
 @router.post(
     "/team/new",
     tags=["team management"],
@@ -2090,9 +2118,7 @@ async def new_team(
         )
 
         # Check if license is over limit
-        if _license_check.team_limit() is not None and _license_check.is_team_count_over_limit(
-            team_count=await _team_db(prisma_client).count()
-        ):
+        if await _license_blocks_new_team(_license_check, prisma_client):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
@@ -7093,7 +7119,7 @@ class _TeamsWithModelTable:
 
 
 _TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
- WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))
+ WHERE members_with_roles @> $1::text::jsonb
  ORDER BY ctid"""
 
 
@@ -7162,8 +7188,9 @@ async def _authorize_and_filter_teams(
         # Proxy admin: all teams
         return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
 
+    member_filter: Final = json.dumps([{"user_id": user_id}], ensure_ascii=True)
     member_team_ids: Final = [
-        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
+        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, member_filter)
     ]
     teams_by_id: Final = {
         team.team_id: team
@@ -7850,9 +7877,6 @@ class _TeamDailyActivityScope(NamedTuple):
     api_key_filter: str | list[str] | None  # mutable-ok: downstream daily-activity signatures take str | list unions
 
 
-_EVERY_TEAM_ALIAS_SQL: Final = 'SELECT team_id, team_alias FROM "LiteLLM_TeamTable"'
-
-
 class _TeamAliasRow(TypedDict):
     team_id: ReadOnly[str]
     team_alias: ReadOnly[str | None]
@@ -7864,7 +7888,7 @@ _TEAM_ALIAS_ROWS: Final = TypeAdapter(tuple[_TeamAliasRow, ...])
 async def _alias_metadata_of_every_team(
     prisma_client: PrismaClient,
 ) -> dict[str, dict[str, object]]:  # mutable-ok: entity_metadata_field shape
-    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await prisma_client.db.query_raw(_EVERY_TEAM_ALIAS_SQL))
+    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await _team_db(prisma_client).group_by(by=["team_id", "team_alias"]))
     return {row["team_id"]: {"team_alias": row["team_alias"]} for row in rows}
 
 
