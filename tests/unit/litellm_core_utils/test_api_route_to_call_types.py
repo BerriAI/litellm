@@ -140,3 +140,16 @@ class TestExistingRouteResolutionUnchanged:
 
     def test_unknown_route_returns_none(self):
         assert get_call_types_for_route("/not/a/real/route") is None
+
+
+@pytest.mark.parametrize("prefix", ["/live/sessions", "/v1/live/sessions"])
+@pytest.mark.parametrize(
+    ("action", "expected"),
+    [("accept", [CallTypes.arealtime]), ("fork", [CallTypes.arealtime]), ("hangup", None), ("content", None)],
+)
+def test_live_session_controls_that_start_a_session_log_as_realtime(
+    prefix: str, action: str, expected: list[CallTypes] | None
+) -> None:
+    call_types: Final = get_call_types_for_route(f"{prefix}/live_u7_abc/{action}")
+
+    assert (None if call_types is None else list(call_types)) == expected

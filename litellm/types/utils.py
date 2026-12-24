@@ -1164,6 +1164,10 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     "/live/sessions": (CallTypes.arealtime,),
     "/v1/live/sessions": (CallTypes.arealtime,),
     "/openai/v1/live/sessions": (CallTypes.arealtime,),
+    "/live/sessions/{session_id}/accept": (CallTypes.arealtime,),
+    "/v1/live/sessions/{session_id}/accept": (CallTypes.arealtime,),
+    "/live/sessions/{session_id}/fork": (CallTypes.arealtime,),
+    "/v1/live/sessions/{session_id}/fork": (CallTypes.arealtime,),
     # Provider-specific routes
     "/anthropic/v1/messages": [CallTypes.anthropic_messages],
     # Google GenAI routes

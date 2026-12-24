@@ -26286,7 +26286,7 @@
       },
       "/v1/live/sessions/{session_id}/content": {
         "get": {
-          "description": "Stream a stored session's recording from the provider.",
+          "description": "Stream a stored session's recording. Takes the session token, or a raw id with inbound control and `?model=`.",
           "operationId": "download_live_session_content_v1_live_sessions__session_id__content_get",
           "parameters": [
             {
@@ -26861,7 +26861,7 @@
       },
       "/v1/live/sessions/{session_id}/content": {
         "get": {
-          "description": "Stream a stored session's recording from the provider.",
+          "description": "Stream a stored session's recording. Takes the session token, or a raw id with inbound control and `?model=`.",
           "operationId": "download_live_session_content_v1_live_sessions__session_id__content_get_2",
           "parameters": [
             {

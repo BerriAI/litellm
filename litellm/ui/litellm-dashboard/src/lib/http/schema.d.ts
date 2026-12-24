@@ -23520,7 +23520,7 @@ export interface paths {
         };
         /**
          * Download Live Session Content
-         * @description Stream a stored session's recording from the provider.
+         * @description Stream a stored session's recording. Takes the session token, or a raw id with inbound control and `?model=`.
          */
         get: operations["download_live_session_content_v1_live_sessions__session_id__content_get"];
         put?: never;

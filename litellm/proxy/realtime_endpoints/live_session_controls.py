@@ -183,11 +183,9 @@ async def _call_target(request: Request, session_id: str, caller: UserAPIKeyAuth
     return owned if owned is not None else await _inbound_target(request, session_id, caller)
 
 
-async def _stored_target(session_id: str, caller: UserAPIKeyAuth) -> _ControlTarget:
+async def _stored_target(request: Request, session_id: str, caller: UserAPIKeyAuth) -> _ControlTarget:
     owned: Final = await _owned_target(session_id, caller, retained=True)
-    if owned is None:
-        raise _unknown_session()
-    return owned
+    return owned if owned is not None else await _inbound_target(request, session_id, caller)
 
 
 async def _optional_json_body(request: Request) -> Mapping[str, object] | None:
@@ -348,8 +346,10 @@ async def _accept_or_refuse(websocket: WebSocket, caller: UserAPIKeyAuth, refusa
 
 def _attach_target(websocket: WebSocket, session_id: str, caller: UserAPIKeyAuth) -> _LiveSession | str:
     owned: Final = _attachable_session(session_id, caller)
-    if owned is not None:
-        return owned
+    return owned if owned is not None else _inbound_socket_target(websocket, session_id, caller)
+
+
+def _inbound_socket_target(websocket: WebSocket, session_id: str, caller: UserAPIKeyAuth) -> _LiveSession | str:
     if _RAW_SESSION_ID.fullmatch(session_id) is None or not _holds_inbound_grant(caller):
         return _UNKNOWN_SESSION_REASON
     model: Final = websocket.query_params.get("model")
@@ -479,7 +479,7 @@ async def fork_live_session(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> Response:
     """Start a new session from a stored one over WebRTC. The answer carries a new session token and is metered."""
-    target: Final = await _stored_target(session_id, user_api_key_dict)
+    target: Final = await _stored_target(request, session_id, user_api_key_dict)
     body: Final = await _optional_json_body(request) or {}
     transport: Final = as_str_mapping(body.get("transport"))
     if transport is None:
@@ -517,10 +517,11 @@ async def fork_live_session(
 @router.get("/live/sessions/{session_id}/content", tags=["realtime"], include_in_schema=False)
 async def download_live_session_content(
     session_id: str,
+    request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> Response:
-    """Stream a stored session's recording from the provider."""
-    target: Final = await _stored_target(session_id, user_api_key_dict)
+    """Stream a stored session's recording. Takes the session token, or a raw id with inbound control and `?model=`."""
+    target: Final = await _stored_target(request, session_id, user_api_key_dict)
     upstream: Final = target.deployment.upstream
     http_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.PassThroughEndpoint)
     try:
@@ -553,19 +554,20 @@ async def fork_live_session_socket(
     )
 
     owned: Final = _usable_session(session_id, user_api_key_dict, retained=True)
-    source: Final = (
+    usable: Final = (
         None if owned is None or _pinned_router_deployment(owned.session, user_api_key_dict) is None else owned
     )
-    if not await _accept_or_refuse(
-        websocket, user_api_key_dict, None if source is not None else _UNKNOWN_SESSION_REASON
-    ):
+    source: Final = (
+        usable.session if usable is not None else _inbound_socket_target(websocket, session_id, user_api_key_dict)
+    )
+    if not await _accept_or_refuse(websocket, user_api_key_dict, source if isinstance(source, str) else None):
         return
-    if source is None:
+    if isinstance(source, str):
         return
     first_message: Final = await _receive_live_session_start(websocket, user_api_key_dict)
     if first_message is None:
         return
-    model: Final = source.session.model
+    model: Final = source.model
     session_start: Final = _fork_session_start(first_message, model)
     if session_start is None:
         await _reject_realtime_session(
@@ -592,9 +594,10 @@ async def fork_live_session_socket(
         raise
     overrides: Final = as_str_mapping(session_start.get("session")) or {}
     store_override: Final = overrides.get("store")
-    stored: Final = store_override if isinstance(store_override, bool) else source.retained_until is not None
+    source_stored: Final = usable is not None and usable.retained_until is not None
+    stored: Final = store_override if isinstance(store_override, bool) else source_stored
     await _route_realtime_websocket_session(
-        _stored_session_socket(websocket, model, source.session.deployment_id, session_auth)  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
+        _stored_session_socket(websocket, model, source.deployment_id, session_auth)  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
         if stored
         else websocket,
         session_auth,
@@ -604,9 +607,9 @@ async def fork_live_session_socket(
         guardrails=None,
         request_path=websocket.url.path,
         live_session_start=session_start,
-        live_fork_of=source.session.session_id,
+        live_fork_of=source.session_id,
         live_client_frame_gate=lambda client_frame, provider: live_client_frame(client_frame, provider, session_auth),
-        pinned_deployment_id=source.session.deployment_id,
+        pinned_deployment_id=source.deployment_id,
     )
 
 
