@@ -14,8 +14,8 @@ from integration._support.wire import Reply, Wire, wire_server
 from pydantic import JsonValue
 
 _ACCOUNT: Final = "canaryaccount"
-_EVENTS: Final = ("New Virtual Key Created", "Virtual Key Updated")
-_ROUTES: Final = ("/key/generate", "/key/update", "/key/info")
+_EVENTS: Final = ("New Virtual Key Created", "Virtual Key Updated", "New Team Created", "Team Updated")
+_ROUTES: Final = ("/key/generate", "/key/update", "/team/new", "/team/update", "/key/info")
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +46,8 @@ def watched(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Watched]:
                     "alert_types": [
                         "new_virtual_key_created",
                         "virtual_key_updated",
+                        "new_team_created",
+                        "team_updated",
                     ],
                 },
             },
@@ -76,9 +78,14 @@ def test_alerts_and_spans(watched: Watched, monkeypatch: pytest.MonkeyPatch) -> 
             "mcp_servers": [server],
             "mcp_auth_profiles": {server: _ACCOUNT},
         }
-        key: Final = scenario.key(key_alias=f"exposure-{uuid.uuid4().hex}")
-        response: Final = pod.request("POST", "/key/update", {"key": key, "object_permission": permission})
-        assert response.status_code == 200, response.text
+        key: Final = scenario.key(object_permission=permission, key_alias=f"exposure-{uuid.uuid4().hex}")
+        team: Final = scenario.team(object_permission=permission)
+        for path, body in (
+            ("/key/update", {"key": key, "object_permission": permission}),
+            ("/team/update", {"team_id": team, "object_permission": permission}),
+        ):
+            response = pod.request("POST", path, body)
+            assert response.status_code == 200, response.text
         info: Final = pod.request("GET", f"/key/info?key={key}")
         assert info.status_code == 200 and _ACCOUNT in info.text, info.text
 

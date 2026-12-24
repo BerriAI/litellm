@@ -9,7 +9,9 @@ from urllib.parse import urlsplit, urlunsplit
 import pytest
 from integration._support.auth_accounts import (
     Cluster,
+    Holder,
     account_cluster,
+    grants_of,
     joined_pod,
     key_holder,
     permission_id,
@@ -18,6 +20,11 @@ from integration._support.auth_accounts import (
     use_cluster_database,
 )
 from integration._support.database import read_rows, scratch_database, write_rows
+from integration._support.database_relay import (
+    StatementFault,
+    plaintext_database_url,
+    statement_fault_relay,
+)
 from pydantic import JsonValue
 
 
@@ -47,10 +54,13 @@ def test_maps_merge_over_the_writer(cluster: Cluster, monkeypatch: pytest.Monkey
         server: Final = tickets.server
         granted: Final[dict[str, JsonValue]] = {"mcp_servers": [server]}
         keys: Final = tuple(scenario.key(object_permission=granted) for _ in range(2))
+        teams: Final = tuple(scenario.team(object_permission=granted) for _ in range(2))
         change: Final[dict[str, JsonValue]] = {"object_permission": {"mcp_auth_profiles": {server: "other"}}}
         edits: Final = (
             (key_holder(keys[0]), "POST", "/key/update", {"key": keys[0], **change}),
             (key_holder(keys[1]), "POST", "/key/bulk_update", {"keys": [{"key": keys[1], **change}]}),
+            (Holder("team", teams[0]), "POST", "/team/update", {"team_id": teams[0], **change}),
+            (Holder("team", teams[1]), "PATCH", f"/team/{teams[1]}", change),
         )
         with scratch_database("lagging") as replica:
             _copy_database(cluster.database_url, replica)
@@ -70,3 +80,58 @@ def test_maps_merge_over_the_writer(cluster: Cluster, monkeypatch: pytest.Monkey
                     assert read_rows(_STORES, (stored["object_permission_id"],))[0]["vector_stores"] == ["newer"], (
                         f"{path} merged over the replica's row"
                     )
+
+
+def test_a_new_permission_row_is_read_from_the_writer(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_cluster_database(cluster, monkeypatch)
+    with cluster.pod.scenario() as scenario, tickets_server(scenario, "build") as tickets:
+        server: Final = tickets.server
+        team: Final = scenario.team()
+        with scratch_database("behind") as replica:
+            _copy_database(cluster.database_url, replica)
+            with joined_pod(cluster, tmp_path, {"DATABASE_URL_READ_REPLICA": replica}) as pod:
+                response: Final = pod.request(
+                    "POST",
+                    "/team/update",
+                    {
+                        "team_id": team,
+                        "object_permission": {"mcp_servers": [server], "mcp_auth_profiles": {server: "build"}},
+                    },
+                )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["object_permission"]["mcp_auth_profiles"] == {server: "build"}
+
+
+_MAP_WRITE: Final = b'UPDATE "LiteLLM_ObjectPermissionTable" SET mcp_auth_profiles'
+_MAP_READ: Final = b"mcp_auth_profiles FROM"
+_TEAM_ROWS: Final = b'."object_permission_id" IN ('
+
+
+def test_an_unreadable_map_never_fails_a_team_answer(
+    cluster: Cluster, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_cluster_database(cluster, monkeypatch)
+    with cluster.pod.scenario() as scenario, tickets_server(scenario, "build", "other") as tickets:
+        server: Final = tickets.server
+        team: Final = scenario.team(object_permission={"mcp_servers": [server]})
+        cluster.pod.post(
+            "/team/update", {"team_id": team, "object_permission": {"mcp_auth_profiles": {server: "build"}}}
+        )
+        change: Final[dict[str, JsonValue]] = {"object_permission": {"mcp_auth_profiles": {server: "other"}}}
+        with statement_fault_relay(plaintext_database_url(cluster.database_url)) as (relay, url):
+            with joined_pod(cluster, tmp_path, {"DATABASE_URL": url}) as pod:
+                for method, path, body, earlier in (
+                    ("GET", f"/team/info?team_id={team}", None, ()),
+                    ("GET", "/team/list", None, ()),
+                    ("POST", "/team/update", {"team_id": team, **change}, (_MAP_WRITE,)),
+                ):
+                    relay.arm(StatementFault((*earlier, _MAP_READ)), StatementFault((_TEAM_ROWS,)))
+                    response = pod.request(method, path, body)
+                    relay.wait()
+                    relay.wait()
+                    assert response.status_code == 200, f"{path}: {response.text}"
+
+        assert grants_of(Holder("team", team)) == {server: "other"}

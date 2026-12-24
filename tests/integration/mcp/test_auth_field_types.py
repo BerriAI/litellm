@@ -1,4 +1,4 @@
-"""Only keys take an account map, and a refusal never repeats what was sent."""
+"""Only keys and teams take an account map, and a refusal never repeats what was sent."""
 
 from collections.abc import Iterator, Mapping
 from typing import Final
@@ -8,7 +8,7 @@ from integration._support.auth_accounts import LICENSE, Cluster, account_cluster
 from integration._support.client import Gateway, Scenario
 from pydantic import JsonValue
 
-_WHO: Final = "mcp_auth_profiles can only be set on keys"
+_WHO: Final = "mcp_auth_profiles can only be set on keys and teams"
 _SHAPE: Final = "mcp_auth_profiles must map MCP server ids to account ids"
 
 
@@ -53,9 +53,6 @@ def test_who_accepts_the_field(pod: Gateway, scenario: Scenario) -> None:
         else ()
     )
     for method, path, body in (
-        ("POST", "/team/new", {"object_permission": permission}),
-        ("POST", "/team/update", {"team_id": team, "object_permission": permission}),
-        ("PATCH", f"/team/{team}", {"object_permission": permission}),
         ("POST", "/user/new", {"object_permission": permission}),
         ("POST", "/user/update", {"user_id": user, "object_permission": permission}),
         *organizations,
@@ -78,5 +75,8 @@ def test_who_accepts_the_field(pod: Gateway, scenario: Scenario) -> None:
             ("POST", "/key/generate", sent),
             ("POST", "/key/update", {"key": key, **sent}),
             ("POST", "/key/bulk_update", {"keys": [{"key": key, **sent}]}),
+            ("POST", "/team/new", sent),
+            ("POST", "/team/update", {"team_id": team, **sent}),
+            ("PATCH", f"/team/{team}", sent),
         ):
             assert "canary-value" not in _refused(pod, method, path, body, _SHAPE)

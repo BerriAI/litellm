@@ -82,6 +82,11 @@ from litellm.proxy.management_endpoints.team_endpoints import (
 from litellm.proxy.management_helpers.access_group_team_sync import (
     TEAM_ADVISORY_LOCK_SQL,
 )
+from litellm.proxy.management_helpers.holder_permissions import (
+    PermissionHolder,
+    plan_permission_edit,
+    save_permission_edit,
+)
 from litellm.proxy.management_helpers.team_member_permission_checks import (
     TeamMemberPermissionChecks,
 )
@@ -1020,10 +1025,6 @@ async def test_team_update_object_permissions_existing_permission(monkeypatch):
     from unittest.mock import AsyncMock, MagicMock
 
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_TeamTable
-    from litellm.proxy.management_endpoints.team_endpoints import (
-        handle_update_object_permission,
-    )
-
     # Mock prisma client
     mock_prisma_client = AsyncMock()
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
@@ -1062,19 +1063,15 @@ async def test_team_update_object_permissions_existing_permission(monkeypatch):
     }
 
     # Call the function
-    result = await handle_update_object_permission(
-        data_json=data_json,
-        existing_team_row=existing_team_row,
-    )
+    result = await _save_team_permission(mock_prisma_client, data_json, existing_team_row)
 
     # Verify the object_permission was removed from data_json and object_permission_id was set
     assert "object_permission" not in result
     assert result["object_permission_id"] == "existing_perm_id_123"
 
     # Verify database operations were called correctly
-    mock_prisma_client.db.litellm_objectpermissiontable.find_unique.assert_called_once_with(
-        where={"object_permission_id": "existing_perm_id_123"}
-    )
+    read: Final = call(where={"object_permission_id": "existing_perm_id_123"})
+    assert mock_prisma_client.db.litellm_objectpermissiontable.find_unique.await_args_list == [read, read]
     mock_prisma_client.db.litellm_objectpermissiontable.upsert.assert_called_once()
 
 
@@ -1087,13 +1084,9 @@ async def test_team_update_object_permissions_no_existing_permission(monkeypatch
     object_permission_id set to None, a new entry is created in the
     LiteLLM_ObjectPermissionTable and the team is updated with the new object_permission_id.
     """
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
 
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_TeamTable
-    from litellm.proxy.management_endpoints.team_endpoints import (
-        handle_update_object_permission,
-    )
-
     # Mock prisma client
     mock_prisma_client = AsyncMock()
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
@@ -1110,11 +1103,7 @@ async def test_team_update_object_permissions_no_existing_permission(monkeypatch
     )
 
     # Mock upsert to create new record
-    new_permission = MagicMock()
-    new_permission.object_permission_id = "new_perm_id_456"
-    mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock(
-        return_value=new_permission
-    )
+    mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock()
 
     data_json = {
         "object_permission": LiteLLM_ObjectPermissionBase(
@@ -1123,14 +1112,12 @@ async def test_team_update_object_permissions_no_existing_permission(monkeypatch
         "team_alias": "updated_team_2",
     }
 
-    result = await handle_update_object_permission(
-        data_json=data_json,
-        existing_team_row=existing_team_row_no_perm,
-    )
+    result = await _save_team_permission(mock_prisma_client, data_json, existing_team_row_no_perm)
 
     # Verify new object_permission_id was set
     assert "object_permission" not in result
-    assert result["object_permission_id"] == "new_perm_id_456"
+    saved = mock_prisma_client.db.litellm_objectpermissiontable.upsert.await_args.kwargs["where"]
+    assert result["object_permission_id"] == saved["object_permission_id"]
 
     # Verify upsert was called to create new record
     mock_prisma_client.db.litellm_objectpermissiontable.upsert.assert_called_once()
@@ -1145,13 +1132,9 @@ async def test_team_update_object_permissions_missing_permission_record(monkeypa
     object_permission_id but the corresponding record cannot be found in the database,
     a new entry is created in the LiteLLM_ObjectPermissionTable with the new permissions.
     """
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import AsyncMock
 
     from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LiteLLM_TeamTable
-    from litellm.proxy.management_endpoints.team_endpoints import (
-        handle_update_object_permission,
-    )
-
     # Mock prisma client
     mock_prisma_client = AsyncMock()
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma_client)
@@ -1168,11 +1151,7 @@ async def test_team_update_object_permissions_missing_permission_record(monkeypa
     )
 
     # Mock upsert to create new record
-    new_permission = MagicMock()
-    new_permission.object_permission_id = "recreated_perm_id_789"
-    mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock(
-        return_value=new_permission
-    )
+    mock_prisma_client.db.litellm_objectpermissiontable.upsert = AsyncMock()
 
     data_json = {
         "object_permission": LiteLLM_ObjectPermissionBase(
@@ -1181,22 +1160,34 @@ async def test_team_update_object_permissions_missing_permission_record(monkeypa
         "team_alias": "updated_team_3",
     }
 
-    result = await handle_update_object_permission(
-        data_json=data_json,
-        existing_team_row=existing_team_row_missing_perm,
-    )
+    result = await _save_team_permission(mock_prisma_client, data_json, existing_team_row_missing_perm)
 
     # Verify new object_permission_id was set
     assert "object_permission" not in result
-    assert result["object_permission_id"] == "recreated_perm_id_789"
+    assert result["object_permission_id"] == "missing_perm_id_789"
 
     # Verify find_unique was called with the missing permission ID
-    mock_prisma_client.db.litellm_objectpermissiontable.find_unique.assert_called_once_with(
-        where={"object_permission_id": "missing_perm_id_789"}
-    )
+    read: Final = call(where={"object_permission_id": "missing_perm_id_789"})
+    assert mock_prisma_client.db.litellm_objectpermissiontable.find_unique.await_args_list == [read, read]
 
     # Verify upsert was called to create new record
     mock_prisma_client.db.litellm_objectpermissiontable.upsert.assert_called_once()
+
+
+async def _save_team_permission(
+    prisma_client: AsyncMock, data_json: dict[str, object], team: LiteLLM_TeamTable
+) -> dict[str, object]:
+    """The permission write of a team update: planned, then saved in the team's transaction, here ``db``."""
+    edit: Final = await plan_permission_edit(
+        prisma_client,
+        UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+        PermissionHolder("team", team.team_id, team.object_permission_id),
+        data_json.pop("object_permission", None),
+        None,
+    )
+    assert edit is not None
+    prisma_client.db.query_raw = AsyncMock(return_value=[{"object_permission_id": team.object_permission_id}])
+    return {**data_json, "object_permission_id": await save_permission_edit(prisma_client.db, edit)}
 
 
 def test_team_member_add_duplication_check_raises_proxy_exception():

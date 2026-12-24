@@ -1,11 +1,13 @@
 """Checking, saving and reading account maps through ``holder_permissions``, on real Postgres."""
 
 import json
+import os
 import uuid
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Final
 
+import psycopg
 import pytest
 from fastapi import HTTPException
 from integration._support.agent_database import migrated_database
@@ -21,16 +23,19 @@ from integration._support.auth_profiles import (
 )
 from integration._support.database import write_rows
 from integration._support.database_relay import plaintext_database_url, statement_counting_relay
+from prisma.errors import PrismaError
 
 from litellm.models.object_permission import StoredProfileGrantError
 from litellm.proxy._types import LiteLLM_ObjectPermissionBase, LitellmUserRoles
 from litellm.proxy.management_helpers.holder_permissions import (
     PermissionHolder,
     plan_permission_edit,
+    save_new_accounts,
     save_permission_edit,
     show_accounts,
 )
 from litellm.proxy.management_helpers.mcp_auth_assignment_types import (
+    AssignmentNotSaved,
     ClearAssignment,
     KeepAssignment,
     ReplaceAssignment,
@@ -106,7 +111,7 @@ async def _check(
     edit: Final = await plan_permission_edit(
         pod.client,
         caller,
-        PermissionHolder("key", id=None, permission_id=stored),
+        PermissionHolder("key", permission_id=stored),
         {} if servers is None else {"mcp_servers": list(servers)},
         PermissionWithAccounts(mcp_auth_profiles=grants),
     )
@@ -222,7 +227,7 @@ async def test_check(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
                 nothing: Final = _permission(None)
                 unparsed: Final = _permission([])
                 left_out: Final = await plan_permission_edit(
-                    pod.client, _ADMIN, PermissionHolder("key", id=None, permission_id=same), {}, PermissionWithAccounts()
+                    pod.client, _ADMIN, PermissionHolder("key", permission_id=same), {}, PermissionWithAccounts()
                 )
                 assert left_out is not None and left_out.accounts is None
                 assert await _check(pod, None, None, stored=same) == {}
@@ -246,7 +251,7 @@ async def test_check_reads_the_writer(database: str, lagging_database: str, monk
             back: Final = await plan_permission_edit(
                 pod.client,
                 _ADMIN,
-                PermissionHolder("key", id=None, permission_id=permission),
+                PermissionHolder("key", permission_id=permission),
                 {},
                 PermissionWithAccounts(mcp_auth_profiles={server: "a"}),
             )
@@ -274,6 +279,45 @@ async def test_unchanged_entries(database: str, monkeypatch: pytest.MonkeyPatch)
         assert await _refusal(pod, {server: "also-gone"}, None, stored=stored) == unusable_profile_detail(
             MissingProfile(server, "also-gone")
         )
+
+
+async def _save(pod: Pod, permission: str, account: str) -> None:
+    """One save in its own transaction, giving up on a locked row after a second."""
+    async with pod.client.tx() as tx:
+        await tx.execute_raw("SET LOCAL lock_timeout = '1s'")
+        await save_new_accounts(tx, permission, {"server": account})
+
+
+@pytest.mark.asyncio
+async def test_save_changes_one_row(database: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with local_pod(monkeypatch) as pod:
+        permission: Final = _permission(None)
+        async with pod.client.tx() as tx:
+            await save_new_accounts(tx, permission, {"server": "build"})
+        assert await _shown(pod, permission) == {"server": "build"}
+        async with pod.client.tx() as tx:
+            await save_new_accounts(tx, permission, {})
+        assert await _shown(pod, permission) is None
+
+        with pytest.raises(AssignmentNotSaved) as missing:
+            await _save(pod, "no-such-permission", "build")
+        assert missing.value.status_code == 409
+
+        with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
+            holder.execute(
+                'SELECT 1 FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = %s FOR UPDATE',
+                (permission,),
+            )
+            with pytest.raises(PrismaError):
+                await _save(pod, permission, "other")
+
+    with migrated_database() as broken:
+        monkeypatch.setenv("DATABASE_URL", broken)
+        write_rows('ALTER TABLE "LiteLLM_ObjectPermissionTable" DROP COLUMN mcp_auth_profiles', ())
+        async with local_pod(monkeypatch) as pod:
+            with pytest.raises(PrismaError):
+                await _save(pod, permission, "build")
+            assert await _shown(pod, permission) == StoredProfileGrantError.UNAVAILABLE
 
 
 @pytest.mark.asyncio
@@ -308,3 +352,5 @@ async def test_batched_read(database: str, monkeypatch: pytest.MonkeyPatch) -> N
         **{identity: {"server": f"account-{number}"} for number, identity in enumerate(identities)},
         unreadable: StoredProfileGrantError.UNREADABLE,
     }
+
+

@@ -1,9 +1,12 @@
 """``object_permission.mcp_auth_profiles`` on key create and key reads."""
 
+import asyncio
 import json
+import os
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Final
 
@@ -12,35 +15,45 @@ from integration._support.auth_accounts import (
     Cluster,
     Tickets,
     account_cluster,
+    grants_of,
     key_hash,
     key_holder,
+    refused_writes,
+    row_of,
     shown_grants,
     tickets_server,
     use_cluster_database,
     user_key,
     write_grants,
 )
-from integration._support.auth_profiles import local_pod
+from integration._support.auth_profiles import local_pod, until
 from integration._support.client import (
     Gateway,
     Scenario,
+    eventually,
     list_value,
     object_value,
 )
 from integration._support.database import read_rows, write_rows
 from integration._support.database_relay import database_relay, dropped_connection_relay, plaintext_database_url
 from integration._support.process import owned_proxy
+from integration._support.wire import Reply, Request, wire_server
+from psycopg import sql
 from pydantic import JsonValue
 
 import litellm
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    GenerateKeyRequest,
     LitellmUserRoles,
     UserAPIKeyAuth,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (
+    generate_key_fn,
     list_key_helper,
 )
+from litellm.proxy.management_helpers.holder_permissions import PermissionHolder, plan_permission_edit
+from litellm.proxy.management_helpers.mcp_auth_profile_key_grants import GrantedKeyWriter
 
 _KEYS: Final = "LiteLLM_VerificationToken"
 
@@ -91,6 +104,19 @@ def _ok(pod: Gateway, path: str, body: Mapping[str, JsonValue], *, key: str | No
     response: Final = pod.request("POST", path, body, key=key)
     assert response.status_code == 200, f"{path}: {response.text}"
     return object_value(response.json())
+
+
+def test_create_refused(pod: Gateway, tickets: Tickets) -> None:
+    alias: Final = f"refused-{uuid.uuid4().hex}"
+    body: Final[dict[str, JsonValue]] = {
+        "key_alias": alias,
+        "object_permission": _permission(tickets.server, "missing"),
+    }
+
+    response: Final = pod.request("POST", "/key/generate", body)
+
+    assert response.status_code == 400, response.text
+    assert read_rows('SELECT token FROM "LiteLLM_VerificationToken" WHERE key_alias = %s', (alias,)) == []
 
 
 def _read_everywhere(pod: Gateway, key: str, caller: str | None = None) -> tuple[Mapping[str, JsonValue], ...]:
@@ -205,6 +231,60 @@ def test_a_dropped_map_read_shows_unavailable_and_keeps_the_page(
         assert relay.dropped.is_set()
 
 
+def _accept_alert(request: Request) -> Reply:
+    return Reply(body=b"ok", content_type="text/plain")
+
+
+def test_access_groups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    alerting: Final = {
+        "general_settings": {"alerting": ["slack"], "alert_types": ["db_exceptions"]},
+        "mcp_servers": {
+            "configured": {"url": "https://upstream.invalid/mcp", "transport": "http", "server_id": _CONFIGURED}
+        },
+    }
+    with wire_server(_accept_alert) as alerts:
+        environment: Final = {"SLACK_WEBHOOK_URL": alerts.url, "DEFAULT_FLUSH_INTERVAL_SECONDS": "1"}
+        with account_cluster(tmp_path, environment, sections=alerting) as alerting_cluster:
+            use_cluster_database(alerting_cluster, monkeypatch)
+            _access_groups(alerting_cluster.pod, lambda: tuple(request.body for request in alerts.drain()))
+
+
+def _access_groups(pod: Gateway, drain: Callable[[], tuple[bytes, ...]]) -> None:
+    key: Final = f"sk-{uuid.uuid4().hex}"
+    group: Final = f"group-{uuid.uuid4().hex}"
+    write_rows(
+        'INSERT INTO "LiteLLM_AccessGroupTable" (access_group_id, access_group_name, assigned_key_ids) '
+        "VALUES (%s, %s, %s)",
+        (group, group, [key_hash(key)]),
+    )
+    permission: Final[dict[str, JsonValue]] = _permission(_CONFIGURED, "default")
+    sent: Final[dict[str, JsonValue]] = {"key": key, "access_group_ids": [group], "object_permission": permission}
+    _ok(pod, "/key/generate", sent)
+    (stored,) = read_rows(
+        'SELECT assigned_key_ids FROM "LiteLLM_AccessGroupTable" WHERE access_group_id = %s', (group,)
+    )
+    assert stored["assigned_key_ids"] == [key_hash(key)]
+    assert row_of(key_holder(key))["access_group_ids"] == [group]
+    assert grants_of(key_holder(key)) == {_CONFIGURED: "default"}
+
+    absent: Final = f"absent-{uuid.uuid4().hex}"
+    alias: Final = f"refused-{uuid.uuid4().hex}"
+    refused: Final = pod.request(
+        "POST", "/key/generate", {"key_alias": alias, "access_group_ids": [absent], "object_permission": permission}
+    )
+    assert refused.status_code == 400 and absent in refused.text, refused.text
+    assert not read_rows('SELECT token FROM "LiteLLM_VerificationToken" WHERE key_alias = %s', (alias,))
+
+    # Alerts leave in order, so once this later one arrives, an alert for the refusal would have arrived too.
+    control: Final = f"control-{uuid.uuid4().hex}"
+    with refused_writes(_KEYS, sql.SQL("NEW.key_alias = {}").format(sql.Literal(control))):
+        failed: Final = pod.request("POST", "/key/generate", {"key_alias": control})
+    assert failed.status_code >= 400, failed.text
+    seen: Final[list[bytes]] = []
+    eventually(lambda: seen.extend(drain()) or b"".join(seen), lambda text: b"injected write failure" in text, 40)
+    assert absent.encode() not in b"".join(seen) and b"Access group" not in b"".join(seen)
+
+
 # The cases below need a license the runner may not have. They drive the same endpoint functions in this process
 # against the cluster's database, with only the license check faked.
 _ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="account-admin", api_key="stub-admin")
@@ -228,3 +308,55 @@ def _audited(key: str, action: str) -> object:
     values: Final = object_value(rows[-1]["updated_values"])
     permission: Final = values.get("object_permission")
     return object_value(permission).get("mcp_auth_profiles", "absent") if permission else "absent"
+
+
+@pytest.mark.asyncio
+async def test_licensed_audit_rows_name_a_new_keys_map(
+    pod: Gateway, scenario: Scenario, tickets: Tickets, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server: Final = tickets.server
+
+    async with _licensed_worker(monkeypatch):
+        created: Final = await generate_key_fn(
+            data=GenerateKeyRequest.model_validate({"object_permission": _permission(server, "build")}),
+            user_api_key_dict=_ADMIN,
+            litellm_changed_by=None,
+            key_writer=None,
+        )
+        assert created is not None
+        key: Final = created.key
+        scenario.cleanups.callback(pod.request, "POST", "/key/delete", {"keys": [key]})
+        await until(lambda: asyncio.to_thread(_audited, key, "created"), {server: "build"})
+
+        plain: Final = await generate_key_fn(
+            data=GenerateKeyRequest.model_validate({"object_permission": {"mcp_servers": [server]}}),
+            user_api_key_dict=_ADMIN,
+            litellm_changed_by=None,
+            key_writer=None,
+        )
+        assert plain is not None
+        scenario.cleanups.callback(pod.request, "POST", "/key/delete", {"keys": [plain.key]})
+        await until(lambda: asyncio.to_thread(_audited, plain.key, "created"), "absent")
+
+
+@pytest.mark.asyncio
+async def test_a_granted_key_waits_for_a_busy_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Creates arriving together queue for a connection longer than the two seconds a transaction gets by default."""
+    token: Final = uuid.uuid4().hex
+    database_url: Final = os.environ["DATABASE_URL"]
+    monkeypatch.setenv("DATABASE_URL", database_url + ("&" if "?" in database_url else "?") + "connection_limit=2")
+    async with local_pod(monkeypatch) as pod:
+        monkeypatch.setenv("DATABASE_URL", database_url)
+        edit: Final = await plan_permission_edit(pod.client, _ADMIN, PermissionHolder("key"), {"mcp_servers": []}, None)
+        assert edit is not None
+        permission: Final = edit.write.object_permission_id
+        writer: Final = GrantedKeyWriter(pod.client, edit, None, ())
+        try:
+            held: Final = timedelta(seconds=10)
+            async with pod.client.tx(timeout=held) as first, pod.client.tx(timeout=held):
+                saving: Final = asyncio.create_task(writer({"token": token}))
+                await first.query_raw("SELECT pg_sleep(3)::text")
+            assert (await saving).object_permission_id == permission
+        finally:
+            write_rows('DELETE FROM "LiteLLM_VerificationToken" WHERE token = %s', (token,))
+            write_rows('DELETE FROM "LiteLLM_ObjectPermissionTable" WHERE object_permission_id = %s', (permission,))

@@ -231,10 +231,21 @@ from litellm.proxy.management_helpers.access_group_team_sync import (
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.management_helpers.batch_allocation_guard import reject_batch_allocations_over_proxy_pools
 from litellm.proxy.management_helpers.budget_limits_usage import build_budget_limits_usage
+from litellm.proxy.management_helpers.holder_permissions import (
+    PERMISSION_SAVE_TX_TIMEOUT,
+    PermissionEdit,
+    PermissionHolder,
+    audited_accounts,
+    plan_new_accounts,
+    plan_permission_edit,
+    save_new_accounts,
+    save_permission_edit,
+    show_accounts,
+    show_saved_accounts,
+)
 from litellm.proxy.management_helpers.object_permission_utils import (  # noqa: F401  # legacy module exports
     _set_object_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     enforce_all_proxy_mcp_servers_grant_is_admin_only,
-    handle_update_object_permission_common,
     invalidate_cached_object_permissions,
     set_object_permission,
 )
@@ -287,6 +298,7 @@ from litellm.types.proxy.auth.auth_checks import UserNotFoundError
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
+from litellm.types.proxy.management_endpoints.request_base import with_sent_permission
 from litellm.types.proxy.management_endpoints.team_endpoints import (
     BulkTeamMemberAddRequest,
     BulkTeamMemberAddResponse,
@@ -312,6 +324,8 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
     from prisma import types as prisma_types
     from prisma.client import TransactionManager
+
+    from litellm.proxy.db.prisma_client import PrismaTransaction
 
 router: Final = APIRouter()
 
@@ -1711,24 +1725,76 @@ async def _write_team_update(
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
     org_allocation: "_OrgAllocation | None" = None,
+    permission: PermissionEdit | None = None,
+    aliases: "_AliasChange | None" = None,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
-    if (rebases_windows or org_allocation is not None) and prisma_client is not None:
-        async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
+    locked: Final = rebases_windows or org_allocation is not None or permission is not None
+    if locked and prisma_client is not None:
+        async with (
+            _team_update_tx(prisma_client, org_allocation)
+            if permission is None
+            else prisma_client.tx(timeout=PERMISSION_SAVE_TX_TIMEOUT)
+        ) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
-            if org_allocation is not None:
+            if org_allocation is not None:  # first, so every writer locks in this order
                 await _recheck_org_guaranteed_throughput_locked(
                     cast("_OrgAllocationTx", tx_ctx),  # cast-ok: transaction exposes the same table actions
                     org_allocation.org_table,
                     org_allocation.data,
                 )
-            rebased: Final = (
-                await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data)
-                if rebases_windows
-                else team_update_data
+            linked: Final[Mapping[str, object]] = (
+                {}
+                if permission is None
+                else {
+                    "object_permission_id": await save_permission_edit(
+                        cast("PrismaTransaction", tx_ctx),  # cast-ok: the writer transaction
+                        permission,
+                    )
+                }
             )
-            return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
-    return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
+            modelled: Final[Mapping[str, object]] = (
+                {}
+                if aliases is None
+                else await aliases.save(TransactionDatabase(cast("PrismaTransaction", tx_ctx)))  # cast-ok: same tx
+            )
+            merged: Final = {**team_update_data, **linked, **modelled}
+            rebased: Final = (
+                await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, merged)
+                if rebases_windows
+                else merged
+            )
+            team_row: Final = await _write_team_update_on_table(
+                tx.litellm_teamtable, team_id, rebased, max_budget_guard
+            )
+            if team_row is None and permission is not None:  # raised here so what was saved rolls back
+                raise HTTPException(status_code=400, detail={"error": "Team doesn't exist. Got=None"})
+            return team_row
+    database: Final = _team_db(prisma_client)
+    saved: Final[Mapping[str, object]] = (
+        {} if aliases is None or prisma_client is None else await aliases.save(prisma_client)
+    )
+    return await _write_team_update_on_table(database, team_id, {**team_update_data, **saved}, max_budget_guard)
+
+
+@dataclass(frozen=True, slots=True)
+class _AliasChange:
+    """A team update's ``model_aliases``, written with the team row."""
+
+    data: UpdateTeamRequest
+    model_id: int | None
+    caller: UserAPIKeyAuth
+    admin_name: str
+
+    async def save(self, database: DatabaseClient) -> Mapping[str, object]:
+        written: Final = await _update_model_table(
+            data=self.data,
+            model_id=self.model_id,
+            prisma_client=database,
+            user_api_key_dict=self.caller,
+            litellm_proxy_admin_name=self.admin_name,
+        )
+        return {} if written is None else {"model_id": written}
 
 
 async def _write_team_update_on_table(
@@ -2260,6 +2326,7 @@ async def new_team(
             is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             prisma_client=prisma_client,
         )
+        accounts: Final = await plan_new_accounts(prisma_client, user_api_key_dict, data.object_permission)
 
         async with prisma_client.db.tx() as tx:
             edit: Final = TransactionDatabase(tx)
@@ -2284,6 +2351,7 @@ async def new_team(
                 prisma_client=edit,
                 can_grant_apps=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
+            await save_new_accounts(tx, data_json.get("object_permission_id"), accounts)
 
             created_member_budget: Final = TeamMemberBudgetHandler.should_create_budget(
                 team_member_budget=data.team_member_budget,
@@ -2408,7 +2476,7 @@ async def new_team(
             )
             _updated_values = created_team_snapshot.json(exclude_none=True)
 
-            _updated_values = json.dumps(_updated_values, default=str)
+            _updated_values = json.dumps({**_updated_values, **audited_accounts(accounts)}, default=str)
 
             asyncio.create_task(
                 create_audit_log_for_update(
@@ -2502,7 +2570,7 @@ def _raise_on_unsendable_mixpanel_callback(metadata: Mapping[str, object] | None
 async def _update_model_table(
     data: UpdateTeamRequest,
     model_id: int | None,
-    prisma_client: PrismaClient,
+    prisma_client: DatabaseClient,
     user_api_key_dict: UserAPIKeyAuth,
     litellm_proxy_admin_name: str,
 ) -> int | None:
@@ -3150,8 +3218,24 @@ async def update_team(
             user_api_key_dict=user_api_key_dict,
             existing_model_max_budget=existing_team_row.model_max_budget,
         )
+        # Before the first write, team member budgets included, so a refused request leaves nothing behind.
+        if data.object_permission is not None:
+            await enforce_all_proxy_mcp_servers_grant_is_admin_only(
+                requested_mcp_servers=data.object_permission.mcp_servers,
+                existing_object_permission_id=existing_team_row.object_permission_id,
+                is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
+                prisma_client=prisma_client,
+            )
+        permission: Final = await plan_permission_edit(
+            prisma_client,
+            user_api_key_dict,
+            PermissionHolder("team", data.team_id, existing_team_row.object_permission_id),
+            None if data.object_permission is None else data.object_permission.model_dump(exclude_unset=True),
+            data.object_permission,
+            can_grant_apps=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
+        )
 
-        updated_kv = data.json(exclude_unset=True)
+        updated_kv = data.json(exclude_unset=True, exclude={"object_permission"})  # written through ``permission``
         if updated_kv.get("require_trace_id") is None:
             updated_kv.pop("require_trace_id", None)
         if "model_max_budget" in updated_kv and updated_kv["model_max_budget"] is None:
@@ -3305,37 +3389,18 @@ async def update_team(
                 user_api_key_cache=user_api_key_cache,
             )
 
-        # Check object permission
-        if data.object_permission is not None:
-            await enforce_all_proxy_mcp_servers_grant_is_admin_only(
-                requested_mcp_servers=data.object_permission.mcp_servers,
-                existing_object_permission_id=existing_team_row.object_permission_id,
-                is_proxy_admin=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
-                prisma_client=prisma_client,
-            )
-            updated_kv = await handle_update_object_permission(
-                data_json=updated_kv,
-                existing_team_row=existing_team_row,
-                can_grant_apps=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
-            )
-
         # update team metadata fields
         update_metadata_fields(updated_kv=updated_kv)
 
         if updated_kv.get("metadata") is not None:
             updated_kv["metadata"] = encrypt_callback_vars(updated_kv["metadata"])
 
-        if "model_aliases" in updated_kv:
-            updated_kv.pop("model_aliases")
-            _model_id: Final = await _update_model_table(
-                data=data,
-                model_id=existing_team_row.model_id,
-                prisma_client=prisma_client,
-                user_api_key_dict=user_api_key_dict,
-                litellm_proxy_admin_name=litellm_proxy_admin_name,
-            )
-            if _model_id is not None:
-                updated_kv["model_id"] = _model_id
+        aliases: Final = (
+            _AliasChange(data, existing_team_row.model_id, user_api_key_dict, litellm_proxy_admin_name)
+            if "model_aliases" in updated_kv
+            else None
+        )
+        updated_kv.pop("model_aliases", None)
 
         # Serialize router_settings to JSON if present (matching key update pattern)
         if "router_settings" in updated_kv and updated_kv["router_settings"] is not None:
@@ -3350,6 +3415,8 @@ async def update_team(
             max_budget_guard,
             existing_team.budget_limits,
             org_allocation,
+            permission,
+            aliases,
         )
 
         if team_row is None or team_row.team_id is None:
@@ -3378,14 +3445,23 @@ async def update_team(
         if is_audit_logging_enabled():
             await _create_team_update_audit_log(
                 existing_team_row=existing_team_row,
-                updated_kv=updated_kv,
+                updated_kv={
+                    **updated_kv,
+                    **{
+                        column: getattr(team_row, column)
+                        for column, written in (("object_permission_id", permission), ("model_id", aliases))
+                        if written is not None
+                    },
+                    **audited_accounts(permission and permission.accounts),
+                },
                 team_id=data.team_id,
                 litellm_changed_by=litellm_changed_by,
                 user_api_key_dict=user_api_key_dict,
                 litellm_proxy_admin_name=litellm_proxy_admin_name,
             )
 
-        return {"team_id": team_row.team_id, "data": team_row}
+        answer: Final = await show_saved_accounts(prisma_client, user_api_key_dict, data.object_permission, team_row)
+        return {"team_id": team_row.team_id, "data": answer}
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -3454,7 +3530,9 @@ async def patch_team(
             existing_metadata = existing_team_row.metadata if isinstance(existing_team_row.metadata, dict) else {}
             patch_fields["metadata"] = apply_json_merge_patch(existing_metadata, subscript(patch_fields, "metadata"))
 
-        update_request: Final = UpdateTeamRequest.model_validate({"team_id": team_id, **patch_fields})
+        update_request: Final = UpdateTeamRequest.model_validate(
+            with_sent_permission({"team_id": team_id, **patch_fields}, data.object_permission)
+        )
 
         result: Final = await update_team(
             data=update_request,
@@ -3480,33 +3558,6 @@ def _set_budget_reset_at(
 
     if data.budget_limits is not None and len(data.budget_limits) > 0:
         updated_kv["budget_limits"] = budget_windows_json(data.budget_limits, existing_team.budget_limits)
-
-
-async def handle_update_object_permission(
-    data_json: dict[str, object], existing_team_row: _ObjectPermissionRow, can_grant_apps: bool = False
-) -> dict[str, object]:
-    """
-    Handle the update of object permission for a team.
-
-    - IF there's no object_permission_id, then create a new entry in LiteLLM_ObjectPermissionTable
-    - IF there's an object_permission_id, then update the entry in LiteLLM_ObjectPermissionTable
-    """
-    from litellm.proxy.proxy_server import prisma_client
-
-    # Use the common helper to handle the object permission update
-    object_permission_id: Final = await handle_update_object_permission_common(
-        data_json=data_json,
-        existing_object_permission_id=existing_team_row.object_permission_id,
-        prisma_client=prisma_client,
-        can_grant_apps=can_grant_apps,
-    )
-
-    # Add the object_permission_id to data_json if one was created/updated
-    if object_permission_id is not None:
-        data_json["object_permission_id"] = object_permission_id
-        verbose_proxy_logger.debug("updated object_permission_id: %s", object_permission_id)
-
-    return data_json
 
 
 def _check_team_member_admin_add(
@@ -6073,9 +6124,10 @@ async def team_info(
             }
         )
 
+        (shown_team_info,) = await show_accounts(prisma_client, user_api_key_dict, (hydrated_team_info,))
         response_object: Final = TeamInfoResponseObject(
             team_id=team_id,
-            team_info=hydrated_team_info,
+            team_info=shown_team_info,
             keys=keys,
             team_memberships=tuple(
                 TeamInfoMembership.model_validate(
@@ -7081,8 +7133,13 @@ async def list_team_v2(
         if not use_deleted_table and team_list
         else team_list
     )
+    shown: Final = (
+        team_list_with_caller_membership
+        if use_deleted_table
+        else await show_accounts(prisma_client, user_api_key_dict, team_list_with_caller_membership)
+    )
     return TeamListResponse(
-        teams=list(team_list_with_caller_membership),
+        teams=list(shown),
         total=total_count,
         page=page,
         page_size=page_size,
@@ -7260,7 +7317,7 @@ async def list_team(
         else:
             returned_responses = [team for team in returned_responses if team.organization_id == organization_id]
 
-    return returned_responses
+    return await show_accounts(prisma_client, user_api_key_dict, returned_responses)
 
 
 async def get_paginated_teams(
