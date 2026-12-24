@@ -1431,6 +1431,38 @@ def test_merge_over_saved_drops_secret_when_request_adds_redirecting_target(
     assert "password" not in merged
 
 
+@pytest.mark.parametrize(
+    ("incoming_port", "expected_preserved"),
+    [
+        (6379, True),
+        ("6379", True),
+        (6380, False),
+    ],
+)
+def test_merge_over_saved_preserves_secret_for_default_redis_port_when_saved_omits_port(
+    incoming_port: int | str,
+    expected_preserved: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE
+
+    saved: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "password": "yaml-conn-secret",
+    }
+    incoming: Final[dict[str, object]] = {
+        "type": "redis",
+        "host": "yaml-cache-redis",
+        "port": incoming_port,
+        "password": _REDACTED_VALUE,
+    }
+    merged: Final = _merge_over_saved(incoming, saved)
+    if expected_preserved:
+        assert merged["password"] == "yaml-conn-secret"
+    else:
+        assert "password" not in merged
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("yaml_litellm_settings", "expected_key"),

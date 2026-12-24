@@ -195,6 +195,9 @@ def _target_repr(value: object) -> str:
     return str(value)
 
 
+_DEFAULT_REDIS_PORT: Final[str] = "6379"
+
+
 def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str, object]) -> bool:
     """Whether a stored credential may be restored for this request.
 
@@ -207,7 +210,8 @@ def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str
     target, and have the proxy send the stored secret to a Redis of their choosing.
 
     Non-secret target fields (host/port/nodes/service) must be supplied and match
-    in normalized form, so equivalent representations (port "6379" vs 6379) are
+    in normalized form, so equivalent representations (port "6379" vs 6379, or
+    an omitted saved port filled in with Redis's default 6379 by the form) are
     not seen as a change while an omitted, added, or different value is. ``url``
     is the exception: it is itself the secret and the form never re-prefills it,
     so a redacted or omitted url means "keep the stored url" (same target) and
@@ -217,6 +221,12 @@ def _saved_secret_is_reusable(incoming: Mapping[str, object], saved: Mapping[str
         saved_value = saved.get(field)
         incoming_value = incoming.get(field)
         if saved_value in (None, "", [], {}):
+            if (
+                field == "port"
+                and _has_connection_target(saved.get("host"))
+                and _target_repr(incoming_value) == _DEFAULT_REDIS_PORT
+            ):
+                continue
             if _has_connection_target(incoming_value):
                 return False
             continue
