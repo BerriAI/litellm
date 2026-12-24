@@ -1490,6 +1490,60 @@ async def test_a_blocked_key_owned_by_an_affixed_user_id_is_refused_as_the_user_
     assert (refused_as.user_id, refused_as.original_user_id) == expected
 
 
+@pytest.mark.parametrize(
+    ("general_settings", "expected"),
+    [({"strip_user_id_affixes": [{"suffix": "_example"}]}, ("a1", "a1_example")), ({}, ("a1_example", None))],
+    ids=["rule_set", "rule_unset"],
+)
+@pytest.mark.asyncio
+async def test_a_rate_limited_key_owned_by_an_affixed_user_id_is_refused_as_the_user_the_rule_maps_it_to(
+    monkeypatch: pytest.MonkeyPatch,
+    general_settings: dict[str, object],
+    expected: tuple[str, str | None],
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.rust_bridge._rust import RustUserIdAffixes
+    from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
+
+    key: Final = "sk-rate-limited-affixed-owner"
+    stored: Final = UserAPIKeyAuth(
+        token=hash_token(key), api_key=hash_token(key), last_refreshed_at=time.time(), user_id="a1_example", rpm_limit=1
+    )
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(key=AuthObject.virtual_key(hash_token(key)), value=stored)
+    usage: Final = DualCache()
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(usage))
+    await limiter.async_pre_call_hook(stored, usage, {"model": "gpt-5.6", "messages": []}, "acompletion")
+    install_rust_auth_stores(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    monkeypatch.setattr(
+        proxy_server.proxy_config,
+        "user_id_affixes",
+        RustUserIdAffixes([{"suffix": "_example"}]) if general_settings else None,
+    )
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj,
+        "get_proxy_hook",
+        lambda name: limiter if name == "parallel_request_limiter" else None,
+    )
+    failure_hook: Final = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "post_call_failure_hook", failure_hook)
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+    await _key_auth_outcome(request, f"Bearer {key}")
+
+    assert failure_hook.await_args is not None
+    refused_as: Final = failure_hook.await_args.kwargs["user_api_key_dict"]
+    assert (refused_as.user_id, refused_as.original_user_id) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "headers"),

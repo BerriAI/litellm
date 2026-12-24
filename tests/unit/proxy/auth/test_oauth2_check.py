@@ -1,37 +1,31 @@
-import json
-import threading
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Final
 
+import httpx
 import pytest
+import respx
 
+import litellm
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 
-
-class _TokenInfo(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:
-        body: Final = json.dumps({"sub": "a1_example", "team_id": "t1_example"}).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+_TOKEN_INFO_URL: Final = "https://idp.invalid/tokeninfo"
 
 
 @pytest.fixture
 def token_info_endpoint(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    server: Final = HTTPServer(("127.0.0.1", 0), _TokenInfo)
-    thread: Final = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    monkeypatch.setenv("OAUTH_TOKEN_INFO_ENDPOINT", f"http://127.0.0.1:{server.server_port}/tokeninfo")
+    monkeypatch.setenv("OAUTH_TOKEN_INFO_ENDPOINT", _TOKEN_INFO_URL)
     monkeypatch.delenv("OAUTH_CLIENT_ID", raising=False)
     monkeypatch.delenv("OAUTH_CLIENT_SECRET", raising=False)
     monkeypatch.delenv("OAUTH_USER_ID_FIELD_NAME", raising=False)
     monkeypatch.delenv("OAUTH_USER_TEAM_ID_FIELD_NAME", raising=False)
-    yield
-    server.shutdown()
-    thread.join()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    with respx.mock(assert_all_called=True) as idp:
+        idp.get(_TOKEN_INFO_URL).mock(
+            return_value=httpx.Response(200, json={"sub": "a1_example", "team_id": "t1_example"})
+        )
+        yield
+    litellm.in_memory_llm_clients_cache.flush_cache()
 
 
 @pytest.mark.asyncio

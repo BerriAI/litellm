@@ -352,12 +352,8 @@ async fn resolve_jwt_principal<H: AuthHost>(
 
     let org = org::read(host, claims, settings).await?;
     let upsert = provisioned.is_some_and(|provisioning| provisioning.user_id_upsert);
-    refuse_deactivated_original(
-        host,
-        &caller,
-        original_user_id(&caller, claims, settings, user_id.as_deref()).as_deref(),
-    )
-    .await?;
+    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
+    refuse_deactivated_original(host, &caller, original_user_id.as_deref()).await?;
     let ResolvedUser {
         user,
         user_id,
@@ -374,7 +370,6 @@ async fn resolve_jwt_principal<H: AuthHost>(
     if user.as_ref().is_some_and(|user| user.deactivated) {
         return Err(JwtDenial::UserDeactivated { user_id }.into());
     }
-    let original_user_id = original_user_id(&caller, claims, settings, user_id.as_deref());
     let end_user_id = claims::end_user_id(claims, settings);
     let end_user = match end_user_id.as_deref().filter(|text| !text.is_empty()) {
         Some(end_user_id) => Some(host.find_jwt_end_user(end_user_id).await?),
@@ -1660,6 +1655,25 @@ mod tests {
         assert_eq!(
             identity.map(|identity| (identity.user_id, identity.original_user_id)),
             Ok((Some("a1".to_owned()), original.map(str::to_owned)))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stripped_user_id_claim_stored_under_another_id_still_keeps_the_claim_as_sent() {
+        let host = ScriptedHost {
+            users: HashMap::from([("a1", user("u-9f2", "internal_user", &[]))]),
+            ..host(json!({"sub": "a1_example"}))
+        };
+        let identity = authorize_with(
+            &host,
+            request(CHAT),
+            &stripping_example_suffix(settings(config())),
+            PROVISIONED,
+        )
+        .await;
+        assert_eq!(
+            identity.map(|identity| (identity.user_id, identity.original_user_id)),
+            Ok((Some("u-9f2".to_owned()), Some("a1_example".to_owned())))
         );
     }
 

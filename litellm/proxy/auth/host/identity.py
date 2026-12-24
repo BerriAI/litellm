@@ -111,7 +111,9 @@ def _owned_as(key: UserAPIKeyAuth, owner_id: str | None) -> UserAPIKeyAuth:
 
 
 def owned_as_mapped_user(key: UserAPIKeyAuth, mapped_user_id: Callable[[str], str]) -> UserAPIKeyAuth:
-    return key if key.user_id is None else _owned_as(key, mapped_user_id(key.user_id))
+    if key.user_id is None or key.original_user_id is not None:
+        return key
+    return _owned_as(key, mapped_user_id(key.user_id))
 
 
 def key_owner_ids(key: UserAPIKeyAuth, mapped_user_id: Callable[[str], str]) -> tuple[str, ...]:

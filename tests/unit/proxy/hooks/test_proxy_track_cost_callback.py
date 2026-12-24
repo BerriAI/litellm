@@ -2831,21 +2831,28 @@ async def test_enrich_failure_metadata_with_full_key_lookup():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stored_owner", "charged"),
+    ("stored_owner", "sent_as", "charged"),
     (
-        ("a1_example", {"user_api_key_user_id": "a1", "user_api_key_original_user_id": "a1_example"}),
-        ("b1", {"user_api_key_user_id": "b1"}),
+        ("a1_example", None, {"user_api_key_user_id": "a1", "user_api_key_original_user_id": "a1_example"}),
+        ("b1", None, {"user_api_key_user_id": "b1"}),
+        (
+            "ext-z1",
+            "ext-z1_example",
+            {"user_api_key_user_id": "ext-z1", "user_api_key_original_user_id": "ext-z1_example"},
+        ),
     ),
-    ids=("owner_a_strip_rule_maps", "owner_no_rule_matches"),
+    ids=("owner_a_strip_rule_maps", "owner_no_rule_matches", "session_already_mapped_once"),
 )
 async def test_failure_metadata_charges_a_looked_up_key_to_the_user_its_owner_maps_to(
-    stored_owner: str, charged: dict[str, str]
+    stored_owner: str, sent_as: str | None, charged: dict[str, str]
 ) -> None:
     from litellm.proxy.proxy_server import ProxyConfig
 
     loaded = ProxyConfig()
-    loaded._load_yaml_settings_stores({"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
-    key_obj = MagicMock(key_alias="k", user_id=stored_owner, team_id=None, org_id=None, project_id=None)
+    loaded._load_yaml_settings_stores(
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}, {"prefix": "ext-"}]}}
+    )
+    key_obj = UserAPIKeyAuth(key_alias="k", user_id=stored_owner, original_user_id=sent_as)
 
     with (
         patch("litellm.proxy.proxy_server.proxy_config", loaded),

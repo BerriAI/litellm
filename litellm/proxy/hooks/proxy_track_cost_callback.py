@@ -1528,9 +1528,13 @@ class _ProxyDBLogger(CustomLogger):
                 if metadata.get("user_api_key_alias") is None:
                     metadata["user_api_key_alias"] = key_obj.key_alias
                 if metadata.get("user_api_key_user_id") is None:
-                    runs_as: Final = None if key_obj.user_id is None else proxy_config.mapped_user_id(key_obj.user_id)
-                    original: Final = None if runs_as is None else runs_as.original_user_id
-                    metadata["user_api_key_user_id"] = None if runs_as is None else runs_as.user_id
+                    runs_as: Final = (
+                        None
+                        if key_obj.user_id is None or key_obj.original_user_id is not None
+                        else proxy_config.mapped_user_id(key_obj.user_id)
+                    )
+                    original: Final = key_obj.original_user_id if runs_as is None else runs_as.original_user_id
+                    metadata["user_api_key_user_id"] = key_obj.user_id if runs_as is None else runs_as.user_id
                     if original is not None:
                         metadata["user_api_key_original_user_id"] = original  # rebind-ok: metadata is enriched in place
                 if metadata.get("user_api_key_team_id") is None:

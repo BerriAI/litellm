@@ -2175,6 +2175,7 @@ async def new_team(
             if not creating_user_in_list:
                 data.members_with_roles.append(Member(role="admin", user_id=user_api_key_dict.user_id))
 
+        await _refuse_new_members_a_strip_rule_maps(data.members_with_roles, user_api_key_dict, prisma_client)
         check_passthrough_routes_caller_permission(data, user_api_key_dict, entity="team")
         check_disable_global_guardrails_caller_permission(
             data.disable_global_guardrails,
@@ -3918,6 +3919,27 @@ def _pre_existing_user_ids(
         if member.user_id is not None and member.user_id not in caller_supplied_user_ids
     )
     return existing_user_ids | populated_user_ids
+
+
+async def _refuse_new_members_a_strip_rule_maps(
+    members: Sequence[Member], actor: UserAPIKeyAuth, prisma_client: PrismaClient
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import mapped_owner_denial
+    from litellm.proxy.proxy_server import proxy_config
+
+    denied: Final = tuple(
+        (member, denial)
+        for member in members
+        if (denial := mapped_owner_denial(member.user_id, actor, proxy_config.mapped_user_id)) is not None
+    )
+    if not denied:
+        return
+    existing: Final = await _resolve_existing_member_user_ids(
+        members=tuple(member for member, _ in denied), prisma_client=prisma_client
+    )
+    refusal: Final = next((denial for member, denial in denied if member.user_id not in existing), None)
+    if refusal is not None:
+        raise HTTPException(status_code=403, detail={"error": refusal})
 
 
 _MAX_REPORTED_UNKNOWN_USER_IDS: Final = 10

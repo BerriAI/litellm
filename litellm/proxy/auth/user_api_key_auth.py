@@ -2283,7 +2283,7 @@ async def _reject_from_headers_before_reading_body(
         return
     team_fields: Final = await _cached_team_fields_for_key(cached_key, user_api_key_cache, parent_otel_span)
     team_limits: Final = {"team_rpm_limit": None, "team_tpm_limit": None} if team_fields is None else team_fields
-    rate_limited: Final = cached_key.model_copy(
+    rate_limited: Final = auth_identity.owned_as_mapped_user(cached_key, _mapped_user_id).model_copy(
         update={
             **team_limits,
             "api_key": cached_key.api_key or hashed_token,
