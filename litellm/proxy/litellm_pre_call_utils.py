@@ -3727,7 +3727,7 @@ def _cleaned_request_headers(
     return headers
 
 
-def _logging_safe_headers_from(headers: Mapping[str, str]) -> Mapping[str, str]:
+def logging_safe_headers_from(headers: Mapping[str, str]) -> Mapping[str, str]:
     from litellm.proxy.mcp_server.utils import upstream_credential_headers
 
     mcp_credential_headers: Final = upstream_credential_headers(headers)
@@ -3742,14 +3742,18 @@ def logging_safe_request_headers(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> Mapping[str, str]:
     """The caller's headers as logging callbacks may see them, with proxy and provider credentials removed or masked."""
-    return _logging_safe_headers_from(
-        _cleaned_request_headers(
-            request,
-            general_settings,
-            allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(
-                user_api_key_dict
-            ),
-        )
+    return logging_safe_headers_from(caller_request_headers(request, general_settings, user_api_key_dict))
+
+
+def caller_request_headers(
+    request: Request,
+    general_settings: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> Mapping[str, str]:
+    return _cleaned_request_headers(
+        request,
+        general_settings,
+        allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
     )
 
 
@@ -3833,7 +3837,7 @@ async def add_litellm_data_to_request(
         ),
         general_settings_view or {},
     )
-    _logging_safe_headers: Final = _logging_safe_headers_from(_headers)
+    _logging_safe_headers: Final = logging_safe_headers_from(_headers)
     verbose_proxy_logger.debug("Request Headers: %s", _logging_safe_headers)
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 

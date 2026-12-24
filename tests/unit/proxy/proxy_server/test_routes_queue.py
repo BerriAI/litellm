@@ -459,8 +459,12 @@ def test_a_queued_spend_row_ignores_key_fields_forged_in_the_litellm_metadata_bu
     assert payload["organization_id"] != "forged-org"
 
 
+@pytest.mark.parametrize("session_header", ["x-litellm-trace-id", "x-mcp-session-id"])
 def test_a_queued_spend_row_stores_the_trace_id_the_caller_sent(
-    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    session_header: str,
 ) -> None:
     _queue_router(monkeypatch, default_priority=0)
     logger: Final = _QueueRequestLogger()
@@ -469,7 +473,7 @@ def test_a_queued_spend_row_stores_the_trace_id_the_caller_sent(
         response: Final = client.post(
             "/queue/chat/completions",
             json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}]},
-            headers={"x-litellm-trace-id": "queue-trace-1"},
+            headers={session_header: "queue-trace-1"},
         )
     assert response.status_code == 200, response.text
     now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)

@@ -855,8 +855,9 @@ from litellm.proxy.litellm_pre_call_utils import (
     SCHEDULER_PRIORITY_HEADER,
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
+    caller_request_headers,
     drop_client_set_user_api_key_fields,
-    logging_safe_request_headers,
+    logging_safe_headers_from,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
@@ -21671,7 +21672,8 @@ async def async_queue_request(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )
 
-        logged_headers: Final = dict(logging_safe_request_headers(request, general_settings_view(), user_api_key_dict))
+        caller_headers: Final = caller_request_headers(request, general_settings_view(), user_api_key_dict)
+        logged_headers: Final = dict(logging_safe_headers_from(caller_headers))
         data["proxy_server_request"] = {
             "url": str(request.url),
             "method": request.method,
@@ -21713,7 +21715,7 @@ async def async_queue_request(
         )
         queued_metadata["endpoint"] = str(request.url)
         LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
-            headers=logged_headers, data=data, _metadata_variable_name="metadata"
+            headers=dict(caller_headers), data=data, _metadata_variable_name="metadata"
         )
         queued_tags: Final = LiteLLMProxyRequestSetup.merged_request_tags(
             request=request,
