@@ -53,6 +53,8 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
+    TextChoices,
+    TextCompletionResponse,
 )
 
 
@@ -6922,12 +6924,19 @@ class TestRawFramesInAStreamedResponse:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("frame_first", [False, True])
-    async def test_a_bytes_frame_beside_responses_events_is_blocked_not_scanned_in_part(self, frame_first: bool):
-        events = [SimpleNamespace(type="response.output_text.delta", delta="test content")]
+    @pytest.mark.parametrize(
+        "event",
+        [
+            SimpleNamespace(type="response.output_text.delta", delta="test content"),
+            TextCompletionResponse(id="cmpl-1", choices=[TextChoices(index=0, text="test content")]),
+        ],
+        ids=["responses", "text_completion"],
+    )
+    async def test_a_bytes_frame_beside_an_event_is_blocked_not_scanned_in_part(self, event: object, frame_first: bool):
         frame = b"data: [DONE]\n\n"
 
         delivered, scan = await self._scan(
-            [frame, *events] if frame_first else [*events, frame], {"action": "allow", "category": "safe"}
+            [frame, event] if frame_first else [event, frame], {"action": "allow", "category": "safe"}
         )
 
         assert scan.call_count == 0
