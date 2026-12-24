@@ -2271,6 +2271,13 @@ def test_batch_bills_a_cache_write_price_beside_a_custom_input_price_at_half_tha
 _READ: Final = "cache_read_input_token_cost"
 _WRITE: Final = "cache_creation_input_token_cost"
 _LONG_READ: Final = "cache_read_input_token_cost_above_272k_tokens"
+_LONG_WRITE: Final = "cache_creation_input_token_cost_above_272k_tokens"
+_LONG_WRITE_CATALOG: Final = {
+    _WRITE: 2e-6,
+    f"{_WRITE}_batches": 1e-6,
+    _LONG_WRITE: 4e-6,
+    f"{_LONG_WRITE}_batches": 2e-6,
+}
 
 
 @pytest.mark.parametrize(
@@ -2287,6 +2294,15 @@ _LONG_READ: Final = "cache_read_input_token_cost_above_272k_tokens"
             0,
             2e-7,
             id="long-context-price-only",
+        ),
+        pytest.param(_LONG_WRITE_CATALOG, {_WRITE: 1e-4}, 0, 300_000, 2e-6, id="write-price-keeps-long-context-rate"),
+        pytest.param(
+            _LONG_WRITE_CATALOG,
+            {_WRITE: 1e-4, "input_cost_per_token": 2e-6},
+            0,
+            300_000,
+            2e-6,
+            id="write-and-input-price-keep-long-context-rate",
         ),
     ],
 )
@@ -2341,6 +2357,71 @@ def test_batch_bills_a_cache_price_set_alone_at_half_when_the_cost_map_batch_rat
             model_info=batch_pricing_model_info(deployment_id, backend_model, None, "openai"),
         )
         assert prompt_cost == pytest.approx(600 * 1e-6 + (cached + written) * cached_rate)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
+@pytest.mark.parametrize(
+    "own_prices",
+    [
+        pytest.param({_WRITE: 1e-4}, id="write-price"),
+        pytest.param({_WRITE: 1e-4, "input_cost_per_token": 2e-6}, id="write-and-input-price"),
+    ],
+)
+def test_batch_keeps_the_cost_map_12_hour_cache_write_rate_beside_a_custom_flat_cache_write_price(
+    own_prices: Mapping[str, float],
+) -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import CacheCreationTokenDetails, PromptTokensDetailsWrapper, Usage
+
+    backend_model: Final = "openai/batch-12-hour-cache-write-backend"
+    deployment_id: Final = "batch-12-hour-cache-write"
+    original_entries: Final = _snapshot_model_cost_entries([backend_model, deployment_id])
+    litellm.register_model(
+        {
+            backend_model: {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 2e-6,
+                "input_cost_per_token_batches": 1e-6,
+                "output_cost_per_token": 4e-6,
+                "output_cost_per_token_batches": 2e-6,
+                _WRITE: 2e-6,
+                f"{_WRITE}_batches": 1e-6,
+                f"{_WRITE}_above_12hr": 4e-6,
+                f"{_WRITE}_above_12hr_batches": 2e-6,
+            }
+        }
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "batch-12-hour-cache-write",
+                "litellm_params": {"model": backend_model, "api_key": "unused", **own_prices},
+                "model_info": {"id": deployment_id},
+            }
+        ]
+    )
+    try:
+        prompt_cost, _ = batch_cost_calculator(
+            Usage(
+                prompt_tokens=1000,
+                completion_tokens=0,
+                total_tokens=1000,
+                cache_creation_input_tokens=400,
+                prompt_tokens_details=PromptTokensDetailsWrapper(
+                    cache_creation_tokens=400,
+                    cache_creation_token_details=CacheCreationTokenDetails(ephemeral_12h_input_tokens=400),
+                ),
+            ),
+            model=backend_model,
+            custom_llm_provider="openai",
+            model_info=batch_pricing_model_info(deployment_id, backend_model, None, "openai"),
+        )
+        assert prompt_cost == pytest.approx(600 * 1e-6 + 400 * 2e-6)
     finally:
         _restore_model_cost_entries(original_entries)
         del router

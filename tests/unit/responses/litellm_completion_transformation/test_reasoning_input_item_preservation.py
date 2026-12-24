@@ -838,3 +838,54 @@ def test_two_thinking_blocks_before_the_text_both_go_back_when_thinking_follows_
         {"type": "text", "text": "Checking Linz now."},
         {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
     ]
+
+
+def test_a_user_follow_up_after_a_text_answer_with_thinking_between_its_text_replays_both_blocks_in_order() -> None:
+    impression: Final = "Linz looks stronger at first glance. "
+    answer: Final = "I would pick Linz."
+    first_thinking: Final = {"type": "thinking", "thinking": "Linz or Graz?", "signature": "sig-over-nothing"}
+    second_thinking: Final = {
+        "type": "thinking",
+        "thinking": "Transport links and labour cost favour Linz.",
+        "signature": "sig-over-the-impression",
+    }
+    turn: Final = litellm.ModelResponse(
+        choices=[
+            {
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": impression + answer,
+                    "thinking_blocks": [first_thinking, {**second_thinking, "text_offset": len(impression)}],
+                    "reasoning_content": "Linz or Graz?Transport links and labour cost favour Linz.",
+                },
+            }
+        ]
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Linz or Graz?", responses_api_request={}, chat_completion_response=turn
+    ).output
+    replayed: Final = litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=_transform_input(
+            [
+                {"role": "user", "content": "Linz or Graz?"},
+                *(item.model_dump(exclude_none=True) for item in output),
+                {"role": "user", "content": "Which city did you pick, in one word?"},
+            ]
+        ),
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+    assert [item.type for item in output] == ["reasoning", "message", "reasoning", "message"]
+    assert [message["role"] for message in replayed] == ["user", "assistant", "user"]
+    assert replayed[1]["content"] == [
+        first_thinking,
+        {"type": "text", "text": impression},
+        second_thinking,
+        {"type": "text", "text": answer},
+    ]

@@ -250,6 +250,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_legacy_thinking: ReadOnly[bool | None]
     thinking_always_on: ReadOnly[bool | None]
     supports_between_tools_thinking: ReadOnly[bool | None]
+    supports_thinking_block_binding: ReadOnly[bool | None]
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
@@ -567,6 +568,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_chat_completions_minimal_reasoning_effort: ReadOnly[bool | None]
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
+    bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
     supports_bedrock_invoke_prompt: ReadOnly[bool | None]
     supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
@@ -951,6 +953,7 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     "/v1/decisions": [CallTypes.adecisions, CallTypes.decisions],
     "/systemone": [CallTypes.asystemone, CallTypes.systemone],
     "/v1/systemone": [CallTypes.asystemone, CallTypes.systemone],
+    "/v1beta/decisions": [CallTypes.asystemone, CallTypes.systemone],
     "/extraction": [CallTypes.aextraction, CallTypes.extraction],
     "/v1/extraction": [CallTypes.aextraction, CallTypes.extraction],
     # Batches
@@ -4508,7 +4511,9 @@ SHARED_BACKEND_MODEL_INFO_FIELDS: Final[frozenset[str]] = (
     - DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS
 )
 
-SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset({"supports_box_questions"})
+SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
+    {"supports_box_questions", "supports_thinking_block_binding"}
+)
 
 
 def _belongs_on_shared_backend_key(field: str, value: object) -> bool:
@@ -4816,6 +4821,7 @@ GenericBudgetConfigType = dict[str, BudgetConfig]
 
 
 class LlmProviders(str, Enum):
+    OATHBREAKER = "oathbreaker"
     REFUSELESS = "refuseless"
     OPENAI = "openai"
     CHATGPT = "chatgpt"

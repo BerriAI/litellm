@@ -69,6 +69,7 @@ from litellm.constants import (
     MAX_MODEL_NAME_HEADER_LENGTH,
     MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     NON_INFERENCE_CALL_TYPES,
+    PROVIDER_REQUEST_ID_HEADERS,
     RETURN_RAW_MODEL_NAME_METADATA_KEY,
     SEMANTIC_CACHE_SCOPE_HEADER,
     STREAM_SSE_DATA_PREFIX,
@@ -269,6 +270,7 @@ from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_respon
 from litellm.proxy.telemetry.request_context import bind_call_id as bind_telemetry_call_id
 from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     HookRun,
+    LateStreamChunkHookWatch,
     ProxyLogging,
     _check_and_merge_model_level_guardrails,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     check_and_merge_model_level_guardrails,
@@ -280,6 +282,7 @@ from litellm.responses.mcp.parked_stream_dispatch import ParkedSuccess, in_fligh
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
     partial_responses_incomplete_event_on_disconnect,
+    provider_request_id_headers_of_responses_stream,
     settle_responses_stream_after_consumer_left,
     spawn_logging_task,
 )
@@ -589,28 +592,44 @@ def should_return_raw_model_name(
 _should_return_raw_model_name: Final = should_return_raw_model_name
 
 
-def _apply_client_disconnect_metadata(target_metadata: object) -> None:
+def _client_disconnected_error_information(
+    provider_request_ids: Mapping[str, str] | None,
+) -> StandardLoggingPayloadErrorInformation:
+    ids: Final = provider_request_ids or {}
+    provider_request_id: Final = next((ids[name] for name in PROVIDER_REQUEST_ID_HEADERS if ids.get(name)), None)
+    if provider_request_id is None:
+        return _CLIENT_DISCONNECTED_ERROR_INFORMATION
+    return {**_CLIENT_DISCONNECTED_ERROR_INFORMATION, "error_provider_request_id": provider_request_id}
+
+
+def _apply_client_disconnect_metadata(
+    target_metadata: object,
+    error_information: StandardLoggingPayloadErrorInformation = _CLIENT_DISCONNECTED_ERROR_INFORMATION,
+) -> None:
     if not is_str_keyed_dict(target_metadata):
         return
     target_metadata["client_disconnected"] = True
-    target_metadata["error_information"] = dict(_CLIENT_DISCONNECTED_ERROR_INFORMATION)
+    target_metadata["error_information"] = dict(error_information)
 
 
-def _apply_client_disconnect_to_logged_metadata(params: dict[str, object]) -> None:
+def _apply_client_disconnect_to_logged_metadata(
+    params: dict[str, object], error_information: StandardLoggingPayloadErrorInformation
+) -> None:
     if params.get("metadata") is None:
         params["metadata"] = {}  # rebind-ok: the spend logger reads the marker from this shared request dict
     metadata: Final = params["metadata"]
     if is_str_keyed_dict(metadata):
-        _apply_client_disconnect_metadata(metadata)
+        _apply_client_disconnect_metadata(metadata, error_information)
     litellm_metadata: Final = params.get("litellm_metadata")
     if is_str_keyed_dict(litellm_metadata) and litellm_metadata:
-        _apply_client_disconnect_metadata(litellm_metadata)
+        _apply_client_disconnect_metadata(litellm_metadata, error_information)
 
 
 async def _record_streaming_client_disconnect_if_needed(
     request: Request | None,
     request_data: dict,
     client_disconnected: bool = False,
+    provider_request_ids: Mapping[str, str] | None = None,
 ) -> bool:
     if not client_disconnected:
         if request is None:
@@ -626,14 +645,17 @@ async def _record_streaming_client_disconnect_if_needed(
     # A guardrail refused the stream before the client left, so its failure row keeps the refusal's error.
     if isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused:
         return True
+    error_information: Final = _client_disconnected_error_information(provider_request_ids)
     if logging_obj is not None:
-        _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details.setdefault("litellm_params", {}))
-        _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details)
+        _apply_client_disconnect_to_logged_metadata(
+            logging_obj.model_call_details.setdefault("litellm_params", {}), error_information
+        )
+        _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details, error_information)
 
-    _apply_client_disconnect_to_logged_metadata(request_data)
+    _apply_client_disconnect_to_logged_metadata(request_data, error_information)
     if request_data.get("litellm_params") is None:
         request_data["litellm_params"] = {}
-    _apply_client_disconnect_to_logged_metadata(request_data["litellm_params"])
+    _apply_client_disconnect_to_logged_metadata(request_data["litellm_params"], error_information)
 
     verbose_proxy_logger.debug(
         "Recorded streaming client disconnect with error_code=499 for litellm_call_id=%s",
@@ -831,6 +853,7 @@ async def _log_disconnect_before_provider_output(
     request_data: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    provider_request_ids: Mapping[str, str] | None,
 ) -> None:
     """The provider bills the prompt of a stream the caller left before its first chunk, so the request gets a
     failure spend row with the estimated prompt tokens instead of no row at all."""
@@ -840,7 +863,9 @@ async def _log_disconnect_before_provider_output(
         await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
             user_api_key_dict=user_api_key_dict,
             original_exception=HTTPException(
-                status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
+                status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
+                detail=LITELLM_CLIENT_DISCONNECT_DETAIL,
+                headers=provider_request_ids,
             ),
             request_data={**request_data},
         )
@@ -1922,6 +1947,17 @@ class _UpstreamClosingStreamingResponse(StreamingResponse):
                         verbose_proxy_logger.debug("error closing streaming generator: %s", e)
 
 
+def _mark_first_stream_frame_refused(request: Request | None) -> None:
+    if request is not None:
+        request.state.litellm_first_stream_frame_refused = True  # rebind-ok: per-request proxy state
+
+
+def first_stream_frame_refused(request: Request | None) -> bool:
+    """Whether ``create_response`` closed the stream itself to answer its first frame's error as JSON,
+    which the stream's generator would otherwise read as the caller leaving."""
+    return request is not None and getattr(request.state, "litellm_first_stream_frame_refused", False) is True
+
+
 class _ClientDisconnectedBeforeFirstChunk(Exception):
     """Client went away while the first chunk of a streamed response was being buffered.
 
@@ -2381,6 +2417,7 @@ async def create_response(
                     )
 
                     # Consume and close generator (avoid resource leak)
+                    _mark_first_stream_frame_refused(request)
                     try:
                         await generator.aclose()
                     except Exception:
@@ -3678,6 +3715,22 @@ def _metadata_logged_on(logged_on: LiteLLMLoggingObj) -> Mapping[str, object]:
     return MappingProxyType(
         {key: logged_params[key] for key in ("metadata", "litellm_metadata") if key in logged_params}
     )
+
+
+def _stream_chunk_text(proxy_logging_obj: ProxyLogging, chunk: object) -> str:
+    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
+        return litellm.get_response_string(response_obj=chunk)
+    if has_attributes(chunk, _DumpsStreamChunk, "model_dump"):
+        try:
+            dumped: Final = chunk.model_dump(mode="json", exclude_none=True)
+            if is_str_keyed_dict(dumped):
+                return _content_text(dumped)
+        except Exception:
+            pass
+        return ""
+    if is_str_keyed_dict(chunk):
+        return _streamed_dict_text(proxy_logging_obj, chunk)
+    return ""
 
 
 class ProxyBaseLLMRequestProcessing:
@@ -6382,12 +6435,14 @@ class ProxyBaseLLMRequestProcessing:
             if stream_completed and proxy_logging_obj is not None and user_api_key_dict is not None:
                 await proxy_logging_obj.arelease_max_parallel_requests(user_api_key_dict)
             should_record_client_disconnect: Final = client_disconnected or (not stream_completed)
+            provider_request_ids: Final = provider_request_id_headers_of_responses_stream(response)
             recorded_client_disconnect = False
             if should_record_client_disconnect:
                 recorded_client_disconnect = await _record_streaming_client_disconnect_if_needed(
                     request,
                     request_data,
                     client_disconnected,
+                    provider_request_ids,
                 )
             request_logging_obj: Final = request_data.get("litellm_logging_obj")
             logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
@@ -6439,7 +6494,7 @@ class ProxyBaseLLMRequestProcessing:
                 ):
                     if left_before_provider_output and logging_obj is not None and not stream_refused:
                         await _log_disconnect_before_provider_output(
-                            logging_obj, request_data, user_api_key_dict, proxy_logging_obj
+                            logging_obj, request_data, user_api_key_dict, proxy_logging_obj, provider_request_ids
                         )
                     await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
                 if (
@@ -6510,18 +6565,25 @@ class ProxyBaseLLMRequestProcessing:
         """
         verbose_proxy_logger.debug("inside generator")
         # Resolve per-stream (not per-chunk) whether the heavy per-chunk path
-        # is needed. When no callback overrides ``async_post_call_streaming_hook``,
-        # no CustomGuardrail is active, and cost injection is disabled, the
+        # is needed. When no callback overrides ``async_post_call_streaming_hook``
+        # and cost injection is disabled, the
         # per-chunk hook returns the chunk unchanged, ``str_so_far`` is never
         # consumed, and cost injection is a no-op -- so the per-chunk coroutine
         # await, response-string materialization, and cost-injection call are
         # pure overhead on the streaming hot path (the default config).
-        caps: Final = ProxyLogging.callback_capabilities()
         request_headers: Final = proxy_request_headers(
             request_data  # pyright: ignore[reportUnknownArgumentType]  # request_data is the untyped proxy request dict
         )
         cost_injection_enabled: Final = stream_cost_injection_requested(request_headers)
-        fast_path = not caps.has_streaming_chunk_override and not caps.has_guardrail and not cost_injection_enabled
+        hook_needed_at_start: Final = ProxyLogging.has_streaming_chunk_hook_overrides()
+        fast_path = not hook_needed_at_start and not cost_injection_enabled  # rebind-ok: a hook can appear mid-stream
+        late_hook_watch: Final = LateStreamChunkHookWatch(
+            hook_needed_at_start=hook_needed_at_start or cost_injection_enabled
+        )
+
+        def chunk_text(chunk: object) -> str:
+            return _stream_chunk_text(proxy_logging_obj, chunk)
+
         debug_enabled: Final = verbose_proxy_logger.isEnabledFor(logging.DEBUG)
         stream_completed = False
         client_disconnected = False
@@ -6548,6 +6610,12 @@ class ProxyBaseLLMRequestProcessing:
                 if debug_enabled:
                     verbose_proxy_logger.debug("async_data_generator: received streaming chunk - %s", chunk)
 
+                if fast_path:
+                    text_before_hook = late_hook_watch.text_sent_before_hook_appeared(chunk, chunk_text)
+                    if text_before_hook is not None:
+                        fast_path = False
+                        str_so_far = text_before_hook
+
                 if not fast_path:
                     chunk = await proxy_logging_obj.async_post_call_streaming_hook(
                         user_api_key_dict=user_api_key_dict,
@@ -6555,19 +6623,7 @@ class ProxyBaseLLMRequestProcessing:
                         data=request_data,
                         str_so_far=str_so_far,
                     )
-
-                    if isinstance(chunk, (ModelResponse, ModelResponseStream)):
-                        response_str = litellm.get_response_string(response_obj=chunk)
-                        str_so_far += response_str
-                    elif has_attributes(chunk, _DumpsStreamChunk, "model_dump"):
-                        try:
-                            d = chunk.model_dump(mode="json", exclude_none=True)
-                            if is_str_keyed_dict(d):
-                                str_so_far += _content_text(d)
-                        except Exception:
-                            pass
-                    elif is_str_keyed_dict(chunk):
-                        str_so_far += _streamed_dict_text(proxy_logging_obj, chunk)
+                    str_so_far += chunk_text(chunk)
 
                     model_name = request_data.get("model", "")
                     chunk = process_chunk_with_cost_injection(

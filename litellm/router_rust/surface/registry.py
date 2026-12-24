@@ -476,9 +476,10 @@ def _discounts_another_cache_price(
 def _halves_a_replaced_cache_price(
     field: str, prices: Mapping[str, object], backend_entry: Mapping[str, object]
 ) -> bool:
-    flat: Final = flat_batch_field(field)
-    return _discounts_another_cache_price(flat, prices, backend_entry) and carries_half_of_its_real_time_rate(
-        backend_entry, flat
+    return (
+        field == flat_batch_field(field)
+        and _discounts_another_cache_price(field, prices, backend_entry)
+        and carries_half_of_its_real_time_rate(backend_entry, field)
     )
 
 
@@ -576,8 +577,9 @@ def _inherited_unset_prices(
     stands in for its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and
     a set batch rate for its direction's other batch rates. A set input batch rate covers cache batch rates only
     without a flat input rate, since beside one each cache price bills its own batch rate. Without a flat input rate,
-    a cost map cache batch rate that only halves the cost map real-time rate an entry's cache price replaces is left
-    out, so that price gets half of itself in batches."""
+    a cost map flat cache batch rate that only halves the cost map real-time rate an entry's flat cache price replaces
+    is left out, so that price gets half of itself in batches, while the cost map's long-context and time-window
+    variants keep their own batch rates."""
     if not _is_token_priced(model_info):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
