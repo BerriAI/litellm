@@ -1432,18 +1432,27 @@ def test_merge_over_saved_drops_secret_when_request_adds_redirecting_target(
 
 
 @pytest.mark.parametrize(
-    ("incoming_port", "expected_preserved"),
+    ("env_redis_port", "incoming_port", "expected_preserved"),
     [
-        (6379, True),
-        ("6379", True),
-        (6380, False),
+        (None, 6379, True),
+        (None, "6379", True),
+        (None, 6380, False),
+        ("6380", 6379, False),
+        ("6380", 6380, True),
     ],
 )
 def test_merge_over_saved_preserves_secret_for_default_redis_port_when_saved_omits_port(
+    env_redis_port: str | None,
     incoming_port: int | str,
     expected_preserved: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy.management_endpoints.cache_settings_endpoints import _REDACTED_VALUE
+
+    if env_redis_port is None:
+        monkeypatch.delenv("REDIS_PORT", raising=False)
+    else:
+        monkeypatch.setenv("REDIS_PORT", env_redis_port)
 
     saved: Final[dict[str, object]] = {
         "type": "redis",
