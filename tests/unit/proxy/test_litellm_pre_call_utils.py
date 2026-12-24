@@ -837,6 +837,29 @@ def test_metadata_string_nested_too_deep_answers_400_at_the_auth_tag_strip(field
     assert exc_info.value.message == f"Invalid '{field}': nested deeper than 1024 levels"
 
 
+def _stdlib_parser_out_of_stack(_text: str) -> object:
+    raise RecursionError("maximum recursion depth exceeded while decoding a JSON object from a unicode string")
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_within_the_limit_that_the_stdlib_parser_cannot_decode_is_refused_without_naming_the_limit(
+    field, monkeypatch
+):
+    """Before Python 3.12 ``json.loads`` runs out of stack at about 994 levels, under the 1024-level limit. Whether
+    it does depends on the stack depth at the call, so the string is refused wherever that happens: a string the
+    tag strip skipped could still decode later, with its system tags and banned fields intact."""
+    within_limit: Final = '{"a":' * 1000 + "1" + "}" * 1000
+    monkeypatch.setattr(json, "loads", _stdlib_parser_out_of_stack)
+
+    with pytest.raises(ProxyException) as refused:
+        strip_caller_system_tags({"model": "gpt-4o", "input": "hi", field: within_limit})
+
+    assert (refused.value.code, refused.value.message) == (
+        "400",
+        f"Invalid '{field}': nested too deep for this Python version to decode",
+    )
+
+
 @pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
 def test_client_set_user_api_key_fields_are_dropped_from_a_metadata_json_string(field):
     data: Final[dict[str, object]] = {field: json.dumps({"user_api_key_team_id": "forged", "kept": 1})}
@@ -1448,6 +1471,23 @@ def test_initial_snapshot_refresh_clears_a_previous_guardrail_checkpoint() -> No
 
     assert logging_obj.shadow_eval_request_snapshot is None
     assert proxy_request == {"body": {"messages": [{"role": "user", "content": "new request"}]}}
+
+
+def test_body_snapshot_leaves_out_the_session_a_parent_call_passes_on() -> None:
+    from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    request: Final = {"model": "gpt-5.4-mini", "litellm_session_id": "trace-1"}
+    proxy_request: Final = {"body": None}
+    data: Final = {
+        **request,
+        **sent_session_kwargs({"litellm_session_id": "session-1"}),
+        "proxy_server_request": proxy_request,
+    }
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    assert proxy_request == {"body": request}
 
 
 def test_body_snapshot_excludes_team_callback_credentials() -> None:
@@ -13151,6 +13191,26 @@ def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
             UserAPIKeyAuth(api_key=None, team_id="team-1", jwt_claims={"team_id": "team-1"}),
             None,
             id="keyless_jwt_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 512, jwt_claims={"sub": "a"}),
+            f"jwt-session-{'a' * 512}",
+            id="keyless_jwt_with_the_longest_unhashed_user_id",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 513, jwt_claims={"sub": "a"}),
+            "jwt-session-sha256:02425c0f5b0dabf3d2b9115f3f7723a02ad8bcfb1534a0d231614fd42b8188f6",
+            id="keyless_jwt_with_a_user_id_too_long_for_the_rollup_index",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="sha256:alice", jwt_claims={"sub": "sha256:alice"}),
+            "jwt-session-sha256:20fab5f88774f62dccc48ad9e4e2b42e19d9aa6fb236ffab3f315489d6654829",
+            id="keyless_jwt_with_a_user_id_spelled_like_a_hashed_one",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(user_id="é" * 257, team_id="team-1")),
+            "jwt-session-sha256:db33c4ce9e8a72562c8f24aa67b7abbabdb848426e8ddfff4ee08f6ae04d1b17",
+            id="custom_auth_user_id_measured_in_bytes",
         ),
         pytest.param(
             UserAPIKeyAuth(api_key=_VIRTUAL_KEY_HASH, user_id="alice", jwt_claims={"sub": "alice"}),

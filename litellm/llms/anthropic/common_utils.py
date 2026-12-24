@@ -177,7 +177,7 @@ _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
-_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,8}")
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"[0-9]{1,8}")
 _CLAUDE_CODE_TAG_WORD: Final = r"[A-Za-z]{1,16}[0-9]{0,3}"
 _CLAUDE_CODE_TAG_PATTERN: Final = rf"(?=.{{1,32}}\Z){_CLAUDE_CODE_TAG_WORD}(?:[_.-]{_CLAUDE_CODE_TAG_WORD})*"
 _CLAUDE_CODE_TAG_RE: Final = re.compile(_CLAUDE_CODE_TAG_PATTERN)
@@ -201,9 +201,13 @@ _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
         "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
         "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
         "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_prev_prompt_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_prev_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_expect_cached": _CLAUDE_CODE_COUNTER_RE,
         "cc_entrypoint": re.compile(rf"claude-desktop-3p|{_CLAUDE_CODE_TAG_PATTERN}"),
         "cc_gateway": re.compile(r"1|env"),
         "cc_prev_req": re.compile(rf"req_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
+        "cc_prev_msg": re.compile(rf"msg_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
         "cc_project": re.compile(rf"claude_proj_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
     }
 )
@@ -667,6 +671,11 @@ def is_malformed_billing_header(text: str) -> bool:
     """Text with the billing prefix that is not Claude Code's attribution. Vertex AI and Bedrock
     answer 400 to a system prompt that leads with it."""
     return is_billing_header(text) and not is_claude_code_billing_header(text.partition("\n")[0])
+
+
+def is_claude_code_attribution_block(text: str) -> bool:
+    """A system block that is Claude Code's own billing header, whose `cch` differs per conversation."""
+    return is_billing_header(text) and not is_malformed_billing_header(text)
 
 
 def claude_code_billing_header_text(system: object, *, only_claude_code_fields: bool = False) -> str | None:
@@ -2238,7 +2247,7 @@ def _named_group_deployments(
 ) -> Sequence[Mapping[str, object]]:
     """The model group named exactly ``advisor_model``, never the target of an alias of that name."""
     named: Final = registry.deployments(advisor_model, source="all", team_id=get_request_team_id(request))
-    if named or registry.deployments(advisor_model, source="alias"):
+    if named or advisor_model in (registry.aliases() or {}):
         return named
     return _deployments_for_request(registry, advisor_model, request)
 
@@ -2250,9 +2259,10 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     The name is looked up for the caller of ``request`` the way its ``model`` is, so a team's own deployments win
     and another team's are never used. A lookup whose matches Anthropic can't run is passed over for the next one,
     down to the deployments every team shares, and a routing group or a shared model of that exact name is read
-    before the wildcard routes its name matches. Names the proxy router doesn't serve from an Anthropic deployment are returned as written, and so is
-    one of Anthropic's own model ids unless a model group has exactly that name: an alias or a wildcard route never
-    replaces it.
+    before the wildcard routes its name matches. Names the proxy router doesn't serve from an Anthropic deployment
+    are returned as written, and so is a model id the model map lists under Anthropic unless a model group has
+    exactly that name: an alias or a wildcard route never replaces it. A name that only looks like a Claude id is a
+    proxy name like any other.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2268,7 +2278,7 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
             lambda: _named_group_deployments(registry, advisor_model, request),
             lambda: _shared_deployments(registry, advisor_model, exact_name=True) if team_id is not None else (),
         )
-        if _native_advisor_upstream(advisor_model, None) == advisor_model
+        if advisor_model in litellm.anthropic_models
         else (
             lambda: _deployments_for_request(registry, advisor_model, request),
             lambda: registry.deployments(advisor_model, source="routing_groups"),
@@ -2566,13 +2576,16 @@ def is_anthropic_invalid_thinking_block_error(error_text: str) -> bool:
     messages.N.content.M: Invalid `signature` in `thinking` block
     messages.N.content.M.thinking: each thinking block must contain thinking
     messages.N.content.M.thinking.signature: Field required
+    messages.N.content.M: Invalid `data` in `redacted_thinking` block
     """
     if not error_text:
         return False
     if is_anthropic_invalid_thinking_signature_error(error_text):
         return True
     lower: Final = error_text.lower()
-    return "thinking" in lower and "must contain thinking" in lower
+    return "thinking" in lower and (
+        "must contain thinking" in lower or "invalid `data` in `redacted_thinking`" in lower
+    )
 
 
 def is_anthropic_missing_leading_thinking_error(error_text: str) -> bool:
@@ -3152,12 +3165,12 @@ def messages_without_invalid_thinking_blocks(
 
 
 def strips_invalid_thinking_block_from_anthropic_messages_request(
-    request_body: Mapping[object, object], error_text: str
+    request_body: Mapping[object, object], error_text: str, *, every_block: bool = False
 ) -> bool:
     messages: Final = as_object_list(request_body.get("messages"))
     if messages is None:
         return False
-    stripped: Final = messages_without_invalid_thinking_blocks(messages, error_text)
+    stripped: Final = messages_without_invalid_thinking_blocks(messages, error_text, every_block=every_block)
     return stripped is not None and stripped != tuple(messages)
 
 

@@ -86,6 +86,7 @@ from litellm.constants import (
     NON_INFERENCE_CALL_TYPES,
     OPENAI_EMBEDDING_PARAMS,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
+    PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER,
     PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS,
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
@@ -139,6 +140,7 @@ from litellm.litellm_core_utils.model_cost_table import (
     VersionCached,
     changed_in_place,
     model_cost_version,
+    row_fingerprint,
 )
 from litellm.litellm_core_utils.model_cost_table import (
     published as published_model_cost,
@@ -4558,25 +4560,32 @@ _BEDROCK_REGION_PREFIXES: Final = (
 )
 
 _TOKEN_COST_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")
+_DERIVED_NATIVE_OUTPUT_FIELDS: Final = frozenset(
+    {"supports_native_structured_output", "supports_bedrock_native_structured_output_by_default"}
+)
 
 
 def _builtin_cost_map() -> dict[str, Mapping[str, object]]:
     return cast(dict[str, Mapping[str, object]], litellm.model_cost)
 
 
-def _without_synthesized_costs(
+def _without_synthesized_fields(
     model_info: Mapping[str, object], key: str, value: Mapping[str, object]
 ) -> Mapping[str, object]:
     """``_get_model_info_helper`` synthesizes ``input_cost_per_token`` / ``output_cost_per_token`` = 0 when the raw
     entry has neither (#30198). Persisting those zeros would turn a name-priced entry into a free one and make
-    ``_is_cost_explicitly_configured`` disable budget enforcement on the next re-registration."""
+    ``_is_cost_explicitly_configured`` disable budget enforcement on the next re-registration.
+
+    It also derives the native structured output flags from the row's other flags. Persisting the derived values
+    would rewrite the flags Bedrock batch reads from the row, so the row keeps the ones it was given."""
     builtin_cost_map: Final = _builtin_cost_map()
     raw_fields: Final = frozenset(builtin_cost_map.get(str(model_info["key"]), builtin_cost_map.get(key, {})))
     return MappingProxyType(
         {
             name: field_value
             for name, field_value in model_info.items()
-            if name not in _TOKEN_COST_FIELDS or name in raw_fields or name in value
+            if name not in _DERIVED_NATIVE_OUTPUT_FIELDS
+            and (name not in _TOKEN_COST_FIELDS or name in raw_fields or name in value)
         }
     )
 
@@ -4936,7 +4945,7 @@ def registration_base(key: str, value: Mapping[str, object], custom_llm_provider
     ):
         return Landing(
             key=builtin_model_info["key"],
-            base=dict(_without_synthesized_costs(builtin_model_info, key=key, value=value)),
+            base=dict(_without_synthesized_fields(builtin_model_info, key=key, value=value)),
             matched_builtin=True,
         )
     fallback: Final = _fallback_registration(key=key, provider=provider, value=value)
@@ -4978,9 +4987,28 @@ def _warn_unpriced_cache(unmatched: Mapping[str, Mapping[str, object]], warning_
             )
 
 
+def bedrock_native_output_default(model_info: Mapping[str, object]) -> bool | None:
+    legacy: Final = model_info.get("supports_bedrock_native_structured_output_by_default")
+    if isinstance(legacy, bool):
+        return legacy
+    current: Final = model_info.get("bedrock_supports_native_structured_output_by_default_v2")
+    return current if isinstance(current, bool) else None
+
+
+def bedrock_native_output_flag(model_info: Mapping[str, object]) -> bool | None:
+    opted_in: Final = model_info.get("supports_bedrock_native_structured_output")
+    by_default: Final = bedrock_native_output_default(model_info)
+    if isinstance(by_default, bool):
+        return by_default and opted_in is not False
+    if opted_in is True or model_info.get("supports_native_structured_output") is True:
+        return True
+    return False if opted_in is False else None
+
+
 def native_structured_output_support(model_info: Mapping[str, object]) -> bool | None:
-    if model_info.get("supports_bedrock_native_structured_output_by_default"):
-        return model_info.get("supports_bedrock_native_structured_output") is not False
+    flag: Final = bedrock_native_output_flag(model_info)
+    if isinstance(flag, bool):
+        return flag
     declared: Final = model_info.get("supports_native_structured_output")
     return declared if isinstance(declared, bool) else None
 
@@ -4989,7 +5017,15 @@ def _sets_video_price_per_second(value: Mapping[str, object]) -> bool:
     return any(value.get(name) is not None for name in ("output_cost_per_second", "output_cost_per_video_per_second"))
 
 
-def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
+def _has_search_tiers(value: Mapping[str, object]) -> bool:
+    tiers: Final = as_object_list(value.get("tiered_pricing"))
+    first_tier: Final = as_str_mapping(tiers[0]) if tiers else None
+    return first_tier is not None and "max_results_range" in first_tier
+
+
+def base_fields_replaced_by(
+    value: Mapping[str, object], previous: Mapping[str, object] | None = None
+) -> frozenset[str]:
     """Base-row fields a registration supersedes without naming them."""
     explicit_cache_read: Final[frozenset[str]] = (
         frozenset({"explicit_cache_read_input_token_cost"})
@@ -5002,7 +5038,20 @@ def base_fields_replaced_by(value: Mapping[str, object]) -> frozenset[str]:
         if value.get("output_cost_per_video") is None and _sets_video_price_per_second(value)
         else frozenset()
     )
-    return explicit_cache_read | flat_video_price
+    search_tiers: Final[frozenset[str]] = (
+        frozenset({"input_cost_per_query"})
+        if value.get("input_cost_per_query") is None and _has_search_tiers(value)
+        else frozenset()
+    )
+    search_price: Final[frozenset[str]] = (
+        frozenset({"tiered_pricing"})
+        if value.get("input_cost_per_query") is not None
+        and value.get("tiered_pricing") is None
+        and previous is not None
+        and _has_search_tiers(previous)
+        else frozenset()
+    )
+    return explicit_cache_read | flat_video_price | search_price | search_tiers
 
 
 def model_cost_registration_write(
@@ -5017,17 +5066,17 @@ def model_cost_registration_write(
     existing_model: Final = {
         name: field_value for name, field_value in base.items() if name != "litellm_provider" or field_value is not None
     }
+    replaced: Final = base_fields_replaced_by(registration, current or base)
     entry: Final = {
         **update_dictionary(existing_model, registration),
-        **dict.fromkeys(base_fields_replaced_by(registration)),
+        **dict.fromkeys(replaced),
     }
     names: Final = current.names if isinstance(current, AliasedCostEntry) else ()
     previous_fields: Final[frozenset[str]] = (
         current.registered_fields if isinstance(current, AliasedCostEntry) else frozenset()
     )
-    registered_fields: Final = previous_fields | frozenset(
-        name for name, value in registration.items() if value is not None
-    )
+    supplied: Final = frozenset(name for name, value in registration.items() if value is not None)
+    registered_fields: Final = (previous_fields - (replaced & {"tiered_pricing", "input_cost_per_query"})) | supplied
     return AliasedCostEntry({**(current or {}), **entry}, names, registered_fields)
 
 
@@ -6966,7 +7015,12 @@ def get_optional_params(
                     drop_params=bool(drop_params),
                 )
         elif provider_config is not None:
-            optional_params = provider_config.map_openai_params(
+            from litellm.llms.bedrock.chat.mantle.transformation import AmazonMantleConfig
+
+            route_config: Final = (
+                AmazonMantleConfig(model_info=model_info) if bedrock_route == "mantle" else provider_config
+            )
+            optional_params = route_config.map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
                 model=model,
@@ -7120,7 +7174,7 @@ def get_optional_params(
             drop_params=bool(drop_params),
         )
     elif custom_llm_provider == "bedrock_mantle":
-        optional_params = ProviderConfigManager.get_bedrock_mantle_config(model).map_openai_params(
+        optional_params = ProviderConfigManager.get_bedrock_mantle_config(model, model_info).map_openai_params(
             non_default_params=non_default_params,
             optional_params=optional_params,
             model=model,
@@ -7634,8 +7688,9 @@ class _ResponsesTextCarrier(Protocol):
 
 
 def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> str:
+    has_event_type: Final = _has_event_type(response_obj)
     # Handle Responses API streaming events
-    if hasattr(response_obj, "type") and hasattr(response_obj, "response"):
+    if has_event_type and hasattr(response_obj, "response"):
         # This is a Responses API streaming event (e.g., ResponseCreatedEvent, ResponseCompletedEvent)
         # Extract text from the response object's output if available
         responses_api_response: Final[object] = getattr(response_obj, "response", None)
@@ -7657,7 +7712,7 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
             return "".join(response_output_parts)
 
     # Handle Responses API text delta events
-    if hasattr(response_obj, "type") and hasattr(response_obj, "delta"):
+    if has_event_type and hasattr(response_obj, "delta"):
         event_type: Final = getattr(response_obj, "type", "")
         if "text.delta" in event_type or "output_text.delta" in event_type:
             delta: Final = getattr(response_obj, "delta", "")
@@ -7677,9 +7732,18 @@ def get_response_string(response_obj: ModelResponse | ModelResponseStream) -> st
     return "".join(response_parts)
 
 
+def _has_event_type(response_obj: object) -> bool:
+    # Pydantic takes microseconds to report a missing attribute, and this runs on every streamed chunk
+    if type(response_obj) is ModelResponseStream:
+        return "type" in (response_obj.model_extra or {})
+    return hasattr(response_obj, "type")
+
+
 def _answer_texts(payload: Message | Delta) -> tuple[str, ...]:
     content: Final = () if payload.content is None else (str(payload.content),)
-    refusal: Final = attribute_or_none(payload, "refusal")
+    refusal: Final[object] = (
+        (payload.model_extra or {}).get("refusal") if type(payload) is Delta else attribute_or_none(payload, "refusal")
+    )
     return (*content, refusal) if isinstance(refusal, str) else content
 
 
@@ -8145,8 +8209,11 @@ def _get_max_position_embeddings(model_name: str) -> int | None:
         return None
 
 
-@VersionCached
-def cached_get_model_info_helper(
+def _model_cost_row_read(model_info: ModelInfoBase) -> int:
+    return row_fingerprint(model_info["key"])
+
+
+def _uncached_get_model_info_helper(
     model: str,
     custom_llm_provider: str | None,
     api_base: str | None = None,
@@ -8163,6 +8230,7 @@ def cached_get_model_info_helper(
     )
 
 
+cached_get_model_info_helper: Final = VersionCached(_uncached_get_model_info_helper, rows_read=_model_cost_row_read)
 _cached_get_model_info_helper = cached_get_model_info_helper
 
 
@@ -8710,9 +8778,7 @@ def _look_up_model_info(
                 supports_bedrock_native_structured_output=_model_info.get(
                     "supports_bedrock_native_structured_output", None
                 ),
-                supports_bedrock_native_structured_output_by_default=_model_info.get(
-                    "supports_bedrock_native_structured_output_by_default", None
-                ),
+                supports_bedrock_native_structured_output_by_default=bedrock_native_output_default(_model_info),
                 supports_web_search=_model_info.get("supports_web_search", None),
                 supports_service_tier=_model_info.get("supports_service_tier", None),
                 supports_url_context=_model_info.get("supports_url_context", None),
@@ -8823,6 +8889,11 @@ def looks_up_model_info_at_runtime(model: str | None, custom_llm_provider: str |
     return provider in PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS
 
 
+def _model_info_comes_from_a_server(model: str | None, custom_llm_provider: str | None) -> bool:
+    provider: Final = custom_llm_provider or (model or "").partition("/")[0]
+    return provider in PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER
+
+
 def model_info_lookup_api_key(model: str | None, custom_llm_provider: str | None, api_key: str | None) -> str | None:
     return api_key if looks_up_model_info_at_runtime(model, custom_llm_provider) else None
 
@@ -8860,7 +8931,10 @@ def _uncached_get_model_info(
     return _build_model_info(model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key)
 
 
-_cached_get_model_info: Final = VersionCached(_uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE)
+_cached_get_model_info: Final = VersionCached(
+    _uncached_get_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+)
+_cached_get_server_derived_model_info: Final = VersionCached(_uncached_get_model_info)
 
 
 _cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
@@ -8876,7 +8950,9 @@ def _uncached_get_catalog_model_info(
     return FailedLookup(with_batch_rates(built.value)) if isinstance(built, FailedLookup) else with_batch_rates(built)
 
 
-get_catalog_model_info: Final = VersionCached(_uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE)
+get_catalog_model_info: Final = VersionCached(
+    _uncached_get_catalog_model_info, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
+)
 
 
 def _uncached_model_info_with_batch_rates(
@@ -8889,8 +8965,9 @@ def _uncached_model_info_with_batch_rates(
 
 
 _cached_model_info_with_batch_rates: Final = VersionCached(
-    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE
+    _uncached_model_info_with_batch_rates, maxsize=MODEL_INFO_CACHE_SIZE, rows_read=_model_cost_row_read
 )
+_cached_server_derived_model_info_with_batch_rates: Final = VersionCached(_uncached_model_info_with_batch_rates)
 
 
 def get_model_info(
@@ -8980,23 +9057,29 @@ def get_model_info(
     if api_key is not None:
         built: Final = _build_model_info(model, custom_llm_provider, api_base, api_key)
         return with_batch_rates(built.value if isinstance(built, FailedLookup) else built)
-    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+    if not _model_info_comes_from_a_server(model, custom_llm_provider):
         return _cached_model_info_with_batch_rates(model, custom_llm_provider)
-    return _cached_model_info_with_batch_rates(model, custom_llm_provider, api_base)
+    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+        return _cached_server_derived_model_info_with_batch_rates(model, custom_llm_provider)
+    return _cached_server_derived_model_info_with_batch_rates(model, custom_llm_provider, api_base)
 
 
 def get_model_info_for_call(
     model: str, custom_llm_provider: str | None, api_base: str | None, api_key: str | None
 ) -> ModelInfo:
-    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+    if not _model_info_comes_from_a_server(model, custom_llm_provider):
         return _cached_get_model_info(model, custom_llm_provider)
+    if not looks_up_model_info_at_runtime(model, custom_llm_provider):
+        return _cached_get_server_derived_model_info(model, custom_llm_provider)
     return _cached_server_model_info(model, custom_llm_provider, api_base, api_key if api_base else None)
 
 
 def _clear_model_info_caches() -> None:
     _cached_get_model_info.cache_clear()
+    _cached_get_server_derived_model_info.cache_clear()
     _cached_server_model_info.cache_clear()
     _cached_model_info_with_batch_rates.cache_clear()
+    _cached_server_derived_model_info_with_batch_rates.cache_clear()
 
 
 get_model_info.cache_clear = _clear_model_info_caches
@@ -10367,7 +10450,7 @@ def _infer_valid_provider_from_env_vars(
 
 
 def _provider_listing_params(
-    custom_llm_provider: str, litellm_params: LiteLLM_Params | None
+    custom_llm_provider: str, litellm_params: LiteLLM_Params | None, configured_params: LiteLLM_Params | None = None
 ) -> Mapping[str, object] | None:
     if litellm_params is None:
         return None
@@ -10378,7 +10461,10 @@ def _provider_listing_params(
     return {
         **params,
         "api_key": _secret_behind_api_key_reference(
-            api_key, model=litellm_params.model, llm_provider=custom_llm_provider, upstream=params
+            api_key,
+            model=litellm_params.model,
+            llm_provider=custom_llm_provider,
+            upstream=params if configured_params is None else configured_params.model_dump(exclude_none=True),
         ),
     }
 
@@ -10387,6 +10473,7 @@ def _get_valid_models_from_provider_api(
     provider_config: BaseLLMModelInfo,
     custom_llm_provider: str,
     litellm_params: LiteLLM_Params | None = None,
+    configured_params: LiteLLM_Params | None = None,
 ) -> list[str]:
     from litellm.llms.base_llm.auth.provider_oauth import OAuthTokenTimeout
 
@@ -10397,7 +10484,7 @@ def _get_valid_models_from_provider_api(
             if cached_result is not None:
                 return cached_result
             models: Final = provider_config.discover_models(
-                litellm_params=_provider_listing_params(custom_llm_provider, litellm_params)
+                litellm_params=_provider_listing_params(custom_llm_provider, litellm_params, configured_params)
             )
 
             _model_cache.set_cached_model_info(custom_llm_provider, litellm_params, models)
@@ -10421,7 +10508,9 @@ def _coreweave_models(provider: str, params: LiteLLM_Params) -> tuple[str, ...]:
         return bundled_provider_models(provider)
 
     listing_params: Final = params.model_copy(update={"api_key": api_key, "api_base": api_base})
-    ids: Final = _get_valid_models_from_provider_api(litellm.WandbConfig(), provider, listing_params)
+    ids: Final = _get_valid_models_from_provider_api(
+        litellm.WandbConfig(), provider, listing_params, configured_params=params
+    )
     return tuple(f"{provider}/{model_id}" for model_id in ids)
 
 
@@ -11390,10 +11479,10 @@ class ProviderConfigManager:
         return go_chat_config(model)
 
     @staticmethod
-    def get_bedrock_mantle_config(model: str) -> BaseConfig:
+    def get_bedrock_mantle_config(model: str, model_info: Mapping[str, object] | None = None) -> BaseConfig:
         from litellm.llms.bedrock_mantle.chat.claude_transformation import bedrock_mantle_chat_config
 
-        return bedrock_mantle_chat_config(model)
+        return bedrock_mantle_chat_config(model, model_info)
 
     _get_bedrock_mantle_config = get_bedrock_mantle_config
 

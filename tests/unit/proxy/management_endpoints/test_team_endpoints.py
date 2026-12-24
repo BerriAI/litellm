@@ -2641,6 +2641,7 @@ async def test_team_block_unblock_reach_warmed_auth_on_every_worker(
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints import team_endpoints
     from litellm.proxy.proxy_server import budget_windows_absent_cache_key
+    from litellm.proxy.utils import ProxyLogging
 
     team_id: Final = "team-kill-switch"
     columns: Final = {"team_id": team_id, "team_alias": "kill-switch", "blocked": not blocked}
@@ -2661,7 +2662,7 @@ async def test_team_block_unblock_reach_warmed_auth_on_every_worker(
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config.cache_invalidation", invalidation)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
-    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
 
     warmed: Final = await get_team_object(team_id=team_id, prisma_client=prisma_client, user_api_key_cache=cache)
     assert warmed.blocked is not blocked
@@ -6652,17 +6653,23 @@ async def test_new_team_max_budget_exceeds_user_max_budget():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("license_data", "expected_counts", "expected_code", "expected_message"),
+    ("license_data", "team_rows", "expected_counts", "expected_code", "expected_message"),
     [
-        (None, 0, "400", "already exists"),
-        ({}, 0, "400", "already exists"),
-        ({"max_users": 1}, 0, "400", "already exists"),
-        ({"max_teams": 10_000}, 1, "400", "already exists"),
-        ({"max_teams": 9_999}, 1, "403", "License is over limit"),
+        (None, 10_000, 0, "400", "already exists"),
+        ({}, 10_000, 0, "400", "already exists"),
+        ({"max_users": 1}, 10_000, 0, "400", "already exists"),
+        ({"max_teams": 10_000}, 10_000, 1, "400", "already exists"),
+        ({"max_teams": 9_999}, 10_000, 1, "403", "License is over limit"),
+        ({"max_teams": -1}, 0, 1, "400", "already exists"),
+        ({"max_teams": -1}, 1, 1, "403", "License is over limit"),
     ],
 )
 async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
-    license_data: dict[str, int] | None, expected_counts: int, expected_code: str, expected_message: str
+    license_data: dict[str, int] | None,
+    team_rows: int,
+    expected_counts: int,
+    expected_code: str,
+    expected_message: str,
 ) -> None:
     from litellm.proxy.auth.litellm_license import LicenseCheck
 
@@ -6672,7 +6679,7 @@ async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
         patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
         patch("litellm.proxy.proxy_server._license_check", license_check),
     ):
-        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=10_000)
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=team_rows)
         mock_prisma.get_data = AsyncMock(return_value=MagicMock())
 
         with pytest.raises(ProxyException) as rejected:
@@ -21028,11 +21035,13 @@ async def test_team_update_is_refused_when_another_team_took_the_org_throughput_
     from litellm.proxy.management_endpoints.team_endpoints import _OrgAllocation, _write_team_update
 
     tx: Final = MagicMock()
-    tx.query_raw = AsyncMock(return_value=[{"locked": 1}])
-    tx.litellm_teamtable.find_many = AsyncMock(
-        return_value=[
-            LiteLLM_TeamTable(team_id="team-1", organization_id="org-1", tpm_limit=600),
-            LiteLLM_TeamTable(team_id="team-2", organization_id="org-1", tpm_limit=400),
+    tx.query_raw = AsyncMock(
+        side_effect=[
+            [{"locked": 1}],
+            [
+                {"team_id": "team-1", "tpm_limit": 600, "rpm_limit": None, "metadata": {}},
+                {"team_id": "team-2", "tpm_limit": 400, "rpm_limit": None, "metadata": {}},
+            ],
         ]
     )
     tx.litellm_teamtable.update = AsyncMock()
@@ -21066,8 +21075,61 @@ async def test_team_update_is_refused_when_another_team_took_the_org_throughput_
 
     tx.litellm_teamtable.update.assert_not_awaited()
     prisma_client.db.litellm_teamtable.update.assert_not_awaited()
-    lock_sql, lock_key = tx.query_raw.await_args.args
+    lock_sql, lock_key = tx.query_raw.await_args_list[0].args
     assert "pg_advisory_xact_lock" in lock_sql and lock_key == "org-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "refusal"),
+    [
+        (UpdateTeamRequest(team_id="team-1", tpm_limit=700, metadata={"tpm_limit_type": "guaranteed_throughput"}), None),
+        (
+            UpdateTeamRequest(team_id="team-1", tpm_limit=701, metadata={"tpm_limit_type": "guaranteed_throughput"}),
+            r"Allocated TPM limit=300 \+ Team TPM limit=701 is greater than organization TPM limit=1000",
+        ),
+        (
+            UpdateTeamRequest(
+                team_id="team-1",
+                metadata={"tpm_limit_type": "guaranteed_throughput", "model_tpm_limit": {"gpt-4o": 701}},
+            ),
+            r"Allocated TPM limit=300 \+ Team TPM limit=701 is greater than organization TPM limit=1000",
+        ),
+    ],
+    ids=["fills what is left", "plain limit over the org", "per-model limit over the org"],
+)
+async def test_locked_org_throughput_recheck_reads_only_the_allocation_columns(
+    request_data: UpdateTeamRequest, refusal: str | None
+) -> None:
+    """Saves of one organization queue on its allocation lock inside the 5 second transaction, so the read
+    under the lock must not load whole team rows (members, roles, spend): in a 500 team organization that
+    read made parallel saves outlive the transaction and return 500. It still counts every team's plain and
+    per-model limits, whether the driver returns the metadata as a mapping or as JSON text."""
+    from litellm.proxy.management_endpoints.team_endpoints import _recheck_org_guaranteed_throughput_locked
+
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(
+        side_effect=[
+            [{"locked": 1}],
+            [
+                {"team_id": "team-1", "tpm_limit": 600, "rpm_limit": 5, "metadata": {"model_tpm_limit": {"gpt-4o": 900}}},
+                {"team_id": "team-2", "tpm_limit": 300, "rpm_limit": None, "metadata": '{"model_tpm_limit": {"gpt-4o": 300}}'},
+                {"team_id": "team-3", "tpm_limit": None, "rpm_limit": None, "metadata": {}},
+            ],
+        ]
+    )
+    tx.litellm_teamtable.find_many = AsyncMock(side_effect=AssertionError("whole team rows read under the lock"))
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        litellm_budget_table=LiteLLM_BudgetTable(tpm_limit=1000),
+    )
+
+    with nullcontext() if refusal is None else pytest.raises(HTTPException, match=refusal):
+        await _recheck_org_guaranteed_throughput_locked(tx, org_table, request_data)
 
 
 @pytest.mark.asyncio

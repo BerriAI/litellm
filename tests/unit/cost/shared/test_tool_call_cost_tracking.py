@@ -1328,6 +1328,43 @@ def test_bedrock_claude_web_search_fee_follows_the_reported_count(
     ) == pytest.approx(web_search_requests * per_search)
 
 
+@pytest.mark.parametrize("web_search_requests", [-1, -5])
+@pytest.mark.parametrize(
+    ("row", "model", "provider"),
+    [
+        pytest.param(
+            "global.anthropic.claude-sonnet-5-5", "global.anthropic.claude-sonnet-5-5", "bedrock", id="bedrock"
+        ),
+        pytest.param(
+            "global.anthropic.claude-sonnet-5-5",
+            "global.anthropic.claude-sonnet-5-5",
+            "bedrock_converse",
+            id="bedrock_converse",
+        ),
+        pytest.param(
+            "bedrock_mantle/anthropic.claude-opus-5-5", "anthropic.claude-opus-5-5", "bedrock_mantle", id="mantle"
+        ),
+    ],
+)
+def test_bedrock_negative_web_search_count_bills_the_same_fee_in_completion_cost_and_the_fee_helper(
+    local_model_cost_map: None, row: str, model: str, provider: str, web_search_requests: int
+) -> None:
+    per_search: Final = litellm.model_cost[row]["search_context_cost_per_query"]["search_context_size_medium"]
+    server_tool_use: Final = ServerToolUse(web_search_requests=web_search_requests)
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100, server_tool_use=server_tool_use)
+    helper_fee: Final = StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model=model,
+        response_object=ModelResponse(model=model, usage=usage),
+        usage=usage,
+        custom_llm_provider=provider,
+        standard_built_in_tools_params=None,
+    )
+
+    assert per_search > 0
+    assert helper_fee == pytest.approx(per_search)
+    assert _cost(model, provider, server_tool_use) - _cost(model, provider, None) == pytest.approx(helper_fee)
+
+
 def _image_tool_deployment(deployment_id: str, rates: dict[str, float]) -> dict[str, object]:
     return {
         "model_name": "gpt-image-2",

@@ -59,7 +59,6 @@ from litellm.litellm_core_utils.core_helpers import (
     claude_subscription_usage,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
@@ -740,7 +739,7 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
                 custom_llm_provider=call.custom_llm_provider,
                 number_of_queries=call.number_of_queries or 1,
                 optional_params=(getattr(call.response, "_hidden_params", None) if call.response else None),
-                search_response=call.response if isinstance(call.response, SearchResponse) else None,
+                search_response=call.response,
             )
         case _:
             return None
