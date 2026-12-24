@@ -58,6 +58,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     onRequestFinished: (summary) => status.recordRequest(summary),
     copilotApi: (gatewayRoot) => createCopilotApi(fetch, sessions, gatewayRoot),
     onDidChangeInputs: inputsChanged.event,
+    ready: () => settings.ready,
   });
   context.subscriptions.push(
     log,
@@ -74,7 +75,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
     }),
   );
-  await settings.reloadPolicy();
+  await settings.ready;
   refreshStatus();
   const root = settings.current().gatewayRoot;
   const signedIn = root !== undefined && (await sessions.session(root)) !== undefined;

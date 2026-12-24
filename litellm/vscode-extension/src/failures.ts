@@ -5,9 +5,9 @@ import { Commands } from "./ids";
 import { formatUsd } from "./models";
 
 export interface ErrorEnvelope {
-  readonly present: boolean;
   readonly message: string | undefined;
   readonly type: string | undefined;
+  readonly detailOnly: boolean;
 }
 
 export type AccessScope = "team" | "key" | "user" | "org" | "project" | "other";
@@ -90,18 +90,26 @@ export const classifyFailure = (status: number | undefined, envelope: ErrorEnvel
   if (type === "expired_key") {
     return { kind: "signed_out", expired: true, reason: message };
   }
-  if (status === 401 && (!envelope.present || (type !== undefined && GATEWAY_AUTH_TYPES.has(type)))) {
+  if (status === 401 && (envelope.detailOnly || (type !== undefined && GATEWAY_AUTH_TYPES.has(type)))) {
     return { kind: "signed_out", expired: false, reason: message };
   }
   return { kind: "other", message: summary };
 };
 
+const NO_ENVELOPE: ErrorEnvelope = { message: undefined, type: undefined, detailOnly: false };
+
+const isDetailOnly = (value: Record<string, unknown>): boolean =>
+  "detail" in value && value.error === undefined && value.type === undefined && value.message === undefined;
+
 export const envelopeFromBody = (body: string): ErrorEnvelope => {
   const parsed = parseJson(body);
-  const error = isRecord(parsed) ? parsed.error : undefined;
-  return isRecord(error)
-    ? { present: true, message: optionalString(error.message), type: optionalString(error.type) }
-    : { present: error !== undefined, message: undefined, type: undefined };
+  if (!isRecord(parsed)) {
+    return NO_ENVELOPE;
+  }
+  if (isRecord(parsed.error)) {
+    return { message: optionalString(parsed.error.message), type: optionalString(parsed.error.type), detailOnly: false };
+  }
+  return isDetailOnly(parsed) ? { message: optionalString(parsed.detail), type: undefined, detailOnly: true } : NO_ENVELOPE;
 };
 
 export const isExpiredKeyBody = (status: number, body: string): boolean => status === 401 && envelopeFromBody(body).type === "expired_key";
@@ -109,11 +117,18 @@ export const isExpiredKeyBody = (status: number, body: string): boolean => statu
 export const classifyHttpFailure = (status: number, body: string): GatewayFailure =>
   classifyFailure(status, envelopeFromBody(body), summarizeErrorBody(body));
 
-const envelopeFromApiError = (error: APIError): ErrorEnvelope => ({
-  present: error.error !== undefined && error.error !== null,
-  message: isRecord(error.error) ? optionalString(error.error.message) : undefined,
-  type: isRecord(error.error) ? optionalString(error.error.type) : undefined,
-});
+const envelopeFromApiError = (error: APIError): ErrorEnvelope => {
+  const body = error.error;
+  if (!isRecord(body)) {
+    return NO_ENVELOPE;
+  }
+  const detailOnly = isDetailOnly(body);
+  return {
+    message: optionalString(body.message) ?? (detailOnly ? optionalString(body.detail) : undefined),
+    type: optionalString(body.type),
+    detailOnly,
+  };
+};
 
 export const classifyThrown = (error: unknown): GatewayFailure | undefined => {
   if (error instanceof APIUserAbortError) {

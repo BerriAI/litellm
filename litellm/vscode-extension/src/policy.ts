@@ -16,10 +16,12 @@ export interface Policy {
 export type PolicyFileRead =
   | { readonly kind: "missing" }
   | { readonly kind: "read"; readonly text: string }
-  | { readonly kind: "unreadable"; readonly reason: string };
+  | { readonly kind: "unreadable"; readonly reason: string }
+  | { readonly kind: "reader_unavailable"; readonly reason: string };
 
 export type PolicyLoad =
   | { readonly kind: "absent" }
+  | { readonly kind: "unchecked"; readonly reason: string }
   | { readonly kind: "loaded"; readonly policy: Policy; readonly warnings: readonly string[] }
   | { readonly kind: "broken"; readonly reason: string };
 
@@ -46,9 +48,18 @@ export interface EffectiveSettings {
 export const POLICY_FILE_NAME = "vscode-policy.json";
 export const POLICY_REGISTRY_KEY = "HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode";
 export const POLICY_REGISTRY_VALUE = "Policy";
-export const REG_QUERY_ARGS: readonly string[] = ["query", POLICY_REGISTRY_KEY, "/v", POLICY_REGISTRY_VALUE, "/reg:64"];
 export const DEFAULT_SYSTEM_ROOT = "C:\\Windows";
-export const REG_NOT_FOUND_EXIT_CODE = 1;
+export const POWERSHELL_SCRIPT = [
+  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;",
+  "try {",
+  "$key = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey('SOFTWARE\\Policies\\LiteLLM\\VSCode');",
+  "if ($null -eq $key -or $null -eq $key.GetValue('Policy')) { @{ state = 'missing' } | ConvertTo-Json -Compress; exit 0 };",
+  "$kind = $key.GetValueKind('Policy');",
+  "if ($kind -ne [Microsoft.Win32.RegistryValueKind]::String) { @{ state = 'error'; message = ('the Policy value must be a REG_SZ string, not ' + $kind) } | ConvertTo-Json -Compress; exit 0 };",
+  "@{ state = 'value'; value = [string]$key.GetValue('Policy') } | ConvertTo-Json -Compress",
+  "} catch { @{ state = 'error'; message = $_.Exception.Message } | ConvertTo-Json -Compress }",
+].join(" ");
+export const POWERSHELL_ARGS: readonly string[] = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", POWERSHELL_SCRIPT];
 export const HIDE_MODELS_NOTE =
   "litellm.hideModelsOutsideGateway is set. An extension cannot hide VS Code's built-in models, so hide them through your GitHub Copilot or VS Code policy";
 
@@ -63,13 +74,11 @@ export const POLICY_KEYS = {
 
 const KNOWN_KEYS: ReadonlySet<string> = new Set(Object.values(POLICY_KEYS));
 
-export type PolicySource = { readonly kind: "file"; readonly path: string } | { readonly kind: "registry"; readonly regExe: string };
+export type PolicySource = { readonly kind: "file"; readonly path: string } | { readonly kind: "registry"; readonly powershell: string };
 
-export interface CommandResult {
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}
+export type CommandResult =
+  | { readonly kind: "exited"; readonly exitCode: number; readonly stdout: string; readonly stderr: string }
+  | { readonly kind: "not_started"; readonly reason: string };
 
 export type RunCommand = (file: string, args: readonly string[]) => Promise<CommandResult>;
 
@@ -78,7 +87,10 @@ export const policySource = (platform: string, env: { readonly [name: string]: s
     case "darwin":
       return { kind: "file", path: `/Library/Application Support/LiteLLM/${POLICY_FILE_NAME}` };
     case "win32":
-      return { kind: "registry", regExe: win32.join(env.SystemRoot?.trim() || DEFAULT_SYSTEM_ROOT, "System32", "reg.exe") };
+      return {
+        kind: "registry",
+        powershell: win32.join(env.SystemRoot?.trim() || DEFAULT_SYSTEM_ROOT, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+      };
     default:
       return { kind: "file", path: `/etc/litellm/${POLICY_FILE_NAME}` };
   }
@@ -87,26 +99,35 @@ export const policySource = (platform: string, env: { readonly [name: string]: s
 export const describePolicySource = (source: PolicySource): string =>
   source.kind === "file" ? source.path : `${POLICY_REGISTRY_KEY}\\${POLICY_REGISTRY_VALUE}`;
 
-const REG_VALUE_LINE = /^[ \t]+Policy[ \t]+(REG_\w+)[ \t]+([\s\S]*)$/im;
+const lastLine = (text: string): string =>
+  text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .at(-1) ?? "";
 
-export const parseRegQuery = (result: CommandResult): PolicyFileRead => {
-  if (result.exitCode === REG_NOT_FOUND_EXIT_CODE) {
-    return { kind: "missing" };
+export const parsePowerShellPolicy = (result: CommandResult): PolicyFileRead => {
+  if (result.kind === "not_started") {
+    return { kind: "reader_unavailable", reason: result.reason };
   }
-  if (result.exitCode !== 0) {
-    return { kind: "unreadable", reason: `reg.exe exited with ${result.exitCode}: ${result.stderr.trim()}` };
+  const answer = parseJson(lastLine(result.stdout));
+  if (result.exitCode !== 0 || !isRecord(answer)) {
+    return { kind: "unreadable", reason: `PowerShell exited with ${result.exitCode}: ${(result.stderr.trim() || result.stdout.trim()).slice(0, 300)}` };
   }
-  const match = REG_VALUE_LINE.exec(result.stdout.replace(/\r\n/g, "\n"));
-  const [, type, value] = match ?? [];
-  if (type === undefined || value === undefined) {
-    return { kind: "unreadable", reason: "reg.exe printed no Policy value" };
+  switch (answer.state) {
+    case "missing":
+      return { kind: "missing" };
+    case "value":
+      return typeof answer.value === "string" ? { kind: "read", text: answer.value } : { kind: "unreadable", reason: "the Policy value is not a string" };
+    case "error":
+      return { kind: "unreadable", reason: typeof answer.message === "string" ? answer.message : "the registry could not be read" };
+    default:
+      return { kind: "unreadable", reason: "PowerShell answered in an unexpected shape" };
   }
-  return type.toUpperCase() === "REG_SZ"
-    ? { kind: "read", text: value.trim() }
-    : { kind: "unreadable", reason: `the Policy value must be a REG_SZ string, not ${type}` };
 };
 
-export const readRegistryPolicy = async (run: RunCommand, regExe: string): Promise<PolicyFileRead> => parseRegQuery(await run(regExe, REG_QUERY_ARGS));
+export const readRegistryPolicy = async (run: RunCommand, powershell: string): Promise<PolicyFileRead> =>
+  parsePowerShellPolicy(await run(powershell, POWERSHELL_ARGS));
 
 const isSignInMode = (value: unknown): value is SignInMode => value === "sso" || value === "key";
 
@@ -185,6 +206,8 @@ export const loadPolicy = (read: PolicyFileRead): PolicyLoad => {
       return { kind: "absent" };
     case "unreadable":
       return { kind: "broken", reason: read.reason };
+    case "reader_unavailable":
+      return { kind: "unchecked", reason: read.reason };
     case "read":
       return parsePolicy(read.text);
   }
@@ -202,14 +225,15 @@ export const effectiveSettings = (load: PolicyLoad, user: UserSettings, location
   const policyGateway = policy?.gatewayUrl;
   const ownGateway = userGateway(user.gatewayUrl);
   const gateway = policyGateway ?? ownGateway;
+  const locked = policy?.lockConnection === true && policyGateway !== undefined;
   return {
     blocked: load.kind === "broken" ? policyBlockedMessage(location, load.reason) : undefined,
     gatewayRoot: gateway,
     gatewaySource: policyGateway !== undefined ? "policy" : ownGateway !== undefined ? "user" : undefined,
-    signIn: policy?.signIn ?? (isSignInMode(user.signIn) ? user.signIn : "sso"),
+    signIn: policy?.signIn ?? (locked || !isSignInMode(user.signIn) ? "sso" : user.signIn),
     signInFromPolicy: policy?.signIn !== undefined,
     connectCopilotSeat: policy?.connectCopilotSeat ?? (typeof user.connectCopilotSeat === "boolean" ? user.connectCopilotSeat : true),
-    lockedGateway: policy?.lockConnection === true ? policyGateway : undefined,
+    lockedGateway: locked ? policyGateway : undefined,
     organization: policy?.organization,
     hideModelsOutsideGateway: policy?.hideModelsOutsideGateway === true,
   };
@@ -217,6 +241,11 @@ export const effectiveSettings = (load: PolicyLoad, user: UserSettings, location
 
 export const organizationName = (settings: Pick<EffectiveSettings, "organization">): string =>
   settings.organization ?? "Your organization";
+
+export const manualGroupRefusal = (settings: Pick<EffectiveSettings, "lockedGateway" | "organization">): string | undefined =>
+  settings.lockedGateway === undefined
+    ? undefined
+    : `${organizationName(settings)} manages the LiteLLM connection and only allows the gateway at ${settings.lockedGateway}, so provider groups added by hand are turned off. Remove this provider group and sign in with LiteLLM: Sign In instead`;
 
 export const lockRefusal = (
   settings: Pick<EffectiveSettings, "lockedGateway" | "organization">,
@@ -246,6 +275,10 @@ export const policyLogLines = (path: string, load: PolicyLoad): readonly string[
   switch (load.kind) {
     case "absent":
       return [`No managed policy at ${path}`];
+    case "unchecked":
+      return [
+        `PowerShell could not start (${load.reason}), so the managed policy at ${path} was not read and no policy applies. A machine that blocks PowerShell must allow it for the policy to apply`,
+      ];
     case "broken":
       return [policyBlockedMessage(path, load.reason), "LiteLLM sends nothing to any gateway until the policy can be read"];
     case "loaded":

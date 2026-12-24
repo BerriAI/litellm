@@ -13,6 +13,7 @@ import {
   USER_AGENT,
   type GatewayConfig,
 } from "../src/gateway";
+import { classifyHttpFailure, classifyThrown } from "../src/failures";
 import { buildChatCompletionParams } from "../src/messages";
 
 interface RecordedRequest {
@@ -253,6 +254,40 @@ describe("streamChatCompletion", () => {
     expect(attemptedFallbacksIn("0")).toBe(0);
     expect(attemptedFallbacksIn(null)).toBe(0);
     expect(attemptedFallbacksIn("many")).toBe(0);
+  });
+
+  it("keeps a 401 from something in front of the gateway apart from the gateway rejecting the key", async () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ['{"message":"Unauthorized"}', "other"],
+      ["Unauthorized", "other"],
+      ['{"error":{"message":"litellm.AuthenticationError: invalid x-api-key","type":null}}', "other"],
+      ['{"detail":"Not authenticated"}', "signed_out"],
+      ['{"error":{"message":"Authentication Error, Key is blocked.","type":"auth_error"}}', "signed_out"],
+    ];
+    const params = buildChatCompletionParams({
+      model: "gpt-5.6",
+      messages: [{ role: 1, content: [{ value: "hello" }], name: undefined }],
+      tools: [],
+      requireToolCall: false,
+      reasoningEffort: undefined,
+      modelOptions: {},
+    });
+    const kinds = await Promise.all(
+      cases.map(async ([body]) => {
+        const gateway = await startGateway((_request, response) => {
+          response.writeHead(401, { "content-type": "application/json" });
+          response.end(body);
+        });
+        const error = await createGatewayClient()
+          .streamChatCompletion({ baseUrl: gateway.url, apiKey: "sk" }, params, new AbortController().signal)
+          .then(
+            () => undefined,
+            (thrown: unknown) => thrown,
+          );
+        return [classifyThrown(error)?.kind, classifyHttpFailure(401, body).kind];
+      }),
+    );
+    expect(kinds).toEqual(cases.map(([, kind]) => [kind, kind]));
   });
 
   it("leaves retries to the gateway instead of resending a failed request", async () => {

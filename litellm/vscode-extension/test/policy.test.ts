@@ -5,14 +5,17 @@ import {
   effectiveSettings,
   loadPolicy,
   lockRefusal,
+  manualGroupRefusal,
   parsePolicy,
   describePolicySource,
-  parseRegQuery,
+  POWERSHELL_SCRIPT,
+  parsePowerShellPolicy,
   policySource,
   readRegistryPolicy,
   policyLogLines,
   sessionRouteRefusal,
   type PolicyLoad,
+  type CommandResult,
   type RunCommand,
   type UserSettings,
 } from "../src/policy";
@@ -34,28 +37,31 @@ describe("policySource", () => {
     expect(policySource("linux", {})).toEqual({ kind: "file", path: "/etc/litellm/vscode-policy.json" });
   });
 
-  it("reads the Windows policy from the HKLM registry with the system reg.exe, never from ProgramData", () => {
+  it("reads the Windows policy from the HKLM registry with the system Windows PowerShell, never from ProgramData", () => {
     expect(policySource("win32", { ProgramData: "C:\\ProgramData", SystemRoot: "D:\\Windows" })).toEqual({
       kind: "registry",
-      regExe: "D:\\Windows\\System32\\reg.exe",
+      powershell: "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
     });
-    expect(policySource("win32", {})).toEqual({ kind: "registry", regExe: "C:\\Windows\\System32\\reg.exe" });
+    expect(policySource("win32", {})).toEqual({ kind: "registry", powershell: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" });
     expect(describePolicySource(policySource("win32", {}))).toBe("HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode\\Policy");
   });
 });
 
-const regOutput = (type: string, value: string): string =>
-  `\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\LiteLLM\\VSCode\r\n    Policy    ${type}    ${value}\r\n\r\n`;
+const powershellSaid = (answer: unknown, exitCode = 0): CommandResult => ({ kind: "exited", exitCode, stdout: `${JSON.stringify(answer)}\r\n`, stderr: "" });
 
 describe("readRegistryPolicy", () => {
-  it("queries the 64-bit Policy value and validates its JSON like the policy file", async () => {
+  it("runs Windows PowerShell without a profile and validates the value's JSON like the policy file", async () => {
     const calls: (readonly string[])[] = [];
     const run: RunCommand = async (file, args) => {
       calls.push([file, ...args]);
-      return { exitCode: 0, stdout: regOutput("REG_SZ", rolloutPolicy), stderr: "" };
+      return powershellSaid({ state: "value", value: rolloutPolicy });
     };
-    const read = await readRegistryPolicy(run, "C:\\Windows\\System32\\reg.exe");
-    expect(calls).toEqual([["C:\\Windows\\System32\\reg.exe", "query", "HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode", "/v", "Policy", "/reg:64"]]);
+    const read = await readRegistryPolicy(run, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    expect(calls).toEqual([
+      ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", POWERSHELL_SCRIPT],
+    ]);
+    expect(POWERSHELL_SCRIPT).toContain("OpenSubKey('SOFTWARE\\Policies\\LiteLLM\\VSCode')");
+    expect(POWERSHELL_SCRIPT).not.toContain('"');
     expect(effectiveSettings(loadPolicy(read), noUserSettings, "/etc/litellm/vscode-policy.json")).toMatchObject({
       gatewayRoot: "https://litellm.corp.example.com",
       lockedGateway: "https://litellm.corp.example.com",
@@ -63,34 +69,27 @@ describe("readRegistryPolicy", () => {
     });
   });
 
-  it("keeps a JSON value an admin pasted over several lines", () => {
-    const multiLine = '{\r\n  "litellm.gatewayUrl": "https://litellm.corp.example.com",\r\n  "litellm.signIn": "key"\r\n}';
-    expect(loadPolicy(parseRegQuery({ exitCode: 0, stdout: regOutput("REG_SZ", multiLine), stderr: "" }))).toMatchObject({
-      kind: "loaded",
-      policy: { gatewayUrl: "https://litellm.corp.example.com", signIn: "key" },
+  it("treats a missing key or value as no policy, and a registry error, a non-string value, or odd output as a broken policy", () => {
+    expect(parsePowerShellPolicy(powershellSaid({ state: "missing" }))).toEqual({ kind: "missing" });
+    expect(loadPolicy(parsePowerShellPolicy(powershellSaid({ state: "error", message: "Requested registry access is not allowed." })))).toEqual({
+      kind: "broken",
+      reason: "Requested registry access is not allowed.",
+    });
+    expect(loadPolicy(parsePowerShellPolicy(powershellSaid({ state: "value", value: "{ not json" })))).toEqual({ kind: "broken", reason: "it is not valid JSON" });
+    expect(parsePowerShellPolicy(powershellSaid({ state: "value", value: 1 }))).toEqual({ kind: "unreadable", reason: "the Policy value is not a string" });
+    expect(parsePowerShellPolicy({ kind: "exited", exitCode: 1, stdout: "", stderr: "AppLocker blocked this script" })).toEqual({
+      kind: "unreadable",
+      reason: "PowerShell exited with 1: AppLocker blocked this script",
     });
   });
 
-  it("treats a missing key as no policy and anything else unexpected as a broken policy", () => {
-    expect(parseRegQuery({ exitCode: 1, stdout: "", stderr: "ERROR: The system was unable to find the specified registry key or value." })).toEqual({
-      kind: "missing",
-    });
-    expect(parseRegQuery({ exitCode: 0, stdout: regOutput("REG_DWORD", "0x1"), stderr: "" })).toEqual({
-      kind: "unreadable",
-      reason: "the Policy value must be a REG_SZ string, not REG_DWORD",
-    });
-    expect(parseRegQuery({ exitCode: -1, stdout: "", stderr: "spawn reg.exe ENOENT" })).toEqual({
-      kind: "unreadable",
-      reason: "reg.exe exited with -1: spawn reg.exe ENOENT",
-    });
-    expect(loadPolicy(parseRegQuery({ exitCode: 0, stdout: regOutput("REG_SZ", "{ not json"), stderr: "" }))).toEqual({
-      kind: "broken",
-      reason: "it is not valid JSON",
-    });
-    expect(loadPolicy(parseRegQuery({ exitCode: 5, stdout: "", stderr: "ERROR: Access is denied." }))).toEqual({
-      kind: "broken",
-      reason: "reg.exe exited with 5: ERROR: Access is denied.",
-    });
+  it("applies no policy and says why when PowerShell cannot start at all", () => {
+    const load = loadPolicy(parsePowerShellPolicy({ kind: "not_started", reason: "spawn powershell.exe ENOENT" }));
+    expect(load).toEqual({ kind: "unchecked", reason: "spawn powershell.exe ENOENT" });
+    expect(effectiveSettings(load, noUserSettings, "HKLM").blocked).toBeUndefined();
+    expect(policyLogLines("HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode\\Policy", load)).toEqual([
+      "PowerShell could not start (spawn powershell.exe ENOENT), so the managed policy at HKLM\\SOFTWARE\\Policies\\LiteLLM\\VSCode\\Policy was not read and no policy applies. A machine that blocks PowerShell must allow it for the policy to apply",
+    ]);
   });
 });
 
@@ -307,5 +306,27 @@ describe("sessionRouteRefusal", () => {
     expect(sessionRouteRefusal({ ...current, lockedGateway: "https://litellm.corp.example.com", organization: "Platform Engineering" }, "https://old.example.com")).toMatch(
       /^Platform Engineering only allows the LiteLLM gateway at https:\/\/litellm.corp.example.com/,
     );
+  });
+});
+
+describe("a locked connection", () => {
+  const user: UserSettings = { gatewayUrl: "https://mine.example.com", signIn: "key", connectCopilotSeat: true };
+  const locked = parsePolicy(JSON.stringify({ "litellm.gatewayUrl": "https://litellm.corp.example.com", "litellm.lockConnection": true }));
+
+  it("turns off every hand-added provider group, the approved gateway's included", () => {
+    const settings = effectiveSettings(locked, user, "/p");
+    expect(manualGroupRefusal(settings)).toBe(
+      "Your organization manages the LiteLLM connection and only allows the gateway at https://litellm.corp.example.com, so provider groups added by hand are turned off. Remove this provider group and sign in with LiteLLM: Sign In instead",
+    );
+    expect(manualGroupRefusal(effectiveSettings({ kind: "absent" }, user, "/p"))).toBeUndefined();
+  });
+
+  it("takes the sign-in mode only from the policy, defaulting to SSO", () => {
+    expect(effectiveSettings(locked, user, "/p").signIn).toBe("sso");
+    const lockedToKey = parsePolicy(
+      JSON.stringify({ "litellm.gatewayUrl": "https://litellm.corp.example.com", "litellm.lockConnection": true, "litellm.signIn": "key" }),
+    );
+    expect(effectiveSettings(lockedToKey, { ...user, signIn: "sso" }, "/p").signIn).toBe("key");
+    expect(effectiveSettings({ kind: "absent" }, user, "/p").signIn).toBe("key");
   });
 });

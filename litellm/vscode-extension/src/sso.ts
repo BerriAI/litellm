@@ -69,6 +69,7 @@ export interface Loopback {
 export interface SsoDeps {
   readonly fetch: typeof fetch;
   readonly openBrowser: (url: string) => Promise<boolean>;
+  readonly externalUri: (localUri: string) => Promise<string>;
   readonly now: () => number;
   readonly timeoutMs: number;
 }
@@ -413,12 +414,13 @@ const awaitCallback = async (
   state: string,
   cancel: AbortSignal,
 ): Promise<SignInResult> => {
-  const clientId = await registerClient(deps.fetch, contract, loopback.redirectUri, cancel);
+  const redirectUri = await deps.externalUri(loopback.redirectUri);
+  const clientId = await registerClient(deps.fetch, contract, redirectUri, cancel);
   if (clientId.kind !== "ok") {
     return clientId;
   }
   const { verifier, challenge } = pkcePair();
-  const opened = await deps.openBrowser(authorizeUrl(contract, clientId.value, loopback.redirectUri, state, challenge));
+  const opened = await deps.openBrowser(authorizeUrl(contract, clientId.value, redirectUri, state, challenge));
   if (!opened) {
     return failed("VS Code could not open the browser to sign in");
   }
@@ -431,7 +433,7 @@ const awaitCallback = async (
     case "settled":
       return waited.value.kind === "denied"
         ? failed(`sign-in was not approved (${waited.value.error}): ${waited.value.description ?? "no details"}`)
-        : redeemCode(deps.fetch, contract, clientId.value, loopback.redirectUri, waited.value.code, verifier, deps.now);
+        : redeemCode(deps.fetch, contract, clientId.value, redirectUri, waited.value.code, verifier, deps.now);
   }
 };
 

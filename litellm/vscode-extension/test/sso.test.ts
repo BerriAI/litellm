@@ -120,6 +120,7 @@ const approvingBrowser: Browser = async (authorizeUrl) => {
 
 const deps = (browser: Browser, opened: URL[] = [], timeoutMs = 10_000): SsoDeps => ({
   fetch,
+  externalUri: async (localUri) => localUri,
   now: () => 1_000_000,
   timeoutMs,
   openBrowser: async (url) => {
@@ -188,6 +189,31 @@ describe("runSsoSignIn", () => {
         userAlias: "Priya",
       },
     });
+  });
+
+  it("sends the forwarded callback address VS Code gives a remote window, while the listener stays on this machine", async () => {
+    const gateway = await startGateway();
+    const forwarded = new Map<string, string>();
+    const forward = async (localUri: string): Promise<string> => {
+      const local = new URL(localUri);
+      const external = `http://localhost:${Number(local.port) + 1}${local.pathname}`;
+      forwarded.set(external, localUri);
+      return external;
+    };
+    const portForwardingBrowser: Browser = async (authorizeUrl) => {
+      const params = authorizeUrl.searchParams;
+      const local = forwarded.get(params.get("redirect_uri") ?? "");
+      await visit(`${local}?code=auth-code&state=${params.get("state")}`);
+    };
+    const opened: URL[] = [];
+    const result = await runSsoSignIn({ ...deps(portForwardingBrowser, opened), externalUri: forward }, gateway.root, new AbortController().signal);
+    const [external] = [...forwarded.keys()];
+    expect(external).toMatch(/^http:\/\/localhost:\d+\/callback$/);
+    expect(JSON.parse(gateway.requests.find((request) => request.path === "/register")?.body ?? "{}").redirect_uris).toEqual([external]);
+    expect(opened[0]?.searchParams.get("redirect_uri")).toBe(external);
+    expect(formOf(gateway.requests.find((request) => request.path === "/token")).redirect_uri).toBe(external);
+    expect([...forwarded.values()][0]).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+    expect(result.kind).toBe("ok");
   });
 
   it("computes the RFC 7636 S256 challenge", () => {

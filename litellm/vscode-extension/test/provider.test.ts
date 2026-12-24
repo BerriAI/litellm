@@ -200,6 +200,7 @@ const harness = (overrides: Partial<ProviderDeps> & { readonly connection?: () =
     onRequestFinished: (summary) => finished.push(summary),
     copilotApi: fakeCopilot([]).api,
     onDidChangeInputs: inputs.subscribe,
+    ready: async () => undefined,
     ...overrides,
   });
   return { provider, errors, warnings, finished, inputs };
@@ -301,18 +302,20 @@ describe("provideLanguageModelChatInformation for a manually configured provider
     ).rejects.toThrow("LiteLLM gateway at http://127.0.0.1:4000 answered 401 for /model_group/info: Authentication Error, Invalid proxy server token passed");
   });
 
-  it("refuses a group on another gateway when the managed policy locks the connection, and allows the locked one", async () => {
+  it("refuses every hand-added group while the managed policy locks the connection, the approved gateway's included", async () => {
     const client = fakeGateway();
     const locked = harness({
       gateway: client,
       connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: "Platform Engineering" }),
     });
+    const refusal = `Platform Engineering manages the LiteLLM connection and only allows the gateway at ${SESSION_ROOT}`;
     await expect(
       locked.provider.provideLanguageModelChatInformation(prepare({ baseUrl: "https://other.example.com", apiKey: "sk" }), token()),
-    ).rejects.toThrow(`Platform Engineering only allows the LiteLLM gateway at ${SESSION_ROOT}`);
+    ).rejects.toThrow(refusal);
+    await expect(
+      locked.provider.provideLanguageModelChatInformation(prepare({ baseUrl: `${SESSION_ROOT}/v1/`, apiKey: "sk-any" }), token()),
+    ).rejects.toThrow(refusal);
     expect(client.listCalls).toEqual([]);
-    const allowed = await locked.provider.provideLanguageModelChatInformation(prepare({ baseUrl: `${SESSION_ROOT}/v1/`, apiKey: "sk" }), token());
-    expect(allowed.map((listed) => listed.id)).toEqual(["gpt-5.6"]);
   });
 });
 
@@ -532,7 +535,9 @@ describe("provideLanguageModelChatResponse", () => {
       gateway: client,
       connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: SESSION_ROOT, organization: undefined }),
     });
-    await expect(collect(provider).run).rejects.toThrow(`Your organization only allows the LiteLLM gateway at ${SESSION_ROOT}`);
+    await expect(collect(provider, model({ route: { kind: "manual", gateway: { baseUrl: SESSION_ROOT, apiKey: "sk-any" } } })).run).rejects.toThrow(
+      `Your organization manages the LiteLLM connection and only allows the gateway at ${SESSION_ROOT}`,
+    );
     expect(client.streamRequests).toEqual([]);
   });
 
@@ -923,6 +928,7 @@ describe("a mid-chat rejection with the real session store", () => {
       onRequestFinished: () => undefined,
       copilotApi: fakeCopilot([]).api,
       onDidChangeInputs: inputs.subscribe,
+      ready: async () => undefined,
     });
     const fired: number[] = [];
     provider.onDidChangeLanguageModelChatInformation(() => fired.push(1));
@@ -1111,5 +1117,33 @@ describe("a 401 envelope without a gateway auth type from an older gateway", () 
     expect(sessions.renewals).toEqual([]);
     expect(sessions.ended).toEqual([]);
     expect(errors).toEqual([]);
+  });
+});
+
+describe("waiting for the first policy read", () => {
+  it("lists and sends nothing until the policy is read, then applies it", async () => {
+    const release = { resolve: (): void => undefined };
+    const firstRead = new Promise<void>((resolve) => {
+      release.resolve = resolve;
+    });
+    const policy = { lockedGateway: undefined as string | undefined };
+    const client = fakeGateway();
+    const { provider } = harness({
+      gateway: client,
+      sessions: new FakeSessions("sso"),
+      ready: () => firstRead,
+      connection: () => ({ blocked: undefined, gatewayRoot: SESSION_ROOT, lockedGateway: policy.lockedGateway, organization: undefined }),
+    });
+    const listing = provider.provideLanguageModelChatInformation(prepare({ baseUrl: "https://mine.example.com", apiKey: "sk" }), token());
+    const request = collect(provider, model({ route: { kind: "manual", gateway: { baseUrl: "https://mine.example.com", apiKey: "sk" } } })).run;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(client.listCalls).toEqual([]);
+    expect(client.streamRequests).toEqual([]);
+    policy.lockedGateway = SESSION_ROOT;
+    release.resolve();
+    await expect(listing).rejects.toThrow("manages the LiteLLM connection");
+    await expect(request).rejects.toThrow("manages the LiteLLM connection");
+    expect(client.listCalls).toEqual([]);
+    expect(client.streamRequests).toEqual([]);
   });
 });

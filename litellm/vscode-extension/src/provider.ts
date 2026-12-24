@@ -36,7 +36,7 @@ import {
   type ModelDescriptor,
   type ModelPrices,
 } from "./models";
-import { lockRefusal, sessionRouteRefusal, type EffectiveSettings } from "./policy";
+import { manualGroupRefusal, sessionRouteRefusal, type EffectiveSettings } from "./policy";
 import { callWithSession, type SessionAccess, type SessionChange, type StoredSession } from "./session";
 import { NO_STREAM_FACTS, observeChunk, observeChunks, responseParts, type ResponsePart, type StreamFacts } from "./stream";
 
@@ -80,6 +80,7 @@ export interface ProviderDeps {
   readonly onRequestFinished: (summary: RequestSummary) => void;
   readonly copilotApi: (gatewayRoot: string) => CopilotApi;
   readonly onDidChangeInputs: (listener: (change: InputChange) => void) => Subscription;
+  readonly ready: () => Promise<void>;
 }
 
 interface UsedCredential {
@@ -231,6 +232,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     options: vscode.PrepareLanguageModelChatModelOptions,
     token: vscode.CancellationToken,
   ): Promise<LiteLLMModel[]> {
+    await this.deps.ready();
     const blocked = this.deps.connection().blocked;
     if (blocked !== undefined) {
       throw new Error(blocked);
@@ -245,7 +247,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     if (configured.kind !== "ok") {
       throw new Error(configurationProblem(configured));
     }
-    const refusal = lockRefusal(this.deps.connection(), configured.config.baseUrl);
+    const refusal = manualGroupRefusal(this.deps.connection());
     if (refusal !== undefined) {
       throw new Error(refusal);
     }
@@ -324,7 +326,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
     signal: AbortSignal,
   ): Promise<void> {
-    const refusal = lockRefusal(this.deps.connection(), gateway.baseUrl);
+    const refusal = manualGroupRefusal(this.deps.connection());
     if (refusal !== undefined) {
       throw new Error(refusal);
     }
@@ -362,6 +364,7 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
     signal: AbortSignal,
   ): Promise<void> {
+    await this.deps.ready();
     const blocked = this.deps.connection().blocked;
     if (blocked !== undefined) {
       throw new Error(blocked);

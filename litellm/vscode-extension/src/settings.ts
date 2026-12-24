@@ -2,7 +2,7 @@ import { basename, dirname } from "node:path";
 import * as vscode from "vscode";
 import type { Logger } from "./ids";
 import { describePolicySource, effectiveSettings, policyLogLines, type EffectiveSettings, type PolicySource, type RunCommand, type UserSettings } from "./policy";
-import { PolicyMonitor, readPolicy, runCommand } from "./policyMonitor";
+import { PolicyMonitor, policyCheckTiming, readPolicy, runCommand } from "./policyMonitor";
 
 export const SETTINGS_SECTION = "litellm";
 
@@ -46,6 +46,8 @@ export class SettingsState implements vscode.Disposable {
     const location = describePolicySource(source);
     this.monitor = new PolicyMonitor({
       read: () => readPolicy(source, run),
+      timing: policyCheckTiming(source),
+      now: Date.now,
       onWindowFocus,
       every,
       onChange: (load) => {
@@ -62,6 +64,10 @@ export class SettingsState implements vscode.Disposable {
         }
       }),
     ];
+  }
+
+  get ready(): Promise<void> {
+    return this.monitor.ready;
   }
 
   current(): EffectiveSettings {

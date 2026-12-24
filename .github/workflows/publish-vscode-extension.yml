@@ -1,9 +1,6 @@
 name: Publish VS Code Extension
 
 on:
-  push:
-    tags:
-      - "vscode-extension-v*"
   workflow_dispatch:
 
 permissions: {}
@@ -15,7 +12,7 @@ concurrency:
 jobs:
   build:
     name: Build the extension package
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/vscode-extension-v')
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,17 +46,6 @@ jobs:
       - name: Check the commit is on main
         run: bash scripts/check-on-main.sh "$GITHUB_SHA"
 
-      - name: Check the tag matches the package version
-        if: github.event_name == 'push'
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          expected="vscode-extension-v$(node -p "require('./package.json').version")"
-          if [ "$TAG" != "$expected" ]; then
-            echo "::error::Tag $TAG does not match package.json, which expects $expected"
-            exit 1
-          fi
-
       - name: Package the extension
         run: npx vsce package --no-dependencies
 
@@ -73,19 +59,32 @@ jobs:
   publish:
     name: Publish to the Marketplace
     needs: build
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/vscode-extension-v')
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: vscode-marketplace
     permissions:
       contents: read
       id-token: write
     timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: litellm/vscode-extension
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Set up Node.js
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "24"
           package-manager-cache: false
+
+      - name: Install vsce from the lockfile without install scripts
+        run: npm ci --ignore-scripts
 
       - name: Download the VSIX
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -94,6 +93,4 @@ jobs:
           path: vsix
 
       - name: Publish to the Visual Studio Marketplace
-        env:
-          NPM_CONFIG_IGNORE_SCRIPTS: "true"
-        run: npx --yes @vscode/vsce@4.0.0 publish --oidc --packagePath vsix/*.vsix
+        run: npx vsce publish --oidc --packagePath "$GITHUB_WORKSPACE"/vsix/*.vsix

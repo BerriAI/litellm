@@ -2,9 +2,18 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { loadPolicy, readRegistryPolicy, type PolicyFileRead, type PolicyLoad, type PolicySource, type RunCommand } from "./policy";
 
-export const POLICY_CHECK_INTERVAL_MS = 60_000;
+export interface PolicyCheckTiming {
+  readonly focusMinimumGapMs: number;
+  readonly intervalMs: number;
+}
 
-const COMMAND_TIMEOUT_MS = 10_000;
+export const FILE_POLICY_TIMING: PolicyCheckTiming = { focusMinimumGapMs: 0, intervalMs: 60_000 };
+export const REGISTRY_POLICY_TIMING: PolicyCheckTiming = { focusMinimumGapMs: 30_000, intervalMs: 5 * 60_000 };
+
+export const policyCheckTiming = (source: PolicySource): PolicyCheckTiming =>
+  source.kind === "file" ? FILE_POLICY_TIMING : REGISTRY_POLICY_TIMING;
+
+const COMMAND_TIMEOUT_MS = 30_000;
 
 const MISSING_FILE_CODES: ReadonlySet<string> = new Set(["ENOENT", "ENOTDIR"]);
 
@@ -25,13 +34,17 @@ export const readPolicyFile = async (path: string): Promise<PolicyFileRead> => {
 export const runCommand: RunCommand = (file, args) =>
   new Promise((resolve) => {
     execFile(file, [...args], { windowsHide: true, timeout: COMMAND_TIMEOUT_MS, encoding: "utf8" }, (error, stdout, stderr) => {
+      if (error !== null && typeof error.code === "string") {
+        resolve({ kind: "not_started", reason: error.message });
+        return;
+      }
       const exitCode = error === null ? 0 : typeof error.code === "number" ? error.code : -1;
-      resolve({ exitCode, stdout, stderr: stderr === "" && error !== null ? error.message : stderr });
+      resolve({ kind: "exited", exitCode, stdout, stderr: stderr === "" && error !== null ? error.message : stderr });
     });
   });
 
 export const readPolicy = (source: PolicySource, run: RunCommand): Promise<PolicyFileRead> =>
-  source.kind === "file" ? readPolicyFile(source.path) : readRegistryPolicy(run, source.regExe);
+  source.kind === "file" ? readPolicyFile(source.path) : readRegistryPolicy(run, source.powershell);
 
 interface Disposable {
   dispose(): void;
@@ -39,6 +52,8 @@ interface Disposable {
 
 export interface PolicyMonitorDeps {
   readonly read: () => Promise<PolicyFileRead>;
+  readonly timing: PolicyCheckTiming;
+  readonly now: () => number;
   readonly onWindowFocus: (listener: () => void) => Disposable;
   readonly every: (run: () => void, intervalMs: number) => Disposable;
   readonly onChange: (load: PolicyLoad) => void;
@@ -46,10 +61,13 @@ export interface PolicyMonitorDeps {
 
 export class PolicyMonitor implements Disposable {
   private current: PolicyLoad | undefined;
+  private lastCheckAt = Number.NEGATIVE_INFINITY;
   private readonly subscriptions: readonly Disposable[];
+  readonly ready: Promise<void>;
 
   constructor(private readonly deps: PolicyMonitorDeps) {
-    this.subscriptions = [deps.onWindowFocus(() => void this.check()), deps.every(() => void this.check(), POLICY_CHECK_INTERVAL_MS)];
+    this.subscriptions = [deps.onWindowFocus(() => this.checkOnFocus()), deps.every(() => void this.check(), deps.timing.intervalMs)];
+    this.ready = this.check().then(() => undefined);
   }
 
   get load(): PolicyLoad {
@@ -57,6 +75,7 @@ export class PolicyMonitor implements Disposable {
   }
 
   async check(): Promise<boolean> {
+    this.lastCheckAt = this.deps.now();
     const next = loadPolicy(await this.deps.read());
     if (this.current !== undefined && JSON.stringify(next) === JSON.stringify(this.current)) {
       return false;
@@ -64,6 +83,12 @@ export class PolicyMonitor implements Disposable {
     this.current = next;
     this.deps.onChange(next);
     return true;
+  }
+
+  private checkOnFocus(): void {
+    if (this.deps.now() - this.lastCheckAt >= this.deps.timing.focusMinimumGapMs) {
+      void this.check();
+    }
   }
 
   dispose(): void {

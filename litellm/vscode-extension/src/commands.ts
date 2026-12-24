@@ -32,6 +32,8 @@ export interface CommandDeps {
 
 const openExternal = (url: string): Promise<boolean> => Promise.resolve(vscode.env.openExternal(vscode.Uri.parse(url)));
 
+const externalUri = async (localUri: string): Promise<string> => (await vscode.env.asExternalUri(vscode.Uri.parse(localUri))).toString(true);
+
 const withCancellableProgress = <T>(title: string, run: (progress: vscode.Progress<{ message?: string }>, signal: AbortSignal) => Promise<T>): Thenable<T> =>
   vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true }, async (progress, token) => {
     const controller = new AbortController();
@@ -73,7 +75,7 @@ const promptGatewayUrl = async (deps: CommandDeps): Promise<string | undefined> 
 const runSso = (deps: CommandDeps, root: string): Thenable<SignInResult> =>
   withCancellableProgress(`Signing in to ${root}`, (progress, signal) => {
     progress.report({ message: "Approve the sign-in in your browser" });
-    return runSsoSignIn({ fetch: deps.fetch, openBrowser: openExternal, now: Date.now, timeoutMs: SIGN_IN_TIMEOUT_MS }, root, signal);
+    return runSsoSignIn({ fetch: deps.fetch, openBrowser: openExternal, externalUri, now: Date.now, timeoutMs: SIGN_IN_TIMEOUT_MS }, root, signal);
   });
 
 const offerCopilotSeat = async (deps: CommandDeps): Promise<void> => {
@@ -144,7 +146,8 @@ const signInWithKey = async (deps: CommandDeps, root: string, prompt = `Paste yo
   return true;
 };
 
-const policyBlocked = (deps: CommandDeps): boolean => {
+const policyBlocked = async (deps: CommandDeps): Promise<boolean> => {
+  await deps.settings.ready;
   const blocked = deps.settings.current().blocked;
   if (blocked !== undefined) {
     void vscode.window.showErrorMessage(blocked);
@@ -153,7 +156,7 @@ const policyBlocked = (deps: CommandDeps): boolean => {
 };
 
 export const signIn = async (deps: CommandDeps): Promise<void> => {
-  if (policyBlocked(deps)) {
+  if (await policyBlocked(deps)) {
     return;
   }
   const settings = deps.settings.current();
@@ -224,7 +227,7 @@ const reportSeat = async (deps: CommandDeps, result: SeatResult, root: string): 
 };
 
 export const connectCopilotSeat = async (deps: CommandDeps): Promise<void> => {
-  if (policyBlocked(deps)) {
+  if (await policyBlocked(deps)) {
     return;
   }
   const root = deps.settings.current().gatewayRoot;
@@ -255,7 +258,7 @@ export const connectCopilotSeat = async (deps: CommandDeps): Promise<void> => {
 };
 
 export const showBudget = async (deps: CommandDeps): Promise<void> => {
-  if (policyBlocked(deps)) {
+  if (await policyBlocked(deps)) {
     return;
   }
   await deps.status.refresh({ budget: "now", seat: "reuse" });

@@ -189,8 +189,8 @@ describe("a 401 from a gateway older than v1.101.0", () => {
     });
   });
 
-  it("still treats a body with only detail and no error envelope as signed out", () => {
-    expect(classifyThrown(APIError.generate(401, { detail: "Not authenticated" }, undefined, new Headers()))).toMatchObject({ kind: "signed_out" });
+  it("still treats a FastAPI body with only detail as signed out", () => {
+    expect(classifyHttpFailure(401, '{"detail":"Not authenticated"}')).toMatchObject({ kind: "signed_out", reason: "Not authenticated" });
   });
 
   it("still recognizes a Copilot connection error with no type", () => {
