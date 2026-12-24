@@ -630,6 +630,24 @@ def test_an_exa_flat_price_registered_with_its_own_surcharges_bills_them_too() -
 
 
 @pytest.mark.usefixtures("_local_model_cost_map")
+def test_a_flat_exa_mode_price_ignores_surcharges_registered_on_the_generic_entry() -> None:
+    litellm.register_model(
+        {
+            "exa_ai/search": {"cost_per_additional_result": 0.002, "output_cost_per_billable_unit": 0.003},
+            "exa_ai/search-deep": {"input_cost_per_query": 0.02},
+        },
+        persist_across_reloads=False,
+    )
+
+    assert search_provider_cost_per_query(
+        "exa_ai/search",
+        "exa_ai",
+        optional_params={"type": "deep", "max_results": 25, "contents": {"summary": True}},
+        search_response={"results": [{}] * 12, "provider_metadata": {"costDollars": {"total": 1}}},
+    ) == pytest.approx((0.02, 0.0))
+
+
+@pytest.mark.usefixtures("_local_model_cost_map")
 @pytest.mark.parametrize("flat_first", [True, False])
 def test_latest_exa_price_survives_a_metadata_registration(flat_first: bool) -> None:
     flat: Final = {"input_cost_per_query": litellm.model_cost["exa_ai/search"]["input_cost_per_query"]}

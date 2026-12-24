@@ -198,7 +198,10 @@ def search_provider_cost_per_query(
         )
         if not isinstance(base_price, (int, float)):
             raise ValueError("Exa search requires a numeric base price")
-        return (exa_ai_list_price(base_price, params, _exa_rates(), exa_ai_returned_results(search_response)), 0.0)
+        return (
+            exa_ai_list_price(base_price, params, _exa_rates(pricing_model), exa_ai_returned_results(search_response)),
+            0.0,
+        )
 
     live_price: Final = raw_cost_map_entry(pricing_model) if price_fields else None
     model_info: Final = (
@@ -207,8 +210,11 @@ def search_provider_cost_per_query(
         else get_model_info(model=pricing_model, custom_llm_provider=custom_llm_provider)
     )
     flat_price: Final = model_info.get("input_cost_per_query")
-    if is_exa and flat_price is not None and _adds_operator_exa_surcharges(price_fields):
-        return (exa_ai_list_price(flat_price, params, _exa_rates(), exa_ai_returned_results(search_response)), 0.0)
+    if is_exa and flat_price is not None and _adds_operator_exa_surcharges(pricing_model, price_fields):
+        return (
+            exa_ai_list_price(flat_price, params, _exa_rates(pricing_model), exa_ai_returned_results(search_response)),
+            0.0,
+        )
     # Check for tiered pricing (e.g., Exa AI based on max_results)
     tiered_pricing: Final = model_info.get("tiered_pricing")
     if tiered_pricing and price_fields != frozenset({"input_cost_per_query"}):
@@ -232,14 +238,18 @@ def search_provider_cost_per_query(
     return (total_cost, 0.0)  # (input_cost, output_cost)
 
 
-def _adds_operator_exa_surcharges(price_fields: frozenset[str]) -> bool:
+def _adds_operator_exa_surcharges(pricing_model: str, price_fields: frozenset[str]) -> bool:
     return price_fields == frozenset({"input_cost_per_query"}) and bool(
-        _operator_price_fields("exa_ai/search", _EXA_SURCHARGE_FIELDS)
+        _operator_price_fields(pricing_model, _EXA_SURCHARGE_FIELDS)
     )
 
 
-def _exa_rates() -> Mapping[str, object]:
-    return {**get_bundled_model_cost_map()["exa_ai/search"], **(raw_cost_map_entry("exa_ai/search") or {})}
+def _exa_rates(pricing_model: str) -> Mapping[str, object]:
+    return {
+        **get_bundled_model_cost_map()["exa_ai/search"],
+        **(raw_cost_map_entry("exa_ai/search") or {}),
+        **(raw_cost_map_entry(pricing_model) or {}),
+    }
 
 
 def _number_of_queries(optional_params: Mapping[str, object] | None) -> int:
