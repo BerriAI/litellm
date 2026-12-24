@@ -32,7 +32,7 @@ import litellm.types
 import litellm.types.llms
 from litellm import verbose_logger
 from litellm._uuid import uuid
-from litellm.constants import MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
+from litellm.constants import LITELLM_TRUNCATION_MARKER_PATTERN, MAX_IMAGE_URL_DOWNLOAD_SIZE_MB, REDACTED_BY_LITELLM
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.cloud_storage_security import is_s3_uri
 from litellm.litellm_core_utils.core_helpers import (
@@ -5092,6 +5092,14 @@ def parse_mime_type(base64_data: str) -> str | None:
 _parse_mime_type = parse_mime_type
 
 
+_STORED_CUT_MARKER: Final = re.compile(LITELLM_TRUNCATION_MARKER_PATTERN)
+_STORED_CUT_DATA_URL_MESSAGE: Final = (
+    "Bedrock Converse cannot send this file or image, because LiteLLM stored it cut to the "
+    "MAX_STRING_LENGTH_PROMPT_IN_DB limit when it logged an earlier turn. Send the whole conversation in input "
+    "instead of previous_response_id, or ask the proxy admin to raise MAX_STRING_LENGTH_PROMPT_IN_DB."
+)
+
+
 class BedrockImageProcessor:
     """Handles both sync and async image processing for Bedrock conversations."""
 
@@ -5149,7 +5157,9 @@ class BedrockImageProcessor:
         image_metadata, separator, img_without_base_64 = image_url.partition(",")
         if not separator or "," in img_without_base_64:
             raise litellm.BadRequestError(
-                message="Bedrock Converse cannot read this base64 data URL. "
+                message=_STORED_CUT_DATA_URL_MESSAGE
+                if _STORED_CUT_MARKER.search(image_url)
+                else "Bedrock Converse cannot read this base64 data URL. "
                 "Send it as `data:<media type>;base64,<data>`, with exactly one comma, right before the data.",
                 model="",
                 llm_provider="bedrock",

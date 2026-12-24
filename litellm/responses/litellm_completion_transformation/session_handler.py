@@ -17,6 +17,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     DEFAULT_MAX_RECURSE_DEPTH,
     LITELLM_TRUNCATED_PAYLOAD_FIELD,
+    LITELLM_TRUNCATION_MARKER_PATTERN,
     PREVIOUS_RESPONSE_IDS_METADATA_KEY,
     REDACTED_BY_LITELLM,
     REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER,
@@ -662,7 +663,7 @@ def _nested_values(value: object) -> tuple[object, ...]:
     return () if items is None else tuple(items)
 
 
-_STORED_CUT_MARKER: Final = re.compile(rf"\({re.escape(LITELLM_TRUNCATED_PAYLOAD_FIELD)} (?:skipped )?\d+ chars[.)]")
+_STORED_CUT_MARKER: Final = re.compile(LITELLM_TRUNCATION_MARKER_PATTERN)
 
 
 def _inline_media(part: Mapping[str, object]) -> object:

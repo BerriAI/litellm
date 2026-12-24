@@ -2888,6 +2888,24 @@ _NOTES_DATA_URL: Final = "data:text/plain;base64," + base64.b64encode(_NOTES_TEX
 _PNG_DATA_URL: Final = "data:image/png;base64," + base64.b64encode(bytes(range(256)) * 12).decode()
 _NOTES_QUESTION: Final = "Read the attached notes and tell me when Project Heron ships."
 _NOTES_LOOKUP: Final = {"type": "function_call", "call_id": "call_notes", "name": "open_notes", "arguments": "{}"}
+_WAV_BASE64: Final = base64.b64encode(b"RIFF" + bytes(range(256)) * 12).decode()
+_ANY_GEMINI_MODEL_URL: Final = r"https://generativelanguage\.googleapis\.com/v1[a-z]*/models/.*"
+_MEDIA_READER: Final = "gemini/qa-media-reader"
+
+
+def _register_model(monkeypatch: pytest.MonkeyPatch, name: str, **capabilities: bool) -> None:
+    provider: Final = name.split("/", 1)[0]
+    monkeypatch.setitem(
+        litellm.model_cost,
+        name,
+        {"litellm_provider": provider, "mode": "chat", "input_cost_per_token": 0.0, "output_cost_per_token": 0.0, **capabilities},
+    )
+
+
+def _register_media_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    _register_model(
+        monkeypatch, _MEDIA_READER, supports_vision=True, supports_pdf_input=True, supports_audio_input=True
+    )
 
 
 def _notes_turn(file_part: Mapping[str, object]) -> list[dict[str, object]]:
@@ -2920,6 +2938,9 @@ _STORED_FILE_INPUTS: Final = (
     ),
     pytest.param(_notes_turn({"type": "input_image", "image_url": _PNG_DATA_URL}), id="input_image"),
     pytest.param(_notes_turn({"type": "input_image", "url": _PNG_DATA_URL}), id="input_image_under_url"),
+    pytest.param(
+        _notes_turn({"type": "input_audio", "input_audio": {"data": _WAV_BASE64, "format": "wav"}}), id="input_audio"
+    ),
     pytest.param(
         [
             {"role": "user", "content": "Open my notes."},
@@ -2970,14 +2991,15 @@ async def test_previous_response_refuses_to_replay_a_file_spend_logs_stored_cut(
     turn_input: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _register_media_reader(monkeypatch)
     response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
     stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
 
     with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
-        route: Final = respx.post(url__regex=GEMINI_URL_PATTERN).mock(return_value=_gemini_answer())
+        route: Final = respx.post(url__regex=_ANY_GEMINI_MODEL_URL).mock(return_value=_gemini_answer())
         with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB") as refusal:
             await litellm.aresponses(
-                model="gemini/gemini-3.5-flash",
+                model=_MEDIA_READER,
                 input="Which day was that again?",
                 previous_response_id=response_id,
                 api_key="test-gemini-key",
@@ -3163,6 +3185,89 @@ async def test_previous_response_still_replays_a_cut_file_to_a_model_that_never_
         sent_body: Final = route.calls.last.request.content.decode()
 
     assert _NOTES_QUESTION in sent_body
+
+
+@pytest.mark.parametrize(
+    ("turn_input", "refused"),
+    [
+        pytest.param(
+            _notes_turn({"type": "input_audio", "input_audio": {"data": _WAV_BASE64, "format": "wav"}}),
+            True,
+            id="audio_it_reads",
+        ),
+        pytest.param(_notes_turn({"type": "input_image", "image_url": _PNG_DATA_URL}), False, id="image_it_never_reads"),
+    ],
+)
+async def test_previous_response_refuses_a_cut_file_only_for_the_kinds_the_model_reads(
+    turn_input: list[dict[str, object]], refused: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _register_model(monkeypatch, "mistral/qa-audio-reader", supports_audio_input=True, supports_vision=False)
+    response_id: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+        custom_llm_provider="mistral", model_id=None, response_id="chatcmpl-notes-turn"
+    )
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+    mistral_answer: Final = {
+        "id": "chatcmpl-follow-up",
+        "object": "chat.completion",
+        "created": 1798000000,
+        "model": "qa-audio-reader",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+    }
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post("https://api.mistral.ai/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=mistral_answer)
+        )
+        follow_up: Final = litellm.aresponses(
+            model="mistral/qa-audio-reader",
+            input="Which day was that again?",
+            previous_response_id=response_id,
+            api_key="test-mistral-key",
+        )
+        if refused:
+            with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB"):
+                await follow_up
+        else:
+            await follow_up
+
+    assert route.called is not refused
+
+
+@pytest.mark.parametrize(
+    ("request_kwargs", "refused"),
+    [
+        pytest.param({"model_info": {"base_model": _MEDIA_READER}}, True, id="model_info_base_model"),
+        pytest.param({"base_model": _MEDIA_READER}, True, id="request_base_model"),
+        pytest.param({}, False, id="no_base_model"),
+    ],
+)
+async def test_previous_response_reads_an_unlisted_deployments_media_support_from_its_base_model(
+    request_kwargs: dict[str, object], refused: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _register_media_reader(monkeypatch)
+    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
+    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        route: Final = respx.post(url__regex=_ANY_GEMINI_MODEL_URL).mock(return_value=_gemini_answer())
+        follow_up: Final = litellm.aresponses(
+            model="gemini/qa-unlisted-deployment",
+            input="Which day was that again?",
+            previous_response_id=response_id,
+            api_key="test-gemini-key",
+            **request_kwargs,
+        )
+        if refused:
+            with pytest.raises(litellm.BadRequestError, match="MAX_STRING_LENGTH_PROMPT_IN_DB"):
+                await follow_up
+        else:
+            await follow_up
+
+    assert route.called is not refused
 
 
 _TOKYO_REPLY: Final = [{"role": "assistant", "content": "Day 1: Asakusa."}]

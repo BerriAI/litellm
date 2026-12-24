@@ -2531,19 +2531,23 @@ async def test_bedrock_process_image_async_factory():
 
 
 @pytest.mark.parametrize(
-    "image_url",
+    ("image_url", "reason"),
     [
-        "data:text/plain;base64,TGluZSAx... (litellm_truncated skipped 9 chars. Full, untruncated data) ...IGVuZA==",
-        "data:image/png;base64",
+        ("data:text/plain;base64,QUJD,REVG", "cannot read this base64 data URL"),
+        ("data:image/png;base64", "cannot read this base64 data URL"),
+        (
+            "data:text/plain;base64,TGluZSAx... (litellm_truncated skipped 9 chars. Full, untruncated data) ...IGVuZA==",
+            "stored it cut",
+        ),
     ],
-    ids=["comma_inside_the_data", "no_comma"],
+    ids=["comma_inside_the_data", "no_comma", "stored_cut"],
 )
-def test_bedrock_converse_answers_400_for_a_base64_data_url_it_cannot_split(image_url: str):
+def test_bedrock_converse_answers_400_for_a_base64_data_url_it_cannot_split(image_url: str, reason: str):
     with respx.mock(assert_all_called=False) as router:
         bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
             return_value=httpx.Response(200, json={})
         )
-        with pytest.raises(litellm.BadRequestError, match="cannot read this base64 data URL") as refusal:
+        with pytest.raises(litellm.BadRequestError, match=reason) as refusal:
             litellm.completion(
                 model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
                 messages=[
