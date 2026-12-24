@@ -421,7 +421,7 @@ const menuGroups: MenuGroup[] = [
         label: null,
         untranslatedLabel: productNames.vscodeCopilot,
         icon: <Code2 {...ICON} />,
-        roles: all_admin_roles,
+        roles: proxyAdminTierRoles,
       },
       {
         key: "caching",

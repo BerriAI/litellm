@@ -6,24 +6,11 @@ from fastapi import HTTPException
 
 from litellm.proxy.management_endpoints.vscode_copilot_endpoints import (
     DeveloperStatus,
-    _DeveloperRow,
     developer_status,
     reporting_period,
 )
 
 TODAY: Final = date(2026, 12, 23)
-
-
-def _row(*, successful: float, failed: float, seat_connected: bool) -> _DeveloperRow:
-    return _DeveloperRow(
-        user_id="developer",
-        requests=successful + failed,
-        spend=0.0,
-        last_active_date="2026-12-23",
-        last_day_successful=successful,
-        last_day_failed=failed,
-        seat_connected=seat_connected,
-    )
 
 
 @pytest.mark.parametrize(
@@ -43,9 +30,14 @@ def _row(*, successful: float, failed: float, seat_connected: bool) -> _Develope
 def test_a_developer_is_failing_only_when_their_whole_last_day_failed_and_otherwise_needs_a_seat_when_required(
     successful: float, failed: float, seat_required: bool, seat_connected: bool, expected: DeveloperStatus
 ) -> None:
-    row: Final = _row(successful=successful, failed=failed, seat_connected=seat_connected)
+    status: Final = developer_status(
+        last_day_successful=successful,
+        last_day_failed=failed,
+        seat_required=seat_required,
+        seat_connected=seat_connected,
+    )
 
-    assert developer_status(row, seat_required) is expected
+    assert status is expected
 
 
 @pytest.mark.parametrize(

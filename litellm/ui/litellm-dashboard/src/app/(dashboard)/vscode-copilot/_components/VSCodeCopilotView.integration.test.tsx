@@ -164,7 +164,7 @@ describe("VSCodeCopilotView", () => {
 
     const linus = screen.getByRole("row", { name: /linus/ });
     expect(within(linus).getByText("Failing")).toBeInTheDocument();
-    expect(linus).toHaveTextContent("All 3 requests on Dec 20, 2026 failed");
+    expect(linus).toHaveTextContent("All 3 requests on Dec 20, 2026 (UTC) failed");
 
     expect(screen.getByText("Nov 24, 2026 to Dec 23, 2026")).toBeInTheDocument();
     expect(within(screen.getByRole("group", { name: "need attention" })).getByText("2")).toBeInTheDocument();

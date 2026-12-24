@@ -23288,8 +23288,8 @@
         "failing": "Failing"
       },
       "reason": {
-        "failing_one": "The only request on {{date}} failed",
-        "failing_other": "All {{count}} requests on {{date}} failed",
+        "failing_one": "The only request on {{date}} (UTC) failed",
+        "failing_other": "All {{count}} requests on {{date}} (UTC) failed",
         "seatNotConnected": "GitHub Copilot seat not connected"
       },
       "showing": "Showing {{shown}} of {{total}}",

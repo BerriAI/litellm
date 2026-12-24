@@ -1,11 +1,11 @@
 """Admin data for the VS Code + Copilot rollout page: who uses the LiteLLM VS Code extension, and its spend by team.
 
 Every request carries a bare ``User-Agent: litellm-vscode`` tag, so the daily tag rollup holds the extension's
-traffic per key, model and endpoint. That rollup has no user or team column, so each of its rows is matched to the
-daily user and team rollups of the same key, day, model, provider, MCP tool and endpoint, which works the same for
-virtual keys and for SSO sessions (logged under ``cli-session-<user_id>``, a key with no ``LiteLLM_VerificationToken``
-row). When one of those groups holds several users or teams, its traffic is split by their request counts. Traffic
-logged with no key at all names nobody, so it is reported under no team and no developer.
+traffic per key and day. That rollup has no user or team column, so each key's day is matched to the daily user and
+team rollups of the same key and day, which works the same for virtual keys and for SSO sessions (logged under
+``cli-session-<user_id>``, a key with no ``LiteLLM_VerificationToken`` row). When a key's day holds several users or
+teams, its traffic is split by their request counts that day. Traffic logged with no key names nobody, so it is
+reported under no team and no developer.
 """
 
 from datetime import date, datetime, timedelta, timezone
@@ -118,64 +118,67 @@ class _TeamSpendRow(BaseModel):
 _DEVELOPER_ROWS: Final = TypeAdapter(tuple[_DeveloperRow, ...])
 _TEAM_SPEND_ROWS: Final = TypeAdapter(tuple[_TeamSpendRow, ...])
 
-_SAME_GRAIN: Final = """{alias}.date = client.date AND {alias}.api_key = client.api_key
-        AND {alias}.model IS NOT DISTINCT FROM client.model
-        AND {alias}.custom_llm_provider IS NOT DISTINCT FROM client.custom_llm_provider
-        AND {alias}.mcp_namespaced_tool_name IS NOT DISTINCT FROM client.mcp_namespaced_tool_name
-        AND {alias}.endpoint IS NOT DISTINCT FROM client.endpoint"""
-
-_CLIENT_TRAFFIC: Final = f"""
+_CLIENT_TRAFFIC: Final = """
 client AS (
-    SELECT id, date, api_key, model, custom_llm_provider, mcp_namespaced_tool_name, endpoint,
-           spend, api_requests, successful_requests, failed_requests, updated_at
+    SELECT api_key, date,
+           SUM(spend) AS spend, SUM(api_requests) AS requests,
+           SUM(successful_requests) AS successful, SUM(failed_requests) AS failed,
+           MAX(updated_at) AS updated_at
     FROM "LiteLLM_DailyTagSpend"
     WHERE tag = $1 AND date >= $2 AND date <= $3
+    GROUP BY api_key, date
+),
+user_requests AS (
+    SELECT u.api_key, u.date, u.user_id, SUM(u.api_requests) AS requests
+    FROM "LiteLLM_DailyUserSpend" u
+    JOIN client ON client.api_key = u.api_key AND client.date = u.date
+    WHERE u.date >= $2 AND u.date <= $3 AND u.api_key <> '' AND u.user_id IS NOT NULL AND u.user_id <> ''
+    GROUP BY u.api_key, u.date, u.user_id
 ),
 user_share AS (
-    SELECT client.id, u.user_id,
-           COALESCE(
-               u.api_requests::float8 / NULLIF(SUM(u.api_requests) OVER (PARTITION BY client.id), 0),
-               1.0 / COUNT(*) OVER (PARTITION BY client.id)
-           ) AS share
-    FROM client
-    JOIN "LiteLLM_DailyUserSpend" u ON {_SAME_GRAIN.format(alias="u")}
-    WHERE client.api_key <> '' AND u.user_id IS NOT NULL AND u.user_id <> ''
+    SELECT api_key, date, user_id,
+           COALESCE(requests::float8 / NULLIF(SUM(requests) OVER key_day, 0), 1.0 / COUNT(*) OVER key_day) AS share
+    FROM user_requests
+    WINDOW key_day AS (PARTITION BY api_key, date)
+),
+team_requests AS (
+    SELECT t.api_key, t.date, t.team_id, SUM(t.api_requests) AS requests
+    FROM "LiteLLM_DailyTeamSpend" t
+    JOIN client ON client.api_key = t.api_key AND client.date = t.date
+    WHERE t.date >= $2 AND t.date <= $3 AND t.api_key <> '' AND t.team_id IS NOT NULL AND t.team_id <> ''
+    GROUP BY t.api_key, t.date, t.team_id
 ),
 team_share AS (
-    SELECT client.id, t.team_id,
-           COALESCE(
-               t.api_requests::float8 / NULLIF(SUM(t.api_requests) OVER (PARTITION BY client.id), 0),
-               1.0 / COUNT(*) OVER (PARTITION BY client.id)
-           ) AS share
-    FROM client
-    JOIN "LiteLLM_DailyTeamSpend" t ON {_SAME_GRAIN.format(alias="t")}
-    WHERE client.api_key <> '' AND t.team_id IS NOT NULL AND t.team_id <> ''
+    SELECT api_key, date, team_id,
+           COALESCE(requests::float8 / NULLIF(SUM(requests) OVER key_day, 0), 1.0 / COUNT(*) OVER key_day) AS share
+    FROM team_requests
+    WINDOW key_day AS (PARTITION BY api_key, date)
 )"""
 
 _DEVELOPERS_QUERY: Final = f"""
 WITH {_CLIENT_TRAFFIC},
 per_user AS (
     SELECT us.user_id,
-           SUM(client.api_requests * us.share) AS requests,
+           SUM(client.requests * us.share) AS requests,
            SUM(client.spend * us.share) AS spend,
            MAX(client.date) AS last_active_date,
            MAX(client.updated_at) AS last_request_at
-    FROM client JOIN user_share us ON us.id = client.id
+    FROM client JOIN user_share us USING (api_key, date)
     GROUP BY us.user_id
 ),
 last_day AS (
     SELECT us.user_id,
-           SUM(client.successful_requests * us.share) AS successful,
-           SUM(client.failed_requests * us.share) AS failed
+           SUM(client.successful * us.share) AS successful,
+           SUM(client.failed * us.share) AS failed
     FROM client
-    JOIN user_share us ON us.id = client.id
+    JOIN user_share us USING (api_key, date)
     JOIN per_user pu ON pu.user_id = us.user_id AND pu.last_active_date = client.date
     GROUP BY us.user_id
 ),
 user_team AS (
     SELECT DISTINCT us.user_id, ts.team_id, team.team_alias
     FROM user_share us
-    JOIN team_share ts ON ts.id = us.id
+    JOIN team_share ts USING (api_key, date)
     LEFT JOIN "LiteLLM_TeamTable" team ON team.team_id = ts.team_id
 ),
 user_teams AS (
@@ -185,13 +188,17 @@ user_teams AS (
     FROM user_team
     GROUP BY user_id
 ),
+key_version AS (
+    SELECT DISTINCT ON (v.api_key) v.api_key, v.date, substr(v.tag, length($1) + 2) AS extension_version
+    FROM "LiteLLM_DailyTagSpend" v
+    WHERE v.api_key IN (SELECT api_key FROM user_share) AND v.date >= $2 AND v.date <= $3
+      AND left(v.tag, length($1) + 1) = $1 || '/'
+    ORDER BY v.api_key, v.date DESC, v.updated_at DESC, v.tag DESC
+),
 latest_version AS (
-    SELECT DISTINCT ON (us.user_id) us.user_id, substr(v.tag, length($1) + 2) AS extension_version
-    FROM client
-    JOIN user_share us ON us.id = client.id
-    JOIN "LiteLLM_DailyTagSpend" v ON {_SAME_GRAIN.format(alias="v")}
-    WHERE left(v.tag, length($1) + 1) = $1 || '/'
-    ORDER BY us.user_id, v.date DESC, v.updated_at DESC, v.tag DESC
+    SELECT DISTINCT ON (us.user_id) us.user_id, kv.extension_version
+    FROM user_share us JOIN key_version kv USING (api_key, date)
+    ORDER BY us.user_id, kv.date DESC
 )
 SELECT pu.user_id, profile.user_email, profile.user_alias,
        COALESCE(ut.team_ids, '{{}}') AS team_ids, COALESCE(ut.team_aliases, '{{}}') AS team_aliases,
@@ -214,14 +221,14 @@ WITH {_CLIENT_TRAFFIC},
 weighted AS (
     SELECT ts.team_id, us.user_id,
            COALESCE(ts.share, 1) * COALESCE(us.share, 1) AS share,
-           client.spend, client.api_requests
+           client.spend, client.requests
     FROM client
-    LEFT JOIN team_share ts ON ts.id = client.id
-    LEFT JOIN user_share us ON us.id = client.id
+    LEFT JOIN team_share ts ON ts.api_key = client.api_key AND ts.date = client.date
+    LEFT JOIN user_share us ON us.api_key = client.api_key AND us.date = client.date
 )
 SELECT weighted.team_id, team.team_alias,
        COUNT(DISTINCT weighted.user_id)::int AS developers,
-       SUM(weighted.api_requests * weighted.share) AS requests,
+       SUM(weighted.requests * weighted.share) AS requests,
        SUM(weighted.spend * weighted.share) AS spend
 FROM weighted
 LEFT JOIN "LiteLLM_TeamTable" team ON team.team_id = weighted.team_id
@@ -230,10 +237,12 @@ ORDER BY spend DESC, weighted.team_id NULLS LAST
 """
 
 
-def developer_status(row: _DeveloperRow, copilot_seat_required: bool) -> DeveloperStatus:
-    if row.last_day_failed > 0 and row.last_day_successful <= 0:
+def developer_status(
+    *, last_day_successful: float, last_day_failed: float, seat_required: bool, seat_connected: bool
+) -> DeveloperStatus:
+    if last_day_failed > 0 and last_day_successful <= 0:
         return DeveloperStatus.FAILING
-    if copilot_seat_required and not row.seat_connected:
+    if seat_required and not seat_connected:
         return DeveloperStatus.SEAT_NOT_CONNECTED
     return DeveloperStatus.CONNECTED
 
@@ -271,7 +280,12 @@ def _developer(row: _DeveloperRow, copilot_seat_required: bool) -> VSCodeCopilot
             for team_id, team_alias in zip(row.team_ids, row.team_aliases, strict=True)
         ),
         extension_version=row.extension_version,
-        status=developer_status(row, copilot_seat_required),
+        status=developer_status(
+            last_day_successful=row.last_day_successful,
+            last_day_failed=row.last_day_failed,
+            seat_required=copilot_seat_required,
+            seat_connected=row.seat_connected,
+        ),
         requests=round(row.requests),
         spend=row.spend,
         last_active_date=row.last_active_date,
