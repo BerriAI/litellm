@@ -397,8 +397,15 @@ def rust_image_cost(
 ) -> float | None:
     """The cost of an image call from the facts its provider's rule reads off the request and the response, on
     ``row`` where the deployment sets its own prices."""
-    receipt: Final = price_query("image", _header(model, custom_llm_provider), facts, row)
+    receipt: Final = rust_image_receipt(model, custom_llm_provider, facts, row)
     return None if receipt is None else receipt.total
+
+
+def rust_image_receipt(
+    model: str, custom_llm_provider: str, facts: Mapping[str, object], row: Mapping[str, object] | None = None
+) -> RustReceipt | None:
+    """The receipt behind ``rust_image_cost``, for a caller that also stores the input and output shares."""
+    return price_query("image", _header(model, custom_llm_provider), facts, row)
 
 
 def rust_image_tool_token_cost(

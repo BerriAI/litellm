@@ -65,6 +65,14 @@ def test_token_billed_image_on_a_deployments_own_prices_bills_the_same_from_rust
         return cost
 
     monkeypatch.setattr(dispatch, "rust_image_cost", priced_by_rust)
+    rust_image_receipt: Final = dispatch.rust_image_receipt
+
+    def receipt_from_rust(model: str, provider: str, facts: object, row: object = None) -> object:
+        receipt: Final = rust_image_receipt(model, provider, facts, row) if rust_enabled else None
+        rust_rows.extend([row] if receipt is not None else [])
+        return receipt
+
+    monkeypatch.setattr(dispatch, "rust_image_receipt", receipt_from_rust)
     request: Final = ImageGenerationCostRequest(
         model="gpt-image-1",
         custom_llm_provider="openai",
@@ -117,6 +125,14 @@ def test_image_on_a_deployments_own_prices_bills_the_same_from_rust_and_python(
         return cost
 
     monkeypatch.setattr(dispatch, "rust_image_cost", priced_by_rust)
+    rust_image_receipt: Final = dispatch.rust_image_receipt
+
+    def receipt_from_rust(model: str, provider: str, facts: object, row: object = None) -> object:
+        receipt: Final = rust_image_receipt(model, provider, facts, row) if rust_enabled else None
+        rust_rows.extend([row] if receipt is not None else [])
+        return receipt
+
+    monkeypatch.setattr(dispatch, "rust_image_receipt", receipt_from_rust)
     request: Final = ImageGenerationCostRequest(
         model=model,
         custom_llm_provider=provider,
