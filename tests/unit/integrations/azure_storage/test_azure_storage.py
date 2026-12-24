@@ -20,8 +20,10 @@ from litellm.constants import _DEFAULT_TTL_FOR_HTTPX_CLIENTS, INTERNAL_CALL_ORIG
 from litellm.integrations.azure_storage import azure_storage as azure_storage_module
 from litellm.integrations.azure_storage.azure_storage import (
     _COLD_STORAGE_SIGN_IN_WAIT_SECONDS,
+    _MAX_LOGS_HELD_FOR_RETRY,
     AzureBlobStorageLogger,
     _cached_credential_chain_token_provider,
+    _queued_log,
     adls_safe_file_name,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -1119,6 +1121,34 @@ async def test_log_whose_upload_fails_stays_queued_and_is_uploaded_by_the_next_f
     assert _file_names(store.created) == ["chatcmpl-1.json", "chatcmpl-2.json", "chatcmpl-3.json", "chatcmpl-2.json"]
     assert json.loads(store.files[store.created[-1]])["id"] == "chatcmpl-2"
     assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_failed_entra_sign_in_is_asked_for_once_per_flush_and_keeps_every_queued_log(mock_env_vars, monkeypatch):
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    for setting in ("AZURE_STORAGE_TENANT_ID", "AZURE_STORAGE_CLIENT_ID", "AZURE_STORAGE_CLIENT_SECRET"):
+        monkeypatch.delenv(setting)
+    sign_in: Final = MagicMock(side_effect=RuntimeError("Entra ID refused the sign-in"))
+    logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: sign_in)
+    for kwargs, payload in _chat_events("chatcmpl-1", "chatcmpl-2", "chatcmpl-3"):
+        await logger.async_log_success_event(kwargs, {"id": payload["id"]}, None, None)
+
+    await logger.flush_queue()
+
+    assert sign_in.call_count == 1
+    assert [item.payload["id"] for item in logger.log_queue] == ["chatcmpl-1", "chatcmpl-2", "chatcmpl-3"]
+
+
+@pytest.mark.asyncio
+async def test_storage_outage_holds_only_the_newest_failed_logs_for_retry(data_lake):
+    logger, store = _logger_holding_a_token(), data_lake
+    payload_ids: Final = tuple(f"chatcmpl-{number}" for number in range(_MAX_LOGS_HELD_FOR_RETRY + 2))
+    store.busy_once.extend(f"{payload_id}.json" for payload_id in payload_ids)
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events(*payload_ids))
+
+    await logger.flush_queue()
+
+    assert [item.payload["id"] for item in logger.log_queue] == list(payload_ids[2:])
 
 
 class _TheNextDay(_FrozenDatetime):

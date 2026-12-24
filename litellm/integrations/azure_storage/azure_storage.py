@@ -63,6 +63,7 @@ def adls_safe_file_name(payload_id: str | None) -> str:
 _COLD_STORAGE_CALLBACK_NAME: Final = "azure_storage"
 _COLD_STORAGE_READ_TIMEOUT_SECONDS: Final = 5.0
 _COLD_STORAGE_SIGN_IN_WAIT_SECONDS: Final = 30.0
+_MAX_LOGS_HELD_FOR_RETRY: Final = 1_000
 _cold_storage_sign_in_wait_left: Final[ContextVar[float]] = ContextVar("azure_storage_cold_storage_sign_in_wait_left")
 
 
@@ -373,7 +374,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
     async def async_send_batch(self):
         """Uploads every queued log. The ones whose upload failed stay at the front of the queue, and raising makes
-        `CustomBatchLogger.flush_queue` keep them for the next flush"""
+        `CustomBatchLogger.flush_queue` keep them for the next flush. Only the newest failed logs are kept, so an
+        outage holds a bounded number in memory. A failed Entra ID sign-in is asked for once and keeps the whole
+        batch"""
         if not self.log_queue:
             verbose_logger.exception("Datadog: log_queue does not exist")
             return
@@ -383,12 +386,16 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             len(self.log_queue),
         )
 
+        if not self.azure_storage_account_key:
+            await self.set_valid_azure_ad_token()
         batch: Final = tuple(self.log_queue)
         attempts: Final = tuple([await self._upload_or_keep(item) for item in batch])
         failed: Final = tuple(item for item in attempts if item is not None)
         if failed:
-            self.log_queue[: len(batch)] = failed
-            raise RuntimeError(f"{len(failed)} of {len(batch)} logs failed to upload and stay queued")
+            self.log_queue[: len(batch)] = failed[-_MAX_LOGS_HELD_FOR_RETRY:]
+            raise RuntimeError(
+                f"{len(failed)} of {len(batch)} logs failed to upload, at most {_MAX_LOGS_HELD_FOR_RETRY} stay queued"
+            )
 
     async def _upload_or_keep(self, item: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
         """None once the log is uploaded. A log whose upload failed comes back holding the date folder it was sent
