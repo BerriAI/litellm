@@ -203,9 +203,14 @@ def _saved_by_an_older_version(shared: object) -> str:
 
 def _refused_the_script(error: Exception) -> bool:
     """Only a Redis that cannot run scripts gets the whole-map write, since any other failure may follow a merge."""
-    from redis.exceptions import ResponseError  # noqa: PLC0415  # redis is installed whenever a RedisCache exists
+    from redis.exceptions import (  # noqa: PLC0415  # redis is installed whenever a RedisCache exists
+        NoPermissionError,
+        ResponseError,
+    )
 
-    return isinstance(error, (NotImplementedError, ResponseError))
+    return isinstance(error, (NotImplementedError, NoPermissionError)) or (
+        isinstance(error, ResponseError) and "unknown command" in f"{error}".lower()
+    )
 
 
 def _merged_sample(redis_cache: RedisCache, latency_key: str, sample: tuple[str | int, ...]) -> object:

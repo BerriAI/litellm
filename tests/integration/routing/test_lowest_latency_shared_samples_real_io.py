@@ -7,6 +7,7 @@ from typing import Final
 
 import pytest
 from redis import Redis
+from redis.exceptions import ResponseError
 
 import litellm
 from litellm.caching.caching import DualCache
@@ -192,8 +193,13 @@ async def test_a_late_reply_does_not_hide_a_newer_sample(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lost_as",
+    [TimeoutError(), ResponseError("BUSY Redis is busy running a script")],
+    ids=["timeout", "redis-error-reply"],
+)
 async def test_a_merge_whose_reply_is_lost_keeps_what_other_workers_shared(
-    redis_server: OwnedRedis, monkeypatch: pytest.MonkeyPatch
+    redis_server: OwnedRedis, monkeypatch: pytest.MonkeyPatch, lost_as: Exception
 ) -> None:
     await _succeed(_worker(redis_server), "theirs", 1.0)
     worker: Final = _worker(redis_server)
@@ -206,7 +212,7 @@ async def test_a_merge_whose_reply_is_lost_keeps_what_other_workers_shared(
 
         async def merged(keys: Sequence[str], args: Sequence[str | int]) -> object:
             await run(keys, args)
-            raise TimeoutError
+            raise lost_as
 
         return merged
 
