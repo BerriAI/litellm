@@ -2889,6 +2889,18 @@ def no_process_wide_api_base(monkeypatch: pytest.MonkeyPatch) -> None:
             id="explicit api_base beside the default endpoint",
         ),
         pytest.param(
+            {**OPENAI_SHARED_KEY, "base_url": "https://openai-proxy.example.com/v1"},
+            OPENAI_SHARED_KEY,
+            False,
+            id="explicit base_url beside the default endpoint",
+        ),
+        pytest.param(
+            {**OPENAI_SHARED_KEY, "base_url": "https://openai-proxy.example.com/v1"},
+            {**OPENAI_SHARED_KEY, "api_base": "https://openai-proxy.example.com/v1"},
+            True,
+            id="the same host named by base_url and by api_base",
+        ),
+        pytest.param(
             {**OPENAI_SHARED_KEY, "extra_headers": {"OpenAI-Organization": "org-a"}},
             {**OPENAI_SHARED_KEY, "extra_headers": {"openai-organization": "org-b"}},
             False,

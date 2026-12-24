@@ -325,7 +325,7 @@ def drop_refused_extra_body_reasoning(
 
 
 def drop_refused_forwarded_reasoning(forwarded_kwargs: Mapping[str, object], *, model: str) -> Mapping[str, object]:
-    requested_api_base: Final = forwarded_kwargs.get("api_base")
+    requested_api_base: Final = forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")
     api_base: Final = requested_api_base if isinstance(requested_api_base, str) else None
     if (
         forwarded_kwargs.get("custom_llm_provider") != "openai"

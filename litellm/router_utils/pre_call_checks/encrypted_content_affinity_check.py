@@ -337,7 +337,7 @@ class EncryptedContentAffinityCheck(CustomLogger):
     @staticmethod
     def _resolve_encryption_boundary(effective_params: Mapping[str, object]) -> _EncryptionBoundary | None:
         explicit_api_key: Final = effective_params.get("api_key")
-        explicit_api_base: Final = effective_params.get("api_base")
+        explicit_api_base: Final = effective_params.get("api_base") or effective_params.get("base_url")
         account_scope: Final = EncryptedContentAffinityCheck._account_scope(effective_params)
         if explicit_api_key and explicit_api_base:
             return _EncryptionBoundary(
