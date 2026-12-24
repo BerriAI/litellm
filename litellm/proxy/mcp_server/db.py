@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from prisma import types as prisma_db_types
     from typing_extensions import LiteralString
 
+    from litellm.proxy.db.prisma_client import PrismaTransaction, PrismaWrapper
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
@@ -82,18 +83,8 @@ class _RawStatements(Protocol):
     async def execute_raw(self, query: "LiteralString", *args: object) -> int: ...
 
 
-class _UserEnvVarsTransactionClient(Protocol):
-    @property
-    def litellm_mcpuserenvvars(self) -> "TableActions[prisma_db_models.LiteLLM_MCPUserEnvVars]": ...
-
-    @property
-    def litellm_mcpservertable(self) -> "TableActions[prisma_db_models.LiteLLM_MCPServerTable]": ...
-
-    async def execute_raw(self, query: str, *args: object) -> int: ...
-
-
 class _UserEnvVarsTransaction(Protocol):
-    async def __aenter__(self) -> _UserEnvVarsTransactionClient: ...
+    async def __aenter__(self) -> "PrismaTransaction": ...
 
     async def __aexit__(
         self,
@@ -805,6 +796,21 @@ def _report_change(
         audit(server_id, _audit_row(replaced), _audit_row(written))
 
 
+_WITH_ACCOUNTS: Final = (
+    'SELECT server_id FROM "LiteLLM_MCPServerTable" s WHERE server_id = ANY($1::text[]) '
+    "AND COALESCE(to_jsonb(s) -> 'additional_auth', 'null') NOT IN ('null', '[]')"
+)
+_ID_ROWS: Final = TypeAdapter(tuple[Mapping[str, str], ...])
+
+
+async def servers_with_accounts(
+    db: "Prisma | PrismaWrapper | PrismaTransaction", server_ids: Sequence[str]
+) -> frozenset[str]:
+    """The servers that have accounts. A set of the wrong shape counts."""
+    rows: Final = _ID_ROWS.validate_python(await db.query_raw(_WITH_ACCOUNTS, list(server_ids)))
+    return frozenset(row["server_id"] for row in rows)
+
+
 async def _lock_mcp_server(tx: "_RawStatements", server_id: str) -> None:
     await tx.execute_raw('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id)
 
@@ -1162,6 +1168,7 @@ async def _delete_server_row(
     server_id: str,
     drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None",
     lock_first: bool,
+    judge_locked: "Callable[[Prisma], Awaitable[None]] | None" = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
     if drop_grants is None:
         return await MCPServerRepository(prisma_client).table.delete(where={"server_id": server_id})
@@ -1171,6 +1178,8 @@ async def _delete_server_row(
         # edit in flight. Not for everyone: a delete that waits here finds no row where it used to answer 202.
         if lock_first:
             await _lock_mcp_server(tx, server_id)
+        if judge_locked is not None:
+            await judge_locked(tx)
         deleted_server: Final = await rows.delete(where={"server_id": server_id})
         if deleted_server is not None:
             await drop_grants(tx, deleted_server)
@@ -1187,6 +1196,7 @@ async def delete_mcp_server(
     drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
     audit: ServerChange | None = None,
     lock_first: bool = False,
+    judge_locked: "Callable[[Prisma], Awaitable[None]] | None" = None,
 ) -> LiteLLM_MCPServerTable | None:
     """
     Delete the mcp server from the db by server_id
@@ -1209,7 +1219,7 @@ async def delete_mcp_server(
 
     Returns the deleted mcp server record if it exists, otherwise None
     """
-    deleted_server: Final = await _delete_server_row(prisma_client, server_id, drop_grants, lock_first)
+    deleted_server: Final = await _delete_server_row(prisma_client, server_id, drop_grants, lock_first, judge_locked)
     if deleted_server is not None:
         _report_change(audit, server_id, deleted_server, None)
         credential_user_ids: list[str] = []

@@ -26,6 +26,7 @@ from litellm.proxy.mcp_server.db import (
     mcp_identifier_is_granted,
     readable_mcp_server,
     saved_server_names,
+    servers_with_accounts,
 )
 from litellm.proxy.mcp_server.oauth_utils import strip_admin_oauth_url_trust
 from litellm.proxy.mcp_server.role_view import submission_shown
@@ -34,6 +35,7 @@ from litellm.proxy.mcp_server.role_write_rules import (
     SERVER_MANAGED,
     add_needs,
     beyond_any_role,
+    connects,
     edit_needs,
     gateway_only,
     info_needs,
@@ -49,6 +51,7 @@ from litellm.proxy.mcp_server.utils import (
 from litellm.types.mcp_server.mcp_server_manager import resolve_test_oauth2_flow
 
 if TYPE_CHECKING:
+    from prisma import Prisma
     from prisma import models as prisma_db_models
 
     from litellm.proxy.utils import PrismaClient
@@ -122,9 +125,15 @@ async def prepare_role_edit(
         key: value for key, value in sent_info.items() if written_as(shown, key) != written_as(sent_info, key)
     }
     _check_info(caller, changes)
+    # Read after the row, so accounts saved from here on move updated_at and the save is refused.
+    has_accounts: Final = connects(fields, frozenset(changes)) and bool(
+        await servers_with_accounts(prisma_client.writer_db, (stored.server_id,))
+    )
 
     def judge(before: LiteLLM_MCPServerTable, after: LiteLLM_MCPServerTable) -> None:
-        needs: Final = edit_needs(fields, stored=before, merged=after, sent=frozenset(changes))
+        needs: Final = edit_needs(
+            fields, stored=before, merged=after, sent=frozenset(changes), has_accounts=has_accounts
+        )
         if needs is not None:
             require(caller, needs)
 
@@ -233,7 +242,9 @@ async def check_role_decides(
         return
     names: Final = tuple(filter(None, (submitted.server_id, submitted.server_name, submitted.alias)))
     plain: Final = role_may_approve(submitted, submission_shown(submitted, held(caller)))
-    if not plain or await _name_is_claimed(prisma_client, names, deciding=submitted.server_id):
+    # Read after the row, so accounts saved from here on move updated_at and the approval answers 409.
+    accounts: Final = await servers_with_accounts(prisma_client.writer_db, (submitted.server_id,))
+    if not plain or accounts or await _name_is_claimed(prisma_client, names, deciding=submitted.server_id):
         require(caller, NeedsProxyAdmin())
     _refuse_non_text(submitted.mcp_info or {})
 
@@ -285,4 +296,10 @@ def check_role_tests(server: NewMCPServerRequest, caller: UserAPIKeyAuth) -> Non
     )
     # A test can sign in as the gateway where the saved server would not, as it ignores ``authorization_url``.
     if server.server_id or flow == "client_credentials" or beyond_any_role(server):
+        require(caller, NeedsProxyAdmin())
+
+
+async def check_role_deletes_accounts(server_id: str, caller: UserAPIKeyAuth, tx: "Prisma") -> None:
+    """Call it on the delete transaction, after the row is locked. The deleted row does not say it had accounts."""
+    if await servers_with_accounts(tx, (server_id,)):
         require(caller, NeedsProxyAdmin())

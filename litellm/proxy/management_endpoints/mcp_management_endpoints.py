@@ -88,6 +88,7 @@ from litellm.proxy.mcp_server.role_writes import (
     check_role_adds,
     check_role_decides,
     check_role_deletes,
+    check_role_deletes_accounts,
     prepare_role_edit,
     submission_changed,
 )
@@ -3038,12 +3039,14 @@ if MCP_AVAILABLE:
                 tx, _identifiers_only_this_server_answers_to(deleted)
             )
 
+        by_role: Final = user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
         mcp_server_record_deleted: Final = await delete_mcp_server(
             prisma_client,
             server_id,
             drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
             audit=audit_mcp_server("deleted", user_api_key_dict, litellm_changed_by),
-            lock_first=user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN,
+            lock_first=by_role,
+            judge_locked=partial(check_role_deletes_accounts, server_id, user_api_key_dict) if by_role else None,
         )
         await invalidate_access_group_caches(touched_access_group_ids)
 

@@ -152,12 +152,19 @@ def not_text(info: Mapping[str, object]) -> Sequence[str]:
     )
 
 
+def connects(fields: frozenset[str], changed: frozenset[str]) -> bool:
+    """True when an edit of these fields and ``mcp_info`` keys changes a server's connection."""
+    keys: Final = (INFO_PERMISSION.get(key) for key in changed)
+    return bool(fields & _CONNECTION) or Permission.MCP_SERVER_CONNECTION_UPDATE in keys
+
+
 def edit_needs(
     fields: frozenset[str],
     *,
     stored: LiteLLM_MCPServerTable,
     merged: LiteLLM_MCPServerTable,
     sent: frozenset[str] = frozenset(),
+    has_accounts: bool = False,
 ) -> Needs | None:
     """What is left to ask for once the row is read, the names of ``fields`` having been judged already. A key of
     ``mcp_info`` counts when the save would change it.
@@ -170,11 +177,8 @@ def edit_needs(
     changed: Final = sent | {
         key for key in before.keys() | after.keys() if written_as(before, key) != written_as(after, key)
     }
-    connects: Final = fields & _CONNECTION or any(
-        INFO_PERMISSION.get(key) == Permission.MCP_SERVER_CONNECTION_UPDATE for key in changed
-    )
-    # Such a server acts with the gateway's own power, so no role says which of its tools run or how.
-    if connects and gateway_only(stored):
+    # A server with accounts, or that acts with the gateway's own power, so no role says which of its tools run or how.
+    if connects(fields, changed) and (has_accounts or gateway_only(stored)):
         return NeedsProxyAdmin()
     return info_needs(changed) if changed else None
 
